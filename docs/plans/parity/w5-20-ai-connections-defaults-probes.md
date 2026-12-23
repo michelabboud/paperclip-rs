@@ -208,3 +208,15 @@ secret-resolve + HTTP-client equivalents.
   with a NULL grant. Divergence kept: a non-UUID company path is
   404 (house rule). Tests: 5 in `--lib routes_ai_connections`,
   added to the CI lane list.
+- S2 review fixes (deep review of 7c22cf3): agents need their own
+  unscoped `tools:manage_connections` grant for reads and writes,
+  must be active and at standard trust, and manage only if the
+  person may too. An explicit grant row overrides the role
+  default; a scoped row never grants. Viewers are never managers,
+  instance admins included. Ids must be hyphenated UUIDs.
+  Recorded divergences: scoped grants covering AI connections are
+  refused (TS matches the scope); an agent whose person is an
+  instance admin without owner/admin role or grant is not a
+  manager; a bad `agentId` is 422 (TS 400) and a foreign one is
+  ignored (TS 403); TS run-ownership checks are not ported.
+  `json_extract` joins the open PostgreSQL work in BACKLOG.

@@ -905,6 +905,74 @@ pub async fn resolve_actor_source_trust_state(
     }
 }
 
+/// Company-wide privileged gate (upstream `authorization.ts`
+/// low-trust arm): is this agent's effective execution context
+/// standard trust? Agent, run, issue and project policies all
+/// count. Fails closed: an unverifiable run or issue, or a denied
+/// preset, is not standard. Only store failures are errors.
+pub async fn agent_has_standard_trust(
+    store: &Store,
+    company_id: Uuid,
+    agent_id: Uuid,
+    run_id: Option<Uuid>,
+) -> Result<bool, StoreError> {
+    let mut issue_id: Option<Uuid> = None;
+    if let Some(run_id) = run_id {
+        let Some(run) = store.get_run_context(company_id, run_id).await? else {
+            return Ok(false);
+        };
+        let snapshot: Option<Value> = run
+            .context_snapshot
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+        let named = ["issueId", "taskId"].iter().find_map(|key| {
+            snapshot
+                .as_ref()?
+                .get(key)?
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        });
+        issue_id = match named {
+            Some(raw) => match Uuid::parse_str(raw) {
+                Ok(id) => Some(id),
+                Err(_) => return Ok(false),
+            },
+            None => run.issue_id,
+        };
+    }
+    let project_id = match issue_id {
+        None => None,
+        Some(id) => match store.get_issue(id).await {
+            Ok(issue) if issue.company_id == company_id => issue.project_id,
+            Ok(_) | Err(StoreError::NotFound(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        },
+    };
+    let state = resolve_actor_source_trust_state(
+        store,
+        &IssueTrustContext {
+            // No issue: the nil id matches no row, so no issue policy.
+            issue_id: issue_id.unwrap_or(Uuid::nil()),
+            company_id,
+            project_id,
+        },
+        &SourceTrustActor {
+            agent_id: Some(agent_id),
+            run_id,
+        },
+    )
+    .await;
+    match state {
+        Ok(state) => Ok(state == ActorSourceTrustState::Standard),
+        Err(deny) if deny.reason == "store_error" => Err(StoreError::InvalidData(
+            "trust preset".to_owned(),
+            deny.detail,
+        )),
+        Err(_) => Ok(false),
+    }
+}
+
 // -- snapshot retain-writer (upstream `run-trust-preset.ts`) ----
 
 #[derive(Debug)]

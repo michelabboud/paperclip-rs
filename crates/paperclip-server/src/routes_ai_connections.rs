@@ -9,12 +9,13 @@
 //! scoped-grant awareness, pools (W5-22), Copilot subprocess
 //! probe, delivery notify, provider-limit release.
 //!
-//! Guard is the TS managementGuard + decide-leaf subset
-//! (plan D53): company access -> responsible person ->
-//! active membership (agent actors need BOTH agent and
-//! responsible-user memberships) -> viewer configure deny ->
-//! manager = instance admin / local board / owner|admin role /
-//! tools:manage_connections principal grant.
+//! Guard is the TS managementGuard + decide-leaf subset (plan
+//! D53): company access -> responsible person -> active
+//! membership (agents need their own AND the person's) -> for
+//! agents: active, standard trust and their own unscoped
+//! tools:manage_connections grant -> viewer configure deny.
+//! manager = local board, or a non-viewer who is instance admin
+//! or holds that permission by grant or owner/admin default.
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,6 +31,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::services::trust_preset::agent_has_standard_trust;
 
 type HandlerResult = Result<Response, ApiError>;
 
@@ -62,6 +64,14 @@ const ROUTING_MODEL_LABEL_MAX: usize = 160;
 /// House path parse (routes_core precedent): bad uuid -> 404.
 fn company_path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::resource_not_found())
+}
+
+/// Hyphenated UUIDs only, as zod accepts (`parse_str` alone also
+/// takes simple, braced and URN forms).
+fn canonical_uuid(raw: &str) -> Option<Uuid> {
+    (raw.len() == uuid::fmt::Hyphenated::LENGTH)
+        .then(|| Uuid::parse_str(raw).ok())
+        .flatten()
 }
 
 /// Step-1 D1 no-person ids (blank / sentinels never name a person).
@@ -106,17 +116,63 @@ async fn agent_is_member(
     Ok(found.is_some())
 }
 
-async fn has_manager_grant(
+/// TS decidePrincipalGrant for `tools:manage_connections`: an
+/// explicit row decides alone, and the role default applies only
+/// when there is none. A scoped row never grants here (house rule,
+/// `assert_company_permission`), so it also cancels the default.
+async fn holds_manager_permission(
     store: &Store,
     company_id: Uuid,
-    user_id: &str,
+    principal_type: &str,
+    principal_id: &str,
+    role_default: bool,
 ) -> Result<bool, ApiError> {
     let grants = store
-        .list_principal_grants(company_id, "user", user_id)
+        .list_principal_grants(company_id, principal_type, principal_id)
         .await?;
-    Ok(grants
+    let mut scopes = grants
         .iter()
-        .any(|g| g["permissionKey"].as_str() == Some(MANAGER_PERMISSION)))
+        .filter(|g| g["permissionKey"].as_str() == Some(MANAGER_PERMISSION))
+        .map(|g| &g["scope"])
+        .peekable();
+    if scopes.peek().is_none() {
+        return Ok(role_default);
+    }
+    Ok(scopes.any(|scope| scope.is_null() || scope.as_object().is_some_and(|o| o.is_empty())))
+}
+
+/// Agent half of the guard: the agent itself must be active, run
+/// at standard trust and hold the permission, for reads as well
+/// (TS decides the agent first, then intersects with the person).
+async fn require_agent_authority(
+    store: &Store,
+    company_id: Uuid,
+    agent_id: Uuid,
+    run_id: Option<Uuid>,
+    configure: bool,
+) -> Result<(), ApiError> {
+    use paperclip_domain::AgentStatus;
+    let agent = store.get_agent(agent_id).await?;
+    if agent.company_id != company_id
+        || matches!(
+            agent.status,
+            AgentStatus::Terminated | AgentStatus::PendingApproval | AgentStatus::Paused
+        )
+    {
+        return Err(ApiError::forbidden("Agent is not active"));
+    }
+    if !agent_has_standard_trust(store, company_id, agent_id, run_id).await? {
+        let action = if configure { "configure" } else { "read" };
+        return Err(ApiError::forbidden(format!(
+            "low_trust_review agents cannot use company-wide or privileged connections:{action} APIs by default."
+        )));
+    }
+    if !holds_manager_permission(store, company_id, "agent", &agent_id.to_string(), false).await? {
+        return Err(ApiError::forbidden(format!(
+            "Missing permission: {MANAGER_PERMISSION}."
+        )));
+    }
+    Ok(())
 }
 
 /// Guard outcome (plan D53 subset). `person` is always known:
@@ -157,9 +213,11 @@ async fn ai_guard(
             if configure && viewer {
                 return Err(ApiError::forbidden(MEMBERSHIP_MSG));
             }
-            let manager = *instance_admin
-                || matches!(role.as_deref(), Some("owner" | "admin"))
-                || has_manager_grant(store, company_id, &person).await?;
+            let role_default = matches!(role.as_deref(), Some("owner" | "admin"));
+            let manager = !viewer
+                && (*instance_admin
+                    || holds_manager_permission(store, company_id, "user", &person, role_default)
+                        .await?);
             Ok(AiPrincipal {
                 person,
                 manager,
@@ -169,6 +227,7 @@ async fn ai_guard(
         Actor::Agent {
             agent_id,
             responsible_user_id,
+            run_id,
             ..
         } => {
             if !stampable(responsible_user_id) {
@@ -184,12 +243,17 @@ async fn ai_guard(
                     "Connection management requires active agent and responsible-user memberships",
                 ));
             };
+            require_agent_authority(store, company_id, *agent_id, *run_id, configure).await?;
             let viewer = role.as_deref() == Some("viewer");
             if configure && viewer {
                 return Err(ApiError::forbidden(MEMBERSHIP_MSG));
             }
-            let manager = matches!(role.as_deref(), Some("owner" | "admin"))
-                || has_manager_grant(store, company_id, &person).await?;
+            // The agent's own permission is proven above; managing
+            // also needs the person's.
+            let role_default = matches!(role.as_deref(), Some("owner" | "admin"));
+            let manager = !viewer
+                && holds_manager_permission(store, company_id, "user", &person, role_default)
+                    .await?;
             Ok(AiPrincipal {
                 person,
                 manager,
@@ -552,7 +616,7 @@ async fn list_ai_connections(
     let company_id = company_path_uuid(&company_id)?;
     let principal = ai_guard(&state.store, &actor, company_id, false).await?;
     if let Some(agent_id) = query.get("agentId")
-        && Uuid::parse_str(agent_id).is_err()
+        && canonical_uuid(agent_id).is_none()
     {
         return Err(ApiError::validation("Invalid agent ID"));
     }
@@ -588,8 +652,8 @@ async fn list_ai_active_runs(
 ) -> HandlerResult {
     let company_id = company_path_uuid(&company_id)?;
     let principal = ai_guard(&state.store, &actor, company_id, false).await?;
-    let connection_id = Uuid::parse_str(&connection_id)
-        .map_err(|_| ApiError::validation("Invalid connection ID"))?
+    let connection_id = canonical_uuid(&connection_id)
+        .ok_or_else(|| ApiError::validation("Invalid connection ID"))?
         .to_string();
     let accounts = visible_accounts(&state.store, company_id, &principal.person).await?;
     if !accounts
@@ -898,7 +962,27 @@ mod tests {
         .execute(store.pool())
         .await
         .expect("agent membership");
-        let principal = ai_guard(&store, &mk_agent(&owner.id.to_string()), company.id, true)
+        // Membership is not enough: the agent needs its own grant,
+        // for reads too, and a scoped one does not count.
+        let owned = mk_agent(&owner.id.to_string());
+        let agent_id = agent.id.to_string();
+        for scope in [None, Some(json!({ "connectionId": "x" }))] {
+            if let Some(scope) = scope {
+                grant(&store, company.id, "agent", &agent_id, Some(scope)).await;
+            }
+            let err = ai_guard(&store, &owned, company.id, false)
+                .await
+                .expect_err("agent grant required");
+            assert_forbidden(&err, "Missing permission: tools:manage_connections.");
+        }
+        grant(&store, company.id, "agent", &agent_id, None).await;
+        // The agent's grant never lifts its person: a viewer's
+        // agent reads but does not manage.
+        let read = ai_guard(&store, &mk_agent(&viewer.id.to_string()), company.id, false)
+            .await
+            .expect("viewer agent read");
+        assert!(read.viewer && !read.manager);
+        let principal = ai_guard(&store, &owned, company.id, true)
             .await
             .expect("agent dual ok");
         assert!(principal.manager);
@@ -983,19 +1067,28 @@ mod tests {
             .await
             .expect("agent");
         let run_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, status, context_snapshot, created_at, updated_at) \
-             VALUES (?, ?, ?, 'company', 'queued', ?, ?, ?)",
-        )
-        .bind(run_id.to_string())
-        .bind(company.id.to_string())
-        .bind(agent.id.to_string())
-        .bind(json!({ "aiConnection": { "connectionId": own_conn.to_string() } }).to_string())
-        .bind(AT)
-        .bind(AT)
-        .execute(state.store.pool())
-        .await
-        .expect("run row");
+        // Only the first matches: the others are finished, or on
+        // another connection.
+        for (id, status, connection) in [
+            (run_id, "queued", own_conn),
+            (Uuid::now_v7(), "succeeded", own_conn),
+            (Uuid::now_v7(), "running", org_conn),
+        ] {
+            sqlx::query(
+                "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, status, context_snapshot, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'company', ?, ?, ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(company.id.to_string())
+            .bind(agent.id.to_string())
+            .bind(status)
+            .bind(json!({ "aiConnection": { "connectionId": connection.to_string() } }).to_string())
+            .bind(AT)
+            .bind(AT)
+            .execute(state.store.pool())
+            .await
+            .expect("run row");
+        }
         let (status, body) = send(
             router.clone(),
             board_request(
@@ -1064,6 +1157,179 @@ mod tests {
             .execute(state.store.pool())
             .await
             .expect("config");
+    }
+
+    async fn grant(
+        store: &Store,
+        company_id: Uuid,
+        principal_type: &str,
+        principal_id: &str,
+        scope: Option<Value>,
+    ) {
+        store
+            .set_principal_grants(
+                company_id,
+                principal_type,
+                principal_id,
+                &[(MANAGER_PERMISSION.to_owned(), scope)],
+                None,
+            )
+            .await
+            .expect("grant");
+    }
+
+    #[tokio::test]
+    async fn ai_guard_manager_authority() {
+        let (_router, state) = local_router().await;
+        let store = &state.store;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let scoped = json!({ "connectionId": "x" });
+        // (role, grant, instance admin) -> manager
+        let cases: [(&str, Option<Option<Value>>, bool, bool); 9] = [
+            ("operator", None, false, false),
+            ("operator", Some(None), false, true),
+            ("operator", Some(Some(json!({}))), false, true),
+            ("operator", Some(Some(scoped.clone())), false, false),
+            ("admin", None, false, true),
+            ("admin", Some(Some(scoped)), false, false),
+            ("viewer", Some(None), false, false),
+            ("viewer", None, true, false),
+            ("operator", None, true, true),
+        ];
+        for (n, (role, scope, instance_admin, expected)) in cases.into_iter().enumerate() {
+            let user = store
+                .create_user("U", &format!("u{n}@example.com"), None)
+                .await
+                .expect("user");
+            let user_id = user.id.to_string();
+            seed_member(&state, company.id, &user_id, role).await;
+            if let Some(scope) = scope {
+                grant(store, company.id, "user", &user_id, scope).await;
+            }
+            let mut actor = session_board(user.id, company.id);
+            if let Actor::Board {
+                instance_admin: flag,
+                ..
+            } = &mut actor
+            {
+                *flag = instance_admin;
+            }
+            let principal = ai_guard(store, &actor, company.id, false)
+                .await
+                .expect("member read");
+            assert_eq!(principal.manager, expected, "case {n} ({role})");
+        }
+    }
+
+    /// Losing membership, being paused, or running at low trust
+    /// each close the agent path; agents never get `canSetDefault`.
+    #[tokio::test]
+    async fn ai_agent_authority_is_revocable() {
+        let (_router, state) = local_router().await;
+        let store = &state.store;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let owner = store
+            .create_user("Omar", "omar@example.com", None)
+            .await
+            .expect("owner");
+        let owner_id = owner.id.to_string();
+        seed_member(&state, company.id, &owner_id, "owner").await;
+        seed_ai_connection(&state, company.id, "user", Some(&owner_id), "active").await;
+        let agent = store
+            .create_agent(
+                company.id,
+                "Worker",
+                paperclip_domain::AgentRole::Engineer,
+                &paperclip_domain::AdapterType::new("process").expect("adapter"),
+                &json!({}),
+                Some("user-1"),
+                false,
+            )
+            .await
+            .expect("agent");
+        let agent_id = agent.id.to_string();
+        sqlx::query(
+            "INSERT INTO company_memberships \
+             (id, company_id, principal_type, principal_id, status, membership_role, created_at, updated_at) \
+             VALUES (?, ?, 'agent', ?, 'active', 'member', ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(company.id.to_string())
+        .bind(&agent_id)
+        .bind(AT)
+        .bind(AT)
+        .execute(store.pool())
+        .await
+        .expect("agent membership");
+        grant(store, company.id, "agent", &agent_id, None).await;
+        let actor = || Actor::Agent {
+            agent_id: agent.id,
+            company_id: company.id,
+            responsible_user_id: owner_id.clone(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let response = list_ai_connections(
+            State(state.clone()),
+            actor(),
+            Path(company.id.to_string()),
+            Query(HashMap::new()),
+        )
+        .await
+        .expect("agent list");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["currentUserId"], json!(owner_id));
+        assert_eq!(body["connections"].as_array().map(Vec::len), Some(1));
+        assert!(body["connections"][0].get("canSetDefault").is_none());
+
+        const AGENT: &str = "UPDATE agents SET status = ?, permissions = ? WHERE id = ?";
+        const MEMBER: &str = "UPDATE company_memberships SET status = ? WHERE principal_id = ?";
+        let low = json!({ "trustPreset": "low_trust_review" }).to_string();
+        for (status, permissions, expected) in [
+            ("paused", "{}", "Agent is not active"),
+            (
+                "idle",
+                low.as_str(),
+                "low_trust_review agents cannot use company-wide or privileged connections:read APIs by default.",
+            ),
+        ] {
+            sqlx::query(AGENT)
+                .bind(status)
+                .bind(permissions)
+                .bind(&agent_id)
+                .execute(store.pool())
+                .await
+                .expect("agent update");
+            let err = ai_guard(store, &actor(), company.id, false)
+                .await
+                .expect_err("agent refused");
+            assert_forbidden(&err, expected);
+        }
+        sqlx::query(AGENT)
+            .bind("idle")
+            .bind("{}")
+            .bind(&agent_id)
+            .execute(store.pool())
+            .await
+            .expect("agent restore");
+        ai_guard(store, &actor(), company.id, false)
+            .await
+            .expect("restored agent reads");
+        for principal in [&agent_id, &owner_id] {
+            for (status, allowed) in [("suspended", false), ("active", true)] {
+                sqlx::query(MEMBER)
+                    .bind(status)
+                    .bind(principal)
+                    .execute(store.pool())
+                    .await
+                    .expect("membership update");
+                let outcome = ai_guard(store, &actor(), company.id, false).await;
+                assert_eq!(outcome.is_ok(), allowed, "{principal} {status}");
+            }
+        }
     }
 
     /// A shared account limited to named people must stay hidden
