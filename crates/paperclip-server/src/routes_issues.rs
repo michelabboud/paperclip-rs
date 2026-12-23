@@ -23,7 +23,10 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
-use crate::services::authorization::{issue_readable, read_scope, require_readable_issue};
+use crate::services::authorization::{
+    issue_readable, read_scope, redact_issue_references, require_readable_issue,
+    retain_readable_issues,
+};
 
 type HandlerResult = Result<Response, ApiError>;
 
@@ -165,9 +168,21 @@ fn json_response(status: StatusCode, value: Value) -> Response {
     (status, Json(value)).into_response()
 }
 
-fn issue_response(status: StatusCode, issue: &Issue) -> HandlerResult {
-    let value = serde_json::to_value(issue)
+async fn issue_response(
+    state: &AppState,
+    actor: &Actor,
+    status: StatusCode,
+    issue: &Issue,
+) -> HandlerResult {
+    let mut value = serde_json::to_value(issue)
         .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
+    redact_issue_references(
+        &state.store,
+        actor,
+        issue.company_id,
+        std::slice::from_mut(&mut value),
+    )
+    .await?;
     Ok(json_response(status, value))
 }
 
@@ -405,6 +420,7 @@ async fn list_issues(
                 .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?,
         );
     }
+    redact_issue_references(&state.store, &actor, cid, &mut values).await?;
     Ok(json_response(StatusCode::OK, Value::Array(values)))
 }
 
@@ -633,7 +649,7 @@ async fn create_issue(
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let issue = create_issue_inner(&state, &actor, cid, None, body).await?;
-    issue_response(StatusCode::CREATED, &issue)
+    issue_response(&state, &actor, StatusCode::CREATED, &issue)
 }
 
 async fn get_issue(
@@ -642,7 +658,7 @@ async fn get_issue(
     Path(reference): Path<String>,
 ) -> HandlerResult {
     let issue = load_issue_by_ref(&state, &actor, &reference).await?;
-    issue_response(StatusCode::OK, &issue)
+    issue_response(&state, &actor, StatusCode::OK, &issue)
 }
 
 async fn patch_issue(
@@ -799,7 +815,7 @@ async fn patch_issue(
         }
         return Ok(json_response(StatusCode::OK, value));
     }
-    issue_response(StatusCode::OK, &updated)
+    issue_response(&state, &actor, StatusCode::OK, &updated)
 }
 
 async fn put_issue_title(
@@ -836,7 +852,7 @@ async fn put_issue_title(
         &updated.title,
     )
     .await?;
-    issue_response(StatusCode::OK, &updated)
+    issue_response(&state, &actor, StatusCode::OK, &updated)
 }
 
 async fn delete_issue(
@@ -868,7 +884,7 @@ async fn create_child_issue(
     let id = path_uuid(&id)?;
     let parent = load_issue(&state, &actor, id).await?;
     let issue = create_issue_inner(&state, &actor, parent.company_id, Some(id), body).await?;
-    issue_response(StatusCode::CREATED, &issue)
+    issue_response(&state, &actor, StatusCode::CREATED, &issue)
 }
 
 // -- checkout / release ------------------------------------------------------
@@ -963,7 +979,7 @@ async fn checkout_issue(
                 return Err(ApiError::from(err));
             }
         }
-        return issue_response(StatusCode::CREATED, &checked_out);
+        return issue_response(&state, &actor, StatusCode::CREATED, &checked_out);
     }
     let run_id = match &body.run_id {
         Some(raw) if !raw.trim().is_empty() => {
@@ -975,7 +991,7 @@ async fn checkout_issue(
     let checkout = state.store.checkout_issue(id, agent_id, run_id).await;
     let checked_out =
         ApiError::with_tree_access(&state, &actor, issue.company_id, checkout).await?;
-    issue_response(StatusCode::CREATED, &checked_out)
+    issue_response(&state, &actor, StatusCode::CREATED, &checked_out)
 }
 
 async fn release_issue(
@@ -1004,7 +1020,7 @@ async fn release_issue(
         .await
         .map_err(ApiError::from)?;
     let updated = state.store.get_issue(id).await.map_err(ApiError::from)?;
-    issue_response(StatusCode::OK, &updated)
+    issue_response(&state, &actor, StatusCode::OK, &updated)
 }
 
 // -- comments ----------------------------------------------------------------
@@ -1245,8 +1261,9 @@ async fn create_comment(
     let _body_run_id = parse_opt_uuid(&body.run_id, "runId")?;
     // Run-identity D11 board conversation arm: on a
     // conversation issue a board caller must be the
-    // conversation owner; mismatch is an explicit 403
-    // before every other gate (TS create branch).
+    // conversation owner. Someone else's chat was already
+    // concealed by `load_issue` (W2-17 D74); this refuses
+    // chats that name no person.
     if matches!(actor, Actor::Board { .. }) && issue.conversation_agent_id.is_some() {
         let owner = issue.conversation_user_id.as_deref().map(str::trim);
         if owner != Some(board_user_id(&actor).as_str()) {
@@ -1443,7 +1460,7 @@ async fn force_release_issue(
         .get_issue(issue.id)
         .await
         .map_err(ApiError::from)?;
-    issue_response(StatusCode::OK, &updated)
+    issue_response(&state, &actor, StatusCode::OK, &updated)
 }
 
 async fn delete_comment(
@@ -2791,9 +2808,7 @@ async fn dashboard(
 //
 // Contract `docs/plans/2026-12-09-phase13-contract.md` T3 (waves
 // A+B here; verdicts live in `routes_mcp4`). Recorded divergences
-// (all loud, never silent): identity filter = same-company rows
-// only (`omitted*=0`, upstream `decideIssueAccess` has no Rust
-// substrate); dependency readiness ported MINUS the
+// (all loud, never silent): dependency readiness ported MINUS the
 // workspace-finalize barrier (`pendingFinalize` always `[]`);
 // conversation branch of recent-comments always false (no
 // conversation columns); wake events mapped from the store
@@ -2872,6 +2887,7 @@ fn p13_blocker_diagnosis(
     issue: &Value,
     blockers: &[Value],
     readiness: Option<&Value>,
+    omitted: usize,
     truncated: bool,
     max_blockers: usize,
 ) -> Option<String> {
@@ -2879,6 +2895,11 @@ fn p13_blocker_diagnosis(
     if truncated {
         return Some(format!(
             "Blocker diagnostics for {label} are truncated at {max_blockers} blockers, so readiness is not reported."
+        ));
+    }
+    if omitted > 0 {
+        return Some(format!(
+            "One or more blockers for {label} are outside this actor's authorization boundary, so this diagnosis only covers visible blockers."
         ));
     }
     if blockers.is_empty() {
@@ -2928,13 +2949,13 @@ fn p13_blocker_diagnosis(
 }
 
 /// Full blocker-diagnostics response (upstream
-/// `buildIssueBlockerDiagnosticsResponse`): readiness is null
-/// unless the visible set is complete; the omitted count is null
-/// when truncated. Visible set = same-company rows (identity
-/// filter divergence), so omitted is 0 when not truncated.
+/// `buildIssueBlockerDiagnosticsResponse`) over the blockers this
+/// caller may read. `omitted` counts the others: readiness is null
+/// unless every blocker is visible, and the count when truncated.
 fn p13_blocker_response(
     issue: &Value,
     rows: &[Value],
+    omitted: usize,
     truncated: bool,
     max_blockers: usize,
 ) -> Value {
@@ -2974,7 +2995,7 @@ fn p13_blocker_response(
             "flags": flags,
         }));
     }
-    let readiness = if truncated {
+    let readiness = if truncated || omitted > 0 {
         Value::Null
     } else {
         json!({
@@ -2984,15 +3005,25 @@ fn p13_blocker_response(
             "pendingFinalizeBlockerCount": 0,
         })
     };
-    let omitted: Value = if truncated { Value::Null } else { json!(0) };
-    let diagnosis =
-        p13_blocker_diagnosis(issue, &blockers, Some(&readiness), truncated, max_blockers);
+    let reported: Value = if truncated {
+        Value::Null
+    } else {
+        json!(omitted)
+    };
+    let diagnosis = p13_blocker_diagnosis(
+        issue,
+        &blockers,
+        Some(&readiness),
+        omitted,
+        truncated,
+        max_blockers,
+    );
     json!({
         "issue": issue.clone(),
         "diagnosis": diagnosis,
         "readiness": readiness,
         "blockers": blockers,
-        "omittedUnauthorizedBlockerCount": omitted,
+        "omittedUnauthorizedBlockerCount": reported,
         "truncated": truncated,
         "caps": { "maxBlockers": max_blockers },
     })
@@ -3002,6 +3033,7 @@ fn p13_blocker_response(
 /// upstream builder (per-node cap for subtree rows).
 async fn p13_blocker_response_for(
     state: &AppState,
+    actor: &Actor,
     company_id: Uuid,
     summary: &Value,
     issue_id: Uuid,
@@ -3021,9 +3053,12 @@ async fn p13_blocker_response_for(
     let shown_total = rows.len() as i64 + omitted;
     let truncated = shown_total > max_blockers as i64;
     let shown: Vec<Value> = rows.into_iter().take(max_blockers).collect();
+    let shown_count = shown.len();
+    let visible = retain_readable_issues(&state.store, actor, company_id, "id", shown).await?;
     Ok(p13_blocker_response(
         summary,
-        &shown,
+        &visible,
+        shown_count - visible.len(),
         truncated,
         max_blockers,
     ))
@@ -3224,6 +3259,15 @@ fn p13_wake_diagnosis(
             "No wake rows are visible for {label} in the bounded window, and blocker diagnostics are truncated, so no wake cause is inferred."
         ));
     }
+    if blocker_response
+        .get("omittedUnauthorizedBlockerCount")
+        .and_then(Value::as_u64)
+        .is_some_and(|count| count > 0)
+    {
+        return Some(format!(
+            "No wake rows are visible for {label} in the bounded window, and one or more blockers are outside this actor's authorization boundary."
+        ));
+    }
     let blockers = blocker_response
         .get("blockers")
         .and_then(Value::as_array)
@@ -3356,6 +3400,7 @@ async fn blocker_diagnostics(
     let summary = p13_issue_summary(&issue);
     let response = p13_blocker_response_for(
         &state,
+        &actor,
         issue.company_id,
         &summary,
         issue.id,
@@ -3374,6 +3419,7 @@ async fn wake_diagnostics(
     let summary = p13_issue_summary(&issue);
     let blockers = p13_blocker_response_for(
         &state,
+        &actor,
         issue.company_id,
         &summary,
         issue.id,
@@ -3417,6 +3463,10 @@ async fn subtree_diagnostics(
         .cloned()
         .unwrap_or_default();
     let truncated_nodes = raw.get("truncated").and_then(Value::as_bool) == Some(true);
+    let node_total = node_rows.len();
+    let node_rows =
+        retain_readable_issues(&state.store, &actor, issue.company_id, "id", node_rows).await?;
+    let omitted_nodes = node_total - node_rows.len();
     let include_internal = p13_include_internal_ids(&actor);
     let visible_ids: std::collections::BTreeSet<String> = node_rows
         .iter()
@@ -3443,6 +3493,7 @@ async fn subtree_diagnostics(
         let summary = p13_issue_summary(&node_issue);
         let blocker_response = p13_blocker_response_for(
             &state,
+            &actor,
             issue.company_id,
             &summary,
             node_id,
@@ -3566,6 +3617,11 @@ async fn subtree_diagnostics(
             "Subtree diagnostics for {} are bounded to depth {P13_SUBTREE_MAX_DEPTH} and {P13_SUBTREE_MAX_NODES} nodes, so the diagnosis only covers returned visible nodes.",
             p13_label(&root_summary)
         ))
+    } else if omitted_nodes > 0 {
+        Some(format!(
+            "One or more subtree nodes under {} are outside this actor's authorization boundary, so this diagnosis only covers visible nodes.",
+            p13_label(&root_summary)
+        ))
     } else {
         nodes
             .iter()
@@ -3601,7 +3657,7 @@ async fn subtree_diagnostics(
             "nodes": nodes,
             "edges": edges,
             "nodeCount": node_rows.len(),
-            "omittedUnauthorizedNodeCount": 0,
+            "omittedUnauthorizedNodeCount": if truncated_nodes { Value::Null } else { json!(omitted_nodes) },
             "truncated": truncated,
             "truncatedSections": truncated_sections,
             "caps": {

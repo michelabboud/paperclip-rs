@@ -28,7 +28,9 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
-use crate::services::authorization::{read_scope, require_readable_project};
+use crate::services::authorization::{
+    read_scope, redact_issue_references, require_readable_project,
+};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -1282,8 +1284,12 @@ async fn agent_inbox_lite(State(state): State<AppState>, actor: Actor) -> JsonRe
         .store
         .list_readable_issues(company_id, &scope, None, Some(agent_id))
         .await?;
-    let first: Vec<_> = issues.into_iter().take(50).collect();
-    ok(to_json(&first)?)
+    let mut first = Vec::new();
+    for issue in issues.iter().take(50) {
+        first.push(to_json(issue)?);
+    }
+    redact_issue_references(&state.store, &actor, company_id, &mut first).await?;
+    ok(Value::Array(first))
 }
 
 async fn patch_agent(

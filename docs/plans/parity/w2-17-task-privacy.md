@@ -86,6 +86,15 @@ does not grant its project.
   the agent's own rights. People here are UUID users, and key checks
   already treat such a label as naming nobody; reading it as a person
   without membership would hide every task from older keys.
+- D74 Someone else's personal chat answers as a missing task on every
+  direct route, for administrators too. TS says so for reads but
+  refuses a message with "Only the conversation owner can send
+  messages", which confirms the chat exists.
+- D75 References inside readable answers: a hidden parent or project is
+  blank; hidden blockers, ancestors and related work are left out. TS
+  shows a locked stub with the identifier. Diagnostics report how many
+  were left out, as in TS. A workspace shows only when its project and
+  every task using it are readable.
 - D67 The rule lives once, in `crates/paperclip-db/src/
   resource_visibility.rs`, as a SQL condition with bound values. It is
   used by single reads, batches and lists, always before `LIMIT` and

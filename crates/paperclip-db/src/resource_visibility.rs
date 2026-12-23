@@ -355,6 +355,35 @@ impl Store {
         readable_issue_ids_on(&mut conn, company_id, scope, ids).await
     }
 
+    /// The subset of `ids` in this company that `scope` may read.
+    pub async fn readable_project_ids(
+        &self,
+        company_id: Uuid,
+        scope: &ReadScope,
+        ids: &BTreeSet<Uuid>,
+    ) -> StoreResult<BTreeSet<Uuid>> {
+        let condition = project_read_condition("p", scope);
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let mut readable = BTreeSet::new();
+        for chunk in ids.chunks(ID_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT p.id FROM projects p WHERE p.company_id = ? \
+                 AND p.id IN ({placeholders}) AND {}",
+                condition.sql
+            );
+            let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                .bind(company_id.to_string());
+            for value in chunk.iter().chain(&condition.binds) {
+                query = query.bind(value.clone());
+            }
+            for id in query.fetch_all(&self.pool).await? {
+                readable.insert(parse_uuid("id", &id)?);
+            }
+        }
+        Ok(readable)
+    }
+
     /// Whether `scope` may read this project of this company.
     pub async fn project_readable(
         &self,
@@ -362,15 +391,34 @@ impl Store {
         scope: &ReadScope,
         project_id: Uuid,
     ) -> StoreResult<bool> {
-        let condition = project_read_condition("p", scope);
+        let ids = BTreeSet::from([project_id]);
+        let readable = self.readable_project_ids(company_id, scope, &ids).await?;
+        Ok(readable.contains(&project_id))
+    }
+
+    /// Whether `scope` may see an execution workspace. Its files and
+    /// paths come from its project and every task that uses it, so all
+    /// of them must be readable (TS `executionWorkspaceReadSqlCondition`).
+    pub async fn execution_workspace_readable(
+        &self,
+        company_id: Uuid,
+        scope: &ReadScope,
+        workspace_id: Uuid,
+    ) -> StoreResult<bool> {
+        let project = project_read_condition("p", scope);
+        let issue = issue_read_condition("i", scope);
         let sql = format!(
-            "SELECT p.id FROM projects p WHERE p.company_id = ? AND p.id = ? AND {}",
-            condition.sql
+            "SELECT w.id FROM execution_workspaces w WHERE w.id = ? AND w.company_id = ? \
+             AND (w.project_id IS NULL OR EXISTS (SELECT 1 FROM projects p \
+               WHERE p.id = w.project_id AND p.company_id = w.company_id AND {})) \
+             AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.company_id = w.company_id \
+               AND (i.execution_workspace_id = w.id OR i.id = w.source_issue_id) AND NOT {})",
+            project.sql, issue.sql
         );
         let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
-            .bind(company_id.to_string())
-            .bind(project_id.to_string());
-        for value in condition.binds {
+            .bind(workspace_id.to_string())
+            .bind(company_id.to_string());
+        for value in project.binds.into_iter().chain(issue.binds) {
             query = query.bind(value);
         }
         Ok(query.fetch_optional(&self.pool).await?.is_some())

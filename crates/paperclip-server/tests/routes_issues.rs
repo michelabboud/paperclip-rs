@@ -2585,7 +2585,7 @@ async fn comment_spoof_422_with_audit_and_board_ignored() {
 }
 
 #[tokio::test]
-async fn comment_create_board_conversation_owner_equality_403() {
+async fn comment_create_on_anothers_conversation_is_concealed() {
     let (state, store) = setup().await;
     let company = store.create_company("PAP", "PAP").await.expect("company");
     let owner = seed_member(&store, company.id, "conv-owner@example.com").await;
@@ -2596,7 +2596,7 @@ async fn comment_create_board_conversation_owner_equality_403() {
     session_token(&store, owner, "session-owner").await;
     session_token(&store, other, "session-other").await;
 
-    // Non-owner board: explicit 403 before the read gate.
+    // Non-owner board: the chat answers as a missing task (W2-17 D74).
     let (status, body) = send_session_json(
         router(state.clone()),
         "POST",
@@ -2605,11 +2605,8 @@ async fn comment_create_board_conversation_owner_equality_403() {
         json!({ "body": "intruder" }),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(
-        body["error"],
-        "Only the conversation owner can send messages or start a new session"
-    );
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "resource not found");
 
     // Owner board posts.
     let (status, body) = send_session_json(

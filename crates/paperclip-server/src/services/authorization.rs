@@ -1018,6 +1018,66 @@ pub async fn require_readable_project(
     Ok(project)
 }
 
+/// The rows whose task (named by `key`) this caller may read, for
+/// references inside an answer: hidden ones are left out unnamed.
+pub async fn retain_readable_issues(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+    key: &str,
+    rows: Vec<Value>,
+) -> Result<Vec<Value>, ApiError> {
+    let Some(scope) = read_scope(actor) else {
+        return Ok(Vec::new());
+    };
+    let id = |row: &Value| -> Option<Uuid> { Uuid::parse_str(row.get(key)?.as_str()?).ok() };
+    let readable = store
+        .readable_issue_ids(company_id, &scope, &rows.iter().filter_map(id).collect())
+        .await
+        .map_err(ApiError::from)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| id(row).is_some_and(|id| readable.contains(&id)))
+        .collect())
+}
+
+/// Blank the parent and project of readable tasks where the caller may
+/// not read those (a task never grants what it hangs under).
+pub async fn redact_issue_references(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+    issues: &mut [Value],
+) -> Result<(), ApiError> {
+    let ids = |issues: &[Value], key: &str| -> BTreeSet<Uuid> {
+        issues
+            .iter()
+            .filter_map(|issue| Uuid::parse_str(issue.get(key)?.as_str()?).ok())
+            .collect()
+    };
+    let scope =
+        read_scope(actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    let parents = store
+        .readable_issue_ids(company_id, &scope, &ids(issues, "parentId"))
+        .await
+        .map_err(ApiError::from)?;
+    let projects = store
+        .readable_project_ids(company_id, &scope, &ids(issues, "projectId"))
+        .await
+        .map_err(ApiError::from)?;
+    for issue in issues {
+        for (key, readable) in [("parentId", &parents), ("projectId", &projects)] {
+            if let Some(value) = issue.get_mut(key)
+                && let Some(id) = value.as_str().and_then(|raw| Uuid::parse_str(raw).ok())
+                && !readable.contains(&id)
+            {
+                *value = Value::Null;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Who a new task is recorded as made by, from the same credentials
 /// (TS `createIssue`). An agent's person is responsible, not creator.
 pub fn issue_creator(actor: &Actor) -> IssueCreator {

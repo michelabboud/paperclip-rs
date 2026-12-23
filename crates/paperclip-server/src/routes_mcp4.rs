@@ -2825,11 +2825,24 @@ async fn get_related_work(
     Path(id): Path<String>,
 ) -> JsonResult {
     let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
-    let summary = state
+    let mut summary = state
         .store
         .list_issue_reference_summary(issue.company_id, issue.id)
         .await
         .map_err(ApiError::from)?;
+    // Hidden tasks are left out entirely: a label can be a title.
+    for direction in ["outbound", "inbound"] {
+        let rows = summary[direction].as_array().cloned().unwrap_or_default();
+        let rows = crate::services::authorization::retain_readable_issues(
+            &state.store,
+            &actor,
+            issue.company_id,
+            "issueId",
+            rows,
+        )
+        .await?;
+        summary[direction] = Value::Array(rows);
+    }
     ok(summary)
 }
 

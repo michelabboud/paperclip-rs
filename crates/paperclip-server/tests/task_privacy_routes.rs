@@ -327,7 +327,87 @@ async fn work_is_not_placed_where_its_author_cannot_look() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{child}");
-    assert_eq!(child["visibility"], "private");
+    // It is as private as its parent.
+    let path = format!("/api/issues/{}", child["id"].as_str().unwrap());
+    for (key, status) in [(OWNER, StatusCode::OK), (STRANGER, StatusCode::NOT_FOUND)] {
+        assert_eq!(w.send("GET", &path, key, None).await.0, status, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn readable_answers_do_not_name_hidden_work() {
+    let w = World::new().await;
+    let vault = w.private_project().await;
+    let secret = w.private_task().await;
+    // The owner's task under a private parent, in a private project,
+    // blocked by private work; the stranger holds a grant on it alone.
+    let shared = w.task("Shared", Some(vault)).await;
+    w.run("UPDATE issues SET title = 'CANARY' WHERE id = ?", secret)
+        .await;
+    for sql in [
+        "UPDATE issues SET parent_id = ? WHERE title = 'Shared'",
+        "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, type, created_at, updated_at) \
+         SELECT 'edge', i.company_id, ?, i.id, 'blocks', i.created_at, i.updated_at \
+         FROM issues i WHERE i.title = 'Shared'",
+        "INSERT INTO issue_reference_mentions (id, company_id, source_issue_id, target_issue_id, source_kind, source_record_id, created_at) \
+         SELECT 'mention', i.company_id, i.id, ?, 'title', i.id, i.created_at \
+         FROM issues i WHERE i.title = 'Shared'",
+    ] {
+        w.run(sql, secret).await;
+    }
+    sqlx::query(
+        "INSERT INTO issue_access_grants (id, issue_id, subject_type, subject_id, source, created_at) \
+         SELECT 'grant', ?, 'user', id, 'explicit', created_at FROM \"user\" WHERE name = ?",
+    )
+    .bind(shared.to_string())
+    .bind(STRANGER)
+    .execute(w.store.pool())
+    .await
+    .unwrap();
+
+    let task = format!("/api/issues/{shared}");
+    let read = async |key: &'static str, tail: &str| -> Value {
+        let (status, body) = w.send("GET", &format!("{task}{tail}"), key, None).await;
+        assert_eq!(status, StatusCode::OK, "{key} {tail} {body}");
+        body
+    };
+    for tail in [
+        "",
+        "/heartbeat-context",
+        "/related-work",
+        "/diagnostics/blockers",
+        "/diagnostics/subtree",
+        "/diagnostics/wakes",
+    ] {
+        let text = read(STRANGER, tail).await.to_string();
+        assert!(!text.contains("CANARY"), "{tail} {text}");
+        assert!(!text.contains(&secret.to_string()), "{tail} {text}");
+        assert!(!text.contains(&vault.to_string()), "{tail} {text}");
+        assert!(!text.contains("Vault"), "{tail} {text}");
+    }
+    let tasks = format!("/api/companies/{}/issues", w.company);
+    let (_, listed) = w.send("GET", &tasks, STRANGER, None).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert!(
+        !listed.to_string().contains(&secret.to_string()),
+        "{listed}"
+    );
+    // Something is said to be missing, so nobody trusts the rest as whole.
+    let blockers = read(STRANGER, "/diagnostics/blockers").await;
+    assert_eq!(blockers["omittedUnauthorizedBlockerCount"], 1);
+    assert_eq!(blockers["readiness"], Value::Null);
+    assert_eq!(blockers["blockers"], json!([]));
+
+    // The owner sees the parent and blocker, but is no project member.
+    let own = read(OWNER, "").await;
+    assert_eq!(own["parentId"], secret.to_string());
+    assert!(own["projectId"].is_null(), "{own}");
+    let context = read(OWNER, "/heartbeat-context").await;
+    assert_eq!(context["ancestors"][0]["title"], "CANARY");
+    assert_eq!(context["issue"]["blockedBy"][0]["title"], "CANARY");
+    assert_eq!(context["project"], Value::Null);
+    let related = read(OWNER, "/related-work").await;
+    assert_eq!(related["outbound"][0]["issueId"], secret.to_string());
 }
 
 #[tokio::test]

@@ -31,6 +31,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::services::authorization::{read_scope, redact_issue_references, retain_readable_issues};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -109,6 +110,10 @@ async fn get_heartbeat_context(
         .list_issue_ancestors(issue.id)
         .await
         .map_err(ApiError::from)?;
+    let visible = async |rows: Vec<Value>| {
+        retain_readable_issues(&state.store, &actor, issue.company_id, "id", rows).await
+    };
+    let ancestors = visible(ancestors).await?;
     let comment_cursor = state
         .store
         .get_comment_cursor(issue.id)
@@ -119,14 +124,9 @@ async fn get_heartbeat_context(
         .get_issue_relation_summaries(issue.id)
         .await
         .map_err(ApiError::from)?;
-    let blocked_by = relations
-        .get("blockedBy")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    let blocks = relations
-        .get("blocks")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let edges = |key: &str| relations[key].as_array().cloned().unwrap_or_default();
+    let blocked_by = Value::Array(visible(edges("blockedBy")).await?);
+    let blocks = Value::Array(visible(edges("blocks")).await?);
 
     // Wake comment: single-comment op + issue-match guard; a
     // mismatched (or malformed) id is omitted, never leaked.
@@ -171,18 +171,34 @@ async fn get_heartbeat_context(
         continuation_summary
     };
 
-    let current_execution_workspace = state
+    let mut subset = [issue_subset(&issue, blocked_by, blocks)];
+    redact_issue_references(&state.store, &actor, issue.company_id, &mut subset).await?;
+    let [subset] = subset;
+    // A task does not open its project: without that, neither the
+    // project nor the workspace it runs in is described.
+    let project_hidden = issue.project_id.is_some() && subset["projectId"].is_null();
+    let current_execution_workspace = match state
         .store
         .get_execution_workspace_for_issue(issue.id)
         .await
         .map_err(ApiError::from)?
-        .unwrap_or(Value::Null);
-
-    let project = resolve_project(&state, &issue).await?;
+    {
+        Some(workspace)
+            if workspace_readable(&state, &actor, issue.company_id, &workspace).await? =>
+        {
+            workspace
+        }
+        _ => Value::Null,
+    };
+    let project = if project_hidden {
+        Value::Null
+    } else {
+        resolve_project(&state, &issue).await?
+    };
     let goal = resolve_goal(&state, &issue).await?;
 
     ok(json!({
-        "issue": issue_subset(&issue, blocked_by, blocks),
+        "issue": subset,
         "ancestors": ancestors,
         "project": project,
         "goal": goal,
@@ -352,8 +368,32 @@ async fn get_execution_workspace(
         .and_then(Value::as_str)
         .and_then(|text| Uuid::parse_str(text).ok())
         .ok_or_else(ApiError::resource_not_found)?;
+    if !actor.can_access_company(company_id)
+        || !workspace_readable(&state, &actor, company_id, &workspace).await?
+    {
+        return Err(ApiError::resource_not_found());
+    }
     actor.require_company(company_id)?;
     ok(workspace)
+}
+
+async fn workspace_readable(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    workspace: &Value,
+) -> Result<bool, ApiError> {
+    let id = workspace["id"]
+        .as_str()
+        .and_then(|raw| Uuid::parse_str(raw).ok());
+    let (Some(scope), Some(id)) = (read_scope(actor), id) else {
+        return Ok(false);
+    };
+    state
+        .store
+        .execution_workspace_readable(company_id, &scope, id)
+        .await
+        .map_err(ApiError::from)
 }
 
 // -- tests -------------------------------------------------------------------
