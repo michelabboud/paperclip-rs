@@ -1217,9 +1217,16 @@ fn a_change_of_privacy_locks_nobody_out() {
             &[&hidden.to_string()],
         )
         .await;
-        w.set_private(above, true, "eve").await.expect("private");
-        assert!(!w.reads(&user("eve"), hidden).await);
-        assert!(w.reads(&user("bob"), hidden).await);
+        // Asking for what is already so changes nothing.
+        w.set_private(above, false, "eve").await.expect("open");
+        w.set_private(hidden, true, "bob").await.expect("private");
+        for private in [true, false, true] {
+            w.set_private(above, private, "eve").await.expect("change");
+            assert!(w.reads(&user("eve"), above).await);
+            assert_eq!(w.reads(&user("bob"), above).await, !private);
+            assert!(!w.reads(&user("eve"), hidden).await);
+            assert!(w.reads(&user("bob"), hidden).await);
+        }
 
         // Whoever read a task through the one above keeps it when that
         // one is opened, and nobody else gets it.
@@ -1288,6 +1295,109 @@ fn an_open_task_takes_no_grants() {
                 .await;
             let (grant, _) = granted.expect("grant");
             assert_eq!(grant.subject.agent_visibility.as_deref(), shown);
+        }
+    });
+}
+
+#[test]
+fn a_project_is_not_closed_over_private_tasks_its_members_cannot_open() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let eve = IssueCreator {
+            user_id: Some("eve".to_owned()),
+            ..IssueCreator::default()
+        };
+        let project = w.project("open").await;
+        let carls = w.issue(None, Some(project)).await;
+        w.run(
+            "UPDATE issues SET responsible_user_id = 'carl' WHERE id = ?",
+            &[&carls.to_string()],
+        )
+        .await;
+        let hidden = w.issue(Some(carls), Some(project)).await;
+        w.run(
+            "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id, \
+             responsible_user_id = 'bob' WHERE id = ?",
+            &[&hidden.to_string()],
+        )
+        .await;
+        let close = || w.store.set_project_privacy(w.company, project, true, &eve);
+        let refused = close().await.unwrap_err().to_string();
+        assert!(refused.contains("members can open: 1."), "{refused}");
+        assert!(!refused.contains(&hidden.to_string()));
+        // Nothing was changed on the way.
+        assert!(w.reads(&user("dan"), carls).await);
+        let members = w.store.project_access(w.company, project).await;
+        assert!(members.expect("members").is_empty());
+
+        w.grant(hidden, "user", "eve").await;
+        close().await.expect("private");
+        // Whoever owns the task above it still may not open it.
+        for (person, reads) in [
+            ("eve", true),
+            ("bob", true),
+            ("carl", false),
+            ("dan", false),
+        ] {
+            assert_eq!(w.reads(&user(person), hidden).await, reads, "{person}");
+        }
+        assert!(w.reads(&user("carl"), carls).await);
+        assert!(!w.reads(&user("dan"), carls).await);
+    });
+}
+
+#[test]
+fn access_from_a_project_becomes_the_tasks_own_when_given() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let ann = IssueCreator {
+            user_id: Some("ann".to_owned()),
+            ..IssueCreator::default()
+        };
+        let project = w.project("open").await;
+        let task = w.issue(None, Some(project)).await;
+        let set = |private| {
+            w.store
+                .set_project_privacy(w.company, project, private, &ann)
+        };
+        set(true).await.expect("private");
+        let add = w
+            .store
+            .insert_project_access_member(w.company, project, "user", "cat");
+        add.await.expect("member");
+        set(false).await.expect("open");
+        let given = w
+            .store
+            .grant_issue_access(w.company, task, ("user", "cat"), &ann);
+        let (grant, created) = given.await.expect("grant");
+        assert_eq!((grant.source.as_str(), created), ("explicit", true));
+        let members = w.store.project_access(w.company, project).await;
+        let members = members.expect("members");
+        let cat = members.iter().find(|row| row.subject_id == "cat");
+        let cat = Uuid::parse_str(&cat.expect("cat").id).expect("id");
+        let removed = w
+            .store
+            .remove_project_access_member(w.company, project, cat);
+        assert!(removed.await.expect("removed"));
+        assert!(w.reads(&user("cat"), task).await);
+    });
+}
+
+#[test]
+fn a_task_closed_meanwhile_is_not_handed_over_unchecked() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        for (task, allowed) in [
+            (w.issue(None, None).await, true),
+            (w.private("ann").await, false),
+        ] {
+            let change = IssueUpdate {
+                assignee_user_id: Some(Some("bob".to_owned())),
+                assign_only_open: true,
+                ..IssueUpdate::default()
+            };
+            assert_eq!(w.store.update_issue(task, change).await.is_ok(), allowed);
+            assert_eq!(w.reads(&user("bob"), task).await, allowed);
         }
     });
 }

@@ -2335,3 +2335,57 @@ async fn a_private_task_is_handed_over_by_its_managers_only() {
     let (status, _) = w.send("GET", &other, STRANGER, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// Closing and opening something above a colleague's private task is no
+/// way to read it.
+#[tokio::test]
+async fn closing_work_above_a_private_task_does_not_open_it() {
+    let w = World::new().await;
+    let issues = format!("/api/companies/{}/issues", w.company);
+    let projects = format!("/api/companies/{}/projects", w.company);
+    let (status, project) = w
+        .send("POST", &projects, OWNER, Some(json!({ "name": "Plans" })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let above = json!({ "title": "Above" });
+    let (status, above) = w.send("POST", &issues, OWNER, Some(above)).await;
+    assert_eq!(status, StatusCode::CREATED, "{above}");
+    let mut hidden = Vec::new();
+    for body in [
+        json!({ "title": "Mine", "visibility": "private", "parentId": above["id"] }),
+        json!({ "title": "Mine", "visibility": "private", "projectId": project["id"] }),
+    ] {
+        let (status, made) = w.send("POST", &issues, STRANGER, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        hidden.push(format!("/api/issues/{}", made["id"].as_str().unwrap()));
+    }
+    let task = format!("/api/issues/{}", above["id"].as_str().unwrap());
+    let project = format!("/api/projects/{}", project["id"].as_str().unwrap());
+    for visibility in ["open", "private", "open", "private"] {
+        // A project is refused while a member could not open all of it.
+        let refused = if visibility == "private" {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::OK
+        };
+        for (path, expected) in [(&task, StatusCode::OK), (&project, refused)] {
+            let body = json!({ "visibility": visibility });
+            let (status, body) = w.send("PATCH", path, OWNER, Some(body)).await;
+            assert_eq!(status, expected, "{visibility} {body}");
+        }
+        for path in &hidden {
+            let (status, body) = w.send("GET", path, OWNER, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{visibility} {body}");
+            let (status, body) = w.send("GET", path, STRANGER, None).await;
+            assert_eq!(status, StatusCode::OK, "{visibility} {body}");
+        }
+        let (status, _) = w.send("GET", &task, OWNER, None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    // A refused change of the project changes nothing else either.
+    let body = json!({ "visibility": "private", "name": "Renamed" });
+    let (status, _) = w.send("PATCH", &project, OWNER, Some(body)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, body) = w.send("GET", &project, OWNER, None).await;
+    assert_eq!(body["name"], "Plans");
+}

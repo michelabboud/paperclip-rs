@@ -1970,6 +1970,10 @@ async fn patch_project(
     let status: Option<ProjectStatus> = opt_enum(&body, "status")?;
     let goal_id = present_uuid(&body, "goalId")?;
     let lead_agent_id = present_uuid(&body, "leadAgentId")?;
+    // First, since this is what can be refused.
+    if let Some(private) = private {
+        crate::routes_privacy::change_project_privacy(&state, &actor, &project, private).await?;
+    }
     let updated = state
         .store
         .update_project(
@@ -1981,12 +1985,6 @@ async fn patch_project(
             lead_agent_id,
         )
         .await?;
-    let updated = match private {
-        Some(private) => {
-            crate::routes_privacy::change_project_privacy(&state, &actor, &project, private).await?
-        }
-        None => updated,
-    };
     if let Some(policy) = &policy_value {
         state
             .store

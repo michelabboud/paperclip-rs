@@ -772,7 +772,8 @@ async fn patch_issue(
         || assignee_user_id
             .as_ref()
             .is_some_and(|id| *id != issue.assignee_user_id);
-    if reassigned && issue.visibility != "open" && matches!(actor, Actor::Board { .. }) {
+    let by_person = reassigned && matches!(actor, Actor::Board { .. });
+    if by_person && issue.visibility != "open" {
         crate::routes_privacy::require_issue_privacy_manager(&state, &actor, &issue).await?;
     }
     let has_other_fields = body.title.is_some()
@@ -793,6 +794,7 @@ async fn patch_issue(
                     assignee_agent_id,
                     assignee_user_id,
                     private,
+                    assign_only_open: by_person && private.is_none() && issue.visibility == "open",
                     by: crate::services::authorization::issue_creator(&actor),
                 },
             )

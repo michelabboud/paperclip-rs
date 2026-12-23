@@ -174,8 +174,8 @@ does not grant its project.
   has no user record, gets such a project too (TS has a real user there).
   Assigning a private task gives lasting access until it is revoked.
   Members of a private project are listed, added and removed as in TS.
-  Assignment grants are not filed as entries of their own; the assignment
-  is. A task cannot be moved to another project or parent yet (PATCH
+  Grants that come with an assignment or a change of privacy are not
+  filed in the feed; the task's access list shows them. A task cannot be moved to another project or parent yet (PATCH
   ignores both fields), so "move this task out" is advice for later.
 - D85 Different from TS: the access list of a task does not name a task
   above it that the reader may not open, only that access is inherited.
@@ -189,9 +189,12 @@ does not grant its project.
   and lets nobody in by accident. Opening a project gives its members the
   private tasks in it (source `project`), which leaving the project, or
   making it private again, takes back. Opening one task hands its readers
-  the private tasks directly below it. Whoever closes a task keeps it,
-  unless something below it was already hidden from them. In TS such tasks
-  can end up with no reader but an administrator. A person may give a
+  the private tasks directly below it. Whoever closes a task keeps it.
+  Work below it that was private already keeps exactly the readers it had:
+  it no longer inherits from what is closed above it. A project is not
+  closed (422, with a count) while it holds a private task that one of its
+  members could not open. In TS the readers of what is closed get such work
+  too, and an opened task can end up with no reader but an administrator. A person may give a
   private task to someone else only if they manage its access, also through
   a decision, since being assigned gives lasting access; TS lets any reader
   do it. An agent may still hand its task over. A tool session, and a run's

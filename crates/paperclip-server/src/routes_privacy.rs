@@ -177,7 +177,7 @@ pub(crate) async fn change_project_privacy(
     actor: &Actor,
     project: &Project,
     private: bool,
-) -> Result<Project, ApiError> {
+) -> Result<(), ApiError> {
     let (company_id, id) = (project.company_id, project.id);
     let by = issue_creator(actor);
     state
@@ -190,7 +190,7 @@ pub(crate) async fn change_project_privacy(
         let action = "project.visibility_changed";
         log_privacy_change(state, actor, company_id, action, ("project", id), &details).await?;
     }
-    Ok(updated)
+    Ok(())
 }
 
 async fn managed_issue(state: &AppState, actor: &Actor, raw: &str) -> Result<Issue, ApiError> {

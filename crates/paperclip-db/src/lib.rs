@@ -4071,7 +4071,7 @@ impl Store {
         .bind(name)
         .bind(lead_agent_id.map(|u| u.to_string()))
         .bind(owner)
-        .bind(if by.private { "private" } else { "open" })
+        .bind("open")
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *tx)
@@ -16149,6 +16149,9 @@ pub struct IssueUpdate {
     pub assignee_user_id: Option<Option<String>>,
     /// Make it private with everything below it, or open it.
     pub private: Option<bool>,
+    /// Refuse a new assignee if the task has become private meanwhile:
+    /// nobody checked whether the caller manages its access.
+    pub assign_only_open: bool,
     /// Who changes it.
     pub by: IssueCreator,
 }
@@ -16598,6 +16601,11 @@ impl Store {
         }
         let reassigned =
             assignee_agent != cur.assignee_agent_id || assignee_user != cur.assignee_user_id;
+        if reassigned && upd.assign_only_open && cur.visibility != "open" {
+            return Err(StoreError::Conflict(
+                "The task was made private meanwhile".to_owned(),
+            ));
+        }
         sqlx::query(
             "UPDATE issues SET title = ?, description = ?, priority = ?, assignee_agent_id = ?, \
              assignee_user_id = ?, updated_at = ? WHERE id = ?",
@@ -16613,7 +16621,8 @@ impl Store {
         .await?;
         if let Some(private) = upd.private {
             issue_privacy::set_issue_privacy_on(&mut tx, company_id, id, private, &upd.by).await?;
-        } else if reassigned {
+        }
+        if reassigned {
             issue_privacy::share_with_assignee_on(&mut tx, id, &upd.by).await?;
         }
         tx.commit().await?;
