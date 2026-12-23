@@ -133,9 +133,29 @@ async fn load_issue(state: &AppState, actor: &Actor, id: Uuid) -> Result<Issue, 
 }
 
 async fn load_approval(state: &AppState, actor: &Actor, id: Uuid) -> Result<Approval, ApiError> {
-    let approval = state.store.get_approval(id).await?;
-    actor.require_company(approval.company_id)?;
-    Ok(approval)
+    crate::services::authorization::require_readable_approval(&state.store, actor, id).await
+}
+
+/// The approvals linked to a task the caller reads: only those whose
+/// other tasks they may read as well.
+async fn readable_issue_approvals(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+) -> Result<Vec<Approval>, ApiError> {
+    let scope = crate::services::authorization::read_scope(actor)
+        .ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    let mut readable = Vec::new();
+    for approval in state.store.list_approvals_for_issue(issue.id).await? {
+        if state
+            .store
+            .approval_readable(issue.company_id, &scope, approval.id)
+            .await?
+        {
+            readable.push(approval);
+        }
+    }
+    Ok(readable)
 }
 
 /// Upstream-parity link gate (Phase 7 section 6.2): board, or an
@@ -199,7 +219,7 @@ async fn list_issue_approvals(
 ) -> JsonResult {
     let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
     ok(to_json(
-        &state.store.list_approvals_for_issue(issue.id).await?,
+        &readable_issue_approvals(&state, &actor, &issue).await?,
     )?)
 }
 
@@ -215,6 +235,7 @@ async fn link_issue_approval(
         return Err(ApiError::validation("request body must be a JSON object"));
     }
     let approval_id = required_uuid_field(&body, "approvalId")?;
+    load_approval(&state, &actor, approval_id).await?;
     let (created_by_agent, created_by_user) = authorship(&actor)?;
     // The store enforces the triple same-company rule (missing or
     // cross-company parents answer 404, no row written); re-linking
@@ -240,7 +261,7 @@ async fn link_issue_approval(
     )
     .await;
     created(to_json(
-        &state.store.list_approvals_for_issue(issue.id).await?,
+        &readable_issue_approvals(&state, &actor, &issue).await?,
     )?)
 }
 
@@ -252,6 +273,13 @@ async fn unlink_issue_approval(
     let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
     require_can_manage_approval_links(&state, &actor, issue.company_id).await?;
     let approval_id = path_uuid(&approval_id)?;
+    // Unlinking could open the approval to its caller, so a hidden one
+    // stays linked. It answers as an absent pair does: success.
+    match load_approval(&state, &actor, approval_id).await {
+        Ok(_) => {}
+        Err(ApiError::NotFound(_)) => return ok(json!({ "ok": true })),
+        Err(err) => return Err(err),
+    }
     state
         .store
         .unlink_issue_approval(issue.id, approval_id)

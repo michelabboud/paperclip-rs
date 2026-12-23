@@ -4282,7 +4282,11 @@ mod tests {
             );
         }
         let approvals = store
-            .list_approvals(company.id, None)
+            .list_approvals(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                None,
+            )
             .await
             .expect("approvals");
         assert_eq!(approvals.len(), 2, "{approvals:?}");
@@ -4343,7 +4347,11 @@ mod tests {
         assert_eq!(secret_count(&store, company.id).await, 0);
         assert_eq!(
             store
-                .list_approvals(company.id, None)
+                .list_approvals(
+                    company.id,
+                    &paperclip_db::resource_visibility::ReadScope::System,
+                    None
+                )
                 .await
                 .expect("approvals")
                 .len(),

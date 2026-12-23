@@ -29,7 +29,8 @@ use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::services::authorization::{
-    read_scope, redact_issue_references, require_readable_project, require_readable_run,
+    read_scope, redact_issue_references, require_readable_approval, require_readable_project,
+    require_readable_run,
 };
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -1982,7 +1983,12 @@ async fn list_approvals(
                 .map_err(|e| ApiError::validation(format!("query status: {e}")))?,
         ),
     };
-    let approvals = state.store.list_approvals(cid, status_filter).await?;
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    let approvals = state
+        .store
+        .list_approvals(cid, &scope, status_filter)
+        .await?;
     ok(to_json(&approvals)?)
 }
 
@@ -2078,9 +2084,9 @@ async fn get_approval(
     Path(id): Path<String>,
 ) -> JsonResult {
     let id = path_uuid(&id)?;
-    let approval = state.store.get_approval(id).await?;
-    actor.require_company(approval.company_id)?;
-    ok(to_json(&approval)?)
+    ok(to_json(
+        &require_readable_approval(&state.store, &actor, id).await?,
+    )?)
 }
 
 async fn decide(
@@ -2091,8 +2097,7 @@ async fn decide(
     board_only: bool,
 ) -> JsonResult {
     let id = path_uuid(raw_id)?;
-    let approval = state.store.get_approval(id).await?;
-    actor.require_company(approval.company_id)?;
+    require_readable_approval(&state.store, actor, id).await?;
     if board_only {
         actor.require_board()?;
     }
@@ -2218,8 +2223,7 @@ async fn resubmit_approval(
     // (pending/revision_requested may transition) governs the rest.
     // M2: only board or the original requesting agent may resubmit.
     let uuid = path_uuid(&id)?;
-    let approval = state.store.get_approval(uuid).await?;
-    actor.require_company(approval.company_id)?;
+    let approval = require_readable_approval(&state.store, &actor, uuid).await?;
     match &actor {
         Actor::Board { .. } => {}
         Actor::Agent { agent_id, .. } if approval.requested_by_agent_id == Some(*agent_id) => {}

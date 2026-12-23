@@ -707,7 +707,15 @@ fn decisions_claims_expire_and_stats() {
                 .expect("expire again")
         );
         let listed = store
-            .list_decisions(company.id, Some("decided"), None, Some(issue.id), None, 10)
+            .list_decisions(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                Some("decided"),
+                None,
+                Some(issue.id),
+                None,
+                10,
+            )
             .await
             .expect("list decided");
         assert_eq!(listed.len(), 2);

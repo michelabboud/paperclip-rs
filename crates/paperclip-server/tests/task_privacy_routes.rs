@@ -810,3 +810,161 @@ async fn runs_and_activity_follow_their_task() {
         assert!(all.to_string().contains(&id.to_string()), "{all}");
     }
 }
+
+#[tokio::test]
+async fn approvals_and_decisions_follow_the_tasks_they_concern() {
+    let w = World::new().await;
+    let (open, secret) = (w.task("Open", None).await, w.private_task().await);
+    let company = w.company.to_string();
+    // Linked to a task, naming one, naming one that is gone, or neither.
+    let gone = Uuid::now_v7();
+    let mut approvals = Vec::new();
+    for (payload, linked) in [
+        (json!({}), None),
+        (json!({}), Some(open)),
+        (json!({ "issueId": secret }), Some(open)),
+        (json!({ "sourceIssueId": secret }), None),
+        (json!({}), Some(secret)),
+        (json!({ "issueId": gone }), None),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO approvals (id, company_id, type, status, payload, created_at, updated_at) \
+             VALUES (?, ?, 'request_board_approval', 'pending', ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(&company)
+        .bind(payload.to_string())
+        .bind(STAMP)
+        .bind(STAMP)
+        .execute(w.store.pool())
+        .await
+        .unwrap();
+        if let Some(issue) = linked {
+            sqlx::query(
+                "INSERT INTO issue_approvals (issue_id, approval_id, company_id, created_at) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(issue.to_string())
+            .bind(id.to_string())
+            .bind(&company)
+            .bind(STAMP)
+            .execute(w.store.pool())
+            .await
+            .unwrap();
+        }
+        approvals.push(id);
+    }
+    // A decision from the open task, one that would change the secret
+    // one, and one from the secret task.
+    let run = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO heartbeat_runs (id, company_id, agent_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(run.to_string())
+    .bind(&company)
+    .bind(w.agent.to_string())
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(w.store.pool())
+    .await
+    .unwrap();
+    let mut decisions = Vec::new();
+    for (origin, target) in [(open, open), (open, secret), (secret, open)] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO decisions (id, company_id, origin_agent_id, origin_issue_id, \
+             origin_run_id, title, body, options_json, expires_at, signed_spec, \
+             target_snapshots_json, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'Choose', 'Why', '[]', '2999-01-01T00:00:00.000Z', 'x', '{}', ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(&company)
+        .bind(w.agent.to_string())
+        .bind(origin.to_string())
+        .bind(run.to_string())
+        .bind(STAMP)
+        .bind(STAMP)
+        .execute(w.store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO decision_target_issues (decision_id, issue_id, company_id) VALUES (?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(target.to_string())
+        .bind(&company)
+        .execute(w.store.pool())
+        .await
+        .unwrap();
+        decisions.push(id);
+    }
+    let nowhere = Uuid::now_v7();
+    for (key, seen_approvals, seen_decisions) in [
+        (OWNER, 5, vec![true, true, true]),
+        (ADMIN, 5, vec![true, true, true]),
+        (STRANGER, 2, vec![true, false, false]),
+    ] {
+        let mut listed = w
+            .ids(&format!("/api/companies/{company}/approvals"), key)
+            .await;
+        listed.sort();
+        let expected: Vec<String> = approvals[..seen_approvals]
+            .iter()
+            .map(Uuid::to_string)
+            .collect();
+        assert_eq!(listed, expected, "{key}");
+        for (at, id) in approvals.iter().enumerate() {
+            for (method, tail, body) in [
+                ("GET", "", None),
+                ("GET", "/issues", None),
+                ("GET", "/comments", None),
+                ("POST", "/comments", Some(json!({ "body": "Hello" }))),
+                ("POST", "/approve", Some(json!({}))),
+            ] {
+                let readable = at < seen_approvals;
+                if readable && method == "POST" {
+                    continue;
+                }
+                let path = format!("/api/approvals/{id}{tail}");
+                let (status, answer) = w.send(method, &path, key, body.clone()).await;
+                if readable {
+                    assert_eq!(status, StatusCode::OK, "{key} {path} {answer}");
+                    continue;
+                }
+                let missing = format!("/api/approvals/{nowhere}{tail}");
+                let missing = w.send(method, &missing, key, body).await;
+                assert_eq!((status, answer), missing, "{key} {method} {at} {tail}");
+                assert_eq!(status, StatusCode::NOT_FOUND, "{key} {method} {at} {tail}");
+            }
+        }
+        // The open task shows only the approvals its reader may open.
+        let linked = w.ids(&format!("/api/issues/{open}/approvals"), key).await;
+        let expected = if key == STRANGER { 1 } else { 2 };
+        assert_eq!(linked.len(), expected, "{key}");
+
+        let listed = w
+            .ids(&format!("/api/companies/{company}/decisions"), key)
+            .await;
+        for (id, readable) in decisions.iter().zip(seen_decisions) {
+            assert_eq!(listed.contains(&id.to_string()), readable, "{key} {id}");
+            let read = w
+                .send("GET", &format!("/api/decisions/{id}"), key, None)
+                .await;
+            if readable {
+                assert_eq!(read.0, StatusCode::OK, "{key} {id} {}", read.1);
+            } else {
+                let missing = format!("/api/decisions/{nowhere}");
+                assert_eq!(read, w.send("GET", &missing, key, None).await, "{key}");
+                assert_eq!(read.0, StatusCode::NOT_FOUND, "{key}");
+            }
+        }
+    }
+    // Unlinking a hidden approval neither changes nor admits anything.
+    let link = format!("/api/issues/{open}/approvals/{}", approvals[2]);
+    let (status, _) = w.send("DELETE", &link, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let linked = w.ids(&format!("/api/issues/{open}/approvals"), OWNER).await;
+    assert_eq!(linked.len(), 2);
+}

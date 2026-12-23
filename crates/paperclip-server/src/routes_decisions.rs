@@ -95,6 +95,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::services::authorization::read_scope;
 use crate::services::decision_signing as signing;
 
 pub fn routes() -> axum::Router<AppState> {
@@ -209,9 +210,23 @@ async fn load_decision(
     raw_id: &str,
 ) -> Result<(Value, Uuid, Uuid), ApiError> {
     let id = parse_decision_id(raw_id)?;
-    let row = state.store.get_decision(id).await?;
+    let scope =
+        read_scope(actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    let row = match state.store.get_decision(id).await {
+        Ok(row) => row,
+        Err(paperclip_db::StoreError::NotFound(_)) => return Err(ApiError::resource_not_found()),
+        Err(err) => return Err(err.into()),
+    };
     let company_id =
         row_company_id(&row).ok_or_else(|| ApiError::internal("decision row missing company"))?;
+    if !actor.can_access_company(company_id)
+        || !state
+            .store
+            .decision_readable(company_id, &scope, id)
+            .await?
+    {
+        return Err(ApiError::resource_not_found());
+    }
     actor.require_company(company_id)?;
     let origin_agent_id = row
         .get("originAgentId")
@@ -1305,10 +1320,13 @@ async fn list_decisions(
             parsed
         }
     };
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
     let rows = state
         .store
         .list_decisions(
             company_id,
+            &scope,
             status.as_deref(),
             bundle_id,
             target_issue_id,

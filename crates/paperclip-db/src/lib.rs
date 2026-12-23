@@ -6052,16 +6052,23 @@ impl Store {
     pub async fn list_approvals(
         &self,
         company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         status_filter: Option<ApprovalStatus>,
     ) -> StoreResult<Vec<Approval>> {
-        let rows = sqlx::query(
-            "SELECT id,company_id,type,requested_by_agent_id,requested_by_user_id,status,payload,decision_note,decided_by_user_id,decided_at,created_at,updated_at FROM approvals WHERE company_id = ? AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) ORDER BY created_at, id",
-        )
-        .bind(company_id.to_string())
-        .bind(status_filter.map(|s| s.as_str().to_owned()))
-        .bind(status_filter.map(|s| s.as_str().to_owned()))
-        .fetch_all(&self.pool)
-        .await?;
+        let condition = resource_visibility::approval_read_condition("a", scope);
+        let sql = format!(
+            "SELECT a.id, a.company_id, a.type, a.requested_by_agent_id, a.requested_by_user_id, a.status, a.payload, a.decision_note, a.decided_by_user_id, a.decided_at, a.created_at, a.updated_at \
+             FROM approvals a WHERE a.company_id = ? AND (CAST(? AS TEXT) IS NULL OR a.status = CAST(? AS TEXT)) AND {} ORDER BY a.created_at, a.id",
+            condition.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(status_filter.map(|s| s.as_str().to_owned()))
+            .bind(status_filter.map(|s| s.as_str().to_owned()));
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             out.push(Approval {
@@ -47820,6 +47827,7 @@ impl Store {
     pub async fn list_decisions(
         &self,
         company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         status: Option<&str>,
         bundle_id: Option<Uuid>,
         target_issue_id: Option<Uuid>,
@@ -47827,7 +47835,8 @@ impl Store {
         limit: i64,
     ) -> StoreResult<Vec<Value>> {
         let limit = if limit <= 0 { 50 } else { limit };
-        let rows = sqlx::query(
+        let condition = resource_visibility::decision_read_condition("d", scope);
+        let sql = format!(
             "SELECT d.id, d.company_id, d.bundle_id, d.origin_agent_id, d.origin_issue_id, d.origin_run_id, d.rule_key, d.title, d.body, d.options_json, d.inputs_json, d.status, d.execution_status, d.chosen_option_id, d.input_values_json, d.decided_by_user_id, d.decided_at, d.expires_at, d.idempotency_key, d.signed_spec, d.target_snapshots_json, d.continuation_policy, d.metadata_json, d.created_at, d.updated_at FROM decisions d \
              WHERE d.company_id = ? \
              AND (? IS NULL OR d.status = ?) \
@@ -47835,20 +47844,23 @@ impl Store {
              AND (? IS NULL OR d.origin_agent_id = ?) \
              AND (? IS NULL OR EXISTS (SELECT 1 FROM decision_target_issues t \
                   WHERE t.decision_id = d.id AND t.issue_id = ?)) \
-             ORDER BY d.created_at DESC, d.id DESC LIMIT ?",
-        )
-        .bind(company_id.to_string())
-        .bind(status)
-        .bind(status)
-        .bind(bundle_id.map(|u| u.to_string()))
-        .bind(bundle_id.map(|u| u.to_string()))
-        .bind(origin_agent_id.map(|u| u.to_string()))
-        .bind(origin_agent_id.map(|u| u.to_string()))
-        .bind(target_issue_id.map(|u| u.to_string()))
-        .bind(target_issue_id.map(|u| u.to_string()))
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+             AND {} ORDER BY d.created_at DESC, d.id DESC LIMIT ?",
+            condition.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(status)
+            .bind(status)
+            .bind(bundle_id.map(|u| u.to_string()))
+            .bind(bundle_id.map(|u| u.to_string()))
+            .bind(origin_agent_id.map(|u| u.to_string()))
+            .bind(origin_agent_id.map(|u| u.to_string()))
+            .bind(target_issue_id.map(|u| u.to_string()))
+            .bind(target_issue_id.map(|u| u.to_string()));
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
         rows.iter().map(decision_from).collect()
     }
 

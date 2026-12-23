@@ -101,6 +101,12 @@ does not grant its project.
   shows a locked stub with the identifier. Diagnostics report how many
   were left out, as in TS. A workspace shows only when its project and
   every task using it are readable.
+- D77 An approval is read as in TS: by whoever may read every task it is
+  linked to or names. A decision is read by whoever may read the task it
+  came from and every task it would change; TS checks that only when the
+  decision is made.
+- D78 Costs by project put spending on projects the reader may not see on
+  the line without a project, so totals hold. TS names every project.
 - D76 No reader is exempt from the read rule. An administrator goes through
   it like anyone else (the rule already lets them read ordinary private work),
   so no route may skip it for them. Whoever ports the other personal task

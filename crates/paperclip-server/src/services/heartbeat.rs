@@ -1336,7 +1336,11 @@ async fn prepare_heartbeat_execution(
         // Dedupe: at most one pending budget-override approval per agent;
         // later blocked runs only re-pause and settle cancelled.
         let pending = store
-            .list_approvals(run.company_id, Some(ApprovalStatus::Pending))
+            .list_approvals(
+                run.company_id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                Some(ApprovalStatus::Pending),
+            )
             .await?;
         let already_pending = pending.iter().any(|approval| {
             approval.approval_type == ApprovalType::BudgetOverrideRequired

@@ -221,6 +221,62 @@ fn run_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     }
 }
 
+/// Who may read an approval (TS `approvalReadSqlCondition`): whoever
+/// may read every task it is linked to or names in its payload. A task
+/// that is named but does not exist hides it too.
+pub(crate) fn approval_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    if *scope == ReadScope::System {
+        return ReadCondition {
+            sql: "TRUE".to_owned(),
+            binds: Vec::new(),
+        };
+    }
+    let issue = issue_read_condition("i", scope);
+    let named = |key: &str| {
+        let id = format!("json_extract({alias}.payload, '$.{key}')");
+        format!(
+            "({id} IS NULL OR EXISTS (SELECT 1 FROM issues i WHERE i.id = LOWER(TRIM({id})) \
+             AND i.company_id = {alias}.company_id AND {}))",
+            issue.sql
+        )
+    };
+    ReadCondition {
+        sql: format!(
+            "({} AND {} AND NOT EXISTS (SELECT 1 FROM issue_approvals ia \
+             JOIN issues i ON i.id = ia.issue_id AND i.company_id = {alias}.company_id \
+             WHERE ia.approval_id = {alias}.id AND ia.company_id = {alias}.company_id \
+               AND NOT {}))",
+            named("issueId"),
+            named("sourceIssueId"),
+            issue.sql
+        ),
+        binds: issue.binds.repeat(3),
+    }
+}
+
+/// Who may read a decision: whoever may read the task it came from and
+/// every task it would change.
+pub(crate) fn decision_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    if *scope == ReadScope::System {
+        return ReadCondition {
+            sql: "TRUE".to_owned(),
+            binds: Vec::new(),
+        };
+    }
+    let issue = issue_read_condition("i", scope);
+    ReadCondition {
+        sql: format!(
+            "(EXISTS (SELECT 1 FROM issues i WHERE i.id = {alias}.origin_issue_id \
+               AND i.company_id = {alias}.company_id AND {rule}) \
+             AND NOT EXISTS (SELECT 1 FROM decision_target_issues t \
+               JOIN issues i ON i.id = t.issue_id \
+               WHERE t.decision_id = {alias}.id AND NOT {rule}))",
+            rule = issue.sql
+        ),
+        binds: issue.binds.repeat(2),
+    }
+}
+
 /// Who may see an activity entry: whoever may read the task or project
 /// it is about. Entries about other things are the caller's to judge.
 pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
@@ -459,6 +515,49 @@ impl Store {
         }
         let ids = query.fetch_all(&self.pool).await?;
         ids.iter().map(|id| parse_uuid("id", id)).collect()
+    }
+
+    pub async fn approval_readable(
+        &self,
+        company_id: Uuid,
+        scope: &ReadScope,
+        id: Uuid,
+    ) -> StoreResult<bool> {
+        let condition = approval_read_condition("a", scope);
+        self.one_readable("approvals a", "a", condition, company_id, id)
+            .await
+    }
+
+    pub async fn decision_readable(
+        &self,
+        company_id: Uuid,
+        scope: &ReadScope,
+        id: Uuid,
+    ) -> StoreResult<bool> {
+        let condition = decision_read_condition("d", scope);
+        self.one_readable("decisions d", "d", condition, company_id, id)
+            .await
+    }
+
+    async fn one_readable(
+        &self,
+        from: &'static str,
+        alias: &'static str,
+        condition: ReadCondition,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<bool> {
+        let sql = format!(
+            "SELECT {alias}.id FROM {from} WHERE {alias}.company_id = ? AND {alias}.id = ? AND {}",
+            condition.sql
+        );
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(id.to_string());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        Ok(query.fetch_optional(&self.pool).await?.is_some())
     }
 
     /// Every project in this company that `scope` may read.

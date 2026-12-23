@@ -36,7 +36,7 @@ use paperclip_db::{
     AuthorizationInputs, GrantSnapshot, IssueCreator, MembershipSnapshot, Store, StoreError,
     WorkerBindingAuth,
 };
-use paperclip_domain::{HeartbeatRun, Issue, Project};
+use paperclip_domain::{Approval, HeartbeatRun, Issue, Project};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -1102,6 +1102,30 @@ pub async fn redact_issue_references(
         }
     }
     Ok(())
+}
+
+/// The approval, if this caller may read every task it concerns.
+pub async fn require_readable_approval(
+    store: &Store,
+    actor: &Actor,
+    id: Uuid,
+) -> Result<Approval, ApiError> {
+    let scope =
+        read_scope(actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    let approval = match store.get_approval(id).await {
+        Ok(approval) => approval,
+        Err(StoreError::NotFound(_)) => return Err(ApiError::resource_not_found()),
+        Err(err) => return Err(err.into()),
+    };
+    if !actor.can_access_company(approval.company_id)
+        || !store
+            .approval_readable(approval.company_id, &scope, id)
+            .await?
+    {
+        return Err(ApiError::resource_not_found());
+    }
+    actor.require_company(approval.company_id)?;
+    Ok(approval)
 }
 
 /// The projects of this company the caller may read, for lists that
