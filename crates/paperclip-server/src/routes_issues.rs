@@ -649,7 +649,7 @@ async fn create_issue(
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let issue = create_issue_inner(&state, &actor, cid, None, body).await?;
-    issue_response(&state, &actor, StatusCode::CREATED, &issue)
+    issue_response(&state, &actor, StatusCode::CREATED, &issue).await
 }
 
 async fn get_issue(
@@ -658,7 +658,7 @@ async fn get_issue(
     Path(reference): Path<String>,
 ) -> HandlerResult {
     let issue = load_issue_by_ref(&state, &actor, &reference).await?;
-    issue_response(&state, &actor, StatusCode::OK, &issue)
+    issue_response(&state, &actor, StatusCode::OK, &issue).await
 }
 
 async fn patch_issue(
@@ -815,7 +815,7 @@ async fn patch_issue(
         }
         return Ok(json_response(StatusCode::OK, value));
     }
-    issue_response(&state, &actor, StatusCode::OK, &updated)
+    issue_response(&state, &actor, StatusCode::OK, &updated).await
 }
 
 async fn put_issue_title(
@@ -852,7 +852,7 @@ async fn put_issue_title(
         &updated.title,
     )
     .await?;
-    issue_response(&state, &actor, StatusCode::OK, &updated)
+    issue_response(&state, &actor, StatusCode::OK, &updated).await
 }
 
 async fn delete_issue(
@@ -884,7 +884,7 @@ async fn create_child_issue(
     let id = path_uuid(&id)?;
     let parent = load_issue(&state, &actor, id).await?;
     let issue = create_issue_inner(&state, &actor, parent.company_id, Some(id), body).await?;
-    issue_response(&state, &actor, StatusCode::CREATED, &issue)
+    issue_response(&state, &actor, StatusCode::CREATED, &issue).await
 }
 
 // -- checkout / release ------------------------------------------------------
@@ -979,7 +979,7 @@ async fn checkout_issue(
                 return Err(ApiError::from(err));
             }
         }
-        return issue_response(&state, &actor, StatusCode::CREATED, &checked_out);
+        return issue_response(&state, &actor, StatusCode::CREATED, &checked_out).await;
     }
     let run_id = match &body.run_id {
         Some(raw) if !raw.trim().is_empty() => {
@@ -991,7 +991,7 @@ async fn checkout_issue(
     let checkout = state.store.checkout_issue(id, agent_id, run_id).await;
     let checked_out =
         ApiError::with_tree_access(&state, &actor, issue.company_id, checkout).await?;
-    issue_response(&state, &actor, StatusCode::CREATED, &checked_out)
+    issue_response(&state, &actor, StatusCode::CREATED, &checked_out).await
 }
 
 async fn release_issue(
@@ -1020,7 +1020,7 @@ async fn release_issue(
         .await
         .map_err(ApiError::from)?;
     let updated = state.store.get_issue(id).await.map_err(ApiError::from)?;
-    issue_response(&state, &actor, StatusCode::OK, &updated)
+    issue_response(&state, &actor, StatusCode::OK, &updated).await
 }
 
 // -- comments ----------------------------------------------------------------
@@ -1460,7 +1460,7 @@ async fn force_release_issue(
         .get_issue(issue.id)
         .await
         .map_err(ApiError::from)?;
-    issue_response(&state, &actor, StatusCode::OK, &updated)
+    issue_response(&state, &actor, StatusCode::OK, &updated).await
 }
 
 async fn delete_comment(
