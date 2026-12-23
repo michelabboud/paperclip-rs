@@ -3722,7 +3722,7 @@ mod tests {
         ] {
             let err = patch(body.clone()).await.expect_err("guarded");
             assert!(
-                err.to_string().starts_with("Use AI account reconnect"),
+                matches!(&err, ApiError::BadRequest(text) if text == AI_RECONNECT_ONLY),
                 "{body}: {err}"
             );
         }
@@ -3750,7 +3750,10 @@ mod tests {
         )
         .await
         .expect_err("app connect");
-        assert_eq!(err.to_string(), AI_RECONNECT_ONLY);
+        assert!(
+            matches!(&err, ApiError::BadRequest(text) if text == AI_RECONNECT_ONLY),
+            "{err}"
+        );
         let err = reconnect_handler(
             State(state.clone()),
             actor(),
@@ -3761,7 +3764,10 @@ mod tests {
         )
         .await
         .expect_err("app reconnect");
-        assert_eq!(err.to_string(), AI_RECONNECT_ONLY);
+        assert!(
+            matches!(&err, ApiError::BadRequest(text) if text == AI_RECONNECT_ONLY),
+            "{err}"
+        );
 
         // Whatever a route forgets, the store still refuses.
         let store = &state.store;
