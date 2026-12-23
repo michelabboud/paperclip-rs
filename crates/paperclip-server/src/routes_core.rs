@@ -16,7 +16,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
-use paperclip_db::{AgentUpdate, SecretRef, Store, UserSecretDeclarationRef};
+use paperclip_db::{AgentUpdate, IssueCreator, SecretRef, Store, UserSecretDeclarationRef};
 use paperclip_domain::{
     AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
     DEFAULT_ISSUE_PREFIX, GoalLevel, GoalStatus, HeartbeatRun, ProjectStatus,
@@ -1862,6 +1862,16 @@ async fn list_projects(
     ok(to_json(&projects)?)
 }
 
+/// `visibility` in a project body: whether to make it private.
+fn body_private(body: &Value) -> Result<Option<bool>, ApiError> {
+    match body.get("visibility") {
+        None => Ok(None),
+        Some(value) if value == "private" => Ok(Some(true)),
+        Some(value) if value == "open" => Ok(Some(false)),
+        Some(_) => Err(ApiError::validation("visibility must be open or private")),
+    }
+}
+
 async fn create_project(
     State(state): State<AppState>,
     actor: Actor,
@@ -1876,9 +1886,13 @@ async fn create_project(
     let goal_id = opt_uuid(&body, "goalId")?;
     let lead_agent_id = opt_uuid(&body, "leadAgentId")?;
     let description = opt_str(&body, "description")?;
+    let by = IssueCreator {
+        private: body_private(&body)? == Some(true),
+        ..crate::services::authorization::issue_creator(&actor)
+    };
     let project = state
         .store
-        .create_project(cid, goal_id, &name, lead_agent_id)
+        .create_project_by(cid, goal_id, &name, lead_agent_id, &by)
         .await?;
     let project = match description {
         Some(text) => {
@@ -1920,6 +1934,10 @@ async fn patch_project(
     let project = state.store.get_project(id).await?;
     let project = require_readable_project(&state.store, &actor, project).await?;
     object(&body)?;
+    let private = body_private(&body)?;
+    if private.is_some() {
+        crate::routes_privacy::require_project_privacy_manager(&state, &actor, &project).await?;
+    }
     // sourceTrust writer gate (Phase 11 S1.5, D2 board-only):
     // `executionWorkspacePolicy` present (any value incl. null)
     // from an agent answers 403 before any mutation; board values
@@ -1963,6 +1981,12 @@ async fn patch_project(
             lead_agent_id,
         )
         .await?;
+    let updated = match private {
+        Some(private) => {
+            crate::routes_privacy::change_project_privacy(&state, &actor, &project, private).await?
+        }
+        None => updated,
+    };
     if let Some(policy) = &policy_value {
         state
             .store

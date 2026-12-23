@@ -67,6 +67,7 @@ pub mod routes_plugin_tools;
 pub mod routes_plugins;
 pub mod routes_portability;
 pub mod routes_primary_agent;
+pub mod routes_privacy;
 pub mod routes_project_side_panels;
 pub mod routes_prompt_injection_prevention;
 pub mod routes_public_mcp;
@@ -383,6 +384,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_personal_views::routes())
         .merge(routes_recent_tasks::routes())
         .merge(routes_resource_memberships::routes())
+        .merge(routes_privacy::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
         .merge(routes_plugin_registry::routes())
@@ -1179,6 +1181,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/projects/{id}",
         &["get", "patch", "delete"],
         "Get, update, or delete a project",
+    ),
+    (
+        "/api/projects/{id}/access-members",
+        &["get", "post"],
+        "List and add members of a private project",
+    ),
+    (
+        "/api/projects/{id}/access-members/{memberId}",
+        &["delete"],
+        "Remove a member of a private project",
+    ),
+    (
+        "/api/issues/{id}/privacy-constraints",
+        &["get"],
+        "What keeps an issue from being made public",
+    ),
+    (
+        "/api/issues/{id}/access-grants",
+        &["get", "post"],
+        "List who may open an issue, and give access",
+    ),
+    (
+        "/api/issues/{id}/access-grants/{grantId}/revoke",
+        &["post"],
+        "Take back access to an issue",
     ),
     (
         "/api/companies/{cid}/approvals",

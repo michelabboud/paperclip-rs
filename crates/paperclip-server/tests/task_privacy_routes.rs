@@ -1972,3 +1972,278 @@ async fn an_agent_is_woken_on_private_work_only_by_who_takes_part_in_it() {
     let (status, body) = w.send("POST", &wakeup, ADMIN, body).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
+
+impl World {
+    async fn member(&self, key: &str) -> String {
+        sqlx::query_scalar("SELECT id FROM \"user\" WHERE email = ?")
+            .bind(format!("{key}@example.test"))
+            .fetch_one(self.store.pool())
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_private_task_is_shared_and_taken_back() {
+    let w = World::new().await;
+    let stranger = w.member(STRANGER).await;
+    let issues = format!("/api/companies/{}/issues", w.company);
+    let body = json!({ "title": "Mine alone", "visibility": "private" });
+    let (status, made) = w.send("POST", &issues, OWNER, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["visibility"], "private");
+    let one = format!("/api/issues/{}", made["id"].as_str().unwrap());
+    let grants = format!("{one}/access-grants");
+    let get = async |path: &str, key: &'static str| w.send("GET", path, key, None).await;
+    assert_eq!(get(&one, OWNER).await.0, StatusCode::OK);
+    assert_eq!(get(&one, STRANGER).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&grants, STRANGER).await.0, StatusCode::NOT_FOUND);
+    let body = json!({ "title": "Below", "parentId": made["id"] });
+    let (_, child) = w.send("POST", &issues, OWNER, Some(body)).await;
+    let child = format!("/api/issues/{}", child["id"].as_str().unwrap());
+
+    // Sharing the child shares nothing above it.
+    let subject = json!({ "subjectType": "user", "subjectId": stranger });
+    let share = async |path: &str, key: &'static str, body: &Value| {
+        let path = format!("{path}/access-grants");
+        w.send("POST", &path, key, Some(body.clone())).await
+    };
+    let (status, grant) = share(&child, OWNER, &subject).await;
+    assert_eq!(status, StatusCode::CREATED, "{grant}");
+    assert_eq!(grant["source"], "explicit");
+    assert_eq!(grant["subjectDisplayName"], STRANGER);
+    let (status, again) = share(&child, OWNER, &subject).await;
+    assert_eq!((status, &again["id"]), (StatusCode::OK, &grant["id"]));
+    assert_eq!(get(&child, STRANGER).await.0, StatusCode::OK);
+    assert_eq!(get(&one, STRANGER).await.0, StatusCode::NOT_FOUND);
+    // Reading is not managing.
+    for path in [
+        format!("{child}/access-grants"),
+        format!("{child}/privacy-constraints"),
+    ] {
+        assert_eq!(get(&path, STRANGER).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(get(&path, AGENT).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        share(&child, STRANGER, &subject).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let open = json!({ "visibility": "open" });
+    let (status, _) = w.send("PATCH", &child, STRANGER, Some(open.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let nobody = json!({ "subjectType": "user", "subjectId": Uuid::now_v7() });
+    for (body, expected) in [
+        (nobody, StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({ "subjectType": "team", "subjectId": stranger }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(share(&child, OWNER, &body).await.0, expected);
+    }
+
+    // Who gets in, and why.
+    let (status, access) = get(&format!("{child}/access-grants"), OWNER).await;
+    assert_eq!(status, StatusCode::OK, "{access}");
+    let sources = access.as_array().unwrap().iter();
+    let mut sources: Vec<_> = sources
+        .map(|entry| {
+            (
+                entry["source"].as_str().unwrap(),
+                entry["inherited"] == true,
+            )
+        })
+        .collect();
+    sources.dedup();
+    assert_eq!(
+        sources,
+        [
+            ("explicit", false),
+            ("project", true),
+            ("owner", false),
+            ("owner", true)
+        ],
+        "{access}"
+    );
+    let (_, held) = get(&format!("{child}/privacy-constraints"), OWNER).await;
+    assert_eq!(held["publicBlockedBy"], "parent");
+    assert_eq!(held["leavesPersonalProject"], false);
+    let (_, held) = get(&format!("{one}/privacy-constraints"), OWNER).await;
+    assert_eq!(held["publicBlockedBy"], Value::Null);
+    assert_eq!(held["leavesPersonalProject"], true);
+
+    // Another task's path does not reach the grant; its own does, once.
+    let grant = grant["id"].as_str().unwrap();
+    for (path, expected) in [
+        (&one, StatusCode::NOT_FOUND),
+        (&child, StatusCode::OK),
+        (&child, StatusCode::NOT_FOUND),
+    ] {
+        let path = format!("{path}/access-grants/{grant}/revoke");
+        let (status, body) = w.send("POST", &path, OWNER, None).await;
+        assert_eq!(status, expected, "{path} {body}");
+    }
+    assert_eq!(get(&child, STRANGER).await.0, StatusCode::NOT_FOUND);
+    // The feed tells its readers only.
+    let feed = format!("/api/companies/{}/activity", w.company);
+    for (key, told) in [(OWNER, true), (STRANGER, false)] {
+        let (status, body) = get(&feed, key).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = body.to_string();
+        assert_eq!(body.contains("issue_access_grant.created"), told, "{key}");
+    }
+
+    // Opened again, it needs no grants.
+    let (status, body) = w.send("PATCH", &child, OWNER, Some(open.clone())).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = w.send("PATCH", &one, OWNER, Some(open)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["visibility"], "open");
+    assert_eq!(get(&one, STRANGER).await.0, StatusCode::OK);
+    assert_eq!(get(&child, STRANGER).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(share(&one, OWNER, &subject).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn an_agent_may_close_its_task_and_not_open_it() {
+    let w = World::new().await;
+    let task = w.task("Open", None).await;
+    let path = format!("/api/issues/{task}");
+    w.exec(
+        "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+        &[&w.agent.to_string(), &task.to_string()],
+    )
+    .await;
+    for (visibility, expected) in [
+        ("private", StatusCode::OK),
+        ("open", StatusCode::FORBIDDEN),
+        ("secret", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let body = Some(json!({ "visibility": visibility }));
+        let (status, body) = w.send("PATCH", &path, AGENT, body).await;
+        assert_eq!(status, expected, "{visibility} {body}");
+    }
+    let (status, _) = w.send("GET", &path, STRANGER, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Someone who does not manage the task cannot close it either.
+    let other = format!("/api/issues/{}", w.task("Another", None).await);
+    let body = Some(json!({ "visibility": "private" }));
+    let (status, _) = w.send("PATCH", &other, STRANGER, body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// A child's manager who may not open the task above sees that access
+/// is inherited, not from where.
+#[tokio::test]
+async fn an_access_list_does_not_name_a_hidden_parent() {
+    let w = World::new().await;
+    let stranger = w.member(STRANGER).await;
+    let secret = w.private_task().await;
+    let issues = format!("/api/companies/{}/issues", w.company);
+    let body = json!({ "title": "Handed down", "parentId": secret, "assigneeUserId": stranger });
+    let (status, child) = w.send("POST", &issues, OWNER, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{child}");
+    let path = format!(
+        "/api/issues/{}/access-grants",
+        child["id"].as_str().unwrap()
+    );
+    for (key, named) in [(OWNER, true), (STRANGER, false)] {
+        let (status, body) = w.send("GET", &path, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{key} {body}");
+        assert_eq!(body.to_string().contains(&secret.to_string()), named);
+        let inherited = body.as_array().unwrap().iter();
+        let mut inherited = inherited.filter(|entry| entry["inherited"] == true);
+        assert!(inherited.any(|entry| entry["subjectId"] == json!(w.owner)));
+    }
+}
+
+#[tokio::test]
+async fn a_private_project_is_shared_by_its_owner() {
+    let w = World::new().await;
+    let (owner, stranger) = (w.owner.to_string(), w.member(STRANGER).await);
+    let projects = format!("/api/companies/{}/projects", w.company);
+    let body = json!({ "name": "Plans", "visibility": "private" });
+    let (status, made) = w.send("POST", &projects, OWNER, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["visibility"], "private");
+    let one = format!("/api/projects/{}", made["id"].as_str().unwrap());
+    let members = format!("{one}/access-members");
+    let read = async |key: &'static str| w.send("GET", &one, key, None).await.0;
+    assert_eq!(read(OWNER).await, StatusCode::OK);
+    assert_eq!(read(STRANGER).await, StatusCode::NOT_FOUND);
+
+    let add = json!({ "subjectType": "user", "subjectId": stranger });
+    let (status, member) = w.send("POST", &members, OWNER, Some(add.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{member}");
+    assert_eq!(read(STRANGER).await, StatusCode::OK);
+    // A member reads the list and changes nothing.
+    let (status, list) = w.send("GET", &members, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
+    let open = Some(json!({ "visibility": "open" }));
+    let mut own = list.as_array().unwrap().iter();
+    let own = own.find(|row| row["subjectId"] == json!(owner));
+    let own = format!("{members}/{}", own.unwrap()["id"].as_str().unwrap());
+    let theirs = format!("{members}/{}", member["id"].as_str().unwrap());
+    for (method, path, body) in [
+        ("POST", &members, Some(add)),
+        ("PATCH", &one, open.clone()),
+        ("DELETE", &theirs, None),
+    ] {
+        let (status, body) = w.send(method, path, STRANGER, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {body}");
+    }
+    let nobody = json!({ "subjectType": "agent", "subjectId": Uuid::now_v7() });
+    for (method, path, body, expected) in [
+        ("DELETE", &own, None, StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "POST",
+            &members,
+            Some(nobody),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("DELETE", &theirs, None, StatusCode::OK),
+        ("DELETE", &theirs, None, StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = w.send(method, path, OWNER, body).await;
+        assert_eq!(status, expected, "{method} {path} {body}");
+    }
+    assert_eq!(read(STRANGER).await, StatusCode::NOT_FOUND);
+    let (status, body) = w.send("PATCH", &one, OWNER, open).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read(STRANGER).await, StatusCode::OK);
+}
+
+/// What a client was handed for an open task ends when its maker loses
+/// the task.
+#[tokio::test]
+async fn a_gateway_token_ends_with_its_makers_access() {
+    let w = World::new().await;
+    let task = w.task("Open", None).await;
+    let stranger = w.member(STRANGER).await;
+    let store = &w.store;
+    let may = async |person: Option<&str>, issue: Uuid, project: Option<Uuid>| {
+        let allowed = store.person_may_use_work(w.company, person, Some(issue), project);
+        allowed.await.unwrap()
+    };
+    assert!(may(Some(&stranger), task, None).await);
+    assert!(may(None, task, None).await);
+    let body = Some(json!({ "visibility": "private" }));
+    let path = format!("/api/issues/{task}");
+    let (status, body) = w.send("PATCH", &path, OWNER, body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!may(Some(&stranger), task, None).await);
+    assert!(!may(None, task, None).await);
+    let owner = w.owner.to_string();
+    assert!(may(Some(&owner), task, None).await);
+    assert!(may(Some("local-board"), task, None).await);
+    let vault = w.private_project().await;
+    assert!(!may(Some(&owner), task, Some(vault)).await);
+    // Leaving the company ends it too.
+    w.exec(
+        "UPDATE company_memberships SET status = 'suspended' WHERE principal_id = ?",
+        &[&owner],
+    )
+    .await;
+    assert!(!may(Some(&owner), task, None).await);
+}

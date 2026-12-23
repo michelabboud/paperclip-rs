@@ -1,0 +1,853 @@
+//! Making work private and sharing it (W2-17 S5, plan
+//! `docs/plans/parity/w2-17-task-privacy.md`). Mirrors TS
+//! `issues.ts:12104-12163`, `:12375-12397`, `projects.ts:115-151`,
+//! `:1093-1118` and the grant routes in `routes/issues.ts:14930-15073`.
+//! Who may read the result is decided in [`crate::resource_visibility`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use sqlx::any::AnyRow;
+use sqlx::{AnyConnection, FromRow, Row};
+use uuid::Uuid;
+
+use super::resource_visibility::{
+    ReadScope, privacy_root_under, project_read_condition, readable_issue_ids_on,
+};
+use super::{
+    IssueCreator, Store, StoreError, StoreResult, fmt_time, identity_stampable, new_id, now,
+    parse_uuid,
+};
+
+/// The local operator, who has no user record (D74).
+const LOCAL_BOARD: &str = "local-board";
+
+/// What decides who manages a task's privacy, and what holds it private.
+#[derive(Debug, Clone)]
+pub struct IssuePrivacy {
+    pub visibility: String,
+    pub privacy_root_issue_id: Option<String>,
+    pub privacy_parent_issue_id: Option<String>,
+    pub project_id: Option<String>,
+    pub responsible_user_id: Option<String>,
+    pub created_by_user_id: Option<String>,
+    pub assignee_user_id: Option<String>,
+}
+
+/// What stands in the way of making a task public (D71).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuePrivacyConstraints {
+    pub public_blocked_by: Option<&'static str>,
+    pub leaves_personal_project: bool,
+}
+
+/// Who owns a project's privacy.
+#[derive(Debug, Clone)]
+pub struct ProjectPrivacy {
+    pub visibility: String,
+    pub privacy_owner_user_id: Option<String>,
+    pub personal_owner_user_id: Option<String>,
+}
+
+impl<'r> FromRow<'r, AnyRow> for IssuePrivacy {
+    fn from_row(row: &'r AnyRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            visibility: row.try_get("visibility")?,
+            privacy_root_issue_id: row.try_get("privacy_root_issue_id")?,
+            privacy_parent_issue_id: row.try_get("privacy_parent_issue_id")?,
+            project_id: row.try_get("project_id")?,
+            responsible_user_id: row.try_get("responsible_user_id")?,
+            created_by_user_id: row.try_get("created_by_user_id")?,
+            assignee_user_id: row.try_get("assignee_user_id")?,
+        })
+    }
+}
+
+impl<'r> FromRow<'r, AnyRow> for ProjectPrivacy {
+    fn from_row(row: &'r AnyRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            visibility: row.try_get("visibility")?,
+            privacy_owner_user_id: row.try_get("privacy_owner_user_id")?,
+            personal_owner_user_id: row.try_get("personal_owner_user_id")?,
+        })
+    }
+}
+
+/// Why someone may open a task: a grant, a project membership, or being
+/// its owner.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueAccessEntry {
+    pub id: String,
+    pub issue_id: String,
+    pub subject_type: String,
+    pub subject_id: String,
+    pub source: String,
+    pub granted_by_user_id: Option<String>,
+    pub granted_by_agent_id: Option<String>,
+    pub created_at: String,
+    pub revoked_at: Option<String>,
+    pub inherited: bool,
+    #[serde(flatten)]
+    pub subject: AccessSubject,
+}
+
+/// How a person or agent with access is shown.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessSubject {
+    pub subject_display_name: Option<String>,
+    pub subject_avatar_url: Option<String>,
+    pub subject_initials: Option<String>,
+}
+
+/// A member of a private project.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAccessEntry {
+    pub id: String,
+    pub company_id: Uuid,
+    pub project_id: Uuid,
+    pub subject_type: String,
+    pub subject_id: String,
+    pub created_at: String,
+    #[serde(flatten)]
+    pub subject: AccessSubject,
+}
+
+type GrantRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
+const GRANT_COLUMNS: &str = "id, issue_id, subject_type, subject_id, source, \
+     granted_by_user_id, granted_by_agent_id, created_at, revoked_at";
+
+fn grant_entry(row: GrantRow) -> IssueAccessEntry {
+    IssueAccessEntry {
+        id: row.0,
+        issue_id: row.1,
+        subject_type: row.2,
+        subject_id: row.3,
+        source: row.4,
+        granted_by_user_id: row.5,
+        granted_by_agent_id: row.6,
+        created_at: row.7,
+        revoked_at: row.8,
+        inherited: false,
+        subject: AccessSubject::default(),
+    }
+}
+
+fn invalid<T>(message: &str) -> StoreResult<T> {
+    Err(StoreError::TreeControlInvalid(message.to_owned()))
+}
+
+/// Give access unless the subject has it. Returns whether it was given.
+async fn grant_on(
+    conn: &mut AnyConnection,
+    issue_id: &str,
+    (kind, subject): (&str, &str),
+    source: &str,
+    by: &IssueCreator,
+) -> StoreResult<bool> {
+    let person = by.user_id.as_deref().filter(|id| identity_stampable(id));
+    let done = sqlx::query(
+        "INSERT INTO issue_access_grants (id, issue_id, subject_type, subject_id, source, \
+         granted_by_user_id, granted_by_agent_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(new_id().to_string())
+    .bind(issue_id.to_owned())
+    .bind(kind.to_owned())
+    .bind(subject.to_owned())
+    .bind(source.to_owned())
+    .bind(person.map(str::to_owned))
+    .bind(by.agent_id.map(|id| id.to_string()))
+    .bind(fmt_time(now()))
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Whoever is assigned a private task may open it, and still may after
+/// the task is given to someone else, until that is revoked.
+pub(crate) async fn share_with_assignee_on(
+    conn: &mut AnyConnection,
+    issue_id: Uuid,
+    by: &IssueCreator,
+) -> StoreResult<()> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT assignee_agent_id, assignee_user_id FROM issues \
+         WHERE id = ? AND visibility = 'private'",
+    )
+    .bind(issue_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((agent, user)) = row else {
+        return Ok(());
+    };
+    for (kind, subject) in [("agent", agent), ("user", user)] {
+        if let Some(subject) = subject {
+            let id = issue_id.to_string();
+            grant_on(conn, &id, (kind, &subject), "assignment", by).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A new private task: its agent keeps access to what it started, and
+/// its assignee gets it.
+pub(crate) async fn share_new_issue_on(
+    conn: &mut AnyConnection,
+    issue_id: Uuid,
+    inherited: bool,
+    by: &IssueCreator,
+) -> StoreResult<()> {
+    if let Some(agent) = by.agent_id.filter(|_| !inherited) {
+        let (id, agent) = (issue_id.to_string(), agent.to_string());
+        grant_on(conn, &id, ("agent", &agent), "explicit", by).await?;
+    }
+    share_with_assignee_on(conn, issue_id, by).await
+}
+
+async fn add_member_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    project_id: &str,
+    (kind, subject): (&str, &str),
+) -> StoreResult<bool> {
+    let done = sqlx::query(
+        "INSERT INTO project_access_members \
+         (id, company_id, project_id, subject_type, subject_id, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+    )
+    .bind(new_id().to_string())
+    .bind(company_id.to_string())
+    .bind(project_id.to_owned())
+    .bind(kind.to_owned())
+    .bind(subject.to_owned())
+    .bind(fmt_time(now()))
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The private project of the person a task without a project belongs
+/// to, made on first use (TS `ensurePersonalPrivateProject`).
+pub(crate) async fn personal_project_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    responsible: Option<&str>,
+    by: &IssueCreator,
+) -> StoreResult<Uuid> {
+    let known = [
+        responsible,
+        by.user_id.as_deref(),
+        by.responsible_user_id.as_deref(),
+    ];
+    let person = known
+        .into_iter()
+        .flatten()
+        .find(|id| identity_stampable(id));
+    let person = match person {
+        Some(person) => person,
+        None if by.agent_id.is_none() => LOCAL_BOARD,
+        None => return invalid("Private tasks require a responsible user"),
+    };
+    let stamp = fmt_time(now());
+    sqlx::query(
+        "INSERT INTO projects (id, company_id, name, description, status, visibility, \
+         personal_owner_user_id, privacy_owner_user_id, created_at, updated_at) \
+         VALUES (?, ?, 'My private tasks', \
+           'Private tasks visible only to people and agents explicitly granted access.', \
+           'in_progress', 'private', ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+    )
+    .bind(new_id().to_string())
+    .bind(company_id.to_string())
+    .bind(person.to_owned())
+    .bind(person.to_owned())
+    .bind(&stamp)
+    .bind(&stamp)
+    .execute(&mut *conn)
+    .await?;
+    let id: String = sqlx::query_scalar(
+        "SELECT id FROM projects WHERE company_id = ? AND personal_owner_user_id = ?",
+    )
+    .bind(company_id.to_string())
+    .bind(person.to_owned())
+    .fetch_one(&mut *conn)
+    .await?;
+    add_member_on(conn, company_id, &id, ("user", person)).await?;
+    parse_uuid("id", &id)
+}
+
+/// Every task below these, by either parent link.
+const BELOW: &str = "UNION SELECT c.id FROM below b CROSS JOIN issues c \
+     WHERE (c.parent_id = b.id OR c.privacy_parent_issue_id = b.id) AND c.company_id = ?";
+
+/// Make tasks private and give their assignees access. `root` is the
+/// privacy root for all of them; without one each keeps its own.
+async fn protect_on(
+    conn: &mut AnyConnection,
+    ids: &[String],
+    root: Option<&str>,
+    by: &IssueCreator,
+) -> StoreResult<()> {
+    for id in ids {
+        sqlx::query(
+            "UPDATE issues SET visibility = 'private', \
+             privacy_root_issue_id = COALESCE(?, privacy_root_issue_id, id), \
+             privacy_parent_issue_id = COALESCE(privacy_parent_issue_id, parent_id), \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(root.map(str::to_owned))
+        .bind(fmt_time(now()))
+        .bind(id.clone())
+        .execute(&mut *conn)
+        .await?;
+        share_with_assignee_on(conn, parse_uuid("id", id)?, by).await?;
+    }
+    Ok(())
+}
+
+async fn issue_privacy_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    issue_id: Uuid,
+) -> StoreResult<IssuePrivacy> {
+    sqlx::query_as(
+        "SELECT visibility, privacy_root_issue_id, privacy_parent_issue_id, project_id, \
+         responsible_user_id, created_by_user_id, assignee_user_id \
+         FROM issues WHERE id = ? AND company_id = ?",
+    )
+    .bind(issue_id.to_string())
+    .bind(company_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound(format!("issue {issue_id}")))
+}
+
+/// The private project the task is in, and the root of what is private
+/// above it.
+async fn held_private_by_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    issue: &IssuePrivacy,
+) -> StoreResult<(Option<ProjectPrivacy>, Option<String>)> {
+    let project: Option<ProjectPrivacy> = sqlx::query_as(
+        "SELECT visibility, privacy_owner_user_id, personal_owner_user_id FROM projects \
+         WHERE id = ? AND company_id = ? AND visibility <> 'open'",
+    )
+    .bind(issue.project_id.clone().unwrap_or_default())
+    .bind(company_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let above = match issue.privacy_parent_issue_id.as_deref() {
+        Some(parent) => {
+            let parent = parse_uuid("privacy_parent_issue_id", parent)?;
+            privacy_root_under(conn, company_id, parent).await?
+        }
+        None => None,
+    };
+    Ok((project, above))
+}
+
+/// Make a task private with everything below it, or open the task alone.
+/// The caller holds the company's tree lock.
+pub(crate) async fn set_issue_privacy_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    issue_id: Uuid,
+    private: bool,
+    by: &IssueCreator,
+) -> StoreResult<()> {
+    let issue = issue_privacy_on(conn, company_id, issue_id).await?;
+    let (project, above) = held_private_by_on(conn, company_id, &issue).await?;
+    if !private {
+        if project.is_some_and(|project| project.personal_owner_user_id.is_none()) {
+            return invalid("Move this task out of its private project before making it public");
+        }
+        if above.is_some() {
+            return invalid("A task cannot be made public while it inherits private access");
+        }
+        // Its personal project, the only private one left, stays behind.
+        sqlx::query(
+            "UPDATE issues SET visibility = 'open', privacy_root_issue_id = NULL, \
+             project_id = CASE WHEN EXISTS (SELECT 1 FROM projects p \
+               WHERE p.id = issues.project_id AND p.visibility <> 'open') \
+               THEN NULL ELSE project_id END, updated_at = ? WHERE id = ?",
+        )
+        .bind(fmt_time(now()))
+        .bind(issue_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        return Ok(());
+    }
+    if issue.project_id.is_none() && above.is_none() {
+        let responsible = issue.responsible_user_id.as_deref();
+        let project = personal_project_on(conn, company_id, responsible, by).await?;
+        sqlx::query("UPDATE issues SET project_id = ? WHERE id = ?")
+            .bind(project.to_string())
+            .bind(issue_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+    }
+    let root = above
+        .or(issue.privacy_root_issue_id)
+        .unwrap_or_else(|| issue_id.to_string());
+    let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "WITH RECURSIVE below (id) AS (SELECT i.id FROM issues i WHERE i.id = ? {BELOW}) \
+         SELECT id FROM below"
+    )))
+    .bind(issue_id.to_string())
+    .bind(company_id.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    protect_on(conn, &ids, Some(&root), by).await
+}
+
+/// How these people and agents are shown.
+async fn subjects_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    wanted: BTreeSet<(String, String)>,
+) -> StoreResult<BTreeMap<(String, String), AccessSubject>> {
+    let mut shown = BTreeMap::new();
+    for (kind, id) in wanted {
+        let row: Option<(String, Option<String>)> = if kind == "agent" {
+            sqlx::query_as(
+                "SELECT name, CAST(NULL AS TEXT) FROM agents WHERE id = ? AND company_id = ?",
+            )
+            .bind(id.clone())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+        } else {
+            sqlx::query_as("SELECT name, image FROM \"user\" WHERE id = ?")
+                .bind(id.clone())
+                .fetch_optional(&mut *conn)
+                .await?
+        };
+        let subject = row.map_or_else(AccessSubject::default, |(name, image)| {
+            let initials: String = name
+                .split_whitespace()
+                .take(2)
+                .filter_map(|part| part.chars().next())
+                .flat_map(char::to_uppercase)
+                .collect();
+            AccessSubject {
+                subject_initials: Some(initials).filter(|text| !text.is_empty()),
+                subject_display_name: Some(name),
+                subject_avatar_url: image,
+            }
+        });
+        shown.insert((kind, id), subject);
+    }
+    Ok(shown)
+}
+
+async fn name_entries_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    entries: &mut [IssueAccessEntry],
+) -> StoreResult<()> {
+    let key = |entry: &IssueAccessEntry| (entry.subject_type.clone(), entry.subject_id.clone());
+    let wanted = entries.iter().map(key).collect();
+    let shown = subjects_on(conn, company_id, wanted).await?;
+    for entry in entries {
+        entry.subject = shown.get(&key(entry)).cloned().unwrap_or_default();
+    }
+    Ok(())
+}
+
+impl Store {
+    pub async fn issue_privacy(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<IssuePrivacy> {
+        let mut conn = self.pool.acquire().await?;
+        issue_privacy_on(&mut conn, company_id, issue_id).await
+    }
+
+    pub async fn issue_privacy_constraints(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<IssuePrivacyConstraints> {
+        let mut conn = self.pool.acquire().await?;
+        let issue = issue_privacy_on(&mut conn, company_id, issue_id).await?;
+        let (project, above) = held_private_by_on(&mut conn, company_id, &issue).await?;
+        let personal = project
+            .as_ref()
+            .is_some_and(|project| project.personal_owner_user_id.is_some());
+        Ok(IssuePrivacyConstraints {
+            public_blocked_by: if project.is_some() && !personal {
+                Some("project")
+            } else {
+                above.map(|_| "parent")
+            },
+            leaves_personal_project: personal,
+        })
+    }
+
+    /// Everyone who may open a task and why, revoked grants included.
+    /// Access that comes from a task above which `scope` may not read is
+    /// shown as inherited, without naming that task.
+    pub async fn issue_access(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        scope: &ReadScope,
+    ) -> StoreResult<Vec<IssueAccessEntry>> {
+        let mut conn = self.pool.acquire().await?;
+        let conn = &mut *conn;
+        type Above = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        );
+        let chain: Vec<Above> = sqlx::query_as(
+            "WITH RECURSIVE above (id) AS (\
+               SELECT i.id FROM issues i WHERE i.id = ? AND i.company_id = ? \
+               UNION \
+               SELECT p.id FROM above a JOIN issues c ON c.id = a.id \
+                 JOIN issues p ON p.id = c.privacy_parent_issue_id \
+                   AND p.company_id = c.company_id \
+               WHERE p.visibility <> 'open' OR EXISTS (SELECT 1 FROM projects j \
+                 WHERE j.id = p.project_id AND j.visibility <> 'open')) \
+             SELECT i.id, i.project_id, i.responsible_user_id, i.created_by_user_id, i.created_at \
+             FROM above a JOIN issues i ON i.id = a.id",
+        )
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        let ids = chain
+            .iter()
+            .map(|row| parse_uuid("id", &row.0))
+            .collect::<StoreResult<BTreeSet<_>>>()?;
+        let readable = readable_issue_ids_on(conn, company_id, scope, &ids).await?;
+        let here = issue_id.to_string();
+        let shown = |id: &str| {
+            let named = Uuid::parse_str(id).is_ok_and(|id| readable.contains(&id));
+            if named { id.to_owned() } else { here.clone() }
+        };
+        let mut entries = Vec::new();
+        for row in &chain {
+            let grants: Vec<GrantRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {GRANT_COLUMNS} FROM issue_access_grants WHERE issue_id = ?"
+            )))
+            .bind(row.0.clone())
+            .fetch_all(&mut *conn)
+            .await?;
+            entries.extend(grants.into_iter().map(|grant| IssueAccessEntry {
+                inherited: row.0 != here,
+                issue_id: shown(&row.0),
+                ..grant_entry(grant)
+            }));
+        }
+        entries.sort_by(|a, b| (&b.created_at, &b.id).cmp(&(&a.created_at, &a.id)));
+        let projects: BTreeSet<&String> = chain.iter().filter_map(|row| row.1.as_ref()).collect();
+        for project in projects {
+            let members: Vec<(String, String, String, String)> = sqlx::query_as(
+                "SELECT m.id, m.subject_type, m.subject_id, m.created_at \
+                 FROM project_access_members m JOIN projects p ON p.id = m.project_id \
+                 WHERE m.project_id = ? AND p.company_id = ? AND p.visibility <> 'open' \
+                 ORDER BY m.created_at, m.id",
+            )
+            .bind(project.clone())
+            .bind(company_id.to_string())
+            .fetch_all(&mut *conn)
+            .await?;
+            entries.extend(members.into_iter().map(|member| IssueAccessEntry {
+                id: format!("project:{}", member.0),
+                issue_id: here.clone(),
+                subject_type: member.1,
+                subject_id: member.2,
+                source: "project".to_owned(),
+                granted_by_user_id: None,
+                granted_by_agent_id: None,
+                created_at: member.3,
+                revoked_at: None,
+                inherited: true,
+                subject: AccessSubject::default(),
+            }));
+        }
+        for (id, _, responsible, created_by, created_at) in &chain {
+            let owners: BTreeSet<&String> =
+                [responsible, created_by].into_iter().flatten().collect();
+            entries.extend(owners.into_iter().map(|person| IssueAccessEntry {
+                id: format!("owner:{}:{person}", shown(id)),
+                issue_id: shown(id),
+                subject_type: "user".to_owned(),
+                subject_id: person.clone(),
+                source: "owner".to_owned(),
+                granted_by_user_id: None,
+                granted_by_agent_id: None,
+                created_at: created_at.clone(),
+                revoked_at: None,
+                inherited: *id != here,
+                subject: AccessSubject::default(),
+            }));
+        }
+        name_entries_on(conn, company_id, &mut entries).await?;
+        Ok(entries)
+    }
+
+    /// Whether this is an agent, or an active person, of the company.
+    pub async fn is_access_subject(
+        &self,
+        company_id: Uuid,
+        kind: &str,
+        id: &str,
+    ) -> StoreResult<bool> {
+        let sql = if kind == "agent" {
+            "SELECT id FROM agents WHERE company_id = ? AND id = ?"
+        } else {
+            "SELECT id FROM company_memberships WHERE company_id = ? AND principal_id = ? \
+             AND principal_type = 'user' AND status = 'active'"
+        };
+        let found: Option<String> = sqlx::query_scalar(sql)
+            .bind(company_id.to_string())
+            .bind(id.to_owned())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(found.is_some())
+    }
+
+    /// Give a person or agent access to a task and what is below it.
+    /// Returns the grant and whether it is new.
+    pub async fn grant_issue_access(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        subject: (&str, &str),
+        by: &IssueCreator,
+    ) -> StoreResult<(IssueAccessEntry, bool)> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let created = grant_on(&mut tx, &issue_id.to_string(), subject, "explicit", by).await?;
+        let grant: GrantRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {GRANT_COLUMNS} FROM issue_access_grants \
+             WHERE issue_id = ? AND subject_type = ? AND subject_id = ? AND revoked_at IS NULL"
+        )))
+        .bind(issue_id.to_string())
+        .bind(subject.0.to_owned())
+        .bind(subject.1.to_owned())
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut grant = [grant_entry(grant)];
+        name_entries_on(&mut tx, company_id, &mut grant).await?;
+        tx.commit().await?;
+        let [grant] = grant;
+        Ok((grant, created))
+    }
+
+    /// Take back one of the task's own grants, if it is still active.
+    pub async fn revoke_issue_access(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        grant_id: Uuid,
+    ) -> StoreResult<Option<IssueAccessEntry>> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let done = sqlx::query(
+            "UPDATE issue_access_grants SET revoked_at = ? \
+             WHERE id = ? AND issue_id = ? AND revoked_at IS NULL",
+        )
+        .bind(fmt_time(now()))
+        .bind(grant_id.to_string())
+        .bind(issue_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let grant: GrantRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {GRANT_COLUMNS} FROM issue_access_grants WHERE id = ?"
+        )))
+        .bind(grant_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut grant = [grant_entry(grant)];
+        name_entries_on(&mut tx, company_id, &mut grant).await?;
+        tx.commit().await?;
+        let [grant] = grant;
+        Ok(Some(grant))
+    }
+
+    pub async fn project_privacy(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+    ) -> StoreResult<ProjectPrivacy> {
+        sqlx::query_as(
+            "SELECT visibility, privacy_owner_user_id, personal_owner_user_id \
+             FROM projects WHERE id = ? AND company_id = ?",
+        )
+        .bind(project_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("project {project_id}")))
+    }
+
+    /// Open a project, or make it private with every task in it and
+    /// below those. Work made private this way stays so when the project
+    /// is opened again.
+    pub async fn set_project_privacy(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+        private: bool,
+        by: &IssueCreator,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let owners: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT privacy_owner_user_id, personal_owner_user_id FROM projects \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(project_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((privacy_owner, personal_owner)) = owners else {
+            return Err(StoreError::NotFound(format!("project {project_id}")));
+        };
+        sqlx::query("UPDATE projects SET visibility = ?, updated_at = ? WHERE id = ?")
+            .bind(if private { "private" } else { "open" })
+            .bind(fmt_time(now()))
+            .bind(project_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        if private {
+            let agent = by.agent_id.map(|id| id.to_string());
+            let people = [
+                &privacy_owner,
+                &personal_owner,
+                &by.user_id,
+                &by.responsible_user_id,
+            ];
+            let people = people.into_iter().flatten();
+            let people = people.filter(|id| identity_stampable(id));
+            let members = people
+                .map(|id| ("user", id))
+                .chain(agent.iter().map(|id| ("agent", id)));
+            for (kind, id) in members {
+                let project = project_id.to_string();
+                add_member_on(&mut tx, company_id, &project, (kind, id)).await?;
+            }
+            let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "WITH RECURSIVE below (id) AS (\
+                   SELECT i.id FROM issues i WHERE i.project_id = ? AND i.company_id = ? {BELOW}) \
+                 SELECT id FROM below"
+            )))
+            .bind(project_id.to_string())
+            .bind(company_id.to_string())
+            .bind(company_id.to_string())
+            .fetch_all(&mut *tx)
+            .await?;
+            protect_on(&mut tx, &ids, None, by).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Who may open a private project.
+    pub async fn project_access(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+    ) -> StoreResult<Vec<ProjectAccessEntry>> {
+        let rows = self
+            .list_project_access_members(company_id, project_id)
+            .await?;
+        let mut conn = self.pool.acquire().await?;
+        let key = |kind: &str, id: &str| (kind.to_owned(), id.to_owned());
+        let wanted = rows
+            .iter()
+            .map(|row| key(&row.subject_type, &row.subject_id))
+            .collect();
+        let shown = subjects_on(&mut conn, company_id, wanted).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ProjectAccessEntry {
+                subject: shown
+                    .get(&key(&row.subject_type, &row.subject_id))
+                    .cloned()
+                    .unwrap_or_default(),
+                id: row.id.to_string(),
+                company_id,
+                project_id,
+                subject_type: row.subject_type,
+                subject_id: row.subject_id,
+                created_at: row.created_at.to_string(),
+            })
+            .collect())
+    }
+
+    /// Returns whether there was such a member.
+    pub async fn remove_project_access_member(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+        member_id: Uuid,
+    ) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "DELETE FROM project_access_members WHERE id = ? AND company_id = ? AND project_id = ?",
+        )
+        .bind(member_id.to_string())
+        .bind(company_id.to_string())
+        .bind(project_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Whether this person may open the task and project something is
+    /// bound to. Someone unknown, or no longer in the company, may only
+    /// use what is open to everyone.
+    pub async fn person_may_use_work(
+        &self,
+        company_id: Uuid,
+        person: Option<&str>,
+        issue_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+    ) -> StoreResult<bool> {
+        let person = person.unwrap_or_default();
+        let admin: Option<String> =
+            sqlx::query_scalar("SELECT id FROM \"user\" WHERE id = ? AND is_instance_admin = 1")
+                .bind(person.to_owned())
+                .fetch_optional(&self.pool)
+                .await?;
+        let scope = if admin.is_some() || person == LOCAL_BOARD {
+            ReadScope::Admin(person.to_owned())
+        } else if self.is_access_subject(company_id, "user", person).await? {
+            ReadScope::User(person.to_owned())
+        } else {
+            ReadScope::User(String::new())
+        };
+        if let Some(issue_id) = issue_id {
+            let ids = BTreeSet::from([issue_id]);
+            let readable = self.readable_issue_ids(company_id, &scope, &ids).await?;
+            if readable.is_empty() {
+                return Ok(false);
+            }
+        }
+        match project_id {
+            Some(project_id) => self.project_readable(company_id, &scope, project_id).await,
+            None => Ok(true),
+        }
+    }
+}

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use paperclip_db::resource_visibility::{ReadScope, issue_read_condition};
-use paperclip_db::{IssueCreator, NewIssue, Store};
+use paperclip_db::{IssueCreator, IssueUpdate, NewIssue, Store};
 use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
 use serde_json::json;
 use uuid::Uuid;
@@ -943,5 +943,186 @@ fn a_person_nobody_asked_for_is_chosen_among_the_readers() {
         .await
         .expect("activity");
         assert_eq!(noted, 1);
+    });
+}
+
+impl World {
+    async fn set_private(&self, issue: Uuid, private: bool, by: &str) -> Result<(), String> {
+        let change = IssueUpdate {
+            private: Some(private),
+            by: IssueCreator {
+                user_id: Some(by.to_owned()),
+                ..IssueCreator::default()
+            },
+            ..IssueUpdate::default()
+        };
+        let done = self.store.update_issue(issue, change).await;
+        done.map(|_| ()).map_err(|err| err.to_string())
+    }
+
+    async fn project_of(&self, issue: Uuid) -> Option<Uuid> {
+        self.store.get_issue(issue).await.expect("issue").project_id
+    }
+}
+
+#[test]
+fn making_a_task_private_takes_everything_below_it_along() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let by_ann = IssueCreator {
+            user_id: Some("ann".to_owned()),
+            ..IssueCreator::default()
+        };
+        let top = w.issue_by(None, &by_ann).await;
+        let child = w.issue_by(Some(top), &by_ann).await;
+        let below = w.issue_by(Some(child), &by_ann).await;
+        let beside = w.issue_by(None, &by_ann).await;
+        w.run(
+            "UPDATE issues SET assignee_user_id = 'cat' WHERE id = ?",
+            &[&below.to_string()],
+        )
+        .await;
+        for id in [top, child, below, beside] {
+            assert!(w.reads(&user("bob"), id).await);
+        }
+
+        w.set_private(top, true, "ann").await.expect("private");
+        for (id, open) in [(top, false), (child, false), (below, false), (beside, true)] {
+            assert_eq!(w.reads(&user("bob"), id).await, open);
+            assert!(w.reads(&user("ann"), id).await);
+        }
+        // Its assignee keeps the one below, also once it is someone else's.
+        assert!(w.reads(&user("cat"), below).await);
+        assert!(!w.reads(&user("cat"), child).await);
+        w.run(
+            "UPDATE issues SET assignee_user_id = NULL WHERE id = ?",
+            &[&below.to_string()],
+        )
+        .await;
+        assert!(w.reads(&user("cat"), below).await);
+
+        // It went to Ann's personal project, one for all of her tasks.
+        let personal = w.project_of(top).await.expect("project");
+        w.set_private(beside, true, "ann").await.expect("private");
+        assert_eq!(w.project_of(beside).await, Some(personal));
+        assert_eq!(w.project_of(child).await, None);
+        let ids = BTreeSet::from([personal]);
+        let readable = async |scope: &ReadScope| {
+            let ids = w.store.readable_project_ids(w.company, scope, &ids).await;
+            !ids.expect("projects").is_empty()
+        };
+        assert!(readable(&user("ann")).await);
+        assert!(!readable(&user("bob")).await);
+
+        // Opening it leaves the project; what is below stays private.
+        let refused = w.set_private(child, false, "ann").await.unwrap_err();
+        assert!(refused.contains("inherits private access"), "{refused}");
+        w.set_private(top, false, "ann").await.expect("open");
+        assert_eq!(w.project_of(top).await, None);
+        assert!(w.reads(&user("bob"), top).await);
+        assert!(!w.reads(&user("bob"), child).await);
+        w.set_private(child, false, "ann").await.expect("open");
+        assert!(w.reads(&user("bob"), child).await);
+        assert!(!w.reads(&user("bob"), below).await);
+    });
+}
+
+#[test]
+fn a_private_project_protects_its_tasks_and_what_is_below_them() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let by = |id: &str| IssueCreator {
+            user_id: Some(id.to_owned()),
+            ..IssueCreator::default()
+        };
+        let project = w.project("open").await;
+        let inside = w.issue(None, Some(project)).await;
+        let outside = w.issue(Some(inside), None).await;
+        w.run(
+            "UPDATE issues SET assignee_user_id = 'cat' WHERE id = ?",
+            &[&outside.to_string()],
+        )
+        .await;
+        let ann = by("ann");
+        let change = w.store.set_project_privacy(w.company, project, true, &ann);
+        change.await.expect("private");
+        for id in [inside, outside] {
+            assert!(!w.reads(&user("bob"), id).await);
+            assert!(w.reads(&user("ann"), id).await);
+        }
+        assert!(w.reads(&user("cat"), outside).await);
+        assert!(!w.reads(&user("cat"), inside).await);
+        let refused = w.set_private(inside, false, "ann").await.unwrap_err();
+        assert!(refused.contains("private project"), "{refused}");
+        // A task made there is private, and its assignee may open it.
+        let new = w.issue(None, Some(project)).await;
+        assert!(!w.reads(&user("bob"), new).await);
+
+        // Opening the project opens none of them.
+        let change = w.store.set_project_privacy(w.company, project, false, &ann);
+        change.await.expect("open");
+        for id in [inside, outside] {
+            assert!(!w.reads(&user("bob"), id).await);
+        }
+        w.set_private(inside, false, "ann").await.expect("open");
+        assert!(w.reads(&user("bob"), inside).await);
+        assert_eq!(w.project_of(inside).await, Some(project));
+    });
+}
+
+#[test]
+fn a_task_can_start_private() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let ann = IssueCreator {
+            user_id: Some("ann".to_owned()),
+            private: true,
+            ..IssueCreator::default()
+        };
+        let own = w.issue_by(None, &ann).await;
+        assert!(w.reads(&user("ann"), own).await);
+        assert!(!w.reads(&user("bob"), own).await);
+        assert!(w.project_of(own).await.is_some());
+        // Below private work it stays where it was put.
+        let sub = w.issue_by(Some(own), &ann).await;
+        assert_eq!(w.project_of(sub).await, None);
+
+        // An agent keeps access to what it made, and needs a person.
+        let for_ann = IssueCreator {
+            user_id: None,
+            agent_id: Some(w.agent),
+            responsible_user_id: Some("ann".to_owned()),
+            ..ann.clone()
+        };
+        let made = w.issue_by(None, &for_ann).await;
+        let agent = ReadScope::Agent {
+            agent_id: w.agent,
+            on_behalf_of: None,
+        };
+        assert!(w.reads(&agent, made).await);
+        assert!(w.reads(&user("ann"), made).await);
+        assert!(!w.reads(&user("bob"), made).await);
+        let alone = IssueCreator {
+            responsible_user_id: None,
+            ..for_ann
+        };
+        let new = new_issue(None, None);
+        let refused = w
+            .store
+            .create_issue_stamped(w.company, Uuid::now_v7(), None, &new, &alone)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("responsible user"),
+            "{refused}"
+        );
+        // The local operator has no user record, and gets a project too.
+        let nobody = IssueCreator {
+            private: true,
+            ..IssueCreator::default()
+        };
+        let local = w.issue_by(None, &nobody).await;
+        assert!(w.project_of(local).await.is_some());
+        assert!(!w.reads(&user("bob"), local).await);
     });
 }

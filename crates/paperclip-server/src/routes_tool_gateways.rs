@@ -2347,6 +2347,30 @@ async fn session_from_bearer(
         originating_agent_id = token_row.created_by_agent_id;
     }
 
+    // A client's token works only while whoever made it may open the work
+    // the gateway is bound to (D81). A run's own access is checked with
+    // the run (D82).
+    if token_row.subject_type != "heartbeat_run" {
+        let maker = token_row.created_by_user_id.as_deref();
+        let maker = maker.or(token_row.responsible_user_id.as_deref());
+        let (issue, project) = (gateway.issue_id, gateway.project_id);
+        let allowed = state
+            .store
+            .person_may_use_work(gateway.company_id, maker, issue, project)
+            .await?;
+        if !allowed {
+            return Err(session_fail(
+                state,
+                locator_kind,
+                locator_value,
+                token,
+                "gateway_token_invalid",
+                meta,
+            )
+            .await);
+        }
+    }
+
     state
         .store
         .touch_gateway_token(gateway.company_id, token_row.id)

@@ -16,6 +16,7 @@
 
 pub mod ai_connections;
 pub mod external_objects;
+pub mod issue_privacy;
 pub mod queued_comments;
 pub mod resource_visibility;
 pub mod tree_control;
@@ -1355,6 +1356,9 @@ pub struct IssueCreator {
     pub agent_id: Option<Uuid>,
     pub run_id: Option<Uuid>,
     pub responsible_user_id: Option<String>,
+    /// They asked for it to be private. What it is placed under can make
+    /// it private without that.
+    pub private: bool,
 }
 
 impl IssueCreator {
@@ -1634,6 +1638,7 @@ fn project_from(row: &sqlx::any::AnyRow) -> StoreResult<Project> {
         goal_id: opt_uuid(row, "goal_id")?,
         name: text(row, "name")?,
         description: opt_text(row, "description")?,
+        visibility: text(row, "visibility")?,
         status: status("status", &text(row, "status")?)?,
         lead_agent_id: opt_uuid(row, "lead_agent_id")?,
         created_at: parse_time("created_at", &text(row, "created_at")?)?,
@@ -1650,6 +1655,7 @@ fn issue_from(row: &sqlx::any::AnyRow) -> StoreResult<Issue> {
         parent_id: opt_uuid(row, "parent_id")?,
         title: text(row, "title")?,
         description: opt_text(row, "description")?,
+        visibility: text(row, "visibility")?,
         status: status("status", &text(row, "status")?)?,
         priority: status("priority", &text(row, "priority")?)?,
         assignee_agent_id: opt_uuid(row, "assignee_agent_id")?,
@@ -4031,20 +4037,40 @@ impl Store {
         name: &str,
         lead_agent_id: Option<Uuid>,
     ) -> StoreResult<Project> {
+        let nobody = IssueCreator::default();
+        self.create_project_by(company_id, goal_id, name, lead_agent_id, &nobody)
+            .await
+    }
+
+    /// The person who makes a project, or whom its agent acts for, owns
+    /// its privacy.
+    pub async fn create_project_by(
+        &self,
+        company_id: Uuid,
+        goal_id: Option<Uuid>,
+        name: &str,
+        lead_agent_id: Option<Uuid>,
+        by: &IssueCreator,
+    ) -> StoreResult<Project> {
         self.validate_same_company_ref("goals", "goal", goal_id, company_id)
             .await?;
         self.validate_same_company_ref("agents", "agent", lead_agent_id, company_id)
             .await?;
+        let owner = by.user_id.as_ref().or(by.responsible_user_id.as_ref());
+        let owner = owner.filter(|id| identity_stampable(id)).cloned();
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
-            "INSERT INTO projects (id, company_id, goal_id, name, lead_agent_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO projects (id, company_id, goal_id, name, lead_agent_id, privacy_owner_user_id, \
+             visibility, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
         .bind(goal_id.map(|u| u.to_string()))
         .bind(name)
         .bind(lead_agent_id.map(|u| u.to_string()))
+        .bind(owner)
+        .bind(if by.private { "private" } else { "open" })
         .bind(&stamp)
         .bind(&stamp)
         .execute(&self.pool)
@@ -4055,6 +4081,9 @@ impl Store {
                 "referenced goal or agent belongs to another company or does not exist".to_owned(),
             )
         })?;
+        if by.private {
+            self.set_project_privacy(company_id, id, true, by).await?;
+        }
         self.get_project(id).await
     }
 
@@ -4263,10 +4292,25 @@ impl Store {
         let number = int(&number_row, "issue_counter")?;
         let identifier = format_issue_identifier(&issue_prefix, number)
             .map_err(|e| StoreError::InvalidData("issue_prefix".to_owned(), e.to_string()))?;
-        let privacy =
+        let mut privacy =
             resource_visibility::new_issue_privacy_on(conn, company_id, id, new, creator.run_id)
                 .await?;
+        let inherited = privacy
+            .root
+            .as_ref()
+            .is_some_and(|root| *root != id.to_string());
         let responsible = Self::new_issue_responsible_on(conn, company_id, new, creator).await?;
+        let mut project_id = new.project_id;
+        if creator.private && !inherited {
+            privacy.root = Some(id.to_string());
+            if project_id.is_none() {
+                let person = responsible.as_deref();
+                let personal =
+                    issue_privacy::personal_project_on(conn, company_id, person, creator).await?;
+                project_id = Some(personal);
+            }
+        }
+        let private = privacy.root.is_some();
         sqlx::query(
             "INSERT INTO issues (id, company_id, project_id, goal_id, parent_id, title, description, \
              priority, assignee_agent_id, assignee_user_id, issue_number, identifier, source_trust, created_at, updated_at, \
@@ -4276,7 +4320,7 @@ impl Store {
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
-        .bind(new.project_id.map(|u| u.to_string()))
+        .bind(project_id.map(|u| u.to_string()))
         .bind(new.goal_id.map(|u| u.to_string()))
         .bind(new.parent_id.map(|u| u.to_string()))
         .bind(&new.title)
@@ -4289,11 +4333,7 @@ impl Store {
         .bind(source_trust.map(p10_encode).transpose()?)
         .bind(&stamp)
         .bind(&stamp)
-        .bind(if privacy.root.is_some() {
-            "private"
-        } else {
-            "open"
-        })
+        .bind(if private { "private" } else { "open" })
         .bind(privacy.root)
         .bind(privacy.parent.map(|u| u.to_string()))
         .bind(creator.user_id.as_deref().filter(|id| identity_stampable(id)))
@@ -4330,6 +4370,9 @@ impl Store {
             .bind(&stamp)
             .execute(&mut *conn)
             .await?;
+        }
+        if private {
+            issue_privacy::share_new_issue_on(conn, id, inherited, creator).await?;
         }
         Ok(id)
     }
@@ -4392,7 +4435,7 @@ impl Store {
             ));
         }
         let id = new_id();
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tree_write(company_id).await?;
         let conn = &mut *tx;
         Self::create_issue_in_tx(conn, company_id, id, &new, &IssueCreator::default(), None)
             .await?;
@@ -4427,7 +4470,7 @@ impl Store {
                 "issue can only have one assignee".to_owned(),
             ));
         }
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tree_write(company_id).await?;
         let conn = &mut *tx;
         Self::create_issue_in_tx(conn, company_id, id, new, creator, source_trust).await?;
         tx.commit().await?;
@@ -16095,6 +16138,10 @@ pub struct IssueUpdate {
     pub priority: Option<IssuePriority>,
     pub assignee_agent_id: Option<Option<Uuid>>,
     pub assignee_user_id: Option<Option<String>>,
+    /// Make it private with everything below it, or open it.
+    pub private: Option<bool>,
+    /// Who changes it.
+    pub by: IssueCreator,
 }
 
 impl Store {
@@ -16519,12 +16566,16 @@ impl Store {
     }
 
     pub async fn update_issue(&self, id: Uuid, upd: IssueUpdate) -> StoreResult<Issue> {
-        let cur = self.get_issue(id).await?;
-        self.validate_same_company_ref(
+        let company_id = self.get_issue(id).await?.company_id;
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let cur = Self::get_issue_on(&mut *tx, id).await?;
+        let assignee = upd.assignee_agent_id.flatten();
+        Self::validate_same_company_ref_tx(
+            &mut tx,
             "agents",
             "assignee agent",
-            upd.assignee_agent_id.flatten(),
-            cur.company_id,
+            assignee,
+            company_id,
         )
         .await?;
         let assignee_agent = upd.assignee_agent_id.unwrap_or(cur.assignee_agent_id);
@@ -16536,18 +16587,27 @@ impl Store {
                 "issue can only have one assignee".to_owned(),
             ));
         }
+        let reassigned =
+            assignee_agent != cur.assignee_agent_id || assignee_user != cur.assignee_user_id;
         sqlx::query(
-            "UPDATE issues SET title = ?, description = ?, priority = ?, assignee_agent_id = ?,              assignee_user_id = ?, updated_at = ? WHERE id = ?",
+            "UPDATE issues SET title = ?, description = ?, priority = ?, assignee_agent_id = ?, \
+             assignee_user_id = ?, updated_at = ? WHERE id = ?",
         )
-        .bind(upd.title.unwrap_or(cur.title.clone()))
-        .bind(upd.description.unwrap_or(cur.description.clone()))
+        .bind(upd.title.unwrap_or(cur.title))
+        .bind(upd.description.unwrap_or(cur.description))
         .bind(upd.priority.unwrap_or(cur.priority).as_str())
         .bind(assignee_agent.map(|u| u.to_string()))
         .bind(assignee_user)
         .bind(fmt_time(now()))
         .bind(id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if let Some(private) = upd.private {
+            issue_privacy::set_issue_privacy_on(&mut tx, company_id, id, private, &upd.by).await?;
+        } else if reassigned {
+            issue_privacy::share_with_assignee_on(&mut tx, id, &upd.by).await?;
+        }
+        tx.commit().await?;
         self.get_issue(id).await
     }
 
@@ -49109,6 +49169,8 @@ impl Store {
         .bind(company_id.to_string())
         .execute(&mut *conn)
         .await?;
+        let by = IssueCreator::user(Some(decided_by_user_id));
+        issue_privacy::share_with_assignee_on(conn, issue_id, &by).await?;
         if let Some(text) = comment {
             Self::decision_effect_insert_comment(
                 conn,

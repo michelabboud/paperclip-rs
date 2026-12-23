@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::tree_control::TreeControlActor;
-use paperclip_db::{IssueUpdate, NewIssue};
+use paperclip_db::{IssueCreator, IssueUpdate, NewIssue};
 use paperclip_domain::{CostEvent, CostStatus, Issue, IssuePriority, IssueStatus, new_id, now};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -188,6 +188,16 @@ async fn issue_response(
     Ok(json_response(status, value))
 }
 
+/// `visibility` in a body: whether to make it private.
+fn parse_private(value: Option<&str>) -> Result<Option<bool>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some("private") => Ok(Some(true)),
+        Some("open") => Ok(Some(false)),
+        Some(_) => Err(validation("visibility must be open or private")),
+    }
+}
+
 fn parse_opt_uuid(value: &Option<String>, field: &str) -> Result<Option<Uuid>, ApiError> {
     match value {
         None => Ok(None),
@@ -268,6 +278,7 @@ struct CreateIssueBody {
     parent_id: Option<String>,
     assignee_agent_id: Option<String>,
     assignee_user_id: Option<String>,
+    visibility: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -279,6 +290,7 @@ struct PatchIssueBody {
     assignee_agent_id: Option<Option<String>>,
     assignee_user_id: Option<Option<String>>,
     status: Option<String>,
+    visibility: Option<String>,
     // Phase 11 S1.5: absent `None` / null `Some(None)` (clear) /
     // value `Some(Some(..))`. Board-only (D2 pin). Plain derive
     // cannot distinguish absent from null for Option<Option<_>>
@@ -527,6 +539,7 @@ async fn create_issue_inner(
         return Err(validation("title is required"));
     }
     let priority = parse_priority(&body.priority)?;
+    let private = parse_private(body.visibility.as_deref())? == Some(true);
     let project_id = parse_opt_uuid(&body.project_id, "projectId")?;
     let goal_id = parse_opt_uuid(&body.goal_id, "goalId")?;
     let parent_id = parent_override.or(parse_opt_uuid(&body.parent_id, "parentId")?);
@@ -632,7 +645,10 @@ async fn create_issue_inner(
                 assignee_user_id,
                 blocked_by_issue_ids: vec![],
             },
-            &crate::services::authorization::issue_creator(actor),
+            &IssueCreator {
+                private,
+                ..crate::services::authorization::issue_creator(actor)
+            },
         )
         .await
         .map_err(ApiError::from)?;
@@ -708,6 +724,11 @@ async fn patch_issue(
         return Err(validation("issue can only have one assignee"));
     }
     require_assignee_actor(&actor, &issue)?;
+    let private = parse_private(body.visibility.as_deref())?;
+    // The agent on a task may close it to others, never open it.
+    if private.is_some() && !(private == Some(true) && matches!(actor, Actor::Agent { .. })) {
+        crate::routes_privacy::require_issue_privacy_manager(&state, &actor, &issue).await?;
+    }
     if let Some(title) = &body.title
         && title.trim().is_empty()
     {
@@ -749,7 +770,8 @@ async fn patch_issue(
         || body.description.is_some()
         || priority.is_some()
         || assignee_agent_id.is_some()
-        || assignee_user_id.is_some();
+        || assignee_user_id.is_some()
+        || private.is_some();
     if has_other_fields {
         state
             .store
@@ -761,6 +783,8 @@ async fn patch_issue(
                     priority,
                     assignee_agent_id,
                     assignee_user_id,
+                    private,
+                    by: crate::services::authorization::issue_creator(&actor),
                 },
             )
             .await
@@ -800,6 +824,20 @@ async fn patch_issue(
             .map_err(ApiError::from)?;
     }
     let updated = state.store.get_issue(id).await.map_err(ApiError::from)?;
+    if updated.visibility != issue.visibility {
+        let details = json!({ "from": issue.visibility, "to": updated.visibility });
+        let entity = ("issue", id);
+        let action = "issue.visibility_changed";
+        crate::routes_privacy::log_privacy_change(
+            &state,
+            &actor,
+            issue.company_id,
+            action,
+            entity,
+            &details,
+        )
+        .await?;
+    }
     // RS1: re-sync title + description references after update.
     sync_issue_title_description(&state, &updated).await?;
     if body.execution_policy.is_some() {

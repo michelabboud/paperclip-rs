@@ -166,6 +166,22 @@ does not grant its project.
   the line without a project, so totals hold. TS names every project.
   Single finance events keep their amounts in the same way and lose the
   task, project, run and description the reader may not see.
+- D84 Making work private, as in TS: with everything below it, by either
+  parent link; opening it opens only the task itself, and only when
+  neither its project nor anything above keeps it private. A private task
+  without a project moves to its person's "My private tasks" project,
+  made on first use, and leaves it when opened. The local operator, who
+  has no user record, gets such a project too (TS has a real user there).
+  Assigning a private task gives lasting access until it is revoked.
+  Members of a private project are listed, added and removed as in TS.
+- D85 Different from TS: the access list of a task does not name a task
+  above it that the reader may not open, only that access is inherited.
+  Grants, members and changes of visibility are filed in the feed under
+  the task or project, so only its readers see them; TS files grants under
+  a type every member can read. A gateway token a client holds works only
+  while the person who made it may open the work the gateway is bound to.
+  TS's break-glass reading by administrators is not needed: here they may
+  open ordinary private work, though not other people's personal chats.
 - D83 A wakeup key sent by a caller is kept apart from the keys the server
   makes itself and from other callers' keys. A key replays the run it
   made, and TS shares one set of keys per company, so a guessed key

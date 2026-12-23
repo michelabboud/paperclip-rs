@@ -1230,6 +1230,7 @@ pub fn issue_creator(actor: &Actor) -> IssueCreator {
             agent_id: Some(*agent_id),
             run_id: *run_id,
             responsible_user_id: crate::routes_issues::d1_person(responsible_user_id),
+            private: false,
         },
         Actor::None => IssueCreator::default(),
     }

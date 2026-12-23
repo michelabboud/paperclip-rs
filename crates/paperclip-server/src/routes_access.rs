@@ -554,7 +554,7 @@ fn actor_principal(actor: &Actor) -> Option<(&'static str, String)> {
 /// Normalized human role for a board actor in a company:
 /// owner for LocalImplicit / instance-admin, else the active
 /// membership role (upstream `resolveActorHumanRole`).
-async fn resolve_actor_role(
+pub(crate) async fn resolve_actor_role(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,

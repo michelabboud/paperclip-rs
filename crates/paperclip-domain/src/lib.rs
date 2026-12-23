@@ -589,6 +589,9 @@ pub struct Project {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// `open` or `private`.
+    #[serde(default)]
+    pub visibility: String,
     pub status: ProjectStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_agent_id: Option<Uuid>,
@@ -615,6 +618,9 @@ pub struct Issue {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// `open` or `private`.
+    #[serde(default)]
+    pub visibility: String,
     pub status: IssueStatus,
     pub priority: IssuePriority,
     /// Exactly one assignee: an agent or a human user, never both.
