@@ -825,7 +825,7 @@ async fn move_folder(
     let folder_id = folder_path_uuid(&folder_id)?;
     for (id, missing) in [
         (Some(folder_id), "Folder not found"),
-        (input.parent_id, "Parent folder not found"),
+        (input.parent_id.flatten(), "Parent folder not found"),
     ] {
         require_shown_folder(&state, &actor, company_id, id, missing).await?;
     }
