@@ -3877,10 +3877,9 @@ mod tests {
         // Default threshold 2 with one matching approval -> 422.
         let (status, body) = send(router.clone(), post_json(&path, json!({}))).await;
         assert_eq!(status, HttpStatus::UNPROCESSABLE_ENTITY, "{body}");
-        assert!(
-            body["error"].as_str().expect("error").contains("found 1"),
-            "{body}"
-        );
+        // How many there are is not told: some may be on hidden tasks.
+        let error = "Trust rule requires 2 matching approved actions in the final rule scope";
+        assert_eq!(body["error"], error, "{body}");
 
         // Threshold 1 -> 201 exact-hash rule.
         let (status, body) = send(

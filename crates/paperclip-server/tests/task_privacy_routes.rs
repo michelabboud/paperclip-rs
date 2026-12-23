@@ -1807,14 +1807,8 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
         assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{method}");
     }
 
-    // Managing tools does not open the work they are bound to.
-    w.exec(
-        "INSERT INTO principal_permission_grants (id, company_id, principal_type, principal_id, \
-         permission_key, created_at, updated_at) \
-         SELECT 'grant', ?1, 'user', id, 'tools:admin', ?2, ?2 FROM \"user\" WHERE email = ?3",
-        &[&company, STAMP, &format!("{STRANGER}@example.test")],
-    )
-    .await;
+    // Managing tools, as every member may, does not open the work they
+    // are bound to.
     let gateway = Uuid::now_v7().to_string();
     w.exec(
         "INSERT INTO tool_profiles (id, company_id, profile_key, name, created_at, updated_at) \
@@ -1829,7 +1823,7 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
     )
     .await;
     let gateways = format!("/api/companies/{company}/tools/gateways");
-    let (status, _) = w.send("GET", &gateways, OWNER, None).await;
+    let (status, _) = w.send("GET", &gateways, VIEWER, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, body) = w.send("GET", &gateways, STRANGER, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
