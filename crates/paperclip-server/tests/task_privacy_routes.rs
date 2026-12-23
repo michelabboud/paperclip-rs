@@ -1660,6 +1660,13 @@ async fn a_case_keeps_every_source_it_was_written_from() {
             }
         }
     }
+    // Asking by a parent one may not read finds nothing.
+    let by_parent = format!("/api/companies/{}/cases?parent={}", w.company, touched[0]);
+    for (key, found) in [(OWNER, true), (STRANGER, false)] {
+        let (status, body) = w.send("GET", &by_parent, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(!body.as_array().unwrap().is_empty(), found, "{key} {body}");
+    }
     // Sending back the parent it was shown, none, changes nothing.
     let body = Some(json!({ "title": "Renamed", "parentCaseId": null }));
     let (status, body) = w.send("PATCH", &path, STRANGER, body).await;
@@ -1667,4 +1674,270 @@ async fn a_case_keeps_every_source_it_was_written_from() {
     let (_, body) = w.send("GET", &path, OWNER, None).await;
     assert_eq!(body["title"], "Renamed");
     assert_eq!(body["parentCaseId"], json!(touched[0]), "{body}");
+}
+
+#[tokio::test]
+async fn tools_and_skills_do_not_carry_hidden_work_along() {
+    let w = World::new().await;
+    let company = w.company.to_string();
+    let (open, secret) = (w.task("Open", None).await, w.private_task().await);
+    let vault = w.private_project().await;
+    let nowhere = Uuid::now_v7();
+
+    // A call for the secret task, made on a run that has no task.
+    let run = Uuid::now_v7().to_string();
+    w.exec(
+        "INSERT INTO heartbeat_runs (id, company_id, agent_id, status, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'running', ?4, ?4)",
+        &[&run, &company, &w.agent.to_string(), STAMP],
+    )
+    .await;
+    w.exec(
+        "INSERT INTO tool_invocations (id, company_id, agent_id, issue_id, run_id, tool_name, \
+         status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?1, 'send', 'succeeded', ?5, ?5)",
+        &[
+            &run,
+            &company,
+            &w.agent.to_string(),
+            &secret.to_string(),
+            STAMP,
+        ],
+    )
+    .await;
+    let path = format!("/api/companies/{company}/tools/runs/{run}/decisions");
+    for (key, calls) in [(OWNER, 1), (STRANGER, 0)] {
+        let (status, body) = w.send("GET", &path, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{key} {body}");
+        assert_eq!(body["decisions"].as_array().unwrap().len(), calls, "{key}");
+    }
+
+    // The folder of a private project is as far away as any other.
+    let base = std::env::temp_dir().join(format!("privacy-skill-{}", Uuid::now_v7()));
+    let (inside, outside) = (base.join("vault"), base.join("elsewhere"));
+    for dir in [&inside, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("NOTES.md"), "# Private words\n").unwrap();
+        std::fs::write(dir.join("settings.env"), "WORDS=private\n").unwrap();
+    }
+    // An open project whose folder holds another one of the private one's.
+    let shared = w.store.create_project(w.company, None, "Shared", None);
+    let shared = shared.await.unwrap().id;
+    let (around, nested) = (base.join("shared"), base.join("shared/nested"));
+    let kit = inside.join("kit");
+    for dir in [&around.join("tool"), &nested, &kit] {
+        std::fs::create_dir_all(dir).unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy();
+        let text = format!("---\nname: {name}\n---\n# {name}\n");
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+    std::fs::write(kit.join("plans.md"), "# Plans\n").unwrap();
+    for (project, name, cwd) in [
+        (vault, "Main", &inside),
+        (vault, "Nested", &nested),
+        (shared, "Main", &around),
+    ] {
+        w.exec(
+            "INSERT INTO project_workspaces (id, company_id, project_id, name, cwd, created_at, \
+             updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            &[
+                &Uuid::now_v7().to_string(),
+                &company,
+                &project.to_string(),
+                name,
+                &cwd.to_string_lossy(),
+                STAMP,
+            ],
+        )
+        .await;
+    }
+    let import = format!("/api/companies/{company}/skills/import");
+    let source = async |key: &'static str, file: std::path::PathBuf| {
+        let body = json!({ "source": file.to_string_lossy() });
+        w.send("POST", &import, key, Some(body)).await
+    };
+    let hidden = source(STRANGER, inside.join("NOTES.md")).await;
+    assert_eq!(hidden.0, StatusCode::FORBIDDEN, "{}", hidden.1);
+    assert_eq!(hidden, source(STRANGER, outside.join("NOTES.md")).await);
+    // Its readers import Markdown from it, and nothing else.
+    let (status, body) = source(ADMIN, inside.join("settings.env")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = source(ADMIN, inside.join("NOTES.md")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // Skills in the private folder are passed over, not imported along.
+    let (status, body) = source(STRANGER, around.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let slugs = body["imported"].as_array().unwrap().iter();
+    let slugs: Vec<_> = slugs.map(|skill| &skill["slug"]).collect();
+    assert_eq!(slugs, ["tool"], "{body}");
+    // An audit names the files of the folder only to its readers.
+    let (status, body) = source(ADMIN, kit.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let imported = body["imported"][0]["id"].as_str().unwrap().to_owned();
+    let audit = format!("/api/companies/{company}/skills/{imported}/audit");
+    for (key, named) in [(ADMIN, true), (STRANGER, false)] {
+        let (status, body) = w.send("POST", &audit, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{key} {body}");
+        assert_eq!(body.to_string().contains("plans.md"), named, "{key} {body}");
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+
+    // A skill scanned from it is the company's; where it came from is not.
+    let folder = w
+        .store
+        .ensure_project_skill_folder(w.company, vault, "Vault words")
+        .await
+        .unwrap()
+        .id;
+    let from = json!({
+        "sourceKind": "project_scan",
+        "projectId": vault,
+        "projectName": "Vault words",
+        "workspaceCwd": "/srv/vault-words",
+    });
+    let skill = w
+        .store
+        .import_legacy_company_skill(
+            w.company,
+            "local/scanned",
+            "scanned",
+            "Scanned",
+            None,
+            "local_path",
+            Some("/srv/vault-words/skills/scanned"),
+            Some(&from.to_string()),
+            "# Scanned",
+            None,
+        )
+        .await
+        .unwrap();
+    let skill = skill["id"].as_str().unwrap();
+    w.exec(
+        "UPDATE company_skills SET folder_id = ? WHERE id = ?",
+        &[&folder.to_string(), skill],
+    )
+    .await;
+    let skills = format!("/api/companies/{company}/skills");
+    let folders = format!("/api/companies/{company}/folders");
+    for (key, readable) in [(ADMIN, true), (STRANGER, false), (AGENT, false)] {
+        for path in [
+            skills.clone(),
+            format!("{skills}/{skill}"),
+            format!("{skills}/{skill}/fork-precheck"),
+            format!("{skills}/{imported}"),
+            format!("{skills}/{imported}/fork-precheck"),
+            format!("{folders}?kind=skill"),
+        ] {
+            let (status, body) = w.send("GET", &path, key, None).await;
+            assert_eq!(status, StatusCode::OK, "{key} {path} {body}");
+            let text = body.to_string().to_lowercase();
+            let (main, inner) = (inside.to_string_lossy(), nested.to_string_lossy());
+            let vault = vault.to_string();
+            for word in ["vault words", "vault-words", &main, &inner, &vault] {
+                assert!(readable || !text.contains(word), "{key} {path} {text}");
+            }
+            assert!(!readable || text.contains("vault"), "{key} {path} {text}");
+        }
+    }
+    let create = async |folder: Uuid| {
+        let body = json!({ "name": "Mine", "markdown": "# Mine", "folderId": folder });
+        w.send("POST", &skills, STRANGER, Some(body)).await
+    };
+    let hidden = create(folder).await;
+    assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{}", hidden.1);
+    assert_eq!(hidden, create(nowhere).await);
+    for (method, body) in [("PATCH", Some(json!({ "name": "Mine" }))), ("DELETE", None)] {
+        let hidden = format!("{folders}/{folder}");
+        let hidden = w.send(method, &hidden, STRANGER, body.clone()).await;
+        let missing = format!("{folders}/{nowhere}");
+        assert_eq!(hidden, w.send(method, &missing, STRANGER, body).await);
+        assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{method}");
+    }
+
+    // Managing tools, as every member may, does not open the work they
+    // are bound to.
+    let gateway = Uuid::now_v7().to_string();
+    w.exec(
+        "INSERT INTO tool_profiles (id, company_id, profile_key, name, created_at, updated_at) \
+         VALUES (?1, ?2, 'profile', 'Profile', ?3, ?3)",
+        &[&gateway, &company, STAMP],
+    )
+    .await;
+    w.exec(
+        "INSERT INTO tool_mcp_gateways (id, company_id, name, slug, profile_id, issue_id, \
+         created_at, updated_at) VALUES (?1, ?2, 'Gateway', 'gateway', ?1, ?3, ?4, ?4)",
+        &[&gateway, &company, &secret.to_string(), STAMP],
+    )
+    .await;
+    let gateways = format!("/api/companies/{company}/tools/gateways");
+    let (status, _) = w.send("GET", &gateways, VIEWER, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = w.send("GET", &gateways, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let one = format!("/api/tool-gateway/gateways/{gateway}");
+    for (method, path, body, expected) in [
+        (
+            "POST",
+            format!("{one}/tokens"),
+            json!({ "companyId": company, "name": "Mine", "clientLabel": "Mine" }),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "PATCH",
+            one.clone(),
+            json!({ "companyId": company, "name": "Mine" }),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "PATCH",
+            one.clone(),
+            json!({ "companyId": company, "status": "disabled" }),
+            StatusCode::OK,
+        ),
+    ] {
+        let (status, answer) = w.send(method, &path, STRANGER, Some(body)).await;
+        assert_eq!(status, expected, "{method} {path} {answer}");
+    }
+    let policies = format!("/api/companies/{company}/tools/policies");
+    for (field, target) in [("issueIds", secret), ("projectIds", vault)] {
+        let point = async |id: Uuid| {
+            let body = json!({
+                "name": "Policy", "policyType": "block", "selectors": { field: [id] },
+            });
+            w.send("POST", &policies, STRANGER, Some(body)).await
+        };
+        let hidden = point(target).await;
+        assert_eq!(hidden.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", hidden.1);
+        let error = "A tool policy can only name tasks and projects you can open";
+        assert_eq!(hidden.1["error"], error);
+        assert_eq!(hidden, point(nowhere).await, "{field}");
+    }
+
+    // Saving what was shown keeps the project that was not.
+    let product = Uuid::now_v7().to_string();
+    w.exec(
+        "INSERT INTO issue_work_products (id, company_id, project_id, issue_id, type, provider, \
+         title, status, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, 'document', 'custom', 'Report', 'active', ?5, ?5)",
+        &[
+            &product,
+            &company,
+            &vault.to_string(),
+            &open.to_string(),
+            STAMP,
+        ],
+    )
+    .await;
+    let path = format!("/api/work-products/{product}");
+    let body = json!({ "title": "Renamed", "projectId": null });
+    let (status, body) = w.send("PATCH", &path, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["title"], "Renamed", "{body}");
+    assert_eq!(body["projectId"], Value::Null, "{body}");
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT project_id FROM issue_work_products WHERE id = ?")
+            .bind(&product)
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(kept, Some(vault.to_string()));
 }

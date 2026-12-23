@@ -1673,8 +1673,8 @@ async fn promote_trust_rule_from_action(
             .await?;
     if (approved_count as i64) < body.threshold {
         return Err(unprocessable(&format!(
-            "Trust rule requires {} matching approved actions in the final rule scope; found {}",
-            body.threshold, approved_count
+            "Trust rule requires {} matching approved actions in the final rule scope",
+            body.threshold
         )));
     }
     let short: String = action_request.id.to_string().chars().take(8).collect();
@@ -2061,18 +2061,18 @@ pub(crate) async fn run_decisions_inner(
     }
     let invocations = state
         .store
-        .list_invocations_by_run(company_id, run_id)
+        .list_invocations_by_run(company_id, run_id, &scope)
         .await
         .map_err(GatewayHttpError::from)?;
     let invocation_ids: Vec<Uuid> = invocations.iter().map(|row| row.id).collect();
     let action_requests = state
         .store
-        .list_action_requests_by_invocations(company_id, &invocation_ids)
+        .list_action_requests_by_invocations(company_id, &invocation_ids, &scope)
         .await
         .map_err(GatewayHttpError::from)?;
     let events = state
         .store
-        .list_call_events_by_run_invocations(company_id, run_id, &invocation_ids)
+        .list_call_events_by_run_invocations(company_id, run_id, &invocation_ids, &scope)
         .await
         .map_err(GatewayHttpError::from)?;
     let mut request_by_invocation: HashMap<Uuid, &paperclip_db::ToolActionRequestRow> =
@@ -3877,10 +3877,9 @@ mod tests {
         // Default threshold 2 with one matching approval -> 422.
         let (status, body) = send(router.clone(), post_json(&path, json!({}))).await;
         assert_eq!(status, HttpStatus::UNPROCESSABLE_ENTITY, "{body}");
-        assert!(
-            body["error"].as_str().expect("error").contains("found 1"),
-            "{body}"
-        );
+        // How many there are is not told: some may be on hidden tasks.
+        let error = "Trust rule requires 2 matching approved actions in the final rule scope";
+        assert_eq!(body["error"], error, "{body}");
 
         // Threshold 1 -> 201 exact-hash rule.
         let (status, body) = send(

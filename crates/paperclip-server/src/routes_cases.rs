@@ -813,6 +813,11 @@ async fn list_cases(
         },
     )
     .await?;
+    if let Some(id) = parent_id
+        && !case_readable(&state, &actor, company_id, id).await?
+    {
+        return json_response(StatusCode::OK, json!([]));
+    }
     let mut filters = Map::new();
     if let Some(v) = case_type {
         filters.insert("caseType".to_owned(), json!(v));

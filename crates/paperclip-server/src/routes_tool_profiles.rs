@@ -6887,6 +6887,74 @@ async fn list_tool_trust_rules(
     .into_response())
 }
 
+/// The tasks and projects a policy's selectors or conditions name.
+fn named_work(value: &Value, issues: &mut BTreeSet<Uuid>, projects: &mut BTreeSet<Uuid>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let named = match key.as_str() {
+                    "issueId" | "issueIds" => &mut *issues,
+                    "projectId" | "projectIds" => &mut *projects,
+                    _ => {
+                        named_work(value, issues, projects);
+                        continue;
+                    }
+                };
+                let ids = value
+                    .as_array()
+                    .map_or(std::slice::from_ref(value), Vec::as_slice);
+                named.extend(
+                    ids.iter()
+                        .filter_map(|id| Uuid::parse_str(id.as_str()?).ok()),
+                );
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                named_work(item, issues, projects);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A policy may be pointed only at work its author can open (D81).
+/// Missing and hidden answer the same; what it already names stays.
+async fn assert_policy_names_readable_work(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    named: &[&Value],
+    kept: &[&Value],
+) -> Result<(), ApiError> {
+    let collect = |values: &[&Value]| {
+        let (mut issues, mut projects) = (BTreeSet::new(), BTreeSet::new());
+        for value in values {
+            named_work(value, &mut issues, &mut projects);
+        }
+        (issues, projects)
+    };
+    let (issues, projects) = collect(named);
+    let (old_issues, old_projects) = collect(kept);
+    let issues: BTreeSet<Uuid> = issues.difference(&old_issues).copied().collect();
+    let projects: BTreeSet<Uuid> = projects.difference(&old_projects).copied().collect();
+    let scope = crate::services::authorization::require_read_scope(actor)?;
+    let readable_issues = state
+        .store
+        .readable_issue_ids(company_id, &scope, &issues)
+        .await?;
+    let readable_projects = state
+        .store
+        .readable_project_ids(company_id, &scope, &projects)
+        .await?;
+    if readable_issues.len() < issues.len() || readable_projects.len() < projects.len() {
+        return Err(ApiError::validation(
+            "A tool policy can only name tasks and projects you can open",
+        ));
+    }
+    Ok(())
+}
+
 async fn create_tool_policy(
     State(state): State<AppState>,
     actor: Actor,
@@ -6901,6 +6969,10 @@ async fn create_tool_policy(
     {
         return Ok(response);
     }
+    let named: Vec<&Value> = std::iter::once(&parsed.selectors)
+        .chain(&parsed.conditions)
+        .collect();
+    assert_policy_names_readable_work(&state, &actor, cid, &named, &[]).await?;
     let created_by_user_id = board_actor_id(&actor);
     let policy = state
         .store
@@ -7073,6 +7145,12 @@ async fn patch_tool_policy(
     if let Some(response) = policy_shape_error(&merged_type, &merged_conditions, &merged_config) {
         return Ok(response);
     }
+    let new_conditions = patch.conditions.iter().flatten();
+    let named: Vec<&Value> = patch.selectors.iter().chain(new_conditions).collect();
+    let kept: Vec<&Value> = std::iter::once(&existing.selectors)
+        .chain(&existing.conditions)
+        .collect();
+    assert_policy_names_readable_work(&state, &actor, cid, &named, &kept).await?;
     let policy = state
         .store
         .update_policy(target_id, &patch)

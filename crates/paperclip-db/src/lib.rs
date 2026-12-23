@@ -25686,10 +25686,12 @@ impl Store {
     /// Pending signed action requests + quarantined catalog
     /// entries for one connection (W3-24b). Archived connections
     /// report (0, 0); a vanished connection is NotFound.
+    /// Counts the requests `scope` may read.
     pub async fn tool_connection_review_counts(
         &self,
         company_id: Uuid,
         connection_id: Uuid,
+        scope: &resource_visibility::ReadScope,
     ) -> StoreResult<(i64, i64)> {
         let row =
             sqlx::query("SELECT status FROM tool_connections WHERE id = ? AND company_id = ?")
@@ -25703,18 +25705,22 @@ impl Store {
         if text(&row, "status")? == "archived" {
             return Ok((0, 0));
         }
-        let pending: i64 = sqlx::query_scalar(
+        let readable = resource_visibility::tool_request_read_condition("ar", scope);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM tool_action_requests ar \
              JOIN tool_invocations inv ON inv.id = ar.invocation_id \
              WHERE ar.company_id = ? AND inv.company_id = ? \
              AND inv.connection_id = ? AND ar.status = 'pending' \
-             AND ar.signed_arguments IS NOT NULL",
-        )
+             AND ar.signed_arguments IS NOT NULL AND {}",
+            readable.sql
+        )))
         .bind(company_id.to_string())
         .bind(company_id.to_string())
-        .bind(connection_id.to_string())
-        .fetch_one(&self.pool)
-        .await?;
+        .bind(connection_id.to_string());
+        for value in readable.binds {
+            query = query.bind(value);
+        }
+        let pending = query.fetch_one(&self.pool).await?;
         let quarantined: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM tool_catalog_entries \
              WHERE company_id = ? AND connection_id = ? AND status = 'quarantined'",
@@ -63167,18 +63173,25 @@ impl Store {
 
     /// Invocations for one run (W3-23 R6): company + runId,
     /// newest first, no limit (TS getRunDecisionLookup).
+    /// Only calls `scope` may read: a run without a task of its own
+    /// can have made calls for one.
     pub async fn list_invocations_by_run(
         &self,
         company_id: Uuid,
         run_id: Uuid,
+        scope: &resource_visibility::ReadScope,
     ) -> StoreResult<Vec<ToolInvocationRow>> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {TOOL_INVOCATION_COLUMNS} FROM tool_invocations WHERE company_id = ? AND run_id = ? ORDER BY created_at DESC, id DESC"
+        let readable = resource_visibility::tool_call_condition("tool_invocations", scope);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_INVOCATION_COLUMNS} FROM tool_invocations WHERE company_id = ? AND run_id = ? AND {} ORDER BY created_at DESC, id DESC",
+            readable.sql
         )))
         .bind(company_id.to_string())
-        .bind(run_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(run_id.to_string());
+        for value in readable.binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         rows.iter().map(tool_invocation_from).collect()
     }
 
@@ -63188,18 +63201,25 @@ impl Store {
         &self,
         company_id: Uuid,
         invocation_ids: &[Uuid],
+        scope: &resource_visibility::ReadScope,
     ) -> StoreResult<Vec<ToolActionRequestRow>> {
         if invocation_ids.is_empty() {
             return Ok(Vec::new());
         }
         let placeholders: Vec<&str> = invocation_ids.iter().map(|_| "?").collect();
+        let readable =
+            resource_visibility::tool_request_read_condition("tool_action_requests", scope);
         let sql = format!(
-            "SELECT {TOOL_ACTION_REQUEST_COLUMNS} FROM tool_action_requests WHERE company_id = ? AND invocation_id IN ({})",
-            placeholders.join(",")
+            "SELECT {TOOL_ACTION_REQUEST_COLUMNS} FROM tool_action_requests WHERE company_id = ? AND invocation_id IN ({}) AND {}",
+            placeholders.join(","),
+            readable.sql
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
         for id in invocation_ids {
             query = query.bind(id.to_string());
+        }
+        for value in readable.binds {
+            query = query.bind(value);
         }
         let rows = query.fetch_all(&self.pool).await?;
         rows.iter().map(tool_action_request_from).collect()
@@ -63212,20 +63232,26 @@ impl Store {
         company_id: Uuid,
         run_id: Uuid,
         invocation_ids: &[Uuid],
+        scope: &resource_visibility::ReadScope,
     ) -> StoreResult<Vec<ToolCallEventRow>> {
         if invocation_ids.is_empty() {
             return Ok(Vec::new());
         }
         let placeholders: Vec<&str> = invocation_ids.iter().map(|_| "?").collect();
+        let readable = resource_visibility::tool_event_read_condition("tool_call_events", scope);
         let sql = format!(
-            "SELECT {TOOL_CALL_EVENT_COLUMNS} FROM tool_call_events WHERE company_id = ? AND run_id = ? AND invocation_id IN ({}) ORDER BY created_at DESC, id DESC",
-            placeholders.join(",")
+            "SELECT {TOOL_CALL_EVENT_COLUMNS} FROM tool_call_events WHERE company_id = ? AND run_id = ? AND invocation_id IN ({}) AND {} ORDER BY created_at DESC, id DESC",
+            placeholders.join(","),
+            readable.sql
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(company_id.to_string())
             .bind(run_id.to_string());
         for id in invocation_ids {
             query = query.bind(id.to_string());
+        }
+        for value in readable.binds {
+            query = query.bind(value);
         }
         let rows = query.fetch_all(&self.pool).await?;
         rows.iter().map(tool_call_event_from).collect()

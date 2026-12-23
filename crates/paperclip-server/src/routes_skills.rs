@@ -39,6 +39,7 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::services::authorization::assert_skill_import_authorized;
+use crate::services::skill_access::{ProjectFolders, hide_private_projects, shown_skill};
 use crate::services::skill_github_auth::{
     RECONNECT_MESSAGE, SkillScanFallback, is_denied, prefer_credential_candidate, scan_caller,
     scan_with_fallback,
@@ -821,7 +822,7 @@ async fn delete_skill(
                 &json!({ "slug": slug, "name": deleted_name }),
             )
             .await;
-            ok(deleted)
+            ok(shown_skill(&state, &actor, company_id, deleted).await?)
         }
         .await,
     )
@@ -941,6 +942,10 @@ async fn rename_skill(
                     }),
                 )
                 .await;
+            }
+            let mut result = result;
+            if let Some(skill) = result.get_mut("skill") {
+                *skill = shown_skill(&state, &actor, company_id, skill.take()).await?;
             }
             ok(result)
         }
@@ -1308,6 +1313,14 @@ async fn create_skill_managed(
                 Some(Value::String(text)) => {
                     let folder_uuid = Uuid::parse_str(text)
                         .map_err(|_| ApiError::validation("field folderId must be a UUID"))?;
+                    crate::routes_folders::require_shown_folder(
+                        &state,
+                        &actor,
+                        company_id,
+                        Some(folder_uuid),
+                        "Skill folder not found",
+                    )
+                    .await?;
                     match state.store.get_folder(company_id, folder_uuid).await? {
                         Some(folder) if folder.kind == "skill" => {
                             if folder.system_key.as_deref() == Some("bundled")
@@ -1361,7 +1374,7 @@ async fn create_skill_managed(
                 }),
             )
             .await;
-            created(row)
+            created(shown_skill(&state, &actor, company_id, row).await?)
         }
         .await,
     )
@@ -1421,7 +1434,7 @@ async fn update_skill_subset(
                 }),
             )
             .await;
-            ok(row)
+            ok(shown_skill(&state, &actor, company_id, row).await?)
         }
         .await,
     )
@@ -1956,11 +1969,13 @@ async fn get_fork_precheck(
             }
             // Existing forks: rows forked from this source, newest
             // first (upstream updatedAt DESC, name ASC).
-            let all_skills = state
+            let original = shown_skill(&state, &actor, company_id, row.clone()).await?;
+            let mut all_skills = state
                 .store
                 .list_company_skills(company_id, None)
                 .await
                 .map_err(ApiError::from)?;
+            hide_private_projects(&state, &actor, company_id, &mut all_skills).await?;
             let mut fork_rows: Vec<&Value> = all_skills
                 .iter()
                 .filter(|skill| {
@@ -2015,7 +2030,7 @@ async fn get_fork_precheck(
             }
             ok(json!({
                 "skillId": skill_uuid.to_string(),
-                "original": summarize_original(&row),
+                "original": summarize_original(&original),
                 "agentUsageCount": used_by_agents.len(),
                 "usedByAgents": used_by_agents,
                 "existingForks": existing_forks,
@@ -2131,6 +2146,8 @@ async fn fork_skill(
                 .fork_skill_db_only(company_id, source_uuid, &fork_name, &requested_slug)
                 .await
                 .map_err(ApiError::from)?;
+            let forked = shown_skill(&state, &actor, company_id, forked).await?;
+            let source = shown_skill(&state, &actor, company_id, source).await?;
             created(json!({
                 "skill": forked,
                 "original": summarize_original(&source),
@@ -2573,7 +2590,7 @@ fn build_local_candidate(
     }
 }
 
-fn absolute_lexical(source: &str) -> std::path::PathBuf {
+pub(crate) fn absolute_lexical(source: &str) -> std::path::PathBuf {
     use std::path::Component;
 
     let path = std::path::Path::new(source);
@@ -2640,12 +2657,26 @@ fn walk_skill_files(
 /// (`assert_local_import_source_allowed`) runs BEFORE this
 /// reader in the handler; the lexical missing-path error
 /// below stays untouched under the gate (contract E25-1).
-fn read_local_candidates(resolved: &str) -> Result<Vec<LocalSkillCandidate>, ApiError> {
+/// A folder may hold those of other projects: skills in one the caller
+/// may not read are passed over.
+fn read_local_candidates(
+    resolved: &str,
+    folders: &ProjectFolders,
+) -> Result<Vec<LocalSkillCandidate>, ApiError> {
     let abs = absolute_lexical(resolved);
     let meta = std::fs::metadata(&abs).map_err(|_| {
         ApiError::validation(format!("Skill source path does not exist: {resolved}"))
     })?;
     if meta.is_file() {
+        // Read whole and shown to the company, so not just any file.
+        let markdown_file = abs
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
+        if !markdown_file {
+            return Err(ApiError::validation(
+                "A single-file skill source must be a Markdown (.md) file.",
+            ));
+        }
         let markdown = std::fs::read_to_string(&abs)
             .map_err(|_| ApiError::internal("failed to read skill source file"))?;
         let source_dir = abs
@@ -2674,6 +2705,7 @@ fn read_local_candidates(resolved: &str) -> Result<Vec<LocalSkillCandidate>, Api
         .filter(|path| {
             path.file_name()
                 .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("SKILL.md"))
+                && !folders.hides(path)
         })
         .collect();
     if skill_files.is_empty() {
@@ -2794,7 +2826,10 @@ fn instance_root(config: &crate::config::Config) -> std::path::PathBuf {
 
 /// Company managed skills root (upstream
 /// `resolveManagedSkillsRoot`, `company-skills.ts:2478-2480`).
-fn managed_skills_root(config: &crate::config::Config, company_id: Uuid) -> std::path::PathBuf {
+pub(crate) fn managed_skills_root(
+    config: &crate::config::Config,
+    company_id: Uuid,
+) -> std::path::PathBuf {
     instance_root(config)
         .join("skills")
         .join(company_id.to_string())
@@ -2804,7 +2839,7 @@ fn managed_skills_root(config: &crate::config::Config, company_id: Uuid) -> std:
 /// non-blank trimmed URL ⇒ last non-empty pathname segment sans
 /// trailing `.git` (case-insensitive); parse failure ⇒ `None`.
 /// Hand-rolled WHATWG pathname extraction (no url crate).
-fn derive_repo_name_from_repo_url(repo_url: Option<&str>) -> Option<String> {
+pub(crate) fn derive_repo_name_from_repo_url(repo_url: Option<&str>) -> Option<String> {
     let raw = repo_url?.trim();
     if raw.is_empty() {
         return None;
@@ -2852,7 +2887,7 @@ fn derive_repo_name_from_repo_url(repo_url: Option<&str>) -> Option<String> {
 /// Server-derived managed project checkout dir (upstream
 /// `resolveManagedProjectWorkspaceDir`, `home-paths.ts:77-94`):
 /// `<instanceRoot>/projects/<san company>/<san project>/<san repo>`.
-fn managed_project_folder(
+pub(crate) fn managed_project_folder(
     config: &crate::config::Config,
     company_id: Uuid,
     project_id: Uuid,
@@ -2933,38 +2968,12 @@ async fn assert_local_import_source_allowed(
             return Err(package_cache_response());
         }
     }
-    let workspace_rows = store
-        .list_project_workspace_roots(company_id)
+    // The folder of a project the caller may not read is out of bounds,
+    // like any other folder.
+    let folders = ProjectFolders::load(store, config, actor, company_id)
         .await
-        .map_err(|e| ApiError::from(e).into_response())?;
-    let projects = store
-        .list_projects(company_id)
-        .await
-        .map_err(|e| ApiError::from(e).into_response())?;
-    let mut configured: Vec<std::path::PathBuf> = vec![managed_root.clone()];
-    for row in &workspace_rows {
-        if let Some(cwd) = row.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
-            configured.push(std::path::PathBuf::from(cwd));
-        }
-    }
-    for project in &projects {
-        // Rows arrive ordered primary-first per project
-        // (E25-6 SQL), so the first row is the primary
-        // workspace (`pickPrimaryWorkspace`, `projects.ts:320-328`).
-        let primary = workspace_rows.iter().find(|r| r.project_id == project.id);
-        let repo_name = primary.and_then(|r| derive_repo_name_from_repo_url(r.repo_url.as_deref()));
-        configured.push(managed_project_folder(
-            config,
-            company_id,
-            project.id,
-            repo_name.as_deref(),
-        ));
-    }
-    let allowed = configured.iter().any(|root| {
-        std::fs::canonicalize(absolute_lexical(&root.to_string_lossy()))
-            .is_ok_and(|canon| source_real.starts_with(&canon))
-    });
-    if !allowed {
+        .map_err(IntoResponse::into_response)?;
+    if !folders.shows(&source_real) {
         return Err(workspace_boundary_response());
     }
     // Provenance half (contract §12 E27-7; upstream
@@ -3696,6 +3705,7 @@ async fn import_managed_github(
             Err(err) => return Err(ApiError::from(err)),
         }
     }
+    hide_private_projects(state, actor, company_id, &mut imported).await?;
     created(json!({ "imported": imported, "warnings": outcome.warnings }))
 }
 
@@ -3744,6 +3754,18 @@ async fn import_skills(
             requested_slug,
         } => (resolved, requested_slug),
     };
+    // As for remote sources and project scans (TS `skills.import`).
+    if let Err(err) = assert_skill_import_authorized(
+        &state.store,
+        &actor,
+        company_id,
+        "skills.import",
+        &json!({"sourceType": "workspace", "sourceLocator": resolved}),
+    )
+    .await
+    {
+        return err.into_response();
+    }
     // Phase-25 G1 boundary gate: bespoke error bodies, before
     // any candidate read (contract E25-1/E25-7).
     if let Err(response) = assert_local_import_source_allowed(
@@ -3759,7 +3781,9 @@ async fn import_skills(
     }
     into_response(
         async move {
-            let candidates = read_local_candidates(&resolved)?;
+            let folders =
+                ProjectFolders::load(&state.store, &state.config, &actor, company_id).await?;
+            let candidates = read_local_candidates(&resolved, &folders)?;
             let filtered: Vec<LocalSkillCandidate> = candidates
                 .into_iter()
                 .filter(|candidate| {
@@ -3807,6 +3831,7 @@ async fn import_skills(
                     .map_err(ApiError::from)?;
                 imported.push(row);
             }
+            hide_private_projects(&state, &actor, company_id, &mut imported).await?;
             created(json!({ "imported": imported, "warnings": [] }))
         }
         .await,
@@ -4271,6 +4296,9 @@ async fn install_catalog_skill(
             && existing_catalog_id.as_deref() == Some(catalog_id.as_str());
         let catalog_managed = skill_field(existing, "sourceType") == Some("catalog");
         if !same_catalog && (!catalog_managed || !force) {
+            let existing = &shown_skill(&state, &actor, company_id, existing.clone())
+                .await
+                .map_err(SourceEdgeError::Api)?;
             let locator = skill_field(existing, "sourceLocator")
                 .map(str::to_owned)
                 .filter(|text| !text.is_empty())
@@ -4331,8 +4359,11 @@ async fn install_catalog_skill(
             }
         }
     }
-    if let Some(result) = unchanged_result {
+    if let Some(mut result) = unchanged_result {
         let skill = result.get("skill").cloned().unwrap_or(Value::Null);
+        result["skill"] = shown_skill(&state, &actor, company_id, skill.clone())
+            .await
+            .map_err(SourceEdgeError::Api)?;
         log_catalog_activity(
             &state,
             &actor,
@@ -4592,7 +4623,8 @@ async fn install_catalog_skill(
         status,
         Json(json!({
             "action": action,
-            "skill": saved,
+            "skill": shown_skill(&state, &actor, company_id, saved)
+                .await.map_err(SourceEdgeError::Api)?,
             "catalogSkill": catalog_skill,
             "warnings": warnings,
         })),
@@ -5429,6 +5461,9 @@ async fn scan_projects_route(
     let mut scanned_project_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     let mut rediscovered: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    let folders = ProjectFolders::load(&state.store, &state.config, &actor, company_id)
+        .await
+        .map_err(SourceEdgeError::Api)?;
     for target in &targets {
         scanned_project_ids.insert(target.project_id);
         let Ok(workspace_root) = std::fs::canonicalize(&target.workspace_cwd) else {
@@ -5439,7 +5474,9 @@ async fn scan_projects_route(
             .filter(|s| s.workspace_id == target.workspace_id)
             .map(|s| s.path.clone())
             .collect();
-        let directories = discover_skill_directories(&workspace_root, &explicit);
+        // Another project's folder may lie inside this one.
+        let mut directories = discover_skill_directories(&workspace_root, &explicit);
+        directories.retain(|directory| !folders.hides(&directory.skill_dir));
         for directory in &directories {
             discovered += 1;
             let selection_key = format!("{}\u{0}{}", target.workspace_id, directory.relative_path);
@@ -5461,7 +5498,10 @@ async fn scan_projects_route(
             )
             .and_then(|()| collect_local_inventory(&directory.skill_dir, directory.inventory_mode));
             let files = match read_result {
-                Ok(files) => files,
+                Ok(mut files) => {
+                    files.retain(|file| !folders.hides(&directory.skill_dir.join(&file.path)));
+                    files
+                }
                 Err(message) => {
                     let reason = project_skill_import_failure_reason(&message);
                     let base = directory
@@ -5604,6 +5644,9 @@ async fn scan_projects_route(
                 .find(|skill| skill_field(skill, "key") == Some(candidate.key.as_str()))
                 .cloned();
             if let Some(existing) = &existing_by_key {
+                let existing = &shown_skill(&state, &actor, company_id, existing.clone())
+                    .await
+                    .map_err(SourceEdgeError::Api)?;
                 let reason = format!(
                     "Skill key {} already points at {}.",
                     candidate.key,
@@ -5648,6 +5691,9 @@ async fn scan_projects_route(
                 })
                 .cloned();
             if let Some(existing) = &slug_conflict {
+                let existing = &shown_skill(&state, &actor, company_id, existing.clone())
+                    .await
+                    .map_err(SourceEdgeError::Api)?;
                 let reason = format!(
                     "Slug {} is already in use by {}.",
                     candidate.slug,
@@ -5736,6 +5782,11 @@ async fn scan_projects_route(
         let _ = &mut unmatched;
     }
 
+    for rows in [&mut imported, &mut updated] {
+        hide_private_projects(&state, &actor, company_id, rows)
+            .await
+            .map_err(SourceEdgeError::Api)?;
+    }
     let result = json!({
         "scannedProjects": scanned_project_ids.len(),
         "scannedWorkspaces": targets.len(),
@@ -5915,14 +5966,24 @@ async fn audit_skill_route(
                 .and_then(Value::as_str)
                 .is_some_and(|v| !v.is_empty())
             || metadata.get("sourceKind").and_then(Value::as_str) == Some("paperclip_bundled"));
-    let audit: Value = if version_arm {
+    // Whoever may not know where the skill came from gets the stored copy
+    // audited: the findings name the files of the folder.
+    let shown = shown_skill(&state, &actor, company_id, skill.clone())
+        .await
+        .map_err(SourceEdgeError::Api)?;
+    let hidden_source = shown["sourceLocator"].is_null() && !skill["sourceLocator"].is_null();
+    let audit: Value = if version_arm || hidden_source {
         let files = skill_inventory_files(&state, company_id, &skill).await?;
         audit_inventory(&skill_id, &files, origin_hash.as_deref()).await
     } else if source_type == "catalog" || source_type == "local_path" {
         match accepted_dir(&skill) {
             Some(dir_text) if std::path::Path::new(&dir_text).is_dir() => {
                 let dir = std::path::PathBuf::from(&dir_text);
-                let files = collect_local_inventory(&dir, "full").unwrap_or_default();
+                let folders = ProjectFolders::load(&state.store, &state.config, &actor, company_id)
+                    .await
+                    .map_err(SourceEdgeError::Api)?;
+                let mut files = collect_local_inventory(&dir, "full").unwrap_or_default();
+                files.retain(|file| !folders.hides(&dir.join(&file.path)));
                 let expected: Option<Vec<String>> = {
                     let version_files = skill_inventory_files(&state, company_id, &skill).await?;
                     let from_version: Vec<String> =
@@ -5962,7 +6023,10 @@ async fn audit_skill_route(
             "Only local-path and catalog-managed company skills support audit.",
         )));
     };
-    persist_audit_metadata(&state, company_id, &skill, &audit).await?;
+    // The stored copy's result does not replace the folder's.
+    if !hidden_source {
+        persist_audit_metadata(&state, company_id, &skill, &audit).await?;
+    }
     let (actor_type, actor_id) = match &actor {
         Actor::Board { user_id, .. } if !user_id.is_nil() => {
             ("user".to_owned(), user_id.to_string())
@@ -6320,6 +6384,9 @@ async fn reset_skill_route(
             }),
         )
         .await;
+    let saved = shown_skill(&state, &actor, company_id, saved)
+        .await
+        .map_err(SourceEdgeError::Api)?;
     Ok(Json(saved).into_response())
 }
 
@@ -6915,6 +6982,9 @@ async fn skill_install_update(
             .get_company_skill(company_id, skill_uuid)
             .await
             .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?;
+        let skill = shown_skill(&state, &actor, company_id, skill)
+            .await
+            .map_err(SourceEdgeError::Api)?;
         return Ok(Json(skill).into_response());
     }
     let Some(skill) = skill_before else {

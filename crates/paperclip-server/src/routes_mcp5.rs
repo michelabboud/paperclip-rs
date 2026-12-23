@@ -347,9 +347,10 @@ async fn list_skills_inner(
         crate::services::skill_access::skill_visibility(&state.store, Some(actor), company_id)
             .await
             .map_err(ApiError::from)?;
-    ok(Value::Array(
-        crate::services::skill_access::filter_visible_skills(rows, &visibility),
-    ))
+    let mut rows = crate::services::skill_access::filter_visible_skills(rows, &visibility);
+    crate::services::skill_access::hide_private_projects(state, actor, company_id, &mut rows)
+        .await?;
+    ok(Value::Array(rows))
 }
 
 // -- G3 workspace read -------------------------------------------------------

@@ -478,6 +478,7 @@ async fn get_company_skill_detail_inner(
         &skill,
     )
     .await?;
+    let skill = crate::services::skill_access::shown_skill(state, actor, company_id, skill).await?;
     ok(skill)
 }
 
