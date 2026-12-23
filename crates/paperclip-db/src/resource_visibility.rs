@@ -127,8 +127,8 @@ fn personal_chat_condition(alias: &str, scope: &ReadScope, out: &mut Vec<String>
             }
         }
     };
-    // A chat that names no person is not personal.
-    format!("({owner} IS NULL OR TRIM({owner}) IN ('', 'local-board', 'unknown') OR {allowed})")
+    // `local-board` is an owner here: the local operator's own chats.
+    format!("({owner} IS NULL OR {allowed})")
 }
 
 /// The rule as SQL over an `issues` row named `alias`. The alias is
