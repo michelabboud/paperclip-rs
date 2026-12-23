@@ -13,6 +13,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::tree_control::TreeControlActor;
 use paperclip_db::{IssueUpdate, NewIssue};
 use paperclip_domain::{CostEvent, CostStatus, Issue, IssuePriority, IssueStatus, new_id, now};
@@ -24,8 +25,9 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::services::authorization::{
-    issue_readable, read_scope, redact_issue_references, require_readable_issue,
-    require_readable_run, retain_readable_issues,
+    blank_hidden_references, blank_hidden_runs, issue_readable, read_scope,
+    redact_issue_references, require_read_scope, require_readable_issue, require_readable_run,
+    retain_readable_issues,
 };
 
 type HandlerResult = Result<Response, ApiError>;
@@ -2575,6 +2577,41 @@ async fn finance_by_kind(
     Ok(json_response(StatusCode::OK, rows))
 }
 
+/// Amounts stay, so totals hold; what they were spent on is named only
+/// to whoever may read it (D78).
+async fn blank_hidden_finance_work(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    rows: &mut [Value],
+) -> Result<(), ApiError> {
+    let named = |row: &Value| {
+        ["issueId", "projectId"]
+            .iter()
+            .filter(|key| row[**key].is_string())
+            .count()
+    };
+    let before: Vec<usize> = rows.iter().map(&named).collect();
+    blank_hidden_references(
+        &state.store,
+        actor,
+        company_id,
+        rows,
+        &["issueId"],
+        &["projectId"],
+    )
+    .await?;
+    blank_hidden_runs(&state.store, actor, company_id, rows, "heartbeatRunId").await?;
+    for (row, before) in rows.iter_mut().zip(before) {
+        if named(row) < before {
+            for key in ["description", "metadataJson"] {
+                row[key] = Value::Null;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn list_finance_events_route(
     State(state): State<AppState>,
     actor: Actor,
@@ -2584,11 +2621,14 @@ async fn list_finance_events_route(
     let cid = path_uuid(&cid)?;
     require_board_company(&actor, cid)?;
     let (from, to, limit) = finance_range(&query)?;
-    let rows = state
+    let mut rows = state
         .store
         .list_finance_events(cid, &from, &to, limit as i64)
         .await
         .map_err(finance_store_error)?;
+    if let Some(rows) = rows.as_array_mut() {
+        blank_hidden_finance_work(&state, &actor, cid, rows).await?;
+    }
     Ok(json_response(StatusCode::OK, rows))
 }
 
@@ -3855,6 +3895,7 @@ pub(crate) async fn read_issue_recent_activity(
         .list_issue_activity(issue.company_id, issue.id, limit)
         .await
         .map_err(p13_store_error)?;
+    blank_hidden_runs(&state.store, actor, issue.company_id, &mut rows, "runId").await?;
     let board = crate::routes_tree_control::tree_board_actor(actor);
     let tree_details = rows
         .iter_mut()
@@ -3948,9 +3989,10 @@ async fn issue_runs(
             (limit, Vec::new())
         }
     };
+    let scope = require_read_scope(&actor)?;
     let rows = state
         .store
-        .runs_for_issue(issue.company_id, issue.id, limit, &selected)
+        .runs_for_issue(issue.company_id, issue.id, &scope, limit, &selected)
         .await
         .map_err(p13_store_error)?;
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
@@ -4091,7 +4133,7 @@ async fn p13_compaction_availability(state: &AppState, issue: &Issue) -> Result<
     }
     let runs = state
         .store
-        .runs_for_issue(issue.company_id, issue.id, 200, &[])
+        .runs_for_issue(issue.company_id, issue.id, &ReadScope::System, 200, &[])
         .await
         .map_err(p13_store_error)?;
     let busy = runs.iter().any(|run| {

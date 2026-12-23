@@ -609,6 +609,11 @@ impl LiveConnection {
         // with the store since-cursor, so a burst larger than the
         // snapshot window between ticks can no longer skip rows.
         if self.activity_cursor.is_none() {
+            // Read before the snapshot, so an entry written meanwhile
+            // is past it and still sent.
+            let Ok(newest) = self.store.newest_activity_key(self.company_id).await else {
+                return;
+            };
             let Ok(rows) = self
                 .store
                 .list_activity(self.company_id, &self.scope, ACTIVITY_LIMIT)
@@ -624,13 +629,15 @@ impl LiveConnection {
                     // Activity frames drop first on overflow (section
                     // 11.5): unqueued rows keep their cursor position
                     // and are retried next tick.
-                    break;
+                    return;
                 }
             }
+            // Entries the caller may not see are behind it as well.
+            self.activity_cursor = self.activity_cursor.take().max(newest);
             return;
         }
         let cursor = self.activity_cursor.clone().expect("checked above");
-        let Ok(rows) = self
+        let Ok((rows, last)) = self
             .store
             .list_activity_since(self.company_id, &self.scope, Some(&cursor), ACTIVITY_LIMIT)
             .await
@@ -642,8 +649,11 @@ impl LiveConnection {
             if self.send_frame("activity.logged", activity_payload(&row)) {
                 self.activity_cursor = Some(key);
             } else {
-                break;
+                return;
             }
+        }
+        if last.is_some() {
+            self.activity_cursor = last;
         }
     }
 }

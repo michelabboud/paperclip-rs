@@ -9,7 +9,7 @@
 //! decisions. All bodies are `serde_json::Value`; missing required
 //! fields are validation errors, bad path UUIDs are 404.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 use axum::Json;
@@ -29,8 +29,8 @@ use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::services::authorization::{
-    read_scope, redact_issue_references, require_readable_approval, require_readable_project,
-    require_readable_run,
+    issue_readable, read_scope, redact_issue_references, require_readable_approval,
+    require_readable_project, require_readable_run,
 };
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -1612,6 +1612,16 @@ async fn agent_wakeup(
         .await?;
         payload
     } else {
+        // Before the store looks: whose task it is would answer a
+        // hidden one differently from a missing one.
+        if let Some(issue_id) = issue_id {
+            let issue = state.store.get_issue(issue_id).await?;
+            if issue.company_id != agent.company_id
+                || !issue_readable(&state.store, &actor, &issue).await?
+            {
+                return Err(ApiError::resource_not_found());
+            }
+        }
         let mut payload = json!({ "issueId": issue_id.map(|u| u.to_string()) });
         // Run-identity step 3 (D29): server-stamped manual-wake
         // marker for authenticated board wakes (TS agents.ts);
@@ -1621,6 +1631,11 @@ async fn agent_wakeup(
         }
         payload
     };
+    // A key is unique in the company and replays the run it made. The
+    // server builds its own from IDs a caller may know, so a caller's
+    // keys are kept apart, each caller's from the others'.
+    let idempotency_key =
+        idempotency_key.map(|key| format!("caller:{actor_type}:{actor_id}:{id}:{key}"));
     let wake = state
         .store
         .enqueue_wakeup(
@@ -1636,6 +1651,8 @@ async fn agent_wakeup(
         )
         .await;
     let run = ApiError::with_tree_access(&state, &actor, agent.company_id, wake).await?;
+    // A replayed run may be for a task the caller has lost since.
+    let run = require_readable_run(&state.store, &actor, run.id).await?;
     Ok((StatusCode::ACCEPTED, Json(to_json(&run)?)))
 }
 
@@ -2018,7 +2035,7 @@ async fn create_approval(
             "agents may only create request_board_approval approvals",
         ));
     }
-    let payload = match body.get("payload") {
+    let mut payload = match body.get("payload") {
         None | Some(Value::Null) => json!({}),
         Some(value) => value.clone(),
     };
@@ -2036,18 +2053,26 @@ async fn create_approval(
             Err(err) => return Err(ApiError::from(err)),
         }
     }
-    if let Some(raw) = payload.get("issueId").filter(|v| !v.is_null()) {
+    // Both decide who may read the approval, so its author must be able
+    // to read them, and they are stored in the form the rule compares.
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    for key in ["issueId", "sourceIssueId"] {
+        let Some(raw) = payload.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
         let issue_ref = raw
             .as_str()
-            .and_then(|text| Uuid::parse_str(text).ok())
-            .ok_or_else(|| ApiError::validation("payload.issueId must be a UUID"))?;
-        match state.store.get_issue(issue_ref).await {
-            Ok(target) if target.company_id == cid => {}
-            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
-                return Err(ApiError::validation("payload.issueId not found"));
-            }
-            Err(err) => return Err(ApiError::from(err)),
+            .and_then(|text| Uuid::parse_str(text.trim()).ok())
+            .ok_or_else(|| ApiError::validation(format!("payload.{key} must be a UUID")))?;
+        let readable = state
+            .store
+            .readable_issue_ids(cid, &scope, &BTreeSet::from([issue_ref]))
+            .await?;
+        if readable.is_empty() {
+            return Err(ApiError::validation(format!("payload.{key} not found")));
         }
+        payload[key] = json!(issue_ref);
     }
     let body_requested_by = opt_uuid(&body, "requestedByAgentId")?;
     let (requested_by_agent, requested_by_user) = match &actor {

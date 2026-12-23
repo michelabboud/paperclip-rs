@@ -720,7 +720,12 @@ fn decisions_claims_expire_and_stats() {
             .expect("list decided");
         assert_eq!(listed.len(), 2);
         let stats = store
-            .decision_stats(company.id, None, None)
+            .decision_stats(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                None,
+                None,
+            )
             .await
             .expect("stats");
         assert_eq!(stats["totals"]["proposed"], 4);
@@ -786,7 +791,13 @@ fn cases_upsert_patch_events_and_links() {
         assert_eq!(second["identifier"], "CS-C2");
         // Types distinct-sorted; ref resolution by identifier (any case).
         assert_eq!(
-            store.list_case_types(company.id).await.expect("types"),
+            store
+                .list_case_types(
+                    company.id,
+                    &paperclip_db::resource_visibility::ReadScope::System
+                )
+                .await
+                .expect("types"),
             vec!["incident".to_owned()]
         );
         let by_ref = store
@@ -846,11 +857,11 @@ fn cases_upsert_patch_events_and_links() {
         assert!(matches!(err, StoreError::InvalidData(_, _)), "{err:?}");
         // Link is idempotent and writes one issue_linked event.
         let link = store
-            .create_case_link(company.id, case_id, issue.id, "reference", true)
+            .create_case_link(company.id, case_id, issue.id, "reference", true, None)
             .await
             .expect("link");
         let link_again = store
-            .create_case_link(company.id, case_id, issue.id, "reference", true)
+            .create_case_link(company.id, case_id, issue.id, "reference", true, None)
             .await
             .expect("relink");
         assert_eq!(link_again["id"], link["id"]);

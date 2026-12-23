@@ -342,6 +342,7 @@ async fn create_case_annotation(
         "createdAt": stamp,
         "updatedAt": stamp,
     });
+    retain_run_source(&state, &actor, &loaded).await?;
     let thread = state
         .store
         .create_annotation_thread(&thread_value)
@@ -395,6 +396,22 @@ async fn create_case_annotation(
     json_response(StatusCode::CREATED, response)
 }
 
+/// An agent's words come from the task it is working on, which becomes
+/// a source of the case first: they must never be readable without it.
+async fn retain_run_source(
+    state: &AppState,
+    actor: &Actor,
+    loaded: &LoadedCase,
+) -> Result<(), ApiError> {
+    if let Some(run_id) = actor_run_id(actor) {
+        state
+            .store
+            .retain_case_run_source(loaded.company_id, loaded.case_id, run_id)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn add_case_annotation_comment(
     State(state): State<AppState>,
     actor: Actor,
@@ -419,6 +436,7 @@ async fn add_case_annotation_comment(
         &actor,
         &stamp,
     );
+    retain_run_source(&state, &actor, &loaded).await?;
     let comment = state
         .store
         .add_annotation_comment(&comment_value)
@@ -472,6 +490,7 @@ async fn patch_case_annotation(
         .ok_or_else(|| ApiError::internal("annotation thread row missing id"))?;
     let doc_id = document_id(&document)?;
     let (_agent, _user, _kind, actor_id) = annotation_actor_fields(&actor);
+    retain_run_source(&state, &actor, &loaded).await?;
     let updated = state
         .store
         .update_annotation_thread_status(loaded.company_id, thread_id, &status, &actor_id)
@@ -530,6 +549,7 @@ async fn set_case_annotation_reaction_inner(
     )
     .await?;
     let (_agent, _user, actor_type, actor_id) = annotation_actor_fields(actor);
+    retain_run_source(state, actor, &loaded).await?;
     let changed = state
         .store
         .set_annotation_reaction(

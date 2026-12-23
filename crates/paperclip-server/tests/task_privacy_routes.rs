@@ -173,6 +173,64 @@ impl World {
             .unwrap();
     }
 
+    async fn exec(&self, sql: &'static str, binds: &[&str]) {
+        let mut query = sqlx::query(sql);
+        for value in binds {
+            query = query.bind((*value).to_owned());
+        }
+        query.execute(self.store.pool()).await.unwrap();
+    }
+
+    /// A finished run of the agent's on this task.
+    async fn run_on(&self, issue: Uuid) -> Uuid {
+        let id = Uuid::now_v7();
+        self.exec(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, \
+             error, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'issue', ?4, 'failed', 'Secret words', ?5, ?5)",
+            &[
+                &id.to_string(),
+                &self.company.to_string(),
+                &self.agent.to_string(),
+                &issue.to_string(),
+                STAMP,
+            ],
+        )
+        .await;
+        id
+    }
+
+    /// The token this run's agent calls with, and a router that takes it.
+    async fn run_token(&self, run: Uuid) -> (Router, String) {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef";
+        let home = std::env::temp_dir().join(format!("task-privacy-{}", Uuid::new_v4()));
+        let config = Config::from_getter(|key| match key {
+            "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+            "PAPERCLIP_SIGNING_SECRET" => Some(SECRET.to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        self.run(
+            "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?",
+            run,
+        )
+        .await;
+        let token = paperclip_server::services::run_token::mint_run_token(
+            SECRET.as_bytes(),
+            &config.instance_id,
+            self.agent,
+            self.company,
+            run,
+            "",
+        );
+        let expires = paperclip_domain::now() + time::Duration::hours(1);
+        self.store
+            .set_run_token(run, &paperclip_server::auth::sha256_hex(&token), expires)
+            .await
+            .unwrap();
+        (app(AppState::new(self.store.clone(), config)), token)
+    }
+
     async fn private_task(&self) -> Uuid {
         let id = self.task("Secret", None).await;
         self.run(
@@ -1277,4 +1335,329 @@ async fn tools_secrets_and_chats_follow_their_task() {
         .await;
     assert_eq!(body["links"].as_array().unwrap().len(), 1, "{body}");
     assert_eq!(body["links"][0]["issueId"], json!(open));
+}
+
+#[tokio::test]
+async fn what_happened_on_a_hidden_task_is_not_told_elsewhere() {
+    let w = World::new().await;
+    let company = w.company.to_string();
+    let (open, secret) = (w.task("Open", None).await, w.private_task().await);
+    let run = w.run_on(secret).await;
+    let (question, approval, decision) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    w.exec(
+        "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, payload, \
+         created_at, updated_at) VALUES (?1, ?2, ?3, 'ask_user_questions', '{}', ?4, ?4)",
+        &[&question.to_string(), &company, &secret.to_string(), STAMP],
+    )
+    .await;
+    w.exec(
+        "INSERT INTO approvals (id, company_id, type, status, payload, created_at, updated_at) \
+         VALUES (?1, ?2, 'request_board_approval', 'pending', ?3, ?4, ?4)",
+        &[
+            &approval.to_string(),
+            &company,
+            &json!({ "issueId": secret }).to_string(),
+            STAMP,
+        ],
+    )
+    .await;
+    // It would cancel the open task, and with it the secret one below.
+    let snapshots = json!({ open.to_string(): { "descendantIds": [secret] } }).to_string();
+    w.exec(
+        "INSERT INTO decisions (id, company_id, origin_agent_id, origin_issue_id, \
+         origin_run_id, rule_key, title, body, options_json, expires_at, signed_spec, \
+         target_snapshots_json, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 'secret-rule', 'Choose', 'Why', '[]', \
+         '2999-01-01T00:00:00.000Z', 'x', ?6, ?7, ?7)",
+        &[
+            &decision.to_string(),
+            &company,
+            &w.agent.to_string(),
+            &open.to_string(),
+            &run.to_string(),
+            &snapshots,
+            STAMP,
+        ],
+    )
+    .await;
+    for (kind, id) in [
+        ("issue", open),
+        ("issue_thread_interaction", question),
+        ("approval", approval),
+        ("decision", decision),
+        ("heartbeat_run", run),
+    ] {
+        w.store
+            .log_activity(
+                w.company,
+                "agent",
+                &w.agent.to_string(),
+                "test.happened",
+                kind,
+                &id.to_string(),
+                Some(w.agent),
+                Some(run),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+    }
+    let activity = format!("/api/companies/{company}/activity");
+    let runs = format!("/api/issues/{open}/runs");
+    let task_activity = format!("/api/issues/{open}/activity");
+    let stats = format!("/api/companies/{company}/decisions/stats?groupBy=ruleKey");
+    for (key, readable) in [(OWNER, true), (ADMIN, true), (STRANGER, false)] {
+        let (status, entries) = w.send("GET", &activity, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{key} {entries}");
+        let mut entries = entries.as_array().unwrap().clone();
+        entries.retain(|entry| entry["action"] == "test.happened");
+        assert_eq!(entries.len(), if readable { 5 } else { 1 }, "{key}");
+        let about_open = entries
+            .iter()
+            .find(|entry| entry["entityId"] == json!(open))
+            .unwrap();
+        let shown = if readable { json!(run) } else { Value::Null };
+        assert_eq!(about_open["runId"], shown, "{key}");
+
+        // The run came by on the open task; its error is the secret one's.
+        for path in [&runs, &task_activity] {
+            let (status, rows) = w.send("GET", path, key, None).await;
+            assert_eq!(status, StatusCode::OK, "{key} {path} {rows}");
+            let text = rows.to_string();
+            assert_eq!(text.contains(&run.to_string()), readable, "{key} {text}");
+        }
+        let read = format!("/api/decisions/{decision}");
+        let (status, body) = w.send("GET", &read, key, None).await;
+        let expected = if readable {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(status, expected, "{key} {body}");
+        let (status, body) = w.send("GET", &stats, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{key} {body}");
+        assert_eq!(body["totals"]["proposed"], json!(i64::from(readable)));
+        let named = body.to_string().contains("secret-rule");
+        assert_eq!(named, readable, "{key} {body}");
+    }
+    // A reader who sees none of it still moves past it.
+    let scope = paperclip_db::resource_visibility::ReadScope::User(Uuid::now_v7().to_string());
+    let (rows, last) = w
+        .store
+        .list_activity_since(w.company, &scope, None, 100)
+        .await
+        .unwrap();
+    let hidden = [question, approval, decision, run].map(|id| json!(id));
+    assert!(rows.iter().all(|row| !hidden.contains(&row["entityId"])));
+    let newest = w.store.newest_activity_key(w.company).await.unwrap();
+    assert!(newest.is_some());
+    assert_eq!(last, newest);
+
+    // The server's own wakeup keys are no way to that run.
+    let wakeup = format!("/api/agents/{}/wakeup", w.agent);
+    let known = format!("interaction:{question}:accepted");
+    w.exec(
+        "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, status, \
+         idempotency_key, run_id, requested_at, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'automation', 'finished', ?4, ?5, ?6, ?6, ?6)",
+        &[
+            &Uuid::now_v7().to_string(),
+            &company,
+            &w.agent.to_string(),
+            &known,
+            &run.to_string(),
+            STAMP,
+        ],
+    )
+    .await;
+    let body = json!({ "idempotencyKey": known });
+    let mut own = Vec::new();
+    for _ in 0..2 {
+        let (status, woken) = w.send("POST", &wakeup, AGENT, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{woken}");
+        assert_ne!(woken["id"], json!(run), "{woken}");
+        own.push(woken["id"].clone());
+    }
+    assert_eq!(own[0], own[1], "a caller's own key still replays");
+    for key in [AGENT, STRANGER] {
+        let wake = async |issue: Uuid| {
+            let body = json!({ "issueId": issue });
+            w.send("POST", &wakeup, key, Some(body)).await
+        };
+        let hidden = wake(secret).await;
+        assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{key} {}", hidden.1);
+        assert_eq!(hidden, wake(Uuid::now_v7()).await, "{key}");
+    }
+
+    // Asking for approval about a hidden task answers as about none.
+    let approvals = format!("/api/companies/{company}/approvals");
+    let ask = async |key: &'static str, field: &str, id: String| {
+        let body = json!({ "type": "request_board_approval", "payload": { field: id } });
+        w.send("POST", &approvals, key, Some(body)).await
+    };
+    for field in ["issueId", "sourceIssueId"] {
+        let hidden = ask(STRANGER, field, secret.to_string()).await;
+        let missing = ask(STRANGER, field, Uuid::now_v7().to_string()).await;
+        assert_eq!(hidden, missing, "{field}");
+        assert_eq!(hidden.0, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+        // Any spelling of the ID is stored as the one the rule compares.
+        let (status, made) = ask(OWNER, field, secret.simple().to_string()).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        assert_eq!(made["payload"][field], json!(secret), "{made}");
+        let path = format!("/api/approvals/{}", made["id"].as_str().unwrap());
+        for (key, status) in [(OWNER, StatusCode::OK), (STRANGER, StatusCode::NOT_FOUND)] {
+            assert_eq!(w.send("GET", &path, key, None).await.0, status, "{key}");
+        }
+    }
+
+    // Spending keeps its amount and loses what it was for.
+    w.exec(
+        "INSERT INTO finance_events (id, company_id, issue_id, heartbeat_run_id, description, \
+         event_kind, biller, amount_sub_cents, occurred_at, created_at) \
+         VALUES ('spent', ?1, ?2, ?3, 'Secret words', 'charge', 'someone', 100, ?4, ?4)",
+        &[&company, &secret.to_string(), &run.to_string(), STAMP],
+    )
+    .await;
+    let spent =
+        format!("/api/companies/{company}/finance-events?from={STAMP}&to=2026-01-02T00:00:00.000Z");
+    for (key, readable) in [(OWNER, true), (STRANGER, false)] {
+        let (status, rows) = w.send("GET", &spent, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{key} {rows}");
+        assert_eq!(rows[0]["amountSubCents"], 100, "{key} {rows}");
+        for field in ["issueId", "heartbeatRunId", "description"] {
+            assert_eq!(rows[0][field].is_string(), readable, "{key} {field} {rows}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_case_keeps_every_source_it_was_written_from() {
+    let w = World::new().await;
+    w.store
+        .set_instance_experimental(&json!({ "enableCases": true }))
+        .await
+        .unwrap();
+    let company = w.company.to_string();
+    let secret = w.private_task().await;
+    let vault = w.private_project().await;
+    let cases = format!("/api/companies/{company}/cases");
+    let case = |kind: &str, title: &str| json!({ "caseType": kind, "title": title, "key": title });
+    let make = async |key: &'static str, body: Value| -> String {
+        let (status, body) = w.send("POST", &cases, key, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{key} {body}");
+        body["id"].as_str().unwrap().to_owned()
+    };
+    // Four open cases, which an agent working on the secret task then
+    // changes, comments on by document, links, and updates by key.
+    let mut touched = Vec::new();
+    for title in ["Patched", "Documented", "Linked", "Keyed"] {
+        touched.push(make(OWNER, case("open-type", title)).await);
+    }
+    let run = w.run_on(secret).await;
+    let (router, token) = w.run_token(run).await;
+    let other = w.task("Open", None).await;
+    let by_run = World {
+        router,
+        store: w.store.clone(),
+        ..w
+    };
+    let requests = [
+        (
+            "PATCH",
+            format!("/api/cases/{}", touched[0]),
+            json!({ "summary": "Secret words" }),
+        ),
+        (
+            "PUT",
+            format!("/api/cases/{}/documents/notes", touched[1]),
+            json!({ "format": "markdown", "body": "Secret words" }),
+        ),
+        (
+            "POST",
+            format!("/api/cases/{}/links", touched[2]),
+            json!({ "issueId": other, "role": "reference" }),
+        ),
+        ("POST", cases.clone(), case("open-type", "Keyed")),
+        ("POST", cases.clone(), case("secret-type", "Created")),
+    ];
+    for id in &touched {
+        let path = format!("/api/cases/{id}");
+        let (status, body) = by_run.send("GET", &path, STRANGER, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    for (method, path, body) in requests {
+        let (status, body) = by_run.send(method, &path, &token, Some(body)).await;
+        assert!(status.is_success(), "{method} {path} {status} {body}");
+        if status == StatusCode::CREATED && body["caseType"] == "secret-type" {
+            touched.push(body["id"].as_str().unwrap().to_owned());
+        }
+    }
+    let w = by_run;
+    assert_eq!(touched.len(), 5);
+    for id in &touched {
+        for (key, status) in [(OWNER, StatusCode::OK), (STRANGER, StatusCode::NOT_FOUND)] {
+            let (answer, body) = w.send("GET", &format!("/api/cases/{id}"), key, None).await;
+            assert_eq!(answer, status, "{key} {body}");
+        }
+    }
+    let types = format!("{cases}/types");
+    for (key, expected) in [
+        (OWNER, json!(["open-type", "secret-type"])),
+        (STRANGER, json!([])),
+    ] {
+        assert_eq!(w.send("GET", &types, key, None).await.1, expected, "{key}");
+    }
+
+    // A case in a private project before moves were recorded.
+    let mut body = case("bug", "Older");
+    body["projectId"] = json!(vault);
+    let (_, older) = w.send("POST", &cases, ADMIN, Some(body)).await;
+    let older = older["id"].as_str().unwrap();
+    w.exec(
+        "DELETE FROM case_access_sources WHERE case_id = ?",
+        &[older],
+    )
+    .await;
+    let path = format!("/api/cases/{older}");
+    let body = Some(json!({ "projectId": null }));
+    let (status, body) = w.send("PATCH", &path, ADMIN, body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = w.send("GET", &path, STRANGER, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A readable case under a hidden one, which also mentions the task.
+    let (_, child) = w
+        .send("POST", &cases, OWNER, Some(case("bug", "Child")))
+        .await;
+    let child = child["id"].as_str().unwrap();
+    let path = format!("/api/cases/{child}");
+    let body = Some(json!({ "parentCaseId": touched[0] }));
+    let (status, body) = w.send("PATCH", &path, OWNER, body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let link = Some(json!({ "issueId": secret, "role": "reference" }));
+    let (status, body) = w.send("POST", &format!("{path}/links"), OWNER, link).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for (key, readable) in [(OWNER, true), (STRANGER, false)] {
+        for (path, ids) in [
+            (
+                format!("{path}/events"),
+                vec![&touched[0], &secret.to_string()],
+            ),
+            (cases.clone(), vec![&touched[0]]),
+        ] {
+            let (status, body) = w.send("GET", &path, key, None).await;
+            assert_eq!(status, StatusCode::OK, "{key} {body}");
+            for id in ids {
+                let named = body.to_string().contains(id.as_str());
+                assert_eq!(named, readable, "{key} {path} {body}");
+            }
+        }
+    }
+    // Sending back the parent it was shown, none, changes nothing.
+    let body = Some(json!({ "title": "Renamed", "parentCaseId": null }));
+    let (status, body) = w.send("PATCH", &path, STRANGER, body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = w.send("GET", &path, OWNER, None).await;
+    assert_eq!(body["title"], "Renamed");
+    assert_eq!(body["parentCaseId"], json!(touched[0]), "{body}");
 }

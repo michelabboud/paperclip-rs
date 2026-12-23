@@ -446,6 +446,7 @@ fn case_documents_roundtrip_and_conflicts() {
                 "agent",
                 None,
                 Some(agent.id),
+                None,
             )
             .await
             .expect("create doc");
@@ -483,6 +484,7 @@ fn case_documents_roundtrip_and_conflicts() {
                 "user",
                 Some("user-1"),
                 None,
+                None,
             )
             .await
             .expect_err("missing base");
@@ -499,6 +501,7 @@ fn case_documents_roundtrip_and_conflicts() {
                 Some(Uuid::now_v7()),
                 "user",
                 Some("user-1"),
+                None,
                 None,
             )
             .await
@@ -519,6 +522,7 @@ fn case_documents_roundtrip_and_conflicts() {
                 "user",
                 Some("user-1"),
                 None,
+                None,
             )
             .await
             .expect("update doc");
@@ -529,12 +533,28 @@ fn case_documents_roundtrip_and_conflicts() {
 
         // Lock: PUT conflicts; lock/unlock are idempotent.
         let locked = store
-            .set_case_document_lock(company.id, case_id, "notes", true, None, Some("user-1"))
+            .set_case_document_lock(
+                company.id,
+                case_id,
+                "notes",
+                true,
+                None,
+                Some("user-1"),
+                None,
+            )
             .await
             .expect("lock");
         assert!(locked["lockedAt"].is_string());
         let locked_again = store
-            .set_case_document_lock(company.id, case_id, "notes", true, None, Some("user-1"))
+            .set_case_document_lock(
+                company.id,
+                case_id,
+                "notes",
+                true,
+                None,
+                Some("user-1"),
+                None,
+            )
             .await
             .expect("lock again idempotent");
         assert_eq!(locked_again["lockedAt"], locked["lockedAt"]);
@@ -551,6 +571,7 @@ fn case_documents_roundtrip_and_conflicts() {
                 "user",
                 Some("user-1"),
                 None,
+                None,
             )
             .await
             .expect_err("locked put");
@@ -564,22 +585,39 @@ fn case_documents_roundtrip_and_conflicts() {
                 "user",
                 Some("user-1"),
                 None,
+                None,
             )
             .await
             .expect_err("locked restore");
         assert!(matches!(err, StoreError::Conflict(_)), "{err:?}");
         let err = store
-            .delete_case_document(company.id, case_id, "notes")
+            .delete_case_document(company.id, case_id, "notes", None)
             .await
             .expect_err("locked delete");
         assert!(matches!(err, StoreError::Conflict(_)), "{err:?}");
         let unlocked = store
-            .set_case_document_lock(company.id, case_id, "notes", false, None, Some("user-1"))
+            .set_case_document_lock(
+                company.id,
+                case_id,
+                "notes",
+                false,
+                None,
+                Some("user-1"),
+                None,
+            )
             .await
             .expect("unlock");
         assert!(unlocked["lockedAt"].is_null());
         store
-            .set_case_document_lock(company.id, case_id, "notes", false, None, Some("user-1"))
+            .set_case_document_lock(
+                company.id,
+                case_id,
+                "notes",
+                false,
+                None,
+                Some("user-1"),
+                None,
+            )
             .await
             .expect("unlock again idempotent");
 
@@ -592,6 +630,7 @@ fn case_documents_roundtrip_and_conflicts() {
                 rev1,
                 "user",
                 Some("user-1"),
+                None,
                 None,
             )
             .await
@@ -616,6 +655,7 @@ fn case_documents_roundtrip_and_conflicts() {
                 "user",
                 Some("user-1"),
                 None,
+                None,
             )
             .await
             .expect_err("already latest");
@@ -628,6 +668,7 @@ fn case_documents_roundtrip_and_conflicts() {
                 Uuid::now_v7(),
                 "user",
                 Some("user-1"),
+                None,
                 None,
             )
             .await
@@ -679,7 +720,7 @@ fn case_documents_roundtrip_and_conflicts() {
         // Missing doc: delete false, supplied base conflicts.
         assert!(
             !store
-                .delete_case_document(company.id, case_id, "absent")
+                .delete_case_document(company.id, case_id, "absent", None)
                 .await
                 .expect("delete missing")
         );
@@ -696,13 +737,14 @@ fn case_documents_roundtrip_and_conflicts() {
                 "user",
                 Some("user-1"),
                 None,
+                None,
             )
             .await
             .expect_err("missing with base");
         assert!(matches!(err, StoreError::Conflict(_)), "{err:?}");
         // Lock of missing doc -> NotFound.
         let err = store
-            .set_case_document_lock(company.id, case_id, "absent", true, None, None)
+            .set_case_document_lock(company.id, case_id, "absent", true, None, None, None)
             .await
             .expect_err("lock missing");
         assert!(matches!(err, StoreError::NotFound(_)), "{err:?}");
@@ -717,7 +759,7 @@ fn case_documents_roundtrip_and_conflicts() {
         // Delete existing -> true, then gone.
         assert!(
             store
-                .delete_case_document(company.id, case_id, "notes")
+                .delete_case_document(company.id, case_id, "notes", None)
                 .await
                 .expect("delete")
         );

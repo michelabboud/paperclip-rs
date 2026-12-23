@@ -925,7 +925,8 @@ fn read_redaction_and_activity_run_id_projection() {
                 10,
             )
             .await
-            .expect("list activity since");
+            .expect("list activity since")
+            .0;
         assert_eq!(since[0]["runId"], json!(run_id.to_string()));
     });
 }

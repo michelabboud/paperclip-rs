@@ -13,6 +13,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use paperclip_db::StoreError;
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_domain::Issue;
 use paperclip_domain::redaction::redact_value;
 use serde::Deserialize;
@@ -370,14 +371,14 @@ async fn read_recent_runs(
     };
     let first = state
         .store
-        .runs_for_issue(issue.company_id, issue.id, 2, &[])
+        .runs_for_issue(issue.company_id, issue.id, &ReadScope::System, 2, &[])
         .await
         .map_err(|_| internal_error())?;
     let kept = scoped(first.clone());
     let rows = if kept.len() < first.len() {
         let wide = state
             .store
-            .runs_for_issue(issue.company_id, issue.id, 200, &[])
+            .runs_for_issue(issue.company_id, issue.id, &ReadScope::System, 200, &[])
             .await
             .map_err(|_| internal_error())?;
         scoped(wide).into_iter().take(2).collect::<Vec<Value>>()
