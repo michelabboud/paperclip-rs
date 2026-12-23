@@ -556,6 +556,7 @@ fn resolved_millis(row: &Value) -> Option<(i128, String)> {
     millis_key(text).map(|millis| (millis, text.to_owned()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn decision_receipt(
     state: &AppState,
     actor: &Actor,
