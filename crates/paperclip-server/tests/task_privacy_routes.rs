@@ -1660,6 +1660,13 @@ async fn a_case_keeps_every_source_it_was_written_from() {
             }
         }
     }
+    // Asking by a parent one may not read finds nothing.
+    let by_parent = format!("/api/companies/{}/cases?parent={}", w.company, touched[0]);
+    for (key, found) in [(OWNER, true), (STRANGER, false)] {
+        let (status, body) = w.send("GET", &by_parent, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(!body.as_array().unwrap().is_empty(), found, "{key} {body}");
+    }
     // Sending back the parent it was shown, none, changes nothing.
     let body = Some(json!({ "title": "Renamed", "parentCaseId": null }));
     let (status, body) = w.send("PATCH", &path, STRANGER, body).await;

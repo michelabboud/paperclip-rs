@@ -2586,7 +2586,7 @@ async fn blank_hidden_finance_work(
     rows: &mut [Value],
 ) -> Result<(), ApiError> {
     let named = |row: &Value| {
-        ["issueId", "projectId"]
+        ["issueId", "projectId", "heartbeatRunId"]
             .iter()
             .filter(|key| row[**key].is_string())
             .count()
