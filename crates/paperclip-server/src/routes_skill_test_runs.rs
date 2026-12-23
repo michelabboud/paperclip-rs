@@ -816,6 +816,27 @@ async fn create_run(
     Ok((StatusCode::CREATED, Json(run_json(&state, &row).await)).into_response())
 }
 
+/// Cancelling or deleting a test run changes the task it runs on. The
+/// run itself is read with the skill, so this says why it refuses.
+async fn require_readable_harness_task(
+    state: &AppState,
+    actor: &Actor,
+    run: &paperclip_db::SkillTestRunRow,
+) -> Result<(), ApiError> {
+    match state.store.get_issue(run.issue_id).await {
+        Ok(issue)
+            if !crate::services::authorization::issue_readable(&state.store, actor, &issue)
+                .await? =>
+        {
+            Err(ApiError::forbidden(
+                "This test run works on a task you cannot open.",
+            ))
+        }
+        Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 async fn cancel_run(
     State(state): State<AppState>,
     actor: Actor,
@@ -846,6 +867,7 @@ async fn cancel_run(
     else {
         return Ok(run_not_found());
     };
+    require_readable_harness_task(&state, &actor, &run).await?;
     if is_terminal(normalize_status(&run.status)) {
         log_run_activity(
             &state,
@@ -919,6 +941,7 @@ async fn delete_run(
     else {
         return Ok(run_not_found());
     };
+    require_readable_harness_task(&state, &actor, &run).await?;
     if !is_terminal(normalize_status(&run.status)) {
         return Err(ApiError::validation("Cancel the run before deleting it."));
     }

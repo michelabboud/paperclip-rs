@@ -1692,6 +1692,16 @@ async fn patch_work_product(
     let Json(body) = body.map_err(map_json_rejection)?;
     let parsed = parse_product_payload(&body, false)?;
     let mut fields = parsed.fields;
+    // A caller who was shown no project or workspace and sends that back
+    // is not clearing the one they cannot see.
+    let mut shown = [existing.clone()];
+    redact_product_references(&state, &actor, issue.company_id, &mut shown).await?;
+    for key in ["projectId", "executionWorkspaceId"] {
+        let hidden = existing[key].is_string() && shown[0][key].is_null();
+        if hidden && fields.get(key).is_some_and(Value::is_null) {
+            fields.remove(key);
+        }
+    }
     require_readable_placement(&state, &actor, &issue, &fields).await?;
     let effective_run = resolve_created_run(
         &state,

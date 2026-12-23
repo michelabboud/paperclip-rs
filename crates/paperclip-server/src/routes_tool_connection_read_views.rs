@@ -502,7 +502,11 @@ async fn review_counts(
     let target = connection_gate(&state, &actor, &connection_id).await?;
     match state
         .store
-        .tool_connection_review_counts(target.company_id, target.id)
+        .tool_connection_review_counts(
+            target.company_id,
+            target.id,
+            &crate::services::authorization::require_read_scope(&actor)?,
+        )
         .await
     {
         Ok((pending, quarantined)) => Ok(Json(json!({
