@@ -231,7 +231,7 @@ fn stamp_lte(left: &str, right: &str) -> bool {
 /// Load harness issues for runs and keep only runs whose
 /// pinned project (derived from the live issue) is readable.
 /// Returns (row, harness issue projection) pairs.
-async fn visible_runs(
+pub(crate) async fn visible_runs(
     state: &AppState,
     actor: &Actor,
     cid: Uuid,
@@ -383,8 +383,20 @@ async fn get_run(
     let mut body = run_read_json(&run, costs.get(&run.issue_id).cloned());
     body["skillVersion"] = version_projection(&version);
     body["outputBody"] = json!(run.output_snapshot);
+    // The run belongs to the skill; the task's own content belongs to the
+    // task's readers.
+    let scope = crate::services::authorization::require_read_scope(&actor)?;
+    let task_readable = !state
+        .store
+        .readable_issue_ids(
+            cid,
+            &scope,
+            &std::collections::BTreeSet::from([run.issue_id]),
+        )
+        .await?
+        .is_empty();
     let (content, issue_projection, documents, interactions) =
-        harness_content(&state, cid, &run, harness_issue).await?;
+        harness_content(&state, cid, &run, harness_issue.filter(|_| task_readable)).await?;
     body["harnessIssue"] = issue_projection;
     body["documents"] = json!(
         documents

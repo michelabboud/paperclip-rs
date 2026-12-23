@@ -34,6 +34,7 @@ use crate::routes_skill_test_fixtures::{
     BUILT_IN_TEMPLATE_ID, board_actor_id, built_in_template, skill_param_gate,
     skill_policy_resource,
 };
+use crate::routes_skill_test_reads::visible_runs;
 use crate::services::authorization::{
     DecideAction, DecideActor, DecideResource, assert_skill_import_authorized, decide,
 };
@@ -839,7 +840,10 @@ async fn cancel_run(
         None => None,
     };
     tasks_assign_gate(&state, &actor, cid).await?;
-    let Some(run) = scoped else {
+    let Some((run, _)) = visible_runs(&state, &actor, cid, scoped.into_iter().collect::<Vec<_>>())
+        .await?
+        .pop()
+    else {
         return Ok(run_not_found());
     };
     if is_terminal(normalize_status(&run.status)) {
@@ -909,7 +913,10 @@ async fn delete_run(
         None => None,
     };
     tasks_assign_gate(&state, &actor, cid).await?;
-    let Some(run) = scoped else {
+    let Some((run, _)) = visible_runs(&state, &actor, cid, scoped.into_iter().collect::<Vec<_>>())
+        .await?
+        .pop()
+    else {
         return Ok(run_not_found());
     };
     if !is_terminal(normalize_status(&run.status)) {

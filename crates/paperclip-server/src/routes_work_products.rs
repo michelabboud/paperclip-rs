@@ -332,6 +332,44 @@ fn map_write_error(err: StoreError) -> ApiError {
     }
 }
 
+/// A product may be placed only on a project and workspace its writer may
+/// read; a hidden one answers like one of another company.
+async fn require_readable_placement(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    fields: &serde_json::Map<String, Value>,
+) -> Result<(), ApiError> {
+    let scope = read_scope(actor).ok_or_else(internal_error)?;
+    let named = |key: &str| {
+        fields
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+    };
+    let hidden =
+        |key: &str| map_write_error(StoreError::InvalidData(key.to_owned(), String::new()));
+    if let Some(id) = named("projectId")
+        && !state
+            .store
+            .project_readable(issue.company_id, &scope, id)
+            .await
+            .map_err(|_| internal_error())?
+    {
+        return Err(hidden("projectId"));
+    }
+    if let Some(id) = named("executionWorkspaceId")
+        && !state
+            .store
+            .execution_workspace_readable(issue.company_id, &scope, id)
+            .await
+            .map_err(|_| internal_error())?
+    {
+        return Err(hidden("executionWorkspaceId"));
+    }
+    Ok(())
+}
+
 fn map_json_rejection(err: JsonRejection) -> ApiError {
     match err.status() {
         StatusCode::PAYLOAD_TOO_LARGE => ApiError::payload_too_large("Request body too large"),
@@ -1592,6 +1630,7 @@ async fn create_work_product(
     let Json(body) = body.map_err(map_json_rejection)?;
     let parsed = parse_product_payload(&body, true)?;
     let mut fields = parsed.fields;
+    require_readable_placement(&state, &actor, &issue, &fields).await?;
     let effective_run =
         resolve_created_run(&state, &actor, &issue, &write_trust, &parsed.body_run, true).await?;
     if let Some(set_run) = effective_run {
@@ -1653,6 +1692,7 @@ async fn patch_work_product(
     let Json(body) = body.map_err(map_json_rejection)?;
     let parsed = parse_product_payload(&body, false)?;
     let mut fields = parsed.fields;
+    require_readable_placement(&state, &actor, &issue, &fields).await?;
     let effective_run = resolve_created_run(
         &state,
         &actor,

@@ -619,13 +619,13 @@ async fn execute_plugin_tool_inner(
         Actor::None => unreachable!("gate rejects anon"),
     }
     let company_id = company_uuid.expect("company access checked");
-    validate_run_context_scope(state, &request, company_id).await?;
+    validate_run_context_scope(state, actor, &request, company_id).await?;
     match actor {
         Actor::Agent {
             agent_id,
             run_id: actor_run_id,
             ..
-        } => execute_governed(state, *agent_id, *actor_run_id, company_id, &request).await,
+        } => execute_governed(state, actor, *agent_id, *actor_run_id, company_id, &request).await,
         _ => execute_board(state, company_id, &request).await,
     }
 }
@@ -634,6 +634,7 @@ async fn execute_plugin_tool_inner(
 /// 403 `{error}` with no reasonCode).
 async fn validate_run_context_scope(
     state: &AppState,
+    actor: &Actor,
     request: &ExecuteRequest,
     company_id: Uuid,
 ) -> GatewayResult<()> {
@@ -662,7 +663,18 @@ async fn validate_run_context_scope(
             "\"runContext.runId\" does not belong to \"runContext.companyId\"",
         ));
     };
-    if run_context.company_id != company_id {
+    let scope = crate::services::authorization::require_read_scope(actor)?;
+    let run_hidden = state
+        .store
+        .readable_run_ids(
+            company_id,
+            &scope,
+            &std::collections::BTreeSet::from([run_uuid]),
+        )
+        .await
+        .map_err(GatewayHttpError::from)?
+        .is_empty();
+    if run_hidden || run_context.company_id != company_id {
         return Err(scope_error(
             "\"runContext.runId\" does not belong to \"runContext.companyId\"",
         ));
@@ -679,7 +691,12 @@ async fn validate_run_context_scope(
         let project = state.store.get_project(project_uuid).await.map_err(|_| {
             scope_error("\"runContext.projectId\" does not belong to \"runContext.companyId\"")
         })?;
-        if project.company_id != company_id {
+        let readable = state
+            .store
+            .project_readable(company_id, &scope, project_uuid)
+            .await
+            .map_err(GatewayHttpError::from)?;
+        if !readable || project.company_id != company_id {
             return Err(scope_error(
                 "\"runContext.projectId\" does not belong to \"runContext.companyId\"",
             ));
@@ -745,6 +762,7 @@ fn decision_explanation_of(decision: &Value) -> String {
 #[allow(clippy::too_many_arguments)]
 async fn execute_governed(
     state: &AppState,
+    actor: &Actor,
     actor_agent_id: Uuid,
     actor_run_id: Option<Uuid>,
     company_id: Uuid,
@@ -789,6 +807,7 @@ async fn execute_governed(
     };
     let (resolved_issue, resolved_project) = resolve_run_context(
         state,
+        actor,
         company_id,
         agent_uuid,
         run_uuid,

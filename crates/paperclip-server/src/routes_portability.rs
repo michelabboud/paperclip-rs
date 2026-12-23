@@ -1203,6 +1203,7 @@ fn is_valid_rfc3339(text: &str) -> bool {
 
 async fn validate_import(
     state: &AppState,
+    actor: &Actor,
     company: &Company,
     body: &Value,
     for_apply: bool,
@@ -1555,7 +1556,13 @@ async fn validate_import(
             .map_err(ApiError::from)?;
         let mut existing_by_slug: HashMap<String, (Uuid, String)> = HashMap::new();
         let mut taken_slugs: HashSet<String> = HashSet::new();
-        for project in &existing_projects {
+        let readable =
+            crate::services::authorization::readable_projects(&state.store, actor, company_id)
+                .await?;
+        for project in existing_projects
+            .iter()
+            .filter(|project| readable.contains(&project.id))
+        {
             let slug = slugify(&project.name);
             taken_slugs.insert(slug.clone());
             existing_by_slug
@@ -1921,7 +1928,7 @@ async fn post_import_preview(
     let company_id = path_uuid(&cid)?;
     let company =
         require_board_or_company_ceo(&state, &actor, company_id, "company imports").await?;
-    let validation = validate_import(&state, &company, &body, false).await?;
+    let validation = validate_import(&state, &actor, &company, &body, false).await?;
     let env_inputs = validation
         .manifest
         .get("envInputs")
@@ -2069,6 +2076,7 @@ struct PreparedImport {
 #[allow(clippy::too_many_arguments)]
 async fn prepare_import(
     state: &AppState,
+    actor: &Actor,
     company: &Company,
     manifest: &Value,
     overrides: &Value,
@@ -2585,11 +2593,16 @@ async fn prepare_import(
                 known_project_slugs.insert(slugify(planned));
             }
         }
+        let readable =
+            crate::services::authorization::readable_projects(&state.store, actor, company.id)
+                .await?;
         for project in state
             .store
             .list_projects(company.id)
             .await
             .map_err(ApiError::from)?
+            .into_iter()
+            .filter(|project| readable.contains(&project.id))
         {
             known_project_slugs.insert(slugify(&project.name));
         }
@@ -3182,7 +3195,7 @@ async fn post_import_apply(
             "Safe import route does not allow replace collision strategy",
         ));
     }
-    let validation = validate_import(&state, &company, &body, true).await?;
+    let validation = validate_import(&state, &actor, &company, &body, true).await?;
     let overrides = body.get("adapterOverrides").cloned().unwrap_or(Value::Null);
     let mut errors = validation.errors.clone();
     errors.extend(apply_extra_errors(
@@ -3223,6 +3236,7 @@ async fn post_import_apply(
     let existing_slugs: HashSet<String> = existing_agents.iter().map(agent_slug).collect();
     let prepared = prepare_import(
         &state,
+        &actor,
         &company,
         &validation.manifest,
         &overrides,
@@ -3254,6 +3268,7 @@ async fn post_import_apply(
         .store
         .import_apply_atomic(
             company_id,
+            &crate::services::authorization::require_read_scope(&actor)?,
             &prepared.inputs,
             &prepared.project_inputs,
             &prepared.goal_inputs,

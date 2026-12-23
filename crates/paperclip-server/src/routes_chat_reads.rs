@@ -252,6 +252,8 @@ async fn resolve_conversation(
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
+    // Before the lookup, so an agent learns nothing about the ID.
+    actor.require_board()?;
     let concealed = || ApiError::not_found("Conversation not found");
     let trimmed = reference.trim();
     let wanted = if Uuid::parse_str(trimmed).is_ok() {
@@ -270,7 +272,6 @@ async fn resolve_conversation(
     if !actor.can_access_company(issue.company_id) {
         return Err(concealed());
     }
-    actor.require_board()?;
     let identity = p13_presence_user(actor)?;
     let tree_actor = tree_board_actor(actor).ok_or_else(internal_error)?;
     let readable = state

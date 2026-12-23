@@ -5,6 +5,7 @@
 
 use std::future::Future;
 
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::{
     ActionRequestResolvePatch, AuditFeedFilter, InvocationPatch, NewToolActionRequest,
     NewToolCallEvent, NewToolGatewaySession, NewToolInvocation, Store,
@@ -381,7 +382,7 @@ db_test!(action_request_sign_resolve_claim, {
         .expect("by invocation");
     assert_eq!(by_invocation.expect("row").id, request.id);
     let listed = store
-        .list_action_requests(cid, "executing")
+        .list_action_requests(cid, &ReadScope::System, "executing")
         .await
         .expect("list");
     assert_eq!(listed.len(), 1);
@@ -416,7 +417,7 @@ db_test!(call_events_feed_page_and_outcome_filter, {
         .expect("discovery event");
 
     let page = store
-        .list_audit_feed_call_events(cid, &AuditFeedFilter::default(), 10)
+        .list_audit_feed_call_events(cid, &ReadScope::System, &AuditFeedFilter::default(), 10)
         .await
         .expect("feed");
     assert_eq!(page.len(), 2, "discovery events are not feed types");
@@ -432,6 +433,7 @@ db_test!(call_events_feed_page_and_outcome_filter, {
     let page2 = store
         .list_audit_feed_call_events(
             cid,
+            &ReadScope::System,
             &AuditFeedFilter {
                 cursor: Some(cursor),
                 ..Default::default()
@@ -446,6 +448,7 @@ db_test!(call_events_feed_page_and_outcome_filter, {
     let failed = store
         .list_audit_feed_call_events(
             cid,
+            &ReadScope::System,
             &AuditFeedFilter {
                 outcome_group: Some("failed".to_owned()),
                 ..Default::default()
@@ -458,6 +461,7 @@ db_test!(call_events_feed_page_and_outcome_filter, {
     let blocked = store
         .list_audit_feed_call_events(
             cid,
+            &ReadScope::System,
             &AuditFeedFilter {
                 outcome_group: Some("blocked".to_owned()),
                 ..Default::default()

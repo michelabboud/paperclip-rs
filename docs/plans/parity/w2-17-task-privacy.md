@@ -108,6 +108,19 @@ does not grant its project.
 - D79 A case is read as in TS: by whoever may read every task and project
   recorded as its source. A routine stays visible to the company, as in
   TS, but names its project, parent and linked tasks only to their readers.
+- D80 What a tool did is read by whoever may read the task and the run it
+  was called for: the audit feed, a connection's activity, a run's
+  decisions, and calls held back for approval, which only a reader may
+  decide on. TS filters none of these by task. Counts that only decide
+  whether a rule has enough approvals still count every call.
+- D81 Settings that apply to a task or project (tool gateways, profile
+  bindings, policies, an agent's project list) keep its ID for whoever
+  manages them: an ID names nothing, and leaving it out would misstate
+  where the setting applies. Pointing a setting at a task or project
+  needs read access to it. A skill's test runs are read with the skill,
+  as in TS, but the test task's own documents and questions only by that
+  task's readers. An import matches existing projects by name only among
+  those the importer may read.
 - D78 Costs by project put spending on projects the reader may not see on
   the line without a project, so totals hold. TS names every project.
 - D76 No reader is exempt from the read rule. An administrator goes through

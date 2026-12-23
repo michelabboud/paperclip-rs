@@ -1099,3 +1099,182 @@ async fn cases_and_routines_follow_what_they_were_made_from() {
         assert_eq!(linked, task, "{key} {runs}");
     }
 }
+
+#[tokio::test]
+async fn tools_secrets_and_chats_follow_their_task() {
+    let w = World::new().await;
+    w.store
+        .set_instance_experimental(&json!({ "enableResponsibilities": true }))
+        .await
+        .unwrap();
+    let (open, secret) = (w.task("Open", None).await, w.private_task().await);
+    let vault = w.private_project().await;
+    let company = w.company.to_string();
+    // The same rows for each task: a run, a tool call on it, the request
+    // that held it back, its audit lines, a secret asked for, and an
+    // outside conversation. One audit line names only the run.
+    let mut rows = Vec::new();
+    for issue in [open, secret] {
+        let id = Uuid::now_v7();
+        for sql in [
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, \
+             created_at, updated_at) VALUES (?1, ?2, ?3, 'issue', ?4, 'running', ?5, ?5)",
+            "INSERT INTO tool_invocations (id, company_id, agent_id, issue_id, run_id, tool_name, \
+             status, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?1, 'words:' || ?4, 'succeeded', ?5, ?5)",
+            "INSERT INTO tool_action_requests (id, company_id, invocation_id, issue_id, status, \
+             canonical_arguments_hash, canonical_arguments_summary, requested_by_agent_id, \
+             created_at, updated_at) VALUES (?1, ?2, ?1, ?4, 'approved', 'hash', '{}', ?3, ?5, ?5)",
+            "INSERT INTO tool_call_events (id, company_id, event_type, agent_id, run_id, issue_id, \
+             invocation_id, tool_name, outcome, created_at) \
+             VALUES (?1, ?2, 'call_completed', ?3, ?1, ?4, ?1, 'words:' || ?4, 'success', ?5)",
+            "INSERT INTO tool_call_events (id, company_id, event_type, agent_id, run_id, \
+             tool_name, outcome, created_at) \
+             VALUES (?6, ?2, 'call_failed', ?3, ?1, 'words:' || ?4, 'failure', ?5)",
+            "INSERT INTO company_secret_proposals (id, company_id, kind, status, proposed_name, \
+             proposed_key, justification, proposed_by_agent_id, origin_issue_id, origin_run_id, \
+             expires_at, created_at, updated_at) VALUES (?1, ?2, 'secret', 'approved', 'Key ' || ?1, \
+             ?1, 'Needed', ?3, ?4, ?1, ?5, ?5, ?5)",
+            "INSERT OR IGNORE INTO chat_endpoints (id, company_id, connection_id, provider, \
+             public_id, assigned_agent_id, status, capabilities, created_at, updated_at) \
+             VALUES (?3, ?2, 'connection', 'slack', 'public', ?3, 'active', \
+             '{}', ?5, ?5)",
+            "INSERT INTO chat_conversations (id, company_id, endpoint_id, issue_id, \
+             external_conversation_id, external_label, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?1, 'Room', ?5, ?5)",
+        ] {
+            let mut query = sqlx::query(sql)
+                .bind(id.to_string())
+                .bind(&company)
+                .bind(w.agent.to_string())
+                .bind(issue.to_string())
+                .bind(STAMP);
+            if sql.contains("?6") {
+                query = query.bind(Uuid::now_v7().to_string());
+            }
+            query.execute(w.store.pool()).await.unwrap();
+        }
+        rows.push(id);
+    }
+    let (shown, hidden) = (rows[0], rows[1]);
+    let nowhere = Uuid::now_v7();
+    let lists = [
+        format!("/api/tool-gateway/audit?companyId={company}"),
+        format!("/api/companies/{company}/tools/action-requests?status=approved"),
+        format!("/api/companies/{company}/secret-proposals"),
+        format!("/api/chat-endpoints/{}/conversations", w.agent),
+    ];
+    for (key, reads) in [(OWNER, true), (ADMIN, true), (STRANGER, false)] {
+        for path in &lists {
+            let (status, body) = w.send("GET", path, key, None).await;
+            assert_eq!(status, StatusCode::OK, "{key} {path} {body}");
+            let text = body.to_string();
+            assert!(text.contains(&open.to_string()), "{key} {path} {text}");
+            let named = text.contains(&secret.to_string()) || text.contains("\"Secret\"");
+            assert_eq!(named, reads, "{key} {path} {text}");
+        }
+    }
+    // What is hidden answers like what is not there.
+    let words = json!({ "body": "Hello there", "idempotencyKey": "0123456789abcdef" });
+    let call = json!({ "companyId": company });
+    for (method, path, body) in [
+        (
+            "GET",
+            format!("/api/companies/{company}/tools/runs/ID/decisions"),
+            None,
+        ),
+        (
+            "POST",
+            "/api/tool-gateway/action-requests/ID/decline".to_owned(),
+            Some(call.clone()),
+        ),
+        (
+            "POST",
+            "/api/tool-gateway/action-requests/ID/approve".to_owned(),
+            Some(call),
+        ),
+        (
+            "POST",
+            format!(
+                "/api/chat-endpoints/{}/conversations/ID/publications",
+                w.agent
+            ),
+            Some(words),
+        ),
+    ] {
+        let send = async |id: Uuid| {
+            w.send(
+                method,
+                &path.replace("ID", &id.to_string()),
+                STRANGER,
+                body.clone(),
+            )
+            .await
+        };
+        let missing = send(nowhere).await;
+        assert_eq!(send(hidden).await, missing, "{path}");
+        assert_eq!(missing.0, StatusCode::NOT_FOUND, "{path}");
+        assert_ne!(send(shown).await, missing, "{path}");
+    }
+
+    // Links, tool rules, tests and memberships name no hidden work either.
+    let mine = format!("/api/companies/{company}/responsibilities");
+    let (status, made) = w
+        .send("POST", &mine, STRANGER, Some(json!({ "title": "Mine" })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap();
+    let links = format!("/api/responsibilities/{id}/links");
+    let lookup = format!("/api/companies/{company}/responsibility-links/lookup");
+    let test = format!("/api/companies/{company}/tools/policy/test");
+    let member = format!("/api/companies/{company}/resource-memberships/me/projects");
+    for (field, target) in [("issueId", secret), ("projectId", vault)] {
+        for (method, path, body) in [
+            ("POST", links.clone(), Some(json!({ field: "ID" }))),
+            ("GET", format!("{lookup}?{field}=ID"), None),
+            (
+                "POST",
+                test.clone(),
+                Some(json!({
+                    "companyId": company,
+                    "actor": { "actorType": "user", "actorId": "someone" },
+                    "runContext": { field: "ID" },
+                    "request": { "toolName": "any" },
+                })),
+            ),
+            (
+                "PUT",
+                format!("{member}/ID"),
+                Some(json!({ "starred": true })),
+            ),
+        ] {
+            let send = async |id: Uuid| {
+                let id = id.to_string();
+                let body = body.as_ref().map(|body: &Value| {
+                    serde_json::from_str(&body.to_string().replace("ID\"", &format!("{id}\"")))
+                        .unwrap()
+                });
+                w.send(method, &path.replace("ID", &id), STRANGER, body)
+                    .await
+            };
+            assert_eq!(send(target).await, send(nowhere).await, "{method} {path}");
+        }
+    }
+    // A link made while the task was open goes with it.
+    for issue in [open, secret] {
+        w.store
+            .link_responsibility(w.company, id.parse().unwrap(), "issue", issue)
+            .await
+            .unwrap();
+    }
+    let (_, body) = w
+        .send(
+            "GET",
+            &format!("/api/responsibilities/{id}"),
+            STRANGER,
+            None,
+        )
+        .await;
+    assert_eq!(body["links"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["links"][0]["issueId"], json!(open));
+}

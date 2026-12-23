@@ -225,11 +225,14 @@ async fn get_summary(
     actor.require_board()?;
     let user_id = crate::routes_issues::board_user_id(&actor);
     let company_id = company_access(&state, &actor, &cid).await?;
-    let projects = state
+    let readable =
+        crate::services::authorization::readable_projects(&state.store, &actor, company_id).await?;
+    let mut projects = state
         .store
         .list_resource_memberships(MembershipKind::Project, company_id, &user_id)
         .await
         .map_err(ApiError::from)?;
+    projects.retain(|row| readable.contains(&row.resource_id));
     let agents = state
         .store
         .list_resource_memberships(MembershipKind::Agent, company_id, &user_id)
@@ -314,6 +317,17 @@ async fn put_project(
     let company_id = company_access(&state, &actor, &cid).await?;
     let (membership_state, starred) = parse_membership_body(&body)?;
     let resource_id = parse_resource_id(&project_id, "Project not found")?;
+    if !state
+        .store
+        .project_readable(
+            company_id,
+            &crate::services::authorization::require_read_scope(&actor)?,
+            resource_id,
+        )
+        .await?
+    {
+        return Err(ApiError::not_found("Project not found"));
+    }
     apply_membership(
         &state,
         company_id,
@@ -360,6 +374,17 @@ async fn put_document(
     let company_id = company_access(&state, &actor, &cid).await?;
     let starred = parse_document_body(&body)?;
     let resource_id = parse_resource_id(&document_id, "Document not found")?;
+    if !state
+        .store
+        .document_readable(
+            company_id,
+            &crate::services::authorization::require_read_scope(&actor)?,
+            resource_id,
+        )
+        .await?
+    {
+        return Err(ApiError::not_found("Document not found"));
+    }
     apply_membership(
         &state,
         company_id,

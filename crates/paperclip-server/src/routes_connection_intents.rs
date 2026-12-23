@@ -3589,6 +3589,9 @@ async fn addressed_intent(
     actor.require_board()?;
     let loaded = load_intent(state, raw).await?;
     actor.require_company(loaded.issue.company_id)?;
+    if !crate::services::authorization::issue_readable(&state.store, actor, &loaded.issue).await? {
+        return Err(intent_not_found());
+    }
     let user_id = addressed_user(actor);
     if interaction_text(&loaded.interaction, "addresseeUserId").as_deref() != Some(user_id.as_str())
     {

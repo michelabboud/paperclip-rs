@@ -33,6 +33,7 @@ use paperclip_db::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -42,6 +43,7 @@ use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_access::permission_held;
 use crate::routes_tool_profiles::{DecideInput, DecideRunContext, decide_tool_access};
+use crate::services::authorization::require_read_scope;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -416,6 +418,41 @@ fn gateway_json(row: &ToolMcpGatewayRow, tokens: &[ToolMcpGatewayTokenRow]) -> V
 async fn gateway_with_tokens(state: &AppState, row: &ToolMcpGatewayRow) -> Result<Value, ApiError> {
     let tokens = state.store.list_gateway_tokens(row.id).await?;
     Ok(gateway_json(row, &tokens))
+}
+
+/// A caller may bind a gateway only to a task or project they can read;
+/// a hidden one answers like a foreign one.
+async fn assert_named_context_readable(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    project_id: Option<Uuid>,
+    issue_id: Option<Uuid>,
+) -> Result<Option<Response>, ApiError> {
+    let scope = require_read_scope(actor)?;
+    if let Some(id) = project_id
+        && !state.store.project_readable(company_id, &scope, id).await?
+    {
+        return Ok(Some(gateway_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Gateway project must belong to the company",
+            "gateway_project_invalid",
+        )));
+    }
+    if let Some(id) = issue_id
+        && state
+            .store
+            .readable_issue_ids(company_id, &scope, &BTreeSet::from([id]))
+            .await?
+            .is_empty()
+    {
+        return Ok(Some(gateway_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Gateway issue must belong to the company",
+            "gateway_issue_invalid",
+        )));
+    }
+    Ok(None)
 }
 
 /// TS `assertGatewayContext` fences (profile/agent/project/issue).
@@ -993,6 +1030,12 @@ async fn create_gateway(
     {
         return Ok(response);
     }
+    if let Some(response) =
+        assert_named_context_readable(&state, &actor, cid, parsed.project_id, parsed.issue_id)
+            .await?
+    {
+        return Ok(response);
+    }
     let created = state.store.create_named_gateway(cid, &parsed).await?;
     // Legacy audit row (TS `writeAudit` on create; plan Q9). The
     // synthetic session of TS is W3-22 territory; the gateway FK
@@ -1057,6 +1100,23 @@ async fn patch_gateway(
     let Some(existing) = state.store.get_gateway_in_company(cid, gid).await? else {
         return Ok(gateway_not_found_response());
     };
+    if let Some(response) = assert_named_context_readable(
+        &state,
+        &actor,
+        cid,
+        parsed
+            .project_id
+            .flatten()
+            .filter(|id| existing.project_id != Some(*id)),
+        parsed
+            .issue_id
+            .flatten()
+            .filter(|id| existing.issue_id != Some(*id)),
+    )
+    .await?
+    {
+        return Ok(response);
+    }
     let merged_profile = parsed.profile_id.unwrap_or(existing.profile_id);
     let merged_agent = match parsed.agent_id {
         None => existing.agent_id,

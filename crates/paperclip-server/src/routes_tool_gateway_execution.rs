@@ -21,7 +21,7 @@ use paperclip_db::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -415,8 +415,11 @@ fn body_string(body: &Value, field: &str) -> Option<String> {
     body.get(field).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// The task and project of a running agent run, for a caller who may
+/// read them. What is hidden answers like what is foreign.
 pub(crate) async fn resolve_run_context(
     state: &AppState,
+    actor: &Actor,
     company_id: Uuid,
     agent_id: Uuid,
     run_id: Uuid,
@@ -431,12 +434,19 @@ pub(crate) async fn resolve_run_context(
             json!({}),
         )
     };
+    let scope = crate::services::authorization::require_read_scope(actor)?;
+    let run_readable = !state
+        .store
+        .readable_run_ids(company_id, &scope, &BTreeSet::from([run_id]))
+        .await
+        .map_err(GatewayHttpError::from)?
+        .is_empty();
     let ctx = state
         .store
         .get_run_gateway_context(run_id)
         .await
         .map_err(GatewayHttpError::from)?;
-    let Some(ctx) = ctx.filter(|ctx| ctx.company_id == company_id) else {
+    let Some(ctx) = ctx.filter(|ctx| run_readable && ctx.company_id == company_id) else {
         return Err(GatewayHttpError::new(
             StatusCode::FORBIDDEN,
             "Run does not belong to company",
@@ -481,7 +491,13 @@ pub(crate) async fn resolve_run_context(
             .map_err(GatewayHttpError::from)
             .ok()
             .filter(|issue| issue.company_id == company_id);
-        let Some(issue) = issue else {
+        let readable = !state
+            .store
+            .readable_issue_ids(company_id, &scope, &BTreeSet::from([issue_id]))
+            .await
+            .map_err(GatewayHttpError::from)?
+            .is_empty();
+        let Some(issue) = issue.filter(|_| readable) else {
             return Err(mismatch("Issue context is outside the run company"));
         };
         if project_id.is_some() && project_id != issue.project_id {
@@ -499,7 +515,15 @@ pub(crate) async fn resolve_run_context(
             .map_err(GatewayHttpError::from)
             .ok()
             .is_some_and(|project| project.company_id == company_id);
-        if !project_ok {
+        // A readable task may sit in a project the caller cannot open;
+        // only a project the caller names must be theirs to read.
+        let named_ok = supplied_project.is_none()
+            || state
+                .store
+                .project_readable(company_id, &scope, project_id)
+                .await
+                .map_err(GatewayHttpError::from)?;
+        if !project_ok || !named_ok {
             return Err(mismatch("Project context is outside the run company"));
         }
     }
@@ -615,6 +639,7 @@ async fn create_session_inner(
         body_string(body, "projectId").and_then(|raw| Uuid::parse_str(&raw).ok());
     let (issue_id, project_id) = resolve_run_context(
         state,
+        actor,
         company_id,
         agent_id,
         run_id,
@@ -2440,6 +2465,29 @@ pub(crate) async fn load_company_issue(
     }
 }
 
+/// The held call, if this caller may read its task and run.
+pub(crate) async fn readable_action_request(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    id: Uuid,
+) -> GatewayResult<Option<paperclip_db::ToolActionRequestRow>> {
+    let scope = crate::services::authorization::require_read_scope(actor)?;
+    if !state
+        .store
+        .tool_request_readable(company_id, &scope, id)
+        .await
+        .map_err(GatewayHttpError::from)?
+    {
+        return Ok(None);
+    }
+    state
+        .store
+        .get_action_request_in_company(company_id, id)
+        .await
+        .map_err(GatewayHttpError::from)
+}
+
 /// House simplification of TS `assertHumanMayActOnToolReview`
 /// (plan U5): the resolver-audience / conversation-owner
 /// evaluation is not ported; a board actor passes, and the
@@ -2830,7 +2878,11 @@ async fn create_trust_rule_from_action(
     for status in ["approved", "executed"] {
         let rows = state
             .store
-            .list_action_requests(company_id, status)
+            .list_action_requests(
+                company_id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                status,
+            )
             .await
             .map_err(GatewayHttpError::from)?;
         for row in rows {
@@ -3166,11 +3218,7 @@ async fn approve_action_request_inner(
     if review.agent_id.is_some() {
         return Err(human_review_required());
     }
-    let Some(row) = state
-        .store
-        .get_action_request_in_company(company_id, action_request_id)
-        .await
-        .map_err(GatewayHttpError::from)?
+    let Some(row) = readable_action_request(state, actor, company_id, action_request_id).await?
     else {
         return Err(GatewayHttpError::new(
             StatusCode::NOT_FOUND,
@@ -3309,11 +3357,7 @@ async fn decline_action_request_inner(
     reason: Option<&str>,
 ) -> GatewayResult<Value> {
     let review = review_actor(actor);
-    let Some(row) = state
-        .store
-        .get_action_request_in_company(company_id, action_request_id)
-        .await
-        .map_err(GatewayHttpError::from)?
+    let Some(row) = readable_action_request(state, actor, company_id, action_request_id).await?
     else {
         return Err(plain_error(
             StatusCode::NOT_FOUND,
@@ -3443,6 +3487,7 @@ async fn list_action_requests_inner(
         .require_company(company_id)
         .map_err(|e| masked(e, "resource not found"))
         .map_err(GatewayHttpError::from)?;
+    let scope = crate::services::authorization::require_read_scope(actor)?;
     let status_raw = query
         .get("status")
         .cloned()
@@ -3454,7 +3499,7 @@ async fn list_action_requests_inner(
     };
     let rows = state
         .store
-        .list_action_requests(company_id, &status)
+        .list_action_requests(company_id, &scope, &status)
         .await
         .map_err(GatewayHttpError::from)?;
     // Pending hygiene (TS review queue): hide unsigned rows
@@ -3941,9 +3986,10 @@ async fn audit_feed_inner(
         search_application_ids: search_application_ids.clone(),
         search_connection_ids: search_connection_ids.clone(),
     };
+    let scope = crate::services::authorization::require_read_scope(actor)?;
     let call_page = state
         .store
-        .list_audit_feed_call_events(company_id, &filter, limit + 1)
+        .list_audit_feed_call_events(company_id, &scope, &filter, limit + 1)
         .await
         .map_err(GatewayHttpError::from)?;
 

@@ -705,8 +705,11 @@ async fn preview_team_catalog_inner(
         .list_projects(company_id)
         .await
         .map_err(ApiError::from)?;
+    let readable =
+        crate::services::authorization::readable_projects(&state.store, actor, company_id).await?;
     let existing_project_slugs: Vec<String> = existing_projects
         .iter()
+        .filter(|project| readable.contains(&project.id))
         .map(|project| slugify(&project.name))
         .collect();
     let project_collisions: Vec<String> = project_slugs

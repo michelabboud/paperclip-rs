@@ -219,7 +219,15 @@ fn import_issues_create_defaults_and_contiguous_identifiers() {
             json!({ "slug": "task-two", "title": "Task Two", "priority": "high" }),
         ];
         let out = store
-            .import_apply_atomic(company.id, &[], &[], &[], &issues, &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &[],
+                &issues,
+                &BTreeMap::new(),
+            )
             .await
             .expect("apply issues");
         assert_eq!(out["issues"][0]["action"], json!("created"));
@@ -302,6 +310,7 @@ fn import_issues_resolution_goal_derive_and_forward_edges() {
         let out = store
             .import_apply_atomic(
                 company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
                 &agents,
                 &projects,
                 &goals,
@@ -393,7 +402,15 @@ fn import_issues_cross_company_refs_resolve_null() {
             "assignee_agent_slug": "foreign-bee",
         })];
         let out = store
-            .import_apply_atomic(company.id, &[], &[], &[], &issues, &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &[],
+                &issues,
+                &BTreeMap::new(),
+            )
             .await
             .expect("apply");
         let issue = store
@@ -433,7 +450,15 @@ fn import_issues_edges_self_cycle_missing_skip_silently() {
             json!({ "slug": "orphan", "title": "Orphan", "parent_slug": "ghost-parent" }),
         ];
         let out = store
-            .import_apply_atomic(company.id, &[], &[], &[], &issues, &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &[],
+                &issues,
+                &BTreeMap::new(),
+            )
             .await
             .expect("edges apply must not abort");
         let id_of = |i: usize| uuid_of(out["issues"][i]["id"].as_str().expect("id"));
@@ -507,6 +532,7 @@ fn import_issues_poison_aborts_whole_tx() {
         let err = store
             .import_apply_atomic(
                 company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
                 &agents,
                 &projects,
                 &goals,
@@ -518,7 +544,15 @@ fn import_issues_poison_aborts_whole_tx() {
         assert!(matches!(err, StoreError::InvalidData(_, _)), "{err:?}");
         let empty_title = vec![json!({ "slug": "bad", "title": "" })];
         let err = store
-            .import_apply_atomic(company.id, &[], &[], &[], &empty_title, &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &[],
+                &empty_title,
+                &BTreeMap::new(),
+            )
             .await
             .expect_err("empty title aborts");
         assert!(matches!(err, StoreError::InvalidData(_, _)), "{err:?}");
@@ -602,7 +636,15 @@ fn import_issues_status_timestamps_and_comments() {
             }),
         ];
         let out = store
-            .import_apply_atomic(company.id, &[], &[], &[], &issues, &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &[],
+                &issues,
+                &BTreeMap::new(),
+            )
             .await
             .expect("apply");
         let id_of = |i: usize| uuid_of(out["issues"][i]["id"].as_str().expect("id"));
@@ -717,11 +759,27 @@ fn import_issues_skip_pending_assignee_and_reapply_isolation() {
             }),
         ];
         let first = store
-            .import_apply_atomic(company.id, &[], &[], &[], &bundle, &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &[],
+                &bundle,
+                &BTreeMap::new(),
+            )
             .await
             .expect("first apply");
         let second = store
-            .import_apply_atomic(company.id, &[], &[], &[], &bundle, &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &[],
+                &bundle,
+                &BTreeMap::new(),
+            )
             .await
             .expect("second apply");
         assert_eq!(
@@ -751,7 +809,15 @@ fn import_issues_skip_pending_assignee_and_reapply_isolation() {
             "action": "skip", "existing_issue_id": second_child.id.to_string(),
         })];
         let out = store
-            .import_apply_atomic(company.id, &[], &[], &[], &skip, &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &[],
+                &skip,
+                &BTreeMap::new(),
+            )
             .await
             .expect("skip apply");
         assert_eq!(out["issues"][0]["action"], json!("skipped"));
@@ -770,7 +836,15 @@ fn import_issues_skip_pending_assignee_and_reapply_isolation() {
             "existing_issue_id": Uuid::now_v7().to_string(),
         })];
         let err = store
-            .import_apply_atomic(company.id, &[], &[], &[], &ghost_skip, &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &[],
+                &ghost_skip,
+                &BTreeMap::new(),
+            )
             .await
             .expect_err("ghost skip aborts");
         assert!(matches!(err, StoreError::InvalidData(_, _)), "{err:?}");

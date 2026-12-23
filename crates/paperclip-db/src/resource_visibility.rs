@@ -41,6 +41,15 @@ pub struct ReadCondition {
     pub binds: Vec<String>,
 }
 
+impl ReadCondition {
+    /// Both, with the bound values in the order of the text.
+    fn and(mut self, other: ReadCondition) -> ReadCondition {
+        self.sql = format!("({} AND {})", self.sql, other.sql);
+        self.binds.extend(other.binds);
+        self
+    }
+}
+
 fn private_project(alias: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM projects pp WHERE pp.id = {alias}.project_id \
@@ -219,6 +228,58 @@ fn run_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
         ),
         binds: issue.binds,
     }
+}
+
+/// Who may read what a tool did: whoever may read the task and the run
+/// it was called for (D80). A call without either is the company's own.
+/// `alias` is a `tool_invocations` or `tool_call_events` row.
+fn tool_call_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
+    let mut issue = named_issue_condition(alias, scope);
+    let run = run_read_condition("hr", scope);
+    issue.sql = format!(
+        "({} AND NOT EXISTS (SELECT 1 FROM heartbeat_runs hr \
+         WHERE hr.id = {alias}.run_id AND NOT {}))",
+        issue.sql, run.sql
+    );
+    issue.binds.extend(run.binds);
+    issue
+}
+
+/// The task in `alias.issue_id` is readable, or there is none.
+fn named_issue_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
+    let issue = issue_read_condition("ti", scope);
+    ReadCondition {
+        sql: format!(
+            "({alias}.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues ti \
+             WHERE ti.id = {alias}.issue_id AND ti.company_id = {alias}.company_id AND {}))",
+            issue.sql
+        ),
+        binds: issue.binds,
+    }
+}
+
+/// The call in `alias.invocation_id` is readable, or there is none.
+fn named_call_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
+    let call = tool_call_condition("tc", scope);
+    ReadCondition {
+        sql: format!(
+            "NOT EXISTS (SELECT 1 FROM tool_invocations tc \
+             WHERE tc.id = {alias}.invocation_id AND NOT {})",
+            call.sql
+        ),
+        binds: call.binds,
+    }
+}
+
+/// Who may read a `tool_action_requests` row: whoever may read its task
+/// and the call it holds back.
+pub(crate) fn tool_request_read_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
+    named_issue_condition(alias, scope).and(named_call_condition(alias, scope))
+}
+
+/// Who may read a `tool_call_events` row.
+pub(crate) fn tool_event_read_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
+    tool_call_condition(alias, scope).and(named_call_condition(alias, scope))
 }
 
 /// Who may read an approval (TS `approvalReadSqlCondition`): whoever
@@ -560,6 +621,41 @@ impl Store {
     ) -> StoreResult<bool> {
         let condition = approval_read_condition("a", scope);
         self.one_readable("approvals a", "a", condition, company_id, id)
+            .await
+    }
+
+    /// Whether this held tool call may be seen and decided on.
+    pub async fn tool_request_readable(
+        &self,
+        company_id: Uuid,
+        scope: &ReadScope,
+        id: Uuid,
+    ) -> StoreResult<bool> {
+        let condition = tool_request_read_condition("ar", scope);
+        self.one_readable("tool_action_requests ar", "ar", condition, company_id, id)
+            .await
+    }
+
+    /// Whether the task or case this document is in may be read.
+    pub async fn document_readable(
+        &self,
+        company_id: Uuid,
+        scope: &ReadScope,
+        id: Uuid,
+    ) -> StoreResult<bool> {
+        let issue = issue_read_condition("i", scope);
+        let case = case_read_condition("c", scope);
+        let condition = ReadCondition {
+            sql: format!(
+                "NOT EXISTS (SELECT 1 FROM issue_documents x JOIN issues i ON i.id = x.issue_id \
+                 WHERE x.document_id = d.id AND NOT {}) \
+                 AND NOT EXISTS (SELECT 1 FROM case_documents x JOIN cases c ON c.id = x.case_id \
+                 WHERE x.document_id = d.id AND NOT {})",
+                issue.sql, case.sql
+            ),
+            binds: issue.binds.into_iter().chain(case.binds).collect(),
+        };
+        self.one_readable("documents d", "d", condition, company_id, id)
             .await
     }
 

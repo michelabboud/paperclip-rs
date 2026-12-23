@@ -701,6 +701,7 @@ fn import_goals_create_links_parent_owner_and_first_goal_id() {
         let out = store
             .import_apply_atomic(
                 company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
                 &agents,
                 &projects,
                 &goals,
@@ -770,7 +771,15 @@ fn import_goals_rename_trap_links_new_project_not_existing_match() {
             "project_manifest_slugs": ["alpha"],
         })];
         let out = store
-            .import_apply_atomic(company.id, &[], &projects, &goals, &[], &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &projects,
+                &goals,
+                &[],
+                &BTreeMap::new(),
+            )
             .await
             .expect("rename apply");
         let new_project = uuid_of(out["projects"][0]["id"].as_str().expect("new project id"));
@@ -839,7 +848,15 @@ fn import_goals_skip_links_set_if_null_and_reapply_idempotent() {
             "project_manifest_slugs": ["p-one", "p-two"],
         })];
         let out = store
-            .import_apply_atomic(company.id, &[], &[], &goals, &[], &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &goals,
+                &[],
+                &BTreeMap::new(),
+            )
             .await
             .expect("skip apply");
         assert_eq!(out["goals"][0]["action"], json!("skipped"));
@@ -858,7 +875,15 @@ fn import_goals_skip_links_set_if_null_and_reapply_idempotent() {
         assert_eq!(two.goal_id, Some(other_goal.id), "set goal_id is untouched");
         // Reapply: identical skip leaves counts unchanged.
         store
-            .import_apply_atomic(company.id, &[], &[], &goals, &[], &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &goals,
+                &[],
+                &BTreeMap::new(),
+            )
             .await
             .expect("reapply skip");
         let joins_after: i64 =
@@ -889,6 +914,7 @@ fn import_goals_rollback_bad_skip_target_and_bad_level() {
         let aborted = store
             .import_apply_atomic(
                 company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
                 &agents,
                 &projects,
                 &bad_skip,
@@ -921,6 +947,7 @@ fn import_goals_rollback_bad_skip_target_and_bad_level() {
         let aborted = store
             .import_apply_atomic(
                 company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
                 &agents,
                 &projects,
                 &bad_level,
@@ -977,7 +1004,15 @@ fn import_goals_defaults_unknown_refs_silent_and_mn_first_goal_id() {
             }),
         ];
         let out = store
-            .import_apply_atomic(company.id, &[], &[], &goals, &[], &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &goals,
+                &[],
+                &BTreeMap::new(),
+            )
             .await
             .expect("apply with unknown refs");
         let lone_id = uuid_of(out["goals"][0]["id"].as_str().expect("lone id"));
@@ -1020,7 +1055,15 @@ fn import_goals_parent_cycle_aborts_whole_tx() {
             json!({"slug": "goal-b", "title": "Goal B", "parent_slug": "goal-a"}),
         ];
         let err = store
-            .import_apply_atomic(company.id, &agents, &[], &two_cycle, &[], &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &agents,
+                &[],
+                &two_cycle,
+                &[],
+                &BTreeMap::new(),
+            )
             .await
             .expect_err("2-cycle must abort");
         assert!(err.to_string().contains("cycle"), "{err}");
@@ -1035,7 +1078,15 @@ fn import_goals_parent_cycle_aborts_whole_tx() {
             json!({"slug": "goal-z", "title": "Goal Z", "parent_slug": "goal-x"}),
         ];
         let err = store
-            .import_apply_atomic(company.id, &[], &[], &three_cycle, &[], &BTreeMap::new())
+            .import_apply_atomic(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &three_cycle,
+                &[],
+                &BTreeMap::new(),
+            )
             .await
             .expect_err("3-cycle must abort");
         assert!(err.to_string().contains("cycle"), "{err}");

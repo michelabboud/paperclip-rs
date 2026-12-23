@@ -1007,6 +1007,26 @@ pub struct RunTokenRow {
     pub responsible_user_id: Option<String>,
 }
 
+/// The rows of the projects `scope` may read, inside a transaction.
+/// `columns` is ours, never input.
+async fn readable_projects_tx(
+    conn: &mut sqlx::AnyConnection,
+    company_id: Uuid,
+    scope: &resource_visibility::ReadScope,
+    columns: &'static str,
+) -> StoreResult<Vec<sqlx::any::AnyRow>> {
+    let readable = resource_visibility::project_read_condition("projects", scope);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {columns} FROM projects WHERE company_id = ? AND {}",
+        readable.sql
+    )))
+    .bind(company_id.to_string());
+    for value in readable.binds {
+        query = query.bind(value);
+    }
+    Ok(query.fetch_all(conn).await?)
+}
+
 impl Store {
     /// Connect and apply pending migrations. `url` may be a `sqlite://`
     /// path (created if missing) or `postgres://…`. Refuses nothing else:
@@ -2175,6 +2195,7 @@ impl Store {
     pub async fn import_apply_atomic(
         &self,
         company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         inputs: &[Value],
         project_inputs: &[Value],
         goal_inputs: &[Value],
@@ -2679,11 +2700,9 @@ impl Store {
                     _ => {}
                 }
             }
+            // Only projects the caller may read can be matched by name.
             let existing_projects =
-                sqlx::query("SELECT id, name FROM projects WHERE company_id = ?")
-                    .bind(company_id.to_string())
-                    .fetch_all(&mut *tx)
-                    .await?;
+                readable_projects_tx(&mut tx, company_id, scope, "id, name").await?;
             let mut projects_by_slug: std::collections::HashMap<String, (String, String)> =
                 std::collections::HashMap::new();
             let mut projects_by_id: std::collections::HashMap<String, String> =
@@ -3046,11 +3065,9 @@ impl Store {
             // Pre-existing project fallback map (post-projects-
             // section state, so it also covers goals-only applies
             // where `project_inputs` was empty).
+            // Only projects the caller may read can be matched by name.
             let existing_projects_for_goals =
-                sqlx::query("SELECT id, name FROM projects WHERE company_id = ?")
-                    .bind(company_id.to_string())
-                    .fetch_all(&mut *tx)
-                    .await?;
+                readable_projects_tx(&mut tx, company_id, scope, "id, name").await?;
             let mut projects_fallback_by_slug: std::collections::HashMap<String, (String, String)> =
                 std::collections::HashMap::new();
             for row in &existing_projects_for_goals {
@@ -3296,11 +3313,9 @@ impl Store {
         // the only in-tx abort is an unresolved skip target.
         let mut issue_results: Vec<Value> = Vec::with_capacity(issue_inputs.len());
         if !issue_inputs.is_empty() {
+            // Only projects the caller may read can be matched by name.
             let project_rows =
-                sqlx::query("SELECT id, name, goal_id FROM projects WHERE company_id = ?")
-                    .bind(company_id.to_string())
-                    .fetch_all(&mut *tx)
-                    .await?;
+                readable_projects_tx(&mut tx, company_id, scope, "id, name, goal_id").await?;
             let mut projects_by_slug_issues: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             let mut goal_by_project: std::collections::HashMap<String, Option<String>> =
@@ -62298,15 +62313,21 @@ impl Store {
     pub async fn list_action_requests(
         &self,
         company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         status: &str,
     ) -> StoreResult<Vec<ToolActionRequestRow>> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {TOOL_ACTION_REQUEST_COLUMNS} FROM tool_action_requests WHERE company_id = ? AND status = ? ORDER BY created_at DESC, id DESC"
+        let readable =
+            resource_visibility::tool_request_read_condition("tool_action_requests", scope);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_ACTION_REQUEST_COLUMNS} FROM tool_action_requests WHERE company_id = ? AND status = ? AND {} ORDER BY created_at DESC, id DESC",
+            readable.sql
         )))
         .bind(company_id.to_string())
-        .bind(status)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(status);
+        for value in readable.binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         rows.iter().map(tool_action_request_from).collect()
     }
 
@@ -62739,12 +62760,16 @@ impl Store {
     pub async fn list_audit_feed_call_events(
         &self,
         company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         filter: &AuditFeedFilter,
         limit: i64,
     ) -> StoreResult<Vec<AuditFeedCallRow>> {
         let mut sql = String::from(
             "SELECT e.*, i.tool_name AS inv_tool_name, i.status AS inv_status, i.policy_decision AS inv_policy_decision, i.approval_state AS inv_approval_state, i.arguments_summary AS inv_arguments_summary, i.result_summary AS inv_result_summary, i.result_size_bytes AS inv_result_size_bytes, i.error_code AS inv_error_code, i.error_message AS inv_error_message, i.started_at AS inv_started_at, i.completed_at AS inv_completed_at FROM tool_call_events e LEFT JOIN tool_invocations i ON i.id = e.invocation_id WHERE e.company_id = ? AND e.event_type IN ('call_completed', 'call_failed', 'call_denied', 'approval_requested', 'approval_resolved')",
         );
+        let readable = resource_visibility::tool_event_read_condition("e", scope);
+        sql.push_str(" AND ");
+        sql.push_str(&readable.sql);
         if filter.window_started_at.is_some() {
             sql.push_str(" AND e.created_at >= ?");
         }
@@ -62799,6 +62824,9 @@ impl Store {
         }
         sql.push_str(" ORDER BY e.created_at DESC, e.id DESC LIMIT ?");
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        for value in readable.binds {
+            query = query.bind(value);
+        }
         if let Some(started) = &filter.window_started_at {
             query = query.bind(started.clone());
         }
@@ -63126,16 +63154,20 @@ impl Store {
         &self,
         company_id: Uuid,
         connection_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         limit: i64,
     ) -> StoreResult<Vec<ToolCallEventRow>> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {TOOL_CALL_EVENT_COLUMNS} FROM tool_call_events WHERE company_id = ? AND connection_id = ? ORDER BY created_at DESC, id DESC LIMIT ?"
+        let readable = resource_visibility::tool_event_read_condition("tool_call_events", scope);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TOOL_CALL_EVENT_COLUMNS} FROM tool_call_events WHERE company_id = ? AND connection_id = ? AND {} ORDER BY created_at DESC, id DESC LIMIT ?",
+            readable.sql
         )))
         .bind(company_id.to_string())
-        .bind(connection_id.to_string())
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(connection_id.to_string());
+        for value in readable.binds {
+            query = query.bind(value);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
         rows.iter().map(tool_call_event_from).collect()
     }
 

@@ -86,7 +86,7 @@
 //!   signature. The rate-limiter map sweeps expired buckets
 //!   on consume.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -113,6 +113,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
+use crate::services::authorization::require_read_scope;
 use crate::services::secrets::global_provider;
 use crate::services::trust_preset::build_low_trust_source_trust;
 
@@ -325,6 +326,24 @@ async fn load_endpoint(
     let endpoint = state.store.get_chat_endpoint(id).await?;
     actor.require_company(endpoint.company_id)?;
     Ok(endpoint)
+}
+
+/// Whether the caller may read the task an outside conversation is on.
+async fn task_readable(
+    state: &AppState,
+    actor: &Actor,
+    endpoint: &ChatEndpointRow,
+    issue_id: Uuid,
+) -> Result<bool, ApiError> {
+    Ok(!state
+        .store
+        .readable_issue_ids(
+            endpoint.company_id,
+            &require_read_scope(actor)?,
+            &BTreeSet::from([issue_id]),
+        )
+        .await?
+        .is_empty())
 }
 
 fn endpoint_json(endpoint: &ChatEndpointRow) -> Value {
@@ -1060,7 +1079,17 @@ async fn list_chat_conversations(
 ) -> Result<Json<Value>, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    let conversations = state.store.list_chat_conversations(endpoint.id).await?;
+    let mut conversations = state.store.list_chat_conversations(endpoint.id).await?;
+    let issue_of = |row: &Value| Uuid::parse_str(row.get("issueId")?.as_str()?).ok();
+    let readable = state
+        .store
+        .readable_issue_ids(
+            endpoint.company_id,
+            &require_read_scope(&actor)?,
+            &conversations.iter().filter_map(issue_of).collect(),
+        )
+        .await?;
+    conversations.retain(|row| issue_of(row).is_some_and(|id| readable.contains(&id)));
     Ok(Json(Value::Array(conversations)))
 }
 
@@ -2937,6 +2966,10 @@ async fn create_chat_publication(
         .and_then(|text| Uuid::parse_str(text).ok())
         .ok_or_else(|| ApiError::internal("chat conversation row missing issueId"))?;
 
+    if !task_readable(&state, &actor, &endpoint, issue_id).await? {
+        return Err(ApiError::not_found("chat conversation not found"));
+    }
+
     let map = obj(&body)?;
     reject_unknown_keys(
         map,
@@ -3097,6 +3130,9 @@ async fn get_chat_publication_status(
         )
         .await?
         .ok_or_else(|| ApiError::not_found("Chat publication not found"))?;
+    if !task_readable(&state, &actor, &endpoint, anchor.issue_id).await? {
+        return Err(ApiError::not_found("Chat publication not found"));
+    }
     let parts = state
         .store
         .list_chat_publications_for_batch(
@@ -3154,6 +3190,9 @@ async fn replay_chat_publication(
         .get_chat_publication(endpoint.company_id, endpoint.id, None, publication_uuid)
         .await?
         .ok_or_else(|| ApiError::not_found("Publication not found"))?;
+    if !task_readable(&state, &actor, &endpoint, row.issue_id).await? {
+        return Err(ApiError::not_found("Publication not found"));
+    }
     if row.state != "failed" {
         return Err(ApiError::conflict(
             "Only a failed publication can be replayed",
@@ -3210,6 +3249,9 @@ async fn resolve_chat_publication(
         .get_chat_publication(endpoint.company_id, endpoint.id, None, publication_uuid)
         .await?
         .ok_or_else(|| ApiError::not_found("Publication not found"))?;
+    if !task_readable(&state, &actor, &endpoint, row.issue_id).await? {
+        return Err(ApiError::not_found("Publication not found"));
+    }
     if row.state != "delivery_unknown" {
         return Err(ApiError::conflict(
             "Only an unconfirmed publication needs an operator resolution",

@@ -1129,7 +1129,15 @@ fn import_pending_approval_in_tx_requester_and_null() {
             }),
         ];
         let out = store
-            .import_apply_atomic(company, &inputs, &[], &[], &[], &BTreeMap::new())
+            .import_apply_atomic(
+                company,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &inputs,
+                &[],
+                &[],
+                &[],
+                &BTreeMap::new(),
+            )
             .await
             .expect("import apply");
         let agents = out["agents"].as_array().expect("agents result");

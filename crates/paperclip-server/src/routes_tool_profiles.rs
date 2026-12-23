@@ -33,7 +33,7 @@
 //! authorization, per-row filtering, and the 0159 gateway
 //! RESTRICT FK are recorded divergences.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -1993,6 +1993,7 @@ fn binding_target_id(body: &Value) -> Result<String, ApiError> {
 /// Gateway: table deferred to W3-21 (U4) — row written unchecked.
 async fn assert_binding_target_exists(
     state: &AppState,
+    actor: &Actor,
     company_id: Uuid,
     target_type: &str,
     target_id: &str,
@@ -2019,6 +2020,7 @@ async fn assert_binding_target_exists(
                     "Tool profile binding {label} target was not found"
                 )));
             };
+            let scope = crate::services::authorization::require_read_scope(actor)?;
             let found = match target_type {
                 "agent" => state
                     .store
@@ -2026,12 +2028,18 @@ async fn assert_binding_target_exists(
                     .await
                     .ok()
                     .is_some_and(|agent| agent.company_id == company_id),
-                "project" => state
-                    .store
-                    .get_project(target_uuid)
-                    .await
-                    .ok()
-                    .is_some_and(|project| project.company_id == company_id),
+                "project" => {
+                    state
+                        .store
+                        .get_project(target_uuid)
+                        .await
+                        .ok()
+                        .is_some_and(|project| project.company_id == company_id)
+                        && state
+                            .store
+                            .project_readable(company_id, &scope, target_uuid)
+                            .await?
+                }
                 "routine" => state
                     .store
                     .get_routine(target_uuid)
@@ -2041,12 +2049,19 @@ async fn assert_binding_target_exists(
                         row.get("companyId").and_then(Value::as_str)
                             == Some(company_id.to_string().as_str())
                     }),
-                _ => state
-                    .store
-                    .get_issue(target_uuid)
-                    .await
-                    .ok()
-                    .is_some_and(|issue| issue.company_id == company_id),
+                _ => {
+                    state
+                        .store
+                        .get_issue(target_uuid)
+                        .await
+                        .ok()
+                        .is_some_and(|issue| issue.company_id == company_id)
+                        && !state
+                            .store
+                            .readable_issue_ids(company_id, &scope, &BTreeSet::from([target_uuid]))
+                            .await?
+                            .is_empty()
+                }
             };
             if found {
                 Ok(())
@@ -2090,7 +2105,7 @@ async fn bind_profile_route(
     if profile.company_id != company_id {
         return Err(ApiError::not_found(PROFILE_NOT_FOUND));
     }
-    assert_binding_target_exists(&state, company_id, &target_type, &target_id).await?;
+    assert_binding_target_exists(&state, &actor, company_id, &target_type, &target_id).await?;
     let created_by_user = board_actor_id(&actor);
     match state
         .store
@@ -7179,6 +7194,42 @@ async fn revoke_tool_trust_rule(
     Ok(Json(policy_json(&policy)).into_response())
 }
 
+/// A run, task or project the caller may not read is tested like one
+/// that does not exist.
+async fn forget_hidden_context(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    run: &mut DecideRunContext,
+) -> Result<(), ApiError> {
+    let scope = crate::services::authorization::require_read_scope(actor)?;
+    let missing = || Some(Uuid::nil().to_string());
+    if let Some(id) = input_uuid(&run.heartbeat_run_id)
+        && state
+            .store
+            .readable_run_ids(company_id, &scope, &BTreeSet::from([id]))
+            .await?
+            .is_empty()
+    {
+        run.heartbeat_run_id = missing();
+    }
+    if let Some(id) = input_uuid(&run.issue_id)
+        && state
+            .store
+            .readable_issue_ids(company_id, &scope, &BTreeSet::from([id]))
+            .await?
+            .is_empty()
+    {
+        run.issue_id = missing();
+    }
+    if let Some(id) = input_uuid(&run.project_id)
+        && !state.store.project_readable(company_id, &scope, id).await?
+    {
+        run.project_id = missing();
+    }
+    Ok(())
+}
+
 async fn policy_test(
     State(state): State<AppState>,
     actor: Actor,
@@ -7191,6 +7242,9 @@ async fn policy_test(
     let parsed = policy_test_body(&body)?;
     let mut input = parsed.input;
     input.company_id = cid;
+    if let Some(run) = &mut input.run {
+        forget_hidden_context(&state, &actor, cid, run).await?;
+    }
     let outcome = decide_tool_access(&state.store, &input).await?;
     let audit_event = if parsed.write_audit_event {
         let row = write_policy_decision_audit(&state.store, cid, &input, &outcome).await?;

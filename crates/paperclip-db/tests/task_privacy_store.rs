@@ -564,7 +564,15 @@ fn imported_work_under_a_private_project_is_private_all_the_way_down() {
         ];
         let out = w
             .store
-            .import_apply_atomic(w.company, &[], &[], &[], &issues, &BTreeMap::new())
+            .import_apply_atomic(
+                w.company,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &[],
+                &[],
+                &[],
+                &issues,
+                &BTreeMap::new(),
+            )
             .await
             .expect("import");
         let ids: Vec<Uuid> = (0..4)

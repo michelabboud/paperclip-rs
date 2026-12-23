@@ -3714,7 +3714,12 @@ async fn sweep_expired_proposals(state: &AppState, company_id: Uuid) -> Result<(
 /// `proposedBy`/`target` are `{id, name}` only (Y17-6). A
 /// missing proposer is the upstream enrich 404; a missing
 /// target/issue reads as null.
-async fn enrich_proposal(state: &AppState, row: &SecretProposalRow) -> Result<Value, ApiError> {
+/// The task it came from is named only to its readers (D75).
+async fn enrich_proposal(
+    state: &AppState,
+    actor: &Actor,
+    row: &SecretProposalRow,
+) -> Result<Value, ApiError> {
     let proposer = state
         .store
         .get_agent(row.proposed_by_agent_id)
@@ -3751,6 +3756,12 @@ async fn enrich_proposal(state: &AppState, row: &SecretProposalRow) -> Result<Va
     };
     let origin_issue = match row.origin_issue_id {
         Some(issue_id) => match state.store.get_issue(issue_id).await {
+            Ok(issue)
+                if !crate::services::authorization::issue_readable(&state.store, actor, &issue)
+                    .await? =>
+            {
+                None
+            }
             Ok(issue) => Some(json!({
                 "id": issue.id.to_string(),
                 "key": issue.identifier,
@@ -3772,6 +3783,9 @@ async fn enrich_proposal(state: &AppState, row: &SecretProposalRow) -> Result<Va
         json!({ "id": proposer.id.to_string(), "name": proposer.name }),
     );
     obj.insert("target".to_owned(), target.unwrap_or(Value::Null));
+    if origin_issue.is_none() {
+        obj.insert("originIssueId".to_owned(), Value::Null);
+    }
     obj.insert(
         "originIssue".to_owned(),
         origin_issue.unwrap_or(Value::Null),
@@ -3816,7 +3830,7 @@ async fn board_proposal_view(
     actor: &Actor,
     row: &SecretProposalRow,
 ) -> Result<Value, ApiError> {
-    let mut view = enrich_proposal(state, row).await?;
+    let mut view = enrich_proposal(state, actor, row).await?;
     let (viewer_can_approve, block_reason) = if row.status != "pending" {
         (false, Some("Proposal is no longer pending".to_owned()))
     } else if !is_definition_admin(state, actor, row.company_id).await? {
@@ -3943,8 +3957,8 @@ async fn create_agent_proposal(
     let ctx = agent_me_context(&state, &actor).await?;
     object(&body)?;
     match body.get("kind").and_then(Value::as_str) {
-        Some("secret") => create_secret_proposal_handler(&state, &ctx, &body).await,
-        Some("binding") => create_binding_proposal_handler(&state, &ctx, &body).await,
+        Some("secret") => create_secret_proposal_handler(&state, &actor, &ctx, &body).await,
+        Some("binding") => create_binding_proposal_handler(&state, &actor, &ctx, &body).await,
         _ => Err(ApiError::validation("kind must be secret or binding")),
     }
 }
@@ -3954,6 +3968,7 @@ async fn create_agent_proposal(
 /// derived key, run origin, provider encryption, quota.
 async fn create_secret_proposal_handler(
     state: &AppState,
+    actor: &Actor,
     ctx: &AgentMeContext,
     body: &Value,
 ) -> HandlerResult {
@@ -4074,7 +4089,7 @@ async fn create_secret_proposal_handler(
     .await?;
     json_response(
         StatusCode::CREATED,
-        agent_proposal_view(enrich_proposal(state, &row).await?),
+        agent_proposal_view(enrich_proposal(state, actor, &row).await?),
     )
 }
 
@@ -4088,6 +4103,7 @@ async fn create_secret_proposal_handler(
 /// declarations table).
 async fn create_binding_proposal_handler(
     state: &AppState,
+    actor: &Actor,
     ctx: &AgentMeContext,
     body: &Value,
 ) -> HandlerResult {
@@ -4352,7 +4368,7 @@ async fn create_binding_proposal_handler(
     .await?;
     json_response(
         StatusCode::CREATED,
-        agent_proposal_view(enrich_proposal(state, &row).await?),
+        agent_proposal_view(enrich_proposal(state, actor, &row).await?),
     )
 }
 
@@ -4380,7 +4396,9 @@ async fn list_agent_proposals(
     let has_more = rows.len() as i64 > limit;
     let mut views = Vec::new();
     for row in rows.iter().take(limit.max(0) as usize) {
-        views.push(agent_proposal_view(enrich_proposal(&state, row).await?));
+        views.push(agent_proposal_view(
+            enrich_proposal(&state, &actor, row).await?,
+        ));
     }
     proposal_page_response(
         StatusCode::OK,
@@ -4434,7 +4452,7 @@ async fn withdraw_agent_proposal(
     .await?;
     json_response(
         StatusCode::OK,
-        agent_proposal_view(enrich_proposal(&state, &updated).await?),
+        agent_proposal_view(enrich_proposal(&state, &actor, &updated).await?),
     )
 }
 

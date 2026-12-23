@@ -43,7 +43,7 @@
 //! re-check precedent; all writes go through the pinned ops.
 //! Wiring (`pub mod`, `app()` merge, ROUTE_CATALOG) is INT's.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -58,6 +58,9 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::responsibility_bars as bars;
+use crate::services::authorization::{
+    blank_hidden_references, names_readable_project, readable_projects, require_read_scope,
+};
 
 const OWNER_WRITE_MESSAGE: &str = "Only the person who owns this responsibility can change it";
 const MAX_LONG_TEXT_CHARS: usize = 10_000;
@@ -1227,6 +1230,60 @@ fn parse_update_patch(body: &Value) -> Result<Value, ApiError> {
     Ok(Value::Object(patch))
 }
 
+/// Whether the caller may read a link's target. Skills and routines are
+/// the company's own.
+async fn target_readable(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    column: &str,
+    id: Uuid,
+) -> Result<bool, ApiError> {
+    let scope = require_read_scope(actor)?;
+    Ok(match column {
+        "project_id" => state.store.project_readable(company_id, &scope, id).await?,
+        "issue_id" => !state
+            .store
+            .readable_issue_ids(company_id, &scope, &BTreeSet::from([id]))
+            .await?
+            .is_empty(),
+        _ => true,
+    })
+}
+
+/// The links whose task or project the caller may read (D75).
+async fn readable_links(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    responsibility_id: Uuid,
+) -> Result<Vec<Value>, ApiError> {
+    let mut links = state
+        .store
+        .list_responsibility_links(responsibility_id)
+        .await?;
+    let named = |links: &[Value]| -> Vec<bool> {
+        links
+            .iter()
+            .map(|link| !link["issueId"].is_null() || !link["projectId"].is_null())
+            .collect()
+    };
+    let before = named(&links);
+    blank_hidden_references(
+        &state.store,
+        actor,
+        company_id,
+        &mut links,
+        &["issueId"],
+        &["projectId"],
+    )
+    .await?;
+    let after = named(&links);
+    let mut kept = before.into_iter().zip(after);
+    links.retain(|_| kept.next().is_some_and(|(before, after)| before == after));
+    Ok(links)
+}
+
 // -- responsibility handlers -------------------------------------------------------
 
 async fn list_responsibilities(
@@ -1336,7 +1393,7 @@ async fn get_responsibility(
             }),
         None => None,
     };
-    let links = state.store.list_responsibility_links(resp_id).await?;
+    let links = readable_links(&state, &actor, loaded.company_id, resp_id).await?;
     if let Some(obj) = shaped.as_object_mut() {
         obj.insert("area".to_owned(), area.unwrap_or(Value::Null));
         obj.insert("links".to_owned(), Value::Array(links));
@@ -1387,6 +1444,7 @@ async fn lookup_responsibility_links(
     let target_id = Uuid::parse_str(target_raw)
         .map_err(|_| ApiError::validation(format!("query parameter {key} must be a UUID")))?;
 
+    let readable = target_readable(&state, &actor, company_id, column, target_id).await?;
     // Target assertion in company; issue/routine also yield their
     // project for the via-project leg.
     let project_id: Option<String> = match column {
@@ -1397,7 +1455,7 @@ async fn lookup_responsibility_links(
                 .fetch_optional(state.store.pool())
                 .await
                 .map_err(|e| ApiError::from(StoreError::Database(e)))?;
-            if row.is_none() {
+            if row.is_none() || !readable {
                 return Err(ApiError::not_found("Project not found"));
             }
             None
@@ -1412,7 +1470,7 @@ async fn lookup_responsibility_links(
             .fetch_optional(state.store.pool())
             .await
             .map_err(|e| ApiError::from(StoreError::Database(e)))?;
-            let Some(row) = row else {
+            let Some(row) = row.filter(|_| readable) else {
                 return Err(ApiError::not_found("Task not found"));
             };
             sqlx::Row::try_get(&row, "project_id").unwrap_or_default()
@@ -1444,6 +1502,10 @@ async fn lookup_responsibility_links(
         }
     };
 
+    // A readable task may sit in a project the caller cannot open.
+    let readable_projects = readable_projects(&state.store, &actor, company_id).await?;
+    let project_id =
+        project_id.filter(|id| names_readable_project(&readable_projects, Some(id.as_str())));
     let project_clause = if project_id.is_some() {
         " OR l.project_id = ?"
     } else {
@@ -1809,7 +1871,10 @@ async fn create_link(
                     StoreError::NotFound(_) => ApiError::not_found("Project not found"),
                     other => ApiError::from(other),
                 })?;
-            if project.company_id != loaded.company_id {
+            if project.company_id != loaded.company_id
+                || !target_readable(&state, &actor, loaded.company_id, "project_id", target_id)
+                    .await?
+            {
                 return Err(ApiError::not_found("Project not found"));
             }
         }
@@ -1822,7 +1887,10 @@ async fn create_link(
                     StoreError::NotFound(_) => ApiError::not_found("Task not found"),
                     other => ApiError::from(other),
                 })?;
-            if issue.company_id != loaded.company_id {
+            if issue.company_id != loaded.company_id
+                || !target_readable(&state, &actor, loaded.company_id, "issue_id", target_id)
+                    .await?
+            {
                 return Err(ApiError::not_found("Task not found"));
             }
         }
@@ -1890,6 +1958,13 @@ async fn delete_link(
     let loaded = load_responsibility(&state, &actor, &id, true).await?;
     let resp_id = parse_uuid(&id, "Responsibility")?;
     let link_uuid = parse_uuid(&link_id, "Link")?;
+    if !readable_links(&state, &actor, loaded.company_id, resp_id)
+        .await?
+        .iter()
+        .any(|link| link["id"].as_str() == Some(link_uuid.to_string().as_str()))
+    {
+        return Err(ApiError::not_found("Link not found"));
+    }
     let removed = state
         .store
         .unlink_responsibility(resp_id, link_uuid)

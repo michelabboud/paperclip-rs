@@ -962,6 +962,11 @@ pub fn read_scope(actor: &Actor) -> Option<ReadScope> {
     }
 }
 
+/// [`read_scope`], or 401 for a signed-out caller.
+pub fn require_read_scope(actor: &Actor) -> Result<ReadScope, ApiError> {
+    read_scope(actor).ok_or_else(|| ApiError::unauthorized("authentication required"))
+}
+
 /// Whether this caller may read this task (TS `issue:read`). The
 /// company fence is [`require_readable_issue`]'s.
 pub async fn issue_readable(store: &Store, actor: &Actor, issue: &Issue) -> Result<bool, ApiError> {

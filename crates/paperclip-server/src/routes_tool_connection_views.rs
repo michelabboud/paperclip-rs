@@ -1008,11 +1008,13 @@ pub(crate) async fn get_test_call_status_inner(
     let Some(action_request_id) = Uuid::parse_str(action_request_raw).ok() else {
         return Err(not_found());
     };
-    let Some(action_request) = state
-        .store
-        .get_action_request_in_company(company_id, action_request_id)
-        .await
-        .map_err(GatewayHttpError::from)?
+    let Some(action_request) = crate::routes_tool_gateway_execution::readable_action_request(
+        state,
+        actor,
+        company_id,
+        action_request_id,
+    )
+    .await?
     else {
         return Err(not_found());
     };
@@ -1407,9 +1409,15 @@ pub(crate) async fn create_trust_rule_route_inner(
         ));
     };
     let user_id = crate::routes_tool_gateway_execution::board_actor_id(actor);
-    let policy =
-        promote_trust_rule_from_action(state, company_id, action_request_id, &parsed, &user_id)
-            .await?;
+    let policy = promote_trust_rule_from_action(
+        state,
+        actor,
+        company_id,
+        action_request_id,
+        &parsed,
+        &user_id,
+    )
+    .await?;
     state
         .store
         .log_activity(
@@ -1437,16 +1445,19 @@ pub(crate) async fn create_trust_rule_route_inner(
 /// writes mirror TS; duplicate names allowed (no-dedup insert).
 async fn promote_trust_rule_from_action(
     state: &AppState,
+    actor: &Actor,
     company_id: Uuid,
     action_request_id: Uuid,
     body: &TrustRuleBody,
     user_id: &str,
 ) -> GatewayResult<paperclip_db::ToolPolicyRow> {
-    let Some(action_request) = state
-        .store
-        .get_action_request_in_company(company_id, action_request_id)
-        .await
-        .map_err(GatewayHttpError::from)?
+    let Some(action_request) = crate::routes_tool_gateway_execution::readable_action_request(
+        state,
+        actor,
+        company_id,
+        action_request_id,
+    )
+    .await?
     else {
         return Err(plain_error(
             StatusCode::NOT_FOUND,
@@ -1846,7 +1857,11 @@ async fn count_matching_approved_actions(
     for status in ["approved", "executed"] {
         let rows = state
             .store
-            .list_action_requests(company_id, status)
+            .list_action_requests(
+                company_id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                status,
+            )
             .await
             .map_err(GatewayHttpError::from)?;
         for row in rows {
@@ -2029,7 +2044,19 @@ pub(crate) async fn run_decisions_inner(
     else {
         return Err(plain_error(StatusCode::NOT_FOUND, "Run not found"));
     };
-    if run_context.company_id != company_id {
+    let scope = crate::services::authorization::require_read_scope(actor)?;
+    if run_context.company_id != company_id
+        || state
+            .store
+            .readable_run_ids(
+                company_id,
+                &scope,
+                &std::collections::BTreeSet::from([run_id]),
+            )
+            .await
+            .map_err(GatewayHttpError::from)?
+            .is_empty()
+    {
         return Err(plain_error(StatusCode::NOT_FOUND, "Run not found"));
     }
     let invocations = state
@@ -2179,7 +2206,12 @@ pub(crate) async fn connection_activity_inner(
         .clamp(1, 100);
     let mut rows = state
         .store
-        .list_call_events_by_connection(company_id, connection.id, limit)
+        .list_call_events_by_connection(
+            company_id,
+            connection.id,
+            &crate::services::authorization::require_read_scope(actor)?,
+            limit,
+        )
         .await
         .map_err(GatewayHttpError::from)?;
     if let Actor::Agent { agent_id, .. } = actor {
@@ -2487,7 +2519,11 @@ pub(crate) async fn apps_attention_inner(
 
     let pending_requests = state
         .store
-        .list_action_requests(company_id, "pending")
+        .list_action_requests(
+            company_id,
+            &crate::services::authorization::require_read_scope(actor)?,
+            "pending",
+        )
         .await
         .map_err(GatewayHttpError::from)?;
     let mut pending_by_connection: HashMap<Uuid, usize> = HashMap::new();

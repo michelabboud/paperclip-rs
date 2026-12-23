@@ -4735,8 +4735,12 @@ async fn browse_project_workspace_route(
         .get_project(project_uuid)
         .await
         .map_err(|e| SourceEdgeError::Api(ApiError::from(e)));
+    let readable =
+        crate::services::authorization::readable_projects(&state.store, &actor, company_id).await?;
     let project = match project {
-        Ok(project) if project.company_id == company_id => project,
+        Ok(project) if project.company_id == company_id && readable.contains(&project.id) => {
+            project
+        }
         _ => {
             return Err(SourceEdgeError::Api(ApiError::not_found(
                 "Project not found",
@@ -5339,6 +5343,10 @@ async fn scan_projects_route(
             .map(|project| (project.id, project.name))
             .collect();
     }
+    // A project the caller may not read is not there to scan.
+    let readable =
+        crate::services::authorization::readable_projects(&state.store, &actor, company_id).await?;
+    project_rows.retain(|(id, _)| readable.contains(id));
     let workspace_filter: std::collections::HashSet<Uuid> = workspace_ids.iter().copied().collect();
     let selected_workspace_ids: std::collections::HashSet<Uuid> =
         selections.iter().map(|s| s.workspace_id).collect();
