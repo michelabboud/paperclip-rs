@@ -985,7 +985,8 @@ fn list_activity_since_pages_forward_from_cursor() {
                 10,
             )
             .await
-            .expect("since none");
+            .expect("since none")
+            .0;
         assert_eq!(all.len(), 3);
         let actions: Vec<&str> = all.iter().map(|r| r["action"].as_str().unwrap()).collect();
         assert_eq!(actions, ["first", "second", "third"]);
@@ -998,7 +999,8 @@ fn list_activity_since_pages_forward_from_cursor() {
                 10,
             )
             .await
-            .expect("since first");
+            .expect("since first")
+            .0;
         let rest_actions: Vec<&str> = rest.iter().map(|r| r["action"].as_str().unwrap()).collect();
         assert_eq!(rest_actions, ["second", "third"]);
         let after_last = key(&all[2]);
@@ -1010,7 +1012,8 @@ fn list_activity_since_pages_forward_from_cursor() {
                 10,
             )
             .await
-            .expect("since last");
+            .expect("since last")
+            .0;
         assert!(empty.is_empty());
     });
 }

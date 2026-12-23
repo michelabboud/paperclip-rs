@@ -1185,6 +1185,27 @@ pub async fn blank_hidden_references(
     Ok(())
 }
 
+/// Blank the run a readable row came from where the caller may not read
+/// that run.
+pub async fn blank_hidden_runs(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+    rows: &mut [Value],
+    key: &str,
+) -> Result<(), ApiError> {
+    let scope = require_read_scope(actor)?;
+    let run = |row: &Value| Uuid::parse_str(row.get(key)?.as_str()?).ok();
+    let ids: BTreeSet<Uuid> = rows.iter().filter_map(run).collect();
+    let readable = store.readable_run_ids(company_id, &scope, &ids).await?;
+    for row in rows {
+        if run(row).is_some_and(|id| !readable.contains(&id)) {
+            row[key] = Value::Null;
+        }
+    }
+    Ok(())
+}
+
 /// Whether a stored project ID is one of these projects.
 pub fn names_readable_project(projects: &BTreeSet<Uuid>, id: Option<&str>) -> bool {
     id.and_then(|id| Uuid::parse_str(id).ok())

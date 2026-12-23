@@ -12,7 +12,7 @@ use serde_json::Value;
 use sqlx::AnyConnection;
 use uuid::Uuid;
 
-use super::{NewIssue, Store, StoreResult, parse_uuid};
+use super::{NewIssue, Store, StoreResult, fmt_time, new_id, now, parse_uuid};
 
 /// SQLite's bind limit is far above this, with room for the rule's own.
 const ID_CHUNK: usize = 500;
@@ -212,7 +212,7 @@ pub fn project_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCon
 /// Who may read a run (TS `canActorReadHeartbeatRun`): whoever may
 /// read its task. A run of the company itself is open; one whose task
 /// is gone is not.
-fn run_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     if *scope == ReadScope::System {
         return ReadCondition {
             sql: "TRUE".to_owned(),
@@ -316,7 +316,8 @@ pub(crate) fn approval_read_condition(alias: &'static str, scope: &ReadScope) ->
 }
 
 /// Who may read a decision: whoever may read the task it came from and
-/// every task it would change.
+/// every task it would change. Cancelling a task cancels what is under
+/// it, which only the snapshot taken with the decision lists.
 pub(crate) fn decision_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     if *scope == ReadScope::System {
         return ReadCondition {
@@ -331,10 +332,16 @@ pub(crate) fn decision_read_condition(alias: &'static str, scope: &ReadScope) ->
                AND i.company_id = {alias}.company_id AND {rule}) \
              AND NOT EXISTS (SELECT 1 FROM decision_target_issues t \
                JOIN issues i ON i.id = t.issue_id \
-               WHERE t.decision_id = {alias}.id AND NOT {rule}))",
+               WHERE t.decision_id = {alias}.id AND NOT {rule}) \
+             AND NOT EXISTS (SELECT 1 \
+               FROM json_each(COALESCE({alias}.target_snapshots_json, '{{}}')) s \
+               CROSS JOIN json_each(CASE WHEN s.type = 'object' THEN s.value ELSE '{{}}' END, \
+                 '$.descendantIds') below \
+               JOIN issues i ON i.id = below.value AND i.company_id = {alias}.company_id \
+               WHERE NOT {rule}))",
             rule = issue.sql
         ),
-        binds: std::iter::repeat_n(issue.binds, 2).flatten().collect(),
+        binds: std::iter::repeat_n(issue.binds, 3).flatten().collect(),
     }
 }
 
@@ -369,8 +376,8 @@ pub(crate) fn case_read_condition(alias: &'static str, scope: &ReadScope) -> Rea
     }
 }
 
-/// Who may see an activity entry: whoever may read the task, project
-/// or case it is about. Entries about other things are the caller's to judge.
+/// Who may see an activity entry: whoever may read what it is about.
+/// Entries about other things are the caller's to judge.
 pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     if *scope == ReadScope::System {
         return ReadCondition {
@@ -379,25 +386,121 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
         };
     }
     let issue = issue_read_condition("i", scope);
-    let project = project_read_condition("j", scope);
-    let case = case_read_condition("c", scope);
-    let mut binds = issue.binds;
-    binds.extend(project.binds);
-    binds.extend(case.binds);
-    ReadCondition {
-        sql: format!(
-            "({alias}.entity_type NOT IN ('issue', 'project', 'case') \
-             OR ({alias}.entity_type = 'issue' AND EXISTS (SELECT 1 FROM issues i \
-               WHERE i.id = {alias}.entity_id AND i.company_id = {alias}.company_id \
-                 AND i.hidden_at IS NULL AND {})) \
-             OR ({alias}.entity_type = 'project' AND EXISTS (SELECT 1 FROM projects j \
-               WHERE j.id = {alias}.entity_id AND j.company_id = {alias}.company_id AND {})) \
-             OR ({alias}.entity_type = 'case' AND EXISTS (SELECT 1 FROM cases c \
-               WHERE c.id = {alias}.entity_id AND c.company_id = {alias}.company_id AND {})))",
-            issue.sql, project.sql, case.sql
+    let arms = [
+        (
+            "issue",
+            "issues i",
+            "i",
+            ReadCondition {
+                sql: format!("i.hidden_at IS NULL AND {}", issue.sql),
+                binds: issue.binds.clone(),
+            },
         ),
+        (
+            "issue_thread_interaction",
+            "issue_thread_interactions q JOIN issues i ON i.id = q.issue_id",
+            "q",
+            ReadCondition {
+                sql: format!("i.hidden_at IS NULL AND {}", issue.sql),
+                binds: issue.binds,
+            },
+        ),
+        (
+            "project",
+            "projects j",
+            "j",
+            project_read_condition("j", scope),
+        ),
+        ("case", "cases c", "c", case_read_condition("c", scope)),
+        (
+            "decision",
+            "decisions d",
+            "d",
+            decision_read_condition("d", scope),
+        ),
+        (
+            "approval",
+            "approvals ap",
+            "ap",
+            approval_read_condition("ap", scope),
+        ),
+        (
+            "heartbeat_run",
+            "heartbeat_runs hr",
+            "hr",
+            run_read_condition("hr", scope),
+        ),
+    ];
+    let mut kinds = Vec::new();
+    let mut sql = String::new();
+    let mut binds = Vec::new();
+    for (kind, from, row, condition) in arms {
+        kinds.push(format!("'{kind}'"));
+        sql.push_str(&format!(
+            " OR ({alias}.entity_type = '{kind}' AND EXISTS (SELECT 1 FROM {from} \
+             WHERE {row}.id = {alias}.entity_id AND {row}.company_id = {alias}.company_id \
+               AND {}))",
+            condition.sql
+        ));
+        binds.extend(condition.binds);
+    }
+    ReadCondition {
+        sql: format!("({alias}.entity_type NOT IN ({}){sql})", kinds.join(", ")),
         binds,
     }
+}
+
+/// `alias.run_id`, or null where that run may not be read: what it did
+/// on a readable task shows, but not that it came from a hidden one.
+pub(crate) fn shown_run_id(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    let run = run_read_condition("hr", scope);
+    ReadCondition {
+        sql: format!(
+            "CASE WHEN EXISTS (SELECT 1 FROM heartbeat_runs hr WHERE hr.id = {alias}.run_id \
+             AND NOT {}) THEN NULL ELSE {alias}.run_id END",
+            run.sql
+        ),
+        binds: run.binds,
+    }
+}
+
+/// Record what a case's content was taken from: the projects it is or
+/// was in, a task linked to it, and the task its writer's run is for
+/// (TS `retainCaseAccessSource`). In the transaction of the write, so
+/// the content is never readable without its source.
+pub(crate) async fn retain_case_sources_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    case_id: Uuid,
+    run_id: Option<Uuid>,
+    linked: Option<Uuid>,
+    projects: &[Option<Uuid>],
+) -> StoreResult<()> {
+    let worked_on = match run_id {
+        Some(run_id) => run_source_issue_on(conn, company_id, run_id).await?,
+        None => None,
+    };
+    let issues = [worked_on, linked].into_iter().flatten();
+    let projects = projects.iter().copied().flatten();
+    for (kind, id) in issues
+        .map(|id| ("issue", id))
+        .chain(projects.map(|id| ("project", id)))
+    {
+        sqlx::query(
+            "INSERT INTO case_access_sources (id, company_id, case_id, source_kind, source_id, \
+             created_at) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (case_id, source_kind, source_id) DO NOTHING",
+        )
+        .bind(new_id().to_string())
+        .bind(company_id.to_string())
+        .bind(case_id.to_string())
+        .bind(kind)
+        .bind(id.to_string())
+        .bind(fmt_time(now()))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn readable_issue_ids_on(
@@ -720,6 +823,49 @@ impl Store {
         }
         let ids = query.fetch_all(&self.pool).await?;
         ids.iter().map(|id| parse_uuid("id", id)).collect()
+    }
+
+    /// The subset of these cases in this company that `scope` may read.
+    pub async fn readable_case_ids(
+        &self,
+        company_id: Uuid,
+        scope: &ReadScope,
+        ids: &BTreeSet<Uuid>,
+    ) -> StoreResult<BTreeSet<Uuid>> {
+        let condition = case_read_condition("c", scope);
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let mut readable = BTreeSet::new();
+        for chunk in ids.chunks(ID_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT c.id FROM cases c WHERE c.company_id = ? \
+                 AND c.id IN ({placeholders}) AND {}",
+                condition.sql
+            );
+            let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                .bind(company_id.to_string());
+            for value in chunk.iter().chain(&condition.binds) {
+                query = query.bind(value.clone());
+            }
+            for id in query.fetch_all(&self.pool).await? {
+                readable.insert(parse_uuid("id", &id)?);
+            }
+        }
+        Ok(readable)
+    }
+
+    /// Record the task `run_id` is for as a source of the case, before
+    /// it writes something there outside the case's own transactions.
+    pub async fn retain_case_run_source(
+        &self,
+        company_id: Uuid,
+        case_id: Uuid,
+        run_id: Uuid,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        retain_case_sources_on(&mut tx, company_id, case_id, Some(run_id), None, &[]).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// The subset of these runs in this company that `scope` may read.

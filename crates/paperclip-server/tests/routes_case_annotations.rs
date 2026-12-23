@@ -112,6 +112,7 @@ async fn seed_case_document(
             "user",
             Some("local-board"),
             None,
+            None,
         )
         .await
         .expect("put document");

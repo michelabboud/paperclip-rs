@@ -30,6 +30,7 @@ use crate::routes_cases::{
     actor_values, assert_case_read_trusted_for_loaded, assert_case_write_trusted, assert_enabled,
     body_object, load_case, opt_trimmed_nullable, opt_uuid, reject_only_keys,
 };
+use crate::routes_mcp4::actor_run_id;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -255,6 +256,7 @@ async fn put_case_document(
             actor_type,
             user_id.as_deref(),
             agent_id,
+            actor_run_id(&actor),
         )
         .await?;
     if let Some(previous) = &previous {
@@ -300,7 +302,12 @@ async fn delete_case_document(
     assert_case_write_trusted(&state, &actor, &loaded).await?;
     state
         .store
-        .delete_case_document(loaded.company_id, loaded.case_id, &key)
+        .delete_case_document(
+            loaded.company_id,
+            loaded.case_id,
+            &key,
+            actor_run_id(&actor),
+        )
         .await?;
     json_response(StatusCode::OK, json!({ "ok": true }))
 }
@@ -326,6 +333,7 @@ async fn set_lock(
             locked,
             agent_id,
             user_id.as_deref(),
+            actor_run_id(actor),
         )
         .await?;
     json_response(StatusCode::OK, document)
@@ -391,6 +399,7 @@ async fn restore_case_document(
             actor_type,
             user_id.as_deref(),
             agent_id,
+            actor_run_id(&actor),
         )
         .await?;
     if let Some(previous) = &previous {

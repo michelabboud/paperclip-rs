@@ -95,7 +95,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
-use crate::services::authorization::read_scope;
+use crate::services::authorization::{read_scope, require_read_scope};
 use crate::services::decision_signing as signing;
 
 pub fn routes() -> axum::Router<AppState> {
@@ -1415,7 +1415,12 @@ async fn decision_stats(
     };
     let stats = state
         .store
-        .decision_stats(company_id, effective_origin, since.as_deref())
+        .decision_stats(
+            company_id,
+            &require_read_scope(&actor)?,
+            effective_origin,
+            since.as_deref(),
+        )
         .await?;
     json_response(StatusCode::OK, stats)
 }

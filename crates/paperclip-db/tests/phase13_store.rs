@@ -1389,13 +1389,25 @@ fn comment_windows_input_facts_runs_and_context_usage() {
             .await
             .expect("activity run link");
         let runs = store
-            .runs_for_issue(company.id, issue.id, 10, &[])
+            .runs_for_issue(
+                company.id,
+                issue.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                10,
+                &[],
+            )
             .await
             .expect("runs");
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0]["id"], json!(activity_run.to_string()));
         let selected = store
-            .runs_for_issue(company.id, issue.id, 10, &[direct_run])
+            .runs_for_issue(
+                company.id,
+                issue.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                10,
+                &[direct_run],
+            )
             .await
             .expect("selected runs");
         assert_eq!(selected.len(), 1);

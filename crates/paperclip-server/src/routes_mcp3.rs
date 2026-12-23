@@ -304,9 +304,17 @@ async fn list_approval_issues(
     Path(id): Path<String>,
 ) -> JsonResult {
     let approval = load_approval(&state, &actor, path_uuid(&id)?).await?;
-    ok(to_json(
-        &state.store.list_issues_for_approval(approval.id).await?,
-    )?)
+    let mut issues = to_json(&state.store.list_issues_for_approval(approval.id).await?)?;
+    if let Some(issues) = issues.as_array_mut() {
+        crate::services::authorization::redact_issue_references(
+            &state.store,
+            &actor,
+            approval.company_id,
+            issues,
+        )
+        .await?;
+    }
+    ok(issues)
 }
 
 async fn list_approval_comments(

@@ -780,11 +780,34 @@ async fn get_environment_blast_radius(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     require_instance_admin(&actor)?;
-    let impact = state
+    let mut impact = state
         .store
         .environment_delete_impact(id)
         .await?
         .ok_or_else(|| ApiError::not_found("environment not found"))?;
+    // An administrator sees that a lease is held, but not for whose
+    // personal chat.
+    let holders = impact["reusableSandboxLeaseHolders"].as_array_mut();
+    for holder in holders.into_iter().flatten() {
+        let Some(issue_id) = holder["issueId"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            continue;
+        };
+        let readable = match state.store.get_issue(issue_id).await {
+            Ok(issue) => {
+                crate::services::authorization::issue_readable(&state.store, &actor, &issue).await?
+            }
+            Err(paperclip_db::StoreError::NotFound(_)) => false,
+            Err(err) => return Err(err.into()),
+        };
+        if !readable {
+            for key in ["issueId", "issueIdentifier", "issueTitle"] {
+                holder[key] = Value::Null;
+            }
+        }
+    }
     cached_json_response(StatusCode::OK, impact)
 }
 
