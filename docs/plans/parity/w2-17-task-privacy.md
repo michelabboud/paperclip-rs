@@ -142,4 +142,8 @@ does not grant its project.
 
 ## Records
 
-(Filled per slice.)
+- S1: accepted at 91836bc after two review rounds, landed as a534078,
+  CI green. Older tests that encoded the previous copies (tree
+  control, external objects, issue summaries, artifacts) were aligned
+  with the TS predicate. The rule agreed with an independent model on
+  random fixtures (written outside the repo). Not run on Postgres.
