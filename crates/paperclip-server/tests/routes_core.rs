@@ -595,7 +595,11 @@ async fn foreign_approval_requester_looks_missing() {
     assert_eq!(foreign, missing);
     assert!(
         store
-            .list_approvals(company.id, None)
+            .list_approvals(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                None
+            )
             .await
             .expect("approvals")
             .is_empty()
