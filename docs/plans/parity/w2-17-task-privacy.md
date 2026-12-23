@@ -158,9 +158,9 @@ does not grant its project.
   speaks for nobody and reads with the agent's own rights: every task
   assigned to it. TS checks only the workspace and picks that person
   without a check. As in TS, being an administrator does not count for the
-  person behind an agent. So waking an agent by hand on a private task the
-  caller takes no part in is refused at once; after a comment there the
-  run is stopped instead. A stop is noted in the task's activity without
+  person behind an agent. So waking an agent on a private task the caller
+  takes no part in is refused at once, after a comment too (the comment
+  stays). A stop is noted in the task's activity without
   naming the person, and does not settle work a pause still owes.
 - D78 Costs by project put spending on projects the reader may not see on
   the line without a project, so totals hold. TS names every project.
@@ -255,3 +255,6 @@ does not grant its project.
   (what is told about a task elsewhere) and ee3ea05 (tools, secrets,
   chats, links and skills). CI now runs every server and db test. Not
   run on Postgres.
+- S4: accepted at 6c3d47a after a rejected first round. The reviewer
+  found that a stopped reply hid the work a pause still owed. Not run on
+  Postgres.

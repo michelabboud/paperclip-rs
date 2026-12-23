@@ -1963,4 +1963,12 @@ async fn an_agent_is_woken_on_private_work_only_by_who_takes_part_in_it() {
         let (status, body) = w.send("POST", &wakeup, key, body).await;
         assert_eq!(status, expected, "{key} {body}");
     }
+    // A comment is no way around it.
+    let comments = format!("/api/issues/{secret}/comments");
+    let body = Some(json!({ "body": "Please also look at this." }));
+    let (status, comment) = w.send("POST", &comments, ADMIN, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{comment}");
+    let body = Some(json!({ "issueId": secret, "commentId": comment["id"] }));
+    let (status, body) = w.send("POST", &wakeup, ADMIN, body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }

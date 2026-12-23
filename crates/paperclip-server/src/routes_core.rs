@@ -1641,7 +1641,7 @@ async fn agent_wakeup(
             .await?
     {
         return Err(ApiError::forbidden(
-            "This task is private. Both you and the agent must have access to it for the agent to work on it for you.",
+            "This task is private. For the agent to work on it for you, you must be a member of this company, and both of you must have access to the task.",
         ));
     }
     // A key is unique in the company and replays the run it made. The

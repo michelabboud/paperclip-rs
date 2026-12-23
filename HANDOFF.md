@@ -9,13 +9,11 @@ lane/w2-42-recovery-actions. TS original, read-only:
 - W5-20 AI connections: closed. S1 to S4 and their review fixes are
   on this lane (last: 66b1480), reviews accepted, CI green.
 - W2-17 task privacy, plan docs/plans/parity/w2-17-task-privacy.md:
-  S1 (rule and data), S2 (direct reads and writes) and S3
-  (cross-resource reads) are landed. S4 (runs check access) is written
-  on branch lane/w2-17-s4 and in deep review. S5 comes after it: reads
-  come before any new way to make work private.
-- CI on this lane now runs all server and db tests; 23 older failures
-  are listed in BACKLOG.md. Branch lane/older-tests repairs 16 of them;
-  the other 7 are the 0074 ledger pins below.
+  S1 (rule and data), S2 (direct reads and writes), S3 (cross-resource
+  reads) and S4 (runs check access) are landed. S5 (making work
+  private) is next, on branch lane/w2-17-s5.
+- CI on this lane now runs all server and db tests. Its only failures
+  are 7 of the 0074 ledger pins below.
 
 ## Next frontier after W2-17
 
