@@ -8,13 +8,12 @@
 //! plus company-scoped SQL everywhere (cross-company 404).
 //! Phase 11 S1.4 adds the bounded sourceTrust gate (denied agent
 //! reads 403; agent patch/link writes fail closed per
-//! `assert_agent_can_write_case`); upstream retained-source
-//! filtering stays DEFERRED LOUD. `case_access_sources` rows are still
-//! written on link/project retain semantics by the store so the
-//! substrate is not re-migrated later. Attachments, handoffs (needs
-//! the authorization decide substrate), the agentRead variant, and
-//! auto-linking the run issue stay deferred with no route. Case
-//! annotations stay ABSENT (issue_id NOT NULL substrate).
+//! `assert_agent_can_write_case`). A case is read by whoever may read
+//! every source in `case_access_sources` (W2-17): the projects it was
+//! in, the tasks linked to it, and the task an agent was working on
+//! when it wrote here. Attachments, handoffs (needs the authorization
+//! decide substrate) and the agentRead variant stay deferred with no
+//! route. Case annotations stay ABSENT (issue_id NOT NULL substrate).
 //!
 //! Phase 11 S2 adds case documents (handlers in
 //! `routes_case_documents.rs`, behind the same flag + S1 trust
@@ -26,7 +25,7 @@
 //! one direct pool read shapes them (precedent:
 //! workspace-preferences).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -39,7 +38,10 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
-use crate::services::authorization::{issue_readable, read_scope, retain_readable_issues};
+use crate::routes_mcp4::actor_run_id;
+use crate::services::authorization::{
+    issue_readable, read_scope, require_read_scope, retain_readable_issues,
+};
 
 const CASE_STATUSES: [&str; 6] = [
     "draft",
@@ -114,6 +116,10 @@ pub(crate) fn actor_values(actor: &Actor) -> (&'static str, Option<String>, Opti
 
 fn row_str(row: &Value, key: &str) -> Option<String> {
     row.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn row_uuid(row: &Value, key: &str) -> Option<Uuid> {
+    Uuid::parse_str(row.get(key)?.as_str()?).ok()
 }
 
 pub(crate) struct LoadedCase {
@@ -645,6 +651,7 @@ async fn create_case(
         "createdByUserId".to_owned(),
         user_id.map_or(Value::Null, |v| json!(v)),
     );
+    input.insert("createdByRunId".to_owned(), json!(actor_run_id(&actor)));
     let (row, created) = state
         .store
         .create_case_upsert(company_id, &Value::Object(input))
@@ -676,7 +683,10 @@ async fn list_case_types(
     assert_enabled(&state).await?;
     let company_id = parse_company(&cid)?;
     actor.require_company(company_id)?;
-    let types = state.store.list_case_types(company_id).await?;
+    let types = state
+        .store
+        .list_case_types(company_id, &require_read_scope(&actor)?)
+        .await?;
     json_response(StatusCode::OK, json!(types))
 }
 
@@ -844,7 +854,31 @@ async fn list_cases(
             )
         });
     }
+    blank_hidden_parents(&state, &actor, company_id, &mut rows).await?;
     json_response(StatusCode::OK, Value::Array(rows))
+}
+
+/// A readable case does not name a parent the caller may not read.
+async fn blank_hidden_parents(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    rows: &mut [Value],
+) -> Result<(), ApiError> {
+    let parents = rows
+        .iter()
+        .filter_map(|row| row_uuid(row, "parentCaseId"))
+        .collect();
+    let readable = state
+        .store
+        .readable_case_ids(company_id, &require_read_scope(actor)?, &parents)
+        .await?;
+    for row in rows {
+        if row_uuid(row, "parentCaseId").is_some_and(|id| !readable.contains(&id)) {
+            row["parentCaseId"] = Value::Null;
+        }
+    }
+    Ok(())
 }
 
 async fn get_case(
@@ -1007,6 +1041,12 @@ async fn patch_case_handler(
             return Err(ApiError::validation("A case cannot be its own parent"));
         }
         assert_parent_belongs(&state, &actor, loaded.company_id, parent_id).await?;
+    } else if let Some(current) = row_uuid(&loaded.row, "parentCaseId")
+        && !case_readable(&state, &actor, loaded.company_id, current).await?
+    {
+        // The caller was shown no parent, so sending none back is not
+        // an answer about this one.
+        set.remove("parentCaseId");
     }
     // Actor ride-along read by the pinned patch op for its event.
     let (actor_type, user_id, agent_id) = actor_values(&actor);
@@ -1019,6 +1059,7 @@ async fn patch_case_handler(
         "actorAgentId".to_owned(),
         agent_id.map_or(Value::Null, |v| json!(v.to_string())),
     );
+    set.insert("actorRunId".to_owned(), json!(actor_run_id(&actor)));
     if let Some(ids) = &label_ids {
         set.insert(
             "labelIds".to_owned(),
@@ -1109,8 +1150,7 @@ async fn create_case_link(
             "Issue does not belong to case company",
         ));
     }
-    // Retain the source unless role=reference (bounded: rows are
-    // written by the store; reads do not filter on them yet).
+    // A mention does not make the task a source of the case.
     let retain_source = role != "reference";
     let link = state
         .store
@@ -1120,6 +1160,7 @@ async fn create_case_link(
             issue_id,
             &role,
             retain_source,
+            actor_run_id(&actor),
         )
         .await?;
     json_response(StatusCode::CREATED, link)
@@ -1143,7 +1184,30 @@ async fn list_case_events(
     // Denied agent readers answer 403 (gap-fix LOW, same gate as
     // case detail/list reads).
     assert_case_read_trusted_for_loaded(&state, &actor, &loaded).await?;
-    let events = state.store.list_case_events(loaded.case_id, limit).await?;
+    let mut events = state.store.list_case_events(loaded.case_id, limit).await?;
+    // What was linked is named only to whoever may read it.
+    let scope = require_read_scope(&actor)?;
+    let named = |key: &str| -> BTreeSet<Uuid> {
+        events
+            .iter()
+            .filter_map(|event| row_uuid(&event["payload"], key))
+            .collect()
+    };
+    let issues = state
+        .store
+        .readable_issue_ids(loaded.company_id, &scope, &named("issueId"))
+        .await?;
+    let parents = state
+        .store
+        .readable_case_ids(loaded.company_id, &scope, &named("parentCaseId"))
+        .await?;
+    for event in &mut events {
+        for (key, readable) in [("issueId", &issues), ("parentCaseId", &parents)] {
+            if row_uuid(&event["payload"], key).is_some_and(|id| !readable.contains(&id)) {
+                event["payload"][key] = Value::Null;
+            }
+        }
+    }
     json_response(StatusCode::OK, Value::Array(events))
 }
 
@@ -1167,19 +1231,17 @@ async fn list_cases_for_issue(
     .await?;
     // Bounded divergence: the pinned op returns full case rows;
     // upstream wraps each in {link id, role, createdAt, case}.
-    let mut rows = Vec::new();
-    for row in state
+    let mut rows = state
         .store
         .list_cases_for_issue(issue.company_id, issue.id)
-        .await?
-    {
-        let id = row_str(&row, "id").and_then(|id| Uuid::parse_str(&id).ok());
-        if let Some(id) = id
-            && case_readable(&state, &actor, issue.company_id, id).await?
-        {
-            rows.push(row);
-        }
-    }
+        .await?;
+    let ids = rows.iter().filter_map(|row| row_uuid(row, "id")).collect();
+    let readable = state
+        .store
+        .readable_case_ids(issue.company_id, &require_read_scope(&actor)?, &ids)
+        .await?;
+    rows.retain(|row| row_uuid(row, "id").is_some_and(|id| readable.contains(&id)));
+    blank_hidden_parents(&state, &actor, issue.company_id, &mut rows).await?;
     json_response(StatusCode::OK, Value::Array(rows))
 }
 
@@ -2591,6 +2653,7 @@ mod tests {
                 None,
                 "user",
                 Some("local-board"),
+                None,
                 None,
             )
         };

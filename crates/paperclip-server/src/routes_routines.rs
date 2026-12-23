@@ -379,13 +379,22 @@ async fn run_routine(
     let (issue_id, run_id) = fire_routine(&state.store, &routine, None, "manual", None)
         .await
         .map_err(map_routine_error)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "issueId": issue_id.to_string(),
-            "routineRunId": run_id.to_string(),
-        })),
-    ))
+    // Whoever may run a routine need not be a reader of its task.
+    let mut answer = [json!({
+        "issueId": issue_id.to_string(),
+        "routineRunId": run_id.to_string(),
+    })];
+    crate::services::authorization::blank_hidden_references(
+        &state.store,
+        &actor,
+        routine_company(&routine)?,
+        &mut answer,
+        &["issueId"],
+        &[],
+    )
+    .await?;
+    let [answer] = answer;
+    Ok((StatusCode::ACCEPTED, Json(answer)))
 }
 
 #[derive(Debug, Deserialize)]

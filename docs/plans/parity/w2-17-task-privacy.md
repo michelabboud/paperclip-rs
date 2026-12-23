@@ -103,10 +103,16 @@ does not grant its project.
   every task using it are readable.
 - D77 An approval is read as in TS: by whoever may read every task it is
   linked to or names. A decision is read by whoever may read the task it
-  came from and every task it would change; TS checks that only when the
-  decision is made.
+  came from and every task it would change, those under a task it would
+  cancel included; TS checks that only when the decision is made. Counts
+  of decisions cover the readable ones. An entry in the activity feed is
+  read by whoever may read what it is about, questions, decisions,
+  approvals and runs too (TS filters only tasks, projects and cases), and
+  names the run it came from only to that run's readers.
 - D79 A case is read as in TS: by whoever may read every task and project
-  recorded as its source. A routine stays visible to the company, as in
+  recorded as its source: projects it was in, tasks linked to it, and the
+  task an agent was working on when it wrote there. Agent writes from
+  before this was recorded cannot be traced to a task. A routine stays visible to the company, as in
   TS, but names its project, parent and linked tasks only to their readers.
 - D80 What a tool did is read by whoever may read the task and the run it
   was called for: the audit feed, a connection's activity, a run's
@@ -114,7 +120,7 @@ does not grant its project.
   decide on. TS filters none of these by task. Counts that only decide
   whether a rule has enough approvals still count every call.
 - D81 Settings that apply to a task or project (tool gateways, profile
-  bindings, policies, an agent's project list) keep its ID for whoever
+  bindings, policies, budgets, an agent's project list) keep its ID for whoever
   manages them: an ID names nothing, and leaving it out would misstate
   where the setting applies. Pointing a setting at a task or project
   needs read access to it. A skill's test runs are read with the skill,
@@ -134,6 +140,12 @@ does not grant its project.
   person without a check.
 - D78 Costs by project put spending on projects the reader may not see on
   the line without a project, so totals hold. TS names every project.
+  Single finance events keep their amounts in the same way and lose the
+  task, project, run and description the reader may not see.
+- D83 A wakeup key sent by a caller is kept apart from the keys the server
+  makes itself and from other callers' keys. A key replays the run it
+  made, and TS shares one set of keys per company, so a guessed key
+  answered with another task's run.
 - D76 No reader is exempt from the read rule. An administrator goes through
   it like anyone else (the rule already lets them read ordinary private work),
   so no route may skip it for them. Whoever ports the other personal task

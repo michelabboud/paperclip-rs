@@ -14248,13 +14248,18 @@ impl Store {
         limit: i64,
     ) -> StoreResult<Vec<Value>> {
         let condition = resource_visibility::activity_read_condition("a", scope);
+        let run = resource_visibility::shown_run_id("a", scope);
         let sql = format!(
             "SELECT a.id, a.actor_type, a.actor_id, a.action, a.entity_type, a.entity_id, \
-             a.agent_id, a.run_id, a.created_at FROM activity_log a \
+             a.agent_id, {} AS run_id, a.created_at FROM activity_log a \
              WHERE a.company_id = ? AND {} ORDER BY a.created_at DESC, a.id DESC LIMIT ?",
-            condition.sql
+            run.sql, condition.sql
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for value in run.binds {
+            query = query.bind(value);
+        }
+        query = query.bind(company_id.to_string());
         for value in condition.binds {
             query = query.bind(value);
         }
@@ -14262,19 +14267,36 @@ impl Store {
         rows.iter().map(Self::activity_value).collect()
     }
 
-    /// Activity rows `scope` may see, strictly after the
-    /// `(created_at, id)` cursor, oldest first. Canonical fixed-width
-    /// timestamps make the lexical tuple comparison chronological on
-    /// both engines. With no cursor, returns the oldest rows first (up
-    /// to `limit`).
+    /// The `(created_at, id)` of the company's newest entry, readable
+    /// or not.
+    pub async fn newest_activity_key(
+        &self,
+        company_id: Uuid,
+    ) -> StoreResult<Option<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT created_at, id FROM activity_log WHERE company_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(company_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// The next `limit` entries strictly after the `(created_at, id)`
+    /// cursor, oldest first: those `scope` may see, and the key of the
+    /// last one looked at. A reader continues from that key, so hidden
+    /// entries are judged once and not on every call. Canonical
+    /// fixed-width timestamps make the lexical tuple comparison
+    /// chronological on both engines.
     pub async fn list_activity_since(
         &self,
         company_id: Uuid,
         scope: &resource_visibility::ReadScope,
         after: Option<&(String, String)>,
         limit: i64,
-    ) -> StoreResult<Vec<Value>> {
+    ) -> StoreResult<(Vec<Value>, Option<(String, String)>)> {
         let condition = resource_visibility::activity_read_condition("a", scope);
+        let run = resource_visibility::shown_run_id("a", scope);
         let cursor = if after.is_some() {
             "AND (a.created_at, a.id) > (?, ?) "
         } else {
@@ -14282,19 +14304,31 @@ impl Store {
         };
         let sql = format!(
             "SELECT a.id, a.actor_type, a.actor_id, a.action, a.entity_type, a.entity_id, \
-             a.agent_id, a.run_id, a.created_at FROM activity_log a \
-             WHERE a.company_id = ? {cursor}AND {} ORDER BY a.created_at ASC, a.id ASC LIMIT ?",
-            condition.sql
+             a.agent_id, {} AS run_id, a.created_at, \
+             CASE WHEN {} THEN 1 ELSE 0 END AS visible FROM activity_log a \
+             WHERE a.company_id = ? {cursor}ORDER BY a.created_at ASC, a.id ASC LIMIT ?",
+            run.sql, condition.sql
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for value in run.binds.into_iter().chain(condition.binds) {
+            query = query.bind(value);
+        }
+        query = query.bind(company_id.to_string());
         if let Some((created_at, id)) = after {
             query = query.bind(created_at.clone()).bind(id.clone());
         }
-        for value in condition.binds {
-            query = query.bind(value);
-        }
         let rows = query.bind(limit).fetch_all(&self.pool).await?;
-        rows.iter().map(Self::activity_value).collect()
+        let last = match rows.last() {
+            Some(row) => Some((text(row, "created_at")?, text(row, "id")?)),
+            None => None,
+        };
+        let mut visible = Vec::new();
+        for row in &rows {
+            if int(row, "visible")? != 0 {
+                visible.push(Self::activity_value(row)?);
+            }
+        }
+        Ok((visible, last))
     }
 
     pub async fn insert_agent_key(
@@ -32510,11 +32544,13 @@ impl Store {
     /// union restricted to those ids; empty means recent
     /// `limit` rows (`limit < 1` -> `InvalidData`). Each row:
     /// `{id, agentId, status, invocationSource, issueId,
-    /// createdAt, startedAt, finishedAt, error}`.
+    /// createdAt, startedAt, finishedAt, error}`. A run that came by
+    /// from another task is listed only for that task's readers.
     pub async fn runs_for_issue(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         limit: i64,
         selected_run_ids: &[Uuid],
     ) -> StoreResult<Vec<Value>> {
@@ -32522,26 +32558,29 @@ impl Store {
             return Err(p13_invalid("limit", "limit must be at least 1"));
         }
         let selected_text: Vec<String> = selected_run_ids.iter().map(Uuid::to_string).collect();
-        // sqlx rejects dynamic SQL strings: the selected-set
-        // restriction is applied in Rust over the union rows
-        // (bounded by the 200-row candidate cap below) rather
-        // than interpolated into the query text.
-        let rows = sqlx::query(
+        // The selected-set restriction is applied in Rust over the
+        // union rows (bounded by the 200-row candidate cap below).
+        let condition = resource_visibility::run_read_condition("r", scope);
+        let sql = format!(
             "SELECT r.id, r.agent_id, r.status, r.invocation_source, r.issue_id, \
                     r.created_at, r.started_at, r.finished_at, r.error \
              FROM heartbeat_runs r \
              WHERE r.company_id = ? AND (r.issue_id = ? OR r.id IN \
                (SELECT run_id FROM activity_log \
                 WHERE company_id = ? AND entity_type = 'issue' AND entity_id = ? \
-                  AND run_id IS NOT NULL)) \
+                  AND run_id IS NOT NULL)) AND {} \
              ORDER BY r.created_at DESC, r.id DESC LIMIT 200",
-        )
-        .bind(company_id.to_string())
-        .bind(issue_id.to_string())
-        .bind(company_id.to_string())
-        .bind(issue_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
+            condition.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(issue_id.to_string())
+            .bind(company_id.to_string())
+            .bind(issue_id.to_string());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         let selected: std::collections::BTreeSet<String> = selected_text.into_iter().collect();
         let mut out = Vec::new();
         for row in &rows {
@@ -49281,9 +49320,11 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Counts over the decisions `scope` may read.
     pub async fn decision_stats(
         &self,
         company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         origin_agent_id: Option<Uuid>,
         since: Option<&str>,
     ) -> StoreResult<Value> {
@@ -49291,21 +49332,26 @@ impl Store {
             Some(v) => Some(fmt_time(parse_time("since", v)?)),
             None => None,
         };
-        let rows = sqlx::query(
-            "SELECT rule_key AS rule_key, status AS status, chosen_option_id AS chosen, \
-             COALESCE(json_extract(metadata_json, '$.dismissed'), 0) AS dismissed, \
-             COUNT(*) AS n FROM decisions \
-             WHERE company_id = ? AND (? IS NULL OR origin_agent_id = ?) \
-             AND (? IS NULL OR created_at >= ?) \
-             GROUP BY rule_key, status, chosen_option_id, dismissed",
-        )
-        .bind(company_id.to_string())
-        .bind(origin_agent_id.map(|u| u.to_string()))
-        .bind(origin_agent_id.map(|u| u.to_string()))
-        .bind(&since_stamp)
-        .bind(&since_stamp)
-        .fetch_all(&self.pool)
-        .await?;
+        let condition = resource_visibility::decision_read_condition("d", scope);
+        let sql = format!(
+            "SELECT d.rule_key AS rule_key, d.status AS status, d.chosen_option_id AS chosen, \
+             COALESCE(json_extract(d.metadata_json, '$.dismissed'), 0) AS dismissed, \
+             COUNT(*) AS n FROM decisions d \
+             WHERE d.company_id = ? AND (? IS NULL OR d.origin_agent_id = ?) \
+             AND (? IS NULL OR d.created_at >= ?) AND {} \
+             GROUP BY d.rule_key, d.status, d.chosen_option_id, dismissed",
+            condition.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(origin_agent_id.map(|u| u.to_string()))
+            .bind(origin_agent_id.map(|u| u.to_string()))
+            .bind(since_stamp.clone())
+            .bind(since_stamp.clone());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         #[derive(Default)]
         struct Group {
             proposed: i64,
@@ -49461,6 +49507,7 @@ impl Store {
         };
         let created_by_agent_id = p10_uuid(input, "createdByAgentId")?;
         let created_by_user_id = p10_str(input, "createdByUserId")?.map(str::to_owned);
+        let run_id = p10_uuid(input, "createdByRunId")?;
         let actor_type: &str = if created_by_agent_id.is_some() {
             "agent"
         } else if created_by_user_id.is_some() {
@@ -49536,22 +49583,14 @@ impl Store {
             .bind(&stamp)
             .execute(&mut *tx)
             .await?;
-            if let Some(pid) = project_id {
-                sqlx::query(
-                    "INSERT INTO case_access_sources (id, company_id, case_id, source_kind, \
-                     source_id, created_at) VALUES (?, ?, ?, 'project', ?, ?) \
-                     ON CONFLICT (case_id, source_kind, source_id) DO NOTHING",
-                )
-                .bind(new_id().to_string())
-                .bind(company_id.to_string())
-                .bind(text(&row, "id")?)
-                .bind(pid.to_string())
-                .bind(&stamp)
-                .execute(&mut *tx)
-                .await?;
-            }
-            tx.commit().await?;
+            // The project it was in stays a source, recorded or not.
             let case_id = parse_uuid("id", &text(&row, "id")?)?;
+            let projects = [project_id, opt_uuid(&row, "project_id")?];
+            resource_visibility::retain_case_sources_on(
+                &mut tx, company_id, case_id, run_id, None, &projects,
+            )
+            .await?;
+            tx.commit().await?;
             let fresh = self.case_row_in_company(company_id, case_id).await?;
             return Ok((case_from(&fresh)?, false));
         }
@@ -49641,20 +49680,15 @@ impl Store {
         .bind(&stamp)
         .execute(&mut *tx)
         .await?;
-        if let Some(pid) = project_id {
-            sqlx::query(
-                "INSERT INTO case_access_sources (id, company_id, case_id, source_kind, \
-                 source_id, created_at) VALUES (?, ?, ?, 'project', ?, ?) \
-                 ON CONFLICT (case_id, source_kind, source_id) DO NOTHING",
-            )
-            .bind(new_id().to_string())
-            .bind(company_id.to_string())
-            .bind(case_id.to_string())
-            .bind(pid.to_string())
-            .bind(&stamp)
-            .execute(&mut *tx)
-            .await?;
-        }
+        resource_visibility::retain_case_sources_on(
+            &mut tx,
+            company_id,
+            case_id,
+            run_id,
+            None,
+            &[project_id],
+        )
+        .await?;
         tx.commit().await?;
         let fresh = self.case_row_in_company(company_id, case_id).await?;
         Ok((case_from(&fresh)?, true))
@@ -49749,13 +49783,23 @@ impl Store {
         rows.iter().map(case_from).collect()
     }
 
-    pub async fn list_case_types(&self, company_id: Uuid) -> StoreResult<Vec<String>> {
-        let rows = sqlx::query(
-            "SELECT DISTINCT case_type AS t FROM cases WHERE company_id = ? ORDER BY t ASC",
-        )
-        .bind(company_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
+    /// The types of the cases `scope` may read.
+    pub async fn list_case_types(
+        &self,
+        company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
+    ) -> StoreResult<Vec<String>> {
+        let condition = resource_visibility::case_read_condition("c", scope);
+        let sql = format!(
+            "SELECT DISTINCT c.case_type AS t FROM cases c \
+             WHERE c.company_id = ? AND {} ORDER BY t ASC",
+            condition.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         rows.iter().map(|row| text(row, "t")).collect()
     }
 
@@ -49923,21 +49967,14 @@ impl Store {
         .bind(company_id.to_string())
         .execute(&mut *tx)
         .await?;
-        // The project stays a source of the case after it moves on.
-        if let Some(project_id) = project_id {
-            sqlx::query(
-                "INSERT INTO case_access_sources (id, company_id, case_id, source_kind, \
-                 source_id, created_at) VALUES (?, ?, ?, 'project', ?, ?) \
-                 ON CONFLICT (case_id, source_kind, source_id) DO NOTHING",
-            )
-            .bind(new_id().to_string())
-            .bind(company_id.to_string())
-            .bind(case_id.to_string())
-            .bind(project_id.to_string())
-            .bind(&stamp)
-            .execute(&mut *tx)
-            .await?;
-        }
+        // A project stays a source of the case after it moves on. The
+        // one it leaves counts too: older moves were not recorded.
+        let projects = [project_id, opt_uuid(&row, "project_id")?];
+        let run_id = p10_uuid(set, "actorRunId")?;
+        resource_visibility::retain_case_sources_on(
+            &mut tx, company_id, case_id, run_id, None, &projects,
+        )
+        .await?;
         // Event kinds (contract S3.3): status_changed when the
         // status actually changes, fields_changed when fields are
         // in the set, else updated. Actor keys ride along in
@@ -50134,6 +50171,7 @@ impl Store {
         issue_id: Uuid,
         role: &str,
         retain_source: bool,
+        run_id: Option<Uuid>,
     ) -> StoreResult<Value> {
         if !matches!(role, "origin" | "work" | "reference") {
             return Err(p10_invalid("role", "unsupported case link role"));
@@ -50159,20 +50197,16 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let is_new = inserted.rows_affected() > 0;
-        if retain_source {
-            sqlx::query(
-                "INSERT INTO case_access_sources (id, company_id, case_id, source_kind, \
-                 source_id, created_at) VALUES (?, ?, ?, 'issue', ?, ?) \
-                 ON CONFLICT (case_id, source_kind, source_id) DO NOTHING",
-            )
-            .bind(new_id().to_string())
-            .bind(company_id.to_string())
-            .bind(case_id.to_string())
-            .bind(issue_id.to_string())
-            .bind(&stamp)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let linked = retain_source.then_some(issue_id);
+        resource_visibility::retain_case_sources_on(
+            &mut tx,
+            company_id,
+            case_id,
+            run_id,
+            linked,
+            &[],
+        )
+        .await?;
         if is_new {
             sqlx::query(
                 "INSERT INTO case_events (id, company_id, case_id, kind, actor_type, \
@@ -50290,9 +50324,19 @@ impl Store {
         actor_type: &str,
         actor_user_id: Option<&str>,
         actor_agent_id: Option<Uuid>,
+        run_id: Option<Uuid>,
     ) -> StoreResult<Value> {
         self.case_row_in_company(company_id, case_id).await?;
         let mut tx = self.begin_write().await?;
+        resource_visibility::retain_case_sources_on(
+            &mut tx,
+            company_id,
+            case_id,
+            run_id,
+            None,
+            &[],
+        )
+        .await?;
         let stamp = fmt_time(now());
         let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
         let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -50513,9 +50557,19 @@ impl Store {
         locked: bool,
         actor_agent_id: Option<Uuid>,
         actor_user_id: Option<&str>,
+        run_id: Option<Uuid>,
     ) -> StoreResult<Value> {
         self.case_row_in_company(company_id, case_id).await?;
         let mut tx = self.begin_write().await?;
+        resource_visibility::retain_case_sources_on(
+            &mut tx,
+            company_id,
+            case_id,
+            run_id,
+            None,
+            &[],
+        )
+        .await?;
         let stamp = fmt_time(now());
         let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
         let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -50636,9 +50690,19 @@ impl Store {
         actor_type: &str,
         actor_user_id: Option<&str>,
         actor_agent_id: Option<Uuid>,
+        run_id: Option<Uuid>,
     ) -> StoreResult<Value> {
         self.case_row_in_company(company_id, case_id).await?;
         let mut tx = self.begin_write().await?;
+        resource_visibility::retain_case_sources_on(
+            &mut tx,
+            company_id,
+            case_id,
+            run_id,
+            None,
+            &[],
+        )
+        .await?;
         let stamp = fmt_time(now());
         let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
         let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -50773,9 +50837,19 @@ impl Store {
         company_id: Uuid,
         case_id: Uuid,
         key: &str,
+        run_id: Option<Uuid>,
     ) -> StoreResult<bool> {
         self.case_row_in_company(company_id, case_id).await?;
         let mut tx = self.begin_write().await?;
+        resource_visibility::retain_case_sources_on(
+            &mut tx,
+            company_id,
+            case_id,
+            run_id,
+            None,
+            &[],
+        )
+        .await?;
         let sql = format!("{CASE_DOCUMENT_SELECT} AND cd.case_id = ? AND cd.key = ? LIMIT 1");
         let existing = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(company_id.to_string())
