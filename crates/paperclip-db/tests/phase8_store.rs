@@ -928,7 +928,9 @@ fn read_redaction_and_activity_run_id_projection() {
             .await
             .expect("list activity since")
             .0;
-        assert_eq!(since[0]["runId"], json!(run_id.to_string()));
+        // Oldest first.
+        let newest = since.last().expect("an entry");
+        assert_eq!(newest["runId"], json!(run_id.to_string()));
     });
 }
 
