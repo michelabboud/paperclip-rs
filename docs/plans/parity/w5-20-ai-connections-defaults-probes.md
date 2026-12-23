@@ -225,11 +225,16 @@ secret-resolve + HTTP-client equivalents.
   executor-bound bodies for it. `services::ai_api_key` checks keys
   against fixed endpoints (no redirects, 15 s, 8 KiB error body)
   through an `AppState` slot; route tests use a fake.
-  Recorded divergences, all stricter: agents connect personal
-  accounts only and target no agents; restricted board keys cannot
-  share; a run must be `running`; a key that cannot be sent as a
-  header is "rejected" (TS: unreachable). Also: body errors are 422
-  (house rule); the local board needs no membership row; GitHub
-  Copilot keys are refused (D55); duplicate agentIds are merged;
+  Stricter than TS: agents connect personal accounts only, target
+  no agents and cannot reconnect an account that any agent uses; a
+  restricted board key reaches none of the AI routes, reads
+  included; a run must be `running`; a key that cannot be sent as a
+  header is "rejected" (TS: unreachable). Looser: `agents:configure`
+  for `agentIds` follows this port's role defaults
+  (`effective_grant_keys`), where TS wants a stored grant; the final
+  authority check runs just before the transaction, not inside it.
+  Also: body errors are 422 (house rule); the local board needs no
+  membership row; GitHub Copilot keys are refused (D55); duplicate
+  agentIds are merged; no model-connected telemetry;
   a personal secret's name ends in a unique id, because this
   schema keeps secret names unique per scope.

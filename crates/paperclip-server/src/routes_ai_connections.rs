@@ -59,6 +59,7 @@ const MEMBERSHIP_MSG: &str =
 /// Person id of the implicit local board (no user row).
 const LOCAL_BOARD: &str = "local-board";
 const MANAGER_PERMISSION: &str = "tools:manage_connections";
+const SCOPED_KEY_MSG: &str = "Scoped board API key cannot access unrestricted company routes";
 const PROFILE_PERMISSION: &str = "tools:manage_profiles";
 const TOOLS_ADMIN_PERMISSION: &str = "tools:admin";
 const AGENT_CONFIGURE_PERMISSION: &str = "agents:configure";
@@ -230,6 +231,12 @@ async fn ai_guard(
             manager: true,
             viewer: false,
         }),
+        // TS assertCompanyAccess: a scoped key never reaches these
+        // routes, not even to reconnect its owner's own account.
+        Actor::Board {
+            restricted_key: true,
+            ..
+        } => Err(ApiError::forbidden(SCOPED_KEY_MSG)),
         Actor::Board {
             user_id,
             instance_admin,
@@ -930,6 +937,24 @@ async fn require_agent_can_connect(
             "Agents can only connect a personal account for their responsible user",
         ));
     }
+    // TS wants agent-configure rights over every agent that runs on
+    // the account; here an installed account is a person's to change.
+    if let Some(connection_id) = input.connection_id {
+        let installs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_connection_installs \
+             WHERE company_id = ? AND connection_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .map_err(db_err)?;
+        if installs > 0 {
+            return Err(ApiError::forbidden(
+                "Agents cannot reconnect an account that agents already use",
+            ));
+        }
+    }
     let missing = || ApiError::forbidden(format!("Missing permission: {PROFILE_PERMISSION}."));
     let agent = agent_id.to_string();
     if explicit_permission(store, company_id, "agent", &agent, PROFILE_PERMISSION).await?
@@ -1072,19 +1097,6 @@ async fn require_create_access(
         ));
     }
     let targets_agents = !input.agent_ids.is_empty();
-    if (company_shared || targets_agents)
-        && matches!(
-            actor,
-            Actor::Board {
-                restricted_key: true,
-                ..
-            }
-        )
-    {
-        return Err(ApiError::forbidden(
-            "A restricted board key cannot share AI connections",
-        ));
-    }
     if targets_agents
         && !principal.manager
         && !crate::routes_access::effective_grant_keys(state, actor, company_id)
@@ -1177,6 +1189,9 @@ async fn create_ai_connection(
             .clone()
             .verify(input.provider.clone(), key.to_owned())
             .await?;
+        // The provider may take seconds; authority must still hold.
+        let principal = ai_guard(&state.store, &actor, company_id, true).await?;
+        require_create_access(&state, &actor, company_id, &principal, &input).await?;
     }
     let credential = match api_key {
         None => None,
@@ -2310,14 +2325,6 @@ mod tests {
             .await
             .expect_err("member refused");
             assert_forbidden(&err, manager_only);
-            let mut key = session_board(owner, company_id);
-            if let Actor::Board { restricted_key, .. } = &mut key {
-                *restricted_key = true;
-            }
-            let err = post(&state, key, company_id, body.clone())
-                .await
-                .expect_err("restricted key refused");
-            assert_forbidden(&err, "A restricted board key cannot share AI connections");
         }
         let err = post(
             &state,
@@ -2328,18 +2335,9 @@ mod tests {
         .await
         .expect_err("viewer refused");
         assert_forbidden(&err, MEMBERSHIP_MSG);
-        // Members may target agents (role default, as in TS), a
-        // restricted key may not; the save itself refuses a foreign
-        // agent and leaves nothing behind.
+        // Members may target agents (house role default); the save
+        // itself refuses a foreign agent.
         let foreign = with(personal("k"), "agentIds", json!([Uuid::now_v7()]));
-        let mut key = session_board(member, company_id);
-        if let Actor::Board { restricted_key, .. } = &mut key {
-            *restricted_key = true;
-        }
-        let err = post(&state, key, company_id, foreign.clone())
-            .await
-            .expect_err("restricted key refused");
-        assert_forbidden(&err, "A restricted board key cannot share AI connections");
         let err = post(
             &state,
             session_board(member, company_id),
@@ -2377,6 +2375,123 @@ mod tests {
             .expect("accounts");
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0]["isDefault"], false);
+    }
+
+    /// A scoped board key reaches none of these routes; above all it
+    /// cannot replace the key of an account its owner created.
+    #[tokio::test]
+    async fn ai_restricted_board_key_is_refused() {
+        let (state, fake, company_id) = create_state(Ok(())).await;
+        let owner = person(&state, company_id, "o@example.com", "owner").await;
+        let shared = with(personal("good"), "ownership", json!("shared"));
+        let saved = post(
+            &state,
+            session_board(owner, company_id),
+            company_id,
+            shared.clone(),
+        )
+        .await
+        .expect("shared");
+        let mut key = session_board(owner, company_id);
+        if let Actor::Board { restricted_key, .. } = &mut key {
+            *restricted_key = true;
+        }
+        let takeover = with(shared, "connectionId", saved["connectionId"].clone());
+        for body in [personal("evil"), takeover] {
+            let err = post(&state, key.clone(), company_id, body)
+                .await
+                .expect_err("scoped key");
+            assert_forbidden(&err, SCOPED_KEY_MSG);
+        }
+        let err = ai_guard(&state.store, &key, company_id, false)
+            .await
+            .expect_err("reads too");
+        assert_forbidden(&err, SCOPED_KEY_MSG);
+        let grant_id = saved["grantId"].as_str().expect("grant");
+        assert_eq!(stored_key(&state, company_id, grant_id).await.1, "good");
+        assert_eq!(fake.seen.lock().expect("seen").len(), 1);
+    }
+
+    /// Accepts the key, but changes the database while "waiting".
+    struct SqlVerifier(Store, &'static str);
+
+    impl AiKeyVerifier for SqlVerifier {
+        fn verify(self: Arc<Self>, _provider: String, _key: String) -> VerifyFuture {
+            Box::pin(async move {
+                sqlx::query(self.1)
+                    .execute(self.0.pool())
+                    .await
+                    .expect("change");
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ai_create_rechecks_after_the_provider_answers() {
+        let (mut state, _fake, company_id) = create_state(Ok(())).await;
+        let user = person(&state, company_id, "a@example.com", "owner").await;
+        let actor = || session_board(user, company_id);
+        let saved = post(&state, actor(), company_id, personal("old"))
+            .await
+            .expect("saved");
+        let again = with(
+            personal("new"),
+            "connectionId",
+            saved["connectionId"].clone(),
+        );
+        let grant_id = saved["grantId"].as_str().expect("grant");
+        // Changed by someone else since this attempt started.
+        state.ai_key_verifier = Arc::new(SqlVerifier(
+            state.store.clone(),
+            "UPDATE connection_grants SET updated_at = '2999-01-01T00:00:00.000Z'",
+        ));
+        let err = post(&state, actor(), company_id, again.clone())
+            .await
+            .expect_err("changed");
+        assert!(err.to_string().contains("Start reconnect again"), "{err}");
+        // Made a viewer meanwhile.
+        state.ai_key_verifier = Arc::new(SqlVerifier(
+            state.store.clone(),
+            "UPDATE company_memberships SET membership_role = 'viewer'",
+        ));
+        let err = post(&state, actor(), company_id, again)
+            .await
+            .expect_err("demoted");
+        assert_forbidden(&err, MEMBERSHIP_MSG);
+        assert_eq!(stored_key(&state, company_id, grant_id).await.1, "old");
+    }
+
+    /// The installs are written last, so failing them proves that
+    /// everything before them is rolled back.
+    #[tokio::test]
+    async fn ai_create_is_all_or_nothing() {
+        let (state, _fake, company_id) = create_state(Ok(())).await;
+        let owner = person(&state, company_id, "o@example.com", "owner").await;
+        sqlx::query(
+            "CREATE TRIGGER no_installs BEFORE INSERT ON tool_connection_installs \
+             BEGIN SELECT RAISE(ABORT, 'refused by test'); END",
+        )
+        .execute(state.store.pool())
+        .await
+        .expect("trigger");
+        post(
+            &state,
+            session_board(owner, company_id),
+            company_id,
+            with(personal("k"), "allAgents", json!(true)),
+        )
+        .await
+        .expect_err("install fails");
+        for table in ["secrets", "connections", "definitions", "applications"] {
+            assert_eq!(count(&state, table).await, 0, "{table}");
+        }
+        let defaults = state
+            .store
+            .list_ai_provider_defaults(company_id, &owner.to_string())
+            .await
+            .expect("defaults");
+        assert!(defaults.is_empty());
     }
 
     #[tokio::test]
@@ -2629,10 +2744,80 @@ mod tests {
                 .await
                 .expect("issue restore");
         }
+        const SNAPSHOT: &str = "UPDATE heartbeat_runs SET context_snapshot = ? WHERE id = ?";
+        const PERSON: &str = "UPDATE heartbeat_runs SET responsible_user_id = ? WHERE id = ?";
+        const RUN_STATUS: &str = "UPDATE heartbeat_runs SET status = ? WHERE id = ?";
+        // The run's own issue wins over a stale snapshot, so the last
+        // restore below leaves one naming an issue that is gone.
+        let stale = json!({ "issueId": Uuid::now_v7() }).to_string();
+        for (sql, bad, good, expected) in [
+            (
+                RUN_STATUS,
+                "succeeded",
+                "running",
+                "Run no longer owns an eligible task",
+            ),
+            (
+                PERSON,
+                "someone",
+                owner_id.as_str(),
+                "Run responsible-user authority has changed",
+            ),
+            (
+                SNAPSHOT,
+                r#"{"paperclipSkillTest":true}"#,
+                stale.as_str(),
+                "Skill tests cannot administer connections",
+            ),
+        ] {
+            for (value, refused) in [(bad, true), (good, false)] {
+                sqlx::query(sql)
+                    .bind(value)
+                    .bind(run_id.to_string())
+                    .execute(store.pool())
+                    .await
+                    .expect("run change");
+                if refused {
+                    let err = post(&state, actor(), company_id, personal("k"))
+                        .await
+                        .expect_err(expected);
+                    assert_forbidden(&err, expected);
+                }
+            }
+        }
         assert!(fake.seen.lock().expect("seen").is_empty());
-        post(&state, actor(), company_id, personal("k"))
+        let saved = post(&state, actor(), company_id, personal("k"))
             .await
             .expect("agent connects its person's account");
+        // It may reconnect that account until an agent runs on it.
+        let again = with(
+            personal("k2"),
+            "connectionId",
+            saved["connectionId"].clone(),
+        );
+        post(&state, actor(), company_id, again.clone())
+            .await
+            .expect("unused account");
+        sqlx::query(
+            "INSERT INTO tool_connection_installs \
+             (id, company_id, connection_id, target_type, target_id, created_at) \
+             VALUES (?, ?, ?, 'company', ?, ?)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(company_id.to_string())
+        .bind(saved["connectionId"].as_str())
+        .bind(company_id.to_string())
+        .bind(AT)
+        .execute(store.pool())
+        .await
+        .expect("install");
+        let err = post(&state, actor(), company_id, again)
+            .await
+            .expect_err("account in use");
+        assert_forbidden(
+            &err,
+            "Agents cannot reconnect an account that agents already use",
+        );
         let accounts = visible_accounts(store, company_id, &owner_id)
             .await
             .expect("accounts");
