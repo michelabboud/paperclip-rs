@@ -168,6 +168,8 @@ pub struct AppState {
     /// ssrf-guarded client; tests assign a fake after
     /// `AppState::new` (skill_scan injection precedent).
     pub arcade_http: std::sync::Arc<dyn routes_tool_arcade::ArcadeHttp>,
+    /// W5-20 AI key check against the provider (fake in tests).
+    pub ai_key_verifier: std::sync::Arc<dyn services::ai_api_key::AiKeyVerifier>,
     /// W3-16 Composio MCP transport slot (fake in tests).
     pub composio_http: std::sync::Arc<dyn routes_tool_composio::ComposioMcpHttp>,
     /// W3-20b remote-tool probe slot (fake in tests).
@@ -259,6 +261,7 @@ impl AppState {
             arcade_http: std::sync::Arc::new(routes_tool_arcade::SsrfArcadeHttp::new(
                 arcade_allow_private,
             )),
+            ai_key_verifier: std::sync::Arc::new(services::ai_api_key::HttpAiKeyVerifier::default()),
             composio_http,
             tool_probe_http: std::sync::Arc::new(routes_tool_onboarding::SsrfToolProbeHttp::new(
                 arcade_allow_private,

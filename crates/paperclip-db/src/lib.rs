@@ -14,6 +14,7 @@
 // grouping them into param structs is deferred churn, not correctness.
 #![allow(clippy::too_many_arguments)]
 
+pub mod ai_connections;
 pub mod external_objects;
 pub mod queued_comments;
 pub mod tree_control;
@@ -22439,6 +22440,22 @@ impl Store {
             self.validate_same_company_ref("projects", "project", Some(project_id), new.company_id)
                 .await?;
         }
+        let mut tx = self.begin_write().await?;
+        let id = Self::insert_secret_on(&mut tx, &new).await?;
+        tx.commit().await?;
+        self.get_secret(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("secret {id}")))
+    }
+
+    /// Executor-bound insert body of `create_secret_wide`: the
+    /// secret row plus its version 1. Scope and provider checks
+    /// stay in the wrapper; in-crate callers pass vetted shapes.
+    async fn insert_secret_on(
+        conn: &mut sqlx::AnyConnection,
+        new: &NewSecret,
+    ) -> StoreResult<Uuid> {
+        let provider = new.provider.as_deref().unwrap_or("local_encrypted");
         let key = new
             .key
             .clone()
@@ -22447,7 +22464,6 @@ impl Store {
         let id = new_id();
         let stamp = fmt_time(now());
         let material = serde_json::json!({ "ciphertext": new.ciphertext }).to_string();
-        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO company_secrets (id, company_id, name, scope, ciphertext, version, key, \
              provider, status, managed_mode, external_ref, provider_config_id, description, \
@@ -22473,7 +22489,7 @@ impl Store {
         .bind(&new.created_by_user_id)
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(|e| {
             constraint_conflict(
@@ -22497,12 +22513,9 @@ impl Store {
         .bind(&new.fingerprint_sha256)
         .bind(&new.created_by_user_id)
         .bind(&stamp)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-        tx.commit().await?;
-        self.get_secret(id)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("secret {id}")))
+        Ok(id)
     }
 
     /// Rotate one secret (Phase 12 S3): ciphertext swap, version
@@ -22519,9 +22532,35 @@ impl Store {
         created_by_agent_id: Option<&str>,
     ) -> StoreResult<SecretRow> {
         let mut tx = self.begin_write().await?;
+        Self::rotate_secret_on(
+            &mut tx,
+            id,
+            ciphertext,
+            value_sha256,
+            fingerprint_sha256,
+            created_by_user_id,
+            created_by_agent_id,
+        )
+        .await?;
+        tx.commit().await?;
+        self.get_secret(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("secret {id}")))
+    }
+
+    /// Executor-bound body of `rotate_secret`, minus the commit.
+    async fn rotate_secret_on(
+        conn: &mut sqlx::AnyConnection,
+        id: Uuid,
+        ciphertext: &str,
+        value_sha256: &str,
+        fingerprint_sha256: &str,
+        created_by_user_id: Option<&str>,
+        created_by_agent_id: Option<&str>,
+    ) -> StoreResult<()> {
         let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("secret {id}")))?;
         let current = secret_from(&row)?;
@@ -22535,7 +22574,7 @@ impl Store {
              WHERE secret_id = ? AND status = 'current'",
         )
         .bind(id.to_string())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         let material = serde_json::json!({ "ciphertext": ciphertext }).to_string();
         sqlx::query(
@@ -22553,7 +22592,7 @@ impl Store {
         .bind(created_by_agent_id)
         .bind(created_by_user_id)
         .bind(&stamp)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             "UPDATE company_secrets SET ciphertext = ?, version = ?, last_rotated_at = ?, \
@@ -22564,12 +22603,9 @@ impl Store {
         .bind(&stamp)
         .bind(&stamp)
         .bind(id.to_string())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-        tx.commit().await?;
-        self.get_secret(id)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("secret {id}")))
+        Ok(())
     }
 
     /// Metadata-only secret patch (Phase 12 S3; value rotation
@@ -23965,14 +24001,30 @@ impl Store {
             }
         }
         let mut tx = self.begin_write().await?;
+        let applied = self
+            .apply_connection_credential_bindings_on(&mut tx, company_id, connection_id, grant_refs)
+            .await?;
+        tx.commit().await?;
+        Ok(applied)
+    }
+
+    /// Executor-bound body of
+    /// `apply_connection_credential_bindings`, minus the commit.
+    async fn apply_connection_credential_bindings_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        connection_id: Uuid,
+        grant_refs: &[SecretRef],
+    ) -> StoreResult<Value> {
         if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("sync_secret_refs:{company_id}"))
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
                 .bind(format!("sync_user_secret_declarations:{company_id}"))
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
         let row = sqlx::query(
@@ -23981,7 +24033,7 @@ impl Store {
         )
         .bind(company_id.to_string())
         .bind(connection_id.to_string())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("tool connection {connection_id}")))?;
         let credential_refs_raw = text(&row, "credential_refs")?;
@@ -24083,7 +24135,7 @@ impl Store {
             )
             .bind(company_id.to_string())
             .bind(binding.secret_id.to_string())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
             if let Some(secret) = secret {
                 let definition_id = opt_text(&secret, "user_secret_definition_id")?;
@@ -24104,7 +24156,7 @@ impl Store {
             )
             .bind(company_id.to_string())
             .bind(definition_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
             if found.is_some() {
                 definition_present.insert(definition_id.clone());
@@ -24168,10 +24220,10 @@ impl Store {
         )
         .bind(company_id.to_string())
         .bind(&target_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         Self::sync_user_secret_declarations_on(
-            &mut tx,
+            &mut *conn,
             company_id,
             "tool_connection",
             &target_id,
@@ -24209,7 +24261,7 @@ impl Store {
             .bind(&binding.projection_allowlist_key)
             .bind(&stamp)
             .bind(&stamp)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await
             .map_err(|e| {
                 constraint_conflict(
@@ -24221,7 +24273,6 @@ impl Store {
                 )
             })?;
         }
-        tx.commit().await?;
         Ok(Value::Array(
             bindings
                 .iter()

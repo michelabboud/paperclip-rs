@@ -215,8 +215,21 @@ secret-resolve + HTTP-client equivalents.
   default; a scoped row never grants. Viewers are never managers,
   instance admins included. Ids must be hyphenated UUIDs.
   Recorded divergences: scoped grants covering AI connections are
-  refused (TS matches the scope); an agent whose person is an
-  instance admin without owner/admin role or grant is not a
-  manager; a bad `agentId` is 422 (TS 400) and a foreign one is
+  refused (TS matches the scope); a bad `agentId` is 422 (TS 400) and a foreign one is
   ignored (TS 403); TS run-ownership checks are not ported.
   `json_extract` joins the open PostgreSQL work in BACKLOG.
+- S3: POST create/reconnect. `Store::save_ai_connection` (new db
+  module `ai_connections`) writes credential, application,
+  connection, grant, bindings, default, installs and activity in
+  one transaction; three existing store ops were split into
+  executor-bound bodies for it. `services::ai_api_key` checks keys
+  against fixed endpoints (no redirects, 15 s, 8 KiB error body)
+  through an `AppState` slot; route tests use a fake.
+  Recorded divergences, all stricter: agents connect personal
+  accounts only and target no agents; restricted board keys cannot
+  share; a run must be `running`; a key that cannot be sent as a
+  header is "rejected" (TS: unreachable). Also: body errors are 422
+  (house rule); the local board needs no membership row; GitHub
+  Copilot keys are refused (D55); duplicate agentIds are merged;
+  a personal secret's name ends in a unique id, because this
+  schema keeps secret names unique per scope.

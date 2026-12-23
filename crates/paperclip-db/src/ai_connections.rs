@@ -1,0 +1,588 @@
+//! Atomic save of one AI connection (W5-20 S3, plan D55; TS
+//! `aiConnectionService.save`): credential, application,
+//! connection, grant, bindings, default, installs and activity
+//! commit together or not at all.
+
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{
+    NewSecret, SecretRef, Store, StoreError, StoreResult, constraint_conflict, fmt_time, new_id,
+    now, opt_text, text,
+};
+
+const CREDENTIAL_PATH: &str = "ai.credential";
+
+/// Encrypted credential; plaintext never reaches the store.
+pub struct AiCredentialMaterial {
+    pub ciphertext: String,
+    pub value_sha256: String,
+    pub fingerprint_sha256: String,
+}
+
+/// One authorised save. The caller has already checked who may
+/// share or install; ownership and membership are checked here,
+/// inside the transaction.
+pub struct SaveAiConnection {
+    pub company_id: Uuid,
+    pub user_id: String,
+    /// False only for the implicit local board (no user row).
+    pub require_membership: bool,
+    /// Set to reconnect an existing connection.
+    pub connection_id: Option<Uuid>,
+    pub provider: String,
+    pub method: String,
+    pub name: String,
+    pub personal: bool,
+    pub routing: Option<Value>,
+    pub all_agents: bool,
+    pub agent_ids: Vec<Uuid>,
+    /// Catalog entry of the provider application.
+    pub catalog_slug: String,
+    pub application_name: String,
+    /// None only for endpoints without authentication.
+    pub credential: Option<AiCredentialMaterial>,
+    /// A reconnect loses to any change made after this moment.
+    pub attempt_started_at: OffsetDateTime,
+    pub actor_type: String,
+    pub actor_id: String,
+    pub actor_agent_id: Option<Uuid>,
+    pub actor_run_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiSaveRefusal {
+    NotMember,
+    NotFound,
+    NotOwner,
+    ProviderChanged,
+    RoutingChanged,
+    MethodOrOwnershipChanged,
+    ChangedSinceStart,
+    SlotTampered,
+    ForeignAgent,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AiSaveOutcome {
+    Saved { connection_id: Uuid, grant_id: Uuid },
+    Refused(AiSaveRefusal),
+}
+
+struct Reconnect {
+    connection_id: Uuid,
+    grant_id: Uuid,
+    config: Value,
+    secret_id: Option<Uuid>,
+}
+
+fn stored_json(column: &str, raw: &str) -> StoreResult<Value> {
+    serde_json::from_str(raw).map_err(|e| StoreError::InvalidJson(column.to_owned(), e.to_string()))
+}
+
+fn stored_uuid(column: &str, raw: &str) -> StoreResult<Uuid> {
+    Uuid::parse_str(raw).map_err(|e| StoreError::InvalidData(column.to_owned(), e.to_string()))
+}
+
+/// Key of the private user-secret slot owned by one grant.
+fn slot_key(grant_id: Uuid) -> String {
+    format!("ai_{}", grant_id.to_string().replace('-', "_"))
+}
+
+impl Store {
+    /// Create or reconnect one AI connection in a single write
+    /// transaction. A refusal or error leaves nothing behind.
+    pub async fn save_ai_connection(&self, input: &SaveAiConnection) -> StoreResult<AiSaveOutcome> {
+        let mut tx = self.begin_write().await?;
+        match self.save_ai_connection_on(&mut tx, input).await? {
+            Ok((connection_id, grant_id)) => {
+                tx.commit().await?;
+                Ok(AiSaveOutcome::Saved {
+                    connection_id,
+                    grant_id,
+                })
+            }
+            Err(refusal) => {
+                tx.rollback().await?;
+                Ok(AiSaveOutcome::Refused(refusal))
+            }
+        }
+    }
+
+    async fn save_ai_connection_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        input: &SaveAiConnection,
+    ) -> StoreResult<Result<(Uuid, Uuid), AiSaveRefusal>> {
+        let company = input.company_id.to_string();
+        let stamp = fmt_time(now());
+        if input.require_membership {
+            let member: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM company_memberships \
+                 WHERE company_id = ? AND principal_type = 'user' \
+                   AND principal_id = ? AND status = 'active' LIMIT 1",
+            )
+            .bind(&company)
+            .bind(&input.user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if member.is_none() {
+                return Ok(Err(AiSaveRefusal::NotMember));
+            }
+        }
+        let reconnect = match input.connection_id {
+            None => None,
+            Some(id) => match Self::load_reconnect_on(conn, input, id).await? {
+                Ok(found) => Some(found),
+                Err(refusal) => return Ok(Err(refusal)),
+            },
+        };
+        let connection_id = reconnect.as_ref().map_or_else(new_id, |r| r.connection_id);
+        let grant_id = reconnect.as_ref().map_or_else(new_id, |r| r.grant_id);
+
+        let mut agent_ids = input.agent_ids.clone();
+        agent_ids.sort_unstable();
+        agent_ids.dedup();
+        for agent_id in &agent_ids {
+            let found: Option<String> =
+                sqlx::query_scalar("SELECT id FROM agents WHERE company_id = ? AND id = ?")
+                    .bind(&company)
+                    .bind(agent_id.to_string())
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if found.is_none() {
+                return Ok(Err(AiSaveRefusal::ForeignAgent));
+            }
+        }
+
+        let secret_id = match &input.credential {
+            None => None,
+            Some(material) => {
+                let current = reconnect.as_ref().and_then(|r| r.secret_id);
+                match self
+                    .store_ai_credential_on(conn, input, grant_id, current, material)
+                    .await?
+                {
+                    Ok(id) => Some(id),
+                    Err(refusal) => return Ok(Err(refusal)),
+                }
+            }
+        };
+        let refs_json = match secret_id {
+            Some(id) => json!([{
+                "secretId": id.to_string(),
+                "configPath": CREDENTIAL_PATH,
+                "required": true,
+                "versionSelector": "latest",
+            }]),
+            None => json!([]),
+        }
+        .to_string();
+
+        if let Some(existing) = &reconnect {
+            let mut config = existing.config.clone();
+            config["aiIsolatedSubscription"] = json!(false);
+            sqlx::query(
+                "UPDATE tool_connections SET enabled = 1, status = 'active', \
+                 health_status = 'ok', health_message = NULL, config = ?, updated_at = ? \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(config.to_string())
+            .bind(&stamp)
+            .bind(&company)
+            .bind(connection_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "UPDATE connection_grants SET status = 'active', provider_tenant = '{}', \
+                 credential_secret_refs = ?, revoked_at = NULL, updated_at = ? \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(&refs_json)
+            .bind(&stamp)
+            .bind(&company)
+            .bind(grant_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        } else {
+            let application_id = Self::ensure_ai_application_on(conn, input, &stamp).await?;
+            let mut ai = json!({ "provider": input.provider, "method": input.method });
+            if let Some(routing) = &input.routing {
+                ai["routing"] = routing.clone();
+            }
+            let config = json!({
+                "sourceTemplateKey": input.catalog_slug,
+                "ai": ai,
+                "aiIsolatedSubscription": false,
+            });
+            sqlx::query(
+                "INSERT INTO tool_connections (id, company_id, application_id, name, uid, \
+                 connection_purpose, transport, auth_kind, credential_policy, status, enabled, \
+                 health_status, config, created_by_user_id, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, 'ai', 'runtime_auth', 'api_key', ?, 'active', 1, \
+                 'ok', ?, ?, ?, ?)",
+            )
+            .bind(connection_id.to_string())
+            .bind(&company)
+            .bind(application_id)
+            .bind(&input.name)
+            .bind(format!("ai-{connection_id}"))
+            .bind(if input.personal { "per_user" } else { "shared" })
+            .bind(config.to_string())
+            .bind(&input.user_id)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "INSERT INTO connection_grants (id, company_id, connection_id, kind, \
+                 subject_user_id, is_default, provider_tenant, credential_secret_refs, status, \
+                 created_by_user_id, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, '{}', ?, 'active', ?, ?, ?)",
+            )
+            .bind(grant_id.to_string())
+            .bind(&company)
+            .bind(connection_id.to_string())
+            .bind(if input.personal {
+                "user"
+            } else {
+                "organization"
+            })
+            .bind(input.personal.then_some(input.user_id.as_str()))
+            .bind(i64::from(!input.personal))
+            .bind(&refs_json)
+            .bind(&input.user_id)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *conn)
+            .await?;
+        }
+
+        let bindings: Vec<SecretRef> = secret_id
+            .into_iter()
+            .map(|secret_id| SecretRef {
+                secret_id,
+                config_path: CREDENTIAL_PATH.to_owned(),
+                version_selector: Some("latest".to_owned()),
+                required: Some(true),
+                label: None,
+                projection_class: None,
+                projection_allowlist_key: None,
+            })
+            .collect();
+        self.apply_connection_credential_bindings_on(
+            conn,
+            input.company_id,
+            connection_id,
+            &bindings,
+        )
+        .await?;
+
+        if input.personal && input.routing.is_none() {
+            sqlx::query(
+                "INSERT INTO ai_provider_defaults \
+                 (id, company_id, user_id, provider, grant_id, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (company_id, user_id, provider) DO NOTHING",
+            )
+            .bind(new_id().to_string())
+            .bind(&company)
+            .bind(&input.user_id)
+            .bind(&input.provider)
+            .bind(grant_id.to_string())
+            .bind(&stamp)
+            .execute(&mut *conn)
+            .await?;
+        }
+        if reconnect.is_none() {
+            let targets: Vec<(&str, String)> = if input.all_agents {
+                vec![("company", company.clone())]
+            } else {
+                agent_ids
+                    .iter()
+                    .map(|id| ("agent", id.to_string()))
+                    .collect()
+            };
+            for (target_type, target_id) in targets {
+                sqlx::query(
+                    "INSERT INTO tool_connection_installs (id, company_id, connection_id, \
+                     target_type, target_id, created_by_user_id, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(&company)
+                .bind(connection_id.to_string())
+                .bind(target_type)
+                .bind(target_id)
+                .bind(&input.user_id)
+                .bind(&stamp)
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
+        self.log_activity_on(
+            conn,
+            input.company_id,
+            &input.actor_type,
+            &input.actor_id,
+            if reconnect.is_some() {
+                "ai_connection.reconnected"
+            } else {
+                "ai_connection.connected"
+            },
+            "tool_connection",
+            &connection_id.to_string(),
+            input.actor_agent_id,
+            input.actor_run_id,
+            &json!({
+                "provider": input.provider,
+                "method": input.method,
+                "grantId": grant_id.to_string(),
+            }),
+        )
+        .await?;
+        Ok(Ok((connection_id, grant_id)))
+    }
+
+    /// Reconnect target plus the TS immutability rules, in order.
+    async fn load_reconnect_on(
+        conn: &mut sqlx::AnyConnection,
+        input: &SaveAiConnection,
+        connection_id: Uuid,
+    ) -> StoreResult<Result<Reconnect, AiSaveRefusal>> {
+        let row = sqlx::query(
+            "SELECT c.config, g.id AS grant_id, g.kind, g.subject_user_id, \
+             g.created_by_user_id, g.credential_secret_refs, g.updated_at \
+             FROM tool_connections c \
+             JOIN connection_grants g \
+               ON g.company_id = c.company_id AND g.connection_id = c.id \
+             WHERE c.company_id = ? AND c.id = ? AND c.connection_purpose = 'ai' \
+             ORDER BY g.created_at, g.id LIMIT 1",
+        )
+        .bind(input.company_id.to_string())
+        .bind(connection_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else {
+            return Ok(Err(AiSaveRefusal::NotFound));
+        };
+        let personal = text(&row, "kind")? == "user";
+        let user = Some(input.user_id.as_str());
+        if opt_text(&row, "created_by_user_id")?.as_deref() != user
+            || (personal && opt_text(&row, "subject_user_id")?.as_deref() != user)
+        {
+            return Ok(Err(AiSaveRefusal::NotOwner));
+        }
+        let config = stored_json("config", &text(&row, "config")?)?;
+        let ai = &config["ai"];
+        if ai["provider"] != input.provider.as_str() {
+            return Ok(Err(AiSaveRefusal::ProviderChanged));
+        }
+        if ai.get("routing") != input.routing.as_ref() {
+            return Ok(Err(AiSaveRefusal::RoutingChanged));
+        }
+        if ai["method"] != input.method.as_str() || personal != input.personal {
+            return Ok(Err(AiSaveRefusal::MethodOrOwnershipChanged));
+        }
+        // Canonical UTC stamps: lexical order is time order.
+        if text(&row, "updated_at")? > fmt_time(input.attempt_started_at) {
+            return Ok(Err(AiSaveRefusal::ChangedSinceStart));
+        }
+        let refs = stored_json(
+            "credential_secret_refs",
+            &text(&row, "credential_secret_refs")?,
+        )?;
+        let secret_id = refs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["configPath"] == CREDENTIAL_PATH)
+            .and_then(|r| r["secretId"].as_str())
+            .map(|raw| stored_uuid("secretId", raw))
+            .transpose()?;
+        Ok(Ok(Reconnect {
+            connection_id,
+            grant_id: stored_uuid("grant_id", &text(&row, "grant_id")?)?,
+            config,
+            secret_id,
+        }))
+    }
+
+    /// Rotate this grant's private slot, or create it. A secret the
+    /// grant merely points at (adopted, used elsewhere) is never
+    /// overwritten: the grant gets its own slot instead.
+    async fn store_ai_credential_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        input: &SaveAiConnection,
+        grant_id: Uuid,
+        current: Option<Uuid>,
+        material: &AiCredentialMaterial,
+    ) -> StoreResult<Result<Uuid, AiSaveRefusal>> {
+        let company = input.company_id.to_string();
+        let key = slot_key(grant_id);
+        let shared_name = format!("ai-{grant_id}");
+        if let Some(secret_id) = current {
+            let source = sqlx::query(
+                "SELECT s.name, d.key FROM company_secrets s \
+                 LEFT JOIN user_secret_definitions d ON d.id = s.user_secret_definition_id \
+                 WHERE s.company_id = ? AND s.id = ? AND s.deleted_at IS NULL",
+            )
+            .bind(&company)
+            .bind(secret_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            let private = match &source {
+                None => false,
+                Some(row) if input.personal => {
+                    opt_text(row, "key")?.as_deref() == Some(key.as_str())
+                }
+                Some(row) => text(row, "name")? == shared_name,
+            };
+            if private {
+                Self::rotate_secret_on(
+                    conn,
+                    secret_id,
+                    &material.ciphertext,
+                    &material.value_sha256,
+                    &material.fingerprint_sha256,
+                    Some(&input.user_id),
+                    None,
+                )
+                .await?;
+                return Ok(Ok(secret_id));
+            }
+        }
+        let mut secret = NewSecret {
+            company_id: input.company_id,
+            name: shared_name,
+            key: None,
+            scope: "company".to_owned(),
+            ciphertext: material.ciphertext.clone(),
+            created_by_user_id: Some(input.user_id.clone()),
+            provider: None,
+            description: None,
+            external_ref: None,
+            provider_config_id: None,
+            owner_user_id: None,
+            user_secret_definition_id: None,
+            owner_agent_id: None,
+            owner_project_id: None,
+            owner_plugin_id: None,
+            value_sha256: material.value_sha256.clone(),
+            fingerprint_sha256: material.fingerprint_sha256.clone(),
+        };
+        if input.personal {
+            let definition_id = match Self::ai_slot_definition_on(conn, input, &key).await? {
+                Ok(id) => id,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            secret.scope = "user".to_owned();
+            // This schema wants secret names unique per scope (TS does
+            // not); two accounts, or an adopted and a private slot of
+            // one account, may share a display name.
+            let slot = Uuid::new_v4();
+            secret.name = format!("{} ({}) {slot}", input.name, input.user_id);
+            secret.key = Some(format!("user.{key}.{slot}"));
+            secret.owner_user_id = Some(input.user_id.clone());
+            secret.user_secret_definition_id = Some(definition_id);
+        }
+        Ok(Ok(Self::insert_secret_on(conn, &secret).await?))
+    }
+
+    async fn ai_slot_definition_on(
+        conn: &mut sqlx::AnyConnection,
+        input: &SaveAiConnection,
+        key: &str,
+    ) -> StoreResult<Result<String, AiSaveRefusal>> {
+        let company = input.company_id.to_string();
+        let existing = sqlx::query(
+            "SELECT id, created_by_user_id, deleted_at, status, provider, \
+             provider_config_id, managed_mode FROM user_secret_definitions \
+             WHERE company_id = ? AND key = ? ORDER BY created_at DESC, id LIMIT 1",
+        )
+        .bind(&company)
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(row) = existing {
+            let intact = opt_text(&row, "created_by_user_id")?.as_deref()
+                == Some(input.user_id.as_str())
+                && opt_text(&row, "deleted_at")?.is_none()
+                && text(&row, "status")? == "active"
+                && text(&row, "provider")? == "local_encrypted"
+                && opt_text(&row, "provider_config_id")?.is_none()
+                && text(&row, "managed_mode")? == "paperclip_managed";
+            return Ok(if intact {
+                Ok(text(&row, "id")?)
+            } else {
+                Err(AiSaveRefusal::SlotTampered)
+            });
+        }
+        let id = new_id().to_string();
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "INSERT INTO user_secret_definitions (id, company_id, key, name, status, provider, \
+             managed_mode, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'active', 'local_encrypted', 'paperclip_managed', ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&company)
+        .bind(key)
+        .bind(&input.name)
+        .bind(&input.user_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            constraint_conflict(
+                e,
+                format!("user secret definition {key} already exists for this company"),
+            )
+        })?;
+        Ok(Ok(id))
+    }
+
+    /// Provider application by catalog key, else by name, else new.
+    async fn ensure_ai_application_on(
+        conn: &mut sqlx::AnyConnection,
+        input: &SaveAiConnection,
+        stamp: &str,
+    ) -> StoreResult<String> {
+        let company = input.company_id.to_string();
+        let key = format!("app-gallery:{}", input.catalog_slug);
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM tool_applications \
+             WHERE company_id = ? AND (application_key = ? OR name = ?) \
+             ORDER BY CASE WHEN application_key = ? THEN 0 ELSE 1 END LIMIT 1",
+        )
+        .bind(&company)
+        .bind(&key)
+        .bind(&input.application_name)
+        .bind(&key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let id = new_id().to_string();
+        sqlx::query(
+            "INSERT INTO tool_applications (id, company_id, application_key, name, type, \
+             status, metadata, owner_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'mcp_http', 'active', ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&company)
+        .bind(&key)
+        .bind(&input.application_name)
+        .bind(json!({ "sourceTemplateKey": input.catalog_slug }).to_string())
+        .bind(&input.user_id)
+        .bind(stamp)
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await?;
+        Ok(id)
+    }
+}

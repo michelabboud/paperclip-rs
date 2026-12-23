@@ -933,12 +933,13 @@ pub async fn agent_has_standard_trust(
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
         });
-        issue_id = match named {
-            Some(raw) => match Uuid::parse_str(raw) {
+        issue_id = match (run.issue_id, named) {
+            (Some(id), _) => Some(id),
+            (None, Some(raw)) => match Uuid::parse_str(raw) {
                 Ok(id) => Some(id),
                 Err(_) => return Ok(false),
             },
-            None => run.issue_id,
+            (None, None) => None,
         };
     }
     let project_id = match issue_id {
