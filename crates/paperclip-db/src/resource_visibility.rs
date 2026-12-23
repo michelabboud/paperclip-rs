@@ -461,6 +461,26 @@ impl Store {
         ids.iter().map(|id| parse_uuid("id", id)).collect()
     }
 
+    /// Every project in this company that `scope` may read.
+    pub async fn all_readable_project_ids(
+        &self,
+        company_id: Uuid,
+        scope: &ReadScope,
+    ) -> StoreResult<BTreeSet<Uuid>> {
+        let condition = project_read_condition("j", scope);
+        let sql = format!(
+            "SELECT j.id FROM projects j WHERE j.company_id = ? AND {}",
+            condition.sql
+        );
+        let mut query =
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let ids = query.fetch_all(&self.pool).await?;
+        ids.iter().map(|id| parse_uuid("id", id)).collect()
+    }
+
     /// The subset of these runs in this company that `scope` may read.
     pub async fn readable_run_ids(
         &self,

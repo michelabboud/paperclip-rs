@@ -600,6 +600,57 @@ async fn readable_answers_do_not_name_hidden_work() {
         !listed.to_string().contains(&secret.to_string()),
         "{listed}"
     );
+    // Company-wide lists show the task, but not the project it is in:
+    // neither reader is a member of that.
+    w.document(shared).await;
+    w.feedback(shared).await;
+    for sql in [
+        "UPDATE feedback_exports SET project_id = ?",
+        "INSERT INTO cost_events (id, company_id, agent_id, project_id, provider, model, \
+         amount_sub_cents, occurred_at, created_at) \
+         SELECT 'cost', a.company_id, a.id, ?, 'openai', 'm', 500, a.created_at, a.created_at \
+         FROM agents a",
+    ] {
+        w.run(sql, vault).await;
+    }
+    let company = format!("/api/companies/{}", w.company);
+    for key in [STRANGER, OWNER] {
+        for (list, names_task) in [
+            ("/artifacts", true),
+            ("/feedback-traces", true),
+            ("/search?q=Shared", true),
+            ("/inbox/mine", key == OWNER),
+            ("/costs/by-project", false),
+        ] {
+            let (status, body) = w.send("GET", &format!("{company}{list}"), key, None).await;
+            assert_eq!(status, StatusCode::OK, "{key} {list} {body}");
+            let text = body.to_string();
+            if names_task {
+                assert!(text.contains(&shared.to_string()), "{key} {list} {text}");
+            }
+            assert!(!text.contains(&vault.to_string()), "{key} {list} {text}");
+            assert!(!text.contains("Vault"), "{key} {list} {text}");
+        }
+        // Asking for the project by ID finds what a missing one does.
+        for list in ["/artifacts", "/feedback-traces", "/search"] {
+            let ask = |project: Uuid| format!("{company}{list}?q=Shared&projectId={project}");
+            let (status, hidden) = w.send("GET", &ask(vault), key, None).await;
+            assert_eq!(status, StatusCode::OK, "{key} {list} {hidden}");
+            assert!(
+                !hidden.to_string().contains(&shared.to_string()),
+                "{key} {list} {hidden}"
+            );
+        }
+    }
+    let (_, costs) = w
+        .send("GET", &format!("{company}/costs/by-project"), OWNER, None)
+        .await;
+    assert_eq!(costs[0]["projectId"], Value::Null, "{costs}");
+    assert_eq!(costs[0]["amountSubCents"], 500, "{costs}");
+    let (_, costs) = w
+        .send("GET", &format!("{company}/costs/by-project"), ADMIN, None)
+        .await;
+    assert_eq!(costs[0]["projectName"], "Vault", "{costs}");
     // Read before the edits: a new title drops the title's mentions.
     let related = read(OWNER, "/related-work").await;
     assert_eq!(related["outbound"][0]["issueId"], secret.to_string());

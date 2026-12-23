@@ -20,6 +20,7 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
+use crate::services::authorization::{names_readable_project, readable_projects};
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -2230,14 +2231,25 @@ async fn build_snapshot(
     );
     let parents_result = parents.map(|rows| ContextBranchData { rows });
     let failure_result = failure_ctx;
-    compose_snapshot(
+    let mut snapshot = compose_snapshot(
         cid,
         uid,
         Ok(primary_data),
         runs,
         parents_result,
         failure_result,
-    )
+    )?;
+    // Reading a task does not grant its project (D75).
+    let projects = readable_projects(&state.store, actor, cid).await?;
+    for list in ["issues", "contextIssues"] {
+        for row in snapshot[list].as_array_mut().into_iter().flatten() {
+            if !names_readable_project(&projects, row["projectId"].as_str()) {
+                row["projectId"] = Value::Null;
+                row["projectWorkspaceId"] = Value::Null;
+            }
+        }
+    }
+    Ok(snapshot)
 }
 
 async fn mine_by_id(

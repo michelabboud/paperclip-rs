@@ -799,9 +799,8 @@ const LEASE_STATUSES: [&str; 6] = [
 
 /// Lease visibility (W2-35): the row's company must be
 /// accessible and every linked issue (direct or via run/
-/// workspace) must be readable there. Full readers skip the
-/// issue check but not the company check. Issue visibility is
-/// resolved with one call per company.
+/// workspace) must be readable there, for every reader (D76).
+/// Issue visibility is resolved with one call per company.
 async fn lease_readable_values(
     state: &AppState,
     actor: &Actor,
@@ -819,25 +818,21 @@ async fn lease_readable_values(
         entry.extend(row.related_issue_ids.iter().copied());
     }
     let mut readable: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
-    if !is_full_reader(actor) {
-        let board = crate::routes_tree_control::tree_board_actor(actor)
-            .ok_or_else(|| ApiError::forbidden("board access required"))?;
-        for (company_id, issue_ids) in &by_company {
-            let visible = state
-                .store
-                .readable_tree_issues(*company_id, &board, issue_ids)
-                .await?;
-            readable.insert(*company_id, visible);
-        }
+    let scope = crate::services::authorization::read_scope(actor)
+        .filter(|_| actor.is_board())
+        .ok_or_else(|| ApiError::forbidden("board access required"))?;
+    for (company_id, issue_ids) in &by_company {
+        let visible = state
+            .store
+            .readable_issue_ids(*company_id, &scope, issue_ids)
+            .await?;
+        readable.insert(*company_id, visible);
     }
     Ok(rows
         .iter()
         .filter(|row| {
             if !actor.can_access_company(row.company_id) {
                 return false;
-            }
-            if is_full_reader(actor) {
-                return true;
             }
             let Some(visible) = readable.get(&row.company_id) else {
                 return false;

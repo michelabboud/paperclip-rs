@@ -92,7 +92,8 @@ does not grant its project.
   messages", which confirms the chat exists. The owner check is part
   of the one SQL rule. `local-board` is an owner like any other: the
   local operator's chats are not open to signed-in people, or to
-  administrators. The chat's own agent may read it when its
+  administrators. Claiming the board does not move them (as in TS). The
+  chat's own agent may read it when its
   credential names no person, as in TS. Migration 0110 records the
   person on chats made before 0109.
 - D75 References inside readable answers: a hidden parent or project is
@@ -157,7 +158,10 @@ does not grant its project.
   not filter leases; here D76 applies to them too).
 - **S4 Dispatch.** Recheck before a run is admitted and before the
   prompt is built. Settlement and lock release still finish after
-  access is lost.
+  access is lost. A run on a personal chat speaks for the chat's owner,
+  or for nobody when that is `local-board`; it never falls back to
+  another member, who could not read the chat (TS avoids this because
+  `local-board` is a real user there).
 - **S5 Making work private.** The four grant routes; `visibility` on
   create and PATCH with inheritance, descendants and assignment grants;
   project `visibility` with its descendant pass; personal private

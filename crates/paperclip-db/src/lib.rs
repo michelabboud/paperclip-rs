@@ -12979,12 +12979,14 @@ impl Store {
     pub async fn costs_by_project(
         &self,
         company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         from: Option<&str>,
         to: Option<&str>,
     ) -> StoreResult<Vec<Value>> {
         let (from, to) = cost_range_bounds(from, to)?;
-        let rows = sqlx::query(
-            "SELECT ce.project_id AS project_id, p.name AS project_name, COUNT(*) AS event_count, \
+        let condition = resource_visibility::project_read_condition("p", scope);
+        let sql = format!(
+            "SELECT p.id AS project_id, p.name AS project_name, COUNT(*) AS event_count, \
              COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
              COALESCE(SUM(CASE WHEN ce.cost_status = 'unpriced' AND ce.billing_type <> 'subscription_included' THEN 1 ELSE 0 END), 0) AS unpriced_count, \
              COALESCE(SUM(CASE WHEN ce.receipt_hash IS NULL AND ce.provider = 'openai' \
@@ -12994,17 +12996,23 @@ impl Store {
              COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_tokens, \
              COALESCE(SUM(ce.output_tokens), 0) AS output_tokens, \
              COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
-             FROM cost_events ce LEFT JOIN projects p ON p.id = ce.project_id AND p.company_id = ce.company_id \
+             FROM cost_events ce LEFT JOIN projects p ON p.id = ce.project_id AND p.company_id = ce.company_id AND {} \
              WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
-             GROUP BY ce.project_id, p.name ORDER BY amount DESC, ce.project_id ASC",
-        )
-        .bind(company_id.to_string())
-        .bind(from.clone())
-        .bind(from)
-        .bind(to.clone())
-        .bind(to)
-        .fetch_all(&self.pool)
-        .await?;
+             GROUP BY p.id, p.name ORDER BY amount DESC, p.id ASC",
+            condition.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query
+            .bind(company_id.to_string())
+            .bind(from.clone())
+            .bind(from)
+            .bind(to.clone())
+            .bind(to)
+            .fetch_all(&self.pool)
+            .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             let amount = int(row, "amount")?;

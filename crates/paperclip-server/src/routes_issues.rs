@@ -2166,9 +2166,11 @@ async fn costs_by_project(
     require_board_company(&actor, cid)?;
     let (from, to) = parse_cost_range(&query)?;
     let limit = parse_cost_limit(&query)?;
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
     let mut rows = state
         .store
-        .costs_by_project(cid, from.as_deref(), to.as_deref())
+        .costs_by_project(cid, &scope, from.as_deref(), to.as_deref())
         .await
         .map_err(ApiError::from)?;
     rows.truncate(limit);

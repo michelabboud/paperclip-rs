@@ -1450,6 +1450,9 @@ async fn list_work_products(
     Path(id): Path<String>,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, ApiError> {
+    if matches!(actor, Actor::None) {
+        return Err(ApiError::unauthorized("authentication required"));
+    }
     let issue = resolve_issue_ref(&state, &id).await?;
     let exposure = work_product_read_exposure(&state, &actor, &issue).await?;
     let mut products = read_work_products(&state, &actor, &issue, exposure).await?;
@@ -1578,10 +1581,10 @@ async fn create_work_product(
     Path(id): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let issue = resolve_issue_ref(&state, &id).await?;
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
+    let issue = resolve_issue_ref(&state, &id).await?;
     if !issue_visible(&state, &actor, &issue).await? {
         return Err(issue_not_found());
     }
@@ -1638,10 +1641,10 @@ async fn patch_work_product(
     Path(id): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let (existing, issue) = resolve_product_parent(&state, &id).await?;
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
+    let (existing, issue) = resolve_product_parent(&state, &id).await?;
     if !issue_visible(&state, &actor, &issue).await? {
         return Err(work_product_not_found());
     }
@@ -1708,10 +1711,10 @@ async fn delete_work_product(
     actor: Actor,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let (existing, issue) = resolve_product_parent(&state, &id).await?;
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
+    let (existing, issue) = resolve_product_parent(&state, &id).await?;
     if !issue_visible(&state, &actor, &issue).await? {
         return Err(work_product_not_found());
     }
@@ -1739,10 +1742,10 @@ async fn review_document(
     actor: Actor,
     Path((id, work_product_id)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let issue = resolve_issue_ref(&state, &id).await?;
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
+    let issue = resolve_issue_ref(&state, &id).await?;
     if !issue_visible(&state, &actor, &issue).await? {
         return Err(issue_not_found());
     }
@@ -2347,6 +2350,13 @@ mod tests {
 
         let (status, _, body, _) =
             call_create(&state, Actor::None, &issue.to_string(), valid_body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        // The same answer for a task that does not exist.
+        let nowhere = Uuid::now_v7().to_string();
+        let (status, _, body, _) = call_list(&state, Actor::None, &nowhere, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let (status, _, body, _) =
+            call_create(&state, Actor::None, &nowhere, valid_body.clone()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 
         let (status, _, body, _) = call_create(

@@ -24,7 +24,8 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
 use crate::services::authorization::{
-    DecideAction, DecideActor, DecideResource, decide, read_scope,
+    DecideAction, DecideActor, DecideResource, decide, names_readable_project, read_scope,
+    readable_projects,
 };
 use crate::services::trust_preset::{
     PolicySource, ResolveCoreInput, TrustPresetResolution, resolve_core_trust_preset,
@@ -1284,6 +1285,7 @@ async fn run_search(
     let mut facet_user: BTreeMap<String, u64> = BTreeMap::new();
     let mut facet_project: BTreeMap<String, u64> = BTreeMap::new();
     let mut facet_within: [u64; 4] = [0; 4];
+    let projects = readable_projects(store, actor, cid).await?;
 
     let typo_token: Option<&QueryToken> =
         if tokens.len() == 1 && !tokens[0].quoted && tokens[0].text.chars().count() >= 5 {
@@ -1323,6 +1325,10 @@ async fn run_search(
                 continue;
             };
             let mut redacted = row.clone();
+            // The filter, the counts and the results all read this copy.
+            if !names_readable_project(&projects, row.project_id.as_deref()) {
+                redacted.project_id = None;
+            }
             redacted.title = paperclip_domain::redaction::redact_text(&row.title);
             redacted.description = row
                 .description

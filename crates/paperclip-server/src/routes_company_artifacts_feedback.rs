@@ -34,7 +34,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
-use crate::services::authorization::read_scope;
+use crate::services::authorization::{names_readable_project, read_scope, readable_projects};
 use crate::services::skill_scan::encode_uri_component;
 
 pub fn routes() -> axum::Router<AppState> {
@@ -338,7 +338,14 @@ fn issue_href(prefix: &str, identifier: &str, anchor: &str) -> String {
     )
 }
 
-fn project_json(row_project_id: &Option<String>, row_project_name: &Option<String>) -> Value {
+fn project_json(
+    row_project_id: &Option<String>,
+    row_project_name: &Option<String>,
+    readable: &BTreeSet<Uuid>,
+) -> Value {
+    if !names_readable_project(readable, row_project_id.as_deref()) {
+        return Value::Null;
+    }
     match (row_project_id, row_project_name) {
         (Some(id), Some(name)) => json!({ "id": id, "name": name }),
         _ => Value::Null,
@@ -352,7 +359,11 @@ fn agent_json(agent_id: &Option<String>, agent_name: &Option<String>) -> Value {
     }
 }
 
-fn document_artifact(row: &ArtifactDocumentRow, prefix: &str) -> ArtifactItem {
+fn document_artifact(
+    row: &ArtifactDocumentRow,
+    prefix: &str,
+    projects: &BTreeSet<Uuid>,
+) -> ArtifactItem {
     let artifact_id = format!("document:{}", row.document_id);
     let identifier = row
         .issue_identifier
@@ -374,7 +385,7 @@ fn document_artifact(row: &ArtifactDocumentRow, prefix: &str) -> ArtifactItem {
             "openPath": Value::Null,
             "downloadPath": Value::Null,
             "issue": { "id": row.issue_id, "identifier": identifier, "title": row.issue_title },
-            "project": project_json(&row.project_id, &row.project_name),
+            "project": project_json(&row.project_id, &row.project_name, projects),
             "createdByAgent": agent_json(&row.created_by_agent_id, &row.created_by_agent_name),
             "updatedAt": row.updated_at,
             "href": issue_href(prefix, &identifier, &format!("document-{}", row.key)),
@@ -388,6 +399,7 @@ fn work_product_artifact(
     row: &ArtifactWorkProductRow,
     prefix: &str,
     metadata: &Value,
+    projects: &BTreeSet<Uuid>,
 ) -> ArtifactItem {
     let artifact_id = format!("work_product:{}", row.work_product_id);
     let identifier = row
@@ -425,7 +437,7 @@ fn work_product_artifact(
             "openPath": open_path.unwrap_or(Value::Null),
             "downloadPath": download_path.unwrap_or(Value::Null),
             "issue": { "id": row.issue_id, "identifier": identifier, "title": row.issue_title },
-            "project": project_json(&row.project_id, &row.project_name),
+            "project": project_json(&row.project_id, &row.project_name, projects),
             "createdByAgent": agent_json(&row.created_by_agent_id, &row.created_by_agent_name),
             "updatedAt": row.updated_at,
             "href": issue_href(prefix, &identifier, &format!("work-product-{}", row.work_product_id)),
@@ -435,7 +447,11 @@ fn work_product_artifact(
     }
 }
 
-fn attachment_artifact(row: &ArtifactAttachmentRow, prefix: &str) -> ArtifactItem {
+fn attachment_artifact(
+    row: &ArtifactAttachmentRow,
+    prefix: &str,
+    projects: &BTreeSet<Uuid>,
+) -> ArtifactItem {
     let artifact_id = format!("attachment:{}", row.attachment_id);
     let identifier = row
         .issue_identifier
@@ -454,7 +470,7 @@ fn attachment_artifact(row: &ArtifactAttachmentRow, prefix: &str) -> ArtifactIte
             "openPath": content_path,
             "downloadPath": format!("{content_path}?download=1"),
             "issue": { "id": row.issue_id, "identifier": identifier, "title": row.issue_title },
-            "project": project_json(&row.project_id, &row.project_name),
+            "project": project_json(&row.project_id, &row.project_name, projects),
             "createdByAgent": agent_json(&row.created_by_agent_id, &row.created_by_agent_name),
             "updatedAt": row.updated_at,
             "href": issue_href(prefix, &identifier, &format!("attachment-{}", row.attachment_id)),
@@ -714,6 +730,14 @@ async fn list_company_artifacts(
         );
     }
     let allowed = allowed_issues(&state, &actor, company_id).await?;
+    let projects = readable_projects(&state.store, &actor, company_id).await?;
+    if query.project_id.is_some_and(|id| !projects.contains(&id)) {
+        // As for a project that does not exist.
+        return json_response(
+            StatusCode::OK,
+            json!({ "artifacts": [], "nextCursor": Value::Null }),
+        );
+    }
     let fetch_limit = if query.group_by == "none" {
         query.limit + 1
     } else {
@@ -742,7 +766,7 @@ async fn list_company_artifacts(
             .await
             .map_err(ApiError::from)?;
         for row in &rows {
-            items.push(document_artifact(row, &prefix));
+            items.push(document_artifact(row, &prefix, &projects));
         }
     }
 
@@ -789,7 +813,7 @@ async fn list_company_artifacts(
             if let Some((attachment_id, _, _, _, _)) = attachment_metadata(&metadata) {
                 dedupe.insert(attachment_id);
             }
-            let item = work_product_artifact(row, &prefix, &metadata);
+            let item = work_product_artifact(row, &prefix, &metadata, &projects);
             let media_kind = item.value["mediaKind"].as_str().unwrap_or_default();
             if !kind_matches_artifact(&query.kind, media_kind) {
                 continue;
@@ -814,7 +838,7 @@ async fn list_company_artifacts(
             if dedupe.contains(&row.attachment_id) {
                 continue;
             }
-            let item = attachment_artifact(row, &prefix);
+            let item = attachment_artifact(row, &prefix, &projects);
             let media_kind = item.value["mediaKind"].as_str().unwrap_or_default();
             if !kind_matches_artifact(&query.kind, media_kind) {
                 continue;
@@ -1172,9 +1196,22 @@ async fn list_company_feedback_traces(
         )
         .await
         .map_err(ApiError::from)?;
+    let projects = readable_projects(&state.store, &actor, company_id).await?;
+    let filtered = trimmed_param(&query_map, "projectId").is_some();
     let traces: Vec<Value> = rows
         .iter()
-        .map(|row| trace_json(row, include_payload))
+        .filter_map(|row| {
+            let named = names_readable_project(&projects, row.project_id.as_deref());
+            // Asking for a hidden project finds what a missing one does.
+            if filtered && !named {
+                return None;
+            }
+            let mut trace = trace_json(row, include_payload);
+            if !named {
+                trace["projectId"] = Value::Null;
+            }
+            Some(trace)
+        })
         .collect();
     json_response(StatusCode::OK, Value::Array(traces))
 }

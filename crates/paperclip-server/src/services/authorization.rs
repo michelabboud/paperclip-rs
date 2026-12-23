@@ -1104,6 +1104,24 @@ pub async fn redact_issue_references(
     Ok(())
 }
 
+/// The projects of this company the caller may read, for lists that
+/// name the project of a task they show (D75).
+pub async fn readable_projects(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<BTreeSet<Uuid>, ApiError> {
+    let scope =
+        read_scope(actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    Ok(store.all_readable_project_ids(company_id, &scope).await?)
+}
+
+/// Whether a stored project ID is one of these projects.
+pub fn names_readable_project(projects: &BTreeSet<Uuid>, id: Option<&str>) -> bool {
+    id.and_then(|id| Uuid::parse_str(id).ok())
+        .is_some_and(|id| projects.contains(&id))
+}
+
 /// Who a new task is recorded as made by, from the same credentials
 /// (TS `createIssue`). An agent's person is responsible, not creator.
 pub fn issue_creator(actor: &Actor) -> IssueCreator {

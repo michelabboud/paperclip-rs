@@ -1790,7 +1790,12 @@ fn cost_breakdowns_group_range_and_money_pin() {
         assert_eq!(acme["modelCount"], json!(2));
 
         let by_project = store
-            .costs_by_project(company.id, None, None)
+            .costs_by_project(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                None,
+                None,
+            )
             .await
             .expect("by project");
         let proj_row = by_project
