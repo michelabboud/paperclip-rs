@@ -2395,3 +2395,59 @@ async fn closing_work_above_a_private_task_does_not_open_it() {
     let (_, body) = w.send("GET", &project, OWNER, None).await;
     assert_eq!(body["name"], "Plans");
 }
+
+/// An instance administrator's key for one company reads as a member, so
+/// closing a project with it is checked like anyone else's.
+#[tokio::test]
+async fn an_administrators_limited_key_gains_nothing_by_closing_a_project() {
+    const LIMITED: &str = "privacy-limited-key";
+    let w = World::new().await;
+    let admin = w.member("admin").await;
+    let hash = hash_agent_key(LIMITED);
+    let user = Uuid::parse_str(&admin).unwrap();
+    let company = Some(w.company);
+    let key = w
+        .store
+        .create_board_key(user, company, LIMITED, &hash, None, None, None);
+    key.await.unwrap();
+    let projects = format!("/api/companies/{}/projects", w.company);
+    let body = json!({ "name": "Plans" });
+    let (status, made) = w.send("POST", &projects, ADMIN, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let project = Uuid::parse_str(made["id"].as_str().unwrap()).unwrap();
+    let task = w.task("Mine", Some(project)).await;
+    w.run(
+        "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
+        task,
+    )
+    .await;
+    let task = format!("/api/issues/{task}");
+    let project = format!("/api/projects/{project}");
+    let close = async |key: &'static str| {
+        let body = json!({ "visibility": "private" });
+        w.send("PATCH", &project, key, Some(body)).await
+    };
+    // Rights that can be taken away do not count for the full key either.
+    for key in [LIMITED, ADMIN] {
+        let (status, body) = close(key).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{key} {body}");
+        let (status, _) = w.send("GET", &task, LIMITED, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{key}");
+    }
+
+    // Outside the company she closes it without taking a place in it.
+    w.exec(
+        "UPDATE company_memberships SET status = 'archived' WHERE principal_id = ?",
+        &[&admin],
+    )
+    .await;
+    let (status, body) = close(ADMIN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let members = w.store.project_access(
+        w.company,
+        Uuid::parse_str(made["id"].as_str().unwrap()).unwrap(),
+    );
+    assert!(members.await.unwrap().is_empty());
+    let (status, _) = w.send("GET", &project, ADMIN, None).await;
+    assert_eq!(status, StatusCode::OK);
+}

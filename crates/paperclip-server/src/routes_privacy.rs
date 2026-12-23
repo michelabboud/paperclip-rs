@@ -180,13 +180,31 @@ pub(crate) async fn change_project_privacy(
 ) -> Result<(), ApiError> {
     let (company_id, id) = (project.company_id, project.id);
     let by = issue_creator(actor);
+    let members = state.store.project_access(company_id, id).await?;
+    let owner = state.store.project_privacy(company_id, id).await?;
     state
         .store
         .set_project_privacy(company_id, id, private, &by)
         .await?;
     let updated = state.store.get_project(id).await?;
     if updated.visibility != project.visibility {
-        let details = json!({ "from": project.visibility, "to": updated.visibility });
+        // Closing leaves out people who are no longer in the company.
+        let left = state.store.project_access(company_id, id).await?;
+        for member in &members {
+            if !left.iter().any(|row| row.id == member.id) {
+                let details = json!({
+                    "subjectType": member.subject_type, "subjectId": member.subject_id,
+                });
+                let (action, on) = ("project.access_member_removed", ("project", id));
+                log_privacy_change(state, actor, company_id, action, on, &details).await?;
+            }
+        }
+        let mut details = json!({ "from": project.visibility, "to": updated.visibility });
+        let now = state.store.project_privacy(company_id, id).await?;
+        if now.privacy_owner_user_id != owner.privacy_owner_user_id {
+            details["previousPrivacyOwnerUserId"] = json!(owner.privacy_owner_user_id);
+            details["privacyOwnerUserId"] = json!(now.privacy_owner_user_id);
+        }
         let action = "project.visibility_changed";
         log_privacy_change(state, actor, company_id, action, ("project", id), &details).await?;
     }

@@ -196,7 +196,10 @@ does not grant its project.
   it no longer inherits from what is closed above it. A project is not
   closed (422, with a count) while it holds a private task that one of its
   members could not open. People who left the company stop being members
-  then, and whoever closes the project follows an owner who left. Whoever
+  then, and whoever closes the project follows an owner who left; both are
+  filed in the feed. A private task they left behind still counts when it
+  was shared with nobody, and then takes an instance administrator. Being an
+  instance administrator gives no place in a project. Whoever
   joins a private project later reads all of it, as in TS. Work cut loose
   this way stays apart: it is shared, and can be opened, on its own, and
   what its people opened below it stays open. Opening a task inside a
