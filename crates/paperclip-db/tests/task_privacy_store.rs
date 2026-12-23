@@ -1126,3 +1126,168 @@ fn a_task_can_start_private() {
         assert!(!w.reads(&user("bob"), local).await);
     });
 }
+
+#[test]
+fn opening_a_project_leaves_its_private_tasks_to_its_members() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let ann = IssueCreator {
+            user_id: Some("ann".to_owned()),
+            ..IssueCreator::default()
+        };
+        let project = w.project("open").await;
+        // Nobody in particular made these.
+        let top = w.issue(None, Some(project)).await;
+        let below = w.issue(Some(top), Some(project)).await;
+        let private = async |private: bool| {
+            let change = w
+                .store
+                .set_project_privacy(w.company, project, private, &ann);
+            change.await.expect("visibility");
+        };
+        let readers = async |expected: [(&str, bool); 3]| {
+            for (person, reads) in expected {
+                for id in [top, below] {
+                    assert_eq!(w.reads(&user(person), id).await, reads, "{person}");
+                }
+            }
+        };
+        let given = async || -> i64 {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM issue_access_grants \
+                 WHERE source = 'project' AND revoked_at IS NULL",
+            )
+            .fetch_one(w.store.pool())
+            .await
+            .expect("count")
+        };
+        private(true).await;
+        let add = |person: &'static str| {
+            w.store
+                .insert_project_access_member(w.company, project, "user", person)
+        };
+        add("cat").await.expect("member");
+        readers([("ann", true), ("bob", false), ("cat", true)]).await;
+
+        private(false).await;
+        readers([("ann", true), ("bob", false), ("cat", true)]).await;
+        // One each: the task on top brings the other along.
+        assert_eq!(given().await, 2);
+
+        // Leaving the project takes it back.
+        let members = w.store.project_access(w.company, project).await;
+        let members = members.expect("members");
+        let cat = members.iter().find(|row| row.subject_id == "cat");
+        let cat = Uuid::parse_str(&cat.expect("cat").id).expect("id");
+        let remove = || {
+            w.store
+                .remove_project_access_member(w.company, project, cat)
+        };
+        assert!(remove().await.expect("removed"));
+        assert!(!remove().await.expect("gone"));
+        readers([("ann", true), ("bob", false), ("cat", false)]).await;
+
+        // Private again, being a member is what counts.
+        private(true).await;
+        assert_eq!(given().await, 0);
+        readers([("ann", true), ("bob", false), ("cat", false)]).await;
+    });
+}
+
+#[test]
+fn a_change_of_privacy_locks_nobody_out() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        // An unnamed task in an open project, closed by Eve.
+        let project = w.project("open").await;
+        let task = w.issue(None, Some(project)).await;
+        let below = w.issue(Some(task), None).await;
+        w.set_private(task, true, "eve").await.expect("private");
+        for id in [task, below] {
+            assert!(w.reads(&user("eve"), id).await);
+            assert!(!w.reads(&user("bob"), id).await);
+        }
+
+        // Closing a task is no way into private work below it.
+        let above = w.issue(None, Some(project)).await;
+        let hidden = w.issue(Some(above), None).await;
+        w.run(
+            "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id, \
+             responsible_user_id = 'bob' WHERE id = ?",
+            &[&hidden.to_string()],
+        )
+        .await;
+        w.set_private(above, true, "eve").await.expect("private");
+        assert!(!w.reads(&user("eve"), hidden).await);
+        assert!(w.reads(&user("bob"), hidden).await);
+
+        // Whoever read a task through the one above keeps it when that
+        // one is opened, and nobody else gets it.
+        let top = w.private("ann").await;
+        w.grant(top, "user", "cat").await;
+        let child = w.issue(Some(top), None).await;
+        let deep = w.issue(Some(child), None).await;
+        w.set_private(top, false, "ann").await.expect("open");
+        assert!(w.reads(&user("bob"), top).await);
+        for (person, reads) in [("ann", true), ("cat", true), ("bob", false)] {
+            for id in [child, deep] {
+                assert_eq!(w.reads(&user(person), id).await, reads, "{person}");
+            }
+        }
+    });
+}
+
+#[test]
+fn an_agent_of_the_local_operator_makes_private_tasks() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let by = IssueCreator {
+            agent_id: Some(w.agent),
+            responsible_user_id: Some("local-board".to_owned()),
+            private: true,
+            ..IssueCreator::default()
+        };
+        let made = w.issue_by(None, &by).await;
+        let issue = w.store.get_issue(made).await.expect("issue");
+        assert!(issue.project_id.is_some());
+        assert!(!w.reads(&user("bob"), made).await);
+        let privacy = w.store.issue_privacy(w.company, made).await;
+        assert_eq!(privacy.expect("privacy").responsible_user_id, None);
+    });
+}
+
+#[test]
+fn an_open_task_takes_no_grants() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        let open = w.issue(None, None).await;
+        let by = IssueCreator::default();
+        let refused = w
+            .store
+            .grant_issue_access(w.company, open, ("user", "bob"), &by)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("do not require"), "{refused}");
+        // An agent's own setting for who may find it is shown.
+        let mine = w.private("ann").await;
+        w.run(
+            "UPDATE agents SET permissions = \
+             '{\"authorizationPolicy\":{\"agentVisibility\":{\"mode\":\"private\"}}}' \
+             WHERE id = ?",
+            &[&w.agent.to_string()],
+        )
+        .await;
+        let agent = w.agent.to_string();
+        for (subject, shown) in [
+            (("agent", agent.as_str()), Some("private")),
+            (("user", "bob"), None),
+        ] {
+            let granted = w
+                .store
+                .grant_issue_access(w.company, mine, subject, &by)
+                .await;
+            let (grant, _) = granted.expect("grant");
+            assert_eq!(grant.subject.agent_visibility.as_deref(), shown);
+        }
+    });
+}

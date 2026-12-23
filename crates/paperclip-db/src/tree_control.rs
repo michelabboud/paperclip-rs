@@ -2591,13 +2591,15 @@ impl Store {
                 .map(|issue| issue.id)
                 .collect()
         };
-        let mut required = candidates.clone();
-        required.extend(members.iter().map(|member| member.issue_id));
-        required.insert(root_id);
-        let mut referenced = required.clone();
+        // Lifting a hold changes no task, so reading the root is enough,
+        // as in TS. What else it held stays unnamed (D76).
+        let mut referenced = BTreeSet::from([root_id]);
+        referenced.extend(members.iter().map(|member| member.issue_id));
         referenced.extend(members.iter().filter_map(|member| member.parent_issue_id));
         let readable = readable_tree_issues_on(&mut tx, company_id, actor, &referenced).await?;
-        require_readable_scope(&required, &readable, root_id)?;
+        require_readable_scope(&BTreeSet::new(), &readable, root_id)?;
+        let member_count = members.len();
+        members.retain(|member| readable.contains(&member.issue_id));
         for member in &mut members {
             member.parent_issue_id = member.parent_issue_id.filter(|id| readable.contains(id));
         }
@@ -2616,9 +2618,11 @@ impl Store {
         )
         .await?;
         audit(&mut tx, company_id, root_id, "user", user_id, "issue.tree_hold_released", &json!({
-            "holdId": hold_id, "mode": hold.mode, "reason": options.reason, "memberCount": members.len(),
+            "holdId": hold_id, "mode": hold.mode, "reason": options.reason, "memberCount": member_count,
         }), &stamp).await?;
         if hold.mode == TreeMode::Pause {
+            // Work owed is resumed for every task; waking an agent anew
+            // takes a reader of its task.
             let explicit = if options.wake_agents() {
                 members.iter().map(|member| member.issue_id).collect()
             } else {

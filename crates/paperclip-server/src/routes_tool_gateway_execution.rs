@@ -288,6 +288,33 @@ fn session_auth_error(reason_code: &str, details: Value) -> GatewayHttpError {
     )
 }
 
+/// A session works on its task only while the person who opened it, if
+/// any, and its run may both read the task (D81, D82).
+async fn session_may_use_work(
+    state: &AppState,
+    row: &ToolGatewaySessionRow,
+) -> GatewayResult<bool> {
+    let Some(issue_id) = row.issue_id else {
+        return Ok(true);
+    };
+    if let Some(opener) = row.created_by_user_id.as_deref() {
+        let opener = Some(opener);
+        let allowed = state
+            .store
+            .person_may_use_work(row.company_id, opener, Some(issue_id), None)
+            .await
+            .map_err(GatewayHttpError::from)?;
+        if !allowed {
+            return Ok(false);
+        }
+    }
+    state
+        .store
+        .run_may_use_work(row.run_id, issue_id)
+        .await
+        .map_err(GatewayHttpError::from)
+}
+
 /// TS `getActiveSession` (pcgt path).
 pub(crate) async fn get_active_session(
     state: &AppState,
@@ -370,6 +397,18 @@ pub(crate) async fn get_active_session(
             "session_run_inactive",
             json!({ "runStatus": run_status }),
         ));
+    }
+    if !session_may_use_work(state, &row).await? {
+        let _ = session_audit(
+            state,
+            &row,
+            "tool_gateway.session_rejected",
+            "denied",
+            Some("session_access_lost"),
+            json!({ "decision": "deny", "reasonCode": "session_access_lost" }),
+        )
+        .await;
+        return Err(session_auth_error("session_access_lost", json!({})));
     }
     state
         .store
@@ -4762,6 +4801,46 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body["reasonCode"], "run_agent_mismatch");
+    }
+
+    /// A session ends for the task once its run or its opener may no
+    /// longer read it.
+    #[tokio::test]
+    async fn a_session_ends_with_access_to_its_task() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "GWSESS4").await;
+        let agent = seed_agent(&state, cid).await;
+        let (issue, _) = seed_issue(&state, cid, agent, "GWSESS4").await;
+        let snapshot = json!({ "issueId": issue.to_string() });
+        let run = seed_run(&state, cid, agent, "running", snapshot).await;
+        let created = create_session_ok(router.clone(), cid, agent, run).await;
+        let token = created["token"].as_str().expect("token").to_owned();
+        const PRIVATE: &str = "UPDATE issues SET visibility = 'private', \
+             privacy_root_issue_id = id WHERE id = ?";
+        const TAKEN: &str = "UPDATE issues SET assignee_agent_id = NULL WHERE id = ?";
+        const GIVEN: &str = "UPDATE issues SET assignee_agent_id = \
+             (SELECT agent_id FROM tool_gateway_sessions WHERE issue_id = issues.id) WHERE id = ?";
+        const OPENED: &str = "UPDATE tool_gateway_sessions \
+             SET created_by_user_id = 'someone' WHERE issue_id = ?";
+        for (change, expected) in [
+            (PRIVATE, StatusCode::OK),
+            (TAKEN, StatusCode::UNAUTHORIZED),
+            (GIVEN, StatusCode::OK),
+            (OPENED, StatusCode::UNAUTHORIZED),
+        ] {
+            sqlx::query(change)
+                .bind(issue.to_string())
+                .execute(state.store.pool())
+                .await
+                .expect(change);
+            let uri = "/api/tool-gateway/tools";
+            let asked = request(Method::GET, uri, None, false, Some(&token));
+            let (status, body) = send(router.clone(), asked).await;
+            assert_eq!(status, expected, "{change} {body}");
+            if expected == StatusCode::UNAUTHORIZED {
+                assert_eq!(body["reasonCode"], "session_access_lost", "{body}");
+            }
+        }
     }
 
     #[tokio::test]

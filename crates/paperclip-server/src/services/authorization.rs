@@ -1229,7 +1229,10 @@ pub fn issue_creator(actor: &Actor) -> IssueCreator {
             user_id: None,
             agent_id: Some(*agent_id),
             run_id: *run_id,
-            responsible_user_id: crate::routes_issues::d1_person(responsible_user_id),
+            // Nobody for whoever owns the task, but an agent of the local
+            // operator puts private work in that operator's project.
+            responsible_user_id: crate::routes_issues::d1_person(responsible_user_id)
+                .or_else(|| Some(responsible_user_id.clone()).filter(|id| id == "local-board")),
             private: false,
         },
         Actor::None => IssueCreator::default(),
@@ -2590,12 +2593,13 @@ mod tests {
             let actor = Actor::Agent {
                 agent_id,
                 company_id: company,
-                responsible_user_id: label,
+                responsible_user_id: label.clone(),
                 run_id: Some(run),
                 relayed_human_user_id: None,
             };
             let creator = issue_creator(&actor);
-            assert_eq!(creator.responsible_user_id, on_behalf_of);
+            let local = Some("local-board".to_owned()).filter(|_| label == "local-board");
+            assert_eq!(creator.responsible_user_id, on_behalf_of.clone().or(local));
             assert_eq!(creator.user_id, None);
             assert_eq!(
                 (creator.agent_id, creator.run_id),

@@ -766,6 +766,15 @@ async fn patch_issue(
     if user_value.is_some() && !user_present {
         assignee_agent_id = Some(None);
     }
+    // Being assigned a private task gives lasting access to it, so a
+    // person who hands it over must manage its access (D86).
+    let reassigned = assignee_agent_id.is_some_and(|id| id != issue.assignee_agent_id)
+        || assignee_user_id
+            .as_ref()
+            .is_some_and(|id| *id != issue.assignee_user_id);
+    if reassigned && issue.visibility != "open" && matches!(actor, Actor::Board { .. }) {
+        crate::routes_privacy::require_issue_privacy_manager(&state, &actor, &issue).await?;
+    }
     let has_other_fields = body.title.is_some()
         || body.description.is_some()
         || priority.is_some()

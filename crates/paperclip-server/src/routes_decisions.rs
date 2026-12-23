@@ -1671,6 +1671,23 @@ async fn decider_can_assign(
     )
 }
 
+/// Assigning a private task gives access to it, which takes someone who
+/// manages that (D86). The store reports a task that is missing.
+async fn decider_may_hand_over(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    issue_id: Uuid,
+) -> Result<bool, ApiError> {
+    let issue = match state.store.get_issue(issue_id).await {
+        Ok(issue) if issue.company_id == company_id => issue,
+        Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => return Ok(true),
+        Err(err) => return Err(err.into()),
+    };
+    Ok(issue.visibility == "open"
+        || crate::routes_privacy::manages_issue_privacy(state, actor, &issue).await?)
+}
+
 /// Execute the chosen option's effects sequentially in index
 /// order (contract S3.1/S3.3): signed-spec verification already
 /// gated decide; every referenced issue is existence-checked
@@ -1822,8 +1839,10 @@ async fn execute_decision_effects(
                 // `tasks:assign` (upstream `decisions.ts:464`);
                 // shape drift still records the deferred row
                 // first (checked above via `valid_shape`).
-                let decider_ok =
-                    valid_shape && decider_can_assign(state, decider_actor, company_id).await?;
+                let decider_ok = valid_shape
+                    && decider_can_assign(state, decider_actor, company_id).await?
+                    && decider_may_hand_over(state, decider_actor, company_id, target_issue_id)
+                        .await?;
                 if valid_shape && decider_ok {
                     state
                         .store

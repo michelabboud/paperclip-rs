@@ -2972,10 +2972,16 @@ async fn archive_member(
     if reassignment_agent.is_some() || reassignment_user.is_some() {
         let issues = state.store.list_issues(company_id, None, None).await?;
         for issue in issues {
-            if issue.assignee_user_id.as_deref() != Some(principal_id.as_str()) {
+            // Finished work stays with whoever did it, as in TS.
+            if issue.assignee_user_id.as_deref() != Some(principal_id.as_str())
+                || issue.status.is_terminal()
+            {
                 continue;
             }
-            let mut upd = paperclip_db::IssueUpdate::default();
+            let mut upd = paperclip_db::IssueUpdate {
+                by: crate::services::authorization::issue_creator(&actor),
+                ..Default::default()
+            };
             if let Some(agent) = reassignment_agent {
                 upd.assignee_agent_id = Some(Some(agent));
                 upd.assignee_user_id = Some(None);

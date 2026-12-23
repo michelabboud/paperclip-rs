@@ -1858,7 +1858,6 @@ async fn private_current_member_refuses_preview_and_mutation_without_side_effect
     for (suffix, body) in [
         ("tree-control/preview".to_owned(), json!({"mode": "pause"})),
         ("tree-holds".to_owned(), json!({"mode": "cancel"})),
-        (format!("tree-holds/{existing_id}/release"), json!({})),
     ] {
         let (status, error) = f
             .send(
@@ -1899,10 +1898,24 @@ async fn private_current_member_refuses_preview_and_mutation_without_side_effect
     .await
     .unwrap();
     assert_eq!(audits, 0);
+    release_without(&f, root, existing_id, hidden).await;
+}
+
+/// Whoever may read the root lifts the hold, and hears nothing of what
+/// else it held.
+async fn release_without(f: &Fixture, root: Uuid, hold: &str, hidden: Uuid) {
+    let path = format!("/api/issues/{root}/tree-holds/{hold}/release");
+    let (status, released) = f
+        .send("POST", &path, Some(BOARD_KEY), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert!(!released.to_string().contains(&hidden.to_string()));
+    let pause = f.store.active_issue_tree_pause(f.company, root).await;
+    assert!(pause.unwrap().is_none());
 }
 
 #[tokio::test]
-async fn private_moved_out_snapshot_member_is_filtered_and_blocks_release_and_resume() {
+async fn private_moved_out_snapshot_member_is_filtered_and_blocks_resume() {
     let f = Fixture::new(false).await;
     non_admin_board(&f).await;
     let root = f.issue(None, IssueStatus::Todo, true).await;
@@ -1925,7 +1938,6 @@ async fn private_moved_out_snapshot_member_is_filtered_and_blocks_release_and_re
         assert_eq!(members[0]["issueId"], json!(root));
     }
     for (path, body) in [
-        (format!("{base}/{existing_id}/release"), json!({})),
         (base, json!({"mode": "resume"})),
         (
             format!("/api/issues/{root}/tree-control/preview"),
@@ -1942,6 +1954,7 @@ async fn private_moved_out_snapshot_member_is_filtered_and_blocks_release_and_re
             .unwrap()
             .is_some()
     );
+    release_without(&f, root, existing_id, hidden).await;
 }
 
 #[tokio::test]

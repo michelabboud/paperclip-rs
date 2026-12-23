@@ -2073,6 +2073,7 @@ async fn a_private_task_is_shared_and_taken_back() {
     assert_eq!(held["leavesPersonalProject"], true);
 
     // Another task's path does not reach the grant; its own does, once.
+    assert_eq!(grant["agentVisibility"], Value::Null);
     let grant = grant["id"].as_str().unwrap();
     for (path, expected) in [
         (&one, StatusCode::NOT_FOUND),
@@ -2246,4 +2247,92 @@ async fn a_gateway_token_ends_with_its_makers_access() {
     )
     .await;
     assert!(!may(Some(&owner), task, None).await);
+}
+
+/// Opening a project locks nobody out of the tasks that stay private.
+#[tokio::test]
+async fn an_opened_project_keeps_its_tasks_with_its_members() {
+    let w = World::new().await;
+    let stranger = w.member(STRANGER).await;
+    let projects = format!("/api/companies/{}/projects", w.company);
+    let body = json!({ "name": "Plans", "visibility": "private" });
+    let (status, made) = w.send("POST", &projects, OWNER, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let one = format!("/api/projects/{}", made["id"].as_str().unwrap());
+    let add = json!({ "subjectType": "user", "subjectId": stranger });
+    let members = format!("{one}/access-members");
+    let (status, member) = w.send("POST", &members, OWNER, Some(add)).await;
+    assert_eq!(status, StatusCode::CREATED, "{member}");
+    // A task without a creator or anyone else named on it.
+    let project = Uuid::parse_str(made["id"].as_str().unwrap()).unwrap();
+    let task = w.task("Unnamed", Some(project)).await;
+    w.run(
+        "UPDATE issues SET created_by_user_id = NULL, responsible_user_id = NULL WHERE id = ?",
+        task,
+    )
+    .await;
+    let task = format!("/api/issues/{task}");
+    let may_read = async |expected: [(&'static str, StatusCode); 3]| {
+        for (key, expected) in expected {
+            let (status, body) = w.send("GET", &task, key, None).await;
+            assert_eq!(status, expected, "{key} {body}");
+        }
+    };
+    let (yes, no) = (StatusCode::OK, StatusCode::NOT_FOUND);
+    may_read([(OWNER, yes), (STRANGER, yes), (VIEWER, no)]).await;
+    let open = Some(json!({ "visibility": "open" }));
+    let (status, body) = w.send("PATCH", &one, OWNER, open).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    may_read([(OWNER, yes), (STRANGER, yes), (VIEWER, no)]).await;
+    let member = format!("{members}/{}", member["id"].as_str().unwrap());
+    let (status, body) = w.send("DELETE", &member, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    may_read([(OWNER, yes), (STRANGER, no), (VIEWER, no)]).await;
+}
+
+/// Being assigned a private task gives lasting access to it, so handing
+/// it over is for whoever manages that access.
+#[tokio::test]
+async fn a_private_task_is_handed_over_by_its_managers_only() {
+    let w = World::new().await;
+    let (stranger, viewer) = (w.member(STRANGER).await, w.member(VIEWER).await);
+    let secret = w.private_task().await;
+    let one = format!("/api/issues/{secret}");
+    let assign = async |key: &'static str, to: &str| {
+        let body = json!({ "assigneeUserId": to });
+        w.send("PATCH", &one, key, Some(body)).await
+    };
+    let grants = format!("{one}/access-grants");
+    let share = json!({ "subjectType": "user", "subjectId": stranger });
+    let (status, body) = w.send("POST", &grants, OWNER, Some(share)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // A reader may work on it, but not take it or pass it on.
+    let title = Some(json!({ "title": "Better" }));
+    let (status, body) = w.send("PATCH", &one, STRANGER, title).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for to in [&stranger, &viewer] {
+        let (status, body) = assign(STRANGER, to).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, body) = assign(OWNER, &viewer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Naming the same person again changes nothing.
+    let (status, body) = assign(STRANGER, &viewer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = assign(OWNER, &w.owner.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The former assignee keeps the task.
+    let (status, _) = w.send("GET", &one, VIEWER, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // An administrator of the company manages what they may open.
+    let (status, _) = w.send("GET", &grants, STRANGER, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let promote = "UPDATE company_memberships SET membership_role = 'admin' WHERE principal_id = ?";
+    w.exec(promote, &[&stranger]).await;
+    let (status, body) = w.send("GET", &grants, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let other = format!("/api/issues/{}/access-grants", w.private_task().await);
+    let (status, _) = w.send("GET", &other, STRANGER, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

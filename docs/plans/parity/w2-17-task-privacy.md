@@ -174,6 +174,9 @@ does not grant its project.
   has no user record, gets such a project too (TS has a real user there).
   Assigning a private task gives lasting access until it is revoked.
   Members of a private project are listed, added and removed as in TS.
+  Assignment grants are not filed as entries of their own; the assignment
+  is. A task cannot be moved to another project or parent yet (PATCH
+  ignores both fields), so "move this task out" is advice for later.
 - D85 Different from TS: the access list of a task does not name a task
   above it that the reader may not open, only that access is inherited.
   Grants, members and changes of visibility are filed in the feed under
@@ -182,6 +185,19 @@ does not grant its project.
   while the person who made it may open the work the gateway is bound to.
   TS's break-glass reading by administrators is not needed: here they may
   open ordinary private work, though not other people's personal chats.
+- D86 Different from TS: a change of privacy or assignee locks nobody out
+  and lets nobody in by accident. Opening a project gives its members the
+  private tasks in it (source `project`), which leaving the project, or
+  making it private again, takes back. Opening one task hands its readers
+  the private tasks directly below it. Whoever closes a task keeps it,
+  unless something below it was already hidden from them. In TS such tasks
+  can end up with no reader but an administrator. A person may give a
+  private task to someone else only if they manage its access, also through
+  a decision, since being assigned gives lasting access; TS lets any reader
+  do it. An agent may still hand its task over. A tool session, and a run's
+  gateway token, stop working on a task its run or its opener may no longer
+  read. Members who leave the company hand over their open tasks only, as
+  in TS.
 - D83 A wakeup key sent by a caller is kept apart from the keys the server
   makes itself and from other callers' keys. A key replays the run it
   made, and TS shares one set of keys per company, so a guessed key
@@ -192,10 +208,11 @@ does not grant its project.
   so no route may skip it for them. Whoever ports the other personal task
   kinds (responsibility dashboard and bar, status update, automation
   conversation) must store `conversation_user_id`, since that is what makes a
-  chat personal. Releasing a hold needs read access to every task in it,
-  which is stricter than TS (root only). Chats have no parent today; if they
-  can ever be filed under other work, someone must still be able to release
-  the hold after the chat's person has left.
+  chat personal. Releasing a hold needs read access to its root, as in TS,
+  so that someone can always lift it; the answer leaves out the members its
+  reader may not open, and only readable ones are woken anew. Starting a hold,
+  or a resume, changes tasks and needs read access to all of them, which is
+  stricter than TS.
 - D67 The rule lives once, in `crates/paperclip-db/src/
   resource_visibility.rs`, as a SQL condition with bound values. It is
   used by single reads, batches and lists, always before `LIMIT` and

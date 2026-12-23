@@ -4060,6 +4060,7 @@ impl Store {
         let owner = owner.filter(|id| identity_stampable(id)).cloned();
         let id = new_id();
         let stamp = fmt_time(now());
+        let mut tx = self.begin_tree_write(company_id).await?;
         sqlx::query(
             "INSERT INTO projects (id, company_id, goal_id, name, lead_agent_id, privacy_owner_user_id, \
              visibility, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -4073,7 +4074,7 @@ impl Store {
         .bind(if by.private { "private" } else { "open" })
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             constraint_conflict(
@@ -4082,8 +4083,9 @@ impl Store {
             )
         })?;
         if by.private {
-            self.set_project_privacy(company_id, id, true, by).await?;
+            issue_privacy::set_project_privacy_on(&mut tx, company_id, id, true, by).await?;
         }
+        tx.commit().await?;
         self.get_project(id).await
     }
 
@@ -14646,6 +14648,13 @@ impl Store {
     ) -> StoreResult<bool> {
         let person = run.responsible_user_id.as_deref();
         Self::agent_may_work_for_on(conn, run.company_id, run.agent_id, person, issue_id).await
+    }
+
+    /// Whether a run may still work on this task (D82).
+    pub async fn run_may_use_work(&self, run_id: Uuid, issue_id: Uuid) -> StoreResult<bool> {
+        let run = self.get_run(run_id).await?;
+        let mut conn = self.pool.acquire().await?;
+        Self::run_may_read_on(&mut conn, &run, issue_id).await
     }
 
     /// Whether a run of this agent's, started by `person`, could work on

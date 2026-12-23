@@ -83,14 +83,13 @@ async fn administers(state: &AppState, actor: &Actor, company_id: Uuid) -> Resul
 }
 
 /// People only, on this exact task (D69).
-pub(crate) async fn require_issue_privacy_manager(
+pub(crate) async fn manages_issue_privacy(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
-) -> Result<(), ApiError> {
-    let denied = || ApiError::forbidden(ISSUE_DENIED);
+) -> Result<bool, ApiError> {
     if !matches!(actor, Actor::Board { .. }) {
-        return Err(denied());
+        return Ok(false);
     }
     let user = Some(board_user_id(actor));
     let privacy = state
@@ -103,10 +102,18 @@ pub(crate) async fn require_issue_privacy_manager(
         privacy.assignee_user_id,
     ]
     .contains(&user);
-    if own || administers(state, actor, issue.company_id).await? {
+    Ok(own || administers(state, actor, issue.company_id).await?)
+}
+
+pub(crate) async fn require_issue_privacy_manager(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+) -> Result<(), ApiError> {
+    if manages_issue_privacy(state, actor, issue).await? {
         return Ok(());
     }
-    Err(denied())
+    Err(ApiError::forbidden(ISSUE_DENIED))
 }
 
 pub(crate) async fn require_project_privacy_manager(

@@ -2318,6 +2318,20 @@ async fn session_from_bearer(
             )
             .await);
         }
+        // The run works only on tasks it may still read (D82).
+        for issue in [gateway.issue_id, run.issue_id].into_iter().flatten() {
+            if !state.store.run_may_use_work(run_uuid, issue).await? {
+                return Err(session_fail(
+                    state,
+                    locator_kind,
+                    locator_value,
+                    token,
+                    "gateway_token_run_context_invalid",
+                    meta,
+                )
+                .await);
+            }
+        }
         // TS resolveRunContext traversal (issue/project from the
         // run's task context) is deferred; gateway scope stands.
         agent_id = Some(run.agent_id);
@@ -2348,8 +2362,7 @@ async fn session_from_bearer(
     }
 
     // A client's token works only while whoever made it may open the work
-    // the gateway is bound to (D81). A run's own access is checked with
-    // the run (D82).
+    // the gateway is bound to (D81). A run's is checked above.
     if token_row.subject_type != "heartbeat_run" {
         let maker = token_row.created_by_user_id.as_deref();
         let maker = maker.or(token_row.responsible_user_id.as_deref());
@@ -4587,6 +4600,73 @@ mod tests {
             "gateway_token_invalid",
         )
         .await;
+
+        // Bound to a task, it works while its maker or its run may read
+        // that task.
+        let bound = seed_gateway_row(&state, cid, profile_id, "Bound Gateway", None).await;
+        let bound_uri = format!("/mcp/gateways/{}", bound.gateway_public_id);
+        let actions = json!(GATEWAY_TOKEN_ACTIONS);
+        let (_, token) = seed_bearer_token(&state, cid, bound.id, actions, false, None).await;
+        let agent = seed_agent(&state, cid).await;
+        let new = paperclip_db::NewIssue {
+            project_id: None,
+            goal_id: None,
+            parent_id: None,
+            title: "Bound".to_owned(),
+            description: None,
+            priority: paperclip_domain::IssuePriority::Medium,
+            assignee_agent_id: None,
+            assignee_user_id: None,
+            blocked_by_issue_ids: vec![],
+        };
+        let issue = state.store.create_issue(cid, new).await.expect("issue").id;
+        let exec = async |sql: &'static str, binds: &[&Uuid]| {
+            let mut query = sqlx::query(sql);
+            for id in binds {
+                query = query.bind(id.to_string());
+            }
+            query.execute(state.store.pool()).await.expect(sql);
+        };
+        exec(
+            "UPDATE tool_mcp_gateways SET issue_id = ? WHERE id = ?",
+            &[&issue, &bound.id],
+        )
+        .await;
+        let works = async || {
+            let body = Some(rpc("resources/list", None));
+            let asked = bearer_request(Method::POST, &bound_uri, body, Some(&token));
+            let (status, body) = send(router.clone(), asked).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        };
+        works().await;
+        exec(
+            "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
+            &[&issue],
+        )
+        .await;
+        expect_reason(router.clone(), &bound_uri, &token, "gateway_token_invalid").await;
+        let run = Uuid::now_v7();
+        exec(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, status, \
+             created_at, updated_at) \
+             VALUES (?, ?, ?, 'company', 'running', '2026-01-01', '2026-01-01')",
+            &[&run, &cid, &agent],
+        )
+        .await;
+        exec(
+            "UPDATE tool_mcp_gateway_tokens SET subject_type = 'heartbeat_run', subject_id = ? \
+             WHERE gateway_id = ?",
+            &[&run, &bound.id],
+        )
+        .await;
+        let reason = "gateway_token_run_context_invalid";
+        expect_reason(router.clone(), &bound_uri, &token, reason).await;
+        exec(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&agent, &issue],
+        )
+        .await;
+        works().await;
 
         // Empty allowedActions fails open to all six (TS quirk).
         let (_, open_token) =

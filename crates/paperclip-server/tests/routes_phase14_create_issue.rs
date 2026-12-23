@@ -1169,7 +1169,7 @@ async fn decider_tasks_assign_guard_create_and_assign() {
     );
 
     // `assign_issue` decided by the operator executes.
-    let (status, created) = create_decision_http(&router, &seed, assign_effect).await;
+    let (status, created) = create_decision_http(&router, &seed, assign_effect.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let decision_id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
     let (status, decided) = decide_with_token(&router, decision_id, &operator_token).await;
@@ -1187,4 +1187,45 @@ async fn decider_tasks_assign_guard_create_and_assign() {
             .assignee_agent_id,
         Some(seed.agent_a)
     );
+
+    // On a private task that takes a manager of its access (D86).
+    let operator: String = sqlx::query_scalar("SELECT id FROM \"user\" WHERE email = ?")
+        .bind("operator@example.com")
+        .fetch_one(store.pool())
+        .await
+        .expect("operator");
+    sqlx::query(
+        "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
+    )
+    .bind(target.to_string())
+    .execute(store.pool())
+    .await
+    .expect("private");
+    sqlx::query(
+        "INSERT INTO issue_access_grants (id, issue_id, subject_type, subject_id, source, \
+         created_at) VALUES (?, ?, 'user', ?, 'explicit', ?)",
+    )
+    .bind(paperclip_domain::new_id().to_string())
+    .bind(target.to_string())
+    .bind(&operator)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("grant");
+    for (manages, outcome) in [(false, "failed"), (true, "executed")] {
+        if manages {
+            sqlx::query("UPDATE issues SET responsible_user_id = ? WHERE id = ?")
+                .bind(&operator)
+                .bind(target.to_string())
+                .execute(store.pool())
+                .await
+                .expect("responsible");
+        }
+        let (status, created) = create_decision_http(&router, &seed, assign_effect.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let decision_id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
+        let (status, decided) = decide_with_token(&router, decision_id, &operator_token).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert_eq!(decided["executions"][0]["status"], outcome, "{decided}");
+    }
 }
