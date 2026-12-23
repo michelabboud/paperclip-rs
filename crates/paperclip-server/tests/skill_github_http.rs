@@ -253,7 +253,7 @@ async fn redirect_does_not_send_a_request_to_the_target() {
     let reader = HttpGitHubRead::new(base, Some("fake-token".to_string()));
     assert!(matches!(
         reader.api_path("/repos/o/r", &cancel()).await,
-        Err(ScanError::Unprocessable(_))
+        Err(ScanError::Http { status: 302, .. })
     ));
     assert_eq!(initial_requests.lock().unwrap().len(), 1);
     assert!(target_requests.lock().unwrap().is_empty());
@@ -297,20 +297,20 @@ async fn status_mapping_verbatim_messages() {
     // 404 -> NotFound
     let err = error_for(404, vec![], "/repos/o/r").await;
     assert!(
-        matches!(&err, ScanError::NotFound(m) if m == "Repository, branch, or file is unavailable. Check the URL and GitHub repository access.")
+        matches!(&err, ScanError::Http { status: 404, message, .. } if message == "Repository, branch, or file is unavailable. Check the URL and GitHub repository access.")
     );
     // 401/403 not limited -> denied
     for status in [401, 403] {
         let err = error_for(status, vec![], "/repos/o/r").await;
         assert!(
-            matches!(&err, ScanError::Unprocessable(m) if m == "GitHub denied repository access. Reconnect GitHub or choose an authorized connection."),
+            matches!(&err, ScanError::Http { status: got, message, .. } if *got == status && message == "GitHub denied repository access. Reconnect GitHub or choose an authorized connection."),
             "status {status}: {err:?}"
         );
     }
     // 422 on the commits path -> ref-unavailable (curly apostrophe)
     let err = error_for(422, vec![], "/repos/o/r/commits/main").await;
     assert!(
-        matches!(&err, ScanError::Unprocessable(m) if m == "The tracked GitHub branch or revision is unavailable. Use the repository’s default branch or update its configured ref."),
+        matches!(&err, ScanError::Http { status: 422, code, message, .. } if code == "skill_source_ref_unavailable" && message == "The tracked GitHub branch or revision is unavailable. Use the repository’s default branch or update its configured ref."),
         "{err:?}"
     );
     // 422 elsewhere, 500, 302 -> generic
@@ -329,7 +329,7 @@ async fn status_mapping_verbatim_messages() {
         };
         let err = error_for(status, headers, path).await;
         assert!(
-            matches!(&err, ScanError::Unprocessable(m) if m == "GitHub could not complete the read. Try again."),
+            matches!(&err, ScanError::Http { status: got, message, .. } if *got == status && message == "GitHub could not complete the read. Try again."),
             "status {status}: {err:?}"
         );
     }
@@ -338,15 +338,16 @@ async fn status_mapping_verbatim_messages() {
 async fn limited_for(headers: Vec<(String, String)>) -> (String, u64) {
     let err = error_for(429, headers, "/repos/o/r").await;
     match err {
-        ScanError::TooManyRequests {
-            msg,
+        ScanError::Http {
+            status: 429,
             code,
-            retry_after_seconds,
-        } => (msg, {
+            message,
+            retry_after_ms: Some(retry),
+        } => (message, {
             assert_eq!(code, "skill_source_github_rate_limited");
-            retry_after_seconds
+            u64::try_from(retry).unwrap().div_ceil(1000)
         }),
-        other => panic!("expected TooManyRequests, got {other:?}"),
+        other => panic!("expected a rate limit, got {other:?}"),
     }
 }
 
@@ -391,18 +392,15 @@ async fn rate_limited_retry_parsing() {
     .await;
     let reader = HttpGitHubRead::new(base, None);
     match reader.api_path("/repos/o/r", &cancel()).await {
-        Err(ScanError::TooManyRequests {
+        Err(ScanError::Http {
             code,
-            retry_after_seconds,
+            retry_after_ms: Some(retry),
             ..
         }) => {
             assert_eq!(code, "skill_source_github_rate_limited");
-            assert!(
-                (170..=185).contains(&retry_after_seconds),
-                "{retry_after_seconds}"
-            );
+            assert!((170_000..=185_000).contains(&retry), "{retry}");
         }
-        other => panic!("expected TooManyRequests, got {other:?}"),
+        other => panic!("expected a rate limit, got {other:?}"),
     }
 }
 

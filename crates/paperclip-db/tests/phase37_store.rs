@@ -655,6 +655,19 @@ fn versions_widening_round_trip_and_scoping() {
         // back (packageFileMap parsed from JSON text).
         let repository_snapshot_id = Uuid::new_v4();
         let package_snapshot_id = Uuid::new_v4();
+        for id in [repository_snapshot_id, package_snapshot_id] {
+            sqlx::query(
+                "INSERT INTO company_skill_repository_snapshots \
+                 (id, company_id, content_hash, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .bind(id.to_string())
+            .bind(STAMP)
+            .execute(store.pool())
+            .await
+            .expect("snapshot");
+        }
         let stamped_row = store
             .set_skill_version_package(
                 company_id,

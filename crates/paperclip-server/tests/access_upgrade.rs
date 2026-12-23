@@ -200,9 +200,10 @@ async fn migration_0058_keeps_legacy_administrator_keys_working() {
         .ensure_membership(archived_company, "user", &admin_principal, Some("viewer"))
         .await
         .unwrap();
-    let archived_id = archived["id"].as_str().unwrap().parse().unwrap();
-    store
-        .archive_member_tx(archived_company, archived_id)
+    // Written directly: today's archive call needs later tables.
+    sqlx::query("UPDATE company_memberships SET status = 'archived' WHERE id = ?")
+        .bind(archived["id"].as_str().unwrap())
+        .execute(store.pool())
         .await
         .unwrap();
     let archived_before = store

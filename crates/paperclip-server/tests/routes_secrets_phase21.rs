@@ -36,6 +36,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+/// The person the proposing agent works for: an active member.
+const PERSON: &str = "5b0c6f0e-6a5d-4d0e-9d58-0d6a3f1c2b7a";
 const MASTER: &str = "01234567890123456789012345678901";
 const RUN_SECRET: &str = "phase21-y2-run-secret-0123456789ab";
 const STAMP: &str = "2026-06-01T12:00:00.000Z";
@@ -57,6 +59,20 @@ async fn setup() -> (Router, Store, Seed) {
         .create_company("Alpha", "PXA")
         .await
         .expect("company a");
+    sqlx::query(
+        "INSERT INTO \"user\" (id, name, email, created_at, updated_at) \
+         VALUES (?, 'Person', 'person@example.test', ?, ?)",
+    )
+    .bind(PERSON)
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .expect("person");
+    store
+        .ensure_membership(company_a.id, "user", PERSON, Some("member"))
+        .await
+        .expect("membership");
     let agent_a = make_agent(&store, company_a.id, "Proposer").await;
     store
         .insert_agent_key(
@@ -64,7 +80,7 @@ async fn setup() -> (Router, Store, Seed) {
             company_a.id,
             "t",
             &hash_agent_key("key-a"),
-            "user-1",
+            PERSON,
         )
         .await
         .expect("key a");
@@ -108,7 +124,7 @@ async fn make_agent(store: &Store, company_id: Uuid, name: &str) -> paperclip_do
             AgentRole::Engineer,
             &AdapterType::new("process").expect("adapter type"),
             &json!({}),
-            Some("user-1"),
+            Some(PERSON),
             false,
         )
         .await
@@ -116,7 +132,7 @@ async fn make_agent(store: &Store, company_id: Uuid, name: &str) -> paperclip_do
 }
 
 /// Seed one running heartbeat run + minted token whose
-/// responsible user is `user-1` (the declaration owner key).
+/// responsible user is [`PERSON`] (the declaration owner key).
 async fn seed_run(
     store: &Store,
     company_id: Uuid,
@@ -144,7 +160,7 @@ async fn seed_run(
         agent_id,
         company_id,
         id,
-        "user-1",
+        PERSON,
     );
     store
         .set_run_token(
@@ -171,7 +187,7 @@ async fn make_definition(store: &Store, company_id: Uuid, key: &str) -> Uuid {
             provider_metadata: None,
             usage_guidance: None,
             created_by_agent_id: None,
-            created_by_user_id: Some("user-1".to_owned()),
+            created_by_user_id: Some(PERSON.to_owned()),
         })
         .await
         .expect("create definition")
@@ -194,7 +210,7 @@ async fn make_secret(
             key: Some(name.to_owned()),
             scope: scope.to_owned(),
             ciphertext: "fake-ciphertext-phase21".to_owned(),
-            created_by_user_id: Some("user-1".to_owned()),
+            created_by_user_id: Some(PERSON.to_owned()),
             provider: Some("local_encrypted".to_owned()),
             description: None,
             external_ref: None,
@@ -381,7 +397,7 @@ async fn create_declared_via_declaration_fallback() {
         seed.company_a,
         "acme_key",
         "user",
-        Some("user-1"),
+        Some(PERSON),
         Some(definition),
     )
     .await;
@@ -419,7 +435,7 @@ async fn create_undeclared_answers_404() {
         seed.company_a,
         "acme_key",
         "user",
-        Some("user-1"),
+        Some(PERSON),
         Some(definition),
     )
     .await;
@@ -445,7 +461,7 @@ async fn create_wrong_owner_declaration_answers_404() {
     let (router, store, seed) = setup().await;
     let definition = make_definition(&store, seed.company_a, "acme_api_key").await;
     // The only secret of this definition belongs to user-2;
-    // the proposing run's responsible user is user-1:
+    // the proposing run's responsible user is the person:
     // proposer-key miss, same 404 (no oracle).
     let _other_secret = make_secret(
         &store,
@@ -490,7 +506,7 @@ async fn approve_declared_writes_user_ref_no_binding_row() {
         seed.company_a,
         "acme_key",
         "user",
-        Some("user-1"),
+        Some(PERSON),
         Some(definition),
     )
     .await;
@@ -564,7 +580,7 @@ async fn approve_inactive_definition_conflicts_409() {
         seed.company_a,
         "acme_key",
         "user",
-        Some("user-1"),
+        Some(PERSON),
         Some(definition),
     )
     .await;
@@ -633,7 +649,7 @@ async fn direct_secret_id_user_scope_stays_404() {
         seed.company_a,
         "acme_key",
         "user",
-        Some("user-1"),
+        Some(PERSON),
         Some(definition),
     )
     .await;
@@ -673,7 +689,7 @@ async fn null_definition_create_404_and_approve_409() {
         seed.company_a,
         "orphan_key",
         "user",
-        Some("user-1"),
+        Some(PERSON),
         None,
     )
     .await;
