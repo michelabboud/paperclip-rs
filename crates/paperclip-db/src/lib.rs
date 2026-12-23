@@ -23974,6 +23974,7 @@ impl Store {
         connection_id: Uuid,
         grant_refs: &[SecretRef],
     ) -> StoreResult<Value> {
+        self.refuse_ai_connection(company_id, connection_id).await?;
         for reference in grant_refs {
             if reference.config_path.trim().is_empty() {
                 return Err(p13_invalid(
@@ -24668,6 +24669,8 @@ impl Store {
         &self,
         input: &CompleteGithubSigninInput,
     ) -> StoreResult<CompleteGithubSigninOutcome> {
+        self.refuse_ai_connection(input.company_id, input.connection_id)
+            .await?;
         let company_id = input.company_id;
         let connection_id = input.connection_id;
         let stamp = &input.now;
@@ -25782,6 +25785,7 @@ impl Store {
         refs_json: &str,
         now_rfc3339: &str,
     ) -> StoreResult<bool> {
+        self.refuse_ai_grant(company_id, grant_id).await?;
         let result = sqlx::query(
             "UPDATE connection_grants SET credential_secret_refs = ?, updated_at = ? \
              WHERE company_id = ? AND id = ?",
@@ -25809,6 +25813,7 @@ impl Store {
         external_json: Option<&str>,
         now_rfc3339: &str,
     ) -> StoreResult<bool> {
+        self.refuse_ai_grant(company_id, grant_id).await?;
         let result = sqlx::query(
             "UPDATE connection_grants SET provider_tenant = ?, \
              credential_secret_refs = ?, external_credential = ?, \
@@ -25838,6 +25843,7 @@ impl Store {
         external_json: Option<&str>,
         now_rfc3339: &str,
     ) -> StoreResult<bool> {
+        self.refuse_ai_connection(company_id, connection_id).await?;
         let result = sqlx::query(
             "UPDATE tool_connections SET credential_source = ?, \
              external_credential = ?, updated_at = ? \
@@ -26344,6 +26350,7 @@ impl Store {
         actor_user_id: &str,
         now_rfc3339: &str,
     ) -> StoreResult<AddInstallationOutcome> {
+        self.refuse_ai_connection(company_id, connection_id).await?;
         let stamp = now_rfc3339.to_owned();
         let mut tx = self.begin_write().await?;
         for secret_id in secret_ids {
@@ -26612,6 +26619,7 @@ impl Store {
         created_by_agent_id: Option<&str>,
         now_rfc3339: &str,
     ) -> StoreResult<ConnectionGrantRow> {
+        self.refuse_ai_connection(company_id, connection_id).await?;
         let shape_ok = match kind {
             "user" => subject_user_id.is_some() && subject_agent_id.is_none(),
             "agent" => subject_user_id.is_none() && subject_agent_id.is_some(),
@@ -27043,6 +27051,7 @@ impl Store {
         credential_secret_refs_json: &str,
         now_rfc3339: &str,
     ) -> StoreResult<Option<ToolConnectionRow>> {
+        self.refuse_ai_connection(company_id, connection_id).await?;
         let mut tx = self.begin_write().await?;
         let lock = sqlx::query(
             "SELECT status, last_error FROM tool_connections \
@@ -27111,6 +27120,7 @@ impl Store {
         actor_user_id: &str,
         now_rfc3339: &str,
     ) -> StoreResult<Option<ToolConnectionRow>> {
+        self.refuse_ai_connection(company_id, connection_id).await?;
         let mut tx = self.begin_write().await?;
         let lock = sqlx::query(
             "SELECT status, last_error FROM tool_connections \
@@ -27404,6 +27414,7 @@ impl Store {
         created_by_user_id: Option<&str>,
         now_rfc3339: &str,
     ) -> StoreResult<Option<ConnectionGrantRow>> {
+        self.refuse_ai_grant(company_id, grant_id).await?;
         let mut tx = self.begin_write().await?;
         let current = sqlx::query(
             "SELECT credential_secret_refs, status, revoked_at, \
@@ -28598,6 +28609,14 @@ impl Store {
         id: Uuid,
         patch: &ToolConnectionPatch,
     ) -> StoreResult<Option<ToolConnectionRow>> {
+        if patch.config.is_some()
+            || patch.transport_config.is_some()
+            || patch.credential_refs.is_some()
+            || patch.credential_secret_refs.is_some()
+            || patch.credential_policy.is_some()
+        {
+            self.refuse_ai_connection(company_id, id).await?;
+        }
         let stamp = fmt_time(now());
         let enabled = patch.enabled.map(i64::from);
         let agent_set: i64 = i64::from(patch.agent_instructions.is_some());
@@ -28651,6 +28670,44 @@ impl Store {
         let updated = row.map(|row| tool_connection_from(&row)).transpose()?;
         tx.commit().await?;
         Ok(updated)
+    }
+
+    /// The generic connection operations never write an AI account's
+    /// configuration, credentials or bindings: `save_ai_connection`
+    /// does, after its own checks. A connection's purpose never
+    /// changes, so this may run before the caller's transaction.
+    async fn refuse_ai_connection(&self, company_id: Uuid, id: Uuid) -> StoreResult<()> {
+        let purpose: Option<String> = sqlx::query_scalar(
+            "SELECT connection_purpose FROM tool_connections WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Self::refuse_ai_purpose(purpose.as_deref())
+    }
+
+    /// [`Self::refuse_ai_connection`], reached through one grant.
+    async fn refuse_ai_grant(&self, company_id: Uuid, grant_id: &str) -> StoreResult<()> {
+        let purpose: Option<String> = sqlx::query_scalar(
+            "SELECT c.connection_purpose FROM connection_grants g \
+             JOIN tool_connections c ON c.company_id = g.company_id AND c.id = g.connection_id \
+             WHERE g.company_id = ? AND g.id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(grant_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Self::refuse_ai_purpose(purpose.as_deref())
+    }
+
+    fn refuse_ai_purpose(purpose: Option<&str>) -> StoreResult<()> {
+        if purpose == Some("ai") {
+            return Err(StoreError::Conflict(
+                "Use AI account reconnect to change this account".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Archive one connection (Phase 36 CW, contract

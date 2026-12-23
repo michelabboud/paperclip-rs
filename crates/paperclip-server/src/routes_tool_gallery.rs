@@ -22,6 +22,7 @@ use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_cimd::resolve_base;
 use crate::routes_github_oauth::rfc3339_now;
+use crate::routes_tool_connections::AI_RECONNECT_ONLY;
 use crate::ssrf;
 
 pub(crate) const ORG_GRANT_REASON: &str = "Only a company owner, administrator, or connection manager can share this credential with the organization.";
@@ -1762,7 +1763,7 @@ pub(crate) fn pkce_challenge(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
-async fn connect_handler(
+pub(crate) async fn connect_handler(
     State(state): State<AppState>,
     actor: Actor,
     headers: HeaderMap,
@@ -1805,6 +1806,9 @@ async fn connect_handler(
             return Err(ApiError::forbidden(
                 "Only the connection creator or a connection manager can configure, reconnect, or delete this connection",
             ));
+        }
+        if row.connection_purpose == "ai" {
+            return Err(ApiError::bad_request(AI_RECONNECT_ONLY));
         }
         retained = Some(row);
     }

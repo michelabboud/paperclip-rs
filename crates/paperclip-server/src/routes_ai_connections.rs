@@ -3683,7 +3683,9 @@ mod tests {
     #[tokio::test]
     async fn ai_account_settings_change_only_through_reconnect() {
         use crate::routes_github_oauth::create_installation_handler;
-        use crate::routes_tool_connections::update_tool_connection;
+        use crate::routes_tool_connections::{AI_RECONNECT_ONLY, update_tool_connection};
+        use crate::routes_tool_gallery::connect_handler;
+        use crate::routes_tool_onboarding::reconnect_handler;
 
         let (state, _fake, company_id) = create_state(Ok(())).await;
         let user = person(&state, company_id, "a@example.com", "owner").await;
@@ -3733,9 +3735,97 @@ mod tests {
         .await
         .expect_err("installation");
         assert!(matches!(err, ApiError::BadRequest(_)), "{err}");
+        let takeover = json!({
+            "link": "https://mcp.example/mcp",
+            "reconnectConnectionId": id,
+            "saveDraft": true,
+            "configValues": { "ai": { "provider": "openrouter", "method": "api_key" } },
+        });
+        let err = connect_handler(
+            State(state.clone()),
+            actor(),
+            axum::http::HeaderMap::new(),
+            Path(company_id.to_string()),
+            Some(Json(takeover)),
+        )
+        .await
+        .expect_err("app connect");
+        assert_eq!(err.to_string(), AI_RECONNECT_ONLY);
+        let err = reconnect_handler(
+            State(state.clone()),
+            actor(),
+            Path(id.clone()),
+            Some(Json(
+                json!({ "credentialValues": { "credentials.api_key": "x" } }),
+            )),
+        )
+        .await
+        .expect_err("app reconnect");
+        assert_eq!(err.to_string(), AI_RECONNECT_ONLY);
+
+        // Whatever a route forgets, the store still refuses.
+        let store = &state.store;
+        let connection = Uuid::parse_str(&id).expect("uuid");
+        let grant_id = saved["grantId"].as_str().expect("grant");
+        let config = paperclip_db::ToolConnectionPatch {
+            config: Some("{}".to_owned()),
+            ..Default::default()
+        };
+        let refused = [
+            store
+                .update_tool_connection(company_id, connection, &config)
+                .await
+                .err(),
+            store
+                .apply_connection_credential_bindings(company_id, connection, &[])
+                .await
+                .err(),
+            store
+                .set_connection_grant_credential_refs(company_id, grant_id, "[]", AT)
+                .await
+                .err(),
+            store
+                .complete_connection_grant(company_id, grant_id, "{}", "[]", None, AT)
+                .await
+                .err(),
+            store
+                .update_connection_grant_fields(
+                    company_id,
+                    grant_id,
+                    Some("[]"),
+                    None,
+                    false,
+                    None,
+                    AT,
+                )
+                .await
+                .err(),
+            store
+                .insert_connection_grant(
+                    company_id,
+                    connection,
+                    "organization",
+                    None,
+                    None,
+                    "{}",
+                    "[]",
+                    false,
+                    None,
+                    None,
+                    AT,
+                )
+                .await
+                .err(),
+        ];
+        for (index, err) in refused.into_iter().enumerate() {
+            assert!(
+                matches!(err, Some(paperclip_db::StoreError::Conflict(_))),
+                "{index}: {err:?}"
+            );
+        }
         assert_eq!(row().await, before);
         // Its name stays an ordinary setting.
-        patch(json!({ "name": "Renamed", "credentialPolicy": before.3 }))
+        let _renamed = patch(json!({ "name": "Renamed", "credentialPolicy": before.3 }))
             .await
             .expect("rename");
         let after = row().await;

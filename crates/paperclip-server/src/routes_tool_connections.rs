@@ -974,6 +974,8 @@ async fn create_tool_connection(
     Ok((StatusCode::CREATED, Json(connection_json(&row))))
 }
 
+pub(crate) const AI_RECONNECT_ONLY: &str = "Use AI account reconnect to change credentials. Provider, sign-in method, and ownership cannot be changed.";
+
 /// PATCH update (E36-6/E36-9): parse + load (404) →
 /// board gate → shape 400s → aiRouter pluginKey guard
 /// → merged-refs ownership 422 → store update → 200.
@@ -997,7 +999,8 @@ pub(crate) async fn update_tool_connection(
     // An AI account's provider, credentials and policy change only
     // through its own reconnect, which checks who may do so
     // (TS updateConnection).
-    if existing.connection_purpose == "ai"
+    let ai_account = existing.connection_purpose == "ai";
+    if ai_account
         && (parsed.config.is_some()
             || parsed.transport_config.is_some()
             || parsed.credential_refs.is_some()
@@ -1007,9 +1010,7 @@ pub(crate) async fn update_tool_connection(
                 .as_ref()
                 .is_some_and(|policy| *policy != existing.credential_policy))
     {
-        return Err(bad(
-            "Use AI account reconnect to change credentials. Provider, sign-in method, and ownership cannot be changed.",
-        ));
+        return Err(bad(AI_RECONNECT_ONLY));
     }
     let merged_credential_refs = parsed
         .credential_refs
@@ -1042,8 +1043,8 @@ pub(crate) async fn update_tool_connection(
             .agent_instructions
             .clone()
             .map(|value| value.map(|object| object.to_string())),
-        config: Some(merged_config.to_string()),
-        transport_config: Some(stored_transport_config.to_string()),
+        config: (!ai_account).then(|| merged_config.to_string()),
+        transport_config: (!ai_account).then(|| stored_transport_config.to_string()),
         credential_refs: parsed
             .credential_refs
             .clone()
@@ -1052,7 +1053,7 @@ pub(crate) async fn update_tool_connection(
             .credential_secret_refs
             .clone()
             .map(|refs| Value::Array(refs).to_string()),
-        credential_policy: parsed.credential_policy.clone(),
+        credential_policy: parsed.credential_policy.clone().filter(|_| !ai_account),
     };
     let row = state
         .store

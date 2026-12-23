@@ -255,5 +255,7 @@ secret-resolve + HTTP-client equivalents.
   test); the PUT has them. An audit write that fails is dropped, as
   in TS; a grant with no matching secret or the wrong owner is refused
   without an audit event. As in TS, the generic connection edit cannot
-  change an AI account's provider, credentials or policy; stricter
-  than TS, no installation credential can be added to one.
+  change an AI account's provider, credentials or policy. Stricter
+  than TS: the app connect, app reconnect and installation routes
+  refuse AI accounts, and so do the generic store operations behind
+  them.

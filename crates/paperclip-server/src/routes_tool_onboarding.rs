@@ -3971,7 +3971,7 @@ async fn reconnect_connection(
     }))
 }
 
-async fn reconnect_handler(
+pub(crate) async fn reconnect_handler(
     State(state): State<AppState>,
     actor: Actor,
     Path(raw_connection): Path<String>,
@@ -3990,6 +3990,11 @@ async fn reconnect_handler(
     }
     let actor_user =
         require_configure_access(&state, &actor, connection.company_id, &connection).await?;
+    if connection.connection_purpose == "ai" {
+        return Err(ApiError::bad_request(
+            crate::routes_tool_connections::AI_RECONNECT_ONLY,
+        ));
+    }
     let result =
         reconnect_connection(&state, &connection, &credential_values, &actor, &actor_user).await?;
     let health_status = result
