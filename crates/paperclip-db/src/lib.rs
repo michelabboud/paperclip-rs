@@ -12267,6 +12267,9 @@ impl Store {
         };
         Self::capture_run_identity_on(&mut tx, company_id, running.id, Some(issue_id)).await?;
         let running = Self::get_run_on(&mut *tx, running.id).await?;
+        if !Self::run_may_read_on(&mut tx, &running, issue_id).await? {
+            return Err(StoreError::NotFound("issue".to_owned()));
+        }
         tx.commit().await?;
         Ok((running, issue))
     }
@@ -12470,6 +12473,12 @@ impl Store {
                 // stamp (D36 projection), keeping the helper-derived
                 // issue_id the claim path resolved.
                 let mut claimed = Self::get_run_on(&mut *tx, claimed.id).await?;
+                if let Some(issue_id) = issue_id
+                    && !Self::run_may_read_on(&mut tx, &claimed, issue_id).await?
+                {
+                    tree_control::stop_run_without_access(&mut tx, &claimed).await?;
+                    continue;
+                }
                 claimed.issue_id = issue_id;
                 tx.commit().await?;
                 return Ok(Some(claimed));
@@ -14526,6 +14535,53 @@ impl Store {
         Ok(active.is_some().then(|| candidate.to_owned()))
     }
 
+    /// [`Self::identity_valid_candidate`], if they may read the task.
+    async fn identity_reader_candidate(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        issue_id: Option<Uuid>,
+        candidate: Option<&str>,
+    ) -> StoreResult<Option<String>> {
+        let person = Self::identity_valid_candidate(conn, company_id, candidate).await?;
+        let (Some(person), Some(issue_id)) = (person.clone(), issue_id) else {
+            return Ok(person);
+        };
+        let readable = resource_visibility::readable_issue_ids_on(
+            conn,
+            company_id,
+            &resource_visibility::ReadScope::User(person.clone()),
+            &BTreeSet::from([issue_id]),
+        )
+        .await?;
+        Ok((!readable.is_empty()).then_some(person))
+    }
+
+    /// Whether a run may still work on its task: its agent, and the
+    /// person it speaks for, may both read it (D82). A person who was
+    /// asked for and has since lost the task stops the run; it does not
+    /// go on in someone else's name.
+    async fn run_may_read_on(
+        conn: &mut sqlx::AnyConnection,
+        run: &HeartbeatRun,
+        issue_id: Uuid,
+    ) -> StoreResult<bool> {
+        let scope = resource_visibility::ReadScope::Agent {
+            agent_id: run.agent_id,
+            on_behalf_of: run
+                .responsible_user_id
+                .clone()
+                .filter(|person| identity_stampable(person)),
+        };
+        let readable = resource_visibility::readable_issue_ids_on(
+            conn,
+            run.company_id,
+            &scope,
+            &BTreeSet::from([issue_id]),
+        )
+        .await?;
+        Ok(!readable.is_empty())
+    }
+
     /// Predecessor person for the retry arm (D33): the active
     /// context's responsible when one exists, else the run-column
     /// projection of an uninitialized predecessor (TS
@@ -14725,6 +14781,26 @@ impl Store {
         {
             return Ok(DecideOutcome::Person(person, "dispatch"));
         }
+        // A run on a personal chat speaks for the chat's person, or for
+        // nobody (D82).
+        if let Some(iid) = issue_id {
+            let owner: Option<String> = sqlx::query_scalar(
+                "SELECT conversation_user_id FROM issues WHERE id = ? AND company_id = ?",
+            )
+            .bind(iid.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+            if let Some(owner) = owner {
+                let person = Self::identity_valid_candidate(conn, company_id, Some(&owner)).await?;
+                return Ok(person.map_or(DecideOutcome::None, |person| {
+                    DecideOutcome::Person(person, "dispatch")
+                }));
+            }
+        }
+        // From here on nobody asked for this run: it speaks only for
+        // someone who may read its task.
         // Arms 6-7: the run issue's responsible, then its parent's.
         if let Some(iid) = issue_id {
             let mut current = Some(iid);
@@ -14739,9 +14815,10 @@ impl Store {
                 .fetch_optional(&mut *conn)
                 .await?;
                 let Some(row) = row else { break };
-                if let Some(person) = Self::identity_valid_candidate(
+                if let Some(person) = Self::identity_reader_candidate(
                     conn,
                     company_id,
+                    issue_id,
                     opt_text(&row, "responsible_user_id")?.as_deref(),
                 )
                 .await?
@@ -14766,7 +14843,8 @@ impl Store {
                 .await?
                 .flatten();
         if let Some(person) =
-            Self::identity_valid_candidate(conn, company_id, default_person.as_deref()).await?
+            Self::identity_reader_candidate(conn, company_id, issue_id, default_person.as_deref())
+                .await?
         {
             return Ok(DecideOutcome::Person(person, "dispatch"));
         }
@@ -14788,7 +14866,8 @@ impl Store {
                 .await?
                 .flatten();
             if let Some(person) =
-                Self::identity_valid_candidate(conn, company_id, candidate.as_deref()).await?
+                Self::identity_reader_candidate(conn, company_id, issue_id, candidate.as_deref())
+                    .await?
             {
                 return Ok(DecideOutcome::Person(person, "dispatch"));
             }

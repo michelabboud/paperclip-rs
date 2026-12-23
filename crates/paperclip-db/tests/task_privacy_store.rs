@@ -729,3 +729,143 @@ fn a_personal_chat_is_closed_to_administrators_and_other_people() {
         assert!(!w.reads(&user("cat"), chat).await);
     });
 }
+
+impl World {
+    /// A task for the agent, with these columns set.
+    async fn assigned(&self, set: &'static str, binds: &[&str]) -> Uuid {
+        let id = self.issue(None, None).await;
+        let (agent, id_text) = (self.agent.to_string(), id.to_string());
+        self.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&agent, &id_text],
+        )
+        .await;
+        let binds: Vec<&str> = binds.iter().copied().chain([id_text.as_str()]).collect();
+        self.run(set, &binds).await;
+        id
+    }
+
+    async fn wake(&self, issue: Option<Uuid>, by: Option<&str>) -> Uuid {
+        self.store
+            .enqueue_wakeup(
+                self.company,
+                self.agent,
+                issue,
+                "test",
+                None,
+                &json!({ "manualUserWake": by.is_some() }),
+                None,
+                by.map(|_| "user"),
+                by,
+            )
+            .await
+            .expect("wake")
+            .id
+    }
+
+    /// Status, error code and person of a run.
+    async fn outcome(&self, run: Uuid) -> (String, Option<String>, Option<String>) {
+        sqlx::query_as(
+            "SELECT status, error_code, responsible_user_id FROM heartbeat_runs WHERE id = ?",
+        )
+        .bind(run.to_string())
+        .fetch_one(self.store.pool())
+        .await
+        .expect("run")
+    }
+}
+
+#[test]
+fn a_run_speaks_only_for_someone_who_may_read_its_task() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        for person in ["ann", "bob"] {
+            w.member(person, "active").await;
+        }
+        const PRIVATE: &str = "UPDATE issues SET visibility = 'private', \
+             privacy_root_issue_id = id, responsible_user_id = ? WHERE id = ?";
+        const NOBODY: &str = "UPDATE issues SET visibility = 'private', \
+             privacy_root_issue_id = id, responsible_user_id = NULL WHERE id = ?";
+        const CHAT: &str = "UPDATE issues SET visibility = 'private', \
+             privacy_root_issue_id = id, responsible_user_id = NULL, conversation_user_id = ?, \
+             conversation_agent_id = assignee_agent_id WHERE id = ?";
+        const OPEN: &str = "UPDATE issues SET responsible_user_id = NULL WHERE id = ?";
+        for (set, binds, person) in [
+            // Ann is the company's oldest member, so the last resort.
+            (OPEN, vec![], Some("ann")),
+            (PRIVATE, vec!["bob"], Some("bob")),
+            (NOBODY, vec![], None),
+            (CHAT, vec!["bob"], Some("bob")),
+            (CHAT, vec!["local-board"], None),
+        ] {
+            let issue = w.assigned(set, &binds).await;
+            let run = w.wake(Some(issue), None).await;
+            let claimed = w.store.claim_next_run(w.agent).await.expect("claim");
+            assert_eq!(claimed.expect("a run").id, run, "{set} {binds:?}");
+            let expected = ("running".to_owned(), None, person.map(str::to_owned));
+            assert_eq!(w.outcome(run).await, expected, "{set} {binds:?}");
+        }
+    });
+}
+
+#[test]
+fn a_run_stops_when_its_person_has_lost_the_task() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        for person in ["ann", "bob"] {
+            w.member(person, "active").await;
+        }
+        const TO_BOB: &str = "UPDATE issues SET visibility = 'private', \
+             privacy_root_issue_id = id, responsible_user_id = 'bob' WHERE id = ?";
+        let stopped = (
+            "cancelled".to_owned(),
+            Some("issue_access_lost".to_owned()),
+            Some("ann".to_owned()),
+        );
+        const KEEP: &str = "UPDATE issues SET updated_at = updated_at WHERE id = ?";
+
+        // Before it is claimed: the next run in the queue goes ahead.
+        let issue = w.assigned(KEEP, &[]).await;
+        let run = w.wake(Some(issue), Some("ann")).await;
+        let next = w.wake(None, None).await;
+        w.run(TO_BOB, &[&issue.to_string()]).await;
+        let claimed = w.store.claim_next_run(w.agent).await.expect("claim");
+        assert_eq!(claimed.expect("the next run").id, next);
+        assert_eq!(w.outcome(run).await, stopped);
+
+        // Between claiming and starting: the task is free again.
+        let issue = w.assigned(KEEP, &[]).await;
+        let run = w.wake(Some(issue), Some("ann")).await;
+        let claimed = w.store.claim_next_run(w.agent).await.expect("claim");
+        let claimed = claimed.expect("a run");
+        assert_eq!(claimed.id, run);
+        w.store
+            .checkout_issue(issue, w.agent, run)
+            .await
+            .expect("checkout");
+        w.run(TO_BOB, &[&issue.to_string()]).await;
+        let (admitted, _) = w
+            .store
+            .admit_heartbeat_execution(&claimed)
+            .await
+            .expect("admission");
+        assert_eq!(admitted.status.as_str(), "cancelled");
+        assert_eq!(w.outcome(run).await, stopped);
+        let task = w.store.get_issue(issue).await.expect("task");
+        assert!(!task.is_locked(), "{task:?}");
+        let wake: String =
+            sqlx::query_scalar("SELECT status FROM agent_wakeup_requests WHERE run_id = ?")
+                .bind(run.to_string())
+                .fetch_one(w.store.pool())
+                .await
+                .expect("wake");
+        assert_eq!(wake, "cancelled");
+
+        // Whoever kept the task is served.
+        let run = w.wake(Some(issue), Some("bob")).await;
+        let claimed = w.store.claim_next_run(w.agent).await.expect("claim");
+        assert_eq!(claimed.expect("a run").id, run);
+        let served = ("running".to_owned(), None, Some("bob".to_owned()));
+        assert_eq!(w.outcome(run).await, served);
+    });
+}

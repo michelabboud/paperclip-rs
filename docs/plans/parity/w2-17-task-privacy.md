@@ -121,6 +121,15 @@ does not grant its project.
   as in TS, but the test task's own documents and questions only by that
   task's readers. An import matches existing projects by name only among
   those the importer may read.
+- D82 A run works on its task only while its agent, and the person it
+  speaks for, may both read it. That is checked when the run is claimed
+  and again just before its prompt is built; a run that fails is
+  cancelled (`issue_access_lost`) and the task's locks are released. A
+  run already working finishes; its requests are checked one by one. The
+  last-resort choice of a person (parent's, company default, oldest
+  owner, oldest member) skips anyone who may not read the task, and then
+  the run speaks for nobody. TS checks only the workspace and picks that
+  person without a check.
 - D78 Costs by project put spending on projects the reader may not see on
   the line without a project, so totals hold. TS names every project.
 - D76 No reader is exempt from the read rule. An administrator goes through

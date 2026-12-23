@@ -20,6 +20,10 @@ use super::{
 };
 
 pub const ISSUE_PAUSED: &str = "issue_paused";
+/// `error_code` of a run stopped because it may not read its task.
+pub const ISSUE_ACCESS_LOST: &str = "issue_access_lost";
+const ACCESS_LOST_REASON: &str =
+    "Cancelled because the agent, or the person it works for, can no longer open this task";
 const PAUSE_CANCEL_REASON: &str = "Cancelled because issue is held by an active subtree pause hold";
 const TREE_CANCEL_REASON: &str = "Cancelled by a board operator's subtree cancel";
 const DECISION_CANCEL_REASON: &str = "Cancelled by a signed issue-tree decision";
@@ -917,6 +921,25 @@ pub(super) async fn suppress_run(
         &fmt_time(now()),
     )
     .await
+}
+
+/// Cancel a run whose agent, or the person it speaks for, may no longer
+/// read its task, and give the task's locks back.
+pub(super) async fn stop_run_without_access(
+    conn: &mut AnyConnection,
+    run: &HeartbeatRun,
+) -> StoreResult<()> {
+    interrupt_run(
+        conn,
+        run.company_id,
+        run.id,
+        None,
+        ACCESS_LOST_REASON,
+        Some(ISSUE_ACCESS_LOST),
+        &fmt_time(now()),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn interrupt_run(
@@ -2710,6 +2733,14 @@ impl Store {
                 suppress_run(&mut tx, &current, &gate).await?;
                 current = Self::get_run_on(&mut *tx, run.id).await?;
             }
+        }
+        // The last look before the prompt is built.
+        if current.status == HeartbeatRunStatus::Running
+            && let Some(issue_id) = issue_id
+            && !Self::run_may_read_on(&mut tx, &current, issue_id).await?
+        {
+            stop_run_without_access(&mut tx, &current).await?;
+            current = Self::get_run_on(&mut *tx, run.id).await?;
         }
         if current.status == HeartbeatRunStatus::Running {
             let issue_key = issue_id.map(|id| id.to_string());
