@@ -238,3 +238,12 @@ secret-resolve + HTTP-client equivalents.
   agentIds are merged; no model-connected telemetry;
   a personal secret's name ends in a unique id, because this
   schema keeps secret names unique per scope.
+- S4: PUT default and GET usage/identity. The default check, change
+  and activity row share one transaction. `services::
+  ai_account_probe` maps provider answers; reads go through an
+  `AppState` slot. No version re-read or `ai_connection_busy`: a
+  secret's value and version are one row here. Claude's flat limits
+  come in key order, not response order; provider times are RFC 3339
+  or epoch seconds only. An unusable secret always carries the code
+  `ai_connection_credential_missing`. `releaseProviderLimitWaits`
+  stays absent (D56).

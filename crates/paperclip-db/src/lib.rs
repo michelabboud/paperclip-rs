@@ -14211,6 +14211,20 @@ impl Store {
         grant_id: &str,
     ) -> StoreResult<Option<String>> {
         let mut tx = self.begin_write().await?;
+        let previous =
+            Self::set_ai_provider_default_on(&mut tx, company_id, user_id, provider, grant_id)
+                .await?;
+        tx.commit().await?;
+        Ok(previous)
+    }
+
+    pub(crate) async fn set_ai_provider_default_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        user_id: &str,
+        provider: &str,
+        grant_id: &str,
+    ) -> StoreResult<Option<String>> {
         let previous: Option<String> = sqlx::query_scalar(
             "SELECT grant_id FROM ai_provider_defaults \
              WHERE company_id = ? AND user_id = ? AND provider = ?",
@@ -14218,7 +14232,7 @@ impl Store {
         .bind(company_id.to_string())
         .bind(user_id)
         .bind(provider)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?
         .flatten();
         let stamp = fmt_time(now());
@@ -14236,9 +14250,8 @@ impl Store {
         .bind(provider)
         .bind(grant_id)
         .bind(&stamp)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-        tx.commit().await?;
         Ok(previous)
     }
 

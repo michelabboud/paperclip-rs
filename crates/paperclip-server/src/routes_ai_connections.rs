@@ -2,12 +2,11 @@
 //! probes, active runs over purpose='ai' tool connections +
 //! connection grants (migration 0108 defaults).
 //!
-//! Landed: the guard subset, GET list, GET active-runs and POST
-//! create (API keys only). PUT default + probes (S4) follow in
-//! this module. Frozen-absent (recorded in the plan):
-//! connection-management per-row capability filter depth,
-//! scoped-grant awareness, pools (W5-22), Copilot subprocess
-//! probe, delivery notify, provider-limit release.
+//! The guard subset, GET list, GET active-runs, POST create (API
+//! keys only), PUT default, and the GET usage/identity checks.
+//! Frozen-absent (recorded in the plan): connection-management
+//! per-row capability filter depth, pools (W5-22), Copilot
+//! subprocess probe, delivery notify, provider-limit release.
 //!
 //! Guard is the TS managementGuard + decide-leaf subset (plan
 //! D53): company access -> responsible person -> active
@@ -23,11 +22,11 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, put};
 use paperclip_db::ai_connections::{
-    AiCredentialMaterial, AiSaveOutcome, AiSaveRefusal, SaveAiConnection,
+    AiActor, AiCredentialMaterial, AiDefaultOutcome, AiSaveOutcome, AiSaveRefusal, SaveAiConnection,
 };
-use paperclip_db::{AiConnectionRow, Store};
+use paperclip_db::{AiConnectionRow, NewSecretAccessEvent, SecretRow, Store};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -35,7 +34,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
-use crate::services::secrets::global_provider;
+use crate::services::ai_account_probe as probe;
+use crate::services::secrets::{global_provider, record_secret_access_event};
 use crate::services::trust_preset::agent_has_standard_trust;
 
 type HandlerResult = Result<Response, ApiError>;
@@ -59,6 +59,7 @@ const MEMBERSHIP_MSG: &str =
 /// Person id of the implicit local board (no user row).
 const LOCAL_BOARD: &str = "local-board";
 const MANAGER_PERMISSION: &str = "tools:manage_connections";
+const AI_CREDENTIAL_PATH: &str = "ai.credential";
 const SCOPED_KEY_MSG: &str = "Scoped board API key cannot access unrestricted company routes";
 const PROFILE_PERMISSION: &str = "tools:manage_profiles";
 const TOOLS_ADMIN_PERMISSION: &str = "tools:admin";
@@ -558,16 +559,12 @@ fn account_json(
     Some(out)
 }
 
-/// TS service.list: every AI account whose credential `person`
-/// may use, sorted by (id, grantId). Both GET routes read through
-/// this, so list and active-runs visibility cannot drift apart.
-async fn visible_accounts(
+/// Grant id -> people it is limited to (absent = whole company).
+async fn grant_audiences(
     store: &Store,
     company_id: Uuid,
-    person: &str,
-) -> Result<Vec<Value>, ApiError> {
+) -> Result<HashMap<String, Vec<String>>, ApiError> {
     use sqlx::Row as _;
-    let rows = store.list_ai_connection_rows(company_id).await?;
     let member_rows = sqlx::query(
         "SELECT grant_id, subject_id FROM connection_grant_members WHERE company_id = ?",
     )
@@ -582,6 +579,20 @@ async fn visible_accounts(
         let subject_id: String = member.try_get("subject_id").map_err(db_err)?;
         audiences.entry(grant_id).or_default().push(subject_id);
     }
+    Ok(audiences)
+}
+
+/// TS service.list: every AI account whose credential `person`
+/// may use, sorted by (id, grantId). Both GET routes read through
+/// this, so list and active-runs visibility cannot drift apart.
+async fn visible_accounts(
+    store: &Store,
+    company_id: Uuid,
+    person: &str,
+) -> Result<Vec<Value>, ApiError> {
+    use sqlx::Row as _;
+    let rows = store.list_ai_connection_rows(company_id).await?;
+    let audiences = grant_audiences(store, company_id).await?;
     let default_grants: HashSet<String> = store
         .list_ai_provider_defaults(company_id, person)
         .await?
@@ -1108,6 +1119,16 @@ async fn require_create_access(
     Ok(())
 }
 
+/// (type, id, agent, run) recorded for a change or a secret read.
+fn audit_actor(actor: &Actor, person: &str) -> (&'static str, String, Option<Uuid>, Option<Uuid>) {
+    match actor {
+        Actor::Agent {
+            agent_id, run_id, ..
+        } => ("agent", agent_id.to_string(), Some(*agent_id), *run_id),
+        _ => ("user", person.to_owned(), None, None),
+    }
+}
+
 fn save_refusal(refusal: AiSaveRefusal) -> ApiError {
     match refusal {
         AiSaveRefusal::NotMember => {
@@ -1207,12 +1228,8 @@ async fn create_ai_connection(
         }
     };
     let (catalog_slug, application_name) = catalog_entry(&input.provider, input.routing.as_ref());
-    let (actor_type, actor_id, actor_agent_id, actor_run_id) = match &actor {
-        Actor::Agent {
-            agent_id, run_id, ..
-        } => ("agent", agent_id.to_string(), Some(*agent_id), *run_id),
-        _ => ("user", principal.person.clone(), None, None),
-    };
+    let (actor_type, actor_id, actor_agent_id, actor_run_id) =
+        audit_actor(&actor, &principal.person);
     let outcome = state
         .store
         .save_ai_connection(&SaveAiConnection {
@@ -1252,6 +1269,296 @@ async fn create_ai_connection(
     }
 }
 
+/// PUT /companies/:companyId/ai-connections/default: the person
+/// chooses one of their own accounts for its provider.
+async fn set_default_ai_connection(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(company_id): Path<String>,
+    Json(body): Json<Value>,
+) -> HandlerResult {
+    let company_id = company_path_uuid(&company_id)?;
+    let principal = ai_guard(&state.store, &actor, company_id, true).await?;
+    let person = principal.person.as_str();
+    if let Actor::Agent {
+        agent_id,
+        run_id: Some(run_id),
+        ..
+    } = &actor
+    {
+        require_eligible_run(&state.store, company_id, *agent_id, *run_id, person).await?;
+    }
+    let grant_id = body["grantId"]
+        .as_str()
+        .and_then(canonical_uuid)
+        .ok_or_else(|| ApiError::validation("Choose a personal connection"))?;
+    let (kind, id, agent_id, run_id) = audit_actor(&actor, person);
+    let audit = AiActor {
+        kind,
+        id: &id,
+        agent_id,
+        run_id,
+    };
+    match state
+        .store
+        .choose_ai_provider_default(company_id, person, grant_id, &audit)
+        .await?
+    {
+        AiDefaultOutcome::Changed => Ok(no_store_json(StatusCode::OK, json!({ "ok": true }))),
+        AiDefaultOutcome::NotOwner => Err(ApiError::forbidden(
+            "Only the owner can choose their personal default",
+        )),
+        AiDefaultOutcome::NotConnected => Err(ApiError::validation(
+            "Reconnect this account before making it your default",
+        )),
+        AiDefaultOutcome::CustomEndpoint => Err(ApiError::validation(
+            "Custom providers use an explicit connection selection on the agent.",
+        )),
+    }
+}
+
+/// One account the person may check, with its parsed metadata.
+struct ReadableAccount {
+    row: AiConnectionRow,
+    provider: String,
+    method: String,
+    routing: Option<Value>,
+}
+
+impl ReadableAccount {
+    fn connected(&self) -> bool {
+        self.row.grant_status == "active"
+            && self.row.enabled
+            && self.row.status == "active"
+            && self.row.health_status == "ok"
+            && !needs_isolated_login(&self.row.config_json, &self.provider, &self.method)
+    }
+}
+
+/// TS readableAccount: same visibility as the list.
+async fn readable_account(
+    store: &Store,
+    company_id: Uuid,
+    person: &str,
+    connection_id: Uuid,
+    grant_id: Option<Uuid>,
+) -> Result<ReadableAccount, ApiError> {
+    let missing = || ApiError::not_found("AI connection not found");
+    let connection_id = connection_id.to_string();
+    let grant_id = grant_id.map(|id| id.to_string());
+    let audiences = grant_audiences(store, company_id).await?;
+    let mut visible = store
+        .list_ai_connection_rows(company_id)
+        .await?
+        .into_iter()
+        .filter(|row| {
+            row.connection_id == connection_id
+                && grant_id.as_ref().is_none_or(|id| *id == row.grant_id)
+                && can_use(
+                    &row.grant_kind,
+                    row.subject_user_id.as_deref(),
+                    person,
+                    audiences.get(&row.grant_id).map_or(&[], Vec::as_slice),
+                )
+        });
+    let row = visible.next().ok_or_else(missing)?;
+    if visible.next().is_some() {
+        return Err(ApiError::validation(
+            "Choose a credential grant for this account check",
+        ));
+    }
+    let (provider, method, routing) = ai_metadata(&row.config_json).ok_or_else(missing)?;
+    Ok(ReadableAccount {
+        row,
+        provider,
+        method,
+        routing,
+    })
+}
+
+/// The secret behind a grant, if it may serve that grant. Its value
+/// and version share one row here, so one read is never torn by a
+/// rotation (TS re-reads the version and retries).
+async fn account_secret(
+    store: &Store,
+    company_id: Uuid,
+    row: &AiConnectionRow,
+) -> Result<SecretRow, ApiError> {
+    let reconnect = |code: &str| {
+        ApiError::detailed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Reconnect this AI account",
+            code,
+            json!({}),
+        )
+    };
+    let missing = || reconnect("ai_connection_credential_missing");
+    let mismatch = || ApiError::forbidden("Credential ownership mismatch");
+    let refs: Value = serde_json::from_str(&row.credential_refs_json).map_err(|_| missing())?;
+    let secret_id = refs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["configPath"] == AI_CREDENTIAL_PATH)
+        .and_then(|r| r["secretId"].as_str())
+        .and_then(canonical_uuid)
+        .ok_or_else(missing)?;
+    let secret = store
+        .get_secret(secret_id)
+        .await?
+        .filter(|secret| secret.company_id == company_id && secret.deleted_at.is_none())
+        .ok_or_else(missing)?;
+    if row.grant_kind == "user" {
+        let definition_id = secret
+            .user_secret_definition_id
+            .as_deref()
+            .and_then(canonical_uuid)
+            .filter(|_| {
+                secret.scope == "user"
+                    && secret.owner_user_id.is_some()
+                    && secret.owner_user_id == row.subject_user_id
+            })
+            .ok_or_else(mismatch)?;
+        let definition = store
+            .get_user_secret_definition(company_id, definition_id)
+            .await?;
+        if !definition.is_some_and(|d| d.status == "active" && d.deleted_at.is_none()) {
+            return Err(missing());
+        }
+    } else if secret.scope != "company" {
+        return Err(mismatch());
+    }
+    if secret.status != "active" {
+        return Err(missing());
+    }
+    Ok(secret)
+}
+
+/// Open the account's credential; every read is audited.
+async fn open_credential(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    person: &str,
+    row: &AiConnectionRow,
+) -> Result<String, ApiError> {
+    let secret = account_secret(&state.store, company_id, row).await?;
+    let (actor_type, actor_id, _, run_id) = audit_actor(actor, person);
+    let personal = secret.scope == "user";
+    let opened = global_provider(&state.config)
+        .and_then(|provider| provider.decrypt(&company_id.to_string(), &secret.ciphertext));
+    let event = NewSecretAccessEvent {
+        company_id,
+        secret_id: Some(secret.id),
+        user_secret_definition_id: secret.user_secret_definition_id,
+        secret_scope: secret.scope,
+        version: Some(secret.version),
+        provider: secret.provider,
+        responsible_user_id: Some(person.to_owned()),
+        credential_subject_type: personal.then(|| "user".to_owned()),
+        credential_subject_id: secret.owner_user_id.clone(),
+        credential_owner_user_id: secret.owner_user_id,
+        actor_type: actor_type.to_owned(),
+        actor_id: Some(actor_id),
+        consumer_type: "tool_connection".to_owned(),
+        consumer_id: row.connection_id.clone(),
+        config_path: Some(AI_CREDENTIAL_PATH.to_owned()),
+        issue_id: None,
+        heartbeat_run_id: run_id,
+        plugin_id: None,
+        outcome: if opened.is_ok() { "success" } else { "failure" }.to_owned(),
+        error_code: opened.is_err().then(|| "provider_error".to_owned()),
+    };
+    record_secret_access_event(&state.store, event).await;
+    opened.map_err(|err| ApiError::internal(err.to_string()))
+}
+
+/// Shared front half of both checks: guard, ids, account.
+async fn checked_account(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    connection_id: &str,
+    query: &HashMap<String, String>,
+) -> Result<(String, ReadableAccount), ApiError> {
+    let principal = ai_guard(&state.store, actor, company_id, false).await?;
+    let invalid = || ApiError::validation("Invalid connection or grant ID");
+    let connection_id = canonical_uuid(connection_id).ok_or_else(invalid)?;
+    let grant_id = query
+        .get("grantId")
+        .map(|raw| canonical_uuid(raw).ok_or_else(invalid))
+        .transpose()?;
+    let account = readable_account(
+        &state.store,
+        company_id,
+        &principal.person,
+        connection_id,
+        grant_id,
+    )
+    .await?;
+    Ok((principal.person, account))
+}
+
+fn stamp_account(mut body: Value, account: &ReadableAccount) -> Value {
+    body["connectionId"] = json!(account.row.connection_id);
+    body["grantId"] = json!(account.row.grant_id);
+    body
+}
+
+/// GET …/ai-connections/:connectionId/usage: the provider's own
+/// usage limits. Provider failures are a status in the body.
+async fn ai_connection_usage(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((company_id, connection_id)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let company_id = company_path_uuid(&company_id)?;
+    let (person, account) =
+        checked_account(&state, &actor, company_id, &connection_id, &query).await?;
+    let seen = if !account.connected() {
+        probe::usage_disconnected()
+    } else if !supports_usage(&account.provider, &account.method) {
+        probe::usage_unsupported()
+    } else {
+        let credential = open_credential(&state, &actor, company_id, &person, &account.row).await?;
+        probe::probe_usage(&state.ai_account_reader, &account.provider, &credential).await
+    };
+    let mut body = stamp_account(seen, &account);
+    body["provider"] = json!(account.provider);
+    body["method"] = json!(account.method);
+    if let Some(routing) = account.routing {
+        body["routing"] = routing;
+    }
+    Ok(no_store_json(StatusCode::OK, body))
+}
+
+/// GET …/ai-connections/:connectionId/identity: which account or
+/// workspace the sign-in belongs to.
+async fn ai_connection_identity(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((company_id, connection_id)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HandlerResult {
+    let company_id = company_path_uuid(&company_id)?;
+    let (person, account) =
+        checked_account(&state, &actor, company_id, &connection_id, &query).await?;
+    let supported = matches!(account.provider.as_str(), "anthropic" | "openai")
+        && account.method == "subscription"
+        && account.routing.is_none();
+    let seen = if !account.connected() {
+        probe::identity_disconnected()
+    } else if !supported {
+        // Never open a credential just to report this limit.
+        probe::identity_unsupported()
+    } else {
+        let credential = open_credential(&state, &actor, company_id, &person, &account.row).await?;
+        probe::probe_identity(&state.ai_account_reader, &account.provider, &credential).await
+    };
+    Ok(no_store_json(StatusCode::OK, stamp_account(seen, &account)))
+}
+
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route(
@@ -1261,6 +1568,18 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/companies/{companyId}/ai-connections/{connectionId}/active-runs",
             get(list_ai_active_runs),
+        )
+        .route(
+            "/api/companies/{companyId}/ai-connections/default",
+            put(set_default_ai_connection),
+        )
+        .route(
+            "/api/companies/{companyId}/ai-connections/{connectionId}/usage",
+            get(ai_connection_usage),
+        )
+        .route(
+            "/api/companies/{companyId}/ai-connections/{connectionId}/identity",
+            get(ai_connection_identity),
         )
 }
 
@@ -2822,5 +3141,237 @@ mod tests {
             .await
             .expect("accounts");
         assert_eq!(accounts[0]["ownerUserId"], json!(owner_id));
+    }
+
+    // -- PUT default, GET usage/identity (S4) ---------------------
+
+    use crate::services::ai_account_probe::{AiAccountReader, ProbeFuture, ProbeRequest};
+
+    /// Answers every read with one body and records the requests.
+    struct FakeReader {
+        body: Value,
+        seen: Mutex<Vec<(String, String)>>,
+    }
+
+    impl AiAccountReader for FakeReader {
+        fn read(self: Arc<Self>, request: ProbeRequest) -> ProbeFuture {
+            self.seen
+                .lock()
+                .expect("seen")
+                .push((request.url.to_owned(), request.headers[0].1.clone()));
+            let body = self.body.as_object().cloned().expect("object");
+            Box::pin(async move { Ok(body) })
+        }
+    }
+
+    async fn check(
+        state: &AppState,
+        actor: Actor,
+        company_id: Uuid,
+        connection_id: &str,
+        what: &str,
+    ) -> Result<Value, ApiError> {
+        let path = Path((company_id.to_string(), connection_id.to_owned()));
+        let query = Query(HashMap::new());
+        let state = State(state.clone());
+        let response = if what == "usage" {
+            ai_connection_usage(state, actor, path, query).await?
+        } else {
+            ai_connection_identity(state, actor, path, query).await?
+        };
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        Ok(serde_json::from_slice(&bytes).expect("json"))
+    }
+
+    async fn choose(
+        state: &AppState,
+        actor: Actor,
+        company_id: Uuid,
+        grant_id: &Value,
+    ) -> Result<Response, ApiError> {
+        set_default_ai_connection(
+            State(state.clone()),
+            actor,
+            Path(company_id.to_string()),
+            Json(json!({ "grantId": grant_id })),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn ai_default_is_the_owners_choice() {
+        let (state, _fake, company_id) = create_state(Ok(())).await;
+        let user = person(&state, company_id, "a@example.com", "member").await;
+        let owner = person(&state, company_id, "o@example.com", "owner").await;
+        let actor = || session_board(user, company_id);
+        post(&state, actor(), company_id, personal("one"))
+            .await
+            .expect("first");
+        let second = post(&state, actor(), company_id, personal("two"))
+            .await
+            .expect("second");
+        let grant = &second["grantId"];
+        choose(&state, actor(), company_id, grant)
+            .await
+            .expect("changed");
+        let defaults = state
+            .store
+            .list_ai_provider_defaults(company_id, &user.to_string())
+            .await
+            .expect("defaults");
+        assert_eq!(
+            defaults,
+            [("openai".to_owned(), grant.as_str().expect("id").to_owned())]
+        );
+        let not_owner = "Only the owner can choose their personal default";
+        let err = choose(&state, session_board(owner, company_id), company_id, grant)
+            .await
+            .expect_err("someone else");
+        assert_forbidden(&err, not_owner);
+        let shared = post(
+            &state,
+            session_board(owner, company_id),
+            company_id,
+            with(personal("s"), "ownership", json!("shared")),
+        )
+        .await
+        .expect("shared");
+        let err = choose(
+            &state,
+            session_board(owner, company_id),
+            company_id,
+            &shared["grantId"],
+        )
+        .await
+        .expect_err("shared account");
+        assert_forbidden(&err, not_owner);
+        let routed = with(
+            personal("g"),
+            "routing",
+            json!({ "kind": "gateway", "protocol": "chat", "baseUrl": "https://a.example" }),
+        );
+        let routed = post(&state, actor(), company_id, routed)
+            .await
+            .expect("routed");
+        for grant_id in [&routed["grantId"], &json!("nope")] {
+            let err = choose(&state, actor(), company_id, grant_id)
+                .await
+                .expect_err("not eligible");
+            assert!(matches!(err, ApiError::Validation(_)), "{err}");
+        }
+        sqlx::query("UPDATE tool_connections SET health_status = 'error'")
+            .execute(state.store.pool())
+            .await
+            .expect("break");
+        let err = choose(&state, actor(), company_id, grant)
+            .await
+            .expect_err("broken account");
+        assert!(matches!(err, ApiError::Validation(_)), "{err}");
+        let changes = state
+            .store
+            .list_activity(company_id, 50)
+            .await
+            .expect("activity")
+            .iter()
+            .filter(|row| row["action"] == "ai_connection.default_changed")
+            .count();
+        assert_eq!(changes, 1);
+    }
+
+    #[tokio::test]
+    async fn ai_checks_open_only_the_right_credential() {
+        let (mut state, _fake, company_id) = create_state(Ok(())).await;
+        let reader = Arc::new(FakeReader {
+            body: json!({ "data": { "limit": 10, "limit_remaining": 4 } }),
+            seen: Mutex::default(),
+        });
+        state.ai_account_reader = reader.clone();
+        let user = person(&state, company_id, "a@example.com", "member").await;
+        let other = person(&state, company_id, "b@example.com", "owner").await;
+        let actor = || session_board(user, company_id);
+        let saved = post(
+            &state,
+            actor(),
+            company_id,
+            with(personal("router-key"), "provider", json!("openrouter")),
+        )
+        .await
+        .expect("saved");
+        let id = saved["connectionId"].as_str().expect("id").to_owned();
+        let seen = check(&state, actor(), company_id, &id, "usage")
+            .await
+            .expect("usage");
+        assert_eq!(seen["status"], "ok");
+        assert_eq!(seen["connectionId"], saved["connectionId"]);
+        assert_eq!(seen["grantId"], saved["grantId"]);
+        assert_eq!(seen["provider"], "openrouter");
+        assert_eq!(seen["limits"][0]["used"], 6);
+        assert!(!seen.to_string().contains("router-key"));
+        assert_eq!(
+            *reader.seen.lock().expect("seen"),
+            [(
+                "https://openrouter.ai/api/v1/key".to_owned(),
+                "Bearer router-key".to_owned()
+            )]
+        );
+        let audits = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM secret_access_events WHERE consumer_id = ? \
+                 AND outcome = 'success' AND responsible_user_id = ?",
+            )
+            .bind(&id)
+            .bind(user.to_string())
+            .fetch_one(state.store.pool())
+            .await
+            .expect("audits")
+        };
+        assert_eq!(audits().await, 1);
+
+        // Unsupported here: answered without opening the credential.
+        let seen = check(&state, actor(), company_id, &id, "identity")
+            .await
+            .expect("identity");
+        assert_eq!(seen["errorCode"], "unsupported");
+        assert_eq!(audits().await, 1);
+        // Another person's account does not exist for them, an
+        // owner included.
+        for what in ["usage", "identity"] {
+            let err = check(
+                &state,
+                session_board(other, company_id),
+                company_id,
+                &id,
+                what,
+            )
+            .await
+            .expect_err("hidden");
+            assert!(matches!(err, ApiError::NotFound(_)), "{err}");
+            let err = check(&state, actor(), company_id, "nope", what)
+                .await
+                .expect_err("bad id");
+            assert!(matches!(err, ApiError::Validation(_)), "{err}");
+        }
+        // A grant pointing at someone else's secret is refused.
+        sqlx::query("UPDATE company_secrets SET owner_user_id = ?")
+            .bind(other.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("steal");
+        let err = check(&state, actor(), company_id, &id, "usage")
+            .await
+            .expect_err("mismatch");
+        assert_forbidden(&err, "Credential ownership mismatch");
+        sqlx::query("UPDATE tool_connections SET enabled = 0")
+            .execute(state.store.pool())
+            .await
+            .expect("disable");
+        let seen = check(&state, actor(), company_id, &id, "usage")
+            .await
+            .expect("disabled");
+        assert_eq!(seen["errorCode"], "connection_unavailable");
+        assert_eq!(reader.seen.lock().expect("seen").len(), 1);
     }
 }

@@ -4,6 +4,7 @@
 //! commit together or not at all.
 
 use serde_json::{Value, json};
+use sqlx::Row as _;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -70,6 +71,25 @@ pub enum AiSaveOutcome {
     Refused(AiSaveRefusal),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiDefaultOutcome {
+    Changed,
+    /// Not this person's own personal account.
+    NotOwner,
+    /// Revoked, disabled, unhealthy or not an AI account.
+    NotConnected,
+    /// A custom endpoint is chosen per agent, never by default.
+    CustomEndpoint,
+}
+
+/// Who asked for a change, for the activity log.
+pub struct AiActor<'a> {
+    pub kind: &'a str,
+    pub id: &'a str,
+    pub agent_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+}
+
 struct Reconnect {
     connection_id: Uuid,
     grant_id: Uuid,
@@ -108,6 +128,64 @@ impl Store {
                 Ok(AiSaveOutcome::Refused(refusal))
             }
         }
+    }
+
+    /// TS setDefault: `user_id` chooses one of their own accounts
+    /// for its provider. The check, the change and the activity row
+    /// commit together.
+    pub async fn choose_ai_provider_default(
+        &self,
+        company_id: Uuid,
+        user_id: &str,
+        grant_id: Uuid,
+        actor: &AiActor<'_>,
+    ) -> StoreResult<AiDefaultOutcome> {
+        let grant = grant_id.to_string();
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT c.connection_purpose, c.enabled, c.health_status, c.config, \
+             g.status AS grant_status \
+             FROM connection_grants g JOIN tool_connections c \
+               ON c.company_id = g.company_id AND c.id = g.connection_id \
+             WHERE g.company_id = ? AND g.id = ? AND g.kind = 'user' \
+               AND g.subject_user_id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(&grant)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(AiDefaultOutcome::NotOwner);
+        };
+        let connected = text(&row, "connection_purpose")? == "ai"
+            && text(&row, "grant_status")? == "active"
+            && row.try_get::<i64, _>("enabled")? != 0
+            && text(&row, "health_status")? == "ok";
+        let config = stored_json("config", &text(&row, "config")?)?;
+        let ai = &config["ai"];
+        let (true, Some(provider)) = (connected, ai["provider"].as_str()) else {
+            return Ok(AiDefaultOutcome::NotConnected);
+        };
+        if ai.get("routing").is_some() {
+            return Ok(AiDefaultOutcome::CustomEndpoint);
+        }
+        Self::set_ai_provider_default_on(&mut tx, company_id, user_id, provider, &grant).await?;
+        self.log_activity_on(
+            &mut tx,
+            company_id,
+            actor.kind,
+            actor.id,
+            "ai_connection.default_changed",
+            "connection_grant",
+            &grant,
+            actor.agent_id,
+            actor.run_id,
+            &json!({}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(AiDefaultOutcome::Changed)
     }
 
     async fn save_ai_connection_on(
