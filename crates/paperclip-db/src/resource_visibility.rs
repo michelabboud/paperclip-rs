@@ -250,7 +250,7 @@ pub(crate) fn approval_read_condition(alias: &'static str, scope: &ReadScope) ->
             named("sourceIssueId"),
             issue.sql
         ),
-        binds: issue.binds.repeat(3),
+        binds: std::iter::repeat_n(issue.binds, 3).flatten().collect(),
     }
 }
 
@@ -273,7 +273,7 @@ pub(crate) fn decision_read_condition(alias: &'static str, scope: &ReadScope) ->
                WHERE t.decision_id = {alias}.id AND NOT {rule}))",
             rule = issue.sql
         ),
-        binds: issue.binds.repeat(2),
+        binds: std::iter::repeat_n(issue.binds, 2).flatten().collect(),
     }
 }
 
