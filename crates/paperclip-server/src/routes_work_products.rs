@@ -155,6 +155,9 @@ async fn resolve_issue_ref(state: &AppState, reference: &str) -> Result<Issue, A
 /// company access, tree readability or agent readability,
 /// project readability, and the conversation owner rule.
 async fn issue_visible(state: &AppState, actor: &Actor, issue: &Issue) -> Result<bool, ApiError> {
+    if !actor.can_access_company(issue.company_id) {
+        return Ok(false);
+    }
     issue_readable(&state.store, actor, issue)
         .await
         .map_err(|_| internal_error())
@@ -227,9 +230,6 @@ pub(crate) async fn work_product_read_exposure(
 ) -> Result<Exposure, ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
-    }
-    if !actor.can_access_company(issue.company_id) {
-        return Err(issue_not_found());
     }
     if !issue_visible(state, actor, issue).await? {
         return Err(issue_not_found());

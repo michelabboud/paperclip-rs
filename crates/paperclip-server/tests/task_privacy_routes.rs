@@ -21,6 +21,7 @@ const VIEWER: &str = "privacy-viewer-key";
 const AGENT: &str = "privacy-agent-key";
 const LABELLED: &str = "privacy-labelled-key";
 const ADMIN: &str = "privacy-admin-key";
+const STAMP: &str = "2026-01-01T00:00:00.000Z";
 
 struct World {
     store: Store,
@@ -182,6 +183,55 @@ impl World {
         id
     }
 
+    /// A document its agent wrote on this task.
+    async fn document(&self, issue: Uuid) {
+        let id = Uuid::now_v7().to_string();
+        for (sql, binds) in [
+            (
+                "INSERT INTO documents (id, company_id, title, latest_body, created_by_agent_id, \
+                 created_at, updated_at) VALUES (?, ?, 'Notes', 'Private words', ?, ?, ?)",
+                [&id, &self.company.to_string(), &self.agent.to_string()],
+            ),
+            (
+                "INSERT INTO issue_documents (id, company_id, issue_id, document_id, key, \
+                 created_at, updated_at) VALUES (?1, ?2, ?3, ?1, 'notes', ?4, ?5)",
+                [&id, &self.company.to_string(), &issue.to_string()],
+            ),
+        ] {
+            let mut query = sqlx::query(sql);
+            for value in binds.into_iter().map(String::as_str).chain([STAMP, STAMP]) {
+                query = query.bind(value);
+            }
+            query.execute(self.store.pool()).await.unwrap();
+        }
+    }
+
+    /// A vote on this task, with its export.
+    async fn feedback(&self, issue: Uuid) {
+        let (id, company, issue) = (
+            Uuid::now_v7().to_string(),
+            self.company.to_string(),
+            issue.to_string(),
+        );
+        for sql in [
+            "INSERT INTO feedback_votes (id, company_id, issue_id, target_type, target_id, \
+             author_user_id, vote, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'issue_comment', ?1, 'author', 'up', ?4, ?4)",
+            "INSERT INTO feedback_exports (id, company_id, feedback_vote_id, issue_id, \
+             author_user_id, target_type, target_id, vote, target_summary, created_at, updated_at) \
+             VALUES (?1, ?2, ?1, ?3, 'author', 'issue_comment', ?1, 'up', '{}', ?4, ?4)",
+        ] {
+            sqlx::query(sql)
+                .bind(&id)
+                .bind(&company)
+                .bind(&issue)
+                .bind(STAMP)
+                .execute(self.store.pool())
+                .await
+                .unwrap();
+        }
+    }
+
     async fn private_project(&self) -> Uuid {
         let created = self.store.create_project(self.company, None, "Vault", None);
         let id = created.await.unwrap().id;
@@ -333,6 +383,19 @@ async fn a_personal_chat_is_its_persons_and_its_agents_only() {
         }
         assert_eq!(w.ids(&tasks, key).await, [chat.to_string()], "{key}");
     }
+    // What was written in the chat follows it into the company's lists.
+    w.document(chat).await;
+    w.feedback(chat).await;
+    let artifacts = format!("/api/companies/{}/artifacts", w.company);
+    let feedback = format!("/api/companies/{}/feedback-traces", w.company);
+    for (key, seen) in [(OWNER, true), (ADMIN, false), (STRANGER, false)] {
+        for list in [&artifacts, &feedback] {
+            let (status, body) = w.send("GET", list, key, None).await;
+            assert_eq!(status, StatusCode::OK, "{key} {list} {body}");
+            let named = body.to_string().contains(&chat.to_string());
+            assert_eq!(named, seen, "{key} {list} {body}");
+        }
+    }
     // Nobody else, an administrator included.
     let nowhere = format!("/api/issues/{}", Uuid::now_v7());
     for key in [ADMIN, STRANGER] {
@@ -353,6 +416,30 @@ async fn a_personal_chat_is_its_persons_and_its_agents_only() {
             assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{key} {method} {tail}");
         }
         assert!(w.ids(&tasks, key).await.is_empty(), "{key}");
+    }
+    // Work its person holds together with the chat: an administrator
+    // sees the hold without the chat, and does not release it.
+    let above = w.private_task().await;
+    sqlx::query("UPDATE issues SET parent_id = ? WHERE id = ?")
+        .bind(above.to_string())
+        .bind(chat.to_string())
+        .execute(w.store.pool())
+        .await
+        .unwrap();
+    let holds = format!("/api/issues/{above}/tree-holds");
+    let pause = Some(json!({ "mode": "pause" }));
+    let (status, body) = w.send("POST", &holds, OWNER, pause).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body.to_string().contains(&chat.to_string()), "{body}");
+    let hold = body["hold"]["id"].as_str().unwrap();
+    let hold = format!("{holds}/{hold}");
+    let (status, body) = w.send("GET", &hold, ADMIN, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains(&chat.to_string()), "{body}");
+    for (key, expected) in [(ADMIN, StatusCode::FORBIDDEN), (OWNER, StatusCode::OK)] {
+        let release = format!("{hold}/release");
+        let (status, body) = w.send("POST", &release, key, Some(json!({}))).await;
+        assert_eq!(status, expected, "{key} {body}");
     }
     // An administrator does read ordinary private work.
     let secret = format!("/api/issues/{}", w.private_task().await);

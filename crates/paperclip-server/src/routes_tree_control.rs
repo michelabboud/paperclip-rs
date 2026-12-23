@@ -212,8 +212,7 @@ pub(crate) async fn filter_tree_references(
     mut details: Vec<&mut Map<String, Value>>,
     mut issues: BTreeSet<Uuid>,
 ) -> ApiResult<BTreeSet<Uuid>> {
-    if (issues.is_empty() && details.is_empty()) || board.is_some_and(|board| board.instance_admin)
-    {
+    if issues.is_empty() && details.is_empty() {
         return Ok(issues);
     }
     let mut holds = BTreeSet::new();
@@ -247,9 +246,6 @@ async fn filter_hold_projections(
     board: &TreeControlActor,
     holds: &mut [TreeHold],
 ) -> ApiResult<()> {
-    if board.instance_admin {
-        return Ok(());
-    }
     let ids = holds
         .iter()
         .filter_map(|hold| hold.members.as_ref())

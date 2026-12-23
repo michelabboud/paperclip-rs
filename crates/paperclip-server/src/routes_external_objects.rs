@@ -328,8 +328,6 @@ pub(crate) async fn sync_external_source_safely(
 struct ExternalIssueRow {
     id: Uuid,
     project_id: Option<Uuid>,
-    conversation_agent_id: Option<String>,
-    conversation_user_id: Option<String>,
 }
 
 fn external_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<ExternalIssueRow> {
@@ -337,8 +335,6 @@ fn external_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<ExternalIssueRow>
         id: Uuid::parse_str(&column_text(row, "id")?)
             .map_err(|err| StoreError::InvalidData("id".to_owned(), err.to_string()))?,
         project_id: column_opt_uuid(row, "project_id")?,
-        conversation_agent_id: column_opt_text(row, "conversation_agent_id")?,
-        conversation_user_id: column_opt_text(row, "conversation_user_id")?,
     })
 }
 
@@ -352,7 +348,7 @@ async fn load_external_issue_rows(
     for chunk in ordered.chunks(200) {
         let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
         let sql = format!(
-            "SELECT id, project_id, conversation_agent_id, conversation_user_id \
+            "SELECT id, project_id \
              FROM issues WHERE company_id = ? AND id IN ({placeholders})"
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(cid.to_string());
@@ -392,36 +388,20 @@ async fn readable_external_ids(
     if ids.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let rows = load_external_issue_rows(state, cid, &ids).await?;
     match actor {
         Actor::Board { .. } => {
             let Some(board) = tree_board_actor(actor) else {
                 return Err(ApiError::forbidden("board access required"));
             };
-            let base = state
+            state
                 .store
                 .readable_tree_issues(cid, &board, &ids)
                 .await
-                .map_err(ApiError::from)?;
-            let board_user = board_user_id(actor);
-            Ok(rows
-                .into_iter()
-                .filter(|row| base.contains(&row.id))
-                .filter(|row| match &row.conversation_user_id {
-                    Some(owner) => owner == &board_user,
-                    None => true,
-                })
-                .map(|row| row.id)
-                .collect())
+                .map_err(ApiError::from)
         }
         Actor::Agent {
-            agent_id,
-            responsible_user_id,
-            run_id,
-            ..
+            agent_id, run_id, ..
         } => {
-            let responsible = normalized_responsible(responsible_user_id);
-            let agent_text = agent_id.to_string();
             let scope = read_scope(actor).ok_or_else(concealed_issue)?;
             let base = state
                 .store
@@ -429,18 +409,8 @@ async fn readable_external_ids(
                 .await
                 .map_err(ApiError::from)?;
             let mut readable: BTreeSet<Uuid> = BTreeSet::new();
-            for row in rows.iter().filter(|row| base.contains(&row.id)) {
-                if !agent_row_visible(
-                    state,
-                    cid,
-                    row,
-                    *agent_id,
-                    &agent_text,
-                    responsible.as_deref(),
-                    *run_id,
-                )
-                .await?
-                {
+            for row in &load_external_issue_rows(state, cid, &base).await? {
+                if !agent_row_visible(state, cid, row, *agent_id, *run_id).await? {
                     continue;
                 }
                 readable.insert(row.id);
@@ -456,19 +426,8 @@ async fn agent_row_visible(
     cid: Uuid,
     row: &ExternalIssueRow,
     agent_id: Uuid,
-    agent_text: &str,
-    responsible: Option<&str>,
     run_id: Option<Uuid>,
 ) -> Result<bool, ApiError> {
-    if let Some(conversation_agent) = &row.conversation_agent_id {
-        if conversation_agent != agent_text {
-            return Ok(false);
-        }
-        if row.conversation_user_id.is_some() && row.conversation_user_id.as_deref() != responsible
-        {
-            return Ok(false);
-        }
-    }
     let context = IssueTrustContext {
         issue_id: row.id,
         company_id: cid,

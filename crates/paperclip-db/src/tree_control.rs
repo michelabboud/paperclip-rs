@@ -2541,8 +2541,6 @@ impl Store {
         let mut members = load_members(&mut tx, company_id, hold_id).await?;
         let candidates = if hold.mode == TreeMode::Pause {
             collect_resume_candidates(&mut tx, &hold, &members).await?
-        } else if actor.instance_admin {
-            BTreeSet::new()
         } else {
             tree_issues(&mut tx, company_id, root_id)
                 .await?
@@ -2550,17 +2548,15 @@ impl Store {
                 .map(|issue| issue.id)
                 .collect()
         };
-        if !actor.instance_admin {
-            let mut required = candidates.clone();
-            required.extend(members.iter().map(|member| member.issue_id));
-            required.insert(root_id);
-            let mut referenced = required.clone();
-            referenced.extend(members.iter().filter_map(|member| member.parent_issue_id));
-            let readable = readable_tree_issues_on(&mut tx, company_id, actor, &referenced).await?;
-            require_readable_scope(&required, &readable, root_id)?;
-            for member in &mut members {
-                member.parent_issue_id = member.parent_issue_id.filter(|id| readable.contains(id));
-            }
+        let mut required = candidates.clone();
+        required.extend(members.iter().map(|member| member.issue_id));
+        required.insert(root_id);
+        let mut referenced = required.clone();
+        referenced.extend(members.iter().filter_map(|member| member.parent_issue_id));
+        let readable = readable_tree_issues_on(&mut tx, company_id, actor, &referenced).await?;
+        require_readable_scope(&required, &readable, root_id)?;
+        for member in &mut members {
+            member.parent_issue_id = member.parent_issue_id.filter(|id| readable.contains(id));
         }
         options.require_supported_policy()?;
         let user_id = actor.user_id.as_str();

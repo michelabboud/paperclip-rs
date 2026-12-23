@@ -98,6 +98,12 @@ does not grant its project.
   shows a locked stub with the identifier. Diagnostics report how many
   were left out, as in TS. A workspace shows only when its project and
   every task using it are readable.
+- D76 No reader is exempt from the read rule. An administrator goes through
+  it like anyone else (the rule already lets them read ordinary private work),
+  so no route may skip it for them. Whoever ports the other personal task
+  kinds (responsibility dashboard and bar, status update, automation
+  conversation) must store `conversation_user_id`, since that is what makes a
+  chat personal.
 - D67 The rule lives once, in `crates/paperclip-db/src/
   resource_visibility.rs`, as a SQL condition with bound values. It is
   used by single reads, batches and lists, always before `LIMIT` and

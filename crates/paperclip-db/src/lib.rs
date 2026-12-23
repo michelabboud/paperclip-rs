@@ -41077,21 +41077,6 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn list_company_non_hidden_issue_ids(
-        &self,
-        company_id: Uuid,
-    ) -> StoreResult<std::collections::BTreeSet<Uuid>> {
-        let rows = sqlx::query("SELECT id FROM issues WHERE company_id = ? AND hidden_at IS NULL")
-            .bind(company_id.to_string())
-            .fetch_all(&self.pool)
-            .await?;
-        let mut out = std::collections::BTreeSet::new();
-        for row in &rows {
-            out.insert(parse_uuid("id", &text(row, "id")?)?);
-        }
-        Ok(out)
-    }
-
     pub async fn list_artifact_documents(
         &self,
         company_id: Uuid,

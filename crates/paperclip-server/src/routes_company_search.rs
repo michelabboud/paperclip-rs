@@ -2792,8 +2792,6 @@ struct SearchIssue {
     assignee_user_id: Option<String>,
     project_id: Option<String>,
     visibility: String,
-    conversation_agent_id: Option<String>,
-    conversation_user_id: Option<String>,
     origin_kind: Option<String>,
     origin_id: Option<String>,
     responsible_user_id: Option<String>,
@@ -2896,7 +2894,7 @@ fn rfc3339_json(text: &str) -> Value {
 
 const SEARCH_ISSUE_COLUMNS: &str = "id, identifier, title, description, status, priority, \
     assignee_agent_id, assignee_user_id, project_id, visibility, \
-    conversation_agent_id, conversation_user_id, origin_kind, origin_id, \
+    origin_kind, origin_id, \
     responsible_user_id, execution_run_id, created_at, updated_at";
 
 fn search_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<SearchIssue> {
@@ -2911,8 +2909,6 @@ fn search_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<SearchIssue> {
         assignee_user_id: opt_text(row, "assignee_user_id")?,
         project_id: opt_text(row, "project_id")?,
         visibility: req_text(row, "visibility")?,
-        conversation_agent_id: opt_text(row, "conversation_agent_id")?,
-        conversation_user_id: opt_text(row, "conversation_user_id")?,
         origin_kind: opt_text(row, "origin_kind")?,
         origin_id: opt_text(row, "origin_id")?,
         responsible_user_id: opt_text(row, "responsible_user_id")?,
@@ -3070,12 +3066,6 @@ async fn readable_search_issues(
                 if !base.contains(&id) {
                     continue;
                 }
-                if let Some(conversation_user) = &row.conversation_user_id
-                    && conversation_user != &board_user
-                {
-                    out.remove(&id);
-                    continue;
-                }
                 let is_dashboard = row
                     .origin_kind
                     .as_deref()
@@ -3117,11 +3107,6 @@ async fn readable_search_issues(
                     continue;
                 };
                 if !base.contains(&id) {
-                    continue;
-                }
-                if row.conversation_user_id.is_some()
-                    && row.conversation_agent_id.as_deref() != Some(agent_text.as_str())
-                {
                     continue;
                 }
                 let is_dashboard = row

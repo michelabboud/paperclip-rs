@@ -363,8 +363,6 @@ struct SummaryRow {
     assignee_user_id: Option<String>,
     visibility: String,
     scope: Option<String>,
-    conversation_agent_id: Option<String>,
-    conversation_user_id: Option<String>,
     created_by_user_id: Option<String>,
     created_by_agent_id: Option<String>,
     created_at: String,
@@ -389,7 +387,7 @@ enum SummarySelection<'a> {
 
 const SUMMARY_COLUMNS: &str = "id, company_id, title, identifier, status, updated_at, \
     parent_id, project_id, assignee_agent_id, assignee_user_id, visibility, scope, \
-    conversation_agent_id, conversation_user_id, created_by_user_id, created_by_agent_id, \
+    created_by_user_id, created_by_agent_id, \
     created_at, completed_at, execution_run_id, checkout_run_id, responsible_user_id, \
     origin_kind, origin_id, origin_run_id, origin_issue_id, project_workspace_id, \
     execution_workspace_id";
@@ -419,8 +417,6 @@ fn summary_row_from(
         assignee_user_id: row_opt_text(row, "assignee_user_id")?,
         visibility: row_text(row, "visibility")?,
         scope: row_opt_text(row, "scope")?,
-        conversation_agent_id: row_opt_text(row, "conversation_agent_id")?,
-        conversation_user_id: row_opt_text(row, "conversation_user_id")?,
         created_by_user_id: row_opt_text(row, "created_by_user_id")?,
         created_by_agent_id: row_opt_text(row, "created_by_agent_id")?,
         created_at: row_text(row, "created_at")?,
@@ -749,12 +745,6 @@ async fn readable_summary_ids(
                 if !base.contains(&id) {
                     continue;
                 }
-                if let Some(conversation_user) = &row.conversation_user_id
-                    && conversation_user != &board_user
-                {
-                    out.remove(&id);
-                    continue;
-                }
                 let is_dashboard = row
                     .origin_kind
                     .as_deref()
@@ -802,11 +792,6 @@ async fn readable_summary_ids(
                     continue;
                 };
                 if !base.contains(&id) {
-                    continue;
-                }
-                if row.conversation_user_id.is_some()
-                    && row.conversation_agent_id.as_deref() != Some(agent_id.to_string().as_str())
-                {
                     continue;
                 }
                 let is_dashboard = row

@@ -191,8 +191,6 @@ struct MineIssue {
     cancelled_at: Option<String>,
     created_at: String,
     updated_at: String,
-    conversation_agent_id: Option<String>,
-    conversation_user_id: Option<String>,
     responsible_user_id: Option<String>,
 }
 
@@ -201,8 +199,7 @@ const MINE_ISSUE_COLUMNS: &str = "id, company_id, project_id, project_workspace_
     assignee_agent_id, assignee_user_id, checkout_run_id, execution_run_id, \
     execution_locked_at, created_by_agent_id, created_by_user_id, issue_number, identifier, \
     origin_kind, origin_id, origin_run_id, billing_code, execution_workspace_id, started_at, \
-    completed_at, cancelled_at, created_at, updated_at, conversation_agent_id, \
-    conversation_user_id, responsible_user_id";
+    completed_at, cancelled_at, created_at, updated_at, responsible_user_id";
 
 fn mine_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<MineIssue> {
     Ok(MineIssue {
@@ -238,8 +235,6 @@ fn mine_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<MineIssue> {
         cancelled_at: opt_text(row, "cancelled_at")?,
         created_at: req_text(row, "created_at")?,
         updated_at: req_text(row, "updated_at")?,
-        conversation_agent_id: opt_text(row, "conversation_agent_id")?,
-        conversation_user_id: opt_text(row, "conversation_user_id")?,
         responsible_user_id: opt_text(row, "responsible_user_id")?,
     })
 }
@@ -414,12 +409,6 @@ async fn readable_mine_ids(
             continue;
         };
         if !base.contains(&id) {
-            continue;
-        }
-        if let Some(conversation_user) = &row.conversation_user_id
-            && conversation_user != &board_user
-        {
-            out.remove(&id);
             continue;
         }
         let is_dashboard = row

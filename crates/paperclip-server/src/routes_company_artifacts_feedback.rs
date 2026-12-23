@@ -31,7 +31,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Actor, BoardSource};
+use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
 use crate::services::authorization::read_scope;
@@ -73,41 +73,22 @@ fn bad(message: &str) -> ApiError {
     ApiError::bad_request(message.to_owned())
 }
 
-/// Resolve the readable-issue set for artifact/feedback
-/// filtering: instance admins see everything (`None`);
-/// everyone else is intersected with their readable subset.
+/// The tasks whose artifacts and feedback this caller may see.
+/// Nobody is exempt: an administrator does not read other
+/// people's personal chats.
 async fn allowed_issues(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
-) -> Result<Option<BTreeSet<Uuid>>, ApiError> {
-    if matches!(
-        actor,
-        Actor::Board {
-            instance_admin: true,
-            ..
-        } | Actor::Board {
-            source: BoardSource::LocalImplicit,
-            ..
-        }
-    ) {
-        return Ok(None);
-    }
-    let ids = state
-        .store
-        .list_company_non_hidden_issue_ids(company_id)
-        .await
-        .map_err(ApiError::from)?;
+) -> Result<BTreeSet<Uuid>, ApiError> {
     let Some(scope) = read_scope(actor) else {
-        return Ok(Some(BTreeSet::new()));
+        return Ok(BTreeSet::new());
     };
-    Ok(Some(
-        state
-            .store
-            .readable_issue_ids(company_id, &scope, &ids)
-            .await
-            .map_err(ApiError::from)?,
-    ))
+    state
+        .store
+        .all_readable_issue_ids(company_id, &scope)
+        .await
+        .map_err(ApiError::from)
 }
 
 /// Media kind for a content type (upstream
@@ -755,7 +736,7 @@ async fn list_company_artifacts(
                 query.agent_id,
                 query.group_issue_id,
                 query.q_like.as_deref(),
-                allowed.as_ref(),
+                Some(&allowed),
                 fetch_limit,
             )
             .await
@@ -773,7 +754,7 @@ async fn list_company_artifacts(
                 query.project_id,
                 query.group_issue_id,
                 query.q_like.as_deref(),
-                allowed.as_ref(),
+                Some(&allowed),
             )
             .await
             .map_err(ApiError::from)?;
@@ -825,7 +806,7 @@ async fn list_company_artifacts(
                 query.agent_id,
                 query.group_issue_id,
                 query.q_like.as_deref(),
-                allowed.as_ref(),
+                Some(&allowed),
             )
             .await
             .map_err(ApiError::from)?;
@@ -900,7 +881,7 @@ async fn list_company_artifacts(
     }
     let nodes = state
         .store
-        .load_artifact_issue_nodes(company_id, &seed_ids, allowed.as_ref())
+        .load_artifact_issue_nodes(company_id, &seed_ids, Some(&allowed))
         .await
         .map_err(ApiError::from)?;
 
@@ -1187,7 +1168,7 @@ async fn list_company_feedback_traces(
             from.as_deref(),
             to.as_deref(),
             shared_only,
-            allowed.as_ref(),
+            Some(&allowed),
         )
         .await
         .map_err(ApiError::from)?;
