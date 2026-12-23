@@ -649,7 +649,7 @@ async fn adopt_202_binding_visible_and_activity_persisted() {
 }
 
 #[tokio::test]
-async fn gates_agent_403_mutations_empty_repositories_and_cross_company_404() {
+async fn gates_agent_403_mutations_readable_repositories_and_cross_company_404() {
     let (router, store) = setup().await;
     let company_id = make_company(&store, "L31F").await;
     let other_company = make_company(&store, "L31G").await;
@@ -677,13 +677,9 @@ async fn gates_agent_403_mutations_empty_repositories_and_cross_company_404() {
     )
     .await;
 
-    // Agent reads the list in its own company (200), but
-    // project-repositories answers []: this fixture
-    // agent's responsible user `user-1` does not exist,
-    // so the E35-8 `project:read` decide denies every
-    // project (responsible intersection). The shortcut
-    // is gone; a live responsible user reads open rows
-    // (Phase 35 visibility tests).
+    // The agent reads the list in its own company. Its key's label,
+    // `user-1`, is no user ID, so it reads with its own rights (W2-17
+    // D73): an open project's repositories, not a private one's.
     let (status, body) = send(
         router.clone(),
         request(
@@ -704,7 +700,25 @@ async fn gates_agent_403_mutations_empty_repositories_and_cross_company_404() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().expect("array").len(), 1, "{body}");
+    assert_eq!(body[0]["projectId"], json!(project.id.to_string()));
+    sqlx::query("UPDATE projects SET visibility = 'private' WHERE id = ?")
+        .bind(project.id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("make private");
+    let (status, body) = send(
+        router.clone(),
+        request(Method::GET, &repos_uri, Some("agent-key"), json!(null)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!([]));
+    sqlx::query("UPDATE projects SET visibility = 'open' WHERE id = ?")
+        .bind(project.id.to_string())
+        .execute(store.pool())
+        .await
+        .expect("make open again");
 
     // Agent mutations are board-only: 403 same-company.
     let adopt_uri = format!("{}/adopt-project", sources_uri(company_id));
