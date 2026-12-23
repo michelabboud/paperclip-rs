@@ -14,7 +14,7 @@
 //! connection owns its cursors and a bounded outbound queue, and the
 //! socket closes cleanly on send failure or disconnect. Every poll
 //! tick first re-proves the handshake credential against current
-//! store state (see [`LiveCredential::still_valid`]): a revoked or
+//! store state (see [`LiveCredential::current_scope`]): a revoked or
 //! expired key, a terminated agent, a removed membership, or a dead
 //! session closes the socket instead of streaming until the client
 //! disconnects.
@@ -36,6 +36,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
 use uuid::Uuid;
 
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_domain::HeartbeatRun;
 
 use crate::AppState;
@@ -44,6 +45,7 @@ use crate::auth::{
     sha256_hex,
 };
 use crate::error::ApiError;
+use crate::services::authorization::{agent_person, read_scope};
 use crate::services::run_token::peek_run_id;
 
 /// Poll cadence for run/activity fetches (contract section 11.5).
@@ -149,26 +151,31 @@ enum LiveCredential {
 }
 
 impl LiveCredential {
-    /// Whether the handshake authorization still holds for
-    /// `company_id`. Every arm re-resolves against the store and
-    /// re-binds the result to the actor identity captured at
-    /// extraction; session memberships/admin flag are rebuilt fresh
-    /// so removal or demotion closes the socket at the next tick.
-    async fn still_valid(&self, store: &paperclip_db::Store, company_id: Uuid) -> bool {
+    /// What this socket may read now, or `None` once the handshake
+    /// authorization no longer holds for `company_id`. Every arm
+    /// re-resolves against the store and re-binds the result to the
+    /// actor identity captured at extraction; session memberships and
+    /// the admin flag are rebuilt fresh, so removal closes the socket
+    /// and demotion narrows it at the next tick. `admitted` is the
+    /// handshake's scope: a run token's person is in its signed
+    /// claims, not in the store.
+    async fn current_scope(
+        &self,
+        store: &paperclip_db::Store,
+        company_id: Uuid,
+        admitted: &ReadScope,
+    ) -> Option<ReadScope> {
         match self {
-            Self::LocalImplicit => true,
-            Self::Invalid => false,
+            Self::LocalImplicit => Some(admitted.clone()),
+            Self::Invalid => None,
             Self::AgentKey {
                 key_hash,
                 agent_id,
                 company_id: own,
             } => {
-                let Ok(Some((key_agent, key_company, responsible_user))) =
-                    store.agent_by_key_hash(key_hash).await
-                else {
-                    return false;
-                };
-                *own == company_id
+                let (key_agent, key_company, responsible_user) =
+                    store.agent_by_key_hash(key_hash).await.ok()??;
+                let valid = *own == company_id
                     && key_agent == *agent_id
                     && key_company == *own
                     && crate::auth::require_agent_key_delegation(
@@ -179,29 +186,26 @@ impl LiveCredential {
                     )
                     .await
                     .is_ok()
-                    && agent_still_readable(store, *agent_id, company_id).await
+                    && agent_still_readable(store, *agent_id, company_id).await;
+                valid.then(|| ReadScope::Agent {
+                    agent_id: *agent_id,
+                    on_behalf_of: agent_person(&responsible_user),
+                })
             }
             Self::BoardKey { key_hash, user_id } => {
-                let Ok(Some(actor @ Actor::Board { user_id: uid, .. })) =
-                    board_key_actor(store, key_hash, &Method::GET).await
-                else {
-                    return false;
-                };
-                uid == *user_id && actor.can_access_company(company_id)
+                let actor = board_key_actor(store, key_hash, &Method::GET)
+                    .await
+                    .ok()??;
+                board_scope(&actor, *user_id, company_id)
             }
             Self::Session {
                 token_hash,
                 user_id,
             } => {
-                let Ok(Some((_session_id, user, _expires_at))) =
-                    store.get_session_user(token_hash).await
-                else {
-                    return false;
-                };
-                user.id == *user_id
-                    && session_board_actor(store, &user, &Method::GET)
-                        .await
-                        .is_ok_and(|actor| actor.can_access_company(company_id))
+                let (_session_id, user, _expires_at) =
+                    store.get_session_user(token_hash).await.ok()??;
+                let actor = session_board_actor(store, &user, &Method::GET).await.ok()?;
+                board_scope(&actor, *user_id, company_id)
             }
             Self::RunToken {
                 token_hash,
@@ -209,45 +213,55 @@ impl LiveCredential {
                 agent_id,
                 company_id: own,
             } => {
-                let Ok(Some(row)) = store.get_run_token_row(*run_id).await else {
-                    return false;
-                };
+                let row = store.get_run_token_row(*run_id).await.ok()??;
                 if row.company_id != *own || row.agent_id != *agent_id || *own != company_id {
-                    return false;
+                    return None;
                 }
                 if !matches!(
                     row.status.as_str(),
                     "queued" | "running" | "scheduled_retry"
                 ) {
-                    return false;
+                    return None;
                 }
                 if !bool::from(token_hash.as_bytes().ct_eq(row.token_hash.as_bytes())) {
-                    return false;
+                    return None;
                 }
-                let Ok(expires) = time::OffsetDateTime::parse(
+                let expires = time::OffsetDateTime::parse(
                     &row.expires_at,
                     &time::format_description::well_known::Rfc3339,
-                ) else {
-                    return false;
-                };
+                )
+                .ok()?;
                 if expires <= paperclip_domain::now() {
-                    return false;
+                    return None;
                 }
-                if let Some(responsible_user_id) = &row.responsible_user_id
-                    && crate::auth::require_agent_key_delegation(
+                if let Some(responsible_user_id) = &row.responsible_user_id {
+                    crate::auth::require_agent_key_delegation(
                         store,
                         company_id,
                         responsible_user_id,
                         &Method::GET,
                     )
                     .await
-                    .is_err()
-                {
-                    return false;
+                    .ok()?;
                 }
-                agent_still_readable(store, *agent_id, company_id).await
+                agent_still_readable(store, *agent_id, company_id)
+                    .await
+                    .then(|| admitted.clone())
             }
         }
+    }
+}
+
+/// The scope of a freshly resolved person, if it is still the one who
+/// connected and still belongs to the company.
+fn board_scope(actor: &Actor, expected: Uuid, company_id: Uuid) -> Option<ReadScope> {
+    match actor {
+        Actor::Board { user_id, .. }
+            if *user_id == expected && actor.can_access_company(company_id) =>
+        {
+            read_scope(actor)
+        }
+        _ => None,
     }
 }
 
@@ -277,7 +291,7 @@ async fn agent_still_readable(
 /// then session cookie, then loopback implicit) and the resolved
 /// `Actor` variant says which store lookup succeeded, so no second
 /// authorization decision is made here. For run tokens the looked-up
-/// run id is only a hint: `still_valid` re-binds the run row to the
+/// run id is only a hint: `current_scope` re-binds the run row to the
 /// token hash and actor identity before trusting it.
 fn credential_for(parts: &Parts, actor: &Actor) -> LiveCredential {
     if let Some(raw) = bearer_raw(parts) {
@@ -412,12 +426,14 @@ async fn company_events_ws(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     actor.require_company(cid)?;
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
     let store = state.store.clone();
     Ok(ws
         .max_message_size(MAX_INBOUND)
         .max_frame_size(MAX_INBOUND)
         .on_upgrade(move |socket| async move {
-            run_connection(socket, store, cid, credential).await;
+            run_connection(socket, store, cid, credential, scope).await;
         }))
 }
 
@@ -434,6 +450,8 @@ struct LiveConnection {
     store: paperclip_db::Store,
     company_id: Uuid,
     credential: LiveCredential,
+    /// What the caller may read, renewed with the credential each tick.
+    scope: ReadScope,
     tx: mpsc::Sender<Outbound>,
     next_id: u64,
     activity_cursor: Option<(String, String)>,
@@ -449,12 +467,14 @@ impl LiveConnection {
         store: paperclip_db::Store,
         company_id: Uuid,
         credential: LiveCredential,
+        scope: ReadScope,
         tx: mpsc::Sender<Outbound>,
     ) -> Self {
         Self {
             store,
             company_id,
             credential,
+            scope,
             tx,
             next_id: 0,
             activity_cursor: None,
@@ -520,7 +540,14 @@ impl LiveConnection {
                 Err(_) => Vec::new(),
             },
         };
-        for run_id in run_ids {
+        // A run whose task the caller may not read is not mentioned.
+        let wanted = run_ids.iter().copied().collect();
+        let readable = self
+            .store
+            .readable_run_ids(self.company_id, &self.scope, &wanted)
+            .await
+            .unwrap_or_default();
+        for run_id in run_ids.into_iter().filter(|id| readable.contains(id)) {
             self.poll_run(run_id).await;
         }
         self.poll_activity().await;
@@ -584,7 +611,7 @@ impl LiveConnection {
         if self.activity_cursor.is_none() {
             let Ok(rows) = self
                 .store
-                .list_activity(self.company_id, ACTIVITY_LIMIT)
+                .list_activity(self.company_id, &self.scope, ACTIVITY_LIMIT)
                 .await
             else {
                 return;
@@ -605,7 +632,7 @@ impl LiveConnection {
         let cursor = self.activity_cursor.clone().expect("checked above");
         let Ok(rows) = self
             .store
-            .list_activity_since(self.company_id, Some(&cursor), ACTIVITY_LIMIT)
+            .list_activity_since(self.company_id, &self.scope, Some(&cursor), ACTIVITY_LIMIT)
             .await
         else {
             return;
@@ -632,6 +659,7 @@ async fn run_connection(
     store: paperclip_db::Store,
     company_id: Uuid,
     credential: LiveCredential,
+    scope: ReadScope,
 ) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Outbound>(OUTBOUND_QUEUE);
@@ -649,7 +677,7 @@ async fn run_connection(
         let _ = sink.flush().await;
     });
 
-    let mut conn = LiveConnection::new(store, company_id, credential, tx);
+    let mut conn = LiveConnection::new(store, company_id, credential, scope, tx);
     let _ = conn.send_frame("live.hello", json!({ "capabilities": ["run-interests"] }));
 
     let mut tick = interval(POLL_INTERVAL);
@@ -676,9 +704,14 @@ async fn run_connection(
                 // membership, or dead session closes the socket here
                 // (the writer flushes already-queued frames, then
                 // Close) instead of streaming until disconnect.
-                if !conn.credential.still_valid(&conn.store, company_id).await {
+                let Some(scope) = conn
+                    .credential
+                    .current_scope(&conn.store, company_id, &conn.scope)
+                    .await
+                else {
                     break;
-                }
+                };
+                conn.scope = scope;
                 conn.poll_once().await;
             }
             _ = ping.tick() => {
@@ -942,7 +975,12 @@ mod tests {
             key_hash,
             user_id: user.id,
         };
-        assert!(credential.still_valid(&store, company.id).await);
+        assert!(
+            credential
+                .current_scope(&store, company.id, &ReadScope::System)
+                .await
+                .is_some()
+        );
         sqlx::query(
             "UPDATE company_memberships SET status = 'suspended' \
              WHERE company_id = ? AND principal_type = 'user' AND principal_id = ?",
@@ -952,7 +990,12 @@ mod tests {
         .execute(store.pool())
         .await
         .unwrap();
-        assert!(!credential.still_valid(&store, company.id).await);
+        assert!(
+            credential
+                .current_scope(&store, company.id, &ReadScope::System)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -999,19 +1042,34 @@ mod tests {
             agent_id: agent.id,
             company_id: company.id,
         };
-        assert!(credential.still_valid(&store, company.id).await);
+        assert!(
+            credential
+                .current_scope(&store, company.id, &ReadScope::System)
+                .await
+                .is_some()
+        );
         let membership_id = membership["id"].as_str().unwrap().parse().unwrap();
         store
             .archive_member_tx(company.id, membership_id)
             .await
             .unwrap();
-        assert!(!credential.still_valid(&store, company.id).await);
+        assert!(
+            credential
+                .current_scope(&store, company.id, &ReadScope::System)
+                .await
+                .is_none()
+        );
         sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = NULL WHERE id = ?")
             .bind(run_id.to_string())
             .execute(store.pool())
             .await
             .unwrap();
-        assert!(credential.still_valid(&store, company.id).await);
+        assert!(
+            credential
+                .current_scope(&store, company.id, &ReadScope::System)
+                .await
+                .is_some()
+        );
     }
 
     #[test]

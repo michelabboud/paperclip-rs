@@ -978,7 +978,12 @@ fn list_activity_since_pages_forward_from_cursor() {
             )
         };
         let all = store
-            .list_activity_since(company.id, None, 10)
+            .list_activity_since(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                None,
+                10,
+            )
             .await
             .expect("since none");
         assert_eq!(all.len(), 3);
@@ -986,14 +991,24 @@ fn list_activity_since_pages_forward_from_cursor() {
         assert_eq!(actions, ["first", "second", "third"]);
         let after_first = key(&all[0]);
         let rest = store
-            .list_activity_since(company.id, Some(&after_first), 10)
+            .list_activity_since(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                Some(&after_first),
+                10,
+            )
             .await
             .expect("since first");
         let rest_actions: Vec<&str> = rest.iter().map(|r| r["action"].as_str().unwrap()).collect();
         assert_eq!(rest_actions, ["second", "third"]);
         let after_last = key(&all[2]);
         let empty = store
-            .list_activity_since(company.id, Some(&after_last), 10)
+            .list_activity_since(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                Some(&after_last),
+                10,
+            )
             .await
             .expect("since last");
         assert!(empty.is_empty());

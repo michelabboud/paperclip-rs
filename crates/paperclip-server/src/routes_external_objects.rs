@@ -375,10 +375,8 @@ fn normalized_responsible(raw: &str) -> Option<String> {
     }
 }
 
-/// Intersect requested IDs with the issues this actor may read in the
-/// company: board tree visibility (plus personal-conversation owner)
-/// for board actors; project authorization, open/private rules,
-/// conversation matching and the low-trust run boundary for agents.
+/// The requested tasks this caller may read (the shared read rule),
+/// and for agents also the low-trust run boundary.
 async fn readable_external_ids(
     state: &AppState,
     actor: &Actor,

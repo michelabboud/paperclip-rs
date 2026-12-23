@@ -14,7 +14,8 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
-use paperclip_domain::{AdapterType, AgentRole, AgentStatus};
+use paperclip_db::NewIssue;
+use paperclip_domain::{AdapterType, AgentRole, AgentStatus, IssuePriority};
 use paperclip_server::AppState;
 use paperclip_server::app;
 use paperclip_server::auth::{hash_agent_key, sha256_hex};
@@ -338,6 +339,7 @@ async fn event_round_trip_over_tcp() {
         .await
         .expect("memory store");
     let (cid, agent_id) = seed_agent(&store, "Alpha", "ALP", "agent-a-key").await;
+    let issue = seed_issue(&store, cid).await.to_string();
     store
         .log_activity(
             cid,
@@ -345,7 +347,7 @@ async fn event_round_trip_over_tcp() {
             &agent_id.to_string(),
             "issue.comment_added",
             "issue",
-            "issue-1",
+            &issue,
             Some(agent_id),
             None,
             &json!({ "body": "hello" }),
@@ -382,7 +384,7 @@ async fn event_round_trip_over_tcp() {
         frame["type"] == "activity.logged" && frame["payload"]["action"] == "issue.comment_added"
     })
     .await;
-    assert_eq!(activity["payload"]["entityId"], "issue-1");
+    assert_eq!(activity["payload"]["entityId"], issue);
     assert_eq!(activity["payload"]["agentId"], agent_id.to_string());
     assert!(activity["payload"].get("details").is_none());
 
@@ -394,7 +396,7 @@ async fn event_round_trip_over_tcp() {
             &agent_id.to_string(),
             "issue.updated",
             "issue",
-            "issue-1",
+            &issue,
             Some(agent_id),
             None,
             &json!({}),
@@ -526,6 +528,21 @@ async fn seed_session_member(store: &paperclip_db::Store) -> (Uuid, Uuid, String
     (company.id, user.id, raw_token.to_owned())
 }
 
+async fn seed_issue(store: &paperclip_db::Store, cid: Uuid) -> Uuid {
+    let new = NewIssue {
+        project_id: None,
+        goal_id: None,
+        parent_id: None,
+        title: "Task".to_owned(),
+        description: None,
+        priority: IssuePriority::Medium,
+        assignee_agent_id: None,
+        assignee_user_id: None,
+        blocked_by_issue_ids: vec![],
+    };
+    store.create_issue(cid, new).await.expect("issue").id
+}
+
 async fn log_marker(store: &paperclip_db::Store, cid: Uuid, agent_id: Option<Uuid>, action: &str) {
     store
         .log_activity(
@@ -533,8 +550,8 @@ async fn log_marker(store: &paperclip_db::Store, cid: Uuid, agent_id: Option<Uui
             "agent",
             "live-events-test",
             action,
-            "issue",
-            "issue-1",
+            "company",
+            &cid.to_string(),
             agent_id,
             None,
             &json!({}),
@@ -734,5 +751,99 @@ async fn suspended_board_key_owner_closes_live_connection() {
     log_marker(&store, cid, None, "issue.after_suspension").await;
 
     expect_server_close(&mut client, "issue.after_suspension").await;
+    server.abort();
+}
+
+/// What a socket may read is renewed each tick: an administrator who
+/// is demoted keeps the connection but stops hearing of private work.
+#[tokio::test]
+async fn live_frames_follow_the_read_rule() {
+    let store = paperclip_db::Store::connect_memory()
+        .await
+        .expect("memory store");
+    let (cid, user_id, raw_token) = seed_session_member(&store).await;
+    let secret = seed_issue(&store, cid).await;
+    sqlx::query("UPDATE issues SET visibility = 'private', privacy_root_issue_id = id")
+        .execute(store.pool())
+        .await
+        .expect("private task");
+    let agent = store
+        .create_agent(
+            cid,
+            "Worker",
+            AgentRole::Engineer,
+            &AdapterType::new("process").expect("adapter"),
+            &json!({}),
+            None,
+            false,
+        )
+        .await
+        .expect("agent");
+    let run = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, \
+         created_at, updated_at) VALUES (?, ?, ?, 'issue', ?, 'queued', \
+         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(run.to_string())
+    .bind(cid.to_string())
+    .bind(agent.id.to_string())
+    .bind(secret.to_string())
+    .execute(store.pool())
+    .await
+    .expect("run");
+    let set_admin = async |admin: bool| {
+        sqlx::query("UPDATE \"user\" SET is_instance_admin = ? WHERE id = ?")
+            .bind(i64::from(admin))
+            .bind(user_id.to_string())
+            .execute(store.pool())
+            .await
+            .expect("admin flag");
+    };
+    let log_secret = async |action: &str| {
+        store
+            .log_activity(
+                cid,
+                "user",
+                "someone",
+                action,
+                "issue",
+                &secret.to_string(),
+                None,
+                None,
+                &json!({}),
+            )
+            .await
+            .expect("activity");
+    };
+    set_admin(true).await;
+    log_secret("issue.while_admin").await;
+
+    let (addr, server) = serve(store.clone()).await;
+    let path = format!("/api/companies/{cid}/events/ws");
+    let cookie = format!("pc_session={raw_token}");
+    let mut client = connect_and_say_hello(addr, &path, Some(&cookie)).await;
+    let status = wait_for_json(&mut client, |frame| frame["type"] == "heartbeat.run.status").await;
+    assert_eq!(status["payload"]["issueId"], json!(secret));
+    require_flow(&mut client, "issue.while_admin").await;
+
+    set_admin(false).await;
+    settle_polls().await;
+    sqlx::query("UPDATE heartbeat_runs SET status = 'running' WHERE id = ?")
+        .bind(run.to_string())
+        .execute(store.pool())
+        .await
+        .expect("run status");
+    log_secret("issue.after_demotion").await;
+    settle_polls().await;
+    log_marker(&store, cid, None, "company.marker").await;
+    // Everything up to the marker, which the same reader does get.
+    wait_for_json(&mut client, |frame| {
+        let text = frame.to_string();
+        assert!(!text.contains(&secret.to_string()), "{frame}");
+        assert!(!text.contains(&run.to_string()), "{frame}");
+        frame["payload"]["action"] == "company.marker"
+    })
+    .await;
     server.abort();
 }

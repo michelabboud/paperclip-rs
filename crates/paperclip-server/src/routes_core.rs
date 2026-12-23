@@ -19,7 +19,7 @@ use axum::routing::{delete, get, patch, post};
 use paperclip_db::{AgentUpdate, SecretRef, Store, UserSecretDeclarationRef};
 use paperclip_domain::{
     AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
-    DEFAULT_ISSUE_PREFIX, GoalLevel, GoalStatus, ProjectStatus,
+    DEFAULT_ISSUE_PREFIX, GoalLevel, GoalStatus, HeartbeatRun, ProjectStatus,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -29,7 +29,7 @@ use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::services::authorization::{
-    read_scope, redact_issue_references, require_readable_project,
+    read_scope, redact_issue_references, require_readable_project, require_readable_run,
 };
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -2250,7 +2250,80 @@ async fn list_heartbeat_runs(
         .unwrap_or(50)
         .clamp(1, 500);
     let runs = state.store.list_runs(cid, limit).await?;
-    ok(to_json(&runs)?)
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    let ids = runs.iter().map(|run| run.id).collect();
+    let readable = state.store.readable_run_ids(cid, &scope, &ids).await?;
+    let rows = runs
+        .iter()
+        .map(|run| {
+            if readable.contains(&run.id) {
+                to_json(run)
+            } else {
+                locked_run_row(run)
+            }
+        })
+        .collect::<Result<Vec<Value>, ApiError>>()?;
+    ok(Value::Array(rows))
+}
+
+/// What the list says about a run whose task the caller may not read
+/// (TS `redactHeartbeatRunListRow`): who ran, when, how it ended and
+/// what it cost, but not which task or what was said.
+fn locked_run_row(run: &HeartbeatRun) -> Result<Value, ApiError> {
+    let number = |source: &Option<Value>, keys: &[&str]| {
+        let source = source.as_ref()?;
+        keys.iter().find_map(|key| {
+            let value = source.get(key)?;
+            value
+                .as_f64()
+                .or_else(|| value.as_str()?.trim().parse().ok())
+                .filter(|number: &f64| number.is_finite())
+                .and_then(serde_json::Number::from_f64)
+        })
+    };
+    let count = |keys: &[&str]| {
+        let number = number(&run.usage_json, keys)?;
+        // Token counts are whole numbers; keep them so in JSON.
+        Some(number.as_f64()?.round() as i64)
+    };
+    let usage = json!({
+        "inputTokens": count(&["inputTokens", "input_tokens"]),
+        "cachedInputTokens": count(&["cachedInputTokens", "cached_input_tokens"]),
+        "outputTokens": count(&["outputTokens", "output_tokens"]),
+        "totalTokens": count(&["totalTokens", "total_tokens"]),
+    });
+    let counted = usage
+        .as_object()
+        .is_some_and(|usage| usage.values().any(|value| !value.is_null()));
+    let costs = ["costUsd", "cost_usd", "total_cost_usd"];
+    let cost = number(&run.result_json, &costs).or_else(|| number(&run.usage_json, &costs));
+    let duration = run.started_at.map(|started| {
+        let ended = run.finished_at.unwrap_or_else(paperclip_domain::now);
+        (ended - started).whole_milliseconds().max(0) as i64
+    });
+    let mut row = to_json(run)?;
+    if let Some(row) = row.as_object_mut() {
+        row.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "id" | "companyId"
+                    | "agentId"
+                    | "invocationSource"
+                    | "status"
+                    | "startedAt"
+                    | "finishedAt"
+                    | "createdAt"
+                    | "updatedAt"
+            )
+        });
+        row.insert("durationMs".to_owned(), json!(duration));
+        row.insert("costUsd".to_owned(), json!(cost));
+        let usage = if counted { usage } else { Value::Null };
+        row.insert("usageJson".to_owned(), usage);
+        row.insert("redacted".to_owned(), json!(true));
+    }
+    Ok(row)
 }
 
 async fn get_heartbeat_run(
@@ -2259,9 +2332,9 @@ async fn get_heartbeat_run(
     Path(run_id): Path<String>,
 ) -> JsonResult {
     let run_id = path_uuid(&run_id)?;
-    let run = state.store.get_run(run_id).await?;
-    actor.require_company(run.company_id)?;
-    ok(to_json(&run)?)
+    ok(to_json(
+        &require_readable_run(&state.store, &actor, run_id).await?,
+    )?)
 }
 
 async fn list_heartbeat_run_events(
@@ -2270,8 +2343,7 @@ async fn list_heartbeat_run_events(
     Path(run_id): Path<String>,
 ) -> JsonResult {
     let run_id = path_uuid(&run_id)?;
-    let run = state.store.get_run(run_id).await?;
-    actor.require_company(run.company_id)?;
+    require_readable_run(&state.store, &actor, run_id).await?;
     let events = state.store.list_run_events(run_id).await?;
     ok(Value::Array(events))
 }
@@ -2282,7 +2354,7 @@ async fn cancel_heartbeat_run(
     Path(run_id): Path<String>,
 ) -> JsonResult {
     let run_id = path_uuid(&run_id)?;
-    let run = state.store.get_run(run_id).await?;
+    let run = require_readable_run(&state.store, &actor, run_id).await?;
     require_company_board(&actor, run.company_id)?;
     let cancelled = state.store.cancel_run(run_id).await?;
     crate::services::heartbeat::signal_cancel(&run_id);

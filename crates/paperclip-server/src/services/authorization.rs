@@ -33,9 +33,10 @@ use std::collections::BTreeSet;
 
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::{
-    AuthorizationInputs, GrantSnapshot, IssueCreator, MembershipSnapshot, Store, WorkerBindingAuth,
+    AuthorizationInputs, GrantSnapshot, IssueCreator, MembershipSnapshot, Store, StoreError,
+    WorkerBindingAuth,
 };
-use paperclip_domain::{Issue, Project};
+use paperclip_domain::{HeartbeatRun, Issue, Project};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -990,6 +991,34 @@ pub async fn require_readable_issue(
     }
     actor.require_company(issue.company_id)?;
     Ok(issue)
+}
+
+/// The run, if this caller may read its task. A foreign or unreadable
+/// run answers as a missing one, before any other refusal.
+pub async fn require_readable_run(
+    store: &Store,
+    actor: &Actor,
+    run_id: Uuid,
+) -> Result<HeartbeatRun, ApiError> {
+    let Some(scope) = read_scope(actor) else {
+        return Err(ApiError::unauthorized("authentication required"));
+    };
+    let missing = || ApiError::not_found("Heartbeat run not found");
+    let run = match store.get_run(run_id).await {
+        Ok(run) => run,
+        Err(StoreError::NotFound(_)) => return Err(missing()),
+        Err(err) => return Err(err.into()),
+    };
+    if !actor.can_access_company(run.company_id)
+        || store
+            .readable_run_ids(run.company_id, &scope, &BTreeSet::from([run.id]))
+            .await?
+            .is_empty()
+    {
+        return Err(missing());
+    }
+    actor.require_company(run.company_id)?;
+    Ok(run)
 }
 
 /// [`require_readable_issue`] for a project.

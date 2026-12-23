@@ -103,7 +103,10 @@ does not grant its project.
   so no route may skip it for them. Whoever ports the other personal task
   kinds (responsibility dashboard and bar, status update, automation
   conversation) must store `conversation_user_id`, since that is what makes a
-  chat personal.
+  chat personal. Releasing a hold needs read access to every task in it,
+  which is stricter than TS (root only). Chats have no parent today; if they
+  can ever be filed under other work, someone must still be able to release
+  the hold after the chat's person has left.
 - D67 The rule lives once, in `crates/paperclip-db/src/
   resource_visibility.rs`, as a SQL condition with bound values. It is
   used by single reads, batches and lists, always before `LIMIT` and
@@ -147,7 +150,9 @@ does not grant its project.
   skill browsing and scanning, catalog previews and an agent's project
   access; a work product placed on a hidden project or workspace; one
   answer for hidden and missing on agents' chat reads and for
-  signed-out callers.
+  signed-out callers. Project names and IDs in company-wide lists
+  (artifacts, feedback, search, inbox), and environment leases (TS does
+  not filter leases; here D76 applies to them too).
 - **S4 Dispatch.** Recheck before a run is admitted and before the
   prompt is built. Settlement and lock release still finish after
   access is lost.

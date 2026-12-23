@@ -25,7 +25,7 @@ use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::services::authorization::{
     issue_readable, read_scope, redact_issue_references, require_readable_issue,
-    retain_readable_issues,
+    require_readable_run, retain_readable_issues,
 };
 
 type HandlerResult = Result<Response, ApiError>;
@@ -2613,9 +2613,11 @@ async fn list_activity(
         }
         None => 100,
     };
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
     let rows = state
         .store
-        .list_activity(cid, limit)
+        .list_activity(cid, &scope, limit)
         .await
         .map_err(ApiError::from)?;
     // Visibility post-filter (Phase 35 E35-9; upstream
@@ -2626,10 +2628,8 @@ async fn list_activity(
     // the entity skill is visible (absent skill ⇒ drop,
     // the EXISTS arm); `company_skill_source` rows keep
     // only when the entity id is in the visible set
-    // (unrestricted ⇒ keep all; DenyAll ⇒ drop all). The
-    // `project` arm rides the deferred issue/project
-    // read-privacy slice (§8) and passes through, as do
-    // all other entity types.
+    // (unrestricted ⇒ keep all; DenyAll ⇒ drop all). Entries
+    // about tasks and projects were filtered in the query.
     let mut visibility: Option<crate::services::skill_access::SkillVisibility> = None;
     let mut source_ids: Option<Option<std::collections::HashSet<Uuid>>> = None;
     let mut kept: Vec<Value> = Vec::with_capacity(rows.len());
@@ -4143,22 +4143,15 @@ async fn issues_for_run(
     Path(run_id): Path<String>,
 ) -> HandlerResult {
     // Oracle closure (binding): anon 401; every miss/deny
-    // answers 200 [] indistinguishable (recorded divergence:
-    // company membership is the read gate; upstream adds an
-    // issue:read decide with no Rust substrate).
-    if matches!(actor, Actor::None) {
-        return Err(ApiError::unauthorized("authentication required"));
-    }
+    // answers 200 [] indistinguishable.
     let empty = || json_response(StatusCode::OK, json!([]));
     let Ok(run_uuid) = Uuid::parse_str(&run_id) else {
         return Ok(empty());
     };
-    let run = match state.store.get_run(run_uuid).await {
-        Ok(run) => run,
+    match require_readable_run(&state.store, &actor, run_uuid).await {
+        Ok(_) => {}
+        Err(err @ ApiError::Unauthorized(_)) => return Err(err),
         Err(_) => return Ok(empty()),
-    };
-    if actor.require_company(run.company_id).is_err() {
-        return Ok(empty());
     }
     let rows = match state.store.issues_for_run(run_uuid).await {
         Ok(rows) => rows,

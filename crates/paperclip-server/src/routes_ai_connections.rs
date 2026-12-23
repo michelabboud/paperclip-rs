@@ -2631,7 +2631,11 @@ mod tests {
         }
         let actions: Vec<String> = state
             .store
-            .list_activity(company_id, 50)
+            .list_activity(
+                company_id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                50,
+            )
             .await
             .expect("activity")
             .iter()
@@ -3367,7 +3371,11 @@ mod tests {
         assert!(matches!(err, ApiError::Validation(_)), "{err}");
         let changes = state
             .store
-            .list_activity(company_id, 50)
+            .list_activity(
+                company_id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                50,
+            )
             .await
             .expect("activity")
             .iter()

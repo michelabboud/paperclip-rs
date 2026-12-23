@@ -1039,7 +1039,14 @@ fn issue_presence_read_monotonic_and_inbox_archive_shapes() {
                 .any(|row| row["details"]["userId"] == "user-1")
         );
         // Old projection unchanged: no details key.
-        let plain = store.list_activity(company.id, 50).await.expect("plain");
+        let plain = store
+            .list_activity(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                50,
+            )
+            .await
+            .expect("plain");
         assert!(plain.iter().all(|row| row.get("details").is_none()));
     });
 }

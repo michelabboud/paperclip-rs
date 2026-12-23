@@ -14191,53 +14191,61 @@ impl Store {
         ))
     }
 
-    pub async fn list_activity(&self, company_id: Uuid, limit: i64) -> StoreResult<Vec<Value>> {
-        let rows = sqlx::query(
-            "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, created_at \
-             FROM activity_log WHERE company_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
-        )
-        .bind(company_id.to_string())
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+    /// The newest entries `scope` may see. The rule runs before the
+    /// limit, so hidden entries never shorten a page.
+    pub async fn list_activity(
+        &self,
+        company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
+        limit: i64,
+    ) -> StoreResult<Vec<Value>> {
+        let condition = resource_visibility::activity_read_condition("a", scope);
+        let sql = format!(
+            "SELECT a.id, a.actor_type, a.actor_id, a.action, a.entity_type, a.entity_id, \
+             a.agent_id, a.run_id, a.created_at FROM activity_log a \
+             WHERE a.company_id = ? AND {} ORDER BY a.created_at DESC, a.id DESC LIMIT ?",
+            condition.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
         rows.iter().map(Self::activity_value).collect()
     }
 
-    /// Activity rows strictly after the `(created_at, id)` cursor,
-    /// oldest first. Canonical fixed-width timestamps make the
-    /// lexical tuple comparison chronological on both engines. With
-    /// no cursor, returns the oldest rows first (up to `limit`).
+    /// Activity rows `scope` may see, strictly after the
+    /// `(created_at, id)` cursor, oldest first. Canonical fixed-width
+    /// timestamps make the lexical tuple comparison chronological on
+    /// both engines. With no cursor, returns the oldest rows first (up
+    /// to `limit`).
     pub async fn list_activity_since(
         &self,
         company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         after: Option<&(String, String)>,
         limit: i64,
     ) -> StoreResult<Vec<Value>> {
-        let rows = match after {
-            Some((created_at, id)) => {
-                sqlx::query(
-                    "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, created_at \
-                     FROM activity_log WHERE company_id = ? AND (created_at, id) > (?, ?) \
-                     ORDER BY created_at ASC, id ASC LIMIT ?",
-                )
-                .bind(company_id.to_string())
-                .bind(created_at)
-                .bind(id)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-            }
-            None => {
-                sqlx::query(
-                    "SELECT id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id, created_at \
-                     FROM activity_log WHERE company_id = ? ORDER BY created_at ASC, id ASC LIMIT ?",
-                )
-                .bind(company_id.to_string())
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-            }
+        let condition = resource_visibility::activity_read_condition("a", scope);
+        let cursor = if after.is_some() {
+            "AND (a.created_at, a.id) > (?, ?) "
+        } else {
+            ""
         };
+        let sql = format!(
+            "SELECT a.id, a.actor_type, a.actor_id, a.action, a.entity_type, a.entity_id, \
+             a.agent_id, a.run_id, a.created_at FROM activity_log a \
+             WHERE a.company_id = ? {cursor}AND {} ORDER BY a.created_at ASC, a.id ASC LIMIT ?",
+            condition.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
+        if let Some((created_at, id)) = after {
+            query = query.bind(created_at.clone()).bind(id.clone());
+        }
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
         rows.iter().map(Self::activity_value).collect()
     }
 
@@ -41085,7 +41093,7 @@ impl Store {
         agent_id: Option<Uuid>,
         group_issue_id: Option<Uuid>,
         q_like: Option<&str>,
-        allowed_issues: Option<&std::collections::BTreeSet<Uuid>>,
+        allowed_issues: &std::collections::BTreeSet<Uuid>,
         fetch_limit: usize,
     ) -> StoreResult<Vec<ArtifactDocumentRow>> {
         let mut sql = String::from(
@@ -41154,9 +41162,7 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             let issue_id_text = text(row, "issue_id")?;
-            if let Some(allowed) = allowed_issues
-                && !allowed.contains(&parse_uuid("issue_id", &issue_id_text)?)
-            {
+            if !allowed_issues.contains(&parse_uuid("issue_id", &issue_id_text)?) {
                 continue;
             }
             out.push(ArtifactDocumentRow {
@@ -41187,7 +41193,7 @@ impl Store {
         project_id: Option<Uuid>,
         group_issue_id: Option<Uuid>,
         q_like: Option<&str>,
-        allowed_issues: Option<&std::collections::BTreeSet<Uuid>>,
+        allowed_issues: &std::collections::BTreeSet<Uuid>,
     ) -> StoreResult<Vec<ArtifactWorkProductRow>> {
         let mut sql = String::from(
             "SELECT wp.id AS work_product_id, wp.issue_id, \
@@ -41235,9 +41241,7 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             let issue_id_text = text(row, "issue_id")?;
-            if let Some(allowed) = allowed_issues
-                && !allowed.contains(&parse_uuid("issue_id", &issue_id_text)?)
-            {
+            if !allowed_issues.contains(&parse_uuid("issue_id", &issue_id_text)?) {
                 continue;
             }
             out.push(ArtifactWorkProductRow {
@@ -41265,7 +41269,7 @@ impl Store {
         agent_id: Option<Uuid>,
         group_issue_id: Option<Uuid>,
         q_like: Option<&str>,
-        allowed_issues: Option<&std::collections::BTreeSet<Uuid>>,
+        allowed_issues: &std::collections::BTreeSet<Uuid>,
     ) -> StoreResult<Vec<ArtifactAttachmentRow>> {
         let mut sql = String::from(
             "SELECT ia.id AS attachment_id, ia.issue_id, \
@@ -41318,9 +41322,7 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             let issue_id_text = text(row, "issue_id")?;
-            if let Some(allowed) = allowed_issues
-                && !allowed.contains(&parse_uuid("issue_id", &issue_id_text)?)
-            {
+            if !allowed_issues.contains(&parse_uuid("issue_id", &issue_id_text)?) {
                 continue;
             }
             out.push(ArtifactAttachmentRow {
@@ -41344,7 +41346,7 @@ impl Store {
         &self,
         company_id: Uuid,
         seed_ids: &std::collections::BTreeSet<Uuid>,
-        allowed_issues: Option<&std::collections::BTreeSet<Uuid>>,
+        allowed_issues: &std::collections::BTreeSet<Uuid>,
     ) -> StoreResult<std::collections::BTreeMap<Uuid, ArtifactIssueNode>> {
         let mut nodes: std::collections::BTreeMap<Uuid, ArtifactIssueNode> =
             std::collections::BTreeMap::new();
@@ -41366,7 +41368,7 @@ impl Store {
                 for row in &rows {
                     let id = parse_uuid("id", &text(row, "id")?)?;
                     let parent_id = opt_uuid(row, "parent_id")?;
-                    if allowed_issues.is_some_and(|allowed| !allowed.contains(&id)) {
+                    if !allowed_issues.contains(&id) {
                         continue;
                     }
                     if let Some(parent_id) = parent_id
@@ -41402,7 +41404,7 @@ impl Store {
         from: Option<&str>,
         to: Option<&str>,
         shared_only: bool,
-        allowed_issues: Option<&std::collections::BTreeSet<Uuid>>,
+        allowed_issues: &std::collections::BTreeSet<Uuid>,
     ) -> StoreResult<Vec<FeedbackTraceRow>> {
         let mut sql = String::from(
             "SELECT fe.id, fe.company_id, fe.feedback_vote_id, fe.issue_id, \
@@ -41470,9 +41472,7 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             let issue_id_text = text(row, "issue_id")?;
-            if let Some(allowed) = allowed_issues
-                && !allowed.contains(&parse_uuid("issue_id", &issue_id_text)?)
-            {
+            if !allowed_issues.contains(&parse_uuid("issue_id", &issue_id_text)?) {
                 continue;
             }
             out.push(FeedbackTraceRow {

@@ -645,3 +645,116 @@ async fn whoever_may_open_a_task_may_read_its_comments() {
     let (status, _) = w.send("GET", &project, OWNER, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn runs_and_activity_follow_their_task() {
+    let w = World::new().await;
+    let (open, secret) = (w.task("Open", None).await, w.private_task().await);
+    let vault = w.private_project().await;
+    let mut runs = Vec::new();
+    // The company's own run, one per task, and one whose task is gone.
+    for (scope, issue) in [
+        ("company", None),
+        ("issue", Some(open)),
+        ("issue", Some(secret)),
+        ("issue", None),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, \
+             error, usage_json, result_json, started_at, finished_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'failed', 'Secret words', \
+             '{\"input_tokens\": 7, \"note\": \"Secret words\"}', \
+             '{\"total_cost_usd\": 0.5, \"text\": \"Secret words\"}', ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(w.company.to_string())
+        .bind(w.agent.to_string())
+        .bind(scope)
+        .bind(issue.map(|id: Uuid| id.to_string()))
+        .bind(STAMP)
+        .bind("2026-01-01T00:00:02.000Z")
+        .bind(STAMP)
+        .bind(STAMP)
+        .execute(w.store.pool())
+        .await
+        .unwrap();
+        runs.push(id);
+    }
+    for (kind, id) in [("issue", open), ("issue", secret), ("project", vault)] {
+        w.store
+            .log_activity(
+                w.company,
+                "user",
+                "someone",
+                "test.changed",
+                kind,
+                &id.to_string(),
+                None,
+                None,
+                &json!({}),
+            )
+            .await
+            .unwrap();
+    }
+    let list = format!("/api/companies/{}/heartbeat-runs", w.company);
+    let nowhere = format!("/api/heartbeat-runs/{}", Uuid::now_v7());
+    // Nobody reads a run whose task is gone: whose it was is unknown.
+    for (key, readable) in [
+        (OWNER, [true, true, true, false]),
+        (ADMIN, [true, true, true, false]),
+        (STRANGER, [true, true, false, false]),
+    ] {
+        let (status, rows) = w.send("GET", &list, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{key} {rows}");
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), runs.len(), "{key}");
+        for (id, readable) in runs.iter().zip(readable) {
+            let row = rows.iter().find(|row| row["id"] == json!(id)).unwrap();
+            if readable {
+                assert_eq!(row["error"], "Secret words", "{key} {row}");
+                assert_eq!(row["redacted"], Value::Null, "{key} {row}");
+            } else {
+                assert_eq!(row["redacted"], true, "{key} {row}");
+                assert_eq!(row["status"], "failed", "{key} {row}");
+                assert_eq!(row["costUsd"], 0.5, "{key} {row}");
+                assert_eq!(row["durationMs"], 2000, "{key} {row}");
+                assert_eq!(row["usageJson"]["inputTokens"], 7, "{key} {row}");
+                let text = row.to_string();
+                assert!(!text.contains("Secret words"), "{key} {row}");
+                assert!(!text.contains(&secret.to_string()), "{key} {row}");
+            }
+            for (method, tail) in [("GET", ""), ("GET", "/events"), ("POST", "/cancel")] {
+                let path = format!("/api/heartbeat-runs/{id}{tail}");
+                if readable {
+                    if method == "GET" {
+                        let (status, body) = w.send(method, &path, key, None).await;
+                        assert_eq!(status, StatusCode::OK, "{key} {path} {body}");
+                    }
+                    continue;
+                }
+                let hidden = w.send(method, &path, key, None).await;
+                let missing = w.send(method, &format!("{nowhere}{tail}"), key, None).await;
+                assert_eq!(hidden, missing, "{key} {method} {path}");
+                assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{key} {method} {path}");
+            }
+        }
+        let tasks = format!("/api/heartbeat-runs/{}/issues", runs[2]);
+        assert_eq!(w.ids(&tasks, key).await.len(), usize::from(readable[2]));
+    }
+    // Entries are filtered before the limit: a page is never short.
+    let activity = format!("/api/companies/{}/activity", w.company);
+    let (_, all) = w.send("GET", &activity, STRANGER, None).await;
+    let text = all.to_string();
+    assert!(text.contains(&open.to_string()), "{text}");
+    assert!(!text.contains(&secret.to_string()), "{text}");
+    assert!(!text.contains(&vault.to_string()), "{text}");
+    let (_, one) = w
+        .send("GET", &format!("{activity}?limit=1"), STRANGER, None)
+        .await;
+    assert_eq!(one[0]["entityId"], json!(open), "{one}");
+    let (_, all) = w.send("GET", &activity, ADMIN, None).await;
+    for id in [secret, vault] {
+        assert!(all.to_string().contains(&id.to_string()), "{all}");
+    }
+}

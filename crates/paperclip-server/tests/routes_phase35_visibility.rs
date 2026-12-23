@@ -803,9 +803,9 @@ async fn project_repositories_board_agent_parity() {
 
 /// E35-9: the activity feed drops `company_skill` rows
 /// for invisible/absent skills and `company_skill_source`
-/// rows outside the visible set; visible rows and
-/// unrelated entity types (including `project`, whose
-/// arm is deferred) pass through unchanged.
+/// rows outside the visible set, and entries about a
+/// task that does not exist; visible rows and other
+/// entity types pass through unchanged.
 #[tokio::test]
 async fn activity_skill_and_source_arms_filtered() {
     let (state, store) = setup().await;
@@ -873,7 +873,6 @@ async fn activity_skill_and_source_arms_filtered() {
                 company_source.to_string()
             ),
             ("project".to_owned(), project_id.to_string()),
-            ("issue".to_owned(), "issue-1".to_owned()),
         ]),
         "{body}"
     );

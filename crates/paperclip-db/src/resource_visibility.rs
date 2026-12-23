@@ -200,6 +200,54 @@ pub fn project_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCon
     ReadCondition { sql, binds }
 }
 
+/// Who may read a run (TS `canActorReadHeartbeatRun`): whoever may
+/// read its task. A run of the company itself is open; one whose task
+/// is gone is not.
+fn run_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    if *scope == ReadScope::System {
+        return ReadCondition {
+            sql: "TRUE".to_owned(),
+            binds: Vec::new(),
+        };
+    }
+    let issue = issue_read_condition("i", scope);
+    ReadCondition {
+        sql: format!(
+            "({alias}.scope_kind = 'company' OR EXISTS (SELECT 1 FROM issues i \
+             WHERE i.id = {alias}.issue_id AND i.company_id = {alias}.company_id AND {}))",
+            issue.sql
+        ),
+        binds: issue.binds,
+    }
+}
+
+/// Who may see an activity entry: whoever may read the task or project
+/// it is about. Entries about other things are the caller's to judge.
+pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    if *scope == ReadScope::System {
+        return ReadCondition {
+            sql: "TRUE".to_owned(),
+            binds: Vec::new(),
+        };
+    }
+    let issue = issue_read_condition("i", scope);
+    let project = project_read_condition("j", scope);
+    let mut binds = issue.binds;
+    binds.extend(project.binds);
+    ReadCondition {
+        sql: format!(
+            "({alias}.entity_type NOT IN ('issue', 'project') \
+             OR ({alias}.entity_type = 'issue' AND EXISTS (SELECT 1 FROM issues i \
+               WHERE i.id = {alias}.entity_id AND i.company_id = {alias}.company_id \
+                 AND i.hidden_at IS NULL AND {})) \
+             OR ({alias}.entity_type = 'project' AND EXISTS (SELECT 1 FROM projects j \
+               WHERE j.id = {alias}.entity_id AND j.company_id = {alias}.company_id AND {})))",
+            issue.sql, project.sql
+        ),
+        binds,
+    }
+}
+
 pub(crate) async fn readable_issue_ids_on(
     conn: &mut AnyConnection,
     company_id: Uuid,
@@ -392,8 +440,8 @@ impl Store {
         readable_issue_ids_on(&mut conn, company_id, scope, ids).await
     }
 
-    /// Every task in this company that `scope` may read, archived ones
-    /// included.
+    /// Every task in this company that `scope` may read, hidden
+    /// ones (`hidden_at`) included.
     pub async fn all_readable_issue_ids(
         &self,
         company_id: Uuid,
@@ -411,6 +459,35 @@ impl Store {
         }
         let ids = query.fetch_all(&self.pool).await?;
         ids.iter().map(|id| parse_uuid("id", id)).collect()
+    }
+
+    /// The subset of these runs in this company that `scope` may read.
+    pub async fn readable_run_ids(
+        &self,
+        company_id: Uuid,
+        scope: &ReadScope,
+        ids: &BTreeSet<Uuid>,
+    ) -> StoreResult<BTreeSet<Uuid>> {
+        let condition = run_read_condition("hr", scope);
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let mut readable = BTreeSet::new();
+        for chunk in ids.chunks(ID_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT hr.id FROM heartbeat_runs hr WHERE hr.company_id = ? \
+                 AND hr.id IN ({placeholders}) AND {}",
+                condition.sql
+            );
+            let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                .bind(company_id.to_string());
+            for value in chunk.iter().chain(&condition.binds) {
+                query = query.bind(value.clone());
+            }
+            for id in query.fetch_all(&self.pool).await? {
+                readable.insert(parse_uuid("id", &id)?);
+            }
+        }
+        Ok(readable)
     }
 
     /// The subset of `ids` in this company that `scope` may read.

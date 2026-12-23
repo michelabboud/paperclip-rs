@@ -1508,7 +1508,15 @@ async fn agent_approver_delegates_from_its_responsible_user_or_requester() {
         assert_eq!(status, StatusCode::CREATED, "{claimed}");
         use_claimed_agent_key(&seed, &claimed, expected_stamped).await;
 
-        let events = seed.store.list_activity(seed.company_id, 20).await.unwrap();
+        let events = seed
+            .store
+            .list_activity(
+                seed.company_id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                20,
+            )
+            .await
+            .unwrap();
         let event = events
             .iter()
             .find(|event| event["entityId"] == json!(join) && event["action"] == "join.approved")

@@ -736,7 +736,7 @@ async fn list_company_artifacts(
                 query.agent_id,
                 query.group_issue_id,
                 query.q_like.as_deref(),
-                Some(&allowed),
+                &allowed,
                 fetch_limit,
             )
             .await
@@ -754,7 +754,7 @@ async fn list_company_artifacts(
                 query.project_id,
                 query.group_issue_id,
                 query.q_like.as_deref(),
-                Some(&allowed),
+                &allowed,
             )
             .await
             .map_err(ApiError::from)?;
@@ -806,7 +806,7 @@ async fn list_company_artifacts(
                 query.agent_id,
                 query.group_issue_id,
                 query.q_like.as_deref(),
-                Some(&allowed),
+                &allowed,
             )
             .await
             .map_err(ApiError::from)?;
@@ -881,7 +881,7 @@ async fn list_company_artifacts(
     }
     let nodes = state
         .store
-        .load_artifact_issue_nodes(company_id, &seed_ids, Some(&allowed))
+        .load_artifact_issue_nodes(company_id, &seed_ids, &allowed)
         .await
         .map_err(ApiError::from)?;
 
@@ -1168,7 +1168,7 @@ async fn list_company_feedback_traces(
             from.as_deref(),
             to.as_deref(),
             shared_only,
-            Some(&allowed),
+            &allowed,
         )
         .await
         .map_err(ApiError::from)?;

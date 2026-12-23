@@ -908,13 +908,22 @@ fn read_redaction_and_activity_run_id_projection() {
             .await
             .expect("log activity");
         let activity = store
-            .list_activity(company, 10)
+            .list_activity(
+                company,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                10,
+            )
             .await
             .expect("list activity");
         assert_eq!(activity.len(), 1);
         assert_eq!(activity[0]["runId"], json!(run_id.to_string()));
         let since = store
-            .list_activity_since(company, None, 10)
+            .list_activity_since(
+                company,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                None,
+                10,
+            )
             .await
             .expect("list activity since");
         assert_eq!(since[0]["runId"], json!(run_id.to_string()));
