@@ -442,12 +442,17 @@ pub fn app(state: AppState) -> Router {
     // 401 anonymous / JSON 404 authenticated, never the SPA shell (see
     // `spa_fallback`). Missing /assets/* returns 404 from ServeDir
     // rather than the SPA shell.
-    if let Some(dir) = &ui_dir {
-        let index = dir.join("index.html");
-        if index.is_file() {
-            router = router.fallback(spa_fallback);
-        }
-    }
+    // Without a UI there must still be a fallback of our own: merging a
+    // router below replaces the library's default one, and with it the
+    // auth layer, so signed-out callers could tell which paths exist.
+    let has_ui = ui_dir
+        .as_ref()
+        .is_some_and(|dir| dir.join("index.html").is_file());
+    router = if has_ui {
+        router.fallback(spa_fallback)
+    } else {
+        router.fallback(|| async { ApiError::not_found("not found") })
+    };
     router
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

@@ -915,7 +915,8 @@ fn read_redaction_and_activity_run_id_projection() {
             )
             .await
             .expect("list activity");
-        assert_eq!(activity.len(), 1);
+        // Newest first; the task's own creation is recorded too.
+        assert_eq!(activity[0]["action"], "issue.checked_out");
         assert_eq!(activity[0]["runId"], json!(run_id.to_string()));
         let since = store
             .list_activity_since(

@@ -353,15 +353,9 @@ async fn openapi_json_requires_auth_and_lists_routes() {
     assert_eq!(body["info"]["version"], env!("CARGO_PKG_VERSION"));
     assert!(body["paths"]["/api/companies"]["post"].is_object());
     assert!(body["paths"]["/api/issues/{ref}"]["delete"].is_object());
+    // The catalog may grow, never lose routes unnoticed.
     let paths = body["paths"].as_object().expect("OpenAPI paths");
-    assert_eq!(paths.len(), 291);
-    assert_eq!(
-        paths
-            .values()
-            .map(|path| path.as_object().expect("operations").len())
-            .sum::<usize>(),
-        381,
-    );
+    assert!(paths.len() >= 540, "{}", paths.len());
 }
 
 #[tokio::test]

@@ -1811,10 +1811,13 @@ async fn fallthrough_aborts_on_ref_unavailable_rate_limit_and_cancelled() {
         .await
         .expect_err("abort-class error");
         if expect_limited {
-            assert!(matches!(err, ScanError::TooManyRequests { .. }), "{err:?}");
+            assert!(
+                matches!(&err, ScanError::Http { code, .. } if code == "skill_source_github_rate_limited"),
+                "{err:?}"
+            );
         } else {
             assert!(
-                matches!(&err, ScanError::Unprocessable(m) if m == "The tracked GitHub branch or revision is unavailable. Use the repository’s default branch or update its configured ref."),
+                matches!(&err, ScanError::Http { status: 422, message, .. } if message == "The tracked GitHub branch or revision is unavailable. Use the repository’s default branch or update its configured ref."),
                 "{err:?}"
             );
         }
@@ -1915,7 +1918,10 @@ async fn exhaustion_returns_last_error_and_agent_never_refreshes() {
     )
     .await
     .expect_err("404 exhaustion");
-    assert!(matches!(&err, ScanError::NotFound(_)), "{err:?}");
+    assert!(
+        matches!(&err, ScanError::Http { status: 404, .. }),
+        "{err:?}"
+    );
     assert_eq!(recorded.lock().unwrap().len(), 1);
 
     // Agent anonymous denied: exactly one attempt — agents
@@ -1935,7 +1941,7 @@ async fn exhaustion_returns_last_error_and_agent_never_refreshes() {
     .await
     .expect_err("agent denied exhaustion");
     assert!(
-        matches!(&err, ScanError::Unprocessable(m) if m == "GitHub denied repository access. Reconnect GitHub or choose an authorized connection."),
+        matches!(&err, ScanError::Http { status: 401 | 403, message, .. } if message == "GitHub denied repository access. Reconnect GitHub or choose an authorized connection."),
         "{err:?}"
     );
     assert_eq!(
@@ -4050,7 +4056,7 @@ async fn pinned_grant_stale_token_denied_retry_exhausts_without_shared_downgrade
     .await
     .expect_err("stale grant exhausts after one retry");
     assert!(
-        matches!(&err, ScanError::Unprocessable(m) if m == "GitHub denied repository access. Reconnect GitHub or choose an authorized connection."),
+        matches!(&err, ScanError::Http { status: 401 | 403, message, .. } if message == "GitHub denied repository access. Reconnect GitHub or choose an authorized connection."),
         "{err:?}"
     );
     assert_eq!(
