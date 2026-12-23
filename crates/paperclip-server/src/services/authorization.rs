@@ -29,6 +29,7 @@
 //!   scope when no requested scope is supplied (both
 //!   tranche callers pass none), whatever its keys.
 
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::{
     AuthorizationInputs, GrantSnapshot, MembershipSnapshot, Store, WorkerBindingAuth,
 };
@@ -922,6 +923,35 @@ pub fn http_actor(actor: &Actor) -> DecideActor {
                 .map(ToOwned::to_owned),
         },
         Actor::None => DecideActor::None,
+    }
+}
+
+/// Whose task privacy applies to this request (W2-17). `None` is an
+/// unauthenticated caller, who reads nothing. The company fence stays
+/// with the caller.
+pub fn read_scope(actor: &Actor) -> Option<ReadScope> {
+    match actor {
+        Actor::Board {
+            source,
+            instance_admin,
+            ..
+        } => Some(
+            // The key extractor has already applied credential restrictions.
+            if *instance_admin || *source == BoardSource::LocalImplicit {
+                ReadScope::Unrestricted
+            } else {
+                ReadScope::User(crate::routes_issues::board_user_id(actor))
+            },
+        ),
+        Actor::Agent {
+            agent_id,
+            responsible_user_id,
+            ..
+        } => Some(ReadScope::Agent {
+            agent_id: *agent_id,
+            on_behalf_of: crate::routes_issues::d1_person(responsible_user_id),
+        }),
+        Actor::None => None,
     }
 }
 

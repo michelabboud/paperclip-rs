@@ -23,7 +23,9 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
-use crate::services::authorization::{DecideAction, DecideActor, DecideResource, decide};
+use crate::services::authorization::{
+    DecideAction, DecideActor, DecideResource, decide, read_scope,
+};
 use crate::services::trust_preset::{
     PolicySource, ResolveCoreInput, TrustPresetResolution, resolve_core_trust_preset,
 };
@@ -3101,48 +3103,20 @@ async fn readable_search_issues(
             }
             Ok(out)
         }
-        Actor::Agent {
-            agent_id,
-            responsible_user_id,
-            ..
-        } => {
-            let project_ids: Vec<Uuid> = rows
-                .iter()
-                .filter_map(|row| {
-                    row.project_id
-                        .as_deref()
-                        .and_then(|text| Uuid::parse_str(text).ok())
-                })
-                .collect();
-            let readable_projects = crate::services::skill_access::readable_project_ids(
-                &state.store,
-                actor,
-                cid,
-                &project_ids,
-            )
-            .await
-            .map_err(ApiError::from)?;
-            let delegated_set = if responsible_user_id != "local-board" {
-                Some(delegated_searchable_set(state, cid, responsible_user_id, &id_set).await?)
-            } else {
-                None
-            };
+        Actor::Agent { agent_id, .. } => {
+            let scope = read_scope(actor).ok_or_else(internal_error)?;
+            let base = state
+                .store
+                .readable_issue_ids(cid, &scope, &id_set)
+                .await
+                .map_err(ApiError::from)?;
             let agent_text = agent_id.to_string();
             let mut out = BTreeSet::new();
             for row in rows {
                 let Ok(id) = Uuid::parse_str(&row.id) else {
                     continue;
                 };
-                if let Some(project_id) = &row.project_id {
-                    match Uuid::parse_str(project_id) {
-                        Ok(project) if !readable_projects.contains(&project) => continue,
-                        Err(_) => continue,
-                        _ => {}
-                    }
-                }
-                if row.visibility == "private"
-                    && row.assignee_agent_id.as_deref() != Some(agent_text.as_str())
-                {
+                if !base.contains(&id) {
                     continue;
                 }
                 if row.conversation_user_id.is_some()
@@ -3155,11 +3129,6 @@ async fn readable_search_issues(
                     .as_deref()
                     .is_some_and(|kind| DASHBOARD_ORIGINS.contains(&kind));
                 if is_dashboard && row.assignee_agent_id.as_deref() != Some(agent_text.as_str()) {
-                    continue;
-                }
-                if let Some(set) = &delegated_set
-                    && !set.contains(&id)
-                {
                     continue;
                 }
                 out.insert(id);

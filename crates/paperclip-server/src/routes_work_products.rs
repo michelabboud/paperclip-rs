@@ -26,7 +26,7 @@ use crate::error::ApiError;
 use crate::routes_issues::{board_user_id, p13_presence_user};
 use crate::routes_mcp4::{ensure_work_product_review_document, require_write_access};
 use crate::routes_tree_control::tree_board_actor;
-use crate::services::skill_access;
+use crate::services::authorization::read_scope;
 use crate::services::skill_github_http::valid_owner_repo_segment;
 use crate::services::trust_preset::{
     Exposure, IssueTrustContext, TrustDeny, WriteTrust, is_low_trust_quarantined, reader_exposure,
@@ -183,31 +183,14 @@ async fn issue_visible(state: &AppState, actor: &Actor, issue: &Issue) -> Result
             responsible_user_id,
             ..
         } => {
+            let scope = read_scope(actor).ok_or_else(internal_error)?;
             let readable = state
                 .store
-                .work_product_agent_issue_readable(
-                    issue.company_id,
-                    issue.id,
-                    *agent_id,
-                    Some(responsible_user_id.as_str()),
-                )
+                .readable_issue_ids(issue.company_id, &scope, &BTreeSet::from([issue.id]))
                 .await
                 .map_err(|_| internal_error())?;
-            if !readable {
+            if !readable.contains(&issue.id) {
                 return Ok(false);
-            }
-            if let Some(project_id) = issue.project_id {
-                let readable_projects = skill_access::readable_project_ids(
-                    &state.store,
-                    actor,
-                    issue.company_id,
-                    &[project_id],
-                )
-                .await
-                .map_err(|_| internal_error())?;
-                if !readable_projects.contains(&project_id) {
-                    return Ok(false);
-                }
             }
             if let Some(conv_agent) = issue.conversation_agent_id {
                 let responsible_ok = !responsible_user_id.is_empty()

@@ -27,7 +27,7 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
 use crate::routes_tree_control::tree_board_actor;
-use crate::services::skill_access::readable_project_ids;
+use crate::services::authorization::read_scope;
 use crate::services::trust_preset::{
     PolicySource, ResolveCoreInput, TrustPresetResolution, is_issue_within_low_trust_boundary,
     is_low_trust_quarantined, resolve_core_trust_preset,
@@ -789,42 +789,19 @@ async fn readable_summary_ids(
             }
             Ok(out)
         }
-        Actor::Agent {
-            agent_id,
-            responsible_user_id,
-            ..
-        } => {
-            let project_ids: Vec<Uuid> = rows
-                .iter()
-                .filter_map(|row| {
-                    row.project_id
-                        .as_deref()
-                        .and_then(|text| Uuid::parse_str(text).ok())
-                })
-                .collect();
-            let readable_projects = readable_project_ids(&state.store, actor, cid, &project_ids)
+        Actor::Agent { agent_id, .. } => {
+            let scope = read_scope(actor).ok_or_else(internal_error)?;
+            let base = state
+                .store
+                .readable_issue_ids(cid, &scope, &id_set)
                 .await
                 .map_err(ApiError::from)?;
-            let delegated_set = if responsible_user_id != "local-board" {
-                Some(delegated_readable_set(state, cid, responsible_user_id, &id_set).await?)
-            } else {
-                None
-            };
             let mut out = BTreeSet::new();
             for row in rows {
                 let Ok(id) = Uuid::parse_str(&row.id) else {
                     continue;
                 };
-                if let Some(project_id) = &row.project_id {
-                    match Uuid::parse_str(project_id) {
-                        Ok(project) if !readable_projects.contains(&project) => continue,
-                        Err(_) => continue,
-                        _ => {}
-                    }
-                }
-                if row.visibility == "private"
-                    && row.assignee_agent_id.as_deref() != Some(agent_id.to_string().as_str())
-                {
+                if !base.contains(&id) {
                     continue;
                 }
                 if row.conversation_user_id.is_some()
@@ -838,11 +815,6 @@ async fn readable_summary_ids(
                     .is_some_and(|kind| DASHBOARD_ORIGINS.contains(&kind));
                 if is_dashboard
                     && row.assignee_agent_id.as_deref() != Some(agent_id.to_string().as_str())
-                {
-                    continue;
-                }
-                if let Some(set) = &delegated_set
-                    && !set.contains(&id)
                 {
                     continue;
                 }

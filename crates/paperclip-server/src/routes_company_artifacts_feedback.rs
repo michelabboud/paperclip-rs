@@ -34,7 +34,7 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
-use crate::routes_tree_control::tree_board_actor;
+use crate::services::authorization::read_scope;
 use crate::services::skill_scan::encode_uri_component;
 
 pub fn routes() -> axum::Router<AppState> {
@@ -98,31 +98,16 @@ async fn allowed_issues(
         .list_company_non_hidden_issue_ids(company_id)
         .await
         .map_err(ApiError::from)?;
-    match actor {
-        Actor::Board { .. } => {
-            let board = tree_board_actor(actor)
-                .ok_or_else(|| ApiError::internal("board actor expected"))?;
-            Ok(Some(
-                state
-                    .store
-                    .readable_tree_issues(company_id, &board, &ids)
-                    .await
-                    .map_err(ApiError::from)?,
-            ))
-        }
-        Actor::Agent {
-            agent_id,
-            responsible_user_id,
-            ..
-        } => Ok(Some(
-            state
-                .store
-                .readable_agent_issues(company_id, *agent_id, responsible_user_id, &ids)
-                .await
-                .map_err(ApiError::from)?,
-        )),
-        Actor::None => Ok(Some(BTreeSet::new())),
-    }
+    let Some(scope) = read_scope(actor) else {
+        return Ok(Some(BTreeSet::new()));
+    };
+    Ok(Some(
+        state
+            .store
+            .readable_issue_ids(company_id, &scope, &ids)
+            .await
+            .map_err(ApiError::from)?,
+    ))
 }
 
 /// Media kind for a content type (upstream

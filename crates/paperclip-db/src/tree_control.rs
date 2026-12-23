@@ -13,6 +13,7 @@ use sqlx::any::AnyRow;
 use sqlx::{Any, AnyConnection, Transaction};
 use uuid::Uuid;
 
+use super::resource_visibility::{ReadScope, readable_issue_ids_on};
 use super::{
     RunSettlement, Store, StoreError, StoreResult, WakeupInput, fmt_time, int, opt_int, opt_json,
     opt_text, opt_uuid, parse_uuid, text,
@@ -1239,56 +1240,12 @@ async fn readable_tree_issues_on(
     actor: &TreeControlActor,
     issue_ids: &BTreeSet<Uuid>,
 ) -> StoreResult<BTreeSet<Uuid>> {
-    if actor.instance_admin {
-        return Ok(issue_ids.clone());
-    }
-
-    tree_issue_ids_on(conn, company_id, issue_ids, Some(&actor.user_id)).await
-}
-
-async fn tree_issue_ids_on(
-    conn: &mut AnyConnection,
-    company_id: Uuid,
-    issue_ids: &BTreeSet<Uuid>,
-    reader: Option<&str>,
-) -> StoreResult<BTreeSet<Uuid>> {
-    // Same inputs as board ProjectRead for a private project: a stored user
-    // with active company membership and an explicit user access row. The
-    // stored instance-admin flag also bypasses project privacy. Issue
-    // privacy still requires one of this port's implicit principals.
-    let requested: Vec<_> = issue_ids.iter().map(Uuid::to_string).collect();
-    let mut readable = BTreeSet::new();
-    for chunk in requested.chunks(500) {
-        let placeholders = vec!["?"; chunk.len()].join(", ");
-        let query = format!(
-            "WITH reader AS (SELECT ? AS company_id, CAST(? AS TEXT) AS user_id) \
-             SELECT i.id FROM reader r JOIN issues i ON i.company_id = r.company_id \
-             LEFT JOIN projects p ON p.company_id = i.company_id AND p.id = i.project_id \
-             WHERE i.id IN ({placeholders}) AND (r.user_id IS NULL OR ( \
-                   (i.visibility = 'open' OR i.created_by_user_id = r.user_id \
-                    OR i.assignee_user_id = r.user_id OR i.responsible_user_id = r.user_id) \
-               AND (COALESCE(p.visibility, 'open') <> 'private' OR EXISTS ( \
-                 SELECT 1 FROM \"user\" u WHERE u.id = r.user_id AND (u.is_instance_admin = 1 OR ( \
-                   EXISTS (SELECT 1 FROM company_memberships m \
-                     WHERE m.company_id = r.company_id AND m.principal_type = 'user' \
-                       AND m.principal_id = r.user_id AND m.status = 'active') \
-                   AND EXISTS (SELECT 1 FROM project_access_members a \
-                     WHERE a.company_id = r.company_id AND a.project_id = p.id \
-                       AND a.subject_type = 'user' AND a.subject_id = r.user_id) \
-                 )) \
-               ))))"
-        );
-        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(query))
-            .bind(company_id.to_string())
-            .bind(reader);
-        for id in chunk {
-            query = query.bind(id);
-        }
-        for id in query.fetch_all(&mut *conn).await? {
-            readable.insert(parse_uuid("id", &id)?);
-        }
-    }
-    Ok(readable)
+    let scope = if actor.instance_admin {
+        ReadScope::Unrestricted
+    } else {
+        ReadScope::User(actor.user_id.clone())
+    };
+    readable_issue_ids_on(conn, company_id, &scope, issue_ids).await
 }
 
 fn require_readable_scope(
@@ -2100,7 +2057,9 @@ async fn collect_resume_candidates(
         legacy.extend(legacy_issue_id(&row, canonical)?);
     }
     if !legacy.is_empty() {
-        issues.extend(tree_issue_ids_on(conn, hold.company_id, &legacy, None).await?);
+        issues.extend(
+            readable_issue_ids_on(conn, hold.company_id, &ReadScope::Unrestricted, &legacy).await?,
+        );
     }
     Ok(issues)
 }

@@ -65,9 +65,12 @@ does not grant its project.
   `projects.personal_owner_user_id`. SQLite allows one active grant per
   task and subject through a partial unique index; TS uses an advisory
   lock for the same result.
-- D66 Existing rows: no visibility is changed. A row that is private
-  today gets itself as privacy root. A task whose structural parent is
-  private or in a private project gets that parent as privacy parent.
+- D66 Existing rows: no visibility is changed. Every task with a
+  parent gets it as privacy parent (TS 0313); a row that is private
+  today gets itself as privacy root. A new task takes its parent's
+  privacy, else its project's (S1, so nothing opens up under private
+  work before S5). Deleting a task clears the root and parent links to
+  it; TS refuses to delete a root that is still referenced.
 - D67 The rule lives once, in `crates/paperclip-db/src/
   resource_visibility.rs`, as a SQL condition with bound values. It is
   used by single reads, batches and lists, always before `LIMIT` and

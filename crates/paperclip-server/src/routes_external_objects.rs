@@ -3,7 +3,7 @@
 //! snapshots and perform no network calls; provider resolution and
 //! refresh writes belong to W2-11b.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::{Path, State, rejection::JsonRejection};
@@ -17,7 +17,6 @@ use paperclip_db::external_objects::{
     ExternalMentionInput, ExternalRefreshActor, ExternalRefreshClaim, ExternalRefreshOutcome,
     ExternalSource,
 };
-use paperclip_db::tree_control::TreeControlActor;
 use paperclip_domain::{HeartbeatRunStatus, Issue, IssueStatus};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -28,7 +27,7 @@ use crate::auth::{Actor, sha256_hex};
 use crate::error::{ApiError, ApiResult};
 use crate::routes_issues::board_user_id;
 use crate::routes_tree_control::tree_board_actor;
-use crate::services::authorization::{DecideAction, DecideActor, DecideResource, decide};
+use crate::services::authorization::read_scope;
 use crate::services::external_object_refresh::{
     ExternalTransport, ReqwestTransport, resolve_external_object_with,
 };
@@ -329,9 +328,6 @@ pub(crate) async fn sync_external_source_safely(
 struct ExternalIssueRow {
     id: Uuid,
     project_id: Option<Uuid>,
-    visibility: String,
-    created_by_agent_id: Option<String>,
-    assignee_agent_id: Option<String>,
     conversation_agent_id: Option<String>,
     conversation_user_id: Option<String>,
 }
@@ -341,9 +337,6 @@ fn external_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<ExternalIssueRow>
         id: Uuid::parse_str(&column_text(row, "id")?)
             .map_err(|err| StoreError::InvalidData("id".to_owned(), err.to_string()))?,
         project_id: column_opt_uuid(row, "project_id")?,
-        visibility: column_text(row, "visibility")?,
-        created_by_agent_id: column_opt_text(row, "created_by_agent_id")?,
-        assignee_agent_id: column_opt_text(row, "assignee_agent_id")?,
         conversation_agent_id: column_opt_text(row, "conversation_agent_id")?,
         conversation_user_id: column_opt_text(row, "conversation_user_id")?,
     })
@@ -359,9 +352,7 @@ async fn load_external_issue_rows(
     for chunk in ordered.chunks(200) {
         let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
         let sql = format!(
-            "SELECT id, project_id, visibility, created_by_agent_id, \
-                    assignee_agent_id, conversation_agent_id, \
-                    conversation_user_id \
+            "SELECT id, project_id, conversation_agent_id, conversation_user_id \
              FROM issues WHERE company_id = ? AND id IN ({placeholders})"
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(cid.to_string());
@@ -431,9 +422,14 @@ async fn readable_external_ids(
         } => {
             let responsible = normalized_responsible(responsible_user_id);
             let agent_text = agent_id.to_string();
-            let mut project_allowed: HashMap<Option<Uuid>, bool> = HashMap::new();
+            let scope = read_scope(actor).ok_or_else(concealed_issue)?;
+            let base = state
+                .store
+                .readable_issue_ids(cid, &scope, &ids)
+                .await
+                .map_err(ApiError::from)?;
             let mut readable: BTreeSet<Uuid> = BTreeSet::new();
-            for row in &rows {
+            for row in rows.iter().filter(|row| base.contains(&row.id)) {
                 if !agent_row_visible(
                     state,
                     cid,
@@ -442,7 +438,6 @@ async fn readable_external_ids(
                     &agent_text,
                     responsible.as_deref(),
                     *run_id,
-                    &mut project_allowed,
                 )
                 .await?
                 {
@@ -456,7 +451,6 @@ async fn readable_external_ids(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn agent_row_visible(
     state: &AppState,
     cid: Uuid,
@@ -465,7 +459,6 @@ async fn agent_row_visible(
     agent_text: &str,
     responsible: Option<&str>,
     run_id: Option<Uuid>,
-    project_allowed: &mut HashMap<Option<Uuid>, bool>,
 ) -> Result<bool, ApiError> {
     if let Some(conversation_agent) = &row.conversation_agent_id {
         if conversation_agent != agent_text {
@@ -473,53 +466,6 @@ async fn agent_row_visible(
         }
         if row.conversation_user_id.is_some() && row.conversation_user_id.as_deref() != responsible
         {
-            return Ok(false);
-        }
-    }
-    let allowed = match project_allowed.get(&row.project_id) {
-        Some(allowed) => *allowed,
-        None => {
-            let inputs = state
-                .store
-                .load_authorization_inputs(cid, "agent", agent_text, responsible, row.project_id)
-                .await
-                .map_err(ApiError::from)?;
-            let actor = DecideActor::Agent {
-                agent_id: agent_text.to_owned(),
-                company_id: cid,
-                on_behalf_of_user_id: responsible.map(str::to_owned),
-            };
-            let resource = DecideResource::Project {
-                company_id: cid,
-                project_id: row.project_id,
-            };
-            let decision = decide(&actor, DecideAction::ProjectRead, &resource, &inputs);
-            project_allowed.insert(row.project_id, decision.allowed);
-            decision.allowed
-        }
-    };
-    if !allowed {
-        return Ok(false);
-    }
-    if row.visibility == "private" {
-        let in_scope = match responsible {
-            Some(user) => {
-                let tree_actor = TreeControlActor {
-                    user_id: user.to_owned(),
-                    instance_admin: false,
-                };
-                state
-                    .store
-                    .readable_tree_issues(cid, &tree_actor, &BTreeSet::from([row.id]))
-                    .await
-                    .map_err(ApiError::from)?
-                    .contains(&row.id)
-            }
-            None => false,
-        };
-        let is_assignee_or_creator = row.assignee_agent_id.as_deref() == Some(agent_text)
-            || row.created_by_agent_id.as_deref() == Some(agent_text);
-        if !in_scope && !is_assignee_or_creator {
             return Ok(false);
         }
     }

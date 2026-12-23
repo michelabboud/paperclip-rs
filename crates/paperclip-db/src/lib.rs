@@ -17,6 +17,7 @@
 pub mod ai_connections;
 pub mod external_objects;
 pub mod queued_comments;
+pub mod resource_visibility;
 pub mod tree_control;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -494,6 +495,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0108_ai_provider_defaults",
         include_str!("../migrations/0108_ai_provider_defaults.sql"),
+    ),
+    (
+        "0109_task_privacy",
+        include_str!("../migrations/0109_task_privacy.sql"),
     ),
 ];
 
@@ -3592,12 +3597,16 @@ impl Store {
                 accepted_parents.insert(issue_id, parent_id.clone());
             }
             for (child_id, parent_id) in &accepted_parents {
-                sqlx::query("UPDATE issues SET parent_id = ? WHERE id = ? AND company_id = ?")
-                    .bind(parent_id)
-                    .bind(child_id)
-                    .bind(company_id.to_string())
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE issues SET parent_id = ?, privacy_parent_issue_id = ? \
+                     WHERE id = ? AND company_id = ?",
+                )
+                .bind(parent_id)
+                .bind(parent_id)
+                .bind(child_id)
+                .bind(company_id.to_string())
+                .execute(&mut *tx)
+                .await?;
             }
             // Step 8: blocked-by second pass (batch map only,
             // deduped; NEVER passed at create time — forward
@@ -4144,10 +4153,13 @@ impl Store {
         let number = int(&number_row, "issue_counter")?;
         let identifier = format_issue_identifier(&issue_prefix, number)
             .map_err(|e| StoreError::InvalidData("issue_prefix".to_owned(), e.to_string()))?;
+        let privacy_root =
+            resource_visibility::inherited_privacy_root_on(conn, company_id, id, new).await?;
         sqlx::query(
             "INSERT INTO issues (id, company_id, project_id, goal_id, parent_id, title, description, \
-             priority, assignee_agent_id, assignee_user_id, issue_number, identifier, source_trust, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             priority, assignee_agent_id, assignee_user_id, issue_number, identifier, source_trust, created_at, updated_at, \
+             visibility, privacy_root_issue_id, privacy_parent_issue_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -4164,6 +4176,13 @@ impl Store {
         .bind(source_trust.map(p10_encode).transpose()?)
         .bind(&stamp)
         .bind(&stamp)
+        .bind(if privacy_root.is_some() {
+            "private"
+        } else {
+            "open"
+        })
+        .bind(privacy_root)
+        .bind(new.parent_id.map(|u| u.to_string()))
         .execute(&mut *conn)
         .await
         .map_err(|e| match e {
@@ -5221,56 +5240,6 @@ impl Store {
             }
         }
         Ok(out)
-    }
-
-    /// Agent issue readability for work-product reads (W2-05):
-    /// same-company issue that is `open`, assigned to or created
-    /// by the agent, or tied to the nonempty verified
-    /// responsible user as creator/assignee/responsible.
-    pub async fn work_product_agent_issue_readable(
-        &self,
-        company_id: Uuid,
-        issue_id: Uuid,
-        agent_id: Uuid,
-        user_id: Option<&str>,
-    ) -> StoreResult<bool> {
-        let agent_text = agent_id.to_string();
-        let company_text = company_id.to_string();
-        let issue_text = issue_id.to_string();
-        let row = match user_id.filter(|text| !text.is_empty()) {
-            Some(user_text) => {
-                sqlx::query(
-                    "SELECT id FROM issues WHERE company_id = ? AND id = ? AND (\
-                         visibility = 'open' OR assignee_agent_id = ? \
-                         OR created_by_agent_id = ? \
-                         OR created_by_user_id = ? OR assignee_user_id = ? \
-                         OR responsible_user_id = ?) LIMIT 1",
-                )
-                .bind(&company_text)
-                .bind(&issue_text)
-                .bind(&agent_text)
-                .bind(&agent_text)
-                .bind(user_text)
-                .bind(user_text)
-                .bind(user_text)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-            None => {
-                sqlx::query(
-                    "SELECT id FROM issues WHERE company_id = ? AND id = ? AND (\
-                         visibility = 'open' OR assignee_agent_id = ? \
-                         OR created_by_agent_id = ?) LIMIT 1",
-                )
-                .bind(&company_text)
-                .bind(&issue_text)
-                .bind(&agent_text)
-                .bind(&agent_text)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-        };
-        Ok(row.is_some())
     }
 
     async fn work_product_activity(
@@ -40858,55 +40827,6 @@ impl Store {
             out.insert(parse_uuid("id", &text(row, "id")?)?);
         }
         Ok(out)
-    }
-
-    pub async fn readable_agent_issues(
-        &self,
-        company_id: Uuid,
-        agent_id: Uuid,
-        responsible_user_id: &str,
-        issue_ids: &std::collections::BTreeSet<Uuid>,
-    ) -> StoreResult<std::collections::BTreeSet<Uuid>> {
-        let mut readable = std::collections::BTreeSet::new();
-        let ids: Vec<Uuid> = issue_ids.iter().copied().collect();
-        for chunk in ids.chunks(500) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
-                "SELECT i.id FROM issues i \
-                 LEFT JOIN projects p ON p.id = i.project_id \
-                 WHERE i.company_id = ? AND i.id IN ({placeholders}) \
-                   AND (i.visibility = 'open' OR i.assignee_agent_id = ?) \
-                   AND (COALESCE(p.visibility, 'open') <> 'private' \
-                        OR EXISTS (SELECT 1 FROM project_access_members a \
-                                   WHERE a.company_id = i.company_id \
-                                     AND a.project_id = p.id \
-                                     AND a.subject_type = 'agent' \
-                                     AND a.subject_id = ?))"
-            );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(company_id.to_string());
-            for id in chunk {
-                query = query.bind(id.to_string());
-            }
-            query = query.bind(agent_id.to_string()).bind(agent_id.to_string());
-            let rows = query.fetch_all(&self.pool).await?;
-            for row in &rows {
-                readable.insert(parse_uuid("id", &text(row, "id")?)?);
-            }
-        }
-        if let Ok(uid) = Uuid::parse_str(responsible_user_id.trim()) {
-            let tree = self
-                .readable_tree_issues(
-                    company_id,
-                    &tree_control::TreeControlActor {
-                        user_id: uid.to_string(),
-                        instance_admin: false,
-                    },
-                    &readable,
-                )
-                .await?;
-            readable = readable.intersection(&tree).copied().collect();
-        }
-        Ok(readable)
     }
 
     pub async fn list_artifact_documents(
