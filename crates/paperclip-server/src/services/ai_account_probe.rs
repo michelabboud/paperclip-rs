@@ -2,8 +2,9 @@
 //! S4, plan D57; TS `ai-connection-usage.ts`,
 //! `ai-account-identity.ts`, `openai-account-identity.ts`).
 //! Credentials go to fixed provider endpoints only and never through
-//! a redirect. Provider failures become a status in the body; tokens,
-//! provider ids and raw provider text are never returned or logged.
+//! a redirect. Provider failures become a status in the body. Tokens,
+//! account ids and provider error text are never returned or logged;
+//! plan types, limit names and currencies pass through as answered.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -1150,14 +1151,85 @@ mod tests {
                 reply("500 Internal Server Error", ""),
                 ProbeFailure::ProviderUnavailable,
             ),
-            (
-                "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned(),
-                ProbeFailure::ProviderUnavailable,
-            ),
             (reply("200 OK", "[]"), ProbeFailure::InvalidResponse),
             (reply("200 OK", &oversized), ProbeFailure::InvalidResponse),
         ] {
             assert_eq!(fetch(raw).await.0, Err(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn ai_probe_never_follows_redirects_and_gives_up() {
+        // The target would answer; it must not be asked.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let target_url = format!("http://{}/", target.local_addr().expect("addr"));
+        let raw = format!(
+            "HTTP/1.1 302 Found\r\nlocation: {target_url}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        assert_eq!(fetch(raw).await.0, Err(ProbeFailure::ProviderUnavailable));
+        let contacted = tokio::time::timeout(Duration::from_millis(200), target.accept()).await;
+        assert!(contacted.is_err(), "redirect target was contacted");
+        // Connected but never answered: the deadline ends it.
+        let silent = fetch_object(&target_url, &[], Duration::from_millis(200));
+        let ended = tokio::time::timeout(Duration::from_secs(5), silent).await;
+        assert_eq!(
+            ended.expect("deadline"),
+            Err(ProbeFailure::ProviderUnavailable)
+        );
+    }
+
+    type Sent = (&'static str, Vec<(&'static str, String)>);
+
+    struct Recorder(std::sync::Mutex<Vec<Sent>>);
+
+    impl AiAccountReader for Recorder {
+        fn read(self: Arc<Self>, request: ProbeRequest) -> ProbeFuture {
+            let sent = (request.url, request.headers);
+            self.0.lock().expect("sent").push(sent);
+            Box::pin(async { Err(ProbeFailure::RateLimited) })
+        }
+    }
+
+    /// Each credential goes to its own provider, spelled out here.
+    #[tokio::test]
+    async fn ai_probe_sends_each_credential_to_its_provider() {
+        let recorder = Arc::new(Recorder(std::sync::Mutex::default()));
+        let reader: Arc<dyn AiAccountReader> = recorder.clone();
+        let grok = r#"{"https://auth.x.ai::0190a1b2-0000-7000-8000-000000000001":{"key":"tok"}}"#;
+        for (provider, credential) in [
+            ("openai", CODEX_AUTH),
+            ("anthropic", "tok"),
+            ("xai", grok),
+            ("openrouter", "tok"),
+        ] {
+            probe_usage(&reader, provider, credential).await;
+        }
+        for (provider, credential) in [("openai", CODEX_AUTH), ("anthropic", "tok")] {
+            probe_identity(&reader, provider, credential).await;
+        }
+        let sent = recorder.0.lock().expect("sent");
+        let urls: Vec<&str> = sent.iter().map(|(url, _)| *url).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://chatgpt.com/backend-api/wham/usage",
+                "https://api.anthropic.com/api/oauth/usage",
+                "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
+                "https://openrouter.ai/api/v1/key",
+                "https://chatgpt.com/backend-api/wham/accounts/check",
+                "https://api.anthropic.com/api/oauth/profile",
+            ]
+        );
+        for (url, headers) in sent.iter() {
+            let value = |name: &str| {
+                let found = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+                found.map(|(_, v)| v.as_str())
+            };
+            assert_eq!(value("authorization"), Some("Bearer tok"), "{url}");
+            let account = url.contains("chatgpt.com").then_some("acc");
+            assert_eq!(value("chatgpt-account-id"), account, "{url}");
         }
     }
 

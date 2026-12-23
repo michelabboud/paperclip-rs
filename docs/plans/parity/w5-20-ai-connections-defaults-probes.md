@@ -226,7 +226,7 @@ secret-resolve + HTTP-client equivalents.
   against fixed endpoints (no redirects, 15 s, 8 KiB error body)
   through an `AppState` slot; route tests use a fake.
   Stricter than TS: agents connect personal accounts only, target
-  no agents and cannot reconnect an account that any agent uses; a
+  no agents and cannot reconnect an account installed on any agent; a
   restricted board key reaches none of the AI routes, reads
   included; a run must be `running`; a key that cannot be sent as a
   header is "rejected" (TS: unreachable). Looser: `agents:configure`
@@ -245,5 +245,13 @@ secret-resolve + HTTP-client equivalents.
   secret's value and version are one row here. Claude's flat limits
   come in key order, not response order; provider times are RFC 3339
   or epoch seconds only. An unusable secret always carries the code
-  `ai_connection_credential_missing`. `releaseProviderLimitWaits`
-  stays absent (D56).
+  `ai_connection_credential_missing`, except one that is not bound
+  to this connection at `ai.credential`: `binding_missing`, as in TS.
+  The binding (or the user-secret declaration) is required before
+  anything is decrypted. `releaseProviderLimitWaits` stays absent
+  (D56). Stricter than TS: an agent cannot choose an account that is
+  installed on any agent. Looser: an agent may read usage and
+  identity without TS's run checks (task still owned, not a skill
+  test); the PUT has them. An audit write that fails is dropped, as
+  in TS; a grant with no matching secret or the wrong owner is refused
+  without an audit event.

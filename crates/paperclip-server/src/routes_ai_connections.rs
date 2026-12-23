@@ -60,6 +60,8 @@ const MEMBERSHIP_MSG: &str =
 const LOCAL_BOARD: &str = "local-board";
 const MANAGER_PERMISSION: &str = "tools:manage_connections";
 const AI_CREDENTIAL_PATH: &str = "ai.credential";
+const CREDENTIAL_MISSING: &str = "ai_connection_credential_missing";
+const BINDING_MISSING: &str = "binding_missing";
 const SCOPED_KEY_MSG: &str = "Scoped board API key cannot access unrestricted company routes";
 const PROFILE_PERMISSION: &str = "tools:manage_profiles";
 const TOOLS_ADMIN_PERMISSION: &str = "tools:admin";
@@ -931,6 +933,15 @@ fn catalog_entry(provider: &str, routing: Option<&Value>) -> (&'static str, &'st
     }
 }
 
+/// Whether a `SELECT COUNT(*)` with these bound values finds a row.
+async fn count_matches(store: &Store, sql: &'static str, binds: &[&str]) -> Result<bool, ApiError> {
+    let mut query = sqlx::query_scalar::<_, i64>(sql);
+    for value in binds {
+        query = query.bind((*value).to_owned());
+    }
+    Ok(query.fetch_one(store.pool()).await.map_err(db_err)? > 0)
+}
+
 /// Extra authority an agent needs to create or reconnect (TS runs a
 /// second `connections:profiles` decision for agents, and requires
 /// the run to own open, standard-mode work). Stricter than TS:
@@ -951,16 +962,14 @@ async fn require_agent_can_connect(
     // TS wants agent-configure rights over every agent that runs on
     // the account; here an installed account is a person's to change.
     if let Some(connection_id) = input.connection_id {
-        let installs: i64 = sqlx::query_scalar(
+        if count_matches(
+            store,
             "SELECT COUNT(*) FROM tool_connection_installs \
              WHERE company_id = ? AND connection_id = ?",
+            &[&company_id.to_string(), &connection_id.to_string()],
         )
-        .bind(company_id.to_string())
-        .bind(connection_id.to_string())
-        .fetch_one(store.pool())
-        .await
-        .map_err(db_err)?;
-        if installs > 0 {
+        .await?
+        {
             return Err(ApiError::forbidden(
                 "Agents cannot reconnect an account that agents already use",
             ));
@@ -1292,6 +1301,23 @@ async fn set_default_ai_connection(
         .as_str()
         .and_then(canonical_uuid)
         .ok_or_else(|| ApiError::validation("Choose a personal connection"))?;
+    // As on reconnect: an account other agents run on is a person's
+    // to change (TS wants agent-configure rights over each of them).
+    if matches!(actor, Actor::Agent { .. })
+        && count_matches(
+            &state.store,
+            "SELECT COUNT(*) FROM tool_connection_installs i \
+             JOIN connection_grants g ON g.company_id = i.company_id \
+               AND g.connection_id = i.connection_id \
+             WHERE g.company_id = ? AND g.id = ? AND g.subject_user_id = ?",
+            &[&company_id.to_string(), &grant_id.to_string(), person],
+        )
+        .await?
+    {
+        return Err(ApiError::forbidden(
+            "Agents cannot choose an account that agents already use",
+        ));
+    }
     let (kind, id, agent_id, run_id) = audit_actor(&actor, person);
     let audit = AiActor {
         kind,
@@ -1376,23 +1402,26 @@ async fn readable_account(
     })
 }
 
-/// The secret behind a grant, if it may serve that grant. Its value
-/// and version share one row here, so one read is never torn by a
-/// rotation (TS re-reads the version and retries).
+/// The answer for an account whose credential cannot be used.
+fn reconnect_error(code: &str) -> ApiError {
+    ApiError::detailed(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Reconnect this AI account",
+        code,
+        json!({}),
+    )
+}
+
+/// The secret a grant names, if its owner matches the grant. Its
+/// value and version share one row here, so one read is never torn by
+/// a rotation (TS re-reads the version and retries). A match is not
+/// enough to open it: see [`credential_refusal`].
 async fn account_secret(
     store: &Store,
     company_id: Uuid,
     row: &AiConnectionRow,
 ) -> Result<SecretRow, ApiError> {
-    let reconnect = |code: &str| {
-        ApiError::detailed(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Reconnect this AI account",
-            code,
-            json!({}),
-        )
-    };
-    let missing = || reconnect("ai_connection_credential_missing");
+    let missing = || reconnect_error(CREDENTIAL_MISSING);
     let mismatch = || ApiError::forbidden("Credential ownership mismatch");
     let refs: Value = serde_json::from_str(&row.credential_refs_json).map_err(|_| missing())?;
     let secret_id = refs
@@ -1428,13 +1457,52 @@ async fn account_secret(
     } else if secret.scope != "company" {
         return Err(mismatch());
     }
-    if secret.status != "active" {
-        return Err(missing());
-    }
     Ok(secret)
 }
 
-/// Open the account's credential; every read is audited.
+/// Why this secret may not be opened for this connection, as an audit
+/// code. A grant's reference is only a claim: other routes can store
+/// any secret id of the company in one. The binding is what the save
+/// wrote for this very connection (TS assertBindingContext and the
+/// declaration check in resolveUserSecretValue).
+async fn credential_refusal(
+    store: &Store,
+    company_id: Uuid,
+    secret: &SecretRow,
+    connection_id: &str,
+) -> Result<Option<&'static str>, ApiError> {
+    if secret.status != "active" {
+        return Ok(Some("secret_inactive"));
+    }
+    let (sql, subject) = if secret.scope == "user" {
+        (
+            "SELECT COUNT(*) FROM user_secret_declarations \
+             WHERE company_id = ? AND user_secret_definition_id = ? \
+               AND target_type = 'tool_connection' AND target_id = ? AND config_path = ?",
+            secret.user_secret_definition_id.clone().unwrap_or_default(),
+        )
+    } else {
+        (
+            "SELECT COUNT(*) FROM company_secret_bindings \
+             WHERE company_id = ? AND secret_id = ? \
+               AND target_type = 'tool_connection' AND target_id = ? AND config_path = ?",
+            secret.id.to_string(),
+        )
+    };
+    let company = company_id.to_string();
+    let binds = [
+        company.as_str(),
+        &subject,
+        connection_id,
+        AI_CREDENTIAL_PATH,
+    ];
+    let bound = count_matches(store, sql, &binds).await?;
+    Ok((!bound).then_some(BINDING_MISSING))
+}
+
+/// Open the account's credential. Once its secret is known, success,
+/// refusal and decrypt failure each leave an audit event; a failed
+/// audit write does not fail the read (as in TS).
 async fn open_credential(
     state: &AppState,
     actor: &Actor,
@@ -1445,8 +1513,14 @@ async fn open_credential(
     let secret = account_secret(&state.store, company_id, row).await?;
     let (actor_type, actor_id, _, run_id) = audit_actor(actor, person);
     let personal = secret.scope == "user";
-    let opened = global_provider(&state.config)
-        .and_then(|provider| provider.decrypt(&company_id.to_string(), &secret.ciphertext));
+    let refusal = credential_refusal(&state.store, company_id, &secret, &row.connection_id).await?;
+    let opened = match refusal {
+        Some(BINDING_MISSING) => Err((BINDING_MISSING, reconnect_error(BINDING_MISSING))),
+        Some(code) => Err((code, reconnect_error(CREDENTIAL_MISSING))),
+        None => global_provider(&state.config)
+            .and_then(|provider| provider.decrypt(&company_id.to_string(), &secret.ciphertext))
+            .map_err(|err| ("provider_error", ApiError::internal(err.to_string()))),
+    };
     let event = NewSecretAccessEvent {
         company_id,
         secret_id: Some(secret.id),
@@ -1467,10 +1541,10 @@ async fn open_credential(
         heartbeat_run_id: run_id,
         plugin_id: None,
         outcome: if opened.is_ok() { "success" } else { "failure" }.to_owned(),
-        error_code: opened.is_err().then(|| "provider_error".to_owned()),
+        error_code: opened.as_ref().err().map(|(code, _)| (*code).to_owned()),
     };
     record_secret_access_event(&state.store, event).await;
-    opened.map_err(|err| ApiError::internal(err.to_string()))
+    opened.map_err(|(_, err)| err)
 }
 
 /// Shared front half of both checks: guard, ids, account.
@@ -3101,6 +3175,10 @@ mod tests {
                         .await
                         .expect_err(expected);
                     assert_forbidden(&err, expected);
+                    let err = choose(&state, actor(), company_id, &json!("x"))
+                        .await
+                        .expect_err(expected);
+                    assert_forbidden(&err, expected);
                 }
             }
         }
@@ -3117,6 +3195,9 @@ mod tests {
         post(&state, actor(), company_id, again.clone())
             .await
             .expect("unused account");
+        choose(&state, actor(), company_id, &saved["grantId"])
+            .await
+            .expect("unused default");
         sqlx::query(
             "INSERT INTO tool_connection_installs \
              (id, company_id, connection_id, target_type, target_id, created_at) \
@@ -3137,6 +3218,21 @@ mod tests {
             &err,
             "Agents cannot reconnect an account that agents already use",
         );
+        let err = choose(&state, actor(), company_id, &saved["grantId"])
+            .await
+            .expect_err("default in use");
+        assert_forbidden(
+            &err,
+            "Agents cannot choose an account that agents already use",
+        );
+        choose(
+            &state,
+            session_board(owner, company_id),
+            company_id,
+            &saved["grantId"],
+        )
+        .await
+        .expect("its person may");
         let accounts = visible_accounts(store, company_id, &owner_id)
             .await
             .expect("accounts");
@@ -3373,5 +3469,213 @@ mod tests {
             .expect("disabled");
         assert_eq!(seen["errorCode"], "connection_unavailable");
         assert_eq!(reader.seen.lock().expect("seen").len(), 1);
+    }
+
+    fn usage_reader() -> Arc<FakeReader> {
+        Arc::new(FakeReader {
+            body: json!({ "data": { "limit": 10, "limit_remaining": 4 },
+                          "account": { "email": "a@b.co" } }),
+            seen: Mutex::default(),
+        })
+    }
+
+    async fn run_sql(state: &AppState, sql: &'static str, binds: &[&str]) {
+        let mut query = sqlx::query(sql);
+        for value in binds {
+            query = query.bind((*value).to_owned());
+        }
+        query.execute(state.store.pool()).await.expect(sql);
+    }
+
+    async fn failed_audits(state: &AppState) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT error_code FROM secret_access_events WHERE outcome = 'failure' \
+             ORDER BY error_code",
+        )
+        .fetch_all(state.store.pool())
+        .await
+        .expect("audits")
+    }
+
+    fn refused_code(err: ApiError) -> String {
+        match err {
+            ApiError::Detailed { status, code, .. } => {
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                code
+            }
+            other => panic!("expected a coded error, got {other}"),
+        }
+    }
+
+    /// Another route can store any secret id of the company in a
+    /// grant. Only the binding the save wrote opens a credential.
+    #[tokio::test]
+    async fn ai_checks_never_open_an_unbound_secret() {
+        let (mut state, _fake, company_id) = create_state(Ok(())).await;
+        let reader = usage_reader();
+        state.ai_account_reader = reader.clone();
+        let owner = person(&state, company_id, "o@example.com", "owner").await;
+        let member = person(&state, company_id, "m@example.com", "member").await;
+        let router = |key| with(personal(key), "provider", json!("openrouter"));
+        let shared = |key| with(router(key), "ownership", json!("shared"));
+        let post_as = |user, body| post(&state, session_board(user, company_id), company_id, body);
+        let theirs = post_as(owner, shared("their-key")).await.expect("theirs");
+        let mine = post_as(member, router("my-key")).await.expect("mine");
+        let own = post_as(owner, shared("own-key")).await.expect("own");
+        // The member's account now also claims the other account's key.
+        run_sql(
+            &state,
+            "INSERT INTO connection_grants (id, company_id, connection_id, kind, provider_tenant, \
+               credential_secret_refs, status, is_default, created_at, updated_at) \
+             SELECT ?, company_id, ?, 'organization', provider_tenant, credential_secret_refs, \
+               'active', 0, created_at, updated_at FROM connection_grants WHERE id = ?",
+            &[
+                &Uuid::now_v7().to_string(),
+                mine["connectionId"].as_str().expect("id"),
+                theirs["grantId"].as_str().expect("id"),
+            ],
+        )
+        .await;
+        let id = |saved: &Value| saved["connectionId"].as_str().expect("id").to_owned();
+        let usage = |user, id: String| {
+            let state = state.clone();
+            async move {
+                check(
+                    &state,
+                    session_board(user, company_id),
+                    company_id,
+                    &id,
+                    "usage",
+                )
+                .await
+            }
+        };
+        // Two usable grants: the caller has to say which one.
+        let err = usage(member, id(&mine)).await.expect_err("ambiguous");
+        assert!(matches!(err, ApiError::Validation(_)), "{err}");
+        let err = usage(owner, id(&mine)).await.expect_err("unbound");
+        assert_eq!(refused_code(err), "binding_missing");
+        assert!(reader.seen.lock().expect("seen").is_empty());
+        // The account the key belongs to still opens it, for members too.
+        usage(member, id(&theirs)).await.expect("bound");
+        assert_eq!(reader.seen.lock().expect("seen")[0].1, "Bearer their-key");
+
+        // A personal credential needs its declaration the same way.
+        run_sql(
+            &state,
+            "DELETE FROM connection_grants WHERE connection_id = ? AND kind = 'organization'",
+            &[&id(&mine)],
+        )
+        .await;
+        usage(member, id(&mine)).await.expect("declared");
+        run_sql(
+            &state,
+            "DELETE FROM user_secret_declarations WHERE target_id = ?",
+            &[&id(&mine)],
+        )
+        .await;
+        let err = usage(member, id(&mine)).await.expect_err("undeclared");
+        assert_eq!(refused_code(err), "binding_missing");
+
+        // Limited to named people, the account is gone for the rest.
+        run_sql(
+            &state,
+            "INSERT INTO connection_grant_members \
+               (id, company_id, grant_id, subject_type, subject_id, created_at) \
+             VALUES (?, ?, ?, 'user', ?, ?)",
+            &[
+                &Uuid::now_v7().to_string(),
+                &company_id.to_string(),
+                own["grantId"].as_str().expect("id"),
+                &owner.to_string(),
+                AT,
+            ],
+        )
+        .await;
+        let err = usage(member, id(&own)).await.expect_err("not in audience");
+        assert!(matches!(err, ApiError::NotFound(_)), "{err}");
+        usage(owner, id(&own)).await.expect("in audience");
+
+        run_sql(
+            &state,
+            "UPDATE company_secrets SET status = 'disabled'",
+            &[],
+        )
+        .await;
+        let err = usage(owner, id(&own)).await.expect_err("inactive");
+        assert_eq!(refused_code(err), "ai_connection_credential_missing");
+        run_sql(
+            &state,
+            "UPDATE company_secrets SET status = 'active', ciphertext = 'broken'",
+            &[],
+        )
+        .await;
+        let err = usage(owner, id(&own)).await.expect_err("unreadable");
+        assert!(matches!(err, ApiError::Internal(_)), "{err}");
+        assert_eq!(reader.seen.lock().expect("seen").len(), 3);
+        assert_eq!(
+            failed_audits(&state).await,
+            [
+                "binding_missing",
+                "binding_missing",
+                "provider_error",
+                "secret_inactive"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_identity_and_default_check_the_caller() {
+        let (mut state, _fake, company_id) = create_state(Ok(())).await;
+        let reader = usage_reader();
+        state.ai_account_reader = reader.clone();
+        let user = person(&state, company_id, "a@example.com", "member").await;
+        let actor = || session_board(user, company_id);
+        let saved = post(
+            &state,
+            actor(),
+            company_id,
+            with(personal("tok"), "provider", json!("anthropic")),
+        )
+        .await
+        .expect("saved");
+        run_sql(
+            &state,
+            "UPDATE tool_connections SET config = json_set(config, '$.ai.method', 'subscription')",
+            &[],
+        )
+        .await;
+        let id = saved["connectionId"].as_str().expect("id");
+        let seen = check(&state, actor(), company_id, id, "identity")
+            .await
+            .expect("identity");
+        assert_eq!(seen["accountLabel"], "a@b.co");
+        assert_eq!(seen["grantId"], saved["grantId"]);
+        assert_eq!(
+            *reader.seen.lock().expect("seen"),
+            [(
+                "https://api.anthropic.com/api/oauth/profile".to_owned(),
+                "Bearer tok".to_owned()
+            )]
+        );
+
+        let mut key = actor();
+        if let Actor::Board { restricted_key, .. } = &mut key {
+            *restricted_key = true;
+        }
+        let err = choose(&state, key, company_id, &saved["grantId"])
+            .await
+            .expect_err("scoped key");
+        assert_forbidden(&err, SCOPED_KEY_MSG);
+        run_sql(
+            &state,
+            "UPDATE company_memberships SET membership_role = 'viewer'",
+            &[],
+        )
+        .await;
+        let err = choose(&state, actor(), company_id, &saved["grantId"])
+            .await
+            .expect_err("viewer");
+        assert_forbidden(&err, MEMBERSHIP_MSG);
     }
 }
