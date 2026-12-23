@@ -961,19 +961,18 @@ async fn require_agent_can_connect(
     }
     // TS wants agent-configure rights over every agent that runs on
     // the account; here an installed account is a person's to change.
-    if let Some(connection_id) = input.connection_id {
-        if count_matches(
+    if let Some(connection_id) = input.connection_id
+        && count_matches(
             store,
             "SELECT COUNT(*) FROM tool_connection_installs \
              WHERE company_id = ? AND connection_id = ?",
             &[&company_id.to_string(), &connection_id.to_string()],
         )
         .await?
-        {
-            return Err(ApiError::forbidden(
-                "Agents cannot reconnect an account that agents already use",
-            ));
-        }
+    {
+        return Err(ApiError::forbidden(
+            "Agents cannot reconnect an account that agents already use",
+        ));
     }
     let missing = || ApiError::forbidden(format!("Missing permission: {PROFILE_PERMISSION}."));
     let agent = agent_id.to_string();
