@@ -23,6 +23,7 @@ pub mod routes_agent_interactions;
 pub mod routes_agent_permission_grants;
 pub mod routes_agent_project_access;
 pub mod routes_agent_setup_progress;
+pub mod routes_ai_connections;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
 pub mod routes_billing_invoices;
@@ -392,6 +393,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_skill_sources::routes())
         .merge(routes_tool_connections::routes())
         .merge(routes_tool_catalog::routes())
+        .merge(routes_ai_connections::routes())
         .merge(routes_tool_content_deletion::routes())
         .merge(routes_tool_gateways::routes())
         .merge(routes_tool_gateway_execution::routes())

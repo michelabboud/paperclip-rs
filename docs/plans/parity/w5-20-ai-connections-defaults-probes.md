@@ -197,3 +197,14 @@ secret-resolve + HTTP-client equivalents.
   join). Tests: 2 new phase13 (upsert/scope/composite-FK/
   provider-check; rows purpose filter). Check: phase13_store
   27 passed; clippy db clean.
+- S2: `routes_ai_connections.rs` with the D53 guard, GET list and
+  GET active-runs. Both routes read one `visible_accounts` loader
+  (TS service.list), so a shared account limited to named people,
+  or one whose metadata does not parse, is hidden from both.
+  Guard runs before id validation (TS middleware order). Owner
+  names come from company people only. `config.ai.routing` gets the
+  full aiProviderRoutingSchema port (strict keys, cross-field
+  rules, defaults, trims). `list_ai_provider_defaults` skips rows
+  with a NULL grant. Divergence kept: a non-UUID company path is
+  404 (house rule). Tests: 5 in `--lib routes_ai_connections`,
+  added to the CI lane list.

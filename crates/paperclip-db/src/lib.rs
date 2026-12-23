@@ -14188,7 +14188,8 @@ impl Store {
     ) -> StoreResult<Vec<(String, String)>> {
         let rows = sqlx::query(
             "SELECT provider, grant_id FROM ai_provider_defaults \
-             WHERE company_id = ? AND user_id = ? ORDER BY provider ASC",
+             WHERE company_id = ? AND user_id = ? AND grant_id IS NOT NULL \
+             ORDER BY provider ASC",
         )
         .bind(company_id.to_string())
         .bind(user_id)
