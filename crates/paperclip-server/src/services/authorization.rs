@@ -29,10 +29,13 @@
 //!   scope when no requested scope is supplied (both
 //!   tranche callers pass none), whatever its keys.
 
+use std::collections::BTreeSet;
+
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::{
     AuthorizationInputs, GrantSnapshot, IssueCreator, MembershipSnapshot, Store, WorkerBindingAuth,
 };
+use paperclip_domain::{Issue, Project};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -949,10 +952,70 @@ pub fn read_scope(actor: &Actor) -> Option<ReadScope> {
             ..
         } => Some(ReadScope::Agent {
             agent_id: *agent_id,
-            on_behalf_of: crate::routes_issues::d1_person(responsible_user_id),
+            // People here are UUID users. An older key's free label
+            // names nobody (as in `require_agent_key_delegation`), so
+            // its agent reads with its own rights alone.
+            on_behalf_of: crate::routes_issues::d1_person(responsible_user_id)
+                .filter(|person| Uuid::parse_str(person).is_ok()),
         }),
         Actor::None => None,
     }
+}
+
+/// Whether this caller may read this task: the privacy rule, then the
+/// personal-conversation owner, who is the only reader of a chat (TS
+/// `issue:read`). The company fence is [`require_readable_issue`]'s.
+pub async fn issue_readable(store: &Store, actor: &Actor, issue: &Issue) -> Result<bool, ApiError> {
+    let Some(scope) = read_scope(actor) else {
+        return Ok(false);
+    };
+    if !crate::routes_issues::conversation_readable(actor, issue) {
+        return Ok(false);
+    }
+    let readable = store
+        .readable_issue_ids(issue.company_id, &scope, &BTreeSet::from([issue.id]))
+        .await
+        .map_err(ApiError::from)?;
+    Ok(readable.contains(&issue.id))
+}
+
+/// The gate every direct task route passes a loaded task through. A
+/// task the caller may not read answers exactly as a missing one, also
+/// to a viewer trying to write: "read-only" would admit it exists.
+pub async fn require_readable_issue(
+    store: &Store,
+    actor: &Actor,
+    issue: Issue,
+) -> Result<Issue, ApiError> {
+    if matches!(actor, Actor::None) {
+        return Err(ApiError::unauthorized("authentication required"));
+    }
+    if !actor.can_access_company(issue.company_id) || !issue_readable(store, actor, &issue).await? {
+        return Err(ApiError::resource_not_found());
+    }
+    actor.require_company(issue.company_id)?;
+    Ok(issue)
+}
+
+/// [`require_readable_issue`] for a project.
+pub async fn require_readable_project(
+    store: &Store,
+    actor: &Actor,
+    project: Project,
+) -> Result<Project, ApiError> {
+    let Some(scope) = read_scope(actor) else {
+        return Err(ApiError::unauthorized("authentication required"));
+    };
+    if !actor.can_access_company(project.company_id)
+        || !store
+            .project_readable(project.company_id, &scope, project.id)
+            .await
+            .map_err(ApiError::from)?
+    {
+        return Err(ApiError::resource_not_found());
+    }
+    actor.require_company(project.company_id)?;
+    Ok(project)
 }
 
 /// Who a new task is recorded as made by, from the same credentials
@@ -2327,9 +2390,6 @@ mod tests {
             ("unknown".to_owned(), None),
             ("local-board".to_owned(), None),
             (" ".to_owned(), None),
-            // An older key's free label is a person nobody can be, so
-            // it reads nothing.
-            ("ops team".to_owned(), Some("ops team".to_owned())),
         ] {
             let actor = Actor::Agent {
                 agent_id,
@@ -2353,6 +2413,22 @@ mod tests {
                 })
             );
         }
+        // An older key's free label names nobody, so its agent reads
+        // with its own rights alone.
+        let labelled = Actor::Agent {
+            agent_id,
+            company_id: company,
+            responsible_user_id: "ops team".to_owned(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        assert_eq!(
+            read_scope(&labelled),
+            Some(ReadScope::Agent {
+                agent_id,
+                on_behalf_of: None
+            })
+        );
         assert_eq!(read_scope(&Actor::None), None);
     }
 }

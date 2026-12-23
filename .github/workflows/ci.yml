@@ -35,7 +35,7 @@ jobs:
           # Skipped: a stale migration-count pin, tracked with the other seven.
           cargo test -j 8 -p paperclip-db --test phase19_store -- --skip explicit_lists_survive_0043_to_0044_upgrade_on_same_connection
           cargo test -j 8 -p paperclip-server --lib -- routes_company_search routes_issue_summaries routes_external_objects routes_work_products routes_company_artifacts_feedback routes_company_overview routes_recent_tasks routes_user_profiles routes_inbox_mine routes_chat_reads routes_chat_bootstrap routes_feedback_reads routes_queued_comments
-          cargo test -j 8 -p paperclip-server --test phase44_tree_control --test routes_decisions_cancel_tree --test routes_environments
+          cargo test -j 8 -p paperclip-server --test task_privacy_routes --test phase44_tree_control --test routes_decisions_cancel_tree --test routes_environments
       - name: Recovery + attention + tool route tests
         run: |
           cargo test -j 8 -p paperclip-server --lib routes_recovery

@@ -63,6 +63,9 @@ async fn list_recovery_actions(
             StoreError::NotFound(_) => ApiError::not_found("Issue not found"),
             other => ApiError::from(other),
         })?;
+    if !crate::services::authorization::issue_readable(&state.store, &actor, &issue).await? {
+        return Err(ApiError::not_found("Issue not found"));
+    }
     let company_id = issue.company_id;
     actor.require_company(company_id)?;
 

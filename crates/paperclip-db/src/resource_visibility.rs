@@ -125,6 +125,44 @@ pub fn issue_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondi
     ReadCondition { sql, binds }
 }
 
+/// Who may read a project (TS `projectPrivacyCondition`): anyone when
+/// it is open, else its access members; an agent and its person both.
+/// Reading a task never grants its project.
+pub fn project_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    let mut binds = Vec::new();
+    let mut member = |kind: &'static str, id: &str| {
+        binds.push(id.to_owned());
+        format!(
+            "({alias}.visibility = 'open' OR EXISTS (SELECT 1 FROM project_access_members m \
+             WHERE m.company_id = {alias}.company_id AND m.project_id = {alias}.id \
+               AND m.subject_type = '{kind}' AND m.subject_id = ?))"
+        )
+    };
+    let sql = match scope {
+        ReadScope::Unrestricted => "TRUE".to_owned(),
+        ReadScope::User(id) => member("user", id),
+        ReadScope::Agent {
+            agent_id,
+            on_behalf_of,
+        } => {
+            let own = member("agent", &agent_id.to_string());
+            match on_behalf_of {
+                None => own,
+                Some(person) => {
+                    let both = member("user", person);
+                    binds.push(person.clone());
+                    format!(
+                        "({own} AND {both} AND EXISTS (SELECT 1 FROM company_memberships cm \
+                         WHERE cm.company_id = {alias}.company_id AND cm.principal_type = 'user' \
+                           AND cm.principal_id = ? AND cm.status = 'active'))"
+                    )
+                }
+            }
+        }
+    };
+    ReadCondition { sql, binds }
+}
+
 pub(crate) async fn readable_issue_ids_on(
     conn: &mut AnyConnection,
     company_id: Uuid,
@@ -315,5 +353,26 @@ impl Store {
         }
         let mut conn = self.pool.acquire().await?;
         readable_issue_ids_on(&mut conn, company_id, scope, ids).await
+    }
+
+    /// Whether `scope` may read this project of this company.
+    pub async fn project_readable(
+        &self,
+        company_id: Uuid,
+        scope: &ReadScope,
+        project_id: Uuid,
+    ) -> StoreResult<bool> {
+        let condition = project_read_condition("p", scope);
+        let sql = format!(
+            "SELECT p.id FROM projects p WHERE p.company_id = ? AND p.id = ? AND {}",
+            condition.sql
+        );
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(project_id.to_string());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        Ok(query.fetch_optional(&self.pool).await?.is_some())
     }
 }

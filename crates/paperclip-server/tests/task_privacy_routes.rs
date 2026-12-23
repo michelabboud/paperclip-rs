@@ -1,0 +1,348 @@
+//! W2-17 S2: direct task and project routes through the production
+//! router. A task or project the caller may not read answers exactly as
+//! a missing one, and a refused write changes nothing.
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use paperclip_db::{IssueCreator, NewIssue, Store};
+use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
+use paperclip_server::auth::hash_agent_key;
+use paperclip_server::config::Config;
+use paperclip_server::{AppState, app};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use tower::ServiceExt;
+
+const OWNER: &str = "privacy-owner-key";
+const STRANGER: &str = "privacy-stranger-key";
+const VIEWER: &str = "privacy-viewer-key";
+const AGENT: &str = "privacy-agent-key";
+const LABELLED: &str = "privacy-labelled-key";
+
+struct World {
+    store: Store,
+    router: Router,
+    company: Uuid,
+    owner: Uuid,
+    agent: Uuid,
+}
+
+impl World {
+    async fn new() -> Self {
+        let store = Store::connect_memory().await.unwrap();
+        let company = store.create_company("Privacy", "PRV").await.unwrap().id;
+        let mut people = Vec::new();
+        for (key, role) in [(OWNER, "member"), (STRANGER, "member"), (VIEWER, "viewer")] {
+            let user = store
+                .create_user(key, &format!("{key}@example.test"), None)
+                .await
+                .unwrap()
+                .id;
+            store
+                .ensure_membership(company, "user", &user.to_string(), Some(role))
+                .await
+                .unwrap();
+            store
+                .create_board_key(
+                    user,
+                    Some(company),
+                    key,
+                    &hash_agent_key(key),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            people.push(user);
+        }
+        let agent = store
+            .create_agent(
+                company,
+                "Worker",
+                AgentRole::Engineer,
+                &AdapterType::new("process").unwrap(),
+                &json!({}),
+                None,
+                false,
+            )
+            .await
+            .unwrap()
+            .id;
+        for (key, label) in [
+            (AGENT, people[0].to_string()),
+            (LABELLED, "ops team".to_owned()),
+        ] {
+            store
+                .insert_agent_key(agent, company, key, &hash_agent_key(key), &label)
+                .await
+                .unwrap();
+        }
+        let home = std::env::temp_dir().join(format!("task-privacy-{}", Uuid::new_v4()));
+        let config = Config::from_getter(|key| match key {
+            "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap();
+        Self {
+            router: app(AppState::new(store.clone(), config)),
+            store,
+            company,
+            owner: people[0],
+            agent,
+        }
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        key: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+            .unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4 << 20).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// A task of the owner's.
+    async fn task(&self, title: &str, project: Option<Uuid>) -> Uuid {
+        let id = Uuid::now_v7();
+        let new = NewIssue {
+            project_id: project,
+            goal_id: None,
+            parent_id: None,
+            title: title.to_owned(),
+            description: None,
+            priority: IssuePriority::Medium,
+            assignee_agent_id: None,
+            assignee_user_id: None,
+            blocked_by_issue_ids: vec![],
+        };
+        let creator = IssueCreator {
+            user_id: Some(self.owner.to_string()),
+            ..IssueCreator::default()
+        };
+        self.store
+            .create_issue_stamped(self.company, id, None, &new, &creator)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn run(&self, sql: &'static str, id: Uuid) {
+        sqlx::query(sql)
+            .bind(id.to_string())
+            .execute(self.store.pool())
+            .await
+            .unwrap();
+    }
+
+    async fn private_task(&self) -> Uuid {
+        let id = self.task("Secret", None).await;
+        self.run(
+            "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
+            id,
+        )
+        .await;
+        id
+    }
+
+    async fn private_project(&self) -> Uuid {
+        let created = self.store.create_project(self.company, None, "Vault", None);
+        let id = created.await.unwrap().id;
+        self.run(
+            "UPDATE projects SET visibility = 'private' WHERE id = ?",
+            id,
+        )
+        .await;
+        id
+    }
+
+    async fn ids(&self, path: &str, key: &str) -> Vec<String> {
+        let (status, body) = self.send("GET", path, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows = body.as_array().unwrap();
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_hidden_task_answers_as_a_missing_one_on_every_direct_route() {
+    let w = World::new().await;
+    let secret = w.private_task().await;
+    let row = async || -> (String, String, String) {
+        sqlx::query_as("SELECT title, status, updated_at FROM issues WHERE id = ?")
+            .bind(secret.to_string())
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    let before = row().await;
+    let routes = [
+        ("GET", "", None),
+        ("PATCH", "", Some(json!({ "title": "Taken" }))),
+        ("DELETE", "", None),
+        ("PUT", "/title", Some(json!({ "title": "Taken" }))),
+        ("POST", "/children", Some(json!({ "title": "Below" }))),
+        ("GET", "/comments", None),
+        ("POST", "/comments", Some(json!({ "body": "Hello" }))),
+        ("GET", "/recent-comments", None),
+        ("GET", "/activity", None),
+        ("GET", "/runs", None),
+        ("GET", "/diagnostics/blockers", None),
+        ("GET", "/diagnostics/subtree", None),
+        ("GET", "/documents", None),
+        (
+            "PUT",
+            "/documents/plan",
+            Some(json!({ "body": "Text", "format": "markdown" })),
+        ),
+        ("GET", "/interactions", None),
+        ("GET", "/related-work", None),
+        ("GET", "/heartbeat-context", None),
+        ("GET", "/recovery-actions", None),
+        ("POST", "/read", None),
+        ("POST", "/inbox-archive", None),
+        ("POST", "/admin/force-release", None),
+    ];
+    for key in [STRANGER, VIEWER, LABELLED] {
+        for (method, tail, body) in &routes {
+            let hidden = format!("/api/issues/{secret}{tail}");
+            let missing = format!("/api/issues/{}{tail}", Uuid::now_v7());
+            let hidden = w.send(method, &hidden, key, body.clone()).await;
+            let missing = w.send(method, &missing, key, body.clone()).await;
+            assert_eq!(hidden, missing, "{key} {method} {tail}");
+            assert!(!hidden.0.is_success(), "{key} {method} {tail}");
+        }
+    }
+    assert_eq!(row().await, before);
+    let below: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues")
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(below, 1);
+    // By its number, too.
+    let (_, seen) = w
+        .send("GET", &format!("/api/issues/{secret}"), OWNER, None)
+        .await;
+    let number = seen["identifier"].as_str().unwrap();
+    for (key, status) in [(OWNER, StatusCode::OK), (STRANGER, StatusCode::NOT_FOUND)] {
+        let answer = w
+            .send("GET", &format!("/api/issues/{number}"), key, None)
+            .await;
+        assert_eq!(answer.0, status, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn lists_and_counts_leave_hidden_work_out() {
+    let w = World::new().await;
+    let secret = w.private_task().await.to_string();
+    let open = w.task("Open", None).await.to_string();
+    let tasks = format!("/api/companies/{}/issues", w.company);
+    assert_eq!(w.ids(&tasks, OWNER).await, [secret, open.clone()]);
+    for key in [STRANGER, VIEWER, LABELLED, AGENT] {
+        assert_eq!(
+            w.ids(&tasks, key).await,
+            std::slice::from_ref(&open),
+            "{key}"
+        );
+    }
+
+    let vault = w.private_project().await;
+    let projects = format!("/api/companies/{}/projects", w.company);
+    let vault_path = format!("/api/projects/{vault}");
+    let nowhere = format!("/api/projects/{}", Uuid::now_v7());
+    for key in [OWNER, STRANGER] {
+        assert!(w.ids(&projects, key).await.is_empty(), "{key}");
+        for (method, body) in [
+            ("GET", None),
+            ("PATCH", Some(json!({ "name": "Taken" }))),
+            ("DELETE", None),
+        ] {
+            assert_eq!(
+                w.send(method, &vault_path, key, body.clone()).await,
+                w.send(method, &nowhere, key, body).await,
+                "{key} {method}"
+            );
+        }
+    }
+    w.store
+        .insert_project_access_member(w.company, vault, "user", &w.owner.to_string())
+        .await
+        .unwrap();
+    assert_eq!(w.ids(&projects, OWNER).await, [vault.to_string()]);
+    // An agent needs both itself and its person to be members.
+    assert!(w.ids(&projects, AGENT).await.is_empty());
+    w.store
+        .insert_project_access_member(w.company, vault, "agent", &w.agent.to_string())
+        .await
+        .unwrap();
+    assert_eq!(w.ids(&projects, AGENT).await, [vault.to_string()]);
+    assert!(w.ids(&projects, STRANGER).await.is_empty());
+}
+
+#[tokio::test]
+async fn work_is_not_placed_where_its_author_cannot_look() {
+    let w = World::new().await;
+    let secret = w.private_task().await;
+    let vault = w.private_project().await;
+    let tasks = format!("/api/companies/{}/issues", w.company);
+    for (field, hidden) in [("parentId", secret), ("projectId", vault)] {
+        for id in [hidden, Uuid::now_v7()] {
+            let (status, body) = w
+                .send(
+                    "POST",
+                    &tasks,
+                    STRANGER,
+                    Some(json!({ "title": "New", field: id })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{field} {body}");
+        }
+    }
+    let (status, child) = w
+        .send(
+            "POST",
+            &tasks,
+            OWNER,
+            Some(json!({ "title": "New", "parentId": secret })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{child}");
+    assert_eq!(child["visibility"], "private");
+}
+
+#[tokio::test]
+async fn whoever_may_open_a_task_may_read_its_comments() {
+    let w = World::new().await;
+    let vault = w.private_project().await;
+    // The owner made it but is not a member of its private project.
+    let task = w.task("Mine", Some(vault)).await;
+    let path = format!("/api/issues/{task}/comments");
+    let (status, body) = w.send("GET", &path, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = w.send("GET", &path, STRANGER, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The project itself stays closed to them.
+    let project = format!("/api/projects/{vault}");
+    let (status, _) = w.send("GET", &project, OWNER, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

@@ -82,9 +82,10 @@ does not grant its project.
   imported task names nobody, as in TS. The placeholders `local-board`
   and `unknown` are never stored as people, except on the local
   board's own onboarding chat, whose owner check relies on it.
-- D73 An agent key whose responsible label is free text, not a user,
-  reads no task: the label is a person without membership. TS does the
-  same. Such a key needs re-issuing for a real user.
+- D73 An agent key whose responsible label is not a user ID reads with
+  the agent's own rights. People here are UUID users, and key checks
+  already treat such a label as naming nobody; reading it as a person
+  without membership would hide every task from older keys.
 - D67 The rule lives once, in `crates/paperclip-db/src/
   resource_visibility.rs`, as a SQL condition with bound values. It is
   used by single reads, batches and lists, always before `LIMIT` and

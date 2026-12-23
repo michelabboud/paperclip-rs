@@ -239,8 +239,7 @@ async fn log_activity_best_effort(
 /// `routes_mcp3`).
 async fn load_issue(state: &AppState, actor: &Actor, id: Uuid) -> Result<Issue, ApiError> {
     let issue = state.store.get_issue(id).await?;
-    actor.require_company(issue.company_id)?;
-    Ok(issue)
+    crate::services::authorization::require_readable_issue(&state.store, actor, issue).await
 }
 
 fn row_text(row: &sqlx::any::AnyRow, column: &str) -> Result<String, ApiError> {

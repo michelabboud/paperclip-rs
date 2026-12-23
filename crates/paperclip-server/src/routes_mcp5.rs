@@ -85,7 +85,8 @@ async fn get_heartbeat_context(
         .get_issue(issue_id)
         .await
         .map_err(ApiError::from)?;
-    actor.require_company(issue.company_id)?;
+    let issue =
+        crate::services::authorization::require_readable_issue(&state.store, &actor, issue).await?;
     // sourceTrust exposure (Phase 11 S1.4): denied readers 403;
     // standard/unverified agent readers redact quarantined
     // wake/continuation bodies (body-only; continuation title

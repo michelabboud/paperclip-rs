@@ -4048,6 +4048,26 @@ impl Store {
         rows.iter().map(project_from).collect()
     }
 
+    /// [`Self::list_projects`] for one reader: a private project shows
+    /// only to its access members.
+    pub async fn list_readable_projects(
+        &self,
+        company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
+    ) -> StoreResult<Vec<Project>> {
+        let condition = resource_visibility::project_read_condition("projects", scope);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT id,company_id,goal_id,name,description,visibility,status,lead_agent_id,target_date,color,icon,env,archived_at,created_at,updated_at,execution_workspace_policy FROM projects WHERE company_id = ? AND {} ORDER BY created_at, id",
+            condition.sql
+        )))
+        .bind(company_id.to_string());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        rows.iter().map(project_from).collect()
+    }
+
     /// Workspace roots for a company (Phase 25 G1, contract
     /// section 12 E25-6): every `project_workspaces` row for
     /// the company, ordered `project_id, is_primary DESC,
@@ -4555,6 +4575,35 @@ impl Store {
         .bind(assignee_agent_id.map(|u| u.to_string()))
         .fetch_all(&self.pool)
         .await?;
+        rows.iter().map(issue_from).collect()
+    }
+
+    /// [`Self::list_issues`] for one reader: private tasks they may not
+    /// open are left out before anything is counted or cut.
+    pub async fn list_readable_issues(
+        &self,
+        company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
+        status: Option<IssueStatus>,
+        assignee_agent_id: Option<Uuid>,
+    ) -> StoreResult<Vec<Issue>> {
+        let condition = resource_visibility::issue_read_condition("issues", scope);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE company_id = ? \
+             AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NULL OR assignee_agent_id = CAST(? AS TEXT)) \
+             AND {} ORDER BY created_at, id",
+            condition.sql
+        )))
+        .bind(company_id.to_string())
+        .bind(status.map(|s| s.as_str().to_owned()))
+        .bind(status.map(|s| s.as_str().to_owned()))
+        .bind(assignee_agent_id.map(|u| u.to_string()))
+        .bind(assignee_agent_id.map(|u| u.to_string()));
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         rows.iter().map(issue_from).collect()
     }
 

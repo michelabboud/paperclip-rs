@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::services::authorization::{issue_readable, read_scope, require_readable_issue};
 
 type HandlerResult = Result<Response, ApiError>;
 
@@ -200,14 +201,13 @@ pub(crate) fn board_user_id(actor: &Actor) -> String {
     }
 }
 
-/// Fetch by id, then cross-company agents get 404 via `require_company`.
+/// Fetch by id; a foreign or unreadable task answers as a missing one.
 async fn load_issue(state: &AppState, actor: &Actor, id: Uuid) -> Result<Issue, ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
     let issue = state.store.get_issue(id).await.map_err(ApiError::from)?;
-    actor.require_company(issue.company_id)?;
-    Ok(issue)
+    require_readable_issue(&state.store, actor, issue).await
 }
 
 pub(crate) async fn load_issue_by_ref(
@@ -223,8 +223,7 @@ pub(crate) async fn load_issue_by_ref(
         .get_issue_by_ref(reference)
         .await
         .map_err(ApiError::from)?;
-    actor.require_company(issue.company_id)?;
-    Ok(issue)
+    require_readable_issue(&state.store, actor, issue).await
 }
 
 /// Agent-actor gate for PATCH / title: only the current agent assignee.
@@ -391,11 +390,14 @@ async fn list_issues(
         ),
         None => None,
     };
-    let issues = state
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    let mut issues = state
         .store
-        .list_issues(cid, status, assignee)
+        .list_readable_issues(cid, &scope, status, assignee)
         .await
         .map_err(ApiError::from)?;
+    issues.retain(|issue| conversation_readable(&actor, issue));
     let mut values = Vec::with_capacity(issues.len());
     for issue in &issues {
         values.push(
@@ -511,6 +513,28 @@ async fn create_issue_inner(
     let project_id = parse_opt_uuid(&body.project_id, "projectId")?;
     let goal_id = parse_opt_uuid(&body.goal_id, "goalId")?;
     let parent_id = parent_override.or(parse_opt_uuid(&body.parent_id, "parentId")?);
+    // Work may only be placed where its author can look (TS answers a
+    // hidden parent or project as a missing one).
+    if let Some(parent) = parent_id {
+        let not_found = || ApiError::not_found("Parent issue not found");
+        match load_issue(state, actor, parent).await {
+            Ok(parent) if parent.company_id == company_id => {}
+            Ok(_) | Err(ApiError::NotFound(_)) => return Err(not_found()),
+            Err(err) => return Err(err),
+        }
+    }
+    if let Some(project) = project_id {
+        let scope =
+            read_scope(actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+        let readable = state
+            .store
+            .project_readable(company_id, &scope, project)
+            .await
+            .map_err(ApiError::from)?;
+        if !readable {
+            return Err(ApiError::not_found("Project not found"));
+        }
+    }
     let assignee_agent_id = parse_opt_uuid(&body.assignee_agent_id, "assigneeAgentId")?;
     let assignee_user_id = body.assignee_user_id.filter(|s| !s.is_empty());
     if assignee_agent_id.is_some() && assignee_user_id.is_some() {
@@ -1032,7 +1056,7 @@ pub(crate) fn d1_person(raw: &str) -> Option<String> {
 /// to every board shape including local-implicit/instance-
 /// admin. No person owner = non-personal conversation, the
 /// clause passes (base decide still gates).
-fn conversation_readable(actor: &Actor, issue: &Issue) -> bool {
+pub(crate) fn conversation_readable(actor: &Actor, issue: &Issue) -> bool {
     let Some(owner) = issue.conversation_user_id.as_deref().and_then(d1_person) else {
         return true;
     };
@@ -1103,10 +1127,16 @@ async fn load_issue_read_inputs(
 
 /// The D10 read decision over pre-loaded inputs: `issue:read`
 /// decide (board active membership / agent same-company, both
-/// with the responsible-user intersection at use time), the
-/// `project:read` privacy decide when the issue carries a
-/// project, and the personal-conversation owner clause.
-fn issue_read_decision(loaded: &IssueReadInputs, actor: &Actor, issue: &Issue) -> bool {
+/// with the responsible-user intersection at use time), then
+/// the one task privacy rule and the personal-conversation
+/// owner clause. Whoever may read a task may read its
+/// comments, project member or not.
+async fn issue_read_decision(
+    state: &AppState,
+    loaded: &IssueReadInputs,
+    actor: &Actor,
+    issue: &Issue,
+) -> Result<bool, ApiError> {
     use crate::services::authorization::{DecideAction, DecideResource, decide};
     let company_id = issue.company_id;
     let read = decide(
@@ -1116,23 +1146,9 @@ fn issue_read_decision(loaded: &IssueReadInputs, actor: &Actor, issue: &Issue) -
         &loaded.inputs,
     );
     if !read.allowed {
-        return false;
+        return Ok(false);
     }
-    if issue.project_id.is_some() {
-        let privacy = decide(
-            &loaded.decide_actor,
-            DecideAction::ProjectRead,
-            &DecideResource::Project {
-                company_id,
-                project_id: issue.project_id,
-            },
-            &loaded.inputs,
-        );
-        if !privacy.allowed {
-            return false;
-        }
-    }
-    conversation_readable(actor, issue)
+    issue_readable(&state.store, actor, issue).await
 }
 
 /// The one `issue:read` rule (run-identity step 1, D10) for
@@ -1146,7 +1162,7 @@ pub(crate) async fn issue_read_allowed(
     let Some(loaded) = load_issue_read_inputs(state, actor, issue).await? else {
         return Ok(false);
     };
-    Ok(issue_read_decision(&loaded, actor, issue))
+    issue_read_decision(state, &loaded, actor, issue).await
 }
 
 /// Verdict of the D11/D12 write gate over the D10 read rule:
@@ -1171,7 +1187,7 @@ pub(crate) async fn issue_write_gate(
     let Some(loaded) = load_issue_read_inputs(state, actor, issue).await? else {
         return Ok(IssueWriteGate::ReadDenied);
     };
-    if !issue_read_decision(&loaded, actor, issue) {
+    if !issue_read_decision(state, &loaded, actor, issue).await? {
         return Ok(IssueWriteGate::ReadDenied);
     }
     let decision = decide(
@@ -2732,9 +2748,11 @@ async fn dashboard(
     actor.require_company(cid)?;
     let company = state.store.get_company(cid).await.map_err(ApiError::from)?;
     let agents = state.store.list_agents(cid).await.map_err(ApiError::from)?;
-    let issues = state
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    let mut issues = state
         .store
-        .list_issues(cid, None, None)
+        .list_readable_issues(cid, &scope, None, None)
         .await
         .map_err(ApiError::from)?;
     let spent = state
@@ -2748,6 +2766,7 @@ async fn dashboard(
             .entry(agent.status.as_str().to_owned())
             .or_insert(0) += 1;
     }
+    issues.retain(|issue| conversation_readable(&actor, issue));
     let mut issue_counts: HashMap<String, i64> = HashMap::new();
     for issue in &issues {
         *issue_counts

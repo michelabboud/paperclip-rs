@@ -28,6 +28,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
+use crate::services::authorization::{read_scope, require_readable_project};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -1275,9 +1276,11 @@ async fn agent_me(State(state): State<AppState>, actor: Actor) -> JsonResult {
 
 async fn agent_inbox_lite(State(state): State<AppState>, actor: Actor) -> JsonResult {
     let (agent_id, company_id) = require_agent_actor(&actor)?;
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
     let issues = state
         .store
-        .list_issues(company_id, None, Some(agent_id))
+        .list_readable_issues(company_id, &scope, None, Some(agent_id))
         .await?;
     let first: Vec<_> = issues.into_iter().take(50).collect();
     ok(to_json(&first)?)
@@ -1807,7 +1810,9 @@ async fn list_projects(
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let _company = fetch_company(&state.store, cid).await?;
-    let projects = state.store.list_projects(cid).await?;
+    let scope =
+        read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    let projects = state.store.list_readable_projects(cid, &scope).await?;
     ok(to_json(&projects)?)
 }
 
@@ -1855,7 +1860,7 @@ async fn get_project(
 ) -> JsonResult {
     let id = path_uuid(&id)?;
     let project = state.store.get_project(id).await?;
-    actor.require_company(project.company_id)?;
+    let project = require_readable_project(&state.store, &actor, project).await?;
     ok(to_json(&project)?)
 }
 
@@ -1867,7 +1872,7 @@ async fn patch_project(
 ) -> JsonResult {
     let id = path_uuid(&id)?;
     let project = state.store.get_project(id).await?;
-    actor.require_company(project.company_id)?;
+    let project = require_readable_project(&state.store, &actor, project).await?;
     object(&body)?;
     // sourceTrust writer gate (Phase 11 S1.5, D2 board-only):
     // `executionWorkspacePolicy` present (any value incl. null)
@@ -1939,7 +1944,7 @@ async fn delete_project(
 ) -> JsonResult {
     let id = path_uuid(&id)?;
     let project = state.store.get_project(id).await?;
-    actor.require_company(project.company_id)?;
+    let project = require_readable_project(&state.store, &actor, project).await?;
     let archived = state.store.delete_project(id).await?;
     ok(to_json(&archived)?)
 }

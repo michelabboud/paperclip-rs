@@ -129,8 +129,7 @@ async fn log_activity_best_effort(
 /// `require_company` (sibling pattern, e.g. `get_approval`).
 async fn load_issue(state: &AppState, actor: &Actor, id: Uuid) -> Result<Issue, ApiError> {
     let issue = state.store.get_issue(id).await?;
-    actor.require_company(issue.company_id)?;
-    Ok(issue)
+    crate::services::authorization::require_readable_issue(&state.store, actor, issue).await
 }
 
 async fn load_approval(state: &AppState, actor: &Actor, id: Uuid) -> Result<Approval, ApiError> {
