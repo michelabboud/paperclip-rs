@@ -1944,7 +1944,7 @@ async fn delete_project(
 ) -> JsonResult {
     let id = path_uuid(&id)?;
     let project = state.store.get_project(id).await?;
-    let project = require_readable_project(&state.store, &actor, project).await?;
+    require_readable_project(&state.store, &actor, project).await?;
     let archived = state.store.delete_project(id).await?;
     ok(to_json(&archived)?)
 }
