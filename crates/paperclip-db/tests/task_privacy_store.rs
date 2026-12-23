@@ -907,14 +907,14 @@ fn a_person_nobody_asked_for_is_chosen_among_the_readers() {
         // Only Bob, who answered a question there, reads this one.
         let issue = w.assigned(PRIVATE, &[]).await;
         w.grant(issue, "user", "bob").await;
-        let (user, bob) = (Some("user"), Some("bob"));
+        let (user, bob, payload) = (Some("user"), Some("bob"), json!({}));
         let queued = w.store.enqueue_wakeup(
             w.company,
             w.agent,
             Some(issue),
             "test",
             None,
-            &json!({}),
+            &payload,
             None,
             user,
             bob,
