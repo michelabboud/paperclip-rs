@@ -362,6 +362,9 @@ async fn get_execution_workspace(
     actor: Actor,
     Path(id): Path<String>,
 ) -> JsonResult {
+    if matches!(actor, Actor::None) {
+        return Err(ApiError::unauthorized("authentication required"));
+    }
     let workspace_id = path_uuid(&id)?;
     let workspace = state
         .store

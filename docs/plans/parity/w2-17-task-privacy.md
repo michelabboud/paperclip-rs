@@ -90,7 +90,9 @@ does not grant its project.
   direct route, for administrators too. TS says so for reads but
   refuses a message with "Only the conversation owner can send
   messages", which confirms the chat exists. The owner check is part
-  of the one SQL rule. The chat's own agent may read it when its
+  of the one SQL rule. `local-board` is an owner like any other: the
+  local operator's chats are not open to signed-in people, or to
+  administrators. The chat's own agent may read it when its
   credential names no person, as in TS. Migration 0110 records the
   person on chats made before 0109.
 - D75 References inside readable answers: a hidden parent or project is

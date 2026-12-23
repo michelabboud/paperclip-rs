@@ -600,6 +600,9 @@ async fn readable_answers_do_not_name_hidden_work() {
         !listed.to_string().contains(&secret.to_string()),
         "{listed}"
     );
+    // Read before the edits: a new title drops the title's mentions.
+    let related = read(OWNER, "/related-work").await;
+    assert_eq!(related["outbound"][0]["issueId"], secret.to_string());
     // Writers get no more: neither the ID nor a hint that it exists.
     for edit in [
         json!({ "title": "Shared again" }),
@@ -625,8 +628,6 @@ async fn readable_answers_do_not_name_hidden_work() {
     assert_eq!(context["ancestors"][0]["title"], "CANARY");
     assert_eq!(context["issue"]["blockedBy"][0]["title"], "CANARY");
     assert_eq!(context["project"], Value::Null);
-    let related = read(OWNER, "/related-work").await;
-    assert_eq!(related["outbound"][0]["issueId"], secret.to_string());
 }
 
 #[tokio::test]

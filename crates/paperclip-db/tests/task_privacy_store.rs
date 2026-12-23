@@ -697,16 +697,27 @@ fn a_personal_chat_is_closed_to_administrators_and_other_people() {
         ] {
             assert_eq!(w.reads(&scope, chat).await, readable, "{scope:?}");
         }
-        // A chat that names no person is an ordinary private task.
-        for nobody in ["", "local-board", "unknown"] {
+        // The local operator's chats are theirs, and a chat whose owner
+        // is a placeholder belongs to no one who can sign in.
+        for (owner, local) in [("local-board", true), ("unknown", false), ("", false)] {
             w.run(
                 "UPDATE issues SET conversation_user_id = ? WHERE id = ?",
-                &[nobody, &chat.to_string()],
+                &[owner, &chat.to_string()],
             )
             .await;
-            assert!(w.reads(&admin("root"), chat).await, "{nobody}");
-            assert!(w.reads(&user("bob"), chat).await, "{nobody}");
-            assert!(!w.reads(&user("cat"), chat).await, "{nobody}");
+            assert_eq!(w.reads(&admin("local-board"), chat).await, local, "{owner}");
+            assert!(!w.reads(&admin("root"), chat).await, "{owner}");
+            assert!(!w.reads(&user("bob"), chat).await, "{owner}");
+            assert!(w.reads(&agent(w.agent, None), chat).await, "{owner}");
         }
+        // Without an owner it is an ordinary private task.
+        w.run(
+            "UPDATE issues SET conversation_user_id = NULL WHERE id = ?",
+            &[&chat.to_string()],
+        )
+        .await;
+        assert!(w.reads(&admin("root"), chat).await);
+        assert!(w.reads(&user("bob"), chat).await);
+        assert!(!w.reads(&user("cat"), chat).await);
     });
 }
