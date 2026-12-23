@@ -122,7 +122,8 @@ does not grant its project.
   bound only to a private project counts as the company's own. Company-wide
   totals (exports, usage, runtime health) and the counts that decide
   whether a rule has enough approvals still count every call; the rule's
-  error no longer says how many there were. The reason given with a
+  error does not say how many there were, though a rule that is made
+  records the number. The reason given with a
   proposed secret stays visible, since it is what the decision rests on.
 - D81 Settings that apply to a task or project (tool gateways, profile
   bindings, policies, budgets, an agent's project list) keep its ID for whoever
@@ -135,10 +136,12 @@ does not grant its project.
   the test task's own documents and questions only by that task's readers,
   who alone may cancel or delete the run. An import matches existing
   projects by name only among those the importer may read. A skill scanned
-  from a project belongs to the company, but the project, its folder and
-  its path are named only to the project's readers. Importing a skill by
-  path works only from projects the importer may read, and a single file
-  must be Markdown.
+  or imported from a project belongs to the company, but the project, its
+  folder and its path are named only to the project's readers, and an audit
+  by anyone else covers the stored copy. Importing a skill by path works
+  only from projects the importer may read, and a single file must be
+  Markdown. Where project folders lie inside each other, the innermost one
+  decides, for each skill found and each file taken.
 - D78 Costs by project put spending on projects the reader may not see on
   the line without a project, so totals hold. TS names every project.
   Single finance events keep their amounts in the same way and lose the

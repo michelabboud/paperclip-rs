@@ -97,7 +97,7 @@ async fn read_gate(state: &AppState, actor: &Actor, cid: &str) -> Result<Uuid, A
 
 /// A folder named after a project the caller may not read answers as a
 /// missing one.
-async fn require_shown_folder(
+pub(crate) async fn require_shown_folder(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
