@@ -3816,6 +3816,25 @@ mod tests {
                 )
                 .await
                 .err(),
+            store
+                .stamp_connection_oauth_config(company_id, connection, "{}", "{}", AT)
+                .await
+                .err(),
+            store
+                .sync_secret_refs_for_target(company_id, "tool_connection", &id, &[], true)
+                .await
+                .err(),
+            store
+                .sync_user_secret_declarations_for_target(
+                    company_id,
+                    "tool_connection",
+                    &id,
+                    &[],
+                    true,
+                    None,
+                )
+                .await
+                .err(),
         ];
         for (index, err) in refused.into_iter().enumerate() {
             assert!(

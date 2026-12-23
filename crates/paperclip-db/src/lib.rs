@@ -23531,6 +23531,11 @@ impl Store {
                 return Err(p13_invalid("envKey", "envKey must be a non-empty string"));
             }
         }
+        if target_type == "tool_connection"
+            && let Ok(connection_id) = Uuid::parse_str(target_id)
+        {
+            self.refuse_ai_connection(company_id, connection_id).await?;
+        }
         let mut tx = self.begin_write().await?;
         if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
@@ -23726,6 +23731,11 @@ impl Store {
         refs: &[SecretRef],
         replace_all: bool,
     ) -> StoreResult<Value> {
+        if target_type == "tool_connection"
+            && let Ok(connection_id) = Uuid::parse_str(target_id)
+        {
+            self.refuse_ai_connection(company_id, connection_id).await?;
+        }
         let mut tx = self.begin_write().await?;
         if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
@@ -27742,6 +27752,7 @@ impl Store {
         transport_config_json: &str,
         now_rfc3339: &str,
     ) -> StoreResult<bool> {
+        self.refuse_ai_connection(company_id, connection_id).await?;
         let result = sqlx::query(
             "UPDATE tool_connections \
              SET config = ?, transport_config = ?, auth_kind = 'oauth', updated_at = ? \
