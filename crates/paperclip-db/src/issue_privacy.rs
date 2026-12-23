@@ -11,9 +11,7 @@ use sqlx::any::AnyRow;
 use sqlx::{AnyConnection, FromRow, Row};
 use uuid::Uuid;
 
-use super::resource_visibility::{
-    ReadScope, privacy_root_under, project_read_condition, readable_issue_ids_on,
-};
+use super::resource_visibility::{ReadScope, privacy_root_under, readable_issue_ids_on};
 use super::{
     IssueCreator, Store, StoreError, StoreResult, fmt_time, identity_stampable, new_id, now,
     parse_uuid,
