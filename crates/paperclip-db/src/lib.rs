@@ -2072,7 +2072,16 @@ impl Store {
         secret_ciphertexts: &std::collections::BTreeMap<String, String>,
     ) -> StoreResult<Vec<Value>> {
         let out = self
-            .import_apply_atomic(company_id, inputs, &[], &[], &[], secret_ciphertexts)
+            .import_apply_atomic(
+                company_id,
+                // Agents alone match no project.
+                &resource_visibility::ReadScope::System,
+                inputs,
+                &[],
+                &[],
+                &[],
+                secret_ciphertexts,
+            )
             .await?;
         Ok(out
             .get("agents")
