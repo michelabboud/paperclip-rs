@@ -9,8 +9,10 @@ on:
 permissions:
   contents: read
 
+# The jobs do not depend on each other, so they run side by side and one
+# failure does not hide another. A new test module needs its own line.
 jobs:
-  check:
+  lint:
     runs-on: ubuntu-latest
     env:
       CARGO_INCREMENTAL: "0"
@@ -28,75 +30,156 @@ jobs:
         run: cargo fmt --check
       - name: Clippy (db + server)
         run: cargo clippy -j 8 -p paperclip-db -p paperclip-server --all-targets -- -D warnings
-      - name: DB ledger + recovery/tool store tests
-        run: cargo test -j 8 -p paperclip-db --test phase13_store --test recovery_actions_store --test tool_applications_store --test tool_catalog_store --test tool_content_deletion_store --test tool_arcade_store --test tool_composio_store --test tool_onboarding_store --test agent_interactions_store --test agent_project_access_store --test tool_profiles_store --test tool_policies_store --test tool_gateways_store --test tool_gateway_execution_store --test skill_test_fixtures_store --test skill_test_runs_store --test plugin_registry_store --test plugin_jobs_store --test tool_oauth_states_store --test connection_grant_delegations_store --test oauth_states_widening_store --test tool_stdio_templates_store --test tool_runtime_slots_store --test connection_intent_deliveries_store --test public_mcp_oauth_store --test mcp_skills_store --test mcp_app_views_store --test skill_snapshots_store --test prompt_injection_prevention_store --test onboarding_seed_store --test agent_setup_progress_store --test onboarding_chat_store --test task_privacy_store --test phase18_store
-      - name: Task privacy readers
+  store:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Store tests
         run: |
-          # Skipped: a stale migration-count pin, tracked with the other seven.
-          cargo test -j 8 -p paperclip-db --test phase19_store -- --skip explicit_lists_survive_0043_to_0044_upgrade_on_same_connection
-          cargo test -j 8 -p paperclip-server --lib -- routes_company_search routes_issue_summaries routes_external_objects routes_work_products routes_company_artifacts_feedback routes_company_overview routes_recent_tasks routes_user_profiles routes_inbox_mine routes_chat_reads routes_chat_bootstrap routes_feedback_reads routes_queued_comments
-          cargo test -j 8 -p paperclip-server --test task_privacy_routes --test phase44_tree_control --test routes_decisions_cancel_tree --test routes_environments
-      - name: Recovery + attention + tool route tests
+          cargo test --no-fail-fast -j 8 -p paperclip-db \
+            --test phase13_store \
+            --test recovery_actions_store \
+            --test tool_applications_store \
+            --test tool_catalog_store \
+            --test tool_content_deletion_store \
+            --test tool_arcade_store \
+            --test tool_composio_store \
+            --test tool_onboarding_store \
+            --test agent_interactions_store \
+            --test agent_project_access_store \
+            --test tool_profiles_store \
+            --test tool_policies_store \
+            --test tool_gateways_store \
+            --test tool_gateway_execution_store \
+            --test skill_test_fixtures_store \
+            --test skill_test_runs_store \
+            --test plugin_registry_store \
+            --test plugin_jobs_store \
+            --test tool_oauth_states_store \
+            --test connection_grant_delegations_store \
+            --test oauth_states_widening_store \
+            --test tool_stdio_templates_store \
+            --test tool_runtime_slots_store \
+            --test connection_intent_deliveries_store \
+            --test public_mcp_oauth_store \
+            --test mcp_skills_store \
+            --test mcp_app_views_store \
+            --test skill_snapshots_store \
+            --test prompt_injection_prevention_store \
+            --test onboarding_seed_store \
+            --test agent_setup_progress_store \
+            --test onboarding_chat_store \
+            --test task_privacy_store \
+            --test phase18_store
+      - name: Import store tests
+        if: ${{ !cancelled() }}
+        # Skipped: a stale migration-count pin, tracked with the other seven.
+        run: cargo test --no-fail-fast -j 8 -p paperclip-db --test phase19_store -- --skip explicit_lists_survive_0043_to_0044_upgrade_on_same_connection
+  server-unit:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Server unit tests
         run: |
-          cargo test -j 8 -p paperclip-server --lib routes_recovery
-          cargo test -j 8 -p paperclip-server --lib routes_attention_run_history
-          cargo test -j 8 -p paperclip-server --lib routes_tool_applications
-          cargo test -j 8 -p paperclip-server --lib routes_tool_catalog
-          cargo test -j 8 -p paperclip-server --lib routes_ai_connections
-          cargo test -j 8 -p paperclip-server --lib ai_api_key
-          cargo test -j 8 -p paperclip-server --lib ai_account_probe
-          cargo test -j 8 -p paperclip-server --lib routes_tool_content_deletion
-          cargo test -j 8 -p paperclip-server --lib routes_agent_interactions
-          cargo test -j 8 -p paperclip-server --lib routes_agent_project_access
-          cargo test -j 8 -p paperclip-server --lib routes_tool_profiles
-          cargo test -j 8 -p paperclip-server --lib routes_tool_gateways
-          cargo test -j 8 -p paperclip-server --lib routes_tool_gateway_execution
-          cargo test -j 8 -p paperclip-server --lib routes_tool_connection_views
-          cargo test -j 8 -p paperclip-server --lib routes_plugin_tools
-          cargo test -j 8 -p paperclip-server --lib routes_github_oauth
-          cargo test -j 8 -p paperclip-server --lib routes_agent_permission_grants
-          cargo test -j 8 -p paperclip-server --lib routes_tool_gallery
-          cargo test -j 8 -p paperclip-server --lib routes_tool_access_handoff
-          cargo test -j 8 -p paperclip-server --lib routes_tool_machine_signin
-          cargo test -j 8 -p paperclip-server --lib routes_tool_cloud_connector
-          cargo test -j 8 -p paperclip-server --lib routes_tool_arcade
-          cargo test -j 8 -p paperclip-server --lib routes_tool_composio
-          cargo test -j 8 -p paperclip-server --lib routes_tool_onboarding
-          cargo test -j 8 -p paperclip-server --lib routes_tool_stdio_templates
-          cargo test -j 8 -p paperclip-server --lib routes_tool_runtime_slots
-          cargo test -j 8 -p paperclip-server --lib routes_connection_intents
-          cargo test -j 8 -p paperclip-server --lib routes_public_mcp
-          cargo test -j 8 -p paperclip-server --lib routes_mcp_skills
-          cargo test -j 8 -p paperclip-server --lib routes_mcp_app_views
-          cargo test -j 8 -p paperclip-server --lib cloud_crypto
-          cargo test -j 8 -p paperclip-server --lib routes_tool_connection_read_views
-          cargo test -j 8 -p paperclip-server --lib routes_skill_test_fixtures
-          cargo test -j 8 -p paperclip-server --lib routes_prompt_injection_prevention
-          cargo test -j 8 -p paperclip-server --lib routes_onboarding_seed
-          cargo test -j 8 -p paperclip-server --lib routes_agent_setup_progress
-          cargo test -j 8 -p paperclip-server --lib routes_onboarding_chat
-          cargo test -j 8 -p paperclip-server --lib routes_setup_progress_read
-          cargo test -j 8 -p paperclip-server --lib routes_skill_test_runs
-          cargo test -j 8 -p paperclip-server --lib routes_skill_test_reads
-          cargo test -j 8 -p paperclip-server --lib routes_plugin_registry
-          cargo test -j 8 -p paperclip-server --lib routes_plugins
-          cargo test -j 8 -p paperclip-server --lib plugin_host
-          cargo test -j 8 -p paperclip-server --lib plugin_jobs
-          cargo test -j 8 -p paperclip-server --test plugins
-          cargo test -j 8 -p paperclip-server --test routes_skill_sources_discover --test routes_skill_sources_updates
-          cargo test -j 8 -p paperclip-server --test routes_skill_catalog
-          cargo test -j 8 -p paperclip-server --lib routes_catalog
-          cargo test -j 8 -p paperclip-server --test routes_issues
-          cargo test -j 8 -p paperclip-server --test routes_phase13_issues
-          cargo test -j 8 -p paperclip-server --test routes_chat_foundation
-          cargo test -j 8 -p paperclip-server --lib routes_chat_bootstrap
-          cargo test -j 8 -p paperclip-server --lib routes_queued_comments
-          cargo test -j 8 -p paperclip-server --test routes_phase18_substrate --test source_trust
-          cargo test -j 8 -p paperclip-server --test routes_skills_import
-          cargo test -j 8 -p paperclip-server --test phase42_worker
-          cargo test -j 8 -p paperclip-server --lib authorization
-          cargo test -j 8 -p paperclip-server --lib setup_identity
-          cargo test -j 8 -p paperclip-server --lib heartbeat
-          cargo test -j 8 -p paperclip-server --test routes_core
-          cargo test -j 8 -p paperclip-server --lib routes_mcp4
-          cargo test -j 8 -p paperclip-server --lib routines
+          cargo test --no-fail-fast -j 8 -p paperclip-server --lib -- \
+            routes_company_search \
+            routes_issue_summaries \
+            routes_external_objects \
+            routes_work_products \
+            routes_company_artifacts_feedback \
+            routes_company_overview \
+            routes_recent_tasks \
+            routes_user_profiles \
+            routes_inbox_mine \
+            routes_chat_reads \
+            routes_chat_bootstrap \
+            routes_feedback_reads \
+            routes_queued_comments \
+            routes_recovery \
+            routes_attention_run_history \
+            routes_tool_applications \
+            routes_tool_catalog \
+            routes_ai_connections \
+            ai_api_key \
+            ai_account_probe \
+            routes_tool_content_deletion \
+            routes_agent_interactions \
+            routes_agent_project_access \
+            routes_tool_profiles \
+            routes_tool_gateways \
+            routes_tool_gateway_execution \
+            routes_tool_connection_views \
+            routes_plugin_tools \
+            routes_github_oauth \
+            routes_agent_permission_grants \
+            routes_tool_gallery \
+            routes_tool_access_handoff \
+            routes_tool_machine_signin \
+            routes_tool_cloud_connector \
+            routes_tool_arcade \
+            routes_tool_composio \
+            routes_tool_onboarding \
+            routes_tool_stdio_templates \
+            routes_tool_runtime_slots \
+            routes_connection_intents \
+            routes_public_mcp \
+            routes_mcp_skills \
+            routes_mcp_app_views \
+            cloud_crypto \
+            routes_tool_connection_read_views \
+            routes_skill_test_fixtures \
+            routes_prompt_injection_prevention \
+            routes_onboarding_seed \
+            routes_agent_setup_progress \
+            routes_onboarding_chat \
+            routes_setup_progress_read \
+            routes_skill_test_runs \
+            routes_skill_test_reads \
+            routes_plugin_registry \
+            routes_plugins \
+            plugin_host \
+            plugin_jobs \
+            routes_catalog \
+            authorization \
+            setup_identity \
+            heartbeat \
+            routes_mcp4 \
+            routines
+  server-routes:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Server route tests
+        run: |
+          cargo test --no-fail-fast -j 8 -p paperclip-server \
+            --test task_privacy_routes \
+            --test phase44_tree_control \
+            --test routes_decisions_cancel_tree \
+            --test routes_environments \
+            --test plugins \
+            --test routes_skill_sources_discover \
+            --test routes_skill_sources_updates \
+            --test routes_skill_catalog \
+            --test routes_issues \
+            --test routes_phase13_issues \
+            --test routes_chat_foundation \
+            --test routes_phase18_substrate \
+            --test source_trust \
+            --test routes_skills_import \
+            --test phase42_worker \
+            --test routes_core
