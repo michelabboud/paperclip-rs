@@ -141,7 +141,9 @@ does not grant its project.
   by anyone else covers the stored copy. Importing a skill by path works
   only from projects the importer may read, and a single file must be
   Markdown. Where project folders lie inside each other, the innermost one
-  decides, for each skill found and each file taken.
+  decides, for each skill found and each file taken. A skill without a
+  name is still called after its folder, whoever reads it: the importer
+  chose to share it.
 - D78 Costs by project put spending on projects the reader may not see on
   the line without a project, so totals hold. TS names every project.
   Single finance events keep their amounts in the same way and lose the
@@ -231,3 +233,7 @@ does not grant its project.
   run on S2 with part of S3, and on 8caddb3, before task privacy: 23
   tests fail on both, none only with task privacy after f162b04. Those
   23 are in BACKLOG.md. Not run on Postgres.
+- S3: accepted in two halves, each after a rejected first round: 5dbdde5
+  (what is told about a task elsewhere) and ee3ea05 (tools, secrets,
+  chats, links and skills). CI now runs every server and db test. Not
+  run on Postgres.

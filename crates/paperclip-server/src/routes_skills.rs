@@ -6023,7 +6023,10 @@ async fn audit_skill_route(
             "Only local-path and catalog-managed company skills support audit.",
         )));
     };
-    persist_audit_metadata(&state, company_id, &skill, &audit).await?;
+    // The stored copy's result does not replace the folder's.
+    if !hidden_source {
+        persist_audit_metadata(&state, company_id, &skill, &audit).await?;
+    }
     let (actor_type, actor_id) = match &actor {
         Actor::Board { user_id, .. } if !user_id.is_nil() => {
             ("user".to_owned(), user_id.to_string())
