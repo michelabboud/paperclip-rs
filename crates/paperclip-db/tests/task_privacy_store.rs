@@ -367,6 +367,11 @@ fn new_tasks_inherit_and_broken_ancestry_stays_closed() {
         .await;
         assert!(w.reads(&user("cat"), open).await);
         assert!(!w.reads(&user("bob"), child).await);
-        assert!(!w.reads(&user("bob"), foreign).await, "outside the company");
+        // Outside the company it is in neither list, so ask only the batch.
+        let outside = BTreeSet::from([foreign]);
+        for scope in [user("bob"), ReadScope::Unrestricted] {
+            let found = w.store.readable_issue_ids(w.company, &scope, &outside);
+            assert!(found.await.expect("batch").is_empty(), "{scope:?}");
+        }
     });
 }
