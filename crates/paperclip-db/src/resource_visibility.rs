@@ -277,12 +277,14 @@ pub(crate) async fn inherit_privacy_on(
     let Some(root) = privacy_root_under(conn, company_id, parent).await? else {
         return Ok(());
     };
+    // CROSS JOIN keeps SQLite walking down from the row; it would
+    // otherwise start from every task of the company.
     sqlx::query(
         "WITH RECURSIVE below (id) AS (\
            SELECT i.id FROM issues i WHERE i.id = ? AND i.company_id = ? \
            UNION \
-           SELECT c.id FROM below b JOIN issues c \
-             ON c.privacy_parent_issue_id = b.id AND c.company_id = ?) \
+           SELECT c.id FROM below b CROSS JOIN issues c \
+           WHERE c.privacy_parent_issue_id = b.id AND c.company_id = ?) \
          UPDATE issues SET \
            privacy_root_issue_id = CASE WHEN id = ? OR visibility = 'open' \
              OR privacy_root_issue_id IS NULL THEN ? ELSE privacy_root_issue_id END, \

@@ -78,8 +78,10 @@ does not grant its project.
   to delete a root that is still referenced.
 - D72 A task stores its creator (person or agent) and responsible
   person (TS order: the person the agent acts for, the run's, the
-  parent's, the creator; a routine's task takes the routine's). The
-  placeholders `local-board` and `unknown` are never stored as people.
+  parent's, the creator; a routine's task takes the routine's). An
+  imported task names nobody, as in TS. The placeholders `local-board`
+  and `unknown` are never stored as people, except on the local
+  board's own onboarding chat, whose owner check relies on it.
 - D73 An agent key whose responsible label is free text, not a user,
   reads no task: the label is a person without membership. TS does the
   same. Such a key needs re-issuing for a real user.
@@ -114,7 +116,9 @@ does not grant its project.
   documents, comments, interactions, checkout and release, tree
   control, heartbeat context. Hidden equals missing by UUID and by
   identifier. Hidden parents, blockers and projects are left out of
-  readable answers. A refused write changes nothing.
+  readable answers. A refused write changes nothing. Creating a task
+  under a parent or in a project the caller cannot read is refused as
+  "not found" (a new task copies its parent's responsible person).
 - **S3 Cross-resource reads.** Activity, runs and events, approvals,
   decisions, cases, costs, routines, responsibility links, secrets
   metadata, portability, live socket. Filter before limits and totals.

@@ -560,7 +560,7 @@ fn imported_work_under_a_private_project_is_private_all_the_way_down() {
             json!({ "slug": "c", "title": "C", "parent_slug": "b" }),
             json!({ "slug": "b", "title": "B", "parent_slug": "a" }),
             json!({ "slug": "a", "title": "A", "project_manifest_slug": "p" }),
-            json!({ "slug": "d", "title": "D" }),
+            json!({ "slug": "d", "title": "D", "created_by_user_id": "ann" }),
         ];
         let out = w
             .store
@@ -575,6 +575,15 @@ fn imported_work_under_a_private_project_is_private_all_the_way_down() {
         assert_eq!(w.row(b).await, expect("private", Some(a), Some(a)));
         assert_eq!(w.row(c).await, expect("private", Some(a), Some(b)));
         assert_eq!(w.row(d).await, expect("open", None, None));
+        // Imported work belongs to nobody, the importer included.
+        let owned: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM issues WHERE created_by_user_id IS NOT NULL \
+             OR created_by_agent_id IS NOT NULL OR responsible_user_id IS NOT NULL",
+        )
+        .fetch_one(w.store.pool())
+        .await
+        .expect("owned");
+        assert_eq!(owned, 0);
         for (id, readable) in [(a, false), (b, false), (c, false), (d, true)] {
             assert_eq!(w.reads(&user("bob"), id).await, readable);
         }

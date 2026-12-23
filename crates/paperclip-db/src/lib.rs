@@ -3459,7 +3459,9 @@ impl Store {
                             assignee_user_id: None,
                             blocked_by_issue_ids: vec![],
                         },
-                        &IssueCreator::user(created_by.as_deref()),
+                        // TS `importIssues` names nobody: imported work
+                        // is not the importer's, nor done for them.
+                        &IssueCreator::default(),
                         None,
                     )
                     .await?;
@@ -33998,7 +34000,10 @@ impl Store {
             company_id,
             new_id(),
             &new_issue,
-            &IssueCreator::user(Some(decided_by_user_id)),
+            &IssueCreator {
+                run_id: Some(origin_run_id),
+                ..IssueCreator::user(Some(decided_by_user_id))
+            },
             None,
         )
         .await?;
