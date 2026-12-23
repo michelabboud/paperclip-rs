@@ -640,21 +640,26 @@ pub(crate) async fn set_project_privacy_on(
         return Ok(());
     }
     if private {
-        let agent = by.agent_id.map(|id| id.to_string());
-        let people = [
+        drop_departed_on(conn, company_id, project_id, &project, by).await?;
+        let people: BTreeSet<&String> = [
             &project.privacy_owner_user_id,
             &project.personal_owner_user_id,
             &by.user_id,
             &by.responsible_user_id,
-        ];
-        let people = people.into_iter().flatten();
-        let people = people.filter(|id| identity_stampable(id));
-        let members = people
-            .map(|id| ("user", id))
-            .chain(agent.iter().map(|id| ("agent", id)));
-        for (kind, id) in members {
-            let project = project_id.to_string();
-            add_member_on(conn, company_id, &project, (kind, id)).await?;
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|id| identity_stampable(id))
+        .collect();
+        let project = project_id.to_string();
+        for person in people {
+            if standing_on(conn, company_id, person).await? != Standing::Departed {
+                add_member_on(conn, company_id, &project, ("user", person)).await?;
+            }
+        }
+        if let Some(agent) = by.agent_id {
+            let agent = agent.to_string();
+            add_member_on(conn, company_id, &project, ("agent", &agent)).await?;
         }
         refuse_unshared_on(conn, company_id, project_id).await?;
         let first = ("i.project_id = ? AND i.visibility = 'open'", project_id);
@@ -671,6 +676,77 @@ pub(crate) async fn set_project_privacy_on(
         .await?;
     if !private {
         keep_members_on(conn, company_id, project_id, by).await?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Opens every task but others' personal chats, member or not.
+    InstanceAdmin,
+    Member,
+    /// Has no active membership of the company.
+    Departed,
+}
+
+async fn standing_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    person: &str,
+) -> StoreResult<Standing> {
+    let admin: Option<String> =
+        sqlx::query_scalar("SELECT id FROM \"user\" WHERE id = ? AND is_instance_admin = 1")
+            .bind(person.to_owned())
+            .fetch_optional(&mut *conn)
+            .await?;
+    if admin.is_some() {
+        return Ok(Standing::InstanceAdmin);
+    }
+    let member: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM company_memberships WHERE company_id = ? AND principal_id = ? \
+         AND principal_type = 'user' AND status = 'active'",
+    )
+    .bind(company_id.to_string())
+    .bind(person.to_owned())
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(member.map_or(Standing::Departed, |_| Standing::Member))
+}
+
+/// People who left the company are no members of a project being closed,
+/// and one who owned its privacy is followed by whoever closes it. They
+/// could neither be given access to what is in it nor be removed.
+async fn drop_departed_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    project_id: Uuid,
+    project: &ProjectPrivacy,
+    by: &IssueCreator,
+) -> StoreResult<()> {
+    for (kind, id) in members_on(conn, company_id, project_id).await? {
+        if kind == "user" && standing_on(conn, company_id, &id).await? == Standing::Departed {
+            sqlx::query(
+                "DELETE FROM project_access_members \
+                 WHERE company_id = ? AND project_id = ? AND subject_type = 'user' \
+                   AND subject_id = ?",
+            )
+            .bind(company_id.to_string())
+            .bind(project_id.to_string())
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    let Some(owner) = project.privacy_owner_user_id.as_deref() else {
+        return Ok(());
+    };
+    if standing_on(conn, company_id, owner).await? == Standing::Departed {
+        let next = by.user_id.as_ref().or(by.responsible_user_id.as_ref());
+        sqlx::query("UPDATE projects SET privacy_owner_user_id = ? WHERE id = ?")
+            .bind(next.filter(|id| identity_stampable(id)).cloned())
+            .bind(project_id.to_string())
+            .execute(&mut *conn)
+            .await?;
     }
     Ok(())
 }
@@ -709,6 +785,9 @@ async fn refuse_unshared_on(
     let tasks = uuids(&tasks)?;
     let mut unshared = BTreeSet::new();
     for (kind, id) in members_on(conn, company_id, project_id).await? {
+        if kind == "user" && standing_on(conn, company_id, &id).await? == Standing::InstanceAdmin {
+            continue;
+        }
         let scope = subject_scope(&kind, &id)?;
         let readable = readable_issue_ids_on(conn, company_id, &scope, &tasks).await?;
         unshared.extend(tasks.difference(&readable).copied());

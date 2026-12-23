@@ -195,7 +195,13 @@ does not grant its project.
   Work below it that was private already keeps exactly the readers it had:
   it no longer inherits from what is closed above it. A project is not
   closed (422, with a count) while it holds a private task that one of its
-  members could not open. In TS the readers of what is closed get such work
+  members could not open. People who left the company stop being members
+  then, and whoever closes the project follows an owner who left. Whoever
+  joins a private project later reads all of it, as in TS. Work cut loose
+  this way stays apart: it is shared, and can be opened, on its own, and
+  what its people opened below it stays open. Opening a task inside a
+  reopened project hands its subtasks on for good, also to someone who
+  leaves the project afterwards. In TS the readers of what is closed get such work
   too, and an opened task can end up with no reader but an administrator. A person may give a
   private task to someone else only if they manage its access, also through
   a decision, since being assigned gives lasting access; TS lets any reader

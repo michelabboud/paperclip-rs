@@ -1031,6 +1031,7 @@ fn making_a_task_private_takes_everything_below_it_along() {
 fn a_private_project_protects_its_tasks_and_what_is_below_them() {
     sqlx::test_block_on(async {
         let w = World::new().await;
+        w.member("ann", "active").await;
         let by = |id: &str| IssueCreator {
             user_id: Some(id.to_owned()),
             ..IssueCreator::default()
@@ -1131,6 +1132,8 @@ fn a_task_can_start_private() {
 fn opening_a_project_leaves_its_private_tasks_to_its_members() {
     sqlx::test_block_on(async {
         let w = World::new().await;
+        w.member("ann", "active").await;
+        w.member("cat", "active").await;
         let ann = IssueCreator {
             user_id: Some("ann".to_owned()),
             ..IssueCreator::default()
@@ -1303,6 +1306,7 @@ fn an_open_task_takes_no_grants() {
 fn a_project_is_not_closed_over_private_tasks_its_members_cannot_open() {
     sqlx::test_block_on(async {
         let w = World::new().await;
+        w.member("eve", "active").await;
         let eve = IssueCreator {
             user_id: Some("eve".to_owned()),
             ..IssueCreator::default()
@@ -1350,6 +1354,8 @@ fn a_project_is_not_closed_over_private_tasks_its_members_cannot_open() {
 fn access_from_a_project_becomes_the_tasks_own_when_given() {
     sqlx::test_block_on(async {
         let w = World::new().await;
+        w.member("ann", "active").await;
+        w.member("cat", "active").await;
         let ann = IssueCreator {
             user_id: Some("ann".to_owned()),
             ..IssueCreator::default()
@@ -1399,5 +1405,51 @@ fn a_task_closed_meanwhile_is_not_handed_over_unchecked() {
             assert_eq!(w.store.update_issue(task, change).await.is_ok(), allowed);
             assert_eq!(w.reads(&user("bob"), task).await, allowed);
         }
+    });
+}
+
+#[test]
+fn a_project_is_closed_after_its_owner_has_left() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        for person in ["ann", "bob"] {
+            w.member(person, "active").await;
+        }
+        let by = |id: &str| IssueCreator {
+            user_id: Some(id.to_owned()),
+            ..IssueCreator::default()
+        };
+        let made = w
+            .store
+            .create_project_by(w.company, None, "P", None, &by("ann"));
+        let project = made.await.expect("project").id;
+        let bobs = w.issue(None, Some(project)).await;
+        w.run(
+            "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id, \
+             responsible_user_id = 'bob' WHERE id = ?",
+            &[&bobs.to_string()],
+        )
+        .await;
+        let close = async || {
+            w.store
+                .set_project_privacy(w.company, project, true, &by("bob"))
+                .await
+        };
+        // While Ann is there, she would get to read Bob's task.
+        close().await.expect_err("Ann may not open it");
+        w.run(
+            "UPDATE company_memberships SET status = 'archived' WHERE principal_id = 'ann'",
+            &[],
+        )
+        .await;
+        close().await.expect("private");
+        let members = w.store.project_access(w.company, project).await;
+        let members = members.expect("members");
+        let members: Vec<&str> = members.iter().map(|row| row.subject_id.as_str()).collect();
+        assert_eq!(members, ["bob"]);
+        let privacy = w.store.project_privacy(w.company, project).await;
+        let owner = privacy.expect("privacy").privacy_owner_user_id;
+        assert_eq!(owner.as_deref(), Some("bob"));
+        assert!(!w.reads(&user("ann"), bobs).await);
     });
 }
