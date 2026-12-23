@@ -1241,7 +1241,7 @@ async fn readable_tree_issues_on(
     issue_ids: &BTreeSet<Uuid>,
 ) -> StoreResult<BTreeSet<Uuid>> {
     let scope = if actor.instance_admin {
-        ReadScope::Unrestricted
+        ReadScope::Admin(actor.user_id.clone())
     } else {
         ReadScope::User(actor.user_id.clone())
     };
@@ -2058,7 +2058,7 @@ async fn collect_resume_candidates(
     }
     if !legacy.is_empty() {
         issues.extend(
-            readable_issue_ids_on(conn, hold.company_id, &ReadScope::Unrestricted, &legacy).await?,
+            readable_issue_ids_on(conn, hold.company_id, &ReadScope::System, &legacy).await?,
         );
     }
     Ok(issues)

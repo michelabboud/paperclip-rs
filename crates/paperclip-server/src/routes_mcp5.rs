@@ -173,7 +173,13 @@ async fn get_heartbeat_context(
 
     let mut subset = [issue_subset(&issue, blocked_by, blocks)];
     redact_issue_references(&state.store, &actor, issue.company_id, &mut subset).await?;
-    let [subset] = subset;
+    let [mut subset] = subset;
+    // This answer always carries both keys.
+    if let Some(fields) = subset.as_object_mut() {
+        for key in ["parentId", "projectId"] {
+            fields.entry(key).or_insert(Value::Null);
+        }
+    }
     // A task does not open its project: without that, neither the
     // project nor the workspace it runs in is described.
     let project_hidden = issue.project_id.is_some() && subset["projectId"].is_null();

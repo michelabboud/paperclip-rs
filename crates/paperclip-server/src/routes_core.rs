@@ -1276,16 +1276,25 @@ async fn agent_me(State(state): State<AppState>, actor: Actor) -> JsonResult {
     ok(to_json(&agent)?)
 }
 
+/// Tasks in an agent's short inbox.
+const INBOX_LITE_LIMIT: i64 = 50;
+
 async fn agent_inbox_lite(State(state): State<AppState>, actor: Actor) -> JsonResult {
     let (agent_id, company_id) = require_agent_actor(&actor)?;
     let scope =
         read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
     let issues = state
         .store
-        .list_readable_issues(company_id, &scope, None, Some(agent_id))
+        .list_readable_issues(
+            company_id,
+            &scope,
+            None,
+            Some(agent_id),
+            Some(INBOX_LITE_LIMIT),
+        )
         .await?;
     let mut first = Vec::new();
-    for issue in issues.iter().take(50) {
+    for issue in &issues {
         first.push(to_json(issue)?);
     }
     redact_issue_references(&state.store, &actor, company_id, &mut first).await?;

@@ -3,8 +3,8 @@
 //! `issuePrivacyCondition` (`authorization.ts:668-803`).
 //!
 //! Every reader uses [`issue_read_condition`]: single reads, batches
-//! and lists. It answers only the privacy question; the company fence
-//! and the personal-conversation owner check belong to the caller.
+//! and lists. It covers task privacy and personal chats; the company
+//! fence belongs to the caller.
 
 use std::collections::BTreeSet;
 
@@ -20,8 +20,11 @@ const ID_CHUNK: usize = 500;
 /// Who is reading, resolved from verified credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadScope {
-    /// Trusted local board or an effective instance administrator.
-    Unrestricted,
+    /// Internal work that answers no caller.
+    System,
+    /// Trusted local board or an effective instance administrator, by
+    /// user ID: past task privacy, but not into others' personal chats.
+    Admin(String),
     /// A signed-in person whose company membership is already checked.
     User(String),
     /// An agent. With a person behind it, both must be allowed.
@@ -98,12 +101,43 @@ fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<
     )
 }
 
+/// A personal chat belongs to its person and its own agent, for
+/// administrators too (TS `dashboardConversationCondition`). An agent
+/// acting for a person must act for that one. Two-valued.
+fn personal_chat_condition(alias: &str, scope: &ReadScope, out: &mut Vec<String>) -> String {
+    let owner = format!("{alias}.conversation_user_id");
+    let mut is = |column: &str, id: String| {
+        out.push(id);
+        format!("COALESCE({column} = ?, FALSE)")
+    };
+    let allowed = match scope {
+        ReadScope::System => return "TRUE".to_owned(),
+        ReadScope::Admin(id) | ReadScope::User(id) => is(&owner, id.clone()),
+        ReadScope::Agent {
+            agent_id,
+            on_behalf_of,
+        } => {
+            let own = is(
+                &format!("{alias}.conversation_agent_id"),
+                agent_id.to_string(),
+            );
+            match on_behalf_of {
+                None => own,
+                Some(person) => format!("({own} AND {})", is(&owner, person.clone())),
+            }
+        }
+    };
+    // A chat that names no person is not personal.
+    format!("({owner} IS NULL OR TRIM({owner}) IN ('', 'local-board', 'unknown') OR {allowed})")
+}
+
 /// The rule as SQL over an `issues` row named `alias`. The alias is
 /// ours, never input; everything else is bound.
 pub fn issue_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     let mut binds = Vec::new();
-    let sql = match scope {
-        ReadScope::Unrestricted => "TRUE".to_owned(),
+    let personal = personal_chat_condition(alias, scope, &mut binds);
+    let privacy = match scope {
+        ReadScope::System | ReadScope::Admin(_) => "TRUE".to_owned(),
         ReadScope::User(id) => principal_condition(alias, "user", id, &mut binds),
         ReadScope::Agent {
             agent_id,
@@ -122,7 +156,10 @@ pub fn issue_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondi
             sql
         }
     };
-    ReadCondition { sql, binds }
+    ReadCondition {
+        sql: format!("({personal} AND {privacy})"),
+        binds,
+    }
 }
 
 /// Who may read a project (TS `projectPrivacyCondition`): anyone when
@@ -139,7 +176,7 @@ pub fn project_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCon
         )
     };
     let sql = match scope {
-        ReadScope::Unrestricted => "TRUE".to_owned(),
+        ReadScope::System | ReadScope::Admin(_) => "TRUE".to_owned(),
         ReadScope::User(id) => member("user", id),
         ReadScope::Agent {
             agent_id,

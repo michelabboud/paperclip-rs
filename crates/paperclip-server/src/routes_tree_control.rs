@@ -130,23 +130,15 @@ async fn root_issue(
             StoreError::NotFound(_) => concealed(),
             other => ApiError::from(other),
         })?;
-    actor
-        .require_company(root.company_id)
-        .map_err(|err| match err {
-            ApiError::NotFound(_) => concealed(),
-            other => other,
-        })?;
-
-    let board =
-        tree_board_actor(actor).ok_or_else(|| ApiError::forbidden("board access required"))?;
-    if !state
-        .store
-        .readable_tree_issues(root.company_id, &board, &BTreeSet::from([root.id]))
-        .await?
-        .contains(&root.id)
+    // Hidden first: refusing a viewer's write would admit it exists.
+    if !actor.can_access_company(root.company_id)
+        || !crate::services::authorization::issue_readable(&state.store, actor, &root).await?
     {
         return Err(concealed());
     }
+    actor.require_company(root.company_id)?;
+    let board =
+        tree_board_actor(actor).ok_or_else(|| ApiError::forbidden("board access required"))?;
     Ok((root, board))
 }
 

@@ -918,15 +918,18 @@ pub fn http_actor(actor: &Actor) -> DecideActor {
         } => DecideActor::Agent {
             agent_id: agent_id.to_string(),
             company_id: *company_id,
-            // Run-identity step 1 (D1): the `"unknown"` mint
-            // sentinel is not a person (claims still carry it;
-            // no reader treats it as one).
-            on_behalf_of_user_id: Some(responsible_user_id.trim())
-                .filter(|id| !id.is_empty() && *id != "local-board" && *id != "unknown")
-                .map(ToOwned::to_owned),
+            on_behalf_of_user_id: agent_person(responsible_user_id),
         },
         Actor::None => DecideActor::None,
     }
+}
+
+/// The person an agent credential acts for. People here are UUID
+/// users: the placeholders and an older key's free label name nobody
+/// (as in `require_agent_key_delegation`), so that agent acts with its
+/// own rights alone.
+pub fn agent_person(label: &str) -> Option<String> {
+    crate::routes_issues::d1_person(label).filter(|person| Uuid::parse_str(person).is_ok())
 }
 
 /// Whose task privacy applies to this request (W2-17). `None` is an
@@ -941,7 +944,7 @@ pub fn read_scope(actor: &Actor) -> Option<ReadScope> {
         } => Some(
             // The key extractor has already applied credential restrictions.
             if *instance_admin || *source == BoardSource::LocalImplicit {
-                ReadScope::Unrestricted
+                ReadScope::Admin(crate::routes_issues::board_user_id(actor))
             } else {
                 ReadScope::User(crate::routes_issues::board_user_id(actor))
             },
@@ -952,26 +955,18 @@ pub fn read_scope(actor: &Actor) -> Option<ReadScope> {
             ..
         } => Some(ReadScope::Agent {
             agent_id: *agent_id,
-            // People here are UUID users. An older key's free label
-            // names nobody (as in `require_agent_key_delegation`), so
-            // its agent reads with its own rights alone.
-            on_behalf_of: crate::routes_issues::d1_person(responsible_user_id)
-                .filter(|person| Uuid::parse_str(person).is_ok()),
+            on_behalf_of: agent_person(responsible_user_id),
         }),
         Actor::None => None,
     }
 }
 
-/// Whether this caller may read this task: the privacy rule, then the
-/// personal-conversation owner, who is the only reader of a chat (TS
-/// `issue:read`). The company fence is [`require_readable_issue`]'s.
+/// Whether this caller may read this task (TS `issue:read`). The
+/// company fence is [`require_readable_issue`]'s.
 pub async fn issue_readable(store: &Store, actor: &Actor, issue: &Issue) -> Result<bool, ApiError> {
     let Some(scope) = read_scope(actor) else {
         return Ok(false);
     };
-    if !crate::routes_issues::conversation_readable(actor, issue) {
-        return Ok(false);
-    }
     let readable = store
         .readable_issue_ids(issue.company_id, &scope, &BTreeSet::from([issue.id]))
         .await
@@ -1041,8 +1036,10 @@ pub async fn retain_readable_issues(
         .collect())
 }
 
-/// Blank the parent and project of readable tasks where the caller may
-/// not read those (a task never grants what it hangs under).
+/// Remove the parent and project of readable rows where the caller may
+/// not read those (a task never grants what it hangs under). The key
+/// goes too, as on a task that has none; answers that always carry it
+/// fill in null afterwards.
 pub async fn redact_issue_references(
     store: &Store,
     actor: &Actor,
@@ -1067,11 +1064,11 @@ pub async fn redact_issue_references(
         .map_err(ApiError::from)?;
     for issue in issues {
         for (key, readable) in [("parentId", &parents), ("projectId", &projects)] {
-            if let Some(value) = issue.get_mut(key)
-                && let Some(id) = value.as_str().and_then(|raw| Uuid::parse_str(raw).ok())
-                && !readable.contains(&id)
+            if let Some(row) = issue.as_object_mut()
+                && let Some(id) = row.get(key).and_then(Value::as_str)
+                && !Uuid::parse_str(id).is_ok_and(|id| readable.contains(&id))
             {
-                *value = Value::Null;
+                row.remove(key);
             }
         }
     }
@@ -2438,7 +2435,8 @@ mod tests {
             board(BoardSource::BoardKey, person, true),
             board(BoardSource::LocalImplicit, Uuid::nil(), false),
         ] {
-            assert_eq!(read_scope(&actor), Some(ReadScope::Unrestricted));
+            let reader = crate::routes_issues::board_user_id(&actor);
+            assert_eq!(read_scope(&actor), Some(ReadScope::Admin(reader)));
         }
         // The local board is nobody in particular.
         let local = issue_creator(&board(BoardSource::LocalImplicit, Uuid::nil(), false));

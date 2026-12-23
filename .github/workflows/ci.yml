@@ -93,6 +93,10 @@ jobs:
         run: |
           cargo test --no-fail-fast -j 8 -p paperclip-server --lib -- \
             routes_company_search \
+            routes_core \
+            routes_issues \
+            routes_mcp3 \
+            routes_mcp5 \
             routes_issue_summaries \
             routes_external_objects \
             routes_work_products \

@@ -407,12 +407,11 @@ async fn list_issues(
     };
     let scope =
         read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
-    let mut issues = state
+    let issues = state
         .store
-        .list_readable_issues(cid, &scope, status, assignee)
+        .list_readable_issues(cid, &scope, status, assignee, None)
         .await
         .map_err(ApiError::from)?;
-    issues.retain(|issue| conversation_readable(&actor, issue));
     let mut values = Vec::with_capacity(issues.len());
     for issue in &issues {
         values.push(
@@ -804,6 +803,13 @@ async fn patch_issue(
     if body.execution_policy.is_some() {
         let mut value = serde_json::to_value(&updated)
             .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
+        redact_issue_references(
+            &state.store,
+            &actor,
+            issue.company_id,
+            std::slice::from_mut(&mut value),
+        )
+        .await?;
         let read_back = state
             .store
             .get_issue_execution_policy(id)
@@ -1065,31 +1071,6 @@ pub(crate) fn d1_person(raw: &str) -> Option<String> {
         .then(|| trimmed.to_owned())
 }
 
-/// Personal-conversation owner clause (run-identity D10;
-/// TS dashboard hard deny): with a person owner, a board
-/// caller must BE that person and an agent caller must be
-/// the conversation agent acting for that person. Applies
-/// to every board shape including local-implicit/instance-
-/// admin. No person owner = non-personal conversation, the
-/// clause passes (base decide still gates).
-pub(crate) fn conversation_readable(actor: &Actor, issue: &Issue) -> bool {
-    let Some(owner) = issue.conversation_user_id.as_deref().and_then(d1_person) else {
-        return true;
-    };
-    match actor {
-        Actor::Board { .. } => board_user_id(actor) == owner,
-        Actor::Agent {
-            agent_id,
-            responsible_user_id,
-            ..
-        } => {
-            issue.conversation_agent_id == Some(*agent_id)
-                && d1_person(responsible_user_id).as_deref() == Some(owner.as_str())
-        }
-        Actor::None => false,
-    }
-}
-
 /// Fresh-loaded decide inputs for one actor against one
 /// issue (shared by the D10 read rule and the D11/D12 write
 /// gates so each request loads authorization inputs once).
@@ -1120,7 +1101,7 @@ async fn load_issue_read_inputs(
         } => (
             "agent",
             agent_id.to_string(),
-            d1_person(responsible_user_id),
+            crate::services::authorization::agent_person(responsible_user_id),
         ),
         Actor::None => return Ok(None),
     };
@@ -2767,9 +2748,9 @@ async fn dashboard(
     let agents = state.store.list_agents(cid).await.map_err(ApiError::from)?;
     let scope =
         read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
-    let mut issues = state
+    let issue_counts = state
         .store
-        .list_readable_issues(cid, &scope, None, None)
+        .count_readable_issues(cid, &scope)
         .await
         .map_err(ApiError::from)?;
     let spent = state
@@ -2781,13 +2762,6 @@ async fn dashboard(
     for agent in &agents {
         *agent_counts
             .entry(agent.status.as_str().to_owned())
-            .or_insert(0) += 1;
-    }
-    issues.retain(|issue| conversation_readable(&actor, issue));
-    let mut issue_counts: HashMap<String, i64> = HashMap::new();
-    for issue in &issues {
-        *issue_counts
-            .entry(issue.status.as_str().to_owned())
             .or_insert(0) += 1;
     }
     let company_value = serde_json::to_value(&company)

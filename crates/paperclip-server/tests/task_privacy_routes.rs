@@ -20,6 +20,7 @@ const STRANGER: &str = "privacy-stranger-key";
 const VIEWER: &str = "privacy-viewer-key";
 const AGENT: &str = "privacy-agent-key";
 const LABELLED: &str = "privacy-labelled-key";
+const ADMIN: &str = "privacy-admin-key";
 
 struct World {
     store: Store,
@@ -58,6 +59,25 @@ impl World {
                 .unwrap();
             people.push(user);
         }
+        let admin = store
+            .create_user(ADMIN, "admin@example.test", None)
+            .await
+            .unwrap()
+            .id;
+        store
+            .ensure_membership(company, "user", &admin.to_string(), Some("owner"))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE \"user\" SET is_instance_admin = 1 WHERE id = ?")
+            .bind(admin.to_string())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let hash = hash_agent_key(ADMIN);
+        store
+            .create_board_key(admin, None, ADMIN, &hash, None, None, None)
+            .await
+            .unwrap();
         let agent = store
             .create_agent(
                 company,
@@ -221,6 +241,17 @@ async fn a_hidden_task_answers_as_a_missing_one_on_every_direct_route() {
         ("POST", "/read", None),
         ("POST", "/inbox-archive", None),
         ("POST", "/admin/force-release", None),
+        ("GET", "/work-products", None),
+        ("GET", "/mcp-app-views", None),
+        ("GET", "/tree-control/state", None),
+        (
+            "POST",
+            "/tree-control/preview",
+            Some(json!({ "mode": "pause" })),
+        ),
+        ("GET", "/tree-holds", None),
+        ("GET", "/chat-bootstrap", None),
+        ("GET", "/cost-summary", None),
     ];
     for key in [STRANGER, VIEWER, LABELLED] {
         for (method, tail, body) in &routes {
@@ -233,6 +264,17 @@ async fn a_hidden_task_answers_as_a_missing_one_on_every_direct_route() {
         }
     }
     assert_eq!(row().await, before);
+    for sql in [
+        "SELECT COUNT(*) FROM issue_comments",
+        "SELECT COUNT(*) FROM documents",
+        "SELECT COUNT(*) FROM activity_log",
+    ] {
+        let written: i64 = sqlx::query_scalar(sql)
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(written, 0, "{sql}");
+    }
     let below: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues")
         .fetch_one(w.store.pool())
         .await
@@ -249,6 +291,73 @@ async fn a_hidden_task_answers_as_a_missing_one_on_every_direct_route() {
             .await;
         assert_eq!(answer.0, status, "{key}");
     }
+    // Numbers can be guessed, so hidden and unused ones must match.
+    let preview = json!({ "mode": "pause" });
+    for key in [STRANGER, VIEWER] {
+        for (method, tail, body) in [
+            ("GET", "", None),
+            ("GET", "/activity", None),
+            ("POST", "/tree-control/preview", Some(preview.clone())),
+        ] {
+            let hidden = format!("/api/issues/{number}{tail}");
+            let hidden = w.send(method, &hidden, key, body.clone()).await;
+            let unused = format!("/api/issues/PRV-999{tail}");
+            let unused = w.send(method, &unused, key, body).await;
+            assert_eq!(hidden, unused, "{key} {method} {tail}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_personal_chat_is_its_persons_and_its_agents_only() {
+    let w = World::new().await;
+    let chat = w.private_task().await;
+    sqlx::query(
+        "UPDATE issues SET conversation_user_id = ?, conversation_agent_id = ?, \
+         assignee_agent_id = ? WHERE id = ?",
+    )
+    .bind(w.owner.to_string())
+    .bind(w.agent.to_string())
+    .bind(w.agent.to_string())
+    .bind(chat.to_string())
+    .execute(w.store.pool())
+    .await
+    .unwrap();
+    // Its person, its agent for that person, its agent for nobody.
+    let path = format!("/api/issues/{chat}");
+    let tasks = format!("/api/companies/{}/issues", w.company);
+    for key in [OWNER, AGENT, LABELLED] {
+        for tail in ["", "/comments", "/heartbeat-context"] {
+            let (status, body) = w.send("GET", &format!("{path}{tail}"), key, None).await;
+            assert_eq!(status, StatusCode::OK, "{key} {tail} {body}");
+        }
+        assert_eq!(w.ids(&tasks, key).await, [chat.to_string()], "{key}");
+    }
+    // Nobody else, an administrator included.
+    let nowhere = format!("/api/issues/{}", Uuid::now_v7());
+    for key in [ADMIN, STRANGER] {
+        for (method, tail, body) in [
+            ("GET", "", None),
+            ("GET", "/comments", None),
+            ("POST", "/comments", Some(json!({ "body": "Hello" }))),
+            ("GET", "/mcp-app-views", None),
+            ("GET", "/work-products", None),
+            ("GET", "/tree-control/state", None),
+            ("POST", "/tree-holds", Some(json!({ "mode": "pause" }))),
+        ] {
+            let hidden = format!("{path}{tail}");
+            let hidden = w.send(method, &hidden, key, body.clone()).await;
+            let missing = format!("{nowhere}{tail}");
+            let missing = w.send(method, &missing, key, body).await;
+            assert_eq!(hidden, missing, "{key} {method} {tail}");
+            assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{key} {method} {tail}");
+        }
+        assert!(w.ids(&tasks, key).await.is_empty(), "{key}");
+    }
+    // An administrator does read ordinary private work.
+    let secret = format!("/api/issues/{}", w.private_task().await);
+    let (status, _) = w.send("GET", &secret, ADMIN, None).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -265,6 +374,20 @@ async fn lists_and_counts_leave_hidden_work_out() {
             "{key}"
         );
     }
+
+    let dashboard = format!("/api/companies/{}/dashboard", w.company);
+    for (key, count) in [(OWNER, 2), (STRANGER, 1)] {
+        let (_, body) = w.send("GET", &dashboard, key, None).await;
+        let counts = body["issueCounts"].as_object().unwrap();
+        let total: i64 = counts.values().filter_map(Value::as_i64).sum();
+        assert_eq!(total, count, "{key} {body}");
+    }
+    w.run(
+        "UPDATE issues SET assignee_agent_id = (SELECT id FROM agents) WHERE id <> ?",
+        Uuid::nil(),
+    )
+    .await;
+    assert_eq!(w.ids("/api/agents/me/inbox-lite", AGENT).await.len(), 2);
 
     let vault = w.private_project().await;
     let projects = format!("/api/companies/{}/projects", w.company);
@@ -306,17 +429,13 @@ async fn work_is_not_placed_where_its_author_cannot_look() {
     let vault = w.private_project().await;
     let tasks = format!("/api/companies/{}/issues", w.company);
     for (field, hidden) in [("parentId", secret), ("projectId", vault)] {
-        for id in [hidden, Uuid::now_v7()] {
-            let (status, body) = w
-                .send(
-                    "POST",
-                    &tasks,
-                    STRANGER,
-                    Some(json!({ "title": "New", field: id })),
-                )
-                .await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{field} {body}");
-        }
+        let place = |id: Uuid| Some(json!({ "title": "New", field: id }));
+        let refused = w.send("POST", &tasks, STRANGER, place(hidden)).await;
+        let missing = w
+            .send("POST", &tasks, STRANGER, place(Uuid::now_v7()))
+            .await;
+        assert_eq!(refused, missing, "{field}");
+        assert_eq!(refused.0, StatusCode::NOT_FOUND, "{field}");
     }
     let (status, child) = w
         .send(
@@ -378,6 +497,8 @@ async fn readable_answers_do_not_name_hidden_work() {
         "/diagnostics/blockers",
         "/diagnostics/subtree",
         "/diagnostics/wakes",
+        "/chat-bootstrap",
+        "/work-products",
     ] {
         let text = read(STRANGER, tail).await.to_string();
         assert!(!text.contains("CANARY"), "{tail} {text}");
@@ -392,6 +513,17 @@ async fn readable_answers_do_not_name_hidden_work() {
         !listed.to_string().contains(&secret.to_string()),
         "{listed}"
     );
+    // Writers get no more: neither the ID nor a hint that it exists.
+    for edit in [
+        json!({ "title": "Shared again" }),
+        json!({ "executionPolicy": null }),
+    ] {
+        let (status, body) = w.send("PATCH", &task, STRANGER, Some(edit)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for key in ["parentId", "projectId"] {
+            assert!(body.get(key).is_none(), "{key} {body}");
+        }
+    }
     // Something is said to be missing, so nobody trusts the rest as whole.
     let blockers = read(STRANGER, "/diagnostics/blockers").await;
     assert_eq!(blockers["omittedUnauthorizedBlockerCount"], 1);

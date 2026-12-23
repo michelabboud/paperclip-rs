@@ -411,6 +411,14 @@ async fn read_chat_bootstrap_item(
     let quarantined = is_low_trust_quarantined(issue.source_trust.as_ref());
     // Issue DTO with explicit nulls + document/product sections.
     let mut issue_value = serde_json::to_value(issue).map_err(|_| internal_error())?;
+    crate::services::authorization::redact_issue_references(
+        &state.store,
+        actor,
+        issue.company_id,
+        std::slice::from_mut(&mut issue_value),
+    )
+    .await
+    .map_err(internalize)?;
     let Some(issue_obj) = issue_value.as_object_mut() else {
         return Err(internal_error());
     };
@@ -444,7 +452,7 @@ async fn read_chat_bootstrap_item(
     } else {
         Value::Null
     };
-    let products = read_work_products(state, issue, exposure)
+    let products = read_work_products(state, actor, issue, exposure)
         .await
         .map_err(internalize)?;
     issue_obj.insert("planDocument".to_owned(), plan_document);

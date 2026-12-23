@@ -89,7 +89,10 @@ does not grant its project.
 - D74 Someone else's personal chat answers as a missing task on every
   direct route, for administrators too. TS says so for reads but
   refuses a message with "Only the conversation owner can send
-  messages", which confirms the chat exists.
+  messages", which confirms the chat exists. The owner check is part
+  of the one SQL rule. The chat's own agent may read it when its
+  credential names no person, as in TS. Migration 0110 records the
+  person on chats made before 0109.
 - D75 References inside readable answers: a hidden parent or project is
   blank; hidden blockers, ancestors and related work are left out. TS
   shows a locked stub with the identifier. Diagnostics report how many
@@ -132,6 +135,13 @@ does not grant its project.
 - **S3 Cross-resource reads.** Activity, runs and events, approvals,
   decisions, cases, costs, routines, responsibility links, secrets
   metadata, portability, live socket. Filter before limits and totals.
+  First `GET /heartbeat-runs/{runId}/issues`. Also: tool gateways and
+  their execution, tool profile binding, plugin tools, skill test runs,
+  connection intents, resource memberships, project names and paths in
+  skill browsing and scanning, catalog previews and an agent's project
+  access; a work product placed on a hidden project or workspace; one
+  answer for hidden and missing on agents' chat reads and for
+  signed-out callers.
 - **S4 Dispatch.** Recheck before a run is admitted and before the
   prompt is built. Settlement and lock release still finish after
   access is lost.

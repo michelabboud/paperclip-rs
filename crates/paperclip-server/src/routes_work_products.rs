@@ -4,7 +4,7 @@
 //! content adapters are stubbed until W2-07 binds its storage
 //! reader (plan step 5 fallback errors).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -13,7 +13,6 @@ use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use paperclip_db::StoreError;
-use paperclip_db::tree_control::TreeControlActor;
 use paperclip_domain::Issue;
 use paperclip_domain::redaction::redact_value;
 use serde::Deserialize;
@@ -23,10 +22,9 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_issues::{board_user_id, p13_presence_user};
+use crate::routes_issues::board_user_id;
 use crate::routes_mcp4::{ensure_work_product_review_document, require_write_access};
-use crate::routes_tree_control::tree_board_actor;
-use crate::services::authorization::read_scope;
+use crate::services::authorization::{issue_readable, read_scope, redact_issue_references};
 use crate::services::skill_github_http::valid_owner_repo_segment;
 use crate::services::trust_preset::{
     Exposure, IssueTrustContext, TrustDeny, WriteTrust, is_low_trust_quarantined, reader_exposure,
@@ -157,51 +155,65 @@ async fn resolve_issue_ref(state: &AppState, reference: &str) -> Result<Issue, A
 /// company access, tree readability or agent readability,
 /// project readability, and the conversation owner rule.
 async fn issue_visible(state: &AppState, actor: &Actor, issue: &Issue) -> Result<bool, ApiError> {
-    match actor {
-        Actor::None => Ok(false),
-        Actor::Board { .. } => {
-            if issue.conversation_agent_id.is_some() {
-                let identity = match p13_presence_user(actor) {
-                    Ok(identity) => identity,
-                    Err(_) => return Ok(false),
-                };
-                if issue.conversation_user_id.as_deref() != Some(identity.as_str()) {
-                    return Ok(false);
-                }
-            }
-            let tree_actor: TreeControlActor =
-                tree_board_actor(actor).ok_or_else(internal_error)?;
-            let readable = state
+    issue_readable(&state.store, actor, issue)
+        .await
+        .map_err(|_| internal_error())
+}
+
+/// Blank a product's project, and its workspace, where the caller may
+/// not see those. Both come from the task by default, which does not
+/// grant them.
+async fn redact_product_references(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    products: &mut [Value],
+) -> Result<(), ApiError> {
+    let Some(scope) = read_scope(actor) else {
+        return Err(internal_error());
+    };
+    redact_issue_references(&state.store, actor, company_id, products)
+        .await
+        .map_err(|_| internal_error())?;
+    let mut workspaces: HashMap<String, bool> = HashMap::new();
+    for product in products {
+        let Some(product) = product.as_object_mut() else {
+            continue;
+        };
+        product.entry("projectId").or_insert(Value::Null);
+        let Some(raw) = product.get("executionWorkspaceId").and_then(Value::as_str) else {
+            continue;
+        };
+        let raw = raw.to_owned();
+        let readable = match (workspaces.get(&raw), Uuid::parse_str(&raw)) {
+            (Some(known), _) => *known,
+            (None, Err(_)) => false,
+            (None, Ok(id)) => state
                 .store
-                .readable_tree_issues(issue.company_id, &tree_actor, &BTreeSet::from([issue.id]))
+                .execution_workspace_readable(company_id, &scope, id)
                 .await
-                .map_err(|_| internal_error())?;
-            Ok(readable.contains(&issue.id))
+                .map_err(|_| internal_error())?,
+        };
+        if !readable {
+            product.insert("executionWorkspaceId".to_owned(), Value::Null);
         }
-        Actor::Agent {
-            agent_id,
-            responsible_user_id,
-            ..
-        } => {
-            let scope = read_scope(actor).ok_or_else(internal_error)?;
-            let readable = state
-                .store
-                .readable_issue_ids(issue.company_id, &scope, &BTreeSet::from([issue.id]))
-                .await
-                .map_err(|_| internal_error())?;
-            if !readable.contains(&issue.id) {
-                return Ok(false);
-            }
-            if let Some(conv_agent) = issue.conversation_agent_id {
-                let responsible_ok = !responsible_user_id.is_empty()
-                    && Some(responsible_user_id.as_str()) == issue.conversation_user_id.as_deref();
-                if conv_agent != *agent_id && !responsible_ok {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
+        workspaces.insert(raw, readable);
     }
+    Ok(())
+}
+
+/// One written product as its writer may see it.
+async fn product_response(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    status: StatusCode,
+    product: &Value,
+) -> Result<Response, ApiError> {
+    let mut product = redact_value(product);
+    let rows = std::slice::from_mut(&mut product);
+    redact_product_references(state, actor, issue.company_id, rows).await?;
+    Ok(status_json(status, product))
 }
 
 /// Read exposure for one already-resolved issue (W2-05):
@@ -232,6 +244,7 @@ pub(crate) async fn work_product_read_exposure(
 /// masking applies to every returned product.
 pub(crate) async fn read_work_products(
     state: &AppState,
+    actor: &Actor,
     issue: &Issue,
     exposure: Exposure,
 ) -> Result<Vec<Value>, ApiError> {
@@ -240,7 +253,9 @@ pub(crate) async fn read_work_products(
         .list_issue_work_products(issue.company_id, issue.id)
         .await
         .map_err(|_| internal_error())?;
-    Ok(mask_products(rows, exposure))
+    let mut products = mask_products(rows, exposure);
+    redact_product_references(state, actor, issue.company_id, &mut products).await?;
+    Ok(products)
 }
 
 fn mask_products(rows: Vec<Value>, exposure: Exposure) -> Vec<Value> {
@@ -1407,7 +1422,9 @@ async fn pull_request_batch(
     for (id, _exposure) in &readable {
         let rows = by_issue.get(id).cloned().unwrap_or_default();
         let exposure = exposure_by_id.get(id).copied().unwrap_or(Exposure::Redact);
-        map.insert(id.to_string(), Value::Array(mask_products(rows, exposure)));
+        let mut products = mask_products(rows, exposure);
+        redact_product_references(&state, &actor, company_id, &mut products).await?;
+        map.insert(id.to_string(), Value::Array(products));
     }
     Ok(json_no_store(
         serde_json::json!({ "workProductsByIssueId": Value::Object(map) }),
@@ -1435,7 +1452,7 @@ async fn list_work_products(
 ) -> Result<Response, ApiError> {
     let issue = resolve_issue_ref(&state, &id).await?;
     let exposure = work_product_read_exposure(&state, &actor, &issue).await?;
-    let mut products = read_work_products(&state, &issue, exposure).await?;
+    let mut products = read_work_products(&state, &actor, &issue, exposure).await?;
     if refresh_requested(&uri) {
         let mut cache: std::collections::HashMap<(String, String, i64), Option<Value>> =
             std::collections::HashMap::new();
@@ -1611,7 +1628,7 @@ async fn create_work_product(
         .map_err(map_write_error)?
         .ok_or_else(invalid_payload)?;
     best_effort_review(&state, &actor, &issue, &product).await;
-    Ok(status_json(StatusCode::CREATED, redact_value(&product)))
+    product_response(&state, &actor, &issue, StatusCode::CREATED, &product).await
 }
 
 /// `PATCH /api/work-products/{id}`
@@ -1682,7 +1699,7 @@ async fn patch_work_product(
     if touched_review {
         best_effort_review(&state, &actor, &issue, &product).await;
     }
-    Ok(status_json(StatusCode::OK, redact_value(&product)))
+    product_response(&state, &actor, &issue, StatusCode::OK, &product).await
 }
 
 /// `DELETE /api/work-products/{id}`
@@ -1713,7 +1730,7 @@ async fn delete_work_product(
         .await
         .map_err(map_write_error)?
         .ok_or_else(work_product_not_found)?;
-    Ok(status_json(StatusCode::OK, redact_value(&removed)))
+    product_response(&state, &actor, &issue, StatusCode::OK, &removed).await
 }
 
 /// `POST /api/issues/{id}/work-products/{workProductId}/review-document`

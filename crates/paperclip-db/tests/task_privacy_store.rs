@@ -235,7 +235,7 @@ fn open_work_is_readable_and_private_work_belongs_to_its_people() {
         assert!(w.reads(&user("ann"), private).await);
         assert!(!w.reads(&user("bob"), private).await);
         assert!(!w.reads(&agent(w.agent, None), private).await);
-        assert!(w.reads(&ReadScope::Unrestricted, private).await);
+        assert!(w.reads(&ReadScope::Admin("root".to_owned()), private).await);
         let id = private.to_string();
         for column in [
             "UPDATE issues SET created_by_user_id = 'bob' WHERE id = ?",
@@ -408,7 +408,7 @@ fn new_tasks_inherit_and_broken_ancestry_stays_closed() {
         assert!(!w.reads(&user("bob"), child).await);
         // Outside the company it is in neither list, so ask only the batch.
         let outside = BTreeSet::from([foreign]);
-        for scope in [user("bob"), ReadScope::Unrestricted] {
+        for scope in [user("bob"), ReadScope::System] {
             let found = w.store.readable_issue_ids(w.company, &scope, &outside);
             assert!(found.await.expect("batch").is_empty(), "{scope:?}");
         }
@@ -660,5 +660,53 @@ fn a_deep_private_tree_is_read_in_one_batch_without_stalling() {
             assert_eq!(found.expect("batch").len(), count);
         }
         assert!(started.elapsed() < LIMIT, "{:?}", started.elapsed());
+    });
+}
+
+#[test]
+fn a_personal_chat_is_closed_to_administrators_and_other_people() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        w.member("ann", "active").await;
+        w.member("bob", "active").await;
+        let admin = |id: &str| ReadScope::Admin(id.to_owned());
+        let chat = w.private("ann").await;
+        w.run(
+            "UPDATE issues SET conversation_user_id = 'ann', conversation_agent_id = ? \
+             WHERE id = ?",
+            &[&w.agent.to_string(), &chat.to_string()],
+        )
+        .await;
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&w.agent.to_string(), &chat.to_string()],
+        )
+        .await;
+        // Bob even holds a grant on it.
+        w.grant(chat, "user", "bob").await;
+        for (scope, readable) in [
+            (user("ann"), true),
+            (admin("ann"), true),
+            (agent(w.agent, Some("ann")), true),
+            (agent(w.agent, None), true),
+            (ReadScope::System, true),
+            (user("bob"), false),
+            (admin("root"), false),
+            (agent(w.agent, Some("bob")), false),
+            (agent(Uuid::now_v7(), None), false),
+        ] {
+            assert_eq!(w.reads(&scope, chat).await, readable, "{scope:?}");
+        }
+        // A chat that names no person is an ordinary private task.
+        for nobody in ["", "local-board", "unknown"] {
+            w.run(
+                "UPDATE issues SET conversation_user_id = ? WHERE id = ?",
+                &[nobody, &chat.to_string()],
+            )
+            .await;
+            assert!(w.reads(&admin("root"), chat).await, "{nobody}");
+            assert!(w.reads(&user("bob"), chat).await, "{nobody}");
+            assert!(!w.reads(&user("cat"), chat).await, "{nobody}");
+        }
     });
 }

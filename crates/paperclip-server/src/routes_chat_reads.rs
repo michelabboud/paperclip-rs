@@ -374,6 +374,31 @@ async fn same_company_project_name(
     }
 }
 
+/// The task's project as a receipt shows it: nothing when the caller
+/// may not read the project, which the task itself does not grant.
+async fn receipt_project(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+) -> Result<(Option<Uuid>, Option<String>), ApiError> {
+    let (Some(project_id), Some(scope)) = (
+        task.project_id,
+        crate::services::authorization::read_scope(actor),
+    ) else {
+        return Ok((None, None));
+    };
+    let readable = state
+        .store
+        .project_readable(task.company_id, &scope, project_id)
+        .await
+        .map_err(|_| internal_error())?;
+    if !readable {
+        return Ok((None, None));
+    }
+    let name = same_company_project_name(state, task.company_id, Some(project_id)).await?;
+    Ok((Some(project_id), name))
+}
+
 async fn company_prefix(state: &AppState, company_id: Uuid) -> Result<String, ApiError> {
     state
         .store
@@ -533,6 +558,7 @@ fn resolved_millis(row: &Value) -> Option<(i128, String)> {
 
 async fn decision_receipt(
     state: &AppState,
+    actor: &Actor,
     task: &Issue,
     prefix: &str,
     row: &Value,
@@ -592,7 +618,7 @@ async fn decision_receipt(
     );
     let agent_id = value_uuid(row.get("originAgentId").unwrap_or(&Value::Null));
     let agent_name = same_company_agent_name(state, task.company_id, agent_id).await?;
-    let project_name = same_company_project_name(state, task.company_id, task.project_id).await?;
+    let (project_id, project_name) = receipt_project(state, actor, task).await?;
     let href = format!(
         "{}#decision-{}",
         issue_href(prefix, task),
@@ -607,7 +633,7 @@ async fn decision_receipt(
         "issueTitle": task.title,
         "agentId": row.get("originAgentId").cloned().unwrap_or(Value::Null),
         "agentName": agent_name,
-        "projectId": task.project_id,
+        "projectId": project_id,
         "projectName": project_name,
         "title": row.get("title").and_then(Value::as_str).unwrap_or_default(),
         "outcome": status,
@@ -632,6 +658,7 @@ async fn decision_receipt(
 #[allow(clippy::too_many_arguments)]
 async fn approval_receipt(
     state: &AppState,
+    actor: &Actor,
     task: &Issue,
     prefix: &str,
     row: &Value,
@@ -733,7 +760,7 @@ async fn approval_receipt(
         .unwrap_or_else(|| approval_type.replace('_', " "));
     let agent_id = value_uuid(row.get("requestedByAgentId").unwrap_or(&Value::Null));
     let agent_name = same_company_agent_name(state, task.company_id, agent_id).await?;
-    let project_name = same_company_project_name(state, task.company_id, task.project_id).await?;
+    let (project_id, project_name) = receipt_project(state, actor, task).await?;
     let href = format!(
         "/{}/approvals/{}",
         encode_segment(prefix),
@@ -748,7 +775,7 @@ async fn approval_receipt(
         "issueTitle": task.title,
         "agentId": row.get("requestedByAgentId").cloned().unwrap_or(Value::Null),
         "agentName": agent_name,
-        "projectId": task.project_id,
+        "projectId": project_id,
         "projectName": project_name,
         "title": title,
         "outcome": status,
@@ -822,6 +849,7 @@ fn item_verdicts_label(result: &Value) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 async fn interaction_receipt(
     state: &AppState,
+    actor: &Actor,
     task: &Issue,
     prefix: &str,
     value: &Value,
@@ -979,7 +1007,7 @@ async fn interaction_receipt(
         .unwrap_or_else(|| task.title.clone());
     let agent_id = value_uuid(value.get("createdByAgentId").unwrap_or(&Value::Null));
     let agent_name = same_company_agent_name(state, task.company_id, agent_id).await?;
-    let project_name = same_company_project_name(state, task.company_id, task.project_id).await?;
+    let (project_id, project_name) = receipt_project(state, actor, task).await?;
     Ok(Some(serde_json::json!({
         "id": format!("issue_thread_interaction:{source_id}"),
         "sourceKind": "issue_thread_interaction",
@@ -989,7 +1017,7 @@ async fn interaction_receipt(
         "issueTitle": task.title,
         "agentId": value.get("createdByAgentId").cloned().unwrap_or(Value::Null),
         "agentName": agent_name,
-        "projectId": task.project_id,
+        "projectId": project_id,
         "projectName": project_name,
         "title": title,
         "outcome": status,
@@ -1083,6 +1111,7 @@ async fn decision_receipts(
         for (index, row, targets) in &decision_rows {
             let item = decision_receipt(
                 &state,
+                &actor,
                 &tasks[*index],
                 &prefix,
                 row,
@@ -1099,6 +1128,7 @@ async fn decision_receipts(
         for (index, row, linked) in &approval_rows {
             let item = approval_receipt(
                 &state,
+                &actor,
                 &tasks[*index],
                 &prefix,
                 row,
@@ -1120,7 +1150,7 @@ async fn decision_receipts(
             let values = read_issue_interactions_as_stored(&state, task).await?;
             for value in &values {
                 let item = interaction_receipt(
-                    &state, task, &prefix, value, bound_ms, &identity, &readable,
+                    &state, &actor, task, &prefix, value, bound_ms, &identity, &readable,
                 )
                 .await?;
                 if let Some(item) = item {

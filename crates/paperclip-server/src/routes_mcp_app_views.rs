@@ -97,7 +97,9 @@ async fn readable_task(state: &AppState, actor: &Actor, issue_id: &str) -> Resul
         Err(paperclip_db::StoreError::NotFound(_)) => return Err(task_not_found()),
         Err(err) => return Err(ApiError::from(err)),
     };
-    if !actor.can_access_company(issue.company_id) {
+    if !actor.can_access_company(issue.company_id)
+        || !crate::services::authorization::issue_readable(&state.store, actor, &issue).await?
+    {
         return Err(task_not_found());
     }
     Ok(issue)

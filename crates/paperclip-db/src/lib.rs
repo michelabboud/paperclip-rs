@@ -500,6 +500,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0109_task_privacy",
         include_str!("../migrations/0109_task_privacy.sql"),
     ),
+    (
+        "0110_chat_responsible_person",
+        include_str!("../migrations/0110_chat_responsible_person.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -4048,6 +4052,24 @@ impl Store {
         rows.iter().map(project_from).collect()
     }
 
+    /// How many tasks one reader may see, by status.
+    pub async fn count_readable_issues(
+        &self,
+        company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
+    ) -> StoreResult<std::collections::BTreeMap<String, i64>> {
+        let condition = resource_visibility::issue_read_condition("issues", scope);
+        let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(format!(
+            "SELECT status, COUNT(*) FROM issues WHERE company_id = ? AND {} GROUP BY status",
+            condition.sql
+        )))
+        .bind(company_id.to_string());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        Ok(query.fetch_all(&self.pool).await?.into_iter().collect())
+    }
+
     /// [`Self::list_projects`] for one reader: a private project shows
     /// only to its access members.
     pub async fn list_readable_projects(
@@ -4586,13 +4608,14 @@ impl Store {
         scope: &resource_visibility::ReadScope,
         status: Option<IssueStatus>,
         assignee_agent_id: Option<Uuid>,
+        limit: Option<i64>,
     ) -> StoreResult<Vec<Issue>> {
         let condition = resource_visibility::issue_read_condition("issues", scope);
         let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE company_id = ? \
              AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) \
              AND (CAST(? AS TEXT) IS NULL OR assignee_agent_id = CAST(? AS TEXT)) \
-             AND {} ORDER BY created_at, id",
+             AND {} ORDER BY created_at, id LIMIT ?",
             condition.sql
         )))
         .bind(company_id.to_string())
@@ -4603,6 +4626,8 @@ impl Store {
         for value in condition.binds {
             query = query.bind(value);
         }
+        // Every row, unless the caller wants only the first ones.
+        query = query.bind(limit.unwrap_or(i64::MAX));
         let rows = query.fetch_all(&self.pool).await?;
         rows.iter().map(issue_from).collect()
     }
