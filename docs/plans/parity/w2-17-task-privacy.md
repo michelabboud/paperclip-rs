@@ -173,6 +173,8 @@ does not grant its project.
   made on first use, and leaves it when opened. The local operator, who
   has no user record, gets such a project too (TS has a real user there).
   Assigning a private task gives lasting access until it is revoked.
+  A subtask belongs to the person responsible for the task above it, so
+  that person can open it even when someone else made it private.
   Members of a private project are listed, added and removed as in TS.
   Grants that come with an assignment or a change of privacy are not
   filed in the feed; the task's access list shows them. A task cannot be moved to another project or parent yet (PATCH

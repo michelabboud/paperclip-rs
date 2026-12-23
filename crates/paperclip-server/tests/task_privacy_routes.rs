@@ -2359,6 +2359,12 @@ async fn closing_work_above_a_private_task_does_not_open_it() {
         assert_eq!(status, StatusCode::CREATED, "{made}");
         hidden.push(format!("/api/issues/{}", made["id"].as_str().unwrap()));
     }
+    // A subtask belongs to the person of the task above it, as in TS. This
+    // one is the stranger's own.
+    let stranger = w.member(STRANGER).await;
+    let own = "UPDATE issues SET responsible_user_id = ?, project_id = NULL WHERE parent_id = ?";
+    w.exec(own, &[&stranger, above["id"].as_str().unwrap()])
+        .await;
     let task = format!("/api/issues/{}", above["id"].as_str().unwrap());
     let project = format!("/api/projects/{}", project["id"].as_str().unwrap());
     for visibility in ["open", "private", "open", "private"] {

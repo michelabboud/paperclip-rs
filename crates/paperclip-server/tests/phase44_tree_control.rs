@@ -3199,10 +3199,16 @@ async fn verify_descendant_stopped_after_launch_failure(panic_after_record: bool
             Some("adapter panicked: fixture panic after recorded launch")
         );
     }
-    assert!(
-        !running_fixture_pid(pid),
-        "descendant {pid} survived execution failure after launch"
-    );
+    // It was killed; the system may take a moment to clear it away. Left
+    // alone it would live for 8 seconds.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while running_fixture_pid(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "descendant {pid} survived execution failure after launch"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
     assert_eq!(
         f.store.get_run(queued.id).await.unwrap().status,
