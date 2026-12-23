@@ -187,3 +187,193 @@ jobs:
             --test routes_skills_import \
             --test phase42_worker \
             --test routes_core
+  server-routes-2:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: More server route tests
+        run: |
+          cargo test --no-fail-fast -j 8 -p paperclip-server \
+            --test access_upgrade \
+            --test adapters_catalog \
+            --test auth_routes \
+            --test cli_shutdown \
+            --test foundation \
+            --test live_events \
+            --test phase41_grant_routes \
+            --test phase43_grant_e2e \
+            --test routes_access \
+            --test routes_access_phase13 \
+            --test routes_case_annotations \
+            --test routes_chat \
+            --test routes_chat_lifecycle \
+            --test routes_chat_publications \
+            --test routes_declaration_writers \
+            --test routes_phase13_chat_decisions \
+            --test routes_phase14_create_issue \
+            --test routes_phase14_skills_delete \
+            --test routes_phase14_verdicts \
+            --test routes_phase16_origin
+  server-routes-3:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: More server route tests
+        run: |
+          cargo test --no-fail-fast -j 8 -p paperclip-server \
+            --test routes_phase18_goals \
+            --test routes_phase19_issues \
+            --test routes_phase35_visibility \
+            --test routes_routines \
+            --test routes_secrets_core \
+            --test routes_secrets_phase13 \
+            --test routes_secrets_phase16 \
+            --test routes_secrets_phase17 \
+            --test routes_secrets_phase21 \
+            --test routes_skill_sources \
+            --test routes_skill_sources_create \
+            --test routes_skills_delete \
+            --test routes_tool_connections \
+            --test runner_spike \
+            --test secrets_routes \
+            --test skill_audit \
+            --test skill_git_snapshot \
+            --test skill_github_auth \
+            --test skill_github_http \
+            --test skill_scan_wiring
+  store-2:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: More store tests
+        run: |
+          cargo test --no-fail-fast -j 8 -p paperclip-db \
+            --test auth_secrets_store \
+            --test chat_store \
+            --test phase10_store \
+            --test phase11_store \
+            --test phase12_store \
+            --test phase14_store \
+            --test phase15_store \
+            --test phase16_store \
+            --test phase17_store \
+            --test phase20_store \
+            --test phase21_store \
+            --test phase22_store \
+            --test phase23_store \
+            --test phase24_store \
+            --test phase25_store \
+            --test phase26_store \
+            --test phase27_store \
+            --test phase28_store \
+            --test phase29_store \
+            --test phase31_store \
+            --test phase32_store \
+            --test phase34_store \
+            --test phase35_store \
+            --test phase36_store \
+            --test phase37_store \
+            --test phase38_store \
+            --test phase41_store \
+            --test phase42_store \
+            --test phase43_store \
+            --test phase44_store \
+            --test phase8_store \
+            --test plugin_store \
+            --test store \
+            --test store_swap
+  # Every server unit test that server-unit does not name.
+  server-unit-2:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Remaining server unit tests
+        run: |
+          cargo test --no-fail-fast -j 8 -p paperclip-server --lib -- \
+            --skip routes_company_search \
+            --skip routes_core \
+            --skip routes_issues \
+            --skip routes_mcp3 \
+            --skip routes_mcp5 \
+            --skip routes_issue_summaries \
+            --skip routes_external_objects \
+            --skip routes_work_products \
+            --skip routes_company_artifacts_feedback \
+            --skip routes_company_overview \
+            --skip routes_recent_tasks \
+            --skip routes_user_profiles \
+            --skip routes_inbox_mine \
+            --skip routes_chat_reads \
+            --skip routes_chat_bootstrap \
+            --skip routes_feedback_reads \
+            --skip routes_queued_comments \
+            --skip routes_recovery \
+            --skip routes_attention_run_history \
+            --skip routes_tool_applications \
+            --skip routes_tool_catalog \
+            --skip routes_ai_connections \
+            --skip ai_api_key \
+            --skip ai_account_probe \
+            --skip routes_tool_content_deletion \
+            --skip routes_agent_interactions \
+            --skip routes_agent_project_access \
+            --skip routes_tool_profiles \
+            --skip routes_tool_gateways \
+            --skip routes_tool_gateway_execution \
+            --skip routes_tool_connection_views \
+            --skip routes_plugin_tools \
+            --skip routes_github_oauth \
+            --skip routes_agent_permission_grants \
+            --skip routes_tool_gallery \
+            --skip routes_tool_access_handoff \
+            --skip routes_tool_machine_signin \
+            --skip routes_tool_cloud_connector \
+            --skip routes_tool_arcade \
+            --skip routes_tool_composio \
+            --skip routes_tool_onboarding \
+            --skip routes_tool_stdio_templates \
+            --skip routes_tool_runtime_slots \
+            --skip routes_connection_intents \
+            --skip routes_public_mcp \
+            --skip routes_mcp_skills \
+            --skip routes_mcp_app_views \
+            --skip cloud_crypto \
+            --skip routes_tool_connection_read_views \
+            --skip routes_skill_test_fixtures \
+            --skip routes_prompt_injection_prevention \
+            --skip routes_onboarding_seed \
+            --skip routes_agent_setup_progress \
+            --skip routes_onboarding_chat \
+            --skip routes_setup_progress_read \
+            --skip routes_skill_test_runs \
+            --skip routes_skill_test_reads \
+            --skip routes_plugin_registry \
+            --skip routes_plugins \
+            --skip plugin_host \
+            --skip plugin_jobs \
+            --skip routes_catalog \
+            --skip authorization \
+            --skip setup_identity \
+            --skip heartbeat \
+            --skip routes_mcp4 \
+            --skip routines
