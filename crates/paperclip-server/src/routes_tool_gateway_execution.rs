@@ -481,6 +481,17 @@ pub(crate) async fn resolve_run_context(
             "Supplied run context does not match stored heartbeat context",
         ));
     }
+    // Before it is compared with the task's: a hidden project answers
+    // the same wherever the task is.
+    if let Some(project_id) = supplied_project
+        && !state
+            .store
+            .project_readable(company_id, &scope, project_id)
+            .await
+            .map_err(GatewayHttpError::from)?
+    {
+        return Err(mismatch("Project context is outside the run company"));
+    }
     let issue_id = snapshot_issue.or(supplied_issue);
     let mut project_id = snapshot_project.or(supplied_project);
     if let Some(issue_id) = issue_id {
@@ -517,13 +528,7 @@ pub(crate) async fn resolve_run_context(
             .is_some_and(|project| project.company_id == company_id);
         // A readable task may sit in a project the caller cannot open;
         // only a project the caller names must be theirs to read.
-        let named_ok = supplied_project.is_none()
-            || state
-                .store
-                .project_readable(company_id, &scope, project_id)
-                .await
-                .map_err(GatewayHttpError::from)?;
-        if !project_ok || !named_ok {
+        if !project_ok {
             return Err(mismatch("Project context is outside the run company"));
         }
     }
@@ -751,6 +756,10 @@ async fn revoke_session_inner(
             let Some(company_id) = Uuid::parse_str(&raw).ok() else {
                 return Err(session_not_found_error());
             };
+            if !actor.can_access_company(company_id) {
+                return Err(session_not_found_error());
+            }
+            actor.require_company(company_id)?;
             company_id
         }
     };
@@ -1223,7 +1232,23 @@ pub(crate) async fn record_invocation(
             .ctx_arguments_hash()
             .unwrap_or_else(|| request_identity_hash.clone())
     };
-    let unscoped_key = explicit_idempotency_key.map(str::to_owned).or_else(|| {
+    // The caller picks an explicit key, and one agent's must not reach
+    // another's call. Not tied to the run: a run woken after approval
+    // retries the call of the one before it.
+    let explicit_key = explicit_idempotency_key.map(|key| {
+        let caller = json!([
+            session.actor_type,
+            session
+                .agent_id
+                .map_or_else(|| session.actor_id.clone(), |id| id.to_string()),
+            session.issue_id,
+        ]);
+        format!(
+            "{key}:called_by:{}",
+            crate::routes_tool_profiles::sha256_hex(&caller.to_string())
+        )
+    });
+    let unscoped_key = explicit_key.or_else(|| {
         side_effecting
             .then(|| side_effect_idempotency_key(session, descriptor, &request_identity_hash))
     });
@@ -2917,9 +2942,7 @@ async fn create_trust_rule_from_action(
     if approved_count < 1 {
         return Err(plain_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            &format!(
-                "Trust rule requires 1 matching approved actions in the final rule scope; found {approved_count}"
-            ),
+            "Trust rule requires 1 matching approved actions in the final rule scope",
         ));
     }
     let short: String = action_request.id.to_string().chars().take(8).collect();
@@ -5354,6 +5377,54 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["status"], "failed");
+    }
+
+    /// Two agents that pick the same key on two tasks do not meet.
+    #[tokio::test]
+    async fn an_explicit_key_belongs_to_its_caller_and_task() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "GWKEY1").await;
+        let mut sessions = Vec::new();
+        let first = seed_agent(&state, cid).await;
+        let (send_name, _) = seed_catalog_tool(&state, cid, "mailapp", "send-email", "write").await;
+        seed_policy(&state, cid, "AskFirst", "require_approval", &send_name).await;
+        for (agent, name) in [(first, "first"), (seed_agent(&state, cid).await, "second")] {
+            let (issue, _) = seed_issue(&state, cid, agent, name).await;
+            seed_include_profile(&state, cid, agent, name, &send_name).await;
+            let bound = json!({ "issueId": issue.to_string() });
+            let run = seed_run(&state, cid, agent, "running", bound).await;
+            let created = create_session_ok(router.clone(), cid, agent, run).await;
+            sessions.push(created["token"].as_str().expect("token").to_owned());
+        }
+        let call = async |token: &str, to: &str| {
+            let body = json!({
+                "tool": send_name,
+                "parameters": { "to": to },
+                "idempotencyKey": "send-the-report",
+            });
+            let uri = "/api/tool-gateway/tools/call";
+            let (status, body) = send(
+                router.clone(),
+                request(Method::POST, uri, Some(body), false, Some(token)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["reasonCode"], "approval_required", "{body}");
+            Uuid::parse_str(body["actionRequestId"].as_str().expect("request")).expect("uuid")
+        };
+        let signed = async |id: Uuid| {
+            let row = state.store.get_action_request_in_company(cid, id).await;
+            let row = row.expect("read").expect("request");
+            (row.signed_arguments, row.interaction_id, row.issue_id)
+        };
+        let held = call(&sessions[0], "a@b.c").await;
+        let before = signed(held).await;
+        assert!(before.0.is_some());
+        let other = call(&sessions[1], "x@y.z").await;
+        assert_ne!(held, other);
+        assert_eq!(signed(held).await, before);
+        // The same caller still replays its own.
+        assert_eq!(call(&sessions[0], "a@b.c").await, held);
     }
 
     #[tokio::test]

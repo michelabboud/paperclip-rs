@@ -131,10 +131,6 @@ fn is_board_person(actor: &Actor) -> bool {
     }
 }
 
-fn read_gate(actor: &Actor) -> Result<(), ApiError> {
-    actor.require_board()
-}
-
 /// TS requires `tools:admin`; the house bounded guard accepts the
 /// local-implicit board / instance admin or a `tools:admin` grant.
 async fn gateway_mutation_gate(
@@ -427,7 +423,7 @@ async fn assert_named_context_readable(
     actor: &Actor,
     company_id: Uuid,
     project_id: Option<Uuid>,
-    issue_id: Option<Uuid>,
+    issue_ids: [Option<Uuid>; 2],
 ) -> Result<Option<Response>, ApiError> {
     let scope = require_read_scope(actor)?;
     if let Some(id) = project_id
@@ -439,12 +435,13 @@ async fn assert_named_context_readable(
             "gateway_project_invalid",
         )));
     }
-    if let Some(id) = issue_id
-        && state
-            .store
-            .readable_issue_ids(company_id, &scope, &BTreeSet::from([id]))
-            .await?
-            .is_empty()
+    let issues: BTreeSet<Uuid> = issue_ids.into_iter().flatten().collect();
+    if state
+        .store
+        .readable_issue_ids(company_id, &scope, &issues)
+        .await?
+        .len()
+        < issues.len()
     {
         return Ok(Some(gateway_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -453,6 +450,44 @@ async fn assert_named_context_readable(
         )));
     }
     Ok(None)
+}
+
+/// Calls through a gateway work on the task and project it is bound to,
+/// so handing out its tokens or changing it takes access to those. Its
+/// managers see the binding anyway, and this may say what is wrong.
+async fn assert_bound_work_readable(
+    state: &AppState,
+    actor: &Actor,
+    gateway: &paperclip_db::ToolMcpGatewayRow,
+) -> Result<Option<Response>, ApiError> {
+    let named = assert_named_context_readable(
+        state,
+        actor,
+        gateway.company_id,
+        gateway.project_id,
+        [gateway.issue_id, gateway.approval_issue_id],
+    )
+    .await?;
+    Ok(named.map(|_| {
+        gateway_error(
+            StatusCode::FORBIDDEN,
+            "This gateway works on a task or project you cannot open",
+            "gateway_context_not_readable",
+        )
+    }))
+}
+
+/// Whoever manages gateways can always turn one off.
+fn only_turns_off(body: &Value) -> bool {
+    body.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| key == "companyId" || key == "status")
+            && matches!(
+                fields.get("status").and_then(Value::as_str),
+                Some("disabled" | "archived")
+            )
+    })
 }
 
 /// TS `assertGatewayContext` fences (profile/agent/project/issue).
@@ -999,8 +1034,9 @@ async fn list_gateways(
     Path(cid): Path<String>,
 ) -> Result<Response, ApiError> {
     let cid = path_uuid(&cid)?;
-    read_gate(&actor)?;
-    actor.require_company(cid)?;
+    // As in TS, only for whoever manages them: a gateway names the task
+    // and project it is bound to (D81).
+    gateway_mutation_gate(&state, &actor, cid, "resource not found").await?;
     let rows = state.store.list_named_gateways(cid).await?;
     let mut gateways = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -1018,9 +1054,14 @@ async fn create_gateway(
     let cid = path_uuid(&cid)?;
     gateway_mutation_gate(&state, &actor, cid, "resource not found").await?;
     let parsed = parse_create_gateway(&body, board_actor_id(&actor))?;
-    if let Some(response) =
-        assert_named_context_readable(&state, &actor, cid, parsed.project_id, parsed.issue_id)
-            .await?
+    if let Some(response) = assert_named_context_readable(
+        &state,
+        &actor,
+        cid,
+        parsed.project_id,
+        [parsed.issue_id, parsed.approval_issue_id],
+    )
+    .await?
     {
         return Ok(response);
     }
@@ -1100,6 +1141,11 @@ async fn patch_gateway(
     let Some(existing) = state.store.get_gateway_in_company(cid, gid).await? else {
         return Ok(gateway_not_found_response());
     };
+    if !only_turns_off(&body)
+        && let Some(response) = assert_bound_work_readable(&state, &actor, &existing).await?
+    {
+        return Ok(response);
+    }
     if let Some(response) = assert_named_context_readable(
         &state,
         &actor,
@@ -1108,10 +1154,16 @@ async fn patch_gateway(
             .project_id
             .flatten()
             .filter(|id| existing.project_id != Some(*id)),
-        parsed
-            .issue_id
-            .flatten()
-            .filter(|id| existing.issue_id != Some(*id)),
+        [
+            parsed
+                .issue_id
+                .flatten()
+                .filter(|id| existing.issue_id != Some(*id)),
+            parsed
+                .approval_issue_id
+                .flatten()
+                .filter(|id| existing.approval_issue_id != Some(*id)),
+        ],
     )
     .await?
     {
@@ -1178,13 +1230,11 @@ async fn create_token(
         return Ok(gateway_not_found_response());
     };
     let parsed = parse_create_token(&body)?;
-    if state
-        .store
-        .get_gateway_in_company(cid, gid)
-        .await?
-        .is_none()
-    {
+    let Some(gateway) = state.store.get_gateway_in_company(cid, gid).await? else {
         return Ok(gateway_not_found_response());
+    };
+    if let Some(response) = assert_bound_work_readable(&state, &actor, &gateway).await? {
+        return Ok(response);
     }
     let token_id = Uuid::new_v4();
     let value = mint_token_value(token_id);
@@ -1306,6 +1356,14 @@ async fn reveal_token(
             "Only the person this agent-created token acts for can reveal its value.",
             "gateway_token_reveal_requires_responsible_person",
         ));
+    }
+    if let Some(gateway) = state
+        .store
+        .get_gateway_in_company(cid, existing.gateway_id)
+        .await?
+        && let Some(response) = assert_bound_work_readable(&state, &actor, &gateway).await?
+    {
+        return Ok(response);
     }
     let value = mint_token_value(existing.id);
     let Some(row) = state

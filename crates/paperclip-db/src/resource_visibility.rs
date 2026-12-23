@@ -233,7 +233,7 @@ pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> Read
 /// Who may read what a tool did: whoever may read the task and the run
 /// it was called for (D80). A call without either is the company's own.
 /// `alias` is a `tool_invocations` or `tool_call_events` row.
-fn tool_call_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
+pub(crate) fn tool_call_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
     let mut issue = named_issue_condition(alias, scope);
     let run = run_read_condition("hr", scope);
     issue.sql = format!(

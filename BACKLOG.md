@@ -77,3 +77,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-23 · ESCALATE-owned · The outdated 0074 ledger pins still fail (store, phase27, 31, 32, 36, 37, 44; phase19 is skipped in CI). Not edited. Status: open, needs the coordinator's word.
 - 2026-12-23 · Tests · CI runs no tests of the domain, adapters and cli crates. Source: W2-17 S3 review. Status: open.
 - 2026-12-23 · Live socket · Without named runs, a socket looks at the company's 100 newest runs and then drops the ones its reader may not see, so with many private runs it can miss a readable active one. Source: W2-17 S3 review. Status: open.
+- 2026-12-23 · Cases · A case an agent wrote to is tied to the task it was working on, and no route removes that source: when the task is deleted the case is out of everyone's reach. Same as TS; decide before `enableCases` is turned on. Source: W2-17 S3 review. Status: open.

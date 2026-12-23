@@ -19,12 +19,15 @@
 use std::collections::HashSet;
 
 use paperclip_db::Store;
+use paperclip_db::resource_visibility::ReadScope;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::services::authorization::{DecideResource, decide_reads, http_actor};
+use crate::services::authorization::{
+    DecideResource, decide_reads, http_actor, require_read_scope,
+};
 
 /// Visibility verdict for one company (E35-4): the Rust
 /// reduction of upstream `visibleSourceIds`
@@ -216,6 +219,104 @@ pub fn filter_visible_skills(rows: Vec<Value>, visibility: &SkillVisibility) -> 
     rows.into_iter()
         .filter(|row| skill_visible(visibility, row))
         .collect()
+}
+
+/// What a scanned skill's metadata says about the project it came from.
+const PROJECT_SOURCE_KEYS: [&str; 5] = [
+    "projectId",
+    "projectName",
+    "workspaceId",
+    "workspaceName",
+    "workspaceCwd",
+];
+
+fn row_uuid(row: &Value, key: &str) -> Option<Uuid> {
+    Uuid::parse_str(row.get(key)?.as_str()?).ok()
+}
+
+/// Skill folders of projects the caller may not read, and those inside
+/// them. A scan names the folder after its project.
+pub async fn hidden_project_folders(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<HashSet<Uuid>, ApiError> {
+    let scope = require_read_scope(actor)?;
+    // An administrator reads every project, and keeps the folders of
+    // those that are gone.
+    if matches!(scope, ReadScope::Admin(_)) {
+        return Ok(HashSet::new());
+    }
+    let folders = store.list_folders(company_id, "skill").await?.folders;
+    let readable = store.all_readable_project_ids(company_id, &scope).await?;
+    let mut hidden: HashSet<Uuid> = folders
+        .iter()
+        .filter(|item| {
+            let key = item.folder.system_key.as_deref();
+            key.and_then(|key| key.strip_prefix("project:"))
+                .is_some_and(|id| !Uuid::parse_str(id).is_ok_and(|id| readable.contains(&id)))
+        })
+        .map(|item| item.folder.id)
+        .collect();
+    loop {
+        let before = hidden.len();
+        for item in &folders {
+            let parent = item.folder.parent_id;
+            if parent.is_some_and(|id| hidden.contains(&id)) {
+                hidden.insert(item.folder.id);
+            }
+        }
+        if hidden.len() == before {
+            return Ok(hidden);
+        }
+    }
+}
+
+/// Skills are the company's, but the project one was scanned from is
+/// named only to whoever may read it: not in its metadata, its source
+/// path or its folder. For answers only; the stored row keeps them.
+pub async fn hide_private_projects(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+    skills: &mut [Value],
+) -> Result<(), ApiError> {
+    let scope = require_read_scope(actor)?;
+    if matches!(scope, ReadScope::Admin(_)) {
+        return Ok(());
+    }
+    let readable = store.all_readable_project_ids(company_id, &scope).await?;
+    let folders = hidden_project_folders(store, actor, company_id).await?;
+    for skill in skills {
+        let hidden = skill["metadata"]["projectId"].is_string()
+            && !row_uuid(&skill["metadata"], "projectId").is_some_and(|id| readable.contains(&id));
+        if hidden {
+            if let Some(metadata) = skill["metadata"].as_object_mut() {
+                for key in PROJECT_SOURCE_KEYS {
+                    metadata.remove(key);
+                }
+            }
+            skill["sourceLocator"] = Value::Null;
+        }
+        if row_uuid(skill, "folderId").is_some_and(|id| folders.contains(&id)) {
+            skill["folderId"] = Value::Null;
+            skill["folderPath"] = Value::Null;
+        }
+    }
+    Ok(())
+}
+
+/// [`hide_private_projects`] for one skill.
+pub async fn shown_skill(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+    mut skill: Value,
+) -> Result<Value, ApiError> {
+    if skill.is_object() {
+        hide_private_projects(store, actor, company_id, std::slice::from_mut(&mut skill)).await?;
+    }
+    Ok(skill)
 }
 
 /// Upstream `assertSkill` (`skill-access.ts:49-53`): an

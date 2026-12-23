@@ -3754,6 +3754,7 @@ async fn enrich_proposal(
         },
         None => None,
     };
+    let names_task = row.origin_issue_id.is_some();
     let origin_issue = match row.origin_issue_id {
         Some(issue_id) => match state.store.get_issue(issue_id).await {
             Ok(issue)
@@ -3785,6 +3786,11 @@ async fn enrich_proposal(
     obj.insert("target".to_owned(), target.unwrap_or(Value::Null));
     if origin_issue.is_none() {
         obj.insert("originIssueId".to_owned(), Value::Null);
+        if names_task {
+            for key in ["originRunId", "interactionId"] {
+                obj.insert(key.to_owned(), Value::Null);
+            }
+        }
     }
     obj.insert(
         "originIssue".to_owned(),

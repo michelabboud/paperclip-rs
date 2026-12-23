@@ -117,16 +117,28 @@ does not grant its project.
 - D80 What a tool did is read by whoever may read the task and the run it
   was called for: the audit feed, a connection's activity, a run's
   decisions, and calls held back for approval, which only a reader may
-  decide on. TS filters none of these by task. Counts that only decide
-  whether a rule has enough approvals still count every call.
+  decide on. TS filters none of these by task. Each call goes by its own
+  task, also when the run has none. A call made through a gateway that is
+  bound only to a private project counts as the company's own. Company-wide
+  totals (exports, usage, runtime health) and the counts that decide
+  whether a rule has enough approvals still count every call; the rule's
+  error no longer says how many there were. The reason given with a
+  proposed secret stays visible, since it is what the decision rests on.
 - D81 Settings that apply to a task or project (tool gateways, profile
   bindings, policies, budgets, an agent's project list) keep its ID for whoever
   manages them: an ID names nothing, and leaving it out would misstate
   where the setting applies. Pointing a setting at a task or project
-  needs read access to it. A skill's test runs are read with the skill,
-  as in TS, but the test task's own documents and questions only by that
-  task's readers. An import matches existing projects by name only among
-  those the importer may read.
+  needs read access to it; copying a policy keeps the IDs it had. Gateways
+  are listed only for those who manage tools. Changing a gateway or handing
+  out its tokens needs read access to the work it is bound to; turning it
+  off does not. A skill's test runs are read with the skill, as in TS, but
+  the test task's own documents and questions only by that task's readers,
+  who alone may cancel or delete the run. An import matches existing
+  projects by name only among those the importer may read. A skill scanned
+  from a project belongs to the company, but the project, its folder and
+  its path are named only to the project's readers. Importing a skill by
+  path works only from projects the importer may read, and a single file
+  must be Markdown.
 - D82 A run works on its task only while its agent, and the person it
   speaks for, may both read it. A task open to everyone passes, also for
   someone who is not a member (a comment there still gets its answer; the
@@ -145,7 +157,8 @@ does not grant its project.
 - D83 A wakeup key sent by a caller is kept apart from the keys the server
   makes itself and from other callers' keys. A key replays the run it
   made, and TS shares one set of keys per company, so a guessed key
-  answered with another task's run.
+  answered with another task's run. A key sent with a tool call likewise
+  belongs to its caller and task.
 - D76 No reader is exempt from the read rule. An administrator goes through
   it like anyone else (the rule already lets them read ordinary private work),
   so no route may skip it for them. Whoever ports the other personal task

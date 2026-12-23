@@ -238,11 +238,22 @@ async fn get_summary(
         .list_resource_memberships(MembershipKind::Agent, company_id, &user_id)
         .await
         .map_err(ApiError::from)?;
-    let documents = state
+    let starred = state
         .store
         .list_resource_memberships(MembershipKind::Document, company_id, &user_id)
         .await
         .map_err(ApiError::from)?;
+    let scope = crate::services::authorization::require_read_scope(&actor)?;
+    let mut documents = Vec::with_capacity(starred.len());
+    for row in starred {
+        if state
+            .store
+            .document_readable(company_id, &scope, row.resource_id)
+            .await?
+        {
+            documents.push(row);
+        }
+    }
     json_response(StatusCode::OK, summary_json(&projects, &agents, &documents))
 }
 

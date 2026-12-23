@@ -28,6 +28,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
+use crate::services::skill_access::hidden_project_folders;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -92,6 +93,25 @@ async fn read_gate(state: &AppState, actor: &Actor, cid: &str) -> Result<Uuid, A
     }
     state.store.get_company(company_id).await?;
     Ok(company_id)
+}
+
+/// A folder named after a project the caller may not read answers as a
+/// missing one.
+async fn require_shown_folder(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    folder_id: Option<Uuid>,
+    missing: &'static str,
+) -> Result<(), ApiError> {
+    if let Some(id) = folder_id
+        && hidden_project_folders(&state.store, actor, company_id)
+            .await?
+            .contains(&id)
+    {
+        return Err(ApiError::not_found(missing));
+    }
+    Ok(())
 }
 
 fn folder_api_error(err: FolderError) -> ApiError {
@@ -365,11 +385,15 @@ async fn list_folders(
             ));
         }
     };
-    let listed = state
+    let mut listed = state
         .store
         .list_folders(company_id, kind)
         .await
         .map_err(ApiError::from)?;
+    let hidden = hidden_project_folders(&state.store, &actor, company_id).await?;
+    listed
+        .folders
+        .retain(|item| !hidden.contains(&item.folder.id));
     json_response(
         StatusCode::OK,
         json!({
@@ -389,6 +413,14 @@ async fn create_folder(
 ) -> HandlerResult {
     let company_id = write_gate(&state, &actor, &cid).await?;
     let input = parse_create_body(&body)?;
+    require_shown_folder(
+        &state,
+        &actor,
+        company_id,
+        input.parent_id,
+        "Parent folder not found",
+    )
+    .await?;
     let folder = state
         .store
         .create_folder(
@@ -481,6 +513,14 @@ async fn patch_folder(
     let company_id = write_gate(&state, &actor, &cid).await?;
     let folder_id = folder_path_uuid(&folder_id)?;
     let input = parse_update_body(&body)?;
+    require_shown_folder(
+        &state,
+        &actor,
+        company_id,
+        Some(folder_id),
+        "Folder not found",
+    )
+    .await?;
     let folder = state
         .store
         .update_folder(
@@ -520,6 +560,14 @@ async fn delete_folder(
 ) -> HandlerResult {
     let company_id = write_gate(&state, &actor, &cid).await?;
     let folder_id = folder_path_uuid(&folder_id)?;
+    require_shown_folder(
+        &state,
+        &actor,
+        company_id,
+        Some(folder_id),
+        "Folder not found",
+    )
+    .await?;
     let folder = state
         .store
         .delete_folder(company_id, folder_id)
@@ -725,6 +773,14 @@ async fn move_item(
             Err(err) => return Err(ApiError::from(err)),
         }
     }
+    require_shown_folder(
+        &state,
+        &actor,
+        company_id,
+        input.folder_id,
+        "Folder not found",
+    )
+    .await?;
     let moved = state
         .store
         .move_folder_item(company_id, &input.kind, input.item_id, input.folder_id)
@@ -767,6 +823,12 @@ async fn move_folder(
     let company_id = move_gate(&state, &actor, &cid).await?;
     let input = parse_move_folder_body(&body)?;
     let folder_id = folder_path_uuid(&folder_id)?;
+    for (id, missing) in [
+        (Some(folder_id), "Folder not found"),
+        (input.parent_id.flatten(), "Parent folder not found"),
+    ] {
+        require_shown_folder(&state, &actor, company_id, id, missing).await?;
+    }
     let updated = state
         .store
         .move_folder(company_id, folder_id, input.parent_id, input.position)
