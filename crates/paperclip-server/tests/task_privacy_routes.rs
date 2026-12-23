@@ -1878,7 +1878,7 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
         (
             "POST",
             format!("{one}/tokens"),
-            json!({ "companyId": company, "name": "Mine" }),
+            json!({ "companyId": company, "name": "Mine", "clientLabel": "Mine" }),
             StatusCode::FORBIDDEN,
         ),
         (
@@ -1907,6 +1907,8 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
         };
         let hidden = point(target).await;
         assert_eq!(hidden.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", hidden.1);
+        let error = "A tool policy can only name tasks and projects you can open";
+        assert_eq!(hidden.1["error"], error);
         assert_eq!(hidden, point(nowhere).await, "{field}");
     }
 
