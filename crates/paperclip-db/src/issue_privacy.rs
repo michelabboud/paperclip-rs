@@ -639,6 +639,10 @@ pub(crate) async fn set_project_privacy_on(
     if private == (project.visibility != "open") {
         return Ok(());
     }
+    // It is where its person's private tasks go.
+    if !private && project.personal_owner_user_id.is_some() {
+        return invalid("A personal project of private tasks stays private");
+    }
     if private {
         drop_departed_on(conn, company_id, project_id, &project, by).await?;
         let people: BTreeSet<&String> = [
