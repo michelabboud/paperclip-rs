@@ -2164,8 +2164,9 @@ mod tests {
             "",
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-        assert_eq!(body["error"], "Conversation not found");
+        // The same refusal, so no agent learns whether the chat exists.
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "board access required");
 
         let (status, body, _) =
             call_handoffs(&state, viewer.clone(), &Uuid::new_v4().to_string(), "").await;

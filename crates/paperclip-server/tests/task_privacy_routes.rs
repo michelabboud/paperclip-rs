@@ -1214,6 +1214,13 @@ async fn tools_secrets_and_chats_follow_their_task() {
         }
         rows.push(id);
     }
+    // Having asked for a call does not open it once its task is hidden.
+    w.exec(
+        "UPDATE tool_action_requests SET requested_by_user_id = \
+         (SELECT id FROM \"user\" WHERE email = ?)",
+        &[&format!("{STRANGER}@example.test")],
+    )
+    .await;
     let (shown, hidden) = (rows[0], rows[1]);
     let nowhere = Uuid::now_v7();
     let lists = [
