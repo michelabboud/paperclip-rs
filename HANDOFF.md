@@ -6,14 +6,13 @@ lane/w2-42-recovery-actions. TS original, read-only:
 
 ## Where we are
 
-- W5-20 AI connections: all four slices are pushed. S1 b65cd4b,
-  S2 7c22cf3 + 1c7596f, S3 d214742 + review fix ba6122f,
-  S4 59c572f. The re-review of ba6122f and the first security review
-  of 59c572f were requested 2026-12-23; W5-20 closes when both accept
-  and CI is green on both.
-- Next: W2-17 task privacy, plan
-  docs/plans/parity/w2-17-task-privacy.md, start at S1. Its reads come
-  before its routes; the order is a rule, not a preference.
+- W5-20 AI connections: closed. S1 to S4 and their review fixes are
+  on this lane (last: 66b1480), reviews accepted, CI green.
+- W2-17 task privacy, plan docs/plans/parity/w2-17-task-privacy.md:
+  S1 (rule and data) is landed. S2 (direct reads and writes) is
+  written on branch lane/w2-17-s2, in CI, then its own deep review.
+  Then S3 to S5 in order: reads come before any new way to make work
+  private.
 
 ## Next frontier after W2-17
 
@@ -48,10 +47,11 @@ before the next slice builds on it.
   Heavy steps only below load 25 and with 20 GB free. When the host
   stays busy, CI runs the same fmt and clippy gates on every push to
   lane/**.
-- New test modules need their own line in .github/workflows/ci.yml.
+- New test modules need their own line in .github/workflows/ci.yml,
+  in the job they belong to (lint, store, server-unit, server-routes).
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
   crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0108; 0109 is reserved for W2-17.
+  0109.
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.
