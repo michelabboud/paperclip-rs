@@ -798,8 +798,8 @@ fn a_run_speaks_only_for_someone_who_may_read_its_task() {
         const NOBODY: &str = "UPDATE issues SET visibility = 'private', \
              privacy_root_issue_id = id, responsible_user_id = NULL WHERE id = ?";
         const CHAT: &str = "UPDATE issues SET visibility = 'private', \
-             privacy_root_issue_id = id, responsible_user_id = NULL, conversation_user_id = ?, \
-             conversation_agent_id = assignee_agent_id WHERE id = ?";
+             privacy_root_issue_id = id, responsible_user_id = ?1, conversation_user_id = ?1, \
+             conversation_agent_id = assignee_agent_id WHERE id = ?2";
         const OPEN: &str = "UPDATE issues SET responsible_user_id = NULL WHERE id = ?";
         for (set, binds, person) in [
             // Ann is the company's oldest member, so the last resort.
