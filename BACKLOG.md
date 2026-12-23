@@ -85,3 +85,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · Decisions · The check that a decider manages a private task's access runs before the assignment's own transaction, so a task closed in between is still assigned. Source: W2-17 S5 fix work. Status: open.
 - 2026-12-24 · Projects · PATCH changes privacy and the other fields in two steps, so an unknown goal is refused after the privacy change was made. Source: W2-17 S5 re-review. Status: open.
 - 2026-12-24 · Projects · A reopened project is awkward to close again once a new member was added: the member has to be given each private task, or removed and added back. Source: W2-17 S5 re-review. Status: open.
+- 2026-12-24 · Feed · If someone removes a project member while another person is making the project private, the feed can name the second person for the removal too. Source: W2-17 S5 review. Status: open.

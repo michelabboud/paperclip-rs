@@ -305,3 +305,9 @@ does not grant its project.
 - S4: accepted at 6c3d47a after a rejected first round. The reviewer
   found that a stopped reply hid the work a pause still owed. Not run on
   Postgres.
+- S5: accepted at 6d309cf after four rejected rounds. The reviewer found
+  tasks left without a reader, closed work reaching into private work
+  below it, and projects that could not be closed after their owner had
+  left. The final rules (D84, D86) held in several thousand random
+  sequences on an independent model of them, for people only. Not run on
+  Postgres.

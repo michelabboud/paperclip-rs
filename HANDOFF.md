@@ -1,4 +1,4 @@
-# HANDOFF: paperclip-rs migration (updated 2026-12-23)
+# HANDOFF: paperclip-rs migration (updated 2026-12-24)
 
 Goal: finish all Rust migration tasks. Branch
 lane/w2-42-recovery-actions. TS original, read-only:
@@ -9,13 +9,12 @@ lane/w2-42-recovery-actions. TS original, read-only:
 - W5-20 AI connections: closed. S1 to S4 and their review fixes are
   on this lane (last: 66b1480), reviews accepted, CI green.
 - W2-17 task privacy, plan docs/plans/parity/w2-17-task-privacy.md:
-  S1 (rule and data), S2 (direct reads and writes), S3 (cross-resource
-  reads) and S4 (runs check access) are landed. S5 (making work
-  private) is next, on branch lane/w2-17-s5.
+  done. S1 to S5 are landed, each after an accepted deep review. What
+  is left over is in BACKLOG.md.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
-## Next frontier after W2-17
+## Next frontier
 
 Sources: docs/plans/parity/wave-{2,4,5}-split.md and the residuals in
 each plan's build record. Order: P10/P12/P16 (no plan files), W2-34
