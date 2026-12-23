@@ -4649,7 +4649,8 @@ mod tests {
         exec(
             "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, status, \
              created_at, updated_at) \
-             VALUES (?, ?, ?, 'company', 'running', '2026-01-01', '2026-01-01')",
+             VALUES (?, ?, ?, 'company', 'running', '2026-01-01T00:00:00Z', \
+             '2026-01-01T00:00:00Z')",
             &[&run, &cid, &agent],
         )
         .await;

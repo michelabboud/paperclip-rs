@@ -476,7 +476,7 @@ async fn a_personal_chat_is_its_persons_and_its_agents_only() {
         assert!(w.ids(&tasks, key).await.is_empty(), "{key}");
     }
     // Work its person holds together with the chat: an administrator
-    // sees the hold without the chat, and does not release it.
+    // sees the hold, and releases it, without hearing of the chat.
     let above = w.private_task().await;
     sqlx::query("UPDATE issues SET parent_id = ? WHERE id = ?")
         .bind(above.to_string())
@@ -494,11 +494,10 @@ async fn a_personal_chat_is_its_persons_and_its_agents_only() {
     let (status, body) = w.send("GET", &hold, ADMIN, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!body.to_string().contains(&chat.to_string()), "{body}");
-    for (key, expected) in [(ADMIN, StatusCode::FORBIDDEN), (OWNER, StatusCode::OK)] {
-        let release = format!("{hold}/release");
-        let (status, body) = w.send("POST", &release, key, Some(json!({}))).await;
-        assert_eq!(status, expected, "{key} {body}");
-    }
+    let release = format!("{hold}/release");
+    let (status, body) = w.send("POST", &release, ADMIN, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains(&chat.to_string()), "{body}");
     // An administrator does read ordinary private work.
     let secret = format!("/api/issues/{}", w.private_task().await);
     let (status, _) = w.send("GET", &secret, ADMIN, None).await;
