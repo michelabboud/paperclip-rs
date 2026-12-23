@@ -33,7 +33,7 @@ and project tools. A plan waits only for the plans in its "first" column.
 | [W2-14](w2-14-instance-general-settings.md) | Instance general settings | 2 | small | none |
 | W2-15 | Feedback votes and trace bundle capture | 2 | strong | W2-14 |
 | [W2-16](w2-16-feedback-reads.md) | Feedback vote and trace reads | 3 | small | W2-15 |
-| W2-17 | Task privacy and access grants | 4 | strong | none |
+| [W2-17](w2-17-task-privacy.md) | Task privacy and access grants | 4 | strong | none |
 | W2-18 | Low-trust output promotion | 1 | strong | W2-05 |
 | W2-19 | Resolving confirmations from comments | 1 | strong | none |
 | W2-20 | Task watchdog | 3 | strong | none |

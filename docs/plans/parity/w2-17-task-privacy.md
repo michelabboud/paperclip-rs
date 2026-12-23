@@ -1,0 +1,116 @@
+# W2-17: task privacy and access grants
+
+Builder: strong. Production mode. Every slice gets its own deep
+security review before the next one builds on it. Tasks run back to
+back.
+
+**Goal.** One rule decides who may read a task and one decides who may
+read a project, in every place that reads them. On top of that rule:
+the four grant routes, and setting a task or project private.
+
+**Threat sketch.** Callers are signed-in people, agents and runs of the
+same company. They try to learn about work they were not given through
+a direct link, a list, a count, a search result, a parent or blocker
+reference, a run log, or by starting work on it. A second risk is
+lockout: an assignee who cannot open their own task. Reads are refused
+with the same answer as a missing task. Missing proof means no access,
+and never turns private work open.
+
+**Order rule.** Reads are enforced (S1 to S4) before anything new can
+make work private (S5).
+
+TS sources (d3d362864e): `services/authorization.ts:613-825` (the
+predicate), `routes/issues.ts:5640-5850` and `:14930-15075` (management
+check, grants, routes), `services/issues.ts:3868-3930`, `:10970-11183`,
+`:11800-11825`, `:12100-12165`, `:12375-12400` (create and update),
+`services/projects.ts:1093-1118` (project made private).
+
+## The rule (TS `issuePrivacyCondition`)
+
+A principal is a user or an agent. It may read a task when any holds:
+
+1. The task is `open`, has no privacy parent, and is in no private
+   project.
+2. On the task itself, or on an ancestor reached by the walk, the
+   principal is responsible, creator or assignee (user), or assignee
+   (agent); or holds an unrevoked grant; or is a member of that node's
+   private project.
+3. Neither the task nor any ancestor reached by the walk is private or
+   in a private project.
+
+The walk follows `privacy_parent_issue_id` in the same company, and
+only onto an ancestor that is private or in a private project. `UNION`
+ends it on a cycle. Access flows down, never up or sideways.
+
+An agent acting for a person needs both to pass, and the person needs
+an active membership. An effective instance admin and the trusted local
+board bypass the rule. The personal-conversation owner check stays in
+front of it and is not bypassed.
+
+A project is readable when it is open or the principal is an access
+member, with the same agent-and-person intersection. Reading a task
+does not grant its project.
+
+## Frozen decisions
+
+- D63 Enforce only. `PAPERCLIP_ISSUE_PRIVACY_MODE` (`off`, `shadow`) is
+  not ported.
+- D64 Frozen absent, no substrate: private channels
+  (`issues.channel_id`, `channels`, `channel_access_members`) and the
+  external authorizing user.
+- D65 Migration 0109 adds `issue_access_grants` (TS columns, checks and
+  both indexes), `issues.privacy_root_issue_id`,
+  `issues.privacy_parent_issue_id` with their company indexes,
+  `projects.privacy_owner_user_id` and
+  `projects.personal_owner_user_id`. SQLite allows one active grant per
+  task and subject through a partial unique index; TS uses an advisory
+  lock for the same result.
+- D66 Existing rows: no visibility is changed. A row that is private
+  today gets itself as privacy root. A task whose structural parent is
+  private or in a private project gets that parent as privacy parent.
+- D67 The rule lives once, in `crates/paperclip-db/src/
+  resource_visibility.rs`, as a SQL condition with bound values. It is
+  used by single reads, batches and lists, always before `LIMIT` and
+  counts. The hand-written copies are deleted, not kept beside it.
+- D68 Raw store loads stay for scheduling and settlement. Request
+  handlers use the scoped loads.
+- D69 Management (TS `assertCanManageIssuePrivacy`): people only, on
+  this exact task: instance admin, responsible, creator, assignee, or
+  company owner/admin. Read access is checked first.
+- D70 Grants: POST on a task without a privacy root is 409 "Open issues
+  do not require access grants". The subject must be an agent of the
+  company or an active user member, else 422. A repeat returns the
+  active grant with 200, a new one 201. Revoke touches only this task's
+  own active grant, else 404.
+- D71 `privacy-constraints` returns hints only (`publicBlockedBy`,
+  `leavesPersonalProject`), never an ID or a name.
+
+## Slices
+
+- **S1 Rule and data.** Migration 0109, `resource_visibility.rs`, the
+  tree rule and every copied helper moved onto it: recent tasks, user
+  profiles, company overview, inbox, chat reads, external objects,
+  issue summaries, company search, issue costs, feedback reads, work
+  products, `readable_agent_issues`. Tests: each arm of the rule for
+  user, agent and agent-for-person; cycle; foreign-company parent;
+  revoked grant; sibling and parent stay hidden; single, batch and list
+  agree on the same fixtures.
+- **S2 Direct reads and writes.** Task and project loaders, lists,
+  documents, comments, interactions, checkout and release, tree
+  control, heartbeat context. Hidden equals missing by UUID and by
+  identifier. Hidden parents, blockers and projects are left out of
+  readable answers. A refused write changes nothing.
+- **S3 Cross-resource reads.** Activity, runs and events, approvals,
+  decisions, cases, costs, routines, responsibility links, secrets
+  metadata, portability, live socket. Filter before limits and totals.
+- **S4 Dispatch.** Recheck before a run is admitted and before the
+  prompt is built. Settlement and lock release still finish after
+  access is lost.
+- **S5 Making work private.** The four grant routes; `visibility` on
+  create and PATCH with inheritance, descendants and assignment grants;
+  project `visibility` with its descendant pass; personal private
+  project for a private task without one.
+
+## Records
+
+(Filled per slice.)
