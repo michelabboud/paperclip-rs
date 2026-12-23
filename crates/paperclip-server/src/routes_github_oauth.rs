@@ -1458,7 +1458,7 @@ async fn route_activity(
 /// Route F: `POST /api/tool-connections/{id}/grants/installations`
 /// (W3-02 R1). Creates a new organization grant row (never a
 /// `tool_connection_installs` row — plan D7); no idempotency.
-async fn create_installation_handler(
+pub(crate) async fn create_installation_handler(
     State(state): State<AppState>,
     actor: Actor,
     Path(connection_id): Path<String>,
@@ -1487,6 +1487,13 @@ async fn create_installation_handler(
     if !creator && !manager {
         return Err(ApiError::forbidden(
             "Only the connection creator or a connection manager can configure, reconnect, or delete this connection",
+        ));
+    }
+    // Stricter than TS: an AI account has the one credential its own
+    // setup saved, never an extra one named here.
+    if row.connection_purpose == "ai" {
+        return Err(ApiError::bad_request(
+            "Use AI account setup to add an AI credential",
         ));
     }
     let empty = json!({});

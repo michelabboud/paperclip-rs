@@ -254,4 +254,6 @@ secret-resolve + HTTP-client equivalents.
   identity without TS's run checks (task still owned, not a skill
   test); the PUT has them. An audit write that fails is dropped, as
   in TS; a grant with no matching secret or the wrong owner is refused
-  without an audit event.
+  without an audit event. As in TS, the generic connection edit cannot
+  change an AI account's provider, credentials or policy; stricter
+  than TS, no installation credential can be added to one.

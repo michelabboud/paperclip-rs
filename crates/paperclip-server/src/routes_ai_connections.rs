@@ -3678,4 +3678,69 @@ mod tests {
             .expect_err("viewer");
         assert_forbidden(&err, MEMBERSHIP_MSG);
     }
+
+    /// The generic connection routes must not become a way around the
+    /// account's own reconnect.
+    #[tokio::test]
+    async fn ai_account_settings_change_only_through_reconnect() {
+        use crate::routes_github_oauth::create_installation_handler;
+        use crate::routes_tool_connections::update_tool_connection;
+
+        let (state, _fake, company_id) = create_state(Ok(())).await;
+        let user = person(&state, company_id, "a@example.com", "owner").await;
+        let actor = || session_board(user, company_id);
+        let saved = post(&state, actor(), company_id, personal("k"))
+            .await
+            .expect("saved");
+        let id = saved["connectionId"].as_str().expect("id").to_owned();
+        let row = || async {
+            sqlx::query_as::<_, (String, String, String, String)>(
+                "SELECT name, config, credential_secret_refs, credential_policy \
+                 FROM tool_connections WHERE id = ?",
+            )
+            .bind(&id)
+            .fetch_one(state.store.pool())
+            .await
+            .expect("row")
+        };
+        let before = row().await;
+        let patch = |body: Value| {
+            update_tool_connection(State(state.clone()), actor(), Path(id.clone()), Json(body))
+        };
+        let other_policy = if before.3 == "shared" {
+            "per_user"
+        } else {
+            "shared"
+        };
+        for body in [
+            json!({ "config": { "ai": { "provider": "openrouter", "method": "api_key" } } }),
+            json!({ "transportConfig": {} }),
+            json!({ "credentialRefs": [] }),
+            json!({ "credentialSecretRefs": [] }),
+            json!({ "credentialPolicy": other_policy }),
+        ] {
+            let err = patch(body.clone()).await.expect_err("guarded");
+            assert!(
+                err.to_string().starts_with("Use AI account reconnect"),
+                "{body}: {err}"
+            );
+        }
+        let err = create_installation_handler(
+            State(state.clone()),
+            actor(),
+            Path(id.clone()),
+            Some(Json(json!({}))),
+        )
+        .await
+        .expect_err("installation");
+        assert!(matches!(err, ApiError::BadRequest(_)), "{err}");
+        assert_eq!(row().await, before);
+        // Its name stays an ordinary setting.
+        patch(json!({ "name": "Renamed", "credentialPolicy": before.3 }))
+            .await
+            .expect("rename");
+        let after = row().await;
+        assert_eq!(after.0, "Renamed");
+        assert_eq!((after.1, after.2, after.3), (before.1, before.2, before.3));
+    }
 }

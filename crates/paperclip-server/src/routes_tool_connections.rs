@@ -22,7 +22,7 @@
 //! is accepted and IGNORED — CW deletes less than asked;
 //! no `contentDeletion` key is emitted), Google-Sheets
 //! normalization, remote-endpoint/stdio-template guards,
-//! and the ai-purpose/channel service guards.
+//! and the channel service guards.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -980,7 +980,7 @@ async fn create_tool_connection(
 /// Ignored-but-recognized keys are shape-validated by
 /// the parser and never written; `status:"archived"`
 /// here writes status ONLY (no ref clearing).
-async fn update_tool_connection(
+pub(crate) async fn update_tool_connection(
     State(state): State<AppState>,
     actor: Actor,
     Path(connection_id): Path<String>,
@@ -992,6 +992,23 @@ async fn update_tool_connection(
     if has_ai_router_plugin_key(&existing) {
         return Err(bad(
             "Update this connection pool through its pool settings.",
+        ));
+    }
+    // An AI account's provider, credentials and policy change only
+    // through its own reconnect, which checks who may do so
+    // (TS updateConnection).
+    if existing.connection_purpose == "ai"
+        && (parsed.config.is_some()
+            || parsed.transport_config.is_some()
+            || parsed.credential_refs.is_some()
+            || parsed.credential_secret_refs.is_some()
+            || parsed
+                .credential_policy
+                .as_ref()
+                .is_some_and(|policy| *policy != existing.credential_policy))
+    {
+        return Err(bad(
+            "Use AI account reconnect to change credentials. Provider, sign-in method, and ownership cannot be changed.",
         ));
     }
     let merged_credential_refs = parsed
