@@ -165,3 +165,10 @@ does not grant its project.
   control, external objects, issue summaries, artifacts) were aligned
   with the TS predicate. The rule agreed with an independent model on
   random fixtures (written outside the repo). Not run on Postgres.
+- S2: accepted at fb30fc1 after three review rounds. f162b04 corrects
+  one older skill-source test to D73. CI first showed that chats of the
+  local operator were read as nobody's; fixed before landing. The full
+  test list (74 test files and about 450 unit tests CI never ran) was
+  run on S2 with part of S3, and on 8caddb3, before task privacy: 23
+  tests fail on both, none only with task privacy after f162b04. Those
+  23 are in BACKLOG.md. Not run on Postgres.

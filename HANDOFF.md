@@ -9,10 +9,12 @@ lane/w2-42-recovery-actions. TS original, read-only:
 - W5-20 AI connections: closed. S1 to S4 and their review fixes are
   on this lane (last: 66b1480), reviews accepted, CI green.
 - W2-17 task privacy, plan docs/plans/parity/w2-17-task-privacy.md:
-  S1 (rule and data) is landed. S2 (direct reads and writes) is
-  written on branch lane/w2-17-s2, in CI, then its own deep review.
-  Then S3 to S5 in order: reads come before any new way to make work
-  private.
+  S1 (rule and data) and S2 (direct reads and writes) are landed. S3
+  (cross-resource reads) is being written on branch lane/w2-17-s3; it
+  gets its own deep review, in two parts. Then S4 and S5 in order:
+  reads come before any new way to make work private.
+- CI on this lane runs only part of the tests. lane/w2-17-s3 adds jobs
+  for the rest; 23 older failures are listed in BACKLOG.md.
 
 ## Next frontier after W2-17
 
@@ -52,6 +54,6 @@ before the next slice builds on it.
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
   crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0109.
+  0110.
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.
