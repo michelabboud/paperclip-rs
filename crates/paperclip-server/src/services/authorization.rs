@@ -2598,7 +2598,7 @@ mod tests {
                 relayed_human_user_id: None,
             };
             let creator = issue_creator(&actor);
-            let local = Some("local-board".to_owned()).filter(|_| label == "local-board");
+            let local = (label == "local-board").then(|| label.clone());
             assert_eq!(creator.responsible_user_id, on_behalf_of.clone().or(local));
             assert_eq!(creator.user_id, None);
             assert_eq!(
