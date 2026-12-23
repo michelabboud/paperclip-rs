@@ -1018,6 +1018,12 @@ async fn create_gateway(
     let cid = path_uuid(&cid)?;
     gateway_mutation_gate(&state, &actor, cid, "resource not found").await?;
     let parsed = parse_create_gateway(&body, board_actor_id(&actor))?;
+    if let Some(response) =
+        assert_named_context_readable(&state, &actor, cid, parsed.project_id, parsed.issue_id)
+            .await?
+    {
+        return Ok(response);
+    }
     if let Some(response) = assert_gateway_context(
         &state,
         cid,
@@ -1027,12 +1033,6 @@ async fn create_gateway(
         parsed.issue_id,
     )
     .await?
-    {
-        return Ok(response);
-    }
-    if let Some(response) =
-        assert_named_context_readable(&state, &actor, cid, parsed.project_id, parsed.issue_id)
-            .await?
     {
         return Ok(response);
     }
