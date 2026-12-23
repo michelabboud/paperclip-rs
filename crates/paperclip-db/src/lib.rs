@@ -12476,7 +12476,7 @@ impl Store {
                 if let Some(issue_id) = issue_id
                     && !Self::run_may_read_on(&mut tx, &claimed, issue_id).await?
                 {
-                    tree_control::stop_run_without_access(&mut tx, &claimed).await?;
+                    tree_control::stop_run_without_access(&mut tx, &claimed, issue_id).await?;
                     continue;
                 }
                 claimed.issue_id = issue_id;
@@ -14601,19 +14601,42 @@ impl Store {
         run: &HeartbeatRun,
         issue_id: Uuid,
     ) -> StoreResult<bool> {
+        let person = run.responsible_user_id.as_deref();
+        Self::agent_may_work_for_on(conn, run.company_id, run.agent_id, person, issue_id).await
+    }
+
+    /// Whether a run of this agent's, started by `person`, could work on
+    /// the task.
+    pub async fn agent_may_work_for(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        person: &str,
+        issue_id: Uuid,
+    ) -> StoreResult<bool> {
+        let mut conn = self.pool.acquire().await?;
+        Self::agent_may_work_for_on(&mut conn, company_id, agent_id, Some(person), issue_id).await
+    }
+
+    async fn agent_may_work_for_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        agent_id: Uuid,
+        person: Option<&str>,
+        issue_id: Uuid,
+    ) -> StoreResult<bool> {
         // Nobody in particular reads exactly what is open to everyone.
         let anyone = resource_visibility::ReadScope::User(String::new());
         let run_scope = resource_visibility::ReadScope::Agent {
-            agent_id: run.agent_id,
-            on_behalf_of: run
-                .responsible_user_id
-                .clone()
-                .filter(|person| identity_stampable(person)),
+            agent_id,
+            on_behalf_of: person
+                .filter(|person| identity_stampable(person))
+                .map(str::to_owned),
         };
         let issue = BTreeSet::from([issue_id]);
         for scope in [anyone, run_scope] {
             let readable =
-                resource_visibility::readable_issue_ids_on(conn, run.company_id, &scope, &issue)
+                resource_visibility::readable_issue_ids_on(conn, company_id, &scope, &issue)
                     .await?;
             if !readable.is_empty() {
                 return Ok(true);
@@ -14660,13 +14683,15 @@ impl Store {
     /// Run-identity step 4 routine arm (D49): person chain =
     /// frozen routine_run responsible, then its revision's
     /// responsible, then the live routine's — each membership-
-    /// validated by the caller via identity_valid_candidate.
+    /// validated via identity_reader_candidate, as nobody asked for
+    /// them on this run (D82).
     /// Without a routine_run link only the live routine counts,
     /// and only when the routines row exists in this company
     /// (D50: a bare payload routineId never matches).
     async fn identity_routine_person(
         conn: &mut sqlx::AnyConnection,
         company_id: Uuid,
+        issue_id: Option<Uuid>,
         routine_id: Option<Uuid>,
         routine_run_id: Option<Uuid>,
     ) -> StoreResult<Option<String>> {
@@ -14684,9 +14709,10 @@ impl Store {
             .fetch_optional(&mut *conn)
             .await?;
             if let Some(row) = row {
-                if let Some(person) = Self::identity_valid_candidate(
+                if let Some(person) = Self::identity_reader_candidate(
                     conn,
                     company_id,
+                    issue_id,
                     opt_text(&row, "responsible_user_id")?.as_deref(),
                 )
                 .await?
@@ -14704,9 +14730,13 @@ impl Store {
                     .fetch_optional(&mut *conn)
                     .await?
                     .flatten();
-                    if let Some(person) =
-                        Self::identity_valid_candidate(conn, company_id, rev_person.as_deref())
-                            .await?
+                    if let Some(person) = Self::identity_reader_candidate(
+                        conn,
+                        company_id,
+                        issue_id,
+                        rev_person.as_deref(),
+                    )
+                    .await?
                     {
                         return Ok(Some(person));
                     }
@@ -14721,7 +14751,7 @@ impl Store {
         .fetch_optional(&mut *conn)
         .await?
         .flatten();
-        Self::identity_valid_candidate(conn, company_id, live.as_deref()).await
+        Self::identity_reader_candidate(conn, company_id, issue_id, live.as_deref()).await
     }
 
     /// Run-identity step 3 (D41/D42): decide a run's person in
@@ -14802,10 +14832,13 @@ impl Store {
                 }
             }
             // Arm 5: existing run value wins over the generic tail
-            // (fill-only; generic arms never overwrite it).
-            if let Some(person) = Self::identity_valid_candidate(
+            // (fill-only; generic arms never overwrite it). Whoever
+            // asked for the run was found above, so this is a person
+            // chosen when it was queued, and must still read the task.
+            if let Some(person) = Self::identity_reader_candidate(
                 conn,
                 company_id,
+                issue_id,
                 opt_text(row, "responsible_user_id")?.as_deref(),
             )
             .await?
@@ -14817,7 +14850,8 @@ impl Store {
         // the enqueue seed wins at capture (TS prep semantics),
         // before the issue arms. Cause is plain dispatch (D47).
         if let Some(person) =
-            Self::identity_routine_person(conn, company_id, routine_id, routine_run_id).await?
+            Self::identity_routine_person(conn, company_id, issue_id, routine_id, routine_run_id)
+                .await?
         {
             return Ok(DecideOutcome::Person(person, "dispatch"));
         }
@@ -14911,6 +14945,15 @@ impl Store {
             {
                 return Ok(DecideOutcome::Person(person, "dispatch"));
             }
+        }
+        // Rather than nobody, whose runs read with the agent's own
+        // rights: the user whose action woke the agent (D82).
+        if issue_id.is_some()
+            && matches!(actor_type, Some("board" | "user"))
+            && let Some(person) =
+                Self::identity_reader_candidate(conn, company_id, issue_id, actor_id).await?
+        {
+            return Ok(DecideOutcome::Person(person, "dispatch"));
         }
         Ok(DecideOutcome::None)
     }

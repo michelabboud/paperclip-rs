@@ -472,17 +472,8 @@ pub(crate) async fn resolve_run_context(
     }
     let snapshot_issue = ctx.bound_issue_id;
     let snapshot_project = ctx.snapshot_project_id;
-    if (supplied_issue.is_some() && snapshot_issue.is_some() && supplied_issue != snapshot_issue)
-        || (supplied_project.is_some()
-            && snapshot_project.is_some()
-            && supplied_project != snapshot_project)
-    {
-        return Err(mismatch(
-            "Supplied run context does not match stored heartbeat context",
-        ));
-    }
-    // Before it is compared with the task's: a hidden project answers
-    // the same wherever the task is.
+    // Before it is compared with the run's and the task's: a hidden
+    // project answers the same wherever they are.
     if let Some(project_id) = supplied_project
         && !state
             .store
@@ -491,6 +482,15 @@ pub(crate) async fn resolve_run_context(
             .map_err(GatewayHttpError::from)?
     {
         return Err(mismatch("Project context is outside the run company"));
+    }
+    if (supplied_issue.is_some() && snapshot_issue.is_some() && supplied_issue != snapshot_issue)
+        || (supplied_project.is_some()
+            && snapshot_project.is_some()
+            && supplied_project != snapshot_project)
+    {
+        return Err(mismatch(
+            "Supplied run context does not match stored heartbeat context",
+        ));
     }
     let issue_id = snapshot_issue.or(supplied_issue);
     let mut project_id = snapshot_project.or(supplied_project);

@@ -348,13 +348,8 @@ async fn list_skills_inner(
             .await
             .map_err(ApiError::from)?;
     let mut rows = crate::services::skill_access::filter_visible_skills(rows, &visibility);
-    crate::services::skill_access::hide_private_projects(
-        &state.store,
-        actor,
-        company_id,
-        &mut rows,
-    )
-    .await?;
+    crate::services::skill_access::hide_private_projects(state, actor, company_id, &mut rows)
+        .await?;
     ok(Value::Array(rows))
 }
 

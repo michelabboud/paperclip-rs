@@ -1719,18 +1719,37 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
         std::fs::write(dir.join("NOTES.md"), "# Private words\n").unwrap();
         std::fs::write(dir.join("settings.env"), "WORDS=private\n").unwrap();
     }
-    w.exec(
-        "INSERT INTO project_workspaces (id, company_id, project_id, name, cwd, created_at, \
-         updated_at) VALUES (?1, ?2, ?3, 'Main', ?4, ?5, ?5)",
-        &[
-            &Uuid::now_v7().to_string(),
-            &company,
-            &vault.to_string(),
-            &inside.to_string_lossy(),
-            STAMP,
-        ],
-    )
-    .await;
+    // An open project whose folder holds another one of the private one's.
+    let shared = w.store.create_project(w.company, None, "Shared", None);
+    let shared = shared.await.unwrap().id;
+    let (around, nested) = (base.join("shared"), base.join("shared/nested"));
+    let kit = inside.join("kit");
+    for dir in [&around.join("tool"), &nested, &kit] {
+        std::fs::create_dir_all(dir).unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy();
+        let text = format!("---\nname: {name}\n---\n# {name}\n");
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+    std::fs::write(kit.join("plans.md"), "# Plans\n").unwrap();
+    for (project, name, cwd) in [
+        (vault, "Main", &inside),
+        (vault, "Nested", &nested),
+        (shared, "Main", &around),
+    ] {
+        w.exec(
+            "INSERT INTO project_workspaces (id, company_id, project_id, name, cwd, created_at, \
+             updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            &[
+                &Uuid::now_v7().to_string(),
+                &company,
+                &project.to_string(),
+                name,
+                &cwd.to_string_lossy(),
+                STAMP,
+            ],
+        )
+        .await;
+    }
     let import = format!("/api/companies/{company}/skills/import");
     let source = async |key: &'static str, file: std::path::PathBuf| {
         let body = json!({ "source": file.to_string_lossy() });
@@ -1744,6 +1763,22 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     let (status, body) = source(ADMIN, inside.join("NOTES.md")).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    // Skills in the private folder are passed over, not imported along.
+    let (status, body) = source(STRANGER, around.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let slugs = body["imported"].as_array().unwrap().iter();
+    let slugs: Vec<_> = slugs.map(|skill| &skill["slug"]).collect();
+    assert_eq!(slugs, ["tool"], "{body}");
+    // An audit names the files of the folder only to its readers.
+    let (status, body) = source(ADMIN, kit.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let imported = body["imported"][0]["id"].as_str().unwrap().to_owned();
+    let audit = format!("/api/companies/{company}/skills/{imported}/audit");
+    for (key, named) in [(ADMIN, true), (STRANGER, false)] {
+        let (status, body) = w.send("POST", &audit, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{key} {body}");
+        assert_eq!(body.to_string().contains("plans.md"), named, "{key} {body}");
+    }
     std::fs::remove_dir_all(&base).unwrap();
 
     // A skill scanned from it is the company's; where it came from is not.
@@ -1788,17 +1823,28 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
             skills.clone(),
             format!("{skills}/{skill}"),
             format!("{skills}/{skill}/fork-precheck"),
+            format!("{skills}/{imported}"),
+            format!("{skills}/{imported}/fork-precheck"),
             format!("{folders}?kind=skill"),
         ] {
             let (status, body) = w.send("GET", &path, key, None).await;
             assert_eq!(status, StatusCode::OK, "{key} {path} {body}");
             let text = body.to_string().to_lowercase();
-            for word in ["vault words", "vault-words", &vault.to_string()] {
+            let (main, inner) = (inside.to_string_lossy(), nested.to_string_lossy());
+            let vault = vault.to_string();
+            for word in ["vault words", "vault-words", &main, &inner, &vault] {
                 assert!(readable || !text.contains(word), "{key} {path} {text}");
             }
             assert!(!readable || text.contains("vault"), "{key} {path} {text}");
         }
     }
+    let create = async |folder: Uuid| {
+        let body = json!({ "name": "Mine", "markdown": "# Mine", "folderId": folder });
+        w.send("POST", &skills, STRANGER, Some(body)).await
+    };
+    let hidden = create(folder).await;
+    assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{}", hidden.1);
+    assert_eq!(hidden, create(nowhere).await);
     for (method, body) in [("PATCH", Some(json!({ "name": "Mine" }))), ("DELETE", None)] {
         let hidden = format!("{folders}/{folder}");
         let hidden = w.send(method, &hidden, STRANGER, body.clone()).await;
@@ -1832,7 +1878,7 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
         (
             "POST",
             format!("{one}/tokens"),
-            json!({ "companyId": company, "name": "Mine" }),
+            json!({ "companyId": company, "name": "Mine", "clientLabel": "Mine" }),
             StatusCode::FORBIDDEN,
         ),
         (
@@ -1861,6 +1907,8 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
         };
         let hidden = point(target).await;
         assert_eq!(hidden.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", hidden.1);
+        let error = "A tool policy can only name tasks and projects you can open";
+        assert_eq!(hidden.1["error"], error);
         assert_eq!(hidden, point(nowhere).await, "{field}");
     }
 
@@ -1892,4 +1940,27 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
             .await
             .unwrap();
     assert_eq!(kept, Some(vault.to_string()));
+}
+
+/// An administrator reads the task, but an agent does not work on it for
+/// them (D82).
+#[tokio::test]
+async fn an_agent_is_woken_on_private_work_only_by_who_takes_part_in_it() {
+    let w = World::new().await;
+    let secret = w.private_task().await;
+    w.exec(
+        "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+        &[&w.agent.to_string(), &secret.to_string()],
+    )
+    .await;
+    let wakeup = format!("/api/agents/{}/wakeup", w.agent);
+    for (key, expected) in [
+        (STRANGER, StatusCode::NOT_FOUND),
+        (ADMIN, StatusCode::FORBIDDEN),
+        (OWNER, StatusCode::ACCEPTED),
+    ] {
+        let body = Some(json!({ "issueId": secret }));
+        let (status, body) = w.send("POST", &wakeup, key, body).await;
+        assert_eq!(status, expected, "{key} {body}");
+    }
 }

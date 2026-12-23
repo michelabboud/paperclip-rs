@@ -880,3 +880,68 @@ fn a_run_stops_when_its_person_has_lost_the_task() {
         assert_eq!(w.outcome(run).await, served);
     });
 }
+
+#[test]
+fn a_person_nobody_asked_for_is_chosen_among_the_readers() {
+    sqlx::test_block_on(async {
+        let w = World::new().await;
+        for person in ["ann", "bob"] {
+            w.person(person).await;
+        }
+        const KEEP: &str = "UPDATE issues SET updated_at = updated_at WHERE id = ?";
+        const TO_BOB: &str = "UPDATE issues SET visibility = 'private', \
+             privacy_root_issue_id = id, responsible_user_id = 'bob' WHERE id = ?";
+        const PRIVATE: &str = "UPDATE issues SET visibility = 'private', \
+             privacy_root_issue_id = id, responsible_user_id = NULL WHERE id = ?";
+        let for_bob = ("running".to_owned(), None, Some("bob".to_owned()));
+
+        // Ann, the oldest member, was noted when the run was queued.
+        let issue = w.assigned(KEEP, &[]).await;
+        let run = w.wake(Some(issue), None).await;
+        assert_eq!(w.outcome(run).await.2.as_deref(), Some("ann"));
+        w.run(TO_BOB, &[&issue.to_string()]).await;
+        let claimed = w.store.claim_next_run(w.agent).await.expect("claim");
+        assert_eq!(claimed.expect("a run").id, run);
+        assert_eq!(w.outcome(run).await, for_bob);
+
+        // Only Bob, who answered a question there, reads this one.
+        let issue = w.assigned(PRIVATE, &[]).await;
+        w.grant(issue, "user", "bob").await;
+        let (user, bob) = (Some("user"), Some("bob"));
+        let queued = w.store.enqueue_wakeup(
+            w.company,
+            w.agent,
+            Some(issue),
+            "test",
+            None,
+            &json!({}),
+            None,
+            user,
+            bob,
+        );
+        let run = queued.await.expect("wake").id;
+        let claimed = w.store.claim_next_run(w.agent).await.expect("claim");
+        assert_eq!(claimed.expect("a run").id, run);
+        assert_eq!(w.outcome(run).await, for_bob);
+
+        // The agent must read the task too. The stop leaves a note.
+        let issue = w.assigned(TO_BOB, &[]).await;
+        let run = w.wake(Some(issue), bob).await;
+        const TAKEN: &str = "UPDATE issues SET assignee_agent_id = NULL WHERE id = ?";
+        w.run(TAKEN, &[&issue.to_string()]).await;
+        let claimed = w.store.claim_next_run(w.agent).await.expect("claim");
+        assert!(claimed.is_none(), "{claimed:?}");
+        let (status, code, _) = w.outcome(run).await;
+        assert_eq!(status, "cancelled");
+        assert_eq!(code.as_deref(), Some("issue_access_lost"));
+        let noted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_log WHERE entity_id = ? \
+             AND action = 'issue.run_access_lost'",
+        )
+        .bind(issue.to_string())
+        .fetch_one(w.store.pool())
+        .await
+        .expect("activity");
+        assert_eq!(noted, 1);
+    });
+}

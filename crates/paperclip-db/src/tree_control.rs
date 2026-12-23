@@ -924,11 +924,14 @@ pub(super) async fn suppress_run(
 }
 
 /// Cancel a run whose agent, or the person it speaks for, may no longer
-/// read its task, and give the task's locks back.
+/// read its task, and give the task's locks back. The task's activity
+/// notes it, without naming the person.
 pub(super) async fn stop_run_without_access(
     conn: &mut AnyConnection,
     run: &HeartbeatRun,
+    issue_id: Uuid,
 ) -> StoreResult<()> {
+    let stamp = fmt_time(now());
     interrupt_run(
         conn,
         run.company_id,
@@ -936,10 +939,20 @@ pub(super) async fn stop_run_without_access(
         None,
         ACCESS_LOST_REASON,
         Some(ISSUE_ACCESS_LOST),
-        &fmt_time(now()),
+        &stamp,
     )
     .await?;
-    Ok(())
+    audit(
+        conn,
+        run.company_id,
+        issue_id,
+        "system",
+        "system",
+        "issue.run_access_lost",
+        &json!({ "runId": run.id }),
+        &stamp,
+    )
+    .await
 }
 
 async fn interrupt_run(
@@ -2093,6 +2106,9 @@ struct ResumeRun {
     agent_id: Uuid,
 }
 
+/// The run a pause interrupted, if it is still the task's latest. Replies
+/// and runs stopped for lack of access did none of the task's work, so
+/// they do not count.
 async fn owed_resume(
     conn: &mut AnyConnection,
     company_id: Uuid,
@@ -2103,10 +2119,12 @@ async fn owed_resume(
     let canonical = sqlx::query(
         "SELECT id, agent_id, status, tree_pause_hold_id, tree_pause_resumed_at, created_at \
          FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? AND tree_reply_only = 0 \
+           AND COALESCE(error_code, '') <> ? \
          ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(company_id.to_string())
     .bind(issue_id.to_string())
+    .bind(ISSUE_ACCESS_LOST)
     .fetch_optional(&mut *conn)
     .await?;
     let cutoff = canonical
@@ -2116,10 +2134,12 @@ async fn owed_resume(
     let legacy = sqlx::query(
         "SELECT id, agent_id, status, context_snapshot, scope_kind, tree_pause_hold_id, tree_pause_resumed_at, created_at \
          FROM heartbeat_runs WHERE company_id = ? AND issue_id IS NULL AND scope_kind = 'issue' \
-           AND tree_reply_only = 0 AND created_at >= ? ORDER BY created_at DESC, id DESC",
+           AND tree_reply_only = 0 AND created_at >= ? AND COALESCE(error_code, '') <> ? \
+         ORDER BY created_at DESC, id DESC",
     )
     .bind(company_id.to_string())
     .bind(cutoff.as_deref().unwrap_or(""))
+    .bind(ISSUE_ACCESS_LOST)
     .fetch_all(conn)
     .await?;
     let mut latest = canonical;
@@ -2739,7 +2759,7 @@ impl Store {
             && let Some(issue_id) = issue_id
             && !Self::run_may_read_on(&mut tx, &current, issue_id).await?
         {
-            stop_run_without_access(&mut tx, &current).await?;
+            stop_run_without_access(&mut tx, &current, issue_id).await?;
             current = Self::get_run_on(&mut *tx, run.id).await?;
         }
         if current.status == HeartbeatRunStatus::Running {

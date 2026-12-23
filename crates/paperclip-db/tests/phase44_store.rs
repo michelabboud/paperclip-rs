@@ -1689,6 +1689,69 @@ fn releasing_pause_queues_the_replacement_while_reply_runs() {
     });
 }
 
+/// A reply that is stopped because its author may not open the task does
+/// not settle the work the pause still owes (W2-17 D82).
+#[test]
+fn a_reply_stopped_for_lack_of_access_keeps_the_owed_resume() {
+    run(async {
+        let f = Fixture::memory().await;
+        let (issue, interrupted) = admitted_issue(&f).await;
+        let hold = f.hold(issue, TreeMode::Pause).await;
+        let done = RunSettlement::default();
+        f.store
+            .settle_heartbeat_execution(&interrupted, HeartbeatRunStatus::Cancelled, &done)
+            .await
+            .unwrap();
+        let (guest, text) = (Some("guest"), "A reply from outside");
+        let comment = f
+            .store
+            .create_comment(f.company, issue, None, guest, None, text, None, None)
+            .await
+            .unwrap();
+        let payload = json!({
+            "issueId": issue, "commentId": comment,
+            "wakeReason": "issue_commented", "source": "issue.comment",
+        });
+        let (agent, on) = (f.agent, Some(issue));
+        let reply = f
+            .store
+            .enqueue_wakeup(
+                f.company,
+                agent,
+                on,
+                "automation",
+                None,
+                &payload,
+                None,
+                Some("user"),
+                guest,
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
+        )
+        .bind(issue.to_string())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+        assert!(f.claim().await.is_none());
+        let stopped = f.store.get_run(reply.id).await.unwrap();
+        assert_eq!(stopped.status, HeartbeatRunStatus::Cancelled);
+        let code: Option<String> =
+            sqlx::query_scalar("SELECT error_code FROM heartbeat_runs WHERE id = ?")
+                .bind(reply.id.to_string())
+                .fetch_one(f.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(code.as_deref(), Some("issue_access_lost"));
+
+        f.release(issue, hold.hold.id).await;
+        assert_eq!(f.queue_count(issue).await, 1);
+        assert_eq!(f.claim().await.unwrap().issue_id, Some(issue));
+    });
+}
+
 #[test]
 fn expired_unrecorded_execution_is_released_once_across_pools() {
     let scratch =

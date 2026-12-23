@@ -1631,6 +1631,19 @@ async fn agent_wakeup(
         }
         payload
     };
+    // The run would speak for the caller, and being an administrator does
+    // not count there (D82): refused now rather than stopped later.
+    if let Some(issue_id) = issue_id
+        && actor_type == "board"
+        && !state
+            .store
+            .agent_may_work_for(agent.company_id, id, &actor_id, issue_id)
+            .await?
+    {
+        return Err(ApiError::forbidden(
+            "This task is private. Both you and the agent must have access to it for the agent to work on it for you.",
+        ));
+    }
     // A key is unique in the company and replays the run it made. The
     // server builds its own from IDs a caller may know, so a caller's
     // keys are kept apart, each caller's from the others'.
