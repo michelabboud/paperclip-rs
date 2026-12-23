@@ -93,6 +93,46 @@ async fn load_routine(state: &AppState, actor: &Actor, id: Uuid) -> Result<Value
     Ok(routine)
 }
 
+/// Routine rows as this caller may see them: the project or parent task
+/// they work in is named only to whoever may read it.
+async fn shown(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    mut rows: Vec<Value>,
+) -> Result<Vec<Value>, ApiError> {
+    crate::services::authorization::blank_hidden_references(
+        &state.store,
+        actor,
+        company_id,
+        &mut rows,
+        &["parentIssueId", "linkedIssueId"],
+        &["projectId"],
+    )
+    .await?;
+    Ok(rows)
+}
+
+async fn shown_one(
+    state: &AppState,
+    actor: &Actor,
+    routine: Value,
+) -> Result<Json<Value>, ApiError> {
+    let company_id = routine_company(&routine)?;
+    let mut rows = shown(state, actor, company_id, vec![routine]).await?;
+    rows.pop()
+        .map(Json)
+        .ok_or_else(|| ApiError::internal("routine row missing"))
+}
+
+fn routine_company(routine: &Value) -> Result<Uuid, ApiError> {
+    routine
+        .get("companyId")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or_else(|| ApiError::internal("routine row missing companyId"))
+}
+
 /// G: malformed path UUIDs answer 404, never axum's default 400.
 fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
@@ -163,7 +203,7 @@ async fn list_routines(
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let routines = state.store.list_routines(cid).await?;
-    Ok(Json(json!(routines)))
+    Ok(Json(json!(shown(&state, &actor, cid, routines).await?)))
 }
 
 /// P07a: a routine may only attach to an existing routine-kind
@@ -214,19 +254,35 @@ async fn create_routine(
     }
     let folder_id = parse_optional_uuid(&body.folder_id, "folderId")?;
     assert_routine_folder(&state, cid, folder_id).await?;
+    let project_id = parse_optional_uuid(&body.project_id, "projectId")?;
+    if let Some(project_id) = project_id {
+        let scope = crate::services::authorization::read_scope(&actor)
+            .ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+        // Work may only be placed where its author can look.
+        if !state
+            .store
+            .project_readable(cid, &scope, project_id)
+            .await?
+        {
+            return Err(ApiError::not_found("Project not found"));
+        }
+    }
     let routine = state
         .store
         .create_routine_in_folder(
             cid,
             body.title.trim(),
-            parse_optional_uuid(&body.project_id, "projectId")?,
+            project_id,
             parse_optional_uuid(&body.goal_id, "goalId")?,
             assignee_agent_id,
             priority,
             folder_id,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(routine)))
+    Ok((
+        StatusCode::CREATED,
+        shown_one(&state, &actor, routine).await?,
+    ))
 }
 async fn get_routine(
     State(state): State<AppState>,
@@ -234,7 +290,8 @@ async fn get_routine(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = path_uuid(&id)?;
-    Ok(Json(load_routine(&state, &actor, id).await?))
+    let routine = load_routine(&state, &actor, id).await?;
+    shown_one(&state, &actor, routine).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -308,7 +365,7 @@ async fn patch_routine(
     if let Some(status) = &status {
         result = state.store.set_routine_status(id, status).await?;
     }
-    Ok(Json(result))
+    shown_one(&state, &actor, result).await
 }
 
 async fn run_routine(
@@ -499,9 +556,9 @@ async fn list_runs(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = path_uuid(&id)?;
-    load_routine(&state, &actor, id).await?;
+    let company_id = routine_company(&load_routine(&state, &actor, id).await?)?;
     let runs = state.store.list_routine_runs(id).await?;
-    Ok(Json(json!(runs)))
+    Ok(Json(json!(shown(&state, &actor, company_id, runs).await?)))
 }
 
 // -- public webhook fire (Phase 8 contract section 9, S7) -------------------

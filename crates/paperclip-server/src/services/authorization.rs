@@ -1140,6 +1140,46 @@ pub async fn readable_projects(
     Ok(store.all_readable_project_ids(company_id, &scope).await?)
 }
 
+/// Blank stored references to tasks and projects the caller may not
+/// read, in rows that are readable themselves (D75).
+pub async fn blank_hidden_references(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+    rows: &mut [Value],
+    issue_keys: &[&str],
+    project_keys: &[&str],
+) -> Result<(), ApiError> {
+    let scope =
+        read_scope(actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    let ids = |rows: &[Value], keys: &[&str]| -> BTreeSet<Uuid> {
+        rows.iter()
+            .flat_map(|row| keys.iter().filter_map(|key| row.get(*key)?.as_str()))
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect()
+    };
+    let issues = store
+        .readable_issue_ids(company_id, &scope, &ids(rows, issue_keys))
+        .await?;
+    let projects = store
+        .readable_project_ids(company_id, &scope, &ids(rows, project_keys))
+        .await?;
+    for row in rows {
+        for (keys, readable) in [(issue_keys, &issues), (project_keys, &projects)] {
+            for key in keys {
+                if let Some(value) = row.get_mut(*key)
+                    && value.as_str().is_some_and(|id| {
+                        !Uuid::parse_str(id).is_ok_and(|id| readable.contains(&id))
+                    })
+                {
+                    *value = Value::Null;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether a stored project ID is one of these projects.
 pub fn names_readable_project(projects: &BTreeSet<Uuid>, id: Option<&str>) -> bool {
     id.and_then(|id| Uuid::parse_str(id).ok())

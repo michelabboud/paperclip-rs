@@ -39,6 +39,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::services::authorization::{issue_readable, read_scope, retain_readable_issues};
 
 const CASE_STATUSES: [&str; 6] = [
     "draft",
@@ -121,6 +122,20 @@ pub(crate) struct LoadedCase {
     pub(crate) case_id: Uuid,
 }
 
+async fn case_readable(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    case_id: Uuid,
+) -> Result<bool, ApiError> {
+    let scope =
+        read_scope(actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    Ok(state
+        .store
+        .case_readable(company_id, &scope, case_id)
+        .await?)
+}
+
 /// Locate a case by UUID id or identifier (upstream
 /// `loadCaseByIdOrIdentifier` bounded to the actor's company
 /// gate): a pool read finds the owning company, `require_company`
@@ -131,6 +146,9 @@ pub(crate) async fn load_case(
     actor: &Actor,
     raw_ref: &str,
 ) -> Result<LoadedCase, ApiError> {
+    if matches!(actor, Actor::None) {
+        return Err(ApiError::unauthorized("authentication required"));
+    }
     let trimmed = raw_ref.trim();
     let found = if let Ok(case_uuid) = Uuid::parse_str(trimmed) {
         sqlx::query(
@@ -152,7 +170,9 @@ pub(crate) async fn load_case(
     };
     let company_raw: String = sqlx::Row::try_get(&found, "company_id").unwrap_or_default();
     let company_id = Uuid::parse_str(&company_raw).map_err(|_| ApiError::resource_not_found())?;
-    actor.require_company(company_id)?;
+    if !actor.can_access_company(company_id) {
+        return Err(ApiError::resource_not_found());
+    }
     let row = state
         .store
         .get_case_by_ref(company_id, trimmed)
@@ -161,6 +181,11 @@ pub(crate) async fn load_case(
     let case_id = row_str(&row, "id")
         .and_then(|s| Uuid::parse_str(&s).ok())
         .ok_or_else(|| ApiError::internal("case row missing id"))?;
+    // Hidden first: refusing a viewer's write would admit it exists.
+    if !case_readable(state, actor, company_id, case_id).await? {
+        return Err(ApiError::resource_not_found());
+    }
+    actor.require_company(company_id)?;
     Ok(LoadedCase {
         row,
         company_id,
@@ -191,6 +216,7 @@ pub(crate) fn parse_include_document_bodies(
 /// null), `parent` summary, and issue links.
 async fn case_detail(
     state: &AppState,
+    actor: &Actor,
     loaded: &LoadedCase,
     include_document_bodies: bool,
 ) -> Result<Value, ApiError> {
@@ -211,6 +237,10 @@ async fn case_detail(
     obj.insert("pendingHandoff".to_owned(), Value::Null);
     obj.insert("taskRollup".to_owned(), Value::Null);
     let parent = match row_str(&loaded.row, "parentCaseId").and_then(|s| Uuid::parse_str(&s).ok()) {
+        Some(parent_id) if !case_readable(state, actor, loaded.company_id, parent_id).await? => {
+            obj.insert("parentCaseId".to_owned(), Value::Null);
+            None
+        }
         Some(parent_id) => state
             .store
             .get_case_by_ref(loaded.company_id, &parent_id.to_string())
@@ -227,10 +257,13 @@ async fn case_detail(
         None => None,
     };
     obj.insert("parent".to_owned(), parent.unwrap_or(Value::Null));
-    obj.insert(
-        "links".to_owned(),
-        json!(load_case_links(state, loaded).await?),
-    );
+    // Without links to tasks the caller may not read (a `reference` link
+    // does not hide the case itself). The trust gate reads them all.
+    let links = load_case_links(state, loaded).await?;
+    let links = links.as_array().cloned().unwrap_or_default();
+    let links =
+        retain_readable_issues(&state.store, actor, loaded.company_id, "issueId", links).await?;
+    obj.insert("links".to_owned(), Value::Array(links));
     Ok(Value::Object(obj))
 }
 
@@ -475,20 +508,17 @@ fn opt_status(body: &Value) -> Result<Option<String>, ApiError> {
 
 async fn assert_project_belongs(
     state: &AppState,
+    actor: &Actor,
     company_id: Uuid,
     project_id: Uuid,
 ) -> Result<(), ApiError> {
-    let project = state
+    let scope =
+        read_scope(actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    if !state
         .store
-        .get_project(project_id)
-        .await
-        .map_err(|err| match err {
-            paperclip_db::StoreError::NotFound(_) => {
-                ApiError::validation("Project does not belong to company")
-            }
-            other => ApiError::from(other),
-        })?;
-    if project.company_id != company_id {
+        .project_readable(company_id, &scope, project_id)
+        .await?
+    {
         return Err(ApiError::validation("Project does not belong to company"));
     }
     Ok(())
@@ -496,14 +526,11 @@ async fn assert_project_belongs(
 
 async fn assert_parent_belongs(
     state: &AppState,
+    actor: &Actor,
     company_id: Uuid,
     parent_case_id: Uuid,
 ) -> Result<(), ApiError> {
-    let parent = state
-        .store
-        .get_case_by_ref(company_id, &parent_case_id.to_string())
-        .await?;
-    if parent.is_none() {
+    if !case_readable(state, actor, company_id, parent_case_id).await? {
         return Err(ApiError::validation(
             "Parent case does not belong to company",
         ));
@@ -550,10 +577,28 @@ async fn create_case(
         }
     };
     if let Some(project_id) = project_id {
-        assert_project_belongs(&state, company_id, project_id).await?;
+        assert_project_belongs(&state, &actor, company_id, project_id).await?;
     }
     if let Some(parent_id) = parent_case_id {
-        assert_parent_belongs(&state, company_id, parent_id).await?;
+        assert_parent_belongs(&state, &actor, company_id, parent_id).await?;
+    }
+    // A key names an existing case to update, which the caller must be
+    // able to read; the same answer as for any key already taken.
+    if let Some(key) = &key {
+        let taken = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM cases WHERE company_id = ? AND case_type = ? AND key = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(&case_type)
+        .bind(key)
+        .fetch_optional(state.store.pool())
+        .await
+        .map_err(|err| ApiError::from(paperclip_db::StoreError::Database(err)))?;
+        if let Some(id) = taken.and_then(|id| Uuid::parse_str(&id).ok())
+            && !case_readable(&state, &actor, company_id, id).await?
+        {
+            return Err(ApiError::conflict("Case key is already in use"));
+        }
     }
     // Agent case creation goes through the same trust gate as
     // patch/link writes (gap-fix LOW): low/unverified/denied
@@ -612,7 +657,7 @@ async fn create_case(
         company_id,
         case_id: new_case_id,
     };
-    let detail = case_detail(&state, &loaded, true).await?;
+    let detail = case_detail(&state, &actor, &loaded, true).await?;
     json_response(
         if created {
             StatusCode::CREATED
@@ -780,7 +825,13 @@ async fn list_cases(
     filters.insert("sort".to_owned(), json!(sort));
     let mut rows = state
         .store
-        .list_cases(company_id, &Value::Object(filters), limit, offset)
+        .list_cases(
+            company_id,
+            &read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?,
+            &Value::Object(filters),
+            limit,
+            offset,
+        )
         .await?;
     if active_only {
         // Bounded divergence: the pinned store filters one exact
@@ -821,7 +872,7 @@ async fn get_case(
     let include_bodies = parse_include_document_bodies(&params)?;
     json_response(
         StatusCode::OK,
-        case_detail(&state, &loaded, include_bodies).await?,
+        case_detail(&state, &actor, &loaded, include_bodies).await?,
     )
 }
 
@@ -949,13 +1000,13 @@ async fn patch_case_handler(
     let loaded = load_case(&state, &actor, &id).await?;
     assert_case_write_trusted(&state, &actor, &loaded).await?;
     if let Some(project_id) = project_id {
-        assert_project_belongs(&state, loaded.company_id, project_id).await?;
+        assert_project_belongs(&state, &actor, loaded.company_id, project_id).await?;
     }
     if let Some(parent_id) = parent_case_id {
         if parent_id == loaded.case_id {
             return Err(ApiError::validation("A case cannot be its own parent"));
         }
-        assert_parent_belongs(&state, loaded.company_id, parent_id).await?;
+        assert_parent_belongs(&state, &actor, loaded.company_id, parent_id).await?;
     }
     // Actor ride-along read by the pinned patch op for its event.
     let (actor_type, user_id, agent_id) = actor_values(&actor);
@@ -1013,7 +1064,7 @@ async fn patch_case_handler(
     let include_bodies = parse_include_document_bodies(&params)?;
     json_response(
         StatusCode::OK,
-        case_detail(&state, &reloaded, include_bodies).await?,
+        case_detail(&state, &actor, &reloaded, include_bodies).await?,
     )
 }
 
@@ -1051,7 +1102,9 @@ async fn create_case_link(
             }
             other => ApiError::from(other),
         })?;
-    if issue.company_id != loaded.company_id {
+    if issue.company_id != loaded.company_id
+        || !issue_readable(&state.store, &actor, &issue).await?
+    {
         return Err(ApiError::validation(
             "Issue does not belong to case company",
         ));
@@ -1114,10 +1167,19 @@ async fn list_cases_for_issue(
     .await?;
     // Bounded divergence: the pinned op returns full case rows;
     // upstream wraps each in {link id, role, createdAt, case}.
-    let rows = state
+    let mut rows = Vec::new();
+    for row in state
         .store
         .list_cases_for_issue(issue.company_id, issue.id)
-        .await?;
+        .await?
+    {
+        let id = row_str(&row, "id").and_then(|id| Uuid::parse_str(&id).ok());
+        if let Some(id) = id
+            && case_readable(&state, &actor, issue.company_id, id).await?
+        {
+            rows.push(row);
+        }
+    }
     json_response(StatusCode::OK, Value::Array(rows))
 }
 

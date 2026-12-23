@@ -809,7 +809,13 @@ fn cases_upsert_patch_events_and_links() {
         assert!(kinds.contains(&"updated"), "{kinds:?}");
         // Filters: type + status; unsupported label filter is loud.
         let filtered = store
-            .list_cases(company.id, &json!({ "status": "done" }), 10, 0)
+            .list_cases(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &json!({ "status": "done" }),
+                10,
+                0,
+            )
             .await
             .expect("filtered");
         assert_eq!(filtered.len(), 1);
@@ -817,12 +823,24 @@ fn cases_upsert_patch_events_and_links() {
         // `labelId`/`label`; an unknown label id yields an
         // empty list (upstream parity, not 422).
         let by_unknown_label = store
-            .list_cases(company.id, &json!({ "labelId": Uuid::now_v7() }), 10, 0)
+            .list_cases(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &json!({ "labelId": Uuid::now_v7() }),
+                10,
+                0,
+            )
             .await
             .expect("unknown label filter");
         assert!(by_unknown_label.is_empty());
         let err = store
-            .list_cases(company.id, &json!({ "labelId": "not-a-uuid" }), 10, 0)
+            .list_cases(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &json!({ "labelId": "not-a-uuid" }),
+                10,
+                0,
+            )
             .await
             .expect_err("non-uuid label filter");
         assert!(matches!(err, StoreError::InvalidData(_, _)), "{err:?}");

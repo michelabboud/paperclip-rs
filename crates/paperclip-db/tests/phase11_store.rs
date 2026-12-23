@@ -836,18 +836,31 @@ fn labels_crud_patch_set_and_filter() {
 
         // List filter: labelId, label alias, and precedence.
         let by_id = store
-            .list_cases(company.id, &json!({ "labelId": beta_id }), 10, 0)
+            .list_cases(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &json!({ "labelId": beta_id }),
+                10,
+                0,
+            )
             .await
             .expect("filter labelId");
         assert_eq!(by_id.len(), 1);
         let by_label = store
-            .list_cases(company.id, &json!({ "label": beta_id }), 10, 0)
+            .list_cases(
+                company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
+                &json!({ "label": beta_id }),
+                10,
+                0,
+            )
             .await
             .expect("filter label");
         assert_eq!(by_label.len(), 1);
         let precedence = store
             .list_cases(
                 company.id,
+                &paperclip_db::resource_visibility::ReadScope::System,
                 &json!({ "labelId": beta_id, "label": alpha_id }),
                 10,
                 0,
@@ -857,7 +870,13 @@ fn labels_crud_patch_set_and_filter() {
         assert_eq!(precedence.len(), 1);
         assert!(
             store
-                .list_cases(company.id, &json!({ "labelId": alpha_id }), 10, 0)
+                .list_cases(
+                    company.id,
+                    &paperclip_db::resource_visibility::ReadScope::System,
+                    &json!({ "labelId": alpha_id }),
+                    10,
+                    0
+                )
                 .await
                 .expect("filter alpha")
                 .is_empty()

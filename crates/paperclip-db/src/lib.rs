@@ -49554,6 +49554,7 @@ impl Store {
     pub async fn list_cases(
         &self,
         company_id: Uuid,
+        scope: &resource_visibility::ReadScope,
         filters: &Value,
         limit: i64,
         offset: i64,
@@ -49597,6 +49598,7 @@ impl Store {
         };
         let limit = if limit <= 0 { 100 } else { limit };
         let offset = offset.max(0);
+        let condition = resource_visibility::case_read_condition("cases", scope);
         let sql = format!(
             "SELECT id,company_id,project_id,case_number,identifier,case_type,key,title,summary,status,fields_json,parent_case_id,created_by_agent_id,created_by_user_id,completed_at,created_at,updated_at FROM cases WHERE company_id = ? \
              AND (? IS NULL OR case_type = ?) \
@@ -49608,12 +49610,13 @@ impl Store {
                   OR lower(identifier) LIKE ? ESCAPE '\\') \
              AND (? IS NULL OR EXISTS (SELECT 1 FROM case_labels cl \
                   WHERE cl.company_id = ? AND cl.case_id = cases.id AND cl.label_id = ?)) \
-             {order} LIMIT ? OFFSET ?"
+             AND {rule} {order} LIMIT ? OFFSET ?",
+            rule = condition.sql
         );
         // `order` is an internal match literal above (sort key
         // validated), never user input; AssertSqlSafe records
         // that audit at the call site.
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(company_id.to_string())
             .bind(case_type.clone())
             .bind(&case_type)
@@ -49629,11 +49632,11 @@ impl Store {
             .bind(&pattern)
             .bind(label_id.map(|u| u.to_string()))
             .bind(company_id.to_string())
-            .bind(label_id.map(|u| u.to_string()))
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await?;
+            .bind(label_id.map(|u| u.to_string()));
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.bind(limit).bind(offset).fetch_all(&self.pool).await?;
         rows.iter().map(case_from).collect()
     }
 

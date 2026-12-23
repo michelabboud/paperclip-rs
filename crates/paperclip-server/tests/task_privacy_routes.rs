@@ -968,3 +968,126 @@ async fn approvals_and_decisions_follow_the_tasks_they_concern() {
     let linked = w.ids(&format!("/api/issues/{open}/approvals"), OWNER).await;
     assert_eq!(linked.len(), 2);
 }
+
+#[tokio::test]
+async fn cases_and_routines_follow_what_they_were_made_from() {
+    let w = World::new().await;
+    w.store
+        .set_instance_experimental(&json!({ "enableCases": true }))
+        .await
+        .unwrap();
+    let secret = w.private_task().await;
+    let vault = w.private_project().await;
+    let cases = format!("/api/companies/{}/cases", w.company);
+    let create = async |key: &'static str, body: Value| -> Uuid {
+        let (status, body) = w.send("POST", &cases, key, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{key} {body}");
+        body["id"].as_str().unwrap().parse().unwrap()
+    };
+    let case = |title: &str| json!({ "caseType": "bug", "title": title, "key": title });
+    let plain = create(OWNER, case("Plain")).await;
+    let from_task = create(OWNER, case("From task")).await;
+    let mut body = case("From project");
+    body["projectId"] = json!(vault);
+    let from_project = create(ADMIN, body).await;
+    // Working on a task makes it a source; mentioning it does not.
+    for (id, role) in [(from_task, "work"), (plain, "reference")] {
+        let link = json!({ "issueId": secret, "role": role });
+        let path = format!("/api/cases/{id}/links");
+        let (status, body) = w.send("POST", &path, OWNER, Some(link.clone())).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        // Nobody links a task they cannot read.
+        let (status, _) = w.send("POST", &path, STRANGER, Some(link)).await;
+        assert!(status.is_client_error(), "{status}");
+    }
+    let nowhere = Uuid::now_v7();
+    for (key, readable) in [
+        (ADMIN, vec![plain, from_task, from_project]),
+        (OWNER, vec![plain, from_task]),
+        (STRANGER, vec![plain]),
+    ] {
+        let mut listed = w.ids(&cases, key).await;
+        listed.sort();
+        let expected: Vec<String> = readable.iter().map(Uuid::to_string).collect();
+        assert_eq!(listed, expected, "{key}");
+        let (_, activity) = w
+            .send(
+                "GET",
+                &format!("/api/companies/{}/activity", w.company),
+                key,
+                None,
+            )
+            .await;
+        for id in [plain, from_task, from_project] {
+            for (method, tail, body) in [
+                ("GET", "", None),
+                ("GET", "/events", None),
+                ("PATCH", "", Some(json!({ "title": "Changed" }))),
+            ] {
+                let path = format!("/api/cases/{id}{tail}");
+                if readable.contains(&id) {
+                    if method == "GET" {
+                        let (status, body) = w.send(method, &path, key, None).await;
+                        assert_eq!(status, StatusCode::OK, "{key} {path} {body}");
+                    }
+                    continue;
+                }
+                assert!(!activity.to_string().contains(&id.to_string()), "{key}");
+                let hidden = w.send(method, &path, key, body.clone()).await;
+                let missing = format!("/api/cases/{nowhere}{tail}");
+                assert_eq!(hidden, w.send(method, &missing, key, body).await);
+                assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{key} {method} {tail}");
+            }
+        }
+    }
+    let (_, shown) = w
+        .send("GET", &format!("/api/cases/{plain}"), STRANGER, None)
+        .await;
+    assert_eq!(shown["links"], json!([]), "{shown}");
+    // Its key does not reach a hidden case either.
+    let (status, body) = w
+        .send("POST", &cases, STRANGER, Some(case("From task")))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let routine = json!({ "title": "Weekly", "projectId": vault });
+    let (status, _) = w
+        .send("POST", &routines, STRANGER, Some(routine.clone()))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, made) = w.send("POST", &routines, ADMIN, Some(routine)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["projectId"], json!(vault));
+    let id = made["id"].as_str().unwrap();
+    sqlx::query(
+        "INSERT INTO routine_runs (id, company_id, routine_id, source, triggered_at, \
+         linked_issue_id, created_at, updated_at) VALUES ('run', ?, ?, 'manual', ?, ?, ?, ?)",
+    )
+    .bind(w.company.to_string())
+    .bind(id)
+    .bind(STAMP)
+    .bind(secret.to_string())
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(w.store.pool())
+    .await
+    .unwrap();
+    for (key, project, task) in [
+        (ADMIN, true, true),
+        (OWNER, false, true),
+        (STRANGER, false, false),
+    ] {
+        for path in [routines.clone(), format!("/api/routines/{id}")] {
+            let (status, body) = w.send("GET", &path, key, None).await;
+            assert_eq!(status, StatusCode::OK, "{key} {body}");
+            assert!(body.to_string().contains("Weekly"), "{key} {body}");
+            let named = body.to_string().contains(&vault.to_string());
+            assert_eq!(named, project, "{key} {path} {body}");
+        }
+        let runs = format!("/api/routines/{id}/runs");
+        let (_, runs) = w.send("GET", &runs, key, None).await;
+        let linked = runs[0]["linkedIssueId"] == json!(secret);
+        assert_eq!(linked, task, "{key} {runs}");
+    }
+}

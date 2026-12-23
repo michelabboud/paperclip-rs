@@ -105,6 +105,9 @@ does not grant its project.
   linked to or names. A decision is read by whoever may read the task it
   came from and every task it would change; TS checks that only when the
   decision is made.
+- D79 A case is read as in TS: by whoever may read every task and project
+  recorded as its source. A routine stays visible to the company, as in
+  TS, but names its project, parent and linked tasks only to their readers.
 - D78 Costs by project put spending on projects the reader may not see on
   the line without a project, so totals hold. TS names every project.
 - D76 No reader is exempt from the read rule. An administrator goes through
