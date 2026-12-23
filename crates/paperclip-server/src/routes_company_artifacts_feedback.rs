@@ -2252,9 +2252,8 @@ mod tests {
             assert!(!contains(&body, &format!("document:{open_doc}")), "{body}");
         }
 
-        // Granting the project to the agent opens the open
-        // issue for it; the private-visibility issue stays
-        // hidden from agents (not the assignee).
+        // Membership of the private project opens every task in it,
+        // private ones included (TS `projectMember`).
         state
             .store
             .insert_project_access_member(cid, project, "agent", &agent.to_string())
@@ -2268,7 +2267,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(!contains(&body, &expected), "{body}");
+        assert!(contains(&body, &expected), "{body}");
         assert!(contains(&body, &format!("document:{open_doc}")), "{body}");
 
         // Owner (project grant + assignee) and unassigned agent
