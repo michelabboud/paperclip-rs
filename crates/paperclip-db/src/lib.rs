@@ -14559,27 +14559,33 @@ impl Store {
     /// Whether a run may still work on its task: its agent, and the
     /// person it speaks for, may both read it (D82). A person who was
     /// asked for and has since lost the task stops the run; it does not
-    /// go on in someone else's name.
+    /// go on in someone else's name. A task that is open to everyone has
+    /// nothing to lose: whoever commented on it is answered, member of
+    /// the company or not.
     async fn run_may_read_on(
         conn: &mut sqlx::AnyConnection,
         run: &HeartbeatRun,
         issue_id: Uuid,
     ) -> StoreResult<bool> {
-        let scope = resource_visibility::ReadScope::Agent {
+        // Nobody in particular reads exactly what is open to everyone.
+        let anyone = resource_visibility::ReadScope::User(String::new());
+        let run_scope = resource_visibility::ReadScope::Agent {
             agent_id: run.agent_id,
             on_behalf_of: run
                 .responsible_user_id
                 .clone()
                 .filter(|person| identity_stampable(person)),
         };
-        let readable = resource_visibility::readable_issue_ids_on(
-            conn,
-            run.company_id,
-            &scope,
-            &BTreeSet::from([issue_id]),
-        )
-        .await?;
-        Ok(!readable.is_empty())
+        let issue = BTreeSet::from([issue_id]);
+        for scope in [anyone, run_scope] {
+            let readable =
+                resource_visibility::readable_issue_ids_on(conn, run.company_id, &scope, &issue)
+                    .await?;
+            if !readable.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Predecessor person for the retry arm (D33): the active

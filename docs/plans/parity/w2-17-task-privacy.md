@@ -122,7 +122,9 @@ does not grant its project.
   task's readers. An import matches existing projects by name only among
   those the importer may read.
 - D82 A run works on its task only while its agent, and the person it
-  speaks for, may both read it. That is checked when the run is claimed
+  speaks for, may both read it. A task open to everyone passes, also for
+  someone who is not a member (a comment there still gets its answer; the
+  run's own requests are refused as before). That is checked when the run is claimed
   and again just before its prompt is built; a run that fails is
   cancelled (`issue_access_lost`) and the task's locks are released. A
   run already working finishes; its requests are checked one by one. The

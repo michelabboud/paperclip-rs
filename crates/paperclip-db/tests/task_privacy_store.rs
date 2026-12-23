@@ -731,6 +731,17 @@ fn a_personal_chat_is_closed_to_administrators_and_other_people() {
 }
 
 impl World {
+    /// An active member who also has a user record, as a run's person must.
+    async fn person(&self, id: &str) {
+        self.run(
+            "INSERT INTO \"user\" (id, name, email, created_at, updated_at) \
+             VALUES (?1, ?1, ?1 || '@example.test', ?2, ?2)",
+            &[id, AT],
+        )
+        .await;
+        self.member(id, "active").await;
+    }
+
     /// A task for the agent, with these columns set.
     async fn assigned(&self, set: &'static str, binds: &[&str]) -> Uuid {
         let id = self.issue(None, None).await;
@@ -780,7 +791,7 @@ fn a_run_speaks_only_for_someone_who_may_read_its_task() {
     sqlx::test_block_on(async {
         let w = World::new().await;
         for person in ["ann", "bob"] {
-            w.member(person, "active").await;
+            w.person(person).await;
         }
         const PRIVATE: &str = "UPDATE issues SET visibility = 'private', \
              privacy_root_issue_id = id, responsible_user_id = ? WHERE id = ?";
@@ -813,7 +824,7 @@ fn a_run_stops_when_its_person_has_lost_the_task() {
     sqlx::test_block_on(async {
         let w = World::new().await;
         for person in ["ann", "bob"] {
-            w.member(person, "active").await;
+            w.person(person).await;
         }
         const TO_BOB: &str = "UPDATE issues SET visibility = 'private', \
              privacy_root_issue_id = id, responsible_user_id = 'bob' WHERE id = ?";
