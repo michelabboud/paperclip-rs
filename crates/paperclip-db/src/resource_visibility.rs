@@ -279,7 +279,8 @@ pub(crate) fn decision_read_condition(alias: &'static str, scope: &ReadScope) ->
 
 /// Who may read a case (TS `caseReadSqlCondition`): whoever may read
 /// every task and project its content was taken from. Sources stay
-/// after the task or project is gone, and then hide it.
+/// after the task or project is gone, and then hide it. The project it
+/// is in counts as well: moves were not always recorded as a source.
 pub(crate) fn case_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     if *scope == ReadScope::System {
         return ReadCondition {
@@ -289,16 +290,19 @@ pub(crate) fn case_read_condition(alias: &'static str, scope: &ReadScope) -> Rea
     }
     let issue = issue_read_condition("i", scope);
     let project = project_read_condition("j", scope);
-    let mut binds = issue.binds;
+    let mut binds = project.binds.clone();
+    binds.extend(issue.binds);
     binds.extend(project.binds);
     ReadCondition {
         sql: format!(
-            "NOT EXISTS (SELECT 1 FROM case_access_sources s WHERE s.case_id = {alias}.id \
+            "(({alias}.project_id IS NULL OR EXISTS (SELECT 1 FROM projects j \
+               WHERE j.id = {alias}.project_id AND j.company_id = {alias}.company_id AND {})) \
+             AND NOT EXISTS (SELECT 1 FROM case_access_sources s WHERE s.case_id = {alias}.id \
              AND NOT ((s.source_kind = 'issue' AND EXISTS (SELECT 1 FROM issues i \
                  WHERE i.id = s.source_id AND i.company_id = {alias}.company_id AND {})) \
                OR (s.source_kind = 'project' AND EXISTS (SELECT 1 FROM projects j \
-                 WHERE j.id = s.source_id AND j.company_id = {alias}.company_id AND {}))))",
-            issue.sql, project.sql
+                 WHERE j.id = s.source_id AND j.company_id = {alias}.company_id AND {})))))",
+            project.sql, issue.sql, project.sql
         ),
         binds,
     }

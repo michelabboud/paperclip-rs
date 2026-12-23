@@ -49814,6 +49814,21 @@ impl Store {
         .bind(company_id.to_string())
         .execute(&mut *tx)
         .await?;
+        // The project stays a source of the case after it moves on.
+        if let Some(project_id) = project_id {
+            sqlx::query(
+                "INSERT INTO case_access_sources (id, company_id, case_id, source_kind, \
+                 source_id, created_at) VALUES (?, ?, ?, 'project', ?, ?) \
+                 ON CONFLICT (case_id, source_kind, source_id) DO NOTHING",
+            )
+            .bind(new_id().to_string())
+            .bind(company_id.to_string())
+            .bind(case_id.to_string())
+            .bind(project_id.to_string())
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
         // Event kinds (contract S3.3): status_changed when the
         // status actually changes, fields_changed when fields are
         // in the set, else updated. Actor keys ride along in

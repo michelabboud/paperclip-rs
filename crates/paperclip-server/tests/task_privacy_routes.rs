@@ -990,6 +990,14 @@ async fn cases_and_routines_follow_what_they_were_made_from() {
     let mut body = case("From project");
     body["projectId"] = json!(vault);
     let from_project = create(ADMIN, body).await;
+    // A case that passes through the project keeps it as a source.
+    let moved = create(ADMIN, case("Moved")).await;
+    for project in [json!(vault), Value::Null] {
+        let path = format!("/api/cases/{moved}");
+        let body = Some(json!({ "projectId": project }));
+        let (status, body) = w.send("PATCH", &path, ADMIN, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
     // Working on a task makes it a source; mentioning it does not.
     for (id, role) in [(from_task, "work"), (plain, "reference")] {
         let link = json!({ "issueId": secret, "role": role });
@@ -1002,7 +1010,7 @@ async fn cases_and_routines_follow_what_they_were_made_from() {
     }
     let nowhere = Uuid::now_v7();
     for (key, readable) in [
-        (ADMIN, vec![plain, from_task, from_project]),
+        (ADMIN, vec![plain, from_task, from_project, moved]),
         (OWNER, vec![plain, from_task]),
         (STRANGER, vec![plain]),
     ] {
@@ -1018,7 +1026,7 @@ async fn cases_and_routines_follow_what_they_were_made_from() {
                 None,
             )
             .await;
-        for id in [plain, from_task, from_project] {
+        for id in [plain, from_task, from_project, moved] {
             for (method, tail, body) in [
                 ("GET", "", None),
                 ("GET", "/events", None),
