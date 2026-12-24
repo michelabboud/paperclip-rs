@@ -8098,7 +8098,8 @@ async fn a_task_joins_the_working_copy_of_another() {
     let prepared = std::fs::read_to_string(&told_in).unwrap();
     assert_eq!(prepared, "Host\nGuest\nHost\nGuest\n");
     // By agents whose work is trusted.
-    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review",
+        "trustBoundary": { "mode": "low_trust_review", "companyId": w.company, "rootIssueId": guest } } });
     let trust = "UPDATE agents SET permissions = ? WHERE id = ?";
     w.exec(trust, &[&low.to_string(), &agent]).await;
     let said = work(guest).await.unwrap_err();
@@ -9304,7 +9305,8 @@ async fn a_task_gets_further_repositories() {
     assert_eq!(told["repository"]["state"], "pending", "{told}");
 
     // Not for work that is not trusted, but what is there stays.
-    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review",
+        "trustBoundary": { "mode": "low_trust_review", "companyId": w.company, "rootIssueId": task } } });
     let trust = "UPDATE agents SET permissions = ? WHERE id = ?";
     w.exec(trust, &[&low.to_string(), &agent]).await;
     let sent = body(of("https://github.com/acme/third"), None, "last");
