@@ -893,57 +893,28 @@ async fn read_mine_facts(
     }
 
     let mut receipt_at: BTreeMap<Uuid, String> = BTreeMap::new();
-    let mut receipt_cursor: Option<String> = None;
-    loop {
-        let mut sql = "SELECT id, details, created_at FROM activity_log \
-                       WHERE company_id = ?"
-            .to_owned();
-        if receipt_cursor.is_some() {
-            sql.push_str(" AND id > ?");
+    let rows = sqlx::query(
+        "SELECT json_extract(details, '$.receipt.issueId') AS target, created_at \
+         FROM activity_log WHERE company_id = ? \
+           AND json_extract(details, '$.handledForUserId') = ? \
+           AND json_extract(details, '$.receipt.outcome') = 'withdrawn'",
+    )
+    .bind(&cid_text)
+    .bind(uid.to_owned())
+    .fetch_all(store.pool())
+    .await?;
+    for row in &rows {
+        let target = opt_text(row, "target")?;
+        let Some(target) = target.and_then(|text| Uuid::parse_str(&text).ok()) else {
+            continue;
+        };
+        if !permitted.contains(&target) {
+            continue;
         }
-        sql.push_str(" ORDER BY id ASC LIMIT 500");
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&cid_text);
-        if let Some(cursor) = &receipt_cursor {
-            query = query.bind(cursor);
-        }
-        let rows = query.fetch_all(store.pool()).await?;
-        if rows.is_empty() {
-            break;
-        }
-        let mut last_id: Option<String> = None;
-        for row in &rows {
-            last_id = opt_text(row, "id")?;
-            let Some(details) = activity_details(&opt_text(row, "details")?) else {
-                continue;
-            };
-            if details.get("handledForUserId").and_then(Value::as_str) != Some(uid) {
-                continue;
-            }
-            let Some(receipt) = details.get("receipt") else {
-                continue;
-            };
-            if receipt.get("outcome").and_then(Value::as_str) != Some("withdrawn") {
-                continue;
-            }
-            let Some(target) = receipt
-                .get("issueId")
-                .and_then(Value::as_str)
-                .and_then(|text| Uuid::parse_str(text).ok())
-            else {
-                continue;
-            };
-            if !permitted.contains(&target) {
-                continue;
-            }
-            let at = req_text(row, "created_at")?;
-            let entry = receipt_at.entry(target).or_insert_with(|| at.clone());
-            if at > *entry {
-                *entry = at;
-            }
-        }
-        receipt_cursor = last_id;
-        if rows.len() < 500 || receipt_cursor.is_none() {
-            break;
+        let at = req_text(row, "created_at")?;
+        let entry = receipt_at.entry(target).or_insert_with(|| at.clone());
+        if at > *entry {
+            *entry = at;
         }
     }
 

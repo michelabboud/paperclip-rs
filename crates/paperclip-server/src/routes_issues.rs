@@ -675,7 +675,7 @@ async fn create_issue_inner(
 
 /// What of a task is different, for the feed: from what to what, and only
 /// the names of the texts.
-fn issue_change(before: &Issue, after: &Issue) -> Value {
+pub(crate) fn issue_change(before: &Issue, after: &Issue) -> Value {
     let values = |issue: &Issue| {
         json!({
             "status": issue.status,
@@ -705,6 +705,18 @@ fn issue_change(before: &Issue, after: &Issue) -> Value {
     details["_previous"] = previous;
     details["changedTexts"] = json!(texts);
     details
+}
+
+/// File that somebody took a task or gave it back.
+async fn note_status(state: &AppState, actor: &Actor, action: &str, before: &Issue, now: &Issue) {
+    let details = json!({
+        "identifier": now.identifier,
+        "agentId": now.assignee_agent_id,
+        "status": now.status,
+        "_previous": { "status": before.status },
+    });
+    let entity = ("issue", now.id);
+    note_change(state, actor, now.company_id, action, entity, &details).await;
 }
 
 async fn create_issue(
@@ -851,38 +863,60 @@ async fn patch_issue(
             .await
             .map_err(ApiError::from)?;
     }
-    if status == Some(IssueStatus::Cancelled) {
-        // The outgoing assignee can still be running after releasing checkout.
-        if let Some(run_id) = state
-            .store
-            .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id)
-            .await?
-        {
-            crate::services::heartbeat::signal_cancel(&run_id);
+    let rest = async {
+        if status == Some(IssueStatus::Cancelled) {
+            // The outgoing assignee can still be running after releasing checkout.
+            if let Some(run_id) = state
+                .store
+                .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id)
+                .await?
+            {
+                crate::services::heartbeat::signal_cancel(&run_id);
+            }
+        } else if let Some(new_status) = status {
+            let stamp = if new_status.is_terminal() {
+                Some(now())
+            } else {
+                None
+            };
+            state
+                .store
+                .set_issue_status(id, new_status, stamp)
+                .await
+                .map_err(ApiError::from)?;
         }
-    } else if let Some(new_status) = status {
-        let stamp = if new_status.is_terminal() {
-            Some(now())
-        } else {
-            None
-        };
-        state
-            .store
-            .set_issue_status(id, new_status, stamp)
-            .await
-            .map_err(ApiError::from)?;
+        if body.execution_policy.is_some() {
+            let clear = Value::Null;
+            let policy: &Value = match &body.execution_policy {
+                Some(Some(value)) => value,
+                _ => &clear,
+            };
+            state
+                .store
+                .set_issue_execution_policy(issue.company_id, id, policy)
+                .await
+                .map_err(ApiError::from)?;
+        }
+        Ok::<(), ApiError>(())
     }
-    if body.execution_policy.is_some() {
-        let clear = Value::Null;
-        let policy: &Value = match &body.execution_policy {
-            Some(Some(value)) => value,
-            _ => &clear,
-        };
-        state
-            .store
-            .set_issue_execution_policy(issue.company_id, id, policy)
-            .await
-            .map_err(ApiError::from)?;
+    .await;
+    // What was saved is filed also when a later part of it fails.
+    if let Err(err) = rest {
+        if has_other_fields && let Ok(updated) = state.store.get_issue(id).await {
+            let details = issue_change(&issue, &updated);
+            let entity = ("issue", id);
+            let company_id = issue.company_id;
+            note_change(
+                &state,
+                &actor,
+                company_id,
+                "issue.updated",
+                entity,
+                &details,
+            )
+            .await;
+        }
+        return Err(err);
     }
     let updated = state.store.get_issue(id).await.map_err(ApiError::from)?;
     if updated.visibility != issue.visibility {
@@ -1122,6 +1156,7 @@ async fn checkout_issue(
                 return Err(ApiError::from(err));
             }
         }
+        note_status(&state, &actor, "issue.checked_out", &issue, &checked_out).await;
         return issue_response(&state, &actor, StatusCode::CREATED, &checked_out).await;
     }
     let run_id = match &body.run_id {
@@ -1134,6 +1169,7 @@ async fn checkout_issue(
     let checkout = state.store.checkout_issue(id, agent_id, run_id).await;
     let checked_out =
         ApiError::with_tree_access(&state, &actor, issue.company_id, checkout).await?;
+    note_status(&state, &actor, "issue.checked_out", &issue, &checked_out).await;
     issue_response(&state, &actor, StatusCode::CREATED, &checked_out).await
 }
 
@@ -1163,6 +1199,7 @@ async fn release_issue(
         .await
         .map_err(ApiError::from)?;
     let updated = state.store.get_issue(id).await.map_err(ApiError::from)?;
+    note_status(&state, &actor, "issue.released", &issue, &updated).await;
     issue_response(&state, &actor, StatusCode::OK, &updated).await
 }
 
@@ -1582,6 +1619,8 @@ async fn force_release_issue(
         .get_issue(issue.id)
         .await
         .map_err(ApiError::from)?;
+    let action = "issue.admin_force_release";
+    note_status(&state, &actor, action, &issue, &updated).await;
     issue_response(&state, &actor, StatusCode::OK, &updated).await
 }
 
@@ -2805,6 +2844,17 @@ async fn list_activity(
         .list_activity(cid, &scope, limit)
         .await
         .map_err(ApiError::from)?;
+    let kept = keep_visible_skills(&state, &actor, cid, rows).await?;
+    Ok(json_response(StatusCode::OK, Value::Array(kept)))
+}
+
+/// Leave out feed entries about skills the caller may not see.
+pub(crate) async fn keep_visible_skills(
+    state: &AppState,
+    actor: &Actor,
+    cid: Uuid,
+    rows: Vec<Value>,
+) -> Result<Vec<Value>, ApiError> {
     // Visibility post-filter (Phase 35 E35-9; upstream
     // `activityCondition`, `skill-access.ts:58-71`): the
     // HTTP handler always has an actor, so upstream's
@@ -2829,7 +2879,7 @@ async fn list_activity(
                         visibility = Some(
                             crate::services::skill_access::skill_visibility(
                                 &state.store,
-                                Some(&actor),
+                                Some(actor),
                                 cid,
                             )
                             .await
@@ -2860,7 +2910,7 @@ async fn list_activity(
                         source_ids = Some(
                             crate::services::skill_access::visible_source_ids(
                                 &state.store,
-                                Some(&actor),
+                                Some(actor),
                                 cid,
                             )
                             .await
@@ -2880,7 +2930,26 @@ async fn list_activity(
             kept.push(row);
         }
     }
-    Ok(json_response(StatusCode::OK, Value::Array(kept)))
+    Ok(kept)
+}
+
+/// Leave out of feed entries the parent and project of a task where the
+/// caller may not read those, as the task's own answer does (D75).
+pub(crate) async fn redact_entry_places(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    rows: &mut [Value],
+) -> Result<(), ApiError> {
+    let mut details: Vec<Value> = rows
+        .iter_mut()
+        .map(|row| row.get_mut("details").map(Value::take).unwrap_or_default())
+        .collect();
+    let redacted = redact_issue_references(&state.store, actor, company_id, &mut details).await;
+    for (row, details) in rows.iter_mut().zip(details) {
+        row["details"] = details;
+    }
+    redacted
 }
 
 async fn create_activity(
@@ -4058,6 +4127,7 @@ pub(crate) async fn read_issue_recent_activity(
         Default::default(),
     )
     .await?;
+    redact_entry_places(state, actor, issue.company_id, &mut rows).await?;
     p13_with_actor_names(state, issue, rows).await
 }
 

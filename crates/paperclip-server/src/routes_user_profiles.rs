@@ -365,13 +365,14 @@ async fn get_user_profile(
         .store
         .list_user_profile_costs(company_id, &user_id)
         .await?;
+    let scope = crate::services::authorization::require_read_scope(&actor)?;
     let activity_times = state
         .store
-        .list_user_profile_activity_times(company_id, &user_id)
+        .list_user_profile_activity_times(company_id, &user_id, &scope)
         .await?;
     let recent_activity = state
         .store
-        .list_user_profile_recent_activity(company_id, &user_id, 12)
+        .list_user_profile_recent_activity(company_id, &user_id, &scope, 12)
         .await?;
 
     // One readability pass over every task-linked id.
@@ -460,11 +461,20 @@ async fn get_user_profile(
                 "action": activity.action,
                 "entityType": activity.entity_type,
                 "entityId": activity.entity_id,
-                "details": activity.details,
+                // Changes to a tree name other tasks in it.
+                "details": activity
+                    .details
+                    .as_ref()
+                    .filter(|_| !activity.action.starts_with("issue.tree_")),
                 "createdAt": activity.created_at,
             })
         })
         .collect();
+    let mut recent_activity =
+        crate::routes_issues::keep_visible_skills(&state, &actor, company_id, recent_activity)
+            .await?;
+    crate::routes_issues::redact_entry_places(&state, &actor, company_id, &mut recent_activity)
+        .await?;
 
     json_response(
         StatusCode::OK,

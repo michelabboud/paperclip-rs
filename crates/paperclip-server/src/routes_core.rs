@@ -1258,6 +1258,8 @@ async fn create_agent(
             &resolved_refs,
         )
         .await?;
+    let entity = ("agent", agent.id);
+    note_change(&state, &actor, cid, "agent.created", entity, &json!({})).await;
     created(to_json(&agent)?)
 }
 
@@ -1405,6 +1407,17 @@ async fn patch_agent(
         (None, None) => state.store.update_agent(id, upd).await?,
         _ => unreachable!("adapterConfig presence resolves both binding sets"),
     };
+    let details = changed_keys(&body);
+    let entity = ("agent", id);
+    note_change(
+        &state,
+        &actor,
+        agent.company_id,
+        "agent.updated",
+        entity,
+        &details,
+    )
+    .await;
     ok(to_json(&updated)?)
 }
 
@@ -1448,6 +1461,17 @@ async fn patch_agent_budget(
             monthly_cents > 0,
         )
         .await?;
+    let details = json!({ "changedKeys": ["budgetMonthlyCents"] });
+    let entity = ("agent", id);
+    note_change(
+        &state,
+        &actor,
+        agent.company_id,
+        "agent.updated",
+        entity,
+        &details,
+    )
+    .await;
     ok(to_json(&updated)?)
 }
 
@@ -1460,6 +1484,16 @@ async fn delete_agent(
     let agent = fetch_agent(&state.store, id).await?;
     require_company_board(&actor, agent.company_id)?;
     let terminated = state.store.terminate_agent(id).await?;
+    let entity = ("agent", id);
+    note_change(
+        &state,
+        &actor,
+        agent.company_id,
+        "agent.terminated",
+        entity,
+        &json!({}),
+    )
+    .await;
     ok(to_json(&terminated)?)
 }
 
@@ -1469,6 +1503,7 @@ async fn transition_agent(
     raw_id: &str,
     allowed_from: &[AgentStatus],
     target: AgentStatus,
+    action: &str,
 ) -> JsonResult {
     let id = path_uuid(raw_id)?;
     let agent = fetch_agent(&state.store, id).await?;
@@ -1489,6 +1524,9 @@ async fn transition_agent(
             },
         )
         .await?;
+    let details = json!({ "_previous": { "status": agent.status } });
+    let entity = ("agent", id);
+    note_change(state, actor, agent.company_id, action, entity, &details).await;
     ok(to_json(&updated)?)
 }
 
@@ -1505,7 +1543,15 @@ async fn agent_pause(
     if agent.status == AgentStatus::Terminated {
         return Err(ApiError::conflict("agent is terminated"));
     }
-    transition_agent(&state, &actor, &id, &[], AgentStatus::Paused).await
+    transition_agent(
+        &state,
+        &actor,
+        &id,
+        &[],
+        AgentStatus::Paused,
+        "agent.paused",
+    )
+    .await
 }
 
 async fn agent_resume(
@@ -1519,6 +1565,7 @@ async fn agent_resume(
         &id,
         &[AgentStatus::Paused, AgentStatus::Error],
         AgentStatus::Idle,
+        "agent.resumed",
     )
     .await
 }
@@ -1534,6 +1581,7 @@ async fn agent_clear_error(
         &id,
         &[AgentStatus::Paused, AgentStatus::Error],
         AgentStatus::Idle,
+        "agent.error_cleared",
     )
     .await
 }
@@ -1549,6 +1597,7 @@ async fn agent_approve(
         &id,
         &[AgentStatus::PendingApproval],
         AgentStatus::Idle,
+        "agent.approved",
     )
     .await
 }
@@ -1562,6 +1611,16 @@ async fn agent_terminate(
     let agent = fetch_agent(&state.store, id).await?;
     require_company_board(&actor, agent.company_id)?;
     let terminated = state.store.terminate_agent(id).await?;
+    let entity = ("agent", id);
+    note_change(
+        &state,
+        &actor,
+        agent.company_id,
+        "agent.terminated",
+        entity,
+        &json!({}),
+    )
+    .await;
     ok(to_json(&terminated)?)
 }
 
@@ -2200,6 +2259,9 @@ async fn create_approval(
             &payload,
         )
         .await?;
+    let details = json!({ "type": approval.approval_type });
+    let entity = ("approval", approval.id);
+    note_change(&state, &actor, cid, "approval.created", entity, &details).await;
     created(to_json(&approval)?)
 }
 
@@ -2259,6 +2321,13 @@ async fn decide(
         }
         Err(err) => return Err(ApiError::from(err)),
     };
+    let action = match decided.status {
+        ApprovalStatus::Pending => "approval.resubmitted".to_owned(),
+        status => format!("approval.{status}"),
+    };
+    let details = json!({ "type": decided.approval_type });
+    let entity = ("approval", decided.id);
+    note_change(state, actor, decided.company_id, &action, entity, &details).await;
     // Hire gate hook (upstream routes hire approvals into the agent
     // lifecycle): approve activates the pending agent, reject terminates
     // it. The decision itself is already durable; a hook failure is

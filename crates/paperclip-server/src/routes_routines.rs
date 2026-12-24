@@ -2581,6 +2581,21 @@ mod tests {
             .await
             .expect("history");
         assert_eq!(history[0]["changeSummary"], "Finished testing webhook");
+        let filed: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM activity_log WHERE action LIKE 'routine.trigger_%' \
+             AND action <> 'routine.trigger_created' ORDER BY created_at, id",
+        )
+        .fetch_all(fx.store.pool())
+        .await
+        .expect("filed");
+        assert_eq!(
+            filed,
+            [
+                "routine.trigger_setup_finished",
+                "routine.trigger_test_started",
+                "routine.trigger_setup_finished",
+            ]
+        );
     }
 
     #[tokio::test]

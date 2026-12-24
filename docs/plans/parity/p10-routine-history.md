@@ -146,18 +146,21 @@ changes only status and folder.
 - E29 A delivery that fails its check is noted on the trigger only. TS also
   files each in the activity feed, which lets anyone who knows the address
   fill it.
-- E30 Making, changing and deleting tasks, comments, goals and projects is
-  filed in the activity feed, as in TS; until now this port filed none of
+- E30 Making, changing and deleting tasks, comments, goals, projects and
+  agents, taking and giving back a task, and approvals and what becomes of
+  them is filed in the activity feed, as in TS; until now this port filed none of
   it, and a routine that waits for activity saw nothing. Different from TS,
   titles and texts are only said to have changed. An entry that cannot be
-  written is logged, and the change stands.
+  written is logged, and the change stands. Whatever shows entries asks
+  first who may read them, also a person's page and the timeline.
 - E31 What an agent files from a run carries that run, so that a routine is
   not woken by its own work. An agent that calls with a plain key names no
   run, and counts as news.
 - E32 That another routine found nothing to do is not news. In TS it is, and
   two routines that wait can keep each other going.
 - E33 A schedule without a next time is turned off also while its routine is
-  paused, and one of more than 200 characters is refused.
+  paused, and one of more than 200 characters is refused. One saved before
+  that is turned off when it comes due.
 - E34 Older zone names that the system leaves out are read from the copy
   built in. `Etc/Unknown` and `Factory` are no places, and refused.
 - E35 Notes of test deliveries are kept as long as their trigger, as in TS.

@@ -32118,7 +32118,7 @@ impl Store {
         let activity = sqlx::query(
             "SELECT id, action, created_at, details FROM activity_log \
              WHERE company_id = ? AND entity_type = 'issue' AND entity_id = ? \
-               AND created_at >= ? \
+               AND created_at >= ? AND action = 'issue.tree_hold_wakeup_deferred' \
              ORDER BY created_at DESC, id DESC LIMIT 200",
         )
         .bind(company_id.to_string())
@@ -32668,7 +32668,24 @@ impl Store {
                 comments.push(comment_value_from(&row)?);
             }
         }
-        let activity = self.list_issue_activity(company_id, issue_id, 200).await?;
+        // Only what tells how a comment came in: other entries would
+        // push those out of the limit.
+        let rows = sqlx::query(
+            "SELECT id, actor_type, actor_id, action, entity_type, entity_id, \
+                    agent_id, run_id, details, created_at \
+             FROM activity_log \
+             WHERE company_id = ? AND entity_type = 'issue' AND entity_id = ? \
+               AND action IN ('issue.queued_comment_steered', 'issue.comment_added') \
+             ORDER BY created_at DESC, id DESC LIMIT 200",
+        )
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let activity: Vec<Value> = rows
+            .iter()
+            .map(activity_value_with_details)
+            .collect::<StoreResult<_>>()?;
         Ok(serde_json::json!({
             "comments": comments,
             "activity": activity,
@@ -43049,6 +43066,7 @@ impl Store {
         issue_ids: &[Uuid],
         from: OffsetDateTime,
         to: OffsetDateTime,
+        scope: &resource_visibility::ReadScope,
     ) -> StoreResult<TimelineDetails> {
         let details = TimelineDetails {
             runs_by_context: Vec::new(),
@@ -43091,7 +43109,9 @@ impl Store {
                 details.runs_by_context.push(timeline_run_from(&row)?);
             }
 
-            // Runs joined through issue activity rows.
+            // Runs joined through issue activity rows. One that came by
+            // from another task shows only to that task's readers.
+            let shown = resource_visibility::run_read_condition("r", scope);
             let sql = format!(
                 "SELECT r.id,r.agent_id,r.issue_id,r.context_snapshot,r.status,r.started_at,r.finished_at,r.created_at,r.retry_of_run_id,r.invocation_source,r.usage_json,a.entity_id AS activity_issue_id \
                  FROM activity_log a \
@@ -43099,7 +43119,8 @@ impl Store {
                  WHERE a.company_id = ? AND r.company_id = ? AND a.entity_type = 'issue' \
                    AND a.entity_id IN ({placeholders}) \
                    AND COALESCE(r.started_at, r.created_at) <= ? \
-                   AND COALESCE(r.finished_at, r.started_at, r.created_at) >= ?"
+                   AND COALESCE(r.finished_at, r.started_at, r.created_at) >= ? AND {}",
+                shown.sql
             );
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(&company_text)
@@ -43107,11 +43128,11 @@ impl Store {
             for id in chunk {
                 query = query.bind(id.to_string());
             }
-            let rows = query
-                .bind(&to_text)
-                .bind(&from_text)
-                .fetch_all(&self.pool)
-                .await?;
+            query = query.bind(&to_text).bind(&from_text);
+            for value in shown.binds {
+                query = query.bind(value);
+            }
+            let rows = query.fetch_all(&self.pool).await?;
             for row in &rows {
                 if let Some(raw) = opt_text(row, "activity_issue_id")?
                     && let Ok(issue_id) = Uuid::parse_str(&raw)
@@ -43434,41 +43455,55 @@ impl Store {
             .collect()
     }
 
+    /// When this person did what `scope` may see.
     pub async fn list_user_profile_activity_times(
         &self,
         company_id: Uuid,
         user_id: &str,
+        scope: &resource_visibility::ReadScope,
     ) -> StoreResult<Vec<OffsetDateTime>> {
-        let rows = sqlx::query(
-            "SELECT created_at FROM activity_log \
-             WHERE company_id = ? AND actor_type = 'user' AND actor_id = ?",
-        )
-        .bind(company_id.to_string())
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let condition = resource_visibility::activity_read_condition("a", scope);
+        let sql = format!(
+            "SELECT a.created_at FROM activity_log a \
+             WHERE a.company_id = ? AND a.actor_type = 'user' AND a.actor_id = ? AND {}",
+            condition.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(user_id.to_owned());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         rows.iter()
             .map(|row| parse_time("created_at", &text(row, "created_at")?))
             .collect()
     }
 
+    /// The latest things this person did, of those `scope` may see. The
+    /// rule runs before the limit.
     pub async fn list_user_profile_recent_activity(
         &self,
         company_id: Uuid,
         user_id: &str,
+        scope: &resource_visibility::ReadScope,
         limit: i64,
     ) -> StoreResult<Vec<UserProfileActivityRow>> {
-        let rows = sqlx::query(
-            "SELECT id, action, entity_type, entity_id, details, created_at \
-             FROM activity_log \
-             WHERE company_id = ? AND actor_type = 'user' AND actor_id = ? \
-             ORDER BY created_at DESC, id DESC LIMIT ?",
-        )
-        .bind(company_id.to_string())
-        .bind(user_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+        let condition = resource_visibility::activity_read_condition("a", scope);
+        let sql = format!(
+            "SELECT a.id, a.action, a.entity_type, a.entity_id, a.details, a.created_at \
+             FROM activity_log a \
+             WHERE a.company_id = ? AND a.actor_type = 'user' AND a.actor_id = ? AND {} \
+             ORDER BY a.created_at DESC, a.id DESC LIMIT ?",
+            condition.sql
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company_id.to_string())
+            .bind(user_id.to_owned());
+        for value in condition.binds {
+            query = query.bind(value);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
         rows.iter()
             .map(|row| {
                 Ok(UserProfileActivityRow {

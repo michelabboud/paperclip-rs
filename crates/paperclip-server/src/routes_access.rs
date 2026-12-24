@@ -3019,8 +3019,15 @@ async fn archive_member(
                 upd.assignee_user_id = Some(Some(user.clone()));
                 upd.assignee_agent_id = Some(None);
             }
-            if state.store.update_issue(issue.id, upd).await.is_ok() {
+            if let Ok(updated) = state.store.update_issue(issue.id, upd).await {
                 reassigned += 1;
+                let details = crate::routes_issues::issue_change(&issue, &updated);
+                let entity = ("issue", issue.id);
+                let action = "issue.updated";
+                crate::routes_privacy::note_change(
+                    &state, &actor, company_id, action, entity, &details,
+                )
+                .await;
             }
         }
     }

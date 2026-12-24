@@ -1142,7 +1142,7 @@ fn blocker_wake_and_subtree_diagnostics() {
                 company.id,
                 "agent",
                 &agent.id.to_string(),
-                "issue.woke",
+                "issue.tree_hold_wakeup_deferred",
                 "issue",
                 &target.id.to_string(),
                 Some(agent.id),

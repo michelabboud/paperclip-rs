@@ -1825,6 +1825,25 @@ async fn what_people_do_is_news_to_a_waiting_routine() {
     let comment = format!("{comments}/{comment}");
     happened("DELETE", &comment, None, "issue.comment_deleted").await;
 
+    let mine = Some(json!({ "agentId": w.agent }));
+    happened(
+        "POST",
+        &format!("{one}/checkout"),
+        mine,
+        "issue.checked_out",
+    )
+    .await;
+    let ask = json!({ "type": "request_board_approval", "payload": {} });
+    let approvals = format!("{company}/approvals");
+    let asked = happened("POST", &approvals, Some(ask), "approval.created").await;
+    let approve = format!("/api/approvals/{asked}/approve");
+    happened("POST", &approve, None, "approval.approved").await;
+    let agent = format!("/api/agents/{}", w.agent);
+    let next = Some(json!({ "title": "Helper" }));
+    happened("PATCH", &agent, next, "agent.updated").await;
+    happened("POST", &format!("{agent}/pause"), None, "agent.paused").await;
+    happened("POST", &format!("{agent}/resume"), None, "agent.resumed").await;
+
     // What changed is told, and the words are not.
     let told: Vec<(String, String)> =
         sqlx::query_as("SELECT action, details FROM activity_log WHERE entity_id = ? ORDER BY id")
@@ -1882,6 +1901,79 @@ async fn what_people_do_is_news_to_a_waiting_routine() {
             .unwrap();
             assert!(filed > 0, "{tail}");
             assert_eq!(!news().await.is_empty(), counts, "{tail}");
+        }
+    }
+}
+
+/// What somebody did is told on their page only to who may read it, and an
+/// entry does not name the private place its task is in.
+#[tokio::test]
+async fn a_profile_does_not_tell_of_private_work() {
+    let w = World::new().await;
+    let (secret, vault) = (w.private_task().await, w.private_project().await);
+    let open = w.task("Open", None).await;
+    let parent = secret.to_string();
+    w.exec(
+        "UPDATE issues SET parent_id = ? WHERE id = ?",
+        &[&parent, &open.to_string()],
+    )
+    .await;
+    let page = format!("/api/companies/{}/users/{}/profile", w.company, w.owner);
+    let count = |page: &Value| page["stats"][2]["activityCount"].as_i64().unwrap();
+    let (status, before) = w.send("GET", &page, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    for (method, path, body) in [
+        (
+            "PATCH",
+            format!("/api/issues/{secret}"),
+            json!({ "status": "in_review" }),
+        ),
+        (
+            "POST",
+            format!("/api/issues/{secret}/comments"),
+            json!({ "body": "Hush" }),
+        ),
+    ] {
+        let (status, body) = w.send(method, &path, OWNER, Some(body)).await;
+        assert!(status.is_success(), "{body}");
+    }
+    let (_, own) = w.send("GET", &page, OWNER, None).await;
+    assert!(own["recentActivity"].to_string().contains(&parent), "{own}");
+    let (_, after) = w.send("GET", &page, STRANGER, None).await;
+    assert_eq!(after["recentActivity"], before["recentActivity"]);
+    assert_eq!(count(&after), count(&before));
+    assert_eq!(after["daily"], before["daily"]);
+
+    // On an open task, all but where it is.
+    let details = json!({ "parentId": secret, "projectId": vault, "status": "todo" });
+    let owner = w.owner.to_string();
+    let (kind, id) = ("issue", open.to_string());
+    w.store
+        .log_activity(
+            w.company,
+            "user",
+            &owner,
+            "issue.created",
+            kind,
+            &id,
+            None,
+            None,
+            &details,
+        )
+        .await
+        .unwrap();
+    let feed = format!("/api/issues/{open}/activity");
+    for (key, readable) in [(ADMIN, true), (STRANGER, false)] {
+        let (_, shown) = w.send("GET", &page, key, None).await;
+        let (_, listed) = w.send("GET", &feed, key, None).await;
+        for rows in [&shown["recentActivity"], &listed] {
+            let rows = rows.as_array().unwrap();
+            let row = rows.iter().find(|row| row["entityId"] == json!(open));
+            let details = &row.unwrap()["details"];
+            assert_eq!(details["status"], "todo", "{key} {details}");
+            for place in ["parentId", "projectId"] {
+                assert_eq!(details[place].is_string(), readable, "{key} {details}");
+            }
         }
     }
 }
@@ -2485,6 +2577,20 @@ async fn what_happened_on_a_hidden_task_is_not_told_elsewhere() {
             )
             .await
             .unwrap();
+    }
+    // The run is a bar on the open task's line only for who may read it.
+    w.exec(
+        "UPDATE heartbeat_runs SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE id = ?",
+        &[&run.to_string()],
+    )
+    .await;
+    let line = format!("/api/companies/{company}/timeline?issueId={open}");
+    for (key, readable) in [(ADMIN, true), (STRANGER, false)] {
+        let (status, body) = w.send("GET", &line, key, None).await;
+        assert_eq!(status, StatusCode::OK, "{key} {body}");
+        let named = body.to_string().contains(&run.to_string());
+        assert_eq!(named, readable, "{key} {body}");
     }
     let activity = format!("/api/companies/{company}/activity");
     let runs = format!("/api/issues/{open}/runs");

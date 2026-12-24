@@ -192,7 +192,7 @@ async fn request_content_deletion(
                 "tool_connection",
                 &connection.id.to_string(),
                 None,
-                None,
+                actor.run_id(),
                 &stored_json(&counts),
             )
             .await;

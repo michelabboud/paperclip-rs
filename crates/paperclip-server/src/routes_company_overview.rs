@@ -510,9 +510,10 @@ async fn get_company_timeline(
     }
 
     let page_ids: Vec<Uuid> = page.iter().map(|issue| issue.id).collect();
+    let scope = crate::services::authorization::require_read_scope(&actor)?;
     let details = state
         .store
-        .load_timeline_details(company_id, &page_ids, from, to)
+        .load_timeline_details(company_id, &page_ids, from, to, &scope)
         .await?;
     let issue_by_id: HashMap<Uuid, &TimelineIssueRow> =
         sorted.iter().map(|issue| (issue.id, *issue)).collect();
