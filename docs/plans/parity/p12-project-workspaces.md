@@ -1,6 +1,6 @@
 # P12 Project workspaces
 
-Status: written 2026-12-24, S1 in review. Dev mode as the project. A
+Status: written 2026-12-24, S1 landed, S2 reviewed. Dev mode as the project. A
 workspace names folders on the host and commands to run there, so every
 slice is on the security floor (deep review per slice).
 Owner: the coordinating Claude session, on `lane/p12-project-workspaces`.
@@ -51,6 +51,7 @@ import of a company. `workspace_runtime_services` and
 ## Order
 
 S1, S2, then the plan for W2-40, then S3 with it. S1 needs nothing else.
+S3 is planned in `w2-40-execution-workspaces.md`, as S3a and S3b.
 
 ## Decisions
 

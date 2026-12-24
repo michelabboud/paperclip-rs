@@ -102,7 +102,7 @@ fn read_into(
 }
 
 /// The shell of the person who runs the server, when it is there.
-fn shell() -> PathBuf {
+pub(crate) fn shell() -> PathBuf {
     let own = std::env::var_os("SHELL").map(PathBuf::from);
     own.filter(|shell| shell.is_absolute() && shell.is_file())
         .unwrap_or_else(|| PathBuf::from("/bin/sh"))

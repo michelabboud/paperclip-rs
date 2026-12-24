@@ -1,0 +1,105 @@
+# W2-40 Execution workspaces, with P12 S3 (services)
+
+Status: written 2026-12-24, running. Dev mode as the project. Everything
+here names folders of the host, runs programs or deletes files, so every
+slice is on the security floor (deep review per slice, before it lands).
+Owner: the coordinating Claude session. Tasks run back to back.
+TS original (d3d362864e): `routes/execution-workspaces.ts`,
+`services/execution-workspaces.ts`, `services/execution-workspace-policy.ts`,
+`services/workspace-runtime.ts`, `services/local-service-supervisor.ts`,
+`services/heartbeat/workspace-preparation.ts`,
+`routes/workspace-runtime-service-authz.ts`.
+
+An execution workspace is the working copy the runs of one task use: the
+shared folder of the project, or a git worktree of its own. A service is a
+program that keeps running in a workspace, such as a development server.
+
+## Threat sketch
+
+- A caller has the server delete or run something in a folder of their
+  choice.
+- A process id was given to another program by the time the server stops
+  "its" service, and a stranger is killed.
+- A branch, ref or folder name is read by git as an option, or a hook in
+  the repository runs with the server's rights and keys.
+- A link inside a worktree leads a deletion out of it.
+- Closing a workspace loses work that was never committed.
+- A service sees the server's keys, or its log shows them.
+- Somebody learns of a private project through its workspaces.
+- Two callers start, stop, close or reopen the same one at once.
+
+## Slices
+
+| # | Slice | Needs |
+|---|---|---|
+| S3a | Services of a project workspace: start, stop, restart, their logs and state, and finding them again after the server restarted | P12 S2 |
+| S3b | Services that should run are started with the server; health is looked at while they run | S3a |
+| E1 | Reading: list, short rows, pages, overview, privacy; the policy as plain functions; the migration | - |
+| E2 | A run gets its worktree: made or used again, saved, bound to the task; the run fails when that fails | E1 |
+| E3 | Changing and closing: what stands in the way, the lock, removing the worktree | E2 |
+| E4 | Commands that prepare and tear down a workspace; services in it, with the control lease of agents | S3b, E3 |
+| E5 | Missing worktrees restored, reopening, branches put right | E3 |
+| E6 | Closing by itself after the work is done; services of a run and stopping idle ones | E4, E5 |
+| W2-41 | Choosing the workspace of a task, further repositories | E5 |
+
+S3a and E1 share no files but the migration list. Remote and plugin storage,
+HTTPS exposure, `repair` and the login handoff are not in this plan; they
+belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
+
+## Decisions for services
+
+- V1 A service lives on when the server stops, as in TS. It is a process
+  group of its own, writing to a file.
+- V2 A process is known by its id, its start time and the boot of the host,
+  saved with the service. What it leaves behind when it ends first is known
+  by a random mark in its environment. One of the two is compared before
+  every signal and when a service is found again. TS compares its command
+  line, once. Where they cannot be read (not Linux) services cannot be
+  started, and that is said.
+- V3 Stopping sends TERM to the group, KILL after a while, and is done when
+  the group is gone. Until then the service is not shown as stopped.
+- V4 The rights, the environment and the folder checks are those of a job
+  (J1, J2, W3). An agent does not stop or restart what a whole project
+  shares, as in TS.
+- V5 One start, stop or restart at a time per workspace, and none during a
+  job, by the same claim (J3).
+- V6 The log is one file per service, readable by the server's user alone,
+  begun anew at each start past 10 MiB, with the one before kept. TS lets it
+  grow without end. Secrets set for the service are taken out of what is
+  shown of it.
+- V7 A port is a number, or `auto`. One in use refuses the start with what
+  to do. The address is of this host, never one given by the caller to
+  probe: readiness is asked for at 127.0.0.1 and `localhost` only.
+- V8 A setting that is not known here (`expose`, `ephemeral`, idle stop
+  until E6) refuses the start and is named. It is not left out in silence.
+- V9 A failed start says so with the end of its log (422). TS answers 500.
+
+## Decisions for execution workspaces
+
+- X1 The server alone says where a workspace is, who made it and which
+  branch it owns. No caller changes these.
+- X2 Git runs without hooks, without the server's keys and with `--` or
+  full refs. A name that starts with a dash is refused.
+- X3 A worktree is made below the project folder as in TS, or in a parent
+  folder that an administrator of the installation named. Paths are
+  resolved through links before anything is made or removed.
+- X4 Closing never loses work. What is not committed, new files included,
+  is first saved as a commit on `paperclip/rescue/<task>/<time>`, and the
+  close stops when that fails. TS removes it after a warning. Files git
+  ignores go with the folder; the check before closing says so.
+- X5 A branch is deleted only when the server made it and git calls it
+  merged. A shared folder is never removed.
+- X6 A run that cannot get its workspace fails and says why. It never falls
+  back to the shared folder, as in TS.
+- X7 Off by default, by the same instance setting as in TS.
+- X8 Not known in the settings of a project (a strategy, a parent folder, a
+  command before E4) is refused at the run, not ignored.
+- X9 The lock per workspace is a row claimed in one transaction plus a
+  generation that each close and reopening raises.
+
+## Evidence
+
+Tests for every route with each refusal, and an attack test per line of the
+threat sketch. Tests of services and git use real processes and real
+repositories in temporary folders. CI runs them; new test files get their
+own line in `ci.yml`.

@@ -3,6 +3,7 @@
 | Plan | Description | Status |
 | --- | --- | --- |
 | [docs/plans/2026-12-14-parity-program.md](docs/plans/2026-12-14-parity-program.md) | All missing features, in waves, with detailed plans for a small model | running (written 2026-12-14, last updated 2026-12-17). Startable small plans through migration 0074 are built. Sixteen plans are blocked on strong prerequisites that still need their own plan files. |
+| [docs/plans/parity/w2-40-execution-workspaces.md](docs/plans/parity/w2-40-execution-workspaces.md) | Part of the parity program: services of a workspace, and working copies of their own for tasks | running (written 2026-12-24) |
 | [docs/plans/2026-12-13-run-identity-plan.md](docs/plans/2026-12-13-run-identity-plan.md) | Record which person each agent run works for, after aligning the features that read it | approved 2026-12-14, all four steps (written 2026-12-13) |
 | [docs/plans/2026-12-13-github-sign-in-plan.md](docs/plans/2026-12-13-github-sign-in-plan.md) | Connect a GitHub account and keep it connected; replaces OAuth refresh for grants. [Contract](docs/plans/2026-12-14-github-sign-in-contract.md) | approved 2026-12-14, option 1 (written 2026-12-13) |
 | [docs/plans/2026-12-09-rust-migration.md](docs/plans/2026-12-09-rust-migration.md) | Paperclip TypeScript → Rust migration, Phases 1–4 | running (written 2026-12-09) |

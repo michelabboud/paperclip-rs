@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod local_child;
+pub mod service_process;
 pub mod shell_job;
 pub mod vendor;
 
