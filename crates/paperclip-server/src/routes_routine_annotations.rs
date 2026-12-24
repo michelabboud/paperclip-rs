@@ -531,9 +531,7 @@ async fn set_routine_annotation_reaction_absent(
 
 /// Recompute open routine-thread anchors after a routine
 /// description write (pure remap per thread, then the pinned
-/// remap op). No activity is logged here. Wired by the P10
-/// routine-write routes; exported now for the remap test.
-#[allow(dead_code)]
+/// remap op). No activity is logged here.
 pub(crate) async fn remap_open_routine_annotations(
     state: &AppState,
     company_id: Uuid,

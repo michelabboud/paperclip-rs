@@ -5,10 +5,13 @@
 //! `routines.ts:572-639`, `:981-1012`.
 
 use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap};
+
 use sqlx::any::AnyRow;
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
+use super::resource_visibility::{ReadScope, project_read_condition, readable_issue_ids_on};
 use super::{
     IssueCreator, NewSecret, Store, StoreError, StoreResult, fmt_time, identity_stampable, new_id,
     now, parse_uuid,
@@ -85,6 +88,28 @@ pub struct RoutineTriggerUpdate {
     pub next_run_at: Option<time::OffsetDateTime>,
     pub signing_mode: Option<String>,
     pub replay_window_sec: Option<i64>,
+}
+
+/// Which revision to go back to, and what the store cannot make itself.
+pub struct RoutineRestore<'a> {
+    pub company_id: Uuid,
+    pub routine_id: Uuid,
+    pub revision_id: Uuid,
+    /// Whoever restores must be able to read where the routine worked.
+    pub scope: &'a ReadScope,
+    /// One new secret for each webhook of the revision, by trigger ID.
+    /// Only a webhook that was deleted since takes its one.
+    pub secrets: &'a HashMap<Uuid, NewTriggerSecret>,
+    pub next_run: fn(&str, time::OffsetDateTime) -> Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoredRoutine {
+    pub revision: Value,
+    pub restored_number: i64,
+    pub previous_description: String,
+    /// Webhooks made anew: trigger ID and public ID.
+    pub new_webhooks: Vec<(Uuid, String)>,
 }
 
 fn stored_json(row: &AnyRow, column: &str) -> StoreResult<Value> {
@@ -274,6 +299,169 @@ async fn insert_own_secret_on(
         fingerprint_sha256: secret.fingerprint_sha256.clone(),
     };
     Store::insert_secret_on(conn, &new).await
+}
+
+/// Remove a trigger, and its secret if that was made for it.
+async fn delete_trigger_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<()> {
+    let secret = own_secret_on(conn, id).await?;
+    sqlx::query("DELETE FROM routine_triggers WHERE id = ?")
+        .bind(id.to_string())
+        .execute(&mut *conn)
+        .await?;
+    if let Some(secret) = secret {
+        sqlx::query("DELETE FROM company_secrets WHERE id = ?")
+            .bind(secret.to_string())
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Refuse a restore into work its caller cannot open, or that is gone.
+/// Both answer the same.
+async fn check_places_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    scope: &ReadScope,
+    routine: &Value,
+) -> StoreResult<()> {
+    let named = |field: &str| {
+        let id = routine[field].as_str();
+        id.map(|id| parse_uuid(field, id)).transpose()
+    };
+    if let Some(project) = named("projectId")? {
+        let readable = project_read_condition("p", scope);
+        let sql = format!(
+            "SELECT p.id FROM projects p WHERE p.id = ? AND p.company_id = ? AND {}",
+            readable.sql
+        );
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+            .bind(project.to_string())
+            .bind(company_id.to_string());
+        for value in readable.binds {
+            query = query.bind(value);
+        }
+        if query.fetch_optional(&mut *conn).await?.is_none() {
+            return Err(StoreError::NotFound("Project not found".to_owned()));
+        }
+    }
+    if let Some(parent) = named("parentIssueId")? {
+        let ids = BTreeSet::from([parent]);
+        if readable_issue_ids_on(conn, company_id, scope, &ids)
+            .await?
+            .is_empty()
+        {
+            return Err(StoreError::NotFound("Parent issue not found".to_owned()));
+        }
+    }
+    if let Some(goal) = named("goalId")? {
+        let found: Option<String> =
+            sqlx::query_scalar("SELECT id FROM goals WHERE id = ? AND company_id = ?")
+                .bind(goal.to_string())
+                .bind(company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+        if found.is_none() {
+            return Err(StoreError::NotFound("Goal not found".to_owned()));
+        }
+    }
+    Ok(())
+}
+
+/// Put one trigger back as the revision has it. Returns the public ID of
+/// a webhook that had to be made anew.
+async fn restore_trigger_on(
+    conn: &mut AnyConnection,
+    restore: &RoutineRestore<'_>,
+    trigger: &Value,
+    by: &IssueCreator,
+) -> StoreResult<Option<(Uuid, String)>> {
+    let text = |field: &str| trigger[field].as_str().map(str::to_owned);
+    let id = parse_uuid("trigger id", trigger["id"].as_str().unwrap_or_default())?;
+    let kind = text("kind").unwrap_or_default();
+    let (schedule, webhook) = (kind == "schedule", kind == "webhook");
+    let person = by.user_id.clone().filter(|id| identity_stampable(id));
+    let agent = by.agent_id.map(|id| id.to_string());
+    let stamp = fmt_time(now());
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM routine_triggers WHERE id = ? AND routine_id = ?")
+            .bind(id.to_string())
+            .bind(restore.routine_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+    let mut made = None;
+    if exists.is_none() {
+        let mut secret_id = None;
+        if webhook {
+            let secret = restore.secrets.get(&id).ok_or_else(|| {
+                StoreError::InvalidData("trigger".to_owned(), "no new secret given".to_owned())
+            })?;
+            let (company, routine) = (restore.company_id, restore.routine_id);
+            secret_id = Some(insert_own_secret_on(conn, company, routine, secret, by).await?);
+            made = Some((id, format!("rt_{}", new_id().simple())));
+        }
+        sqlx::query(
+            "INSERT INTO routine_triggers (id, company_id, routine_id, kind, public_id, \
+             secret_id, owns_secret, created_by_agent_id, created_by_user_id, created_at, \
+             updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(restore.company_id.to_string())
+        .bind(restore.routine_id.to_string())
+        .bind(kind)
+        .bind(made.as_ref().map(|(_, public)| public.clone()))
+        .bind(secret_id.map(|id| id.to_string()))
+        .bind(i64::from(secret_id.is_some()))
+        .bind(agent.clone())
+        .bind(person.clone())
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await?;
+    }
+    let enabled = trigger["enabled"].as_bool().unwrap_or(false);
+    let cron = text("cronExpression").filter(|_| schedule);
+    let next_run = cron
+        .as_deref()
+        .filter(|_| enabled)
+        .and_then(|cron| (restore.next_run)(cron, now()));
+    sqlx::query(
+        "UPDATE routine_triggers SET label = ?, enabled = ?, archived = 0, cron_expression = ?, \
+         timezone = ?, next_run_at = ?, signing_mode = ?, replay_window_sec = ?, \
+         updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(text("label"))
+    .bind(i64::from(enabled))
+    .bind(cron)
+    .bind(text("timezone").filter(|_| schedule))
+    .bind(next_run.map(fmt_time))
+    .bind(text("signingMode").filter(|_| webhook))
+    .bind(trigger["replayWindowSec"].as_i64().filter(|_| webhook))
+    .bind(agent)
+    .bind(person)
+    .bind(&stamp)
+    .bind(id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(made)
+}
+
+async fn revision_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    routine_id: Uuid,
+    revision_id: Uuid,
+) -> StoreResult<Option<Value>> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM routine_revisions \
+         WHERE id = ? AND routine_id = ? AND company_id = ?"
+    )))
+    .bind(revision_id.to_string())
+    .bind(routine_id.to_string())
+    .bind(company_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.as_ref().map(revision_from).transpose()
 }
 
 async fn latest_on(conn: &mut AnyConnection, routine_id: Uuid) -> StoreResult<Option<Value>> {
@@ -544,17 +732,7 @@ impl Store {
         let Some(trigger) = trigger_on(&mut tx, id).await? else {
             return Ok(None);
         };
-        let secret = own_secret_on(&mut tx, id).await?;
-        sqlx::query("DELETE FROM routine_triggers WHERE id = ?")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        if let Some(secret) = secret {
-            sqlx::query("DELETE FROM company_secrets WHERE id = ?")
-                .bind(secret.to_string())
-                .execute(&mut *tx)
-                .await?;
-        }
+        delete_trigger_on(&mut tx, id).await?;
         let summary = format!("Deleted {} trigger", trigger.kind);
         let revision = append_on(&mut tx, trigger.routine_id, by, &summary).await?;
         tx.commit().await?;
@@ -615,5 +793,108 @@ impl Store {
         };
         tx.commit().await?;
         Ok(Some((trigger, revision)))
+    }
+
+    pub async fn get_routine_revision(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        revision_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let mut conn = self.pool().acquire().await?;
+        revision_on(&mut conn, company_id, routine_id, revision_id).await
+    }
+
+    /// Put a routine and its triggers back as they were in a revision
+    /// (TS `restoreRevision`), which makes a new one. The person it works
+    /// for stays, and so do its environment variables: nothing here edits
+    /// or reads those yet. The caller has checked who it goes to and how
+    /// its webhooks are signed.
+    pub async fn restore_routine_revision(
+        &self,
+        restore: &RoutineRestore<'_>,
+        by: &IssueCreator,
+    ) -> StoreResult<RestoredRoutine> {
+        let (company, routine_id) = (restore.company_id, restore.routine_id);
+        let mut tx = self.begin_write().await?;
+        let revision = revision_on(&mut tx, company, routine_id, restore.revision_id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Routine revision not found".to_owned()))?;
+        let latest = latest_on(&mut tx, routine_id).await?;
+        if latest.is_some_and(|latest| latest["id"] == revision["id"]) {
+            return Err(StoreError::Conflict(
+                "Selected revision is already the latest revision".to_owned(),
+            ));
+        }
+        let previous: Option<String> =
+            sqlx::query_scalar("SELECT description FROM routines WHERE id = ?")
+                .bind(routine_id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+        let routine = &revision["snapshot"]["routine"];
+        check_places_on(&mut tx, company, restore.scope, routine).await?;
+        let text = |field: &str| routine[field].as_str().map(str::to_owned);
+        sqlx::query(
+            "UPDATE routines SET project_id = ?, goal_id = ?, parent_issue_id = ?, title = ?, \
+             description = ?, assignee_agent_id = ?, priority = ?, status = ?, \
+             concurrency_policy = ?, catch_up_policy = ?, activity_gate_policy = ?, \
+             activity_gate_scope = ?, variables = ?, updated_by_agent_id = ?, \
+             updated_by_user_id = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(text("projectId"))
+        .bind(text("goalId"))
+        .bind(text("parentIssueId"))
+        .bind(text("title"))
+        .bind(text("description"))
+        .bind(text("assigneeAgentId"))
+        .bind(text("priority"))
+        .bind(text("status"))
+        .bind(text("concurrencyPolicy"))
+        .bind(text("catchUpPolicy"))
+        .bind(text("activityGatePolicy"))
+        .bind(text("activityGateScope"))
+        .bind(routine["variables"].to_string())
+        .bind(by.agent_id.map(|id| id.to_string()))
+        .bind(by.user_id.clone().filter(|id| identity_stampable(id)))
+        .bind(fmt_time(now()))
+        .bind(routine_id.to_string())
+        .bind(company.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        let empty = Vec::new();
+        let triggers = revision["snapshot"]["triggers"]
+            .as_array()
+            .unwrap_or(&empty);
+        let current: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM routine_triggers WHERE routine_id = ?")
+                .bind(routine_id.to_string())
+                .fetch_all(&mut *tx)
+                .await?;
+        for id in current {
+            if !triggers.iter().any(|trigger| trigger["id"] == id.as_str()) {
+                delete_trigger_on(&mut tx, parse_uuid("id", &id)?).await?;
+            }
+        }
+        let mut new_webhooks = Vec::new();
+        for trigger in triggers {
+            new_webhooks.extend(restore_trigger_on(&mut tx, restore, trigger, by).await?);
+        }
+        let restored_number = revision["revisionNumber"].as_i64().unwrap_or_default();
+        let summary = format!("Restored from revision {restored_number}");
+        let mut made = append_on(&mut tx, routine_id, by, &summary).await?;
+        sqlx::query("UPDATE routine_revisions SET restored_from_revision_id = ? WHERE id = ?")
+            .bind(restore.revision_id.to_string())
+            .bind(made["id"].as_str().unwrap_or_default().to_owned())
+            .execute(&mut *tx)
+            .await?;
+        made["restoredFromRevisionId"] = json!(restore.revision_id);
+        tx.commit().await?;
+        Ok(RestoredRoutine {
+            revision: made,
+            restored_number,
+            previous_description: previous.unwrap_or_default(),
+            new_webhooks,
+        })
     }
 }

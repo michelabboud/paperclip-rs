@@ -70,7 +70,7 @@ fn plain_error(status: StatusCode, message: &str) -> GatewayHttpError {
     GatewayHttpError::new(status, message, "", json!({}))
 }
 
-fn assignable_agent_status(status: &str) -> bool {
+pub(crate) fn assignable_agent_status(status: &str) -> bool {
     // TS ASSIGNABLE_AGENT_STATUSES minus NON_ASSIGNABLE
     // (packages/shared/src/agent-eligibility.ts:72-74).
     matches!(status, "active" | "paused" | "idle" | "running" | "error")

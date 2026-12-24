@@ -25,6 +25,7 @@
 //! - Mutations beyond reads require board or the routine's assigned
 //!   agent (self); cross-company access answers 404.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use axum::Json;
@@ -47,7 +48,8 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::services::routines::{RoutineError, WebhookDelivery, fire_routine, next_fire_after};
 use paperclip_db::routine_revisions::{
-    NewRoutineTrigger, NewTriggerSecret, RoutineTrigger, RoutineTriggerUpdate, TriggerSecret,
+    NewRoutineTrigger, NewTriggerSecret, RoutineRestore, RoutineTrigger, RoutineTriggerUpdate,
+    TriggerSecret,
 };
 use paperclip_db::{NewSecretAccessEvent, SecretRow};
 
@@ -65,6 +67,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/routines/{id}/triggers", post(create_trigger))
         .route("/api/routines/{id}/runs", get(list_runs))
         .route("/api/routines/{id}/revisions", get(list_revisions))
+        .route(
+            "/api/routines/{id}/revisions/{revisionId}/restore",
+            post(restore_revision),
+        )
         .route(
             "/api/routine-triggers/{id}",
             patch(patch_trigger).delete(delete_trigger),
@@ -398,6 +404,11 @@ async fn patch_routine(
         let by = issue_creator(&actor);
         let (updated, revision) = state.store.set_routine_status(id, status, &by).await?;
         log_revision(&state, &actor, &updated, revision.as_ref()).await?;
+        if let Some(revision) = &revision {
+            // Notes on the description follow to the new revision.
+            let text = revision["description"].as_str().unwrap_or_default();
+            move_notes(&state, &updated, revision, text).await?;
+        }
         result = updated;
     }
     shown_one(&state, &actor, result).await
@@ -890,6 +901,175 @@ async fn log_revision(
         &details,
     )
     .await
+}
+
+/// Keep the notes on the description in place (TS
+/// `remapRoutineDescriptionAnnotations`).
+async fn move_notes(
+    state: &AppState,
+    routine: &Value,
+    revision: &Value,
+    before: &str,
+) -> Result<(), ApiError> {
+    let id = |row: &Value| row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+    let routine_id = id(routine).ok_or_else(|| ApiError::internal("routine row missing id"))?;
+    crate::routes_routine_annotations::remap_open_routine_annotations(
+        state,
+        routine_company(routine)?,
+        routine_id,
+        id(revision),
+        revision["revisionNumber"].as_i64().unwrap_or_default(),
+        before,
+        revision["description"].as_str().unwrap_or_default(),
+    )
+    .await
+}
+
+/// Whether a routine may be given to this agent (TS
+/// `assertAssignableAgent`): one that takes work, under managers who are
+/// all still there.
+async fn check_assignee(
+    state: &AppState,
+    company_id: Uuid,
+    agent_id: Uuid,
+) -> Result<(), ApiError> {
+    let refuse = |why: &str| {
+        Err(ApiError::conflict(format!(
+            "Cannot assign routines to {why}"
+        )))
+    };
+    let agents = state.store.list_agents(company_id).await?;
+    let find = |id: Uuid| agents.iter().find(|agent| agent.id == id);
+    let Some(agent) = find(agent_id) else {
+        return Err(ApiError::not_found("Assignee agent not found"));
+    };
+    match agent.status.as_str() {
+        "pending_approval" => return refuse("pending approval agents"),
+        "terminated" => return refuse("terminated agents"),
+        status if !crate::routes_tool_connection_views::assignable_agent_status(status) => {
+            return refuse("agents with an unsupported lifecycle status");
+        }
+        _ => {}
+    }
+    let mut seen = vec![agent.id];
+    let mut above = agent.reports_to;
+    while let Some(id) = above {
+        let manager = find(id).filter(|manager| manager.status.as_str() != "terminated");
+        let Some(manager) = manager.filter(|_| !seen.contains(&id)) else {
+            return refuse("agents with an invalid org chain");
+        };
+        seen.push(id);
+        above = manager.reports_to;
+    }
+    Ok(())
+}
+
+/// Put a routine back as it was in one of its revisions.
+async fn restore_revision(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, revision_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let id = path_uuid(&id)?;
+    let routine = load_routine(&state, &actor, id).await?;
+    require_board_or_assignee(&actor, &routine)?;
+    require_assigner(&state, &actor, &routine).await?;
+    let company_id = routine_company(&routine)?;
+    let missing = || ApiError::not_found("Routine revision not found");
+    let revision_id = Uuid::parse_str(&revision_id).map_err(|_| missing())?;
+    let target = state
+        .store
+        .get_routine_revision(company_id, id, revision_id)
+        .await?
+        .ok_or_else(missing)?;
+
+    let assignee = routine_assignee(&target["snapshot"]["routine"]);
+    if let Some(assignee) = assignee {
+        check_assignee(&state, company_id, assignee).await?;
+    }
+    if let Actor::Agent { agent_id, .. } = &actor
+        && assignee != Some(*agent_id)
+    {
+        return Err(ApiError::forbidden(
+            "Agents can only restore routine revisions assigned to themselves",
+        ));
+    }
+    let mut values = HashMap::new();
+    let mut secrets = HashMap::new();
+    let triggers = target["snapshot"]["triggers"].as_array();
+    for trigger in triggers.into_iter().flatten() {
+        if trigger["kind"] != "webhook" {
+            continue;
+        }
+        parse_signing_mode(trigger["signingMode"].as_str())?;
+        let trigger = trigger["id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok());
+        let trigger = trigger.ok_or_else(|| ApiError::internal("revision trigger missing id"))?;
+        let (value, stored) = new_trigger_secret(&state, company_id)?;
+        values.insert(trigger, value);
+        secrets.insert(trigger, stored);
+    }
+
+    let scope = crate::services::authorization::require_read_scope(&actor)?;
+    let restore = RoutineRestore {
+        company_id,
+        routine_id: id,
+        revision_id,
+        scope: &scope,
+        secrets: &secrets,
+        next_run: next_fire_after,
+    };
+    let restored = state
+        .store
+        .restore_routine_revision(&restore, &issue_creator(&actor))
+        .await
+        .map_err(|err| match err {
+            paperclip_db::StoreError::NotFound(what) => ApiError::not_found(what),
+            other => ApiError::from(other),
+        })?;
+    let mut revision = restored.revision;
+    crate::routes_privacy::log_change(
+        &state,
+        &actor,
+        company_id,
+        "routine.revision_restored",
+        ("routine", id),
+        &json!({
+            "revisionId": revision["id"],
+            "revisionNumber": revision["revisionNumber"],
+            "restoredFromRevisionId": revision_id,
+            "restoredFromRevisionNumber": restored.restored_number,
+            "triggerCount": revision["snapshot"]["triggers"].as_array().map(Vec::len),
+        }),
+    )
+    .await?;
+    move_notes(&state, &routine, &revision, &restored.previous_description).await?;
+    let materials: Vec<Value> = restored
+        .new_webhooks
+        .iter()
+        .map(|(trigger, public_id)| {
+            json!({
+                "triggerId": trigger,
+                "webhookUrl": webhook_url(&state, public_id),
+                "webhookSecret": values.get(trigger),
+            })
+        })
+        .collect();
+    let rows = vec![
+        state.store.get_routine(id).await?,
+        revision["snapshot"]["routine"].take(),
+    ];
+    let mut rows = shown(&state, &actor, company_id, rows).await?.into_iter();
+    let routine = rows.next();
+    revision["snapshot"]["routine"] = rows.next().unwrap_or_default();
+    Ok(Json(json!({
+        "routine": routine,
+        "revision": revision,
+        "restoredFromRevisionId": revision_id,
+        "restoredFromRevisionNumber": restored.restored_number,
+        "secretMaterials": materials,
+    })))
 }
 
 /// The routine's history, for whoever manages it.
@@ -1864,6 +2044,197 @@ mod tests {
             let filed = feed.iter().filter(|(name, _)| name == action).count();
             assert_eq!(filed, count, "{action}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_routine_can_be_put_back_as_it_was() {
+        let fx = mode_fixture().await;
+        let router = routes().with_state(fx.state.clone());
+        let call = async |method: &str, path: String, body: Value| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            send(router.clone(), peered(request)).await
+        };
+        let run = async |sql: &'static str, id: &str| {
+            sqlx::query(sql)
+                .bind(id.to_owned())
+                .execute(fx.store.pool())
+                .await
+                .expect("sql");
+        };
+        let secrets = async || {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM company_secrets")
+                .fetch_one(fx.store.pool())
+                .await
+                .expect("secrets")
+        };
+        let fire = async |public: &str, secret: &str| {
+            let bearer = [("authorization", format!("Bearer {secret}"))];
+            send(router.clone(), fire_request(public, "{}", &bearer))
+                .await
+                .0
+        };
+        let field = |body: &Value, name: &str| body[name].as_str().expect(name).to_owned();
+        let routine = format!("/api/routines/{}", fx.routine_id);
+        let routine_id = fx.routine_id.to_string();
+
+        // 1 nothing, 2 a webhook, 3 a schedule, 4 it moves, 5 the webhook
+        // goes, 6 paused.
+        run(
+            "UPDATE routines SET description = 'First' WHERE id = ?",
+            &routine_id,
+        )
+        .await;
+        let bearer = json!({ "kind": "webhook", "signingMode": "bearer" });
+        let (_, hook) = create_webhook(router.clone(), &fx, bearer).await;
+        let daily = json!({ "kind": "schedule", "cronExpression": "0 9 * * *" });
+        let (_, daily) = call("POST", format!("{routine}/triggers"), daily).await;
+        run(
+            "UPDATE routines SET description = 'Second' WHERE id = ?",
+            &routine_id,
+        )
+        .await;
+        let schedule = format!("/api/routine-triggers/{}", field(&daily, "id"));
+        let later = json!({ "cronExpression": "0 17 * * *" });
+        call("PATCH", schedule.clone(), later).await;
+        let webhook = format!("/api/routine-triggers/{}", field(&hook, "id"));
+        call("DELETE", webhook, Value::Null).await;
+        call("PATCH", routine.clone(), json!({ "status": "paused" })).await;
+        let (_, history) = call("GET", format!("{routine}/revisions"), Value::Null).await;
+        let history = history.as_array().expect("history").clone();
+        assert_eq!(history.len(), 6, "{history:?}");
+        let back_to = |number: usize| {
+            let id = history[6 - number]["id"].as_str().expect("id");
+            format!("{routine}/revisions/{id}/restore")
+        };
+        assert_eq!(secrets().await, 1);
+
+        let (status, body) = call("POST", back_to(6), json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let nowhere = format!("{routine}/revisions/{}/restore", Uuid::new_v4());
+        let (status, _) = call("POST", nowhere, json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // A revision of another routine is not one of this.
+        let other = fx
+            .store
+            .create_routine(fx.company_id, "Other", None, None, None, IssuePriority::Low)
+            .await
+            .expect("other");
+        let foreign = format!(
+            "{routine}/revisions/{}/restore",
+            field(&other, "latestRevisionId")
+        );
+        let (status, _) = call("POST", foreign, json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, body) = call("POST", back_to(3), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["restoredFromRevisionNumber"], 3);
+        assert_eq!(body["routine"]["status"], "active");
+        let made = &body["revision"];
+        assert_eq!(made["revisionNumber"], 7);
+        assert_eq!(made["changeSummary"], "Restored from revision 3");
+        assert_eq!(made["restoredFromRevisionId"], history[3]["id"]);
+        assert_eq!(made["description"], "First");
+        let triggers = made["snapshot"]["triggers"].as_array().expect("triggers");
+        assert_eq!(triggers.len(), 2, "{triggers:?}");
+        let find = |id: &Value| {
+            triggers
+                .iter()
+                .find(|row| &row["id"] == id)
+                .expect("trigger")
+        };
+        assert_eq!(find(&daily["id"])["cronExpression"], "0 9 * * *");
+        let next: String =
+            sqlx::query_scalar("SELECT next_run_at FROM routine_triggers WHERE id = ?")
+                .bind(field(&daily, "id"))
+                .fetch_one(fx.store.pool())
+                .await
+                .expect("next run");
+        assert!(next.contains("T09:00:00"), "{next}");
+        // The deleted webhook is back at a new address with a new secret.
+        let materials = body["secretMaterials"].as_array().expect("materials");
+        assert_eq!(materials.len(), 1, "{materials:?}");
+        assert_eq!(materials[0]["triggerId"], hook["id"]);
+        let public = field(find(&hook["id"]), "publicId");
+        assert_eq!(
+            materials[0]["webhookUrl"],
+            json!(format!("/api/routine-triggers/public/{public}/fire"))
+        );
+        let (old_public, old) = (field(&hook, "publicId"), field(&hook, "webhookSecret"));
+        let new = field(&materials[0], "webhookSecret");
+        assert_eq!(fire(&old_public, &old).await, StatusCode::NOT_FOUND);
+        assert_eq!(fire(&public, &old).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(fire(&public, &new).await, StatusCode::ACCEPTED);
+        assert_eq!(secrets().await, 2);
+
+        // A trigger that is there keeps its address and secret.
+        let (status, body) = call("POST", back_to(2), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["secretMaterials"], json!([]));
+        assert_eq!(
+            body["revision"]["snapshot"]["triggers"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(fire(&public, &new).await, StatusCode::ACCEPTED);
+
+        // Refused, with nothing changed.
+        let count = async || {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM routine_revisions")
+                .fetch_one(fx.store.pool())
+                .await
+                .expect("revisions")
+        };
+        let before = (count().await, secrets().await);
+        run(
+            "UPDATE routine_revisions SET snapshot = REPLACE(snapshot, '\"bearer\"', '\"none\"') \
+             WHERE id = ?",
+            history[3]["id"].as_str().expect("id"),
+        )
+        .await;
+        let (status, body) = call("POST", back_to(3), json!({})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        for (sql, undo) in [
+            (
+                "UPDATE agents SET status = 'terminated' WHERE company_id = ?",
+                "UPDATE agents SET status = 'idle' WHERE company_id = ?",
+            ),
+            (
+                "UPDATE agents SET reports_to = id WHERE company_id = ?",
+                "UPDATE agents SET reports_to = NULL WHERE company_id = ?",
+            ),
+        ] {
+            run(sql, &fx.company_id.to_string()).await;
+            let (status, body) = call("POST", back_to(1), json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            run(undo, &fx.company_id.to_string()).await;
+        }
+        assert_eq!((count().await, secrets().await), before);
+
+        // Back to the start: the webhook goes, and its secret with it.
+        let (status, body) = call("POST", back_to(1), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"]["snapshot"]["triggers"], json!([]));
+        assert_eq!(secrets().await, 1);
+        let (_, history) = call("GET", format!("{routine}/revisions"), Value::Null).await;
+        let feed: Vec<(String, String)> =
+            sqlx::query_as("SELECT action, COALESCE(details, '') FROM activity_log")
+                .fetch_all(fx.store.pool())
+                .await
+                .expect("feed");
+        let restored = feed
+            .iter()
+            .filter(|(action, _)| action == "routine.revision_restored");
+        assert_eq!(restored.count(), 3);
+        let told = format!("{history} {feed:?}");
+        assert!(!told.contains(&new) && !told.contains(&old));
     }
 
     #[tokio::test]

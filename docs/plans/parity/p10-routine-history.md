@@ -61,6 +61,9 @@ changes only status and folder.
   people, as changing it does. TS asks for less there.
 - E7 A webhook made without naming a secret gets its own, as in TS; the
   answer shows it once.
+- E8 A restore leaves a routine's environment variables as they are.
+  Nothing here edits or reads them yet, and their secret bindings have to
+  move with them; whoever adds that adds it to the restore.
 
 ## Evidence
 

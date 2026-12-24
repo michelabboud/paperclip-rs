@@ -1268,6 +1268,86 @@ async fn a_trigger_is_changed_only_by_who_manages_its_routine() {
 }
 
 #[tokio::test]
+async fn a_restore_puts_work_only_where_its_caller_can_look() {
+    let w = World::new().await;
+    let (secret, vault) = (w.private_task().await, w.private_project().await);
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let (_, made) = w
+        .send("POST", &routines, ADMIN, Some(json!({ "title": "Weekly" })))
+        .await;
+    let routine = made["id"].as_str().unwrap().to_owned();
+    let one = format!("/api/routines/{routine}");
+    let agent = w.agent.to_string();
+    // A revision in the private project, one under the private task, one
+    // for the agent, and the last one in the open and for nobody.
+    let mut revisions = Vec::new();
+    for (sql, value, status) in [
+        (
+            "UPDATE routines SET project_id = ? WHERE id = ?",
+            vault.to_string(),
+            "paused",
+        ),
+        (
+            "UPDATE routines SET project_id = NULL, parent_issue_id = ? WHERE id = ?",
+            secret.to_string(),
+            "active",
+        ),
+        (
+            "UPDATE routines SET parent_issue_id = NULL, assignee_agent_id = ? WHERE id = ?",
+            agent.clone(),
+            "paused",
+        ),
+        (
+            "UPDATE routines SET assignee_agent_id = NULLIF(assignee_agent_id, ?) WHERE id = ?",
+            agent.clone(),
+            "active",
+        ),
+    ] {
+        w.exec(sql, &[&value, &routine]).await;
+        let (code, body) = w
+            .send("PATCH", &one, ADMIN, Some(json!({ "status": status })))
+            .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let (_, history) = w
+            .send("GET", &format!("{one}/revisions"), ADMIN, None)
+            .await;
+        let id = history[0]["id"].as_str().unwrap();
+        revisions.push(format!("{one}/revisions/{id}/restore"));
+    }
+    let [project, task, own, _] = &revisions[..] else {
+        panic!("four revisions");
+    };
+    let count = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM routine_revisions")
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    let before = count().await;
+    for (path, key, answer) in [
+        (project, STRANGER, StatusCode::NOT_FOUND),
+        (project, OWNER, StatusCode::NOT_FOUND),
+        (task, STRANGER, StatusCode::NOT_FOUND),
+        (own, VIEWER, StatusCode::FORBIDDEN),
+        (own, AGENT, StatusCode::FORBIDDEN),
+    ] {
+        let (status, body) = w.send("POST", path, key, Some(json!({}))).await;
+        assert_eq!(status, answer, "{key} {body}");
+        let told = body.to_string();
+        assert!(!told.contains(&vault.to_string()) && !told.contains(&secret.to_string()));
+    }
+    assert_eq!(count().await, before);
+    // Whoever can look may.
+    for (path, key) in [(task, OWNER), (project, ADMIN), (own, STRANGER)] {
+        let (status, body) = w.send("POST", path, key, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{key} {body}");
+    }
+    // The agent has the routine now, and may not hand it on.
+    let (status, body) = w.send("POST", task, AGENT, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
 async fn tools_secrets_and_chats_follow_their_task() {
     let w = World::new().await;
     w.store
