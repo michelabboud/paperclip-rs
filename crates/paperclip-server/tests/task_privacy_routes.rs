@@ -7313,7 +7313,7 @@ async fn services_run_in_the_working_copy_of_a_task() {
 async fn a_run_gets_the_services_of_its_project() {
     use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
     use paperclip_domain::HeartbeatRunStatus;
-    use paperclip_server::services::{heartbeat, run_services};
+    use paperclip_server::services::{heartbeat, run_services, workspace_services};
     use tokio_util::sync::CancellationToken;
 
     let w = World::new().await;
@@ -7467,7 +7467,7 @@ async fn a_run_gets_the_services_of_its_project() {
         "{said}"
     );
     // Nor on a branch that nobody agreed to who may name commands.
-    policy("isolated_workspace", both).await;
+    policy("isolated_workspace", both.clone()).await;
     let named = "UPDATE issues SET workspace_refs_unconfirmed = 1 WHERE id = ?";
     w.run(named, task).await;
     let said = work().await.unwrap_err();
@@ -7529,6 +7529,16 @@ async fn a_run_gets_the_services_of_its_project() {
     let mut left = live().await;
     left.sort();
     assert_eq!(left, ["stays", "web"]);
+    // What a run got is not what people want: the server does not start it.
+    let paths = home.clone();
+    let config = Config::from_getter(|key| {
+        (key == "PAPERCLIP_HOME").then(|| paths.to_string_lossy().into_owned())
+    });
+    let state = AppState::new(w.store.clone(), config.unwrap());
+    workspace_services::start_wanted(state.clone()).await;
+    let mut left = live().await;
+    left.sort();
+    assert_eq!(left, ["stays", "web"]);
     // The policy that is new counts for one that runs for the runs, and what
     // is not set up any more goes.
     let ends = json!([one(
@@ -7539,11 +7549,25 @@ async fn a_run_gets_the_services_of_its_project() {
     let (_, services) = work().await.unwrap();
     assert_eq!(reused(&services), [("stays".to_owned(), true)]);
     assert_eq!(live().await, ["web"]);
+    // Nor when the project sets up none any more, which ends what was there
+    // for its runs.
+    policy("isolated_workspace", json!([one("stays", json!({}))])).await;
+    work().await.unwrap();
+    let mut left = live().await;
+    left.sort();
+    assert_eq!(left, ["stays", "web"]);
+    let none = json!({ "enabled": true, "defaultMode": "isolated_workspace" });
+    let set = w.store.set_project_execution_policy(w.company, site, &none);
+    set.await.unwrap();
+    assert_eq!(work().await.unwrap().0, "");
+    workspace_services::start_wanted(state).await;
+    assert_eq!(live().await, ["web"]);
     let stop = format!("{tree}/runtime-services/stop");
     let (status, told) = w.send("POST", &stop, STRANGER, Some(json!({}))).await;
     assert_eq!(status, StatusCode::OK, "{told}");
     assert!(live().await.is_empty());
     // An agent whose work is not trusted gets none.
+    policy("isolated_workspace", both.clone()).await;
     let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
     let set = "UPDATE agents SET permissions = ? WHERE id = ?";
     w.exec(set, &[&low.to_string(), &w.agent.to_string()]).await;

@@ -378,9 +378,14 @@ impl ServiceAction {
         let store = &self.state.store;
         let run = !self.chosen.start.is_empty();
         let changed = if run { &started } else { &self.chosen.changed };
-        if !changed.is_empty() {
+        // What is there for a run is not what people want to run on.
+        let for_run = run && self.starter.used_by.is_some();
+        if !changed.is_empty() && !for_run {
             let changed: Vec<String> = changed.iter().map(|at| services[*at].id.clone()).collect();
-            let next = |config: &Value| workspace_services::wanted_after(config, &changed, run);
+            let in_worktree = matches!(self.site, ServiceSite::Task { .. });
+            let next = |config: &Value| {
+                workspace_services::wanted_after(config, &changed, run, in_worktree)
+            };
             let saved = store.want_workspace_services(self.site, next);
             saved.await.map_err(|err| {
                 tracing::error!(?err, id = %self.site.id(), "wanted services not saved");

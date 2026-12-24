@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use paperclip_db::workspace_operations::{NewTaskWorkspaceJob, SiteJob, WorkspaceJobEnd};
-use paperclip_db::workspace_services::{ServiceSite, UnusedService};
+use paperclip_db::workspace_services::{ServiceSite, UnusedService, WorkspaceService};
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
 use serde_json::{Value, json};
@@ -21,7 +21,8 @@ use crate::services::workspace_commands::{
     JobActor, WorkspaceCommand, beating, commands, file_end, filled,
 };
 use crate::services::workspace_services::{
-    Begun, ServiceHost, ServiceToStart, Starter, check_usable, services, set_runtime, start, stop,
+    Begun, NEW, ServiceHost, ServiceToStart, Starter, check_usable, services, set_runtime, start,
+    stop,
 };
 use crate::services::worktree_commands::{before_services, taken};
 
@@ -54,17 +55,38 @@ struct Done {
 }
 
 /// The services a run gets: all that nobody stopped (TS: `running` unless
-/// it is said otherwise).
+/// it is said otherwise). Those of the project's own folder are started by
+/// people.
 fn for_a_run(workspace: &Value) -> Vec<(usize, WorkspaceCommand)> {
+    if workspace["forRuns"] != true {
+        return Vec::new();
+    }
     let config = &workspace["runtimeConfig"];
     let all = commands(&config["workspaceRuntime"]);
     let usual = config["desiredState"].as_str().unwrap_or("running");
     let found = services(&all).into_iter().enumerate();
     let found = found.filter(|(at, command)| {
         let state = config["serviceStates"][at.to_string()].as_str();
-        state.unwrap_or(usual) == "running" && command.disabled_reason.is_none()
+        ["running", NEW].contains(&state.unwrap_or(usual)) && command.disabled_reason.is_none()
     });
     found.map(|(at, command)| (at, command.clone())).collect()
+}
+
+/// The services that were there for runs and are not set up any more. Each
+/// can hold a port that others need.
+async fn left_over(
+    store: &Store,
+    site: ServiceSite,
+    workspace: &Value,
+) -> Result<Vec<WorkspaceService>, StoreError> {
+    let all = commands(&workspace["runtimeConfig"]["workspaceRuntime"]);
+    let known = |id: &str| services(&all).iter().any(|command| command.id == id);
+    let mut found = store.services_of(site).await?;
+    found.retain(|service| {
+        let set_up = service.command_id.as_deref().is_some_and(known);
+        service.live && service.used_by.is_some() && !set_up
+    });
+    Ok(found)
 }
 
 /// The workspace as it is now, when something may start there.
@@ -82,22 +104,21 @@ async fn start_all(host: &ServiceHost<'_>, site: ServiceSite, starter: &Starter)
     let mut done = Done::default();
     let work = async {
         let mut workspace = usable(host.store, site).await?;
-        let known = host.store.services_of(site).await.map_err(|err| {
+        let unread = |err: StoreError| {
             tracing::error!(?err, id = %site.id(), "services not read");
             "The services could not be read".to_owned()
-        })?;
+        };
+        let known = host.store.services_of(site).await.map_err(unread)?;
         let runs = |command: &WorkspaceCommand| {
             let id = Some(command.id.as_str());
             let mut live = known.iter().filter(|service| service.live);
             live.any(|service| service.command_id.as_deref() == id)
         };
-        // One that is not set up any more can hold a port they need.
-        let all = commands(&workspace["runtimeConfig"]["workspaceRuntime"]);
-        let known_id = |id: &str| services(&all).iter().any(|command| command.id == id);
-        for old in known.iter().filter(|old| old.live && old.used_by.is_some()) {
-            if !old.command_id.as_deref().is_some_and(known_id) {
-                stop(host.store, old).await?;
-            }
+        for old in left_over(host.store, site, &workspace)
+            .await
+            .map_err(unread)?
+        {
+            stop(host.store, &old).await?;
         }
         if !for_a_run(&workspace)
             .iter()
@@ -143,26 +164,23 @@ pub async fn services_of_run(
     // What people said for this one alone stays.
     let settle = |own: &mut Value, config: &mut Value, of_project: &Value| {
         if own["workspaceRuntime"] != true && config["workspaceRuntime"] != wanted {
-            set_runtime(config, of_project, &wanted, "running");
+            set_runtime(config, of_project, &wanted);
         }
     };
     store.change_worktree_settings(workspace_id, settle).await?;
     let Some(workspace) = store.service_workspace(site).await? else {
         return Ok(Vec::new());
     };
-    // Those of the project's own folder are started by people.
     let all = commands(&workspace["runtimeConfig"]["workspaceRuntime"]);
-    if workspace["forRuns"] != true || services(&all).is_empty() {
-        return Ok(Vec::new());
-    }
-    if !agent_has_standard_trust(store, run.company_id, agent.id, Some(run.id)).await? {
+    let any = workspace["forRuns"] == true && !services(&all).is_empty();
+    if any && !agent_has_standard_trust(store, run.company_id, agent.id, Some(run.id)).await? {
         return Err(RunFolderError::Refused(
             "Services are set up for the runs of this task, and an agent whose work is not \
              trusted does not get any."
                 .to_owned(),
         ));
     }
-    if for_a_run(&workspace).is_empty() {
+    if for_a_run(&workspace).is_empty() && left_over(store, site, &workspace).await?.is_empty() {
         return Ok(Vec::new());
     }
     check_usable(&workspace).map_err(|why| RunFolderError::Refused(why.to_owned()))?;
@@ -367,7 +385,8 @@ async fn release_in(store: &Store, first: &UnusedService) -> Result<(), StoreErr
             if let Err(why) = stop(store, &unused.service).await {
                 failed.push(why);
                 // Not tried for ever: it is shown, and people can stop it.
-                store.service_used_by(unused.service.id, None).await?;
+                let (id, by) = (unused.service.id, unused.service.used_by);
+                store.keep_service(id, by, &Value::Null, false).await?;
             }
         }
         Ok::<_, StoreError>(failed)
@@ -410,7 +429,6 @@ pub async fn watch_unused(store: Store, shutdown: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paperclip_db::workspace_services::WorkspaceService;
 
     #[test]
     fn a_service_nobody_uses_goes_when_its_policy_says_so() {
@@ -485,7 +503,7 @@ mod tests {
             config["workspaceRuntime"] = json!({ "services": [
                 { "name": "web", "command": "a" }, { "name": "api", "command": "b" },
             ] });
-            let found = for_a_run(&json!({ "runtimeConfig": config }));
+            let found = for_a_run(&json!({ "forRuns": true, "runtimeConfig": config }));
             found.into_iter().map(|(at, _)| at).collect()
         };
         assert_eq!(names(json!({})), [0, 1]);
@@ -493,8 +511,11 @@ mod tests {
         assert_eq!(names(json!({ "serviceStates": { "1": "manual" } })), [0]);
         let stopped = json!({ "desiredState": "stopped", "serviceStates": { "1": "running" } });
         assert_eq!(names(stopped), [1]);
+        let new =
+            json!({ "desiredState": "stopped", "serviceStates": { "0": NEW, "1": "stopped" } });
+        assert_eq!(names(new), [0]);
         // Nor what somebody turned off.
-        let off = json!({ "runtimeConfig": { "workspaceRuntime": { "services": [
+        let off = json!({ "forRuns": true, "runtimeConfig": { "workspaceRuntime": { "services": [
             { "name": "web", "command": "a", "disabledReason": "broken" },
         ] } } });
         assert!(for_a_run(&off).is_empty());

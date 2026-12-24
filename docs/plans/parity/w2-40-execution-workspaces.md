@@ -328,7 +328,8 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 
 - B1 The services in the policy of a project start before a run begins in the
   worktree of its task, all that nobody stopped there. A run does not begin
-  without them. Those of the project's own folder are started by people.
+  without them, nor while one that is not set up any more cannot be stopped.
+  Those of the project's own folder are started by people.
 - B2 They are saved with the worktree. Settings somebody gave it alone (O4)
   stay until they are taken back. A service that is set up anew takes along
   whether it should run.
@@ -340,7 +341,8 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   knows which run used it, so this also holds after a restart of the server;
   in TS it does not. One that people start themselves is theirs, also while
   a run works with it; in TS it ends with the run. One an agent starts in a
-  run counts as that run's.
+  run counts as that run's, and is not started again with the server. Who
+  started it last counts: when a crash ended it, the next run or agent.
 - B5 The run is told of them in `PAPERCLIP_RUNTIME_SERVICES_JSON` and
   `PAPERCLIP_RUNTIME_PRIMARY_URL`, the task in a comment when one is new, as
   in TS, but without folders of the host. TS also comments on a new worktree

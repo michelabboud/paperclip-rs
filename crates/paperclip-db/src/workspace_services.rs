@@ -444,17 +444,6 @@ impl Store {
         Ok(noted.rows_affected() > 0)
     }
 
-    /// A service that runs already is there for this run from now on, or for
-    /// nobody in particular.
-    pub async fn service_used_by(&self, id: Uuid, run_id: Option<Uuid>) -> StoreResult<()> {
-        sqlx::query("UPDATE workspace_runtime_services SET used_by_run_id = ? WHERE id = ?")
-            .bind(run_id.map(|id| id.to_string()))
-            .bind(id.to_string())
-            .execute(self.pool())
-            .await?;
-        Ok(())
-    }
-
     /// A service runs on with other settings for its end.
     pub async fn keep_service(
         &self,
@@ -490,7 +479,8 @@ impl Store {
     }
 
     /// The services that were there for a run and can end by themselves,
-    /// where no run works any more: of one working copy, or of all.
+    /// where no run works any more, neither there nor the one that started
+    /// them: of one working copy, or of all.
     pub async fn unused_services(
         &self,
         workspace_id: Option<Uuid>,
@@ -505,10 +495,12 @@ impl Store {
         let sql = format!(
             "SELECT {}, s.execution_workspace_id, s.lifecycle, s.stop_policy_json, \
                w.provider_ref AS folder, \
-               COALESCE((SELECT MAX(r.finished_at) {THERE}), s.last_used_at) AS since \
+               COALESCE(NULLIF(MAX(COALESCE((SELECT MAX(r.finished_at) {THERE}), ''), \
+                 COALESCE(u.finished_at, '')), ''), s.last_used_at) AS since \
              FROM workspace_runtime_services s \
              JOIN execution_workspaces w ON w.id = s.execution_workspace_id \
-             WHERE s.used_by_run_id IS NOT NULL AND s.status IN {LIVE} \
+             JOIN heartbeat_runs u ON u.id = s.used_by_run_id AND u.status <> 'running' \
+             WHERE s.status IN {LIVE} \
                AND (s.lifecycle = 'ephemeral' OR CASE WHEN json_valid(s.stop_policy_json) \
                  THEN json_extract(s.stop_policy_json, '$.type') END \
                  IN ('on_run_finish', 'idle_timeout')) \
