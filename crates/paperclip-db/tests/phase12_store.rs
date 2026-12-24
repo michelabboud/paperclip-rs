@@ -1269,7 +1269,7 @@ fn import_apply_projects_happy_skip_and_rollback() {
         let binding_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM company_secret_bindings \
              WHERE company_id = ? AND target_type = 'project' AND target_id = ? \
-             AND config_path = 'TOKEN'",
+             AND config_path = 'env.TOKEN'",
         )
         .bind(company.id.to_string())
         .bind(project_id.to_string())

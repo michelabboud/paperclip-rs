@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
@@ -46,27 +46,33 @@ impl From<sqlx::Error> for SecretRemovalError {
     }
 }
 
-/// Where in the settings the value stands, or nothing for a use that is no
-/// setting. What an agent has access to is one of those.
-fn path_of<'a>(kind: &str, config_path: &'a str) -> Option<Vec<&'a str>> {
+/// Where in the settings the value can stand, or nothing for a use that is
+/// no setting. What an agent has access to is one of those. Imports used to
+/// save the name of a variable alone, without `env.`.
+fn paths_of<'a>(kind: &str, config_path: &'a str) -> Vec<Vec<&'a str>> {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let variable = config_path.strip_prefix("env.").filter(|name| {
+    let is_name = |name: &str| {
         !name.is_empty()
             && !name.starts_with(|c: char| c.is_ascii_digit())
             && name.chars().all(word)
-    });
-    match (kind, variable) {
-        ("agent", Some(name)) => Some(vec!["env", name]),
-        ("environment" | "project" | "routine", Some(name)) => Some(vec![name]),
-        ("agent", None)
-            if !config_path.is_empty()
+    };
+    let (name, prefixed) = match config_path.strip_prefix("env.") {
+        Some(name) => (name, true),
+        None => (config_path, false),
+    };
+    match kind {
+        "environment" if !name.is_empty() => vec![vec![name]],
+        "project" | "routine" if is_name(name) => vec![vec![name]],
+        "agent" if prefixed && is_name(name) => vec![vec!["env", name]],
+        "agent"
+            if !prefixed
+                && !config_path.is_empty()
                 && config_path != "env"
-                && !config_path.starts_with("env.")
                 && !config_path.starts_with("access.") =>
         {
-            Some(vec![config_path])
+            vec![vec![config_path], vec!["env", config_path]]
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -109,7 +115,7 @@ async fn uses_on(
         let (kind, config_path) = (text(row, "target_type")?, text(row, "config_path")?);
         let target = Uuid::parse_str(&text(row, "target_id")?);
         if let Ok(target) = target
-            && path_of(&kind, &config_path).is_some()
+            && !paths_of(&kind, &config_path).is_empty()
         {
             uses.push(SecretUse {
                 kind,
@@ -118,26 +124,68 @@ async fn uses_on(
             });
         }
     }
+    // An environment names its secrets in its settings alone.
+    let rows = sqlx::query(
+        "SELECT id, env_vars_json FROM environments WHERE env_vars_json LIKE ? ORDER BY id",
+    )
+    .bind(format!("%\"{secret_id}\"%"))
+    .fetch_all(&mut *conn)
+    .await?;
+    for row in &rows {
+        let target = parse_uuid("id", &text(row, "id")?)?;
+        let env = serde_json::from_str::<Value>(&text(row, "env_vars_json")?).unwrap_or_default();
+        for (name, value) in env.as_object().into_iter().flatten() {
+            let used = SecretUse {
+                kind: "environment".to_owned(),
+                target,
+                config_path: format!("env.{name}"),
+            };
+            let refers = value["type"] == "secret_ref" && value["secretId"] == json!(secret_id);
+            if refers && !uses.contains(&used) {
+                uses.push(used);
+            }
+        }
+    }
     Ok(uses)
 }
 
-/// The connection that signs in with this secret, if there is one.
+/// The connection that signs in with this secret, if there is one, or the
+/// chat channel that checks its messages with it. The secret of an OAuth
+/// client is known by its name, which names the connection.
 async fn sign_in_on(
     conn: &mut AnyConnection,
     company_id: Uuid,
     secret_id: Uuid,
 ) -> StoreResult<Option<String>> {
+    let channel: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(name, provider) FROM chat_endpoints \
+         WHERE company_id = ? AND status NOT IN ('revoked', 'archived') \
+           AND (signing_secret_id = ? OR webhook_secret_id = ?) \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(company_id.to_string())
+    .bind(secret_id.to_string())
+    .bind(secret_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if channel.is_some() {
+        return Ok(channel);
+    }
     Ok(sqlx::query_scalar(
         "SELECT c.name FROM tool_connections c \
          WHERE c.company_id = ? AND c.status <> 'archived' \
            AND (c.credential_secret_refs LIKE ? OR EXISTS (SELECT 1 FROM connection_grants g \
              WHERE g.company_id = c.company_id AND g.connection_id = c.id \
-               AND g.status <> 'revoked' AND g.credential_secret_refs LIKE ?)) \
+               AND g.status <> 'revoked' AND g.credential_secret_refs LIKE ?) \
+             OR EXISTS (SELECT 1 FROM company_secrets s WHERE s.id = ? \
+               AND s.company_id = c.company_id \
+               AND s.name = 'tool_oauth:' || c.id || ':oauth.client_secret')) \
          ORDER BY c.name LIMIT 1",
     )
     .bind(company_id.to_string())
     .bind(format!("%\"{secret_id}\"%"))
     .bind(format!("%\"{secret_id}\"%"))
+    .bind(secret_id.to_string())
     .fetch_optional(&mut *conn)
     .await?)
 }
@@ -176,11 +224,15 @@ async fn clear_on(
         .await?;
     let saved: Option<String> = row.map(|row| row.try_get("env")).transpose()?.flatten();
     let settings = saved.and_then(|saved| serde_json::from_str::<Value>(&saved).ok());
-    let (Some(mut settings), Some(path)) = (settings, path_of(&used.kind, &used.config_path))
-    else {
+    let Some(mut settings) = settings else {
         return Ok(false);
     };
-    if !take_out(&mut settings, &path, &secret_id.to_string()) {
+    let secret = secret_id.to_string();
+    let mut taken = false;
+    for path in paths_of(&used.kind, &used.config_path) {
+        taken |= take_out(&mut settings, &path, &secret);
+    }
+    if !taken {
         return Ok(false);
     }
     sqlx::query(write)
@@ -211,6 +263,30 @@ impl Store {
     ) -> StoreResult<Option<String>> {
         let mut conn = self.pool().acquire().await?;
         sign_in_on(&mut conn, company_id, secret_id).await
+    }
+
+    /// The same for the values people have of a personal secret.
+    pub async fn definition_sign_in(
+        &self,
+        company_id: Uuid,
+        definition_id: Uuid,
+    ) -> StoreResult<Option<String>> {
+        let mut conn = self.pool().acquire().await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM company_secrets WHERE company_id = ? \
+             AND user_secret_definition_id = ? AND deleted_at IS NULL ORDER BY id",
+        )
+        .bind(company_id.to_string())
+        .bind(definition_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        for id in ids {
+            let found = sign_in_on(&mut conn, company_id, parse_uuid("id", &id)?).await?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
     }
 
     /// Delete a secret of the company. `uses` are the ones the caller may
@@ -289,21 +365,25 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn only_settings_have_a_path() {
-        for (kind, config_path, path) in [
-            ("agent", "env.KEY", Some(vec!["env", "KEY"])),
-            ("agent", "apiKey", Some(vec!["apiKey"])),
-            ("agent", "access.KEY", None),
-            ("agent", "env.a-b", None),
-            ("agent", "env", None),
-            ("routine", "env.KEY", Some(vec!["KEY"])),
-            ("project", "KEY", None),
-            ("plugin", "env.KEY", None),
+        for (kind, config_path, paths) in [
+            ("agent", "env.KEY", vec![vec!["env", "KEY"]]),
+            (
+                "agent",
+                "apiKey",
+                vec![vec!["apiKey"], vec!["env", "apiKey"]],
+            ),
+            ("agent", "access.KEY", vec![]),
+            ("agent", "env.a-b", vec![]),
+            ("agent", "env", vec![]),
+            ("routine", "env.KEY", vec![vec!["KEY"]]),
+            ("environment", "env.a-b", vec![vec!["a-b"]]),
+            ("project", "KEY", vec![vec!["KEY"]]),
+            ("plugin", "env.KEY", vec![]),
         ] {
-            assert_eq!(path_of(kind, config_path), path, "{kind} {config_path}");
+            assert_eq!(paths_of(kind, config_path), paths, "{kind} {config_path}");
         }
     }
 

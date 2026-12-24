@@ -767,18 +767,9 @@ pub(crate) async fn patch_secret(
                 "field status must be one of: active, disabled, archived",
             ));
         }
-        if status != "active"
-            && let Some(name) = state.store.secret_sign_in(cid, secret.id).await?
-        {
-            return Err(ApiError::detailed(
-                StatusCode::CONFLICT,
-                format!(
-                    "This secret is the saved sign-in for \"{name}\". Disconnect that account \
-                     instead of disabling its secret."
-                ),
-                "secret_used_by_connection",
-                json!({}),
-            ));
+        if status != "active" && secret.status == "active" {
+            let used = state.store.secret_sign_in(cid, secret.id).await?;
+            refuse_sign_in(used, "disabling")?;
         }
     }
     let updated = state
@@ -893,11 +884,32 @@ pub(crate) async fn secret_usage(
     if secret.scope != "company" {
         return Err(ApiError::not_found("secret not found"));
     }
-    let bindings = state
+    let mut bindings = state
         .store
         .list_secret_bindings(cid, secret.id)
         .await
         .map_err(ApiError::from)?;
+    // Environments name their secrets in their settings, without a binding.
+    for used in state.store.secret_uses(cid, secret.id).await? {
+        let known = bindings.iter().any(|row| {
+            row["targetType"] == used.kind
+                && row["targetId"] == json!(used.target)
+                && row["configPath"] == used.config_path
+        });
+        if !known {
+            bindings.push(json!({
+                "id": format!("{}:{}:{}", used.kind, used.target, used.config_path),
+                "companyId": cid,
+                "secretId": secret.id,
+                "targetType": used.kind,
+                "targetId": used.target,
+                "configPath": used.config_path,
+                "versionSelector": "latest",
+                "required": true,
+                "label": null,
+            }));
+        }
+    }
     let bindings = with_targets(&state, &actor, cid, bindings).await?;
     json_response(
         StatusCode::OK,
@@ -929,6 +941,17 @@ async fn with_targets(
                         _ => agent.name.clone(),
                     };
                     (label, format!("/agents/{id}"), json!(agent.status))
+                }),
+            (Some("environment"), Some(id)) => store.get_environment(id).await?.map(|row| {
+                let href = "/company/settings/instance/environments".to_owned();
+                (row.name, href, json!(row.status))
+            }),
+            // The list of routines names them all to everyone.
+            (Some("routine"), Some(id)) => found(store.get_routine(id).await)?
+                .filter(|row| row["companyId"] == json!(company_id))
+                .and_then(|row| {
+                    let title = row["title"].as_str()?.to_owned();
+                    Some((title, format!("/routines/{id}"), row["status"].clone()))
                 }),
             (Some("project"), Some(id)) if readable.contains(&id) => {
                 found(store.get_project(id).await)?.map(|project| {
@@ -1015,9 +1038,17 @@ pub(crate) async fn delete_secret(
                 "reason": proposal.resolution_reason,
             });
             let (by, action) = (board_user_id(&actor), "secret.proposal.rejected");
-            log_proposal_activity(&state, proposal, "user", &by, action, details).await?;
+            // The secret is gone by now, whatever happens to its entries.
+            let filed = log_proposal_activity(&state, proposal, "user", &by, action, details).await;
+            if let Err(err) = filed {
+                tracing::error!(?err, id = %proposal.id, "rejected proposal not filed");
+            }
         }
     } else {
+        refuse_sign_in(
+            state.store.secret_sign_in(cid, secret.id).await?,
+            "deleting",
+        )?;
         state
             .store
             .delete_secret(secret.id)
@@ -1083,6 +1114,10 @@ async fn check_may_clear(
             }
             "project" => Some(used.target),
             "routine" => {
+                match assert_company_permission(state, actor, company_id, "tasks:assign").await {
+                    Err(ApiError::Forbidden(_)) => return Err(denied()),
+                    checked => checked?,
+                }
                 let routine = found(state.store.get_routine(used.target).await)?;
                 let project = routine.as_ref().and_then(|row| row["projectId"].as_str());
                 project.and_then(|id| Uuid::parse_str(id).ok())
@@ -1095,6 +1130,22 @@ async fn check_may_clear(
         }
     }
     Ok(())
+}
+
+/// What a connection signs in with is changed by disconnecting it.
+fn refuse_sign_in(used_by: Option<String>, change: &str) -> Result<(), ApiError> {
+    let Some(name) = used_by else {
+        return Ok(());
+    };
+    Err(ApiError::detailed(
+        StatusCode::CONFLICT,
+        format!(
+            "This secret is the saved sign-in for \"{name}\". Disconnect that account instead of \
+             {change} its secret."
+        ),
+        "secret_used_by_connection",
+        json!({}),
+    ))
 }
 
 fn removal_error(err: SecretRemovalError) -> ApiError {
@@ -3019,6 +3070,13 @@ async fn patch_definition(
             return Err(ApiError::validation("field status must be a string"));
         }
     };
+    if let Some(status) = status_patch.as_deref().filter(|status| *status != "active") {
+        let deleting = status == "deleted";
+        if deleting || existing.status == "active" {
+            let used = state.store.definition_sign_in(cid, existing.id).await?;
+            refuse_sign_in(used, if deleting { "deleting" } else { "disabling" })?;
+        }
+    }
     if let Some(status) = &status_patch {
         patch["status"] = Value::String(status.clone());
     }
@@ -3097,6 +3155,7 @@ async fn delete_definition(
     let cid = path_uuid(&cid)?;
     require_definition_admin(&state, &actor, cid).await?;
     let id = Uuid::parse_str(&definition_id).map_err(|_| definition_not_found())?;
+    refuse_sign_in(state.store.definition_sign_in(cid, id).await?, "deleting")?;
     let removed = state
         .store
         .soft_delete_user_secret_definition(cid, id, Some(&board_user_id(&actor)), None)
@@ -3626,6 +3685,13 @@ async fn patch_my_secret(
         let rotated = rotate_my_secret_value(&state, &actor, cid, &owner, &secret, &input).await?;
         return json_response(StatusCode::OK, metadata(&rotated));
     }
+    if let Some(status) = status_patch.as_deref().filter(|status| *status != "active") {
+        let deleting = status == "deleted";
+        if deleting || secret.status == "active" {
+            let used = state.store.secret_sign_in(cid, secret.id).await?;
+            refuse_sign_in(used, if deleting { "deleting" } else { "disabling" })?;
+        }
+    }
     if status_patch.as_deref() == Some("deleted") {
         state
             .store
@@ -3683,6 +3749,10 @@ async fn delete_my_secret(
     require_company_board(&actor, cid)?;
     let owner = me_owner(&actor)?;
     let secret = fetch_own_user_secret(&state, cid, &owner, &secret_id).await?;
+    refuse_sign_in(
+        state.store.secret_sign_in(cid, secret.id).await?,
+        "deleting",
+    )?;
     state
         .store
         .delete_secret(secret.id)

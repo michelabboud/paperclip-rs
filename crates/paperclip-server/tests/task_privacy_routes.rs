@@ -4167,11 +4167,18 @@ async fn a_routines_run_finds_its_environment() {
     let why = fire(&one, STRANGER, None).await.unwrap_err();
     assert!(why.contains("not configured"), "{why}");
 
-    // A deleted secret stops the run, and says which.
-    patch(json!({ "env": { "TOKEN": token(&other, json!("latest")) } })).await;
+    // A deleted secret is taken out of the routine. Where one is still
+    // named, the run stops and says which.
+    let left = json!({ "TOKEN": token(&other, json!("latest")) });
+    patch(json!({ "env": left })).await;
     let path = format!("/api/companies/{}/secrets/{other}", w.company);
     let (status, _) = w.send("DELETE", &path, ADMIN, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let found = fire(&one, STRANGER, None).await.unwrap();
+    assert_eq!(found, "of the agent|of the agent||");
+    let routine = routine.to_string();
+    let sql = "UPDATE routines SET env = ?1 WHERE id = ?2";
+    w.exec(sql, &[&left.to_string(), &routine]).await;
     let why = fire(&one, STRANGER, None).await.unwrap_err();
     assert!(why.contains("The secret for TOKEN is deleted"), "{why}");
     let _ = std::fs::remove_file(&marker);
@@ -5322,4 +5329,264 @@ async fn a_deleted_secret_leaves_the_settings_that_used_it() {
         .send("POST", &format!("{path}/rotate"), ADMIN, Some(body))
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// What else a deletion reaches: environments, private projects, open
+/// proposals, and imports from before.
+#[tokio::test]
+async fn deleting_a_secret_reaches_every_place_that_names_it() {
+    let w = World::with_secrets().await;
+    let company = w.company.to_string();
+    let agent = w.agent.to_string();
+    let secrets = format!("/api/companies/{company}/secrets");
+    let saved = async |sql: &'static str, id: &str| -> Value {
+        let text: String = sqlx::query_scalar(sql)
+            .bind(id.to_owned())
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let bind = async |secret: &str, kind: &str, target: &str, path: &str| {
+        w.exec(
+            "INSERT INTO company_secret_bindings (id, company_id, secret_id, target_type, \
+             target_id, config_path, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            &[
+                &Uuid::now_v7().to_string(),
+                &company,
+                secret,
+                kind,
+                target,
+                path,
+                STAMP,
+            ],
+        )
+        .await;
+    };
+    let one = w.secret("ONE", "words").await;
+    let named = json!({ "type": "secret_ref", "secretId": one });
+    let env = json!({ "KEY": named, "STAYS": { "type": "plain", "value": "y" } });
+    let left = json!({ "STAYS": env["STAYS"] });
+
+    // An environment has no binding for what it names.
+    let place = Uuid::now_v7().to_string();
+    let twice = json!({ "KEY": named, "SAME": named, "STAYS": env["STAYS"] });
+    w.exec(
+        "INSERT INTO environments (id, name, env_vars_json, created_at, updated_at) \
+         VALUES (?1, 'Shared box', ?2, ?3, ?3)",
+        &[&place, &twice.to_string(), STAMP],
+    )
+    .await;
+    let vault = w.private_project().await.to_string();
+    let sql = "UPDATE projects SET env = ?1 WHERE id = ?2";
+    w.exec(sql, &[&env.to_string(), &vault]).await;
+    bind(&one, "project", &vault, "env.KEY").await;
+    // An import used to save the name of the variable alone.
+    let config = json!({ "command": "true", "env": env });
+    let sql = "UPDATE agents SET adapter_config = ?1 WHERE id = ?2";
+    w.exec(sql, &[&config.to_string(), &agent]).await;
+    bind(&one, "agent", &agent, "KEY").await;
+    let body = json!({ "title": "Daily", "assigneeAgentId": agent });
+    let routines = format!("/api/companies/{company}/routines");
+    let (status, made) = w.send("POST", &routines, ADMIN, Some(body)).await;
+    assert!(status.is_success(), "{made}");
+    let routine = made["id"].as_str().unwrap().to_owned();
+    let sql = "UPDATE routines SET env = ?1 WHERE id = ?2";
+    w.exec(sql, &[&env.to_string(), &routine]).await;
+    bind(&one, "routine", &routine, "env.KEY").await;
+
+    // They are all listed by name.
+    let path = format!("{secrets}/{one}/usage");
+    let (status, usage) = w.send("GET", &path, ADMIN, None).await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    let mut labels: Vec<_> = usage["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let label = row["target"]["label"].as_str().unwrap();
+            (row["targetType"].as_str().unwrap(), label)
+        })
+        .filter(|(kind, _)| *kind != "agent")
+        .collect();
+    labels.sort_unstable();
+    let expected = [
+        ("environment", "Shared box"),
+        ("environment", "Shared box"),
+        ("project", "Vault"),
+        ("routine", "Daily"),
+    ];
+    assert_eq!(labels, expected);
+
+    // A proposal to use it is turned down.
+    let run = Uuid::now_v7().to_string();
+    w.exec(
+        "INSERT INTO heartbeat_runs (id, company_id, agent_id, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?4)",
+        &[&run, &company, &agent, STAMP],
+    )
+    .await;
+    w.exec(
+        "INSERT INTO company_secret_proposals (id, company_id, kind, justification, secret_id, \
+         target_type, target_id, config_path, proposed_by_agent_id, origin_run_id, expires_at, \
+         created_at, updated_at) \
+         VALUES (?1, ?2, 'binding', 'why', ?3, 'agent', ?4, 'env.KEY', ?4, ?5, ?6, ?6, ?6)",
+        &[
+            &Uuid::now_v7().to_string(),
+            &company,
+            &one,
+            &agent,
+            &run,
+            STAMP,
+        ],
+    )
+    .await;
+
+    // Nothing happens when it is used where the caller was not asked about.
+    let by = paperclip_db::IssueCreator::default();
+    let id: Uuid = one.parse().unwrap();
+    let raced = w.store.remove_company_secret(w.company, id, &[], &by).await;
+    let changed = paperclip_db::secret_removal::SecretRemovalError::Changed;
+    assert_eq!(raced.unwrap_err().to_string(), changed.to_string());
+    let agents = "SELECT adapter_config FROM agents WHERE id = ?";
+    assert_eq!(saved(agents, &agent).await, config);
+
+    // Someone who may not change the environment does not delete it.
+    let path = format!("{secrets}/{one}");
+    let (status, body) = w.send("DELETE", &path, STRANGER, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = w.send("DELETE", &path, ADMIN, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let places = "SELECT env_vars_json FROM environments WHERE id = ?";
+    assert_eq!(saved(places, &place).await, left);
+    let projects = "SELECT env FROM projects WHERE id = ?";
+    assert_eq!(saved(projects, &vault).await, left);
+    assert_eq!(saved(agents, &agent).await["env"], left);
+    let newest = "SELECT snapshot FROM routine_revisions WHERE routine_id = ? \
+                  ORDER BY revision_number DESC LIMIT 1";
+    let newest = saved(newest, &routine).await.to_string();
+    assert!(
+        newest.contains("STAYS") && !newest.contains("KEY"),
+        "{newest}"
+    );
+    let turned_down: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activity_log WHERE action = 'secret.proposal.rejected'",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(turned_down, 1);
+    // The agent can be saved again.
+    let path = format!("/api/agents/{agent}");
+    let (status, body) = w
+        .send(
+            "PATCH",
+            &path,
+            ADMIN,
+            Some(json!({ "adapterConfig": { "env": left } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // An agent whose instructions are kept elsewhere is not changed by a
+    // member.
+    let two = w.secret("TWO", "words").await;
+    let named = json!({ "type": "secret_ref", "secretId": two });
+    let config = json!({ "instructionsBundleMode": "external", "env": { "KEY": named } });
+    let sql = "UPDATE agents SET adapter_config = ?1 WHERE id = ?2";
+    w.exec(sql, &[&config.to_string(), &agent]).await;
+    bind(&two, "agent", &agent, "env.KEY").await;
+    let path = format!("{secrets}/{two}");
+    let (status, body) = w.send("DELETE", &path, STRANGER, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(saved(agents, &agent).await, config);
+}
+
+/// What an account or a channel signs in with stays while that is there.
+#[tokio::test]
+async fn a_saved_sign_in_is_neither_deleted_nor_switched_off() {
+    let w = World::with_secrets().await;
+    let company = w.company.to_string();
+    let conflict = StatusCode::CONFLICT;
+    w.exec(
+        "INSERT INTO tool_applications (id, company_id, name, type, created_at, updated_at) \
+         VALUES ('a', ?1, 'App', 'mcp_http', ?2, ?2)",
+        &[&company, STAMP],
+    )
+    .await;
+    w.exec(
+        "INSERT INTO tool_connections (id, company_id, application_id, name, uid, transport, \
+         created_at, updated_at) VALUES ('c', ?1, 'a', 'Mail', 'mail', 'mcp_remote', ?2, ?2)",
+        &[&company, STAMP],
+    )
+    .await;
+    let grant = async |id: &str, secret: &str| {
+        let refs = json!([{ "secretId": secret, "configPath": "token" }]).to_string();
+        w.exec(
+            "INSERT INTO connection_grants (id, company_id, connection_id, kind, \
+             subject_user_id, credential_secret_refs, created_at, updated_at) \
+             VALUES (?1, ?2, 'c', 'user', ?1, ?3, ?4, ?4)",
+            &[id, &company, &refs, STAMP],
+        )
+        .await;
+    };
+    let refused = async |method: &str, path: &str, key: &str, body: Option<Value>| {
+        let (status, body) = w.send(method, path, key, body).await;
+        assert_eq!(status, conflict, "{method} {path} {body}");
+        assert_eq!(body["code"], "secret_used_by_connection", "{path}");
+    };
+    let off = || Some(json!({ "status": "disabled" }));
+
+    let granted = w.secret("granted", "words").await;
+    grant("g1", &granted).await;
+    let client = w.secret("tool_oauth:c:oauth.client_secret", "words").await;
+    let signing = w.secret("signing", "words").await;
+    w.exec(
+        "INSERT INTO chat_endpoints (id, company_id, connection_id, provider, public_id, \
+         assigned_agent_id, signing_secret_id, capabilities, created_at, updated_at) \
+         VALUES ('e', ?1, 'c', 'slack', 'p', ?2, ?3, '{}', ?4, ?4)",
+        &[&company, &w.agent.to_string(), &signing, STAMP],
+    )
+    .await;
+    for secret in [&granted, &client, &signing] {
+        let path = format!("/api/companies/{company}/secrets/{secret}");
+        refused("DELETE", &path, ADMIN, None).await;
+        refused("PATCH", &path, ADMIN, off()).await;
+    }
+
+    // One's own as well, and what it is defined by.
+    w.own_secret(STRANGER, "mine", "words").await;
+    let mine: (String, String) = sqlx::query_as(
+        "SELECT id, user_secret_definition_id FROM company_secrets WHERE scope = 'user'",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    grant("g2", &mine.0).await;
+    let own = format!("/api/companies/{company}/me/user-secrets/{}", mine.0);
+    let defined = format!(
+        "/api/companies/{company}/user-secret-definitions/{}",
+        mine.1
+    );
+    for (path, key) in [(&own, STRANGER), (&defined, ADMIN)] {
+        refused("DELETE", path, key, None).await;
+        refused("PATCH", path, key, off()).await;
+        refused("PATCH", path, key, Some(json!({ "status": "deleted" }))).await;
+    }
+
+    // Until the account is disconnected and the channel is gone.
+    w.exec("UPDATE connection_grants SET status = 'revoked'", &[])
+        .await;
+    w.exec("UPDATE tool_connections SET status = 'archived'", &[])
+        .await;
+    w.exec("UPDATE chat_endpoints SET status = 'archived'", &[])
+        .await;
+    for secret in [&granted, &client, &signing] {
+        let path = format!("/api/companies/{company}/secrets/{secret}");
+        let (status, body) = w.send("DELETE", &path, ADMIN, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let (status, body) = w.send("DELETE", &own, STRANGER, None).await;
+    assert!(status.is_success(), "{body}");
 }
