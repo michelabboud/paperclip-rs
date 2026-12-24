@@ -2023,7 +2023,7 @@ async fn sent_policy(
     company_id: Uuid,
     body: &Value,
     saved: &Value,
-) -> Result<Option<Value>, ApiError> {
+) -> Result<Option<(Value, Option<bool>)>, ApiError> {
     let Some(sent) = body.get("executionWorkspacePolicy") else {
         return Ok(None);
     };
@@ -2045,8 +2045,8 @@ async fn sent_policy(
             ));
         }
     }
-    let new = new_project_policy(state, actor, company_id, sent, saved).await?;
-    Ok(Some(new))
+    let new = new_project_policy(state, actor, company_id, sent, saved);
+    Ok(Some(new.await?))
 }
 
 async fn create_project(
@@ -2088,10 +2088,10 @@ async fn create_project(
         }
         None => project,
     };
-    if let Some(policy) = &policy {
+    if let Some((policy, agreed)) = &policy {
         let store = &state.store;
         store
-            .replace_project_policy(cid, project.id, &Value::Null, policy)
+            .replace_project_policy(cid, project.id, &Value::Null, policy, *agreed)
             .await?;
     }
     let details = json!({ "goalId": project.goal_id });
@@ -2099,7 +2099,8 @@ async fn create_project(
     note_change(&state, &actor, cid, "project.created", entity, &details).await;
     let mut value = to_json(&project)?;
     if policy.is_some() {
-        value["executionWorkspacePolicy"] = workspace_policy::shown(policy.as_ref());
+        value["executionWorkspacePolicy"] =
+            workspace_policy::shown(policy.as_ref().map(|(policy, _)| policy));
     }
     created(value)
 }
@@ -2156,10 +2157,10 @@ async fn patch_project(
             lead_agent_id,
         )
         .await?;
-    if let Some(policy) = &policy_value {
+    if let Some((policy, agreed)) = &policy_value {
         state
             .store
-            .replace_project_policy(project.company_id, id, &saved_policy, policy)
+            .replace_project_policy(project.company_id, id, &saved_policy, policy, *agreed)
             .await?;
     }
     let details = changed_keys(&body);

@@ -9,7 +9,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::routing::{get, patch};
 use paperclip_adapters::git_close::{
-    ClosePlan, Saved, WorktreeState, look_at, remove_worktree, save_work,
+    ClosePlan, Saved, WorktreeState, hold_work, let_go, look_at, remove_worktree, save_work,
 };
 use paperclip_adapters::git_worktree::{GitError, branch_name};
 use paperclip_db::StoreError;
@@ -387,20 +387,27 @@ async fn take_files(
             ..ClosingNote::default()
         })
         .await?;
+        let held = format!("closing/{id}");
+        hold_work(&plan, &saved, &held).await.map_err(failed)?;
         said.extend(tear_down(&state.store, id, found, &state.shutdown).await);
-        if state.shutdown.is_cancelled() {
-            return Err("The server stopped before it was torn down".to_owned());
-        }
         // A command can change or take away anything, commits as well.
         plan.saved.clone_from(&saved.commit);
         plan.rescue = rescue_branch(found.task.as_deref(), id);
         saved = save_work(&plan).await.map_err(failed)?;
         tell(&saved, said);
+        // One the server stopped runs again.
+        let stopped = state.shutdown.is_cancelled();
         note(ClosingNote {
-            torn_down: true,
+            torn_down: !stopped,
             ..noted(&saved)
         })
         .await?;
+        if let Err(err) = let_go(&plan, &held).await {
+            tracing::warn!(%id, %err, "what was saved is still held");
+        }
+        if stopped {
+            return Err("The server stopped before it was torn down".to_owned());
+        }
     }
     let begin = note(ClosingNote {
         removing: true,

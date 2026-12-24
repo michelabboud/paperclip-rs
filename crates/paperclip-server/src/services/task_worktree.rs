@@ -24,7 +24,8 @@ const ISOLATED: &str = "isolated_workspace";
 const NOT_AGREED: &str = "Nobody who may name commands agreed to the branch this task works on, and \
      its project has commands that would run there. Somebody who may configure agents has to save \
      the workspace settings of the task, or the ref of the project's workspace, once more. If \
-     that was changed since the work began, close the workspace of the task instead.";
+     that was changed since the work began, close the workspace of the task and delete its \
+     branch instead.";
 
 /// What is set up about a worktree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,6 +36,9 @@ pub struct WantedWorktree {
     commands: WorktreeCommands,
     /// The task names a branch, and nobody who may name commands agreed.
     unconfirmed: bool,
+    /// The settings of the project say what it starts from or how it is
+    /// named.
+    of_policy: bool,
 }
 
 /// The worktree of a task, there for its run.
@@ -51,7 +55,9 @@ impl WantedWorktree {
     /// from, there or for the project.
     fn is_agreed(&self, of_project: &TaskFolder) -> bool {
         let of_workspace = self.base.is_none() && of_project.repo_ref.is_some();
-        !self.unconfirmed && (!of_workspace || of_project.refs_confirmed)
+        !self.unconfirmed
+            && (!of_workspace || of_project.refs_confirmed)
+            && (!self.of_policy || of_project.policy_confirmed)
     }
 
     /// The command that prepares it for each run.
@@ -180,6 +186,9 @@ pub fn folder_kind(
         parent: text("worktreeParentDir").map(PathBuf::from),
         commands,
         unconfirmed: task.refs_unconfirmed,
+        of_policy: ["baseRef", "branchTemplate"]
+            .iter()
+            .any(|key| filled(&project["workspaceStrategy"][*key]).is_some()),
     }))
 }
 
@@ -294,20 +303,12 @@ pub async fn worktree_of(
         plan.branch.clone_from(&had.branch);
         plan.place = Some(PathBuf::from(&had.folder));
     }
-    // It stays with the worktree, whatever is said later: that was made from
-    // what was asked for then.
     let agreed = wanted.is_agreed(of_project);
     let asked = format!("{:?} {:?}", plan.base, wanted.template);
-    let mut not_agreed = match &had {
-        None => (!agreed).then(|| asked.clone()),
-        Some(had) => had
-            .not_agreed
-            .clone()
-            .filter(|before| !agreed || *before != asked),
-    };
     let runs = wanted.commands != WorktreeCommands::default();
-    if runs && (!agreed || not_agreed.is_some()) {
-        return Err(RunFolderError::Refused(NOT_AGREED.to_owned()));
+    let refused = || RunFolderError::Refused(NOT_AGREED.to_owned());
+    if runs && !agreed {
+        return Err(refused());
     }
     let place = place_of(&plan).await.map_err(|err| folders.refuse(&err))?;
     let known = had.as_ref().map(|had| Path::new(&had.folder));
@@ -331,6 +332,7 @@ pub async fn worktree_of(
         branch: plan.branch.clone(),
         base: plan.base.clone(),
         repo_url: of_project.repo_url.clone(),
+        not_agreed: (!agreed).then(|| asked.clone()),
     };
     let claimed = store.claim_worktree(&owner, &new).await;
     let (claimed, fresh) = claimed.map_err(|err| match err {
@@ -341,6 +343,16 @@ pub async fn worktree_of(
         err => err.into(),
     })?;
     let id = claimed.id;
+    // It stays with the worktree and its branch, whatever is said later: they
+    // were made from what was asked for then.
+    let mut not_agreed = claimed.not_agreed.clone();
+    not_agreed.take_if(|before| agreed && *before == asked);
+    if runs && not_agreed.is_some() {
+        if fresh {
+            store.forget_worktree(id).await?;
+        }
+        return Err(refused());
+    }
     plan.same_work = !fresh;
     let made = make_worktree(&plan).await.and_then(|made| {
         if fresh && !made.created {
@@ -457,6 +469,7 @@ mod tests {
         let expected = WantedWorktree {
             base: Some("c".to_owned()),
             template: Some("b".to_owned()),
+            of_policy: true,
             ..WantedWorktree::default()
         };
         assert_eq!(kind(project, task), Ok(FolderKind::Worktree(expected)));
@@ -479,6 +492,7 @@ mod tests {
             repo_url: None,
             repo_ref: None,
             refs_confirmed: false,
+            policy_confirmed: false,
             named: false,
         };
         assert!(wanted.is_agreed(&of_project));
@@ -486,6 +500,15 @@ mod tests {
         assert!(!wanted.is_agreed(&of_project));
         of_project.refs_confirmed = true;
         assert!(wanted.is_agreed(&of_project));
+        let named = json!({ "enabled": true, "defaultMode": "isolated_workspace",
+            "workspaceStrategy": { "baseRef": "theirs" } });
+        let found = folder_kind(&on, Some(&named), &task, &Value::Null, true);
+        let Ok(FolderKind::Worktree(of_policy)) = found else {
+            panic!("{found:?}");
+        };
+        assert!(!of_policy.is_agreed(&of_project));
+        of_project.policy_confirmed = true;
+        assert!(of_policy.is_agreed(&of_project));
         task.refs_unconfirmed = true;
         let found = folder_kind(&on, Some(&policy), &task, &Value::Null, true);
         let Ok(FolderKind::Worktree(wanted)) = found else {

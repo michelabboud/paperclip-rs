@@ -169,8 +169,8 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
     // What a run was given counts; without that, what the project says now.
     let policy = opt_json(&row, "policy")?.unwrap_or_default();
     let agreed = is_agreed(&metadata, row.try_get("refs_unconfirmed")?);
-    let of_project = Some(&policy["workspaceStrategy"])
-        .filter(|_| policy["enabled"] == true)
+    let of_project = (policy["enabled"] == true)
+        .then_some(&policy["workspaceStrategy"])
         .filter(|strategy| matches!(strategy["type"].as_str(), None | Some("git_worktree")));
     let teardown = filled(metadata["config"]["teardownCommand"].as_str())
         .or_else(|| filled(of_project?["teardownCommand"].as_str()));

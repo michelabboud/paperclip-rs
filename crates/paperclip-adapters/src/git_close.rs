@@ -585,6 +585,28 @@ async fn keep_before(plan: &ClosePlan) -> Result<Option<String>, GitError> {
     Ok(Some(name))
 }
 
+/// Hold what is saved while commands run that can move or delete the branch
+/// it is on, also when the server stops meanwhile. `name` is told to
+/// [`let_go`].
+pub async fn hold_work(plan: &ClosePlan, saved: &Saved, name: &str) -> Result<(), GitError> {
+    if let (Some(commit), Some((repository, ..))) = (&saved.commit, found(plan).await?) {
+        ask(&repository, &["update-ref", &held_as(name), commit]).await?;
+    }
+    Ok(())
+}
+
+pub async fn let_go(plan: &ClosePlan, name: &str) -> Result<(), GitError> {
+    if let Some((repository, ..)) = found(plan).await? {
+        ask(&repository, &["update-ref", "-d", &held_as(name)]).await?;
+    }
+    Ok(())
+}
+
+/// Not among the branches people see.
+fn held_as(name: &str) -> String {
+    format!("refs/paperclip/{name}")
+}
+
 async fn save_now(plan: &ClosePlan) -> Result<Saved, GitError> {
     let Some((repository, known, gone)) = found(plan).await? else {
         return Ok(Saved::default());
@@ -1296,12 +1318,18 @@ mod tests {
             (&saved.rescued, &saved.commit),
             (&None, &Some(mine.clone()))
         );
+        hold_work(&plan, &saved, "closing/1").await.unwrap();
         home.git(folder, &["reset", "-q", "--hard", "main"]);
+        let held = home.git("near", &["rev-parse", "refs/paperclip/closing/1"]);
+        assert_eq!(held, mine);
         plan.saved = saved.commit;
         let saved = save_work(&plan).await.unwrap();
         let begin = async { Ok(()) };
         let removed = remove_worktree(&plan, &saved, begin).await.unwrap();
         assert!(removed.branch_deleted);
+        let_go(&plan, "closing/1").await.unwrap();
+        let refs = home.git("near", &["for-each-ref", "refs/paperclip"]);
+        assert_eq!(refs, "");
         let kept = saved.before.unwrap();
         assert_eq!(home.git("near", &["rev-parse", &kept]), mine);
     }

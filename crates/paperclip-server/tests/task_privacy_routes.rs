@@ -6682,8 +6682,46 @@ async fn a_run_gets_the_worktree_of_its_task() {
     w.exec(from, &["HEAD", &workspace]).await;
     let said = work(fourth).await.unwrap_err();
     assert!(said.contains("close the workspace"), "{said}");
+    // Also once it is closed, as long as its branch is there.
+    let tree = bound(fourth).await.unwrap();
+    let mark = |closed: &str| {
+        let closed = closed.to_owned();
+        let (w, tree) = (&w, &tree);
+        async move {
+            let sql = "UPDATE execution_workspaces SET status = CASE WHEN ?1 = '' THEN 'active' \
+                 ELSE 'archived' END, closed_at = NULLIF(?1, '') WHERE id = ?2";
+            w.exec(sql, &[&closed, tree]).await;
+        }
+    };
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git").args(args);
+        let done = done.current_dir(&repository).status();
+        assert!(done.unwrap().success(), "{args:?}");
+    };
+    let sql = "SELECT provider_ref FROM execution_workspaces WHERE id = ?";
+    let folder = sqlx::query_scalar(sql).bind(&tree);
+    let folder: String = folder.fetch_one(w.store.pool()).await.unwrap();
+    git(&["worktree", "remove", "--force", &folder]);
+    mark(STAMP).await;
+    let said = work(fourth).await.unwrap_err();
+    assert!(said.contains("delete its branch"), "{said}");
+    mark("").await;
     w.exec(from, &["main", &workspace]).await;
     work(fourth).await.unwrap();
+
+    // The same for what the settings of the project say.
+    let strategy = json!({ "type": "git_worktree", "provisionCommand": command,
+        "baseRef": "main" });
+    policy(strategy.clone()).await;
+    let set = json!({ "executionWorkspacePolicy": {
+        "enabled": true, "defaultMode": "isolated_workspace", "workspaceStrategy": strategy } });
+    let project = format!("/api/projects/{site}");
+    for (key, agreed) in [(PLAIN, false), (STRANGER, true)] {
+        assert!(work(fourth).await.is_err(), "{key}");
+        let (status, told) = w.send("PATCH", &project, key, Some(set.clone())).await;
+        assert_eq!(status, ok, "{told}");
+        assert_eq!(work(fourth).await.is_ok(), agreed, "{key}");
+    }
 
     // Who may not read the task reads nothing of what was done for it.
     let hide = "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?";
@@ -6762,6 +6800,7 @@ async fn a_worktree_is_closed_without_losing_work() {
             taken: false,
             base: None,
             repo_url: None,
+            not_agreed: None,
         };
         let (known, _) = w.store.claim_worktree(&owner, &new).await.unwrap();
         let details = MadeWorktree {
@@ -6796,6 +6835,7 @@ async fn a_worktree_is_closed_without_losing_work() {
         taken: true,
         base: None,
         repo_url: None,
+        not_agreed: None,
     };
     for _ in 0..2 {
         let refused = w.store.claim_worktree(&owner, &new).await;
@@ -6960,6 +7000,7 @@ async fn a_worktree_is_closed_without_losing_work() {
             taken: false,
             base: None,
             repo_url: None,
+            not_agreed: None,
         };
         let refused = w.store.claim_worktree(&owner, &new).await;
         assert!(matches!(refused, Err(StoreError::Conflict(_))));
@@ -7396,7 +7437,7 @@ async fn people_choose_where_a_task_is_worked_on() {
     let late = store.change_task_workspace(w.company, id, &known, &late);
     assert!(late.await.is_err());
     let empty = json!({});
-    let late = store.replace_project_policy(w.company, site, &Value::Null, &empty);
+    let late = store.replace_project_policy(w.company, site, &Value::Null, &empty, None);
     assert!(late.await.is_err());
     let (status, _) = w.send("PATCH", &project, STRANGER, Some(none)).await;
     assert_eq!(status, ok);

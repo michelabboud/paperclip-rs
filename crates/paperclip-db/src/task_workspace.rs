@@ -238,6 +238,7 @@ impl Store {
         project_id: Uuid,
         saved: &Value,
         policy: &Value,
+        refs_confirmed: Option<bool>,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
@@ -253,10 +254,12 @@ impl Store {
             return Err(changed_meanwhile());
         }
         sqlx::query(
-            "UPDATE projects SET execution_workspace_policy = ?, updated_at = ? WHERE id = ?",
+            "UPDATE projects SET execution_workspace_policy = ?, updated_at = ?, \
+             workspace_refs_unconfirmed = COALESCE(?, workspace_refs_unconfirmed) WHERE id = ?",
         )
         .bind((!policy.is_null()).then(|| policy.to_string()))
         .bind(fmt_time(now()))
+        .bind(refs_confirmed.map(|confirmed| i64::from(!confirmed)))
         .bind(project_id.to_string())
         .execute(&mut *tx)
         .await?;
