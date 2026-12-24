@@ -26,7 +26,13 @@
 - The services and jobs set up for a project can also be started in the
   worktree of a task. They run in its folder, and end when it is closed.
 - The worktree of a finished task can be closed. What was not committed in
-  it is first saved on a branch of its own.
+  it is first saved on a branch of its own. A day after the task is over it
+  closes by itself, when all of its work is in the base. The next run of the
+  task opens it again.
+- One worktree can have commands and services of its own, and its branch can
+  be put right when somebody checked out another one.
+- The services in the policy of a project start for the runs of its tasks,
+  which are told of them, and stop by their stop policy.
 - A run works in the folder of its task's project, and fails when that is
   missing. Without one it works in the folder set for the agent, or in one
   of its own below the server's home, no longer where the server started.

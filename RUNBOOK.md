@@ -409,14 +409,19 @@ A run that cannot get its worktree fails and says why; the folders are in the
 log of the server only. "Is the working copy of another task": two tasks
 come to the same branch, so change the `branchTemplate`. "Is there and is no
 worktree of it": somebody made that folder by hand; move it away, or remove
-it with `git worktree remove` once nothing in it is needed. Nothing removes
-the worktree of a finished task by itself yet. Somebody closes it with
+it with `git worktree remove` once nothing in it is needed.
+
+The worktree of a finished task closes by itself after a day, when all in it
+is committed and in the base; files git ignores go with it.
+`PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS` says how long it stays, `36500`
+that it always does. Others stay until somebody closes them with
 `PATCH /api/execution-workspaces/<id>` and `{"status": "archived"}`; what was
 not committed is then on a branch `paperclip/rescue/<task>/<time>`. In the
 state `cleanup_failed` the reason is in `cleanupReason`, and it can be closed
-again; a task that is opened again gets no worktree before that. Files the
+again; the task gets no worktree before that. Files the
 server may not delete (made by a container as root) are such a reason: change
-their owner, then close it again. "Is not there any more": the folder of the
+their owner, then close it again. The next run of the task opens a closed one
+again, from its branch. "Is not there any more": the folder of the
 project was moved. Move it back, or close the workspace of the task.
 
 **Commands of worktrees.** `provisionCommand` and `teardownCommand` in the
@@ -434,6 +439,12 @@ once more as such a person, also with nothing changed. A worktree that was made
 from another ref before that has to be closed, and its branch deleted or
 renamed; its commands do not run then.
 
+**A wrong branch.** `POST /api/execution-workspaces/<id>/reconcile-branch` with
+`{"mode": "forward"}` records the branch that is checked out when it goes on
+from the recorded one, `override` with a `reason` any other, and
+`quarantine_restore` saves what is not committed on a rescue branch and goes
+back to the recorded one. Stop its services first.
+
 ## Services of workspaces
 
 A service that somebody started for a workspace (a development server, for
@@ -446,6 +457,12 @@ is gone.
   With a fixed port only one of all worktrees and the project can run it; set
   `"port": { "type": "auto" }`. "The work on another task controls the
   services": an agent of that task used them last; people can go on.
+- The `workspaceRuntime` in the policy of a project is started for each run in
+  the worktree of its task. A run that says "the services of this task are not
+  ready" did not begin; what they wrote is with the operations of the
+  workspace. They run on after it unless their `stopPolicy` is
+  `{"type": "on_run_finish"}` or `{"type": "idle_timeout", "idleSeconds": 1800}`,
+  or their `lifecycle` is `ephemeral`.
 - What it writes is in `<PAPERCLIP_HOME>/runtime-service-logs/<service id>.log`,
   readable by the server's user alone. A log over 10 MiB is moved to `.log.1`
   at the next start of the service, in place of the one before.

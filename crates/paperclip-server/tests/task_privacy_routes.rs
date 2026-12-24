@@ -7306,6 +7306,207 @@ async fn services_run_in_the_working_copy_of_a_task() {
     }
 }
 
+/// What a project sets up for the runs of its tasks is there when one begins,
+/// and goes when nobody needs it any more.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_gets_the_services_of_its_project() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    use paperclip_domain::HeartbeatRunStatus;
+    use paperclip_server::services::{heartbeat, run_services};
+    use tokio_util::sync::CancellationToken;
+
+    let w = World::new().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let [repository, home] = std::array::from_fn(|_| work_folder().canonicalize().unwrap());
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "one"],
+    ] {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.test"])
+            .args(args)
+            .current_dir(&repository)
+            .status();
+        assert!(done.unwrap().success());
+    }
+    let new = WorkspaceChange {
+        cwd: Some(Some(repository.to_string_lossy().into_owned())),
+        ..WorkspaceChange::default()
+    };
+    w.store.create_project_workspace(place, &new).await.unwrap();
+    let settings = "/api/instance/settings/experimental";
+    let on = json!({ "enableIsolatedWorkspaces": true });
+    let (status, told) = w.send("PATCH", settings, ADMIN, Some(on)).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+
+    let marker = home.join("found");
+    let script = "printf '%s\\n%s' \"$PAPERCLIP_RUNTIME_PRIMARY_URL\" \
+                  \"$PAPERCLIP_RUNTIME_SERVICES_JSON\" > \"$0\"";
+    let config = json!({
+        "command": "sh",
+        "args": ["-c", script, marker.to_string_lossy()],
+        "env": { "PAPERCLIP_RUNTIME_PRIMARY_URL": "spoofed" },
+    });
+    let set = "UPDATE agents SET adapter_config = ? WHERE id = ?";
+    w.exec(set, &[&config.to_string(), &w.agent.to_string()])
+        .await;
+    let registry = paperclip_adapters::Registry::new();
+    let task = w.task("Build it", Some(site)).await;
+    let assigned = "UPDATE issues SET assignee_agent_id = ? WHERE id = ?";
+    w.exec(assigned, &[&w.agent.to_string(), &task.to_string()])
+        .await;
+    // The address and the services a run is told of.
+    let work = async || -> Result<(String, Value), String> {
+        let _ = std::fs::remove_file(&marker);
+        let payload = json!({ "issueId": task });
+        let woken = w.store.enqueue_wakeup(
+            w.company,
+            w.agent,
+            Some(task),
+            "on_demand",
+            None,
+            &payload,
+            None,
+            None,
+            None,
+        );
+        woken.await.unwrap();
+        let never = CancellationToken::new();
+        let home = Some(&*home);
+        let done = heartbeat::run_once_with_shutdown(
+            &w.store, &registry, w.agent, None, None, home, &never,
+        );
+        let run = done.await.unwrap().unwrap().run;
+        if run.status == HeartbeatRunStatus::Failed {
+            assert!(!marker.exists());
+            return Err(run.error.unwrap_or_default());
+        }
+        let found = std::fs::read_to_string(&marker).unwrap();
+        let (url, services) = found.split_once('\n').unwrap();
+        let services = serde_json::from_str(services).unwrap_or_default();
+        Ok((url.to_owned(), services))
+    };
+    let policy = async |mode: &str, services: Value| {
+        let policy = json!({
+            "enabled": true, "defaultMode": mode, "workspaceRuntime": { "services": services },
+        });
+        let store = &w.store;
+        let set = store.set_project_execution_policy(w.company, site, &policy);
+        set.await.unwrap();
+    };
+    let live = async || -> Vec<String> {
+        let all = w.store.live_workspace_services().await.unwrap();
+        all.into_iter().map(|service| service.name).collect()
+    };
+    let reused = |services: &Value| -> Vec<(String, bool)> {
+        let all = services.as_array().unwrap().iter();
+        all.map(|one| {
+            let name = one["serviceName"].as_str().unwrap().to_owned();
+            (name, one["reused"] == true)
+        })
+        .collect()
+    };
+    let both = json!([
+        {
+            "name": "web", "command": "exec timeout 300 sleep 200", "port": { "type": "auto" },
+            "expose": { "type": "url", "urlTemplate": "http://127.0.0.1:{{port}}/" },
+            "stopPolicy": { "type": "idle_timeout", "idleSeconds": 3600 },
+        },
+        { "name": "once", "command": "exec timeout 300 sleep 200", "lifecycle": "ephemeral" },
+    ]);
+
+    // Not in the folder that others work in as well.
+    policy("shared_workspace", both.clone()).await;
+    let said = work().await.unwrap_err();
+    assert!(said.contains("in a shared folder"), "{said}");
+
+    policy("isolated_workspace", both.clone()).await;
+    let (url, services) = work().await.unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    let expected = |web: bool| [("web".to_owned(), web), ("once".to_owned(), false)];
+    assert_eq!(reused(&services), expected(false));
+    // What is for one run went with it.
+    assert_eq!(live().await, ["web"]);
+    let told = w.store.list_comments(task).await.unwrap();
+    let told = json!(told).to_string();
+    assert!(told.contains("## Workspace Ready"), "{told}");
+    assert!(told.contains(&url), "{told}");
+    let (again, services) = work().await.unwrap();
+    assert_eq!(again, url);
+    assert_eq!(reused(&services), expected(true));
+
+    // One nobody uses goes after the time it is given, not while a run is
+    // there.
+    run_services::release(&w.store).await;
+    assert_eq!(live().await, ["web"]);
+    let ended = "UPDATE heartbeat_runs SET finished_at = ? WHERE finished_at IS NOT NULL";
+    w.exec(ended, &[STAMP]).await;
+    let run = w.run_on(task).await;
+    let begun = "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?";
+    w.run(begun, run).await;
+    run_services::release(&w.store).await;
+    assert_eq!(live().await, ["web"]);
+    let over = "UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?";
+    w.run(over, run).await;
+    run_services::release(&w.store).await;
+    assert!(live().await.is_empty());
+
+    // A run does not begin without them, and does not tell what they wrote.
+    let bad = json!([{ "name": "bad", "command": "echo hidden-word; exit 3" }]);
+    policy("isolated_workspace", bad).await;
+    let said = work().await.unwrap_err();
+    assert!(
+        said.contains("\"bad\"") && !said.contains("hidden-word"),
+        "{said}"
+    );
+    // Nor on a branch that nobody agreed to who may name commands.
+    policy("isolated_workspace", both).await;
+    let named = "UPDATE issues SET workspace_refs_unconfirmed = 1 WHERE id = ?";
+    w.run(named, task).await;
+    let said = work().await.unwrap_err();
+    assert!(said.contains("may configure agents"), "{said}");
+    let agreed = "UPDATE issues SET workspace_refs_unconfirmed = 0 WHERE id = ?";
+    w.run(agreed, task).await;
+    assert!(live().await.is_empty());
+
+    // What somebody said for this workspace alone counts, until it is taken
+    // back.
+    let sql = "SELECT execution_workspace_id FROM issues WHERE id = ?";
+    let tree: String = sqlx::query_scalar(sql)
+        .bind(task.to_string())
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap();
+    let tree = format!("/api/execution-workspaces/{tree}");
+    for (own, count) in [(json!({ "services": [] }), 0), (Value::Null, 2)] {
+        let body = Some(json!({ "config": { "workspaceRuntime": own } }));
+        let (status, told) = w.send("PATCH", &tree, STRANGER, body).await;
+        assert_eq!(status, StatusCode::OK, "{told}");
+        let (url, services) = work().await.unwrap();
+        let all = services.as_array().map_or(0, Vec::len);
+        assert_eq!((all, url.is_empty()), (count, count == 0), "{services}");
+    }
+    // An agent whose work is not trusted gets none.
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    let set = "UPDATE agents SET permissions = ? WHERE id = ?";
+    w.exec(set, &[&low.to_string(), &w.agent.to_string()]).await;
+    assert!(work().await.is_err());
+
+    w.exec(ended, &[STAMP]).await;
+    run_services::release(&w.store).await;
+    assert!(live().await.is_empty());
+    for folder in [repository, home] {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
 /// Closing the working copy of a task: who may, when, and what becomes of
 /// what is in it.
 #[cfg(unix)]

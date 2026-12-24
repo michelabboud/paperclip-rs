@@ -324,6 +324,30 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   from being closed or put right, as a repository in it does: git does not
   name them.
 
+## Decisions for the services of a run (E6b)
+
+- B1 The services in the policy of a project start before a run begins in the
+  worktree of its task, all that nobody stopped there. A run does not begin
+  without them. Those of the project's own folder are started by people.
+- B2 They are saved with the worktree. Settings somebody gave it alone (O4)
+  stay until they are taken back. A service that is set up anew takes along
+  whether it should run.
+- B3 One that runs with the same settings is kept. One with the lifecycle
+  `ephemeral` is for one run alone, and begins anew for the next.
+- B4 When no run works there any more, the stop policy counts:
+  `on_run_finish` ends it at once, `idle_timeout` after `idleSeconds` (1800),
+  up to half a minute later. Without one it stays, as in TS. The database
+  knows which run used it, so this also holds after a restart of the server;
+  in TS it does not. One that people start themselves is theirs.
+- B5 The run is told of them in `PAPERCLIP_RUNTIME_SERVICES_JSON` and
+  `PAPERCLIP_RUNTIME_PRIMARY_URL`, the task in a comment when one is new, as
+  in TS, but without folders of the host. TS also comments on a new worktree
+  without services.
+- B6 An agent whose work is not trusted does not get any, so its run is
+  refused, as in TS. Nor does one start on a branch nobody agreed to (P7).
+- Open: services in a shared folder, and services a task names itself (P2),
+  still refuse the run or the change.
+
 ## Decisions for the worktree of a run (E2d)
 
 - W1 A worktree is saved, and tied to its task, before it is made. So one a
@@ -341,8 +365,8 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   and `runtimePolicy` of a project have no effect on a run yet. With the
   installation setting off, neither has the rest; runs share the folder.
 - W5 A setting the server does not know yet refuses the run and is named:
-  storage by a plugin, another strategy, commands, services, and running one
-  after the other in a shared folder.
+  storage by a plugin, another strategy, services in a shared folder, and
+  running one after the other there.
 - W6 In `operator_branch` a task works in the folder of the project, on the
   branch that is on, as in TS. `allowIssueOverride` has no effect, as in TS.
 - W7 A mode a task names only as its preference counts. In TS it does not.
