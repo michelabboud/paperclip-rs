@@ -2001,7 +2001,8 @@ async fn a_made_up_entry_breaks_no_inbox() {
         let (status, body) = w.send("POST", &path, AGENT, Some(entry)).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
-    for path in ["inbox/mine", "issues/summaries"] {
+    let summaries = format!("issues/summaries?ids={open}&navigation=true");
+    for path in ["inbox/mine", summaries.as_str()] {
         let path = format!("{company}/{path}");
         let (status, body) = w.send("GET", &path, OWNER, None).await;
         assert_eq!(status, StatusCode::OK, "{path} {body}");
