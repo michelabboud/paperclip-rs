@@ -81,6 +81,7 @@ pub type ConfigResult<T> = Result<T, ConfigError>;
 const ONE_DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 /// So that no date is out of range.
 const MOST_DAYS: f64 = 36_500.0;
+const REAPER_COOLDOWN: &str = "PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS";
 
 #[derive(Clone)]
 pub struct Config {
@@ -480,10 +481,18 @@ impl Config {
             secrets_strict_mode,
             cloud_managed: get("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN").is_some()
                 || get("PAPERCLIP_MANAGED_CONFIG").is_some(),
-            workspace_reaper_cooldown: get("PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS")
-                .and_then(|days| days.trim().parse::<f64>().ok())
-                .filter(|days| (0.0..=MOST_DAYS).contains(days))
-                .map_or(ONE_DAY, |days| ONE_DAY.mul_f64(days)),
+            workspace_reaper_cooldown: get(REAPER_COOLDOWN).map_or(ONE_DAY, |days| {
+                let days = days.trim();
+                match days.parse::<f64>() {
+                    // More than that means never.
+                    Ok(days) if days >= 0.0 => ONE_DAY.mul_f64(days.min(MOST_DAYS)),
+                    _ if days.is_empty() => ONE_DAY,
+                    _ => {
+                        tracing::warn!("{REAPER_COOLDOWN} is no number of days, so it is one day");
+                        ONE_DAY
+                    }
+                }
+            }),
             cloud_stack_id: get("PAPERCLIP_CLOUD_STACK_ID")
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty()),
@@ -767,6 +776,27 @@ mod tests {
         assert!(!local.auth_disable_sign_up);
         let authenticated = config_from(&[AUTHENTICATED, LONG_SECRET]).expect("authenticated");
         assert!(authenticated.auth_disable_sign_up);
+    }
+
+    #[test]
+    fn a_finished_worktree_stays_for_as_long_as_it_is_said() {
+        for (said, days) in [
+            ("0", 0.0),
+            (" 0.5 ", 0.5),
+            ("7", 7.0),
+            ("100000", MOST_DAYS),
+            ("inf", MOST_DAYS),
+            ("-1", 1.0),
+            ("NaN", 1.0),
+            ("7d", 1.0),
+            ("", 1.0),
+        ] {
+            let config = config_from(&[(REAPER_COOLDOWN, said)]).expect("config");
+            let expected = ONE_DAY.mul_f64(days);
+            assert_eq!(config.workspace_reaper_cooldown, expected, "{said}");
+        }
+        let config = config_from(&[]).expect("config");
+        assert_eq!(config.workspace_reaper_cooldown, ONE_DAY);
     }
 
     #[test]

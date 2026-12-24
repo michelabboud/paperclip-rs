@@ -7314,7 +7314,7 @@ async fn services_run_in_the_working_copy_of_a_task() {
 async fn a_worktree_is_closed_without_losing_work() {
     use paperclip_adapters::git_worktree::{WorktreePlan, make_worktree};
     use paperclip_db::StoreError;
-    use paperclip_db::execution_workspace_close::ClosingNote;
+    use paperclip_db::execution_workspace_close::{ClosedBy, ClosingNote, STILL_USED};
     use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
     use paperclip_db::task_worktrees::{
         MadeWorktree, NewWorktree, WorktreeCommands, WorktreeOwner,
@@ -7511,17 +7511,34 @@ async fn a_worktree_is_closed_without_losing_work() {
     let state = AppState::new(w.store.clone(), Config::from_getter(|_| None).unwrap());
     let mut stayed = Stayed::default();
     let mut all = Vec::new();
+    let id_of = |path: &str| path.rsplit('/').next().unwrap().parse::<Uuid>().unwrap();
+    let unused = "UPDATE execution_workspaces SET last_used_at = ? WHERE id = ?";
     for name in [
-        "merged", "ahead", "dirty", "recent", "above", "busy", "open",
+        "merged",
+        "cancelled",
+        "ahead",
+        "dirty",
+        "recent",
+        "used",
+        "elsewhere",
+        "above",
+        "busy",
+        "open",
     ] {
         let task = w.task(name, Some(site)).await;
         let (path, folder) = open(task, name).await;
-        if !["open", "recent"].contains(&name) {
-            w.exec(
-                "UPDATE issues SET status = 'done', completed_at = ?1 WHERE id = ?2",
-                &[STAMP, &task.to_string()],
-            )
-            .await;
+        let over = match name {
+            "open" | "recent" => None,
+            "cancelled" => {
+                Some("UPDATE issues SET status = 'cancelled', cancelled_at = ?1 WHERE id = ?2")
+            }
+            _ => Some("UPDATE issues SET status = 'done', completed_at = ?1 WHERE id = ?2"),
+        };
+        if let Some(over) = over {
+            w.exec(over, &[STAMP, &task.to_string()]).await;
+        }
+        if name != "used" {
+            w.exec(unused, &[STAMP, &id_of(&path).to_string()]).await;
         }
         all.push((name, task, path, folder));
     }
@@ -7540,9 +7557,24 @@ async fn a_worktree_is_closed_without_losing_work() {
     std::fs::write(of("dirty").3.join("new"), "work").unwrap();
     let ahead = of("ahead").3.to_string_lossy().into_owned();
     git(&["-C", &ahead, "commit", "-q", "--allow-empty", "-m", "mine"]);
-    assert_eq!(sweep(&state, &mut stayed).await, 1);
+    let elsewhere = of("elsewhere").3.to_string_lossy().into_owned();
+    git(&["-C", &elsewhere, "checkout", "-q", "--detach"]);
+    // What tears it down does not run without anybody asking.
+    let never = repository.join("never");
+    let teardown = format!("touch '{}'", never.display());
+    let policy = json!({ "enabled": true, "workspaceStrategy": { "teardownCommand": teardown } });
+    let set = w
+        .store
+        .set_project_execution_policy(w.company, site, &policy);
+    set.await.unwrap();
+    assert_eq!(sweep(&state, &mut stayed).await, 2);
+    assert!(!never.exists());
+    let set = w
+        .store
+        .set_project_execution_policy(w.company, site, &json!({}));
+    set.await.unwrap();
     for (name, _, path, folder) in &all {
-        let gone = *name == "merged";
+        let gone = ["merged", "cancelled"].contains(name);
         assert_eq!(folder.exists(), !gone, "{name}");
         let (_, told) = w.send("GET", path, STRANGER, None).await;
         let expected = if gone { "archived" } else { "active" };
@@ -7552,8 +7584,56 @@ async fn a_worktree_is_closed_without_losing_work() {
     // Merged meanwhile, it goes when it is looked at again.
     git(&["merge", "-q", "--ff-only", "ahead"]);
     assert_eq!(sweep(&state, &mut stayed).await, 0);
+    // Whether it is over is asked again when it begins.
+    let day = ClosedBy::Finished(std::time::Duration::from_secs(24 * 60 * 60));
+    let recent = w
+        .store
+        .begin_workspace_close(id_of(&of("recent").2), day)
+        .await;
+    let still = matches!(&recent, Err(StoreError::Conflict(why)) if why == STILL_USED);
+    assert!(still, "{recent:?}");
+    // The server stopped before anything went: it is in use again.
+    let begun = w
+        .store
+        .begin_workspace_close(id_of(&of("ahead").2), day)
+        .await;
+    begun.unwrap();
+    assert_eq!(sweep(&state, &mut Stayed::default()).await, 0);
+    let (_, told) = w.send("GET", &of("ahead").2, STRANGER, None).await;
+    assert_eq!(told["status"], "active", "{told}");
+    assert!(of("ahead").3.exists());
     assert_eq!(sweep(&state, &mut Stayed::default()).await, 1);
     assert!(!of("ahead").3.exists());
+    // It stopped after that: this goes to the end, also when its task went on.
+    let half = w.task("Half", Some(site)).await;
+    let (path, folder) = open(half, "half").await;
+    let id = id_of(&path);
+    let over = "UPDATE issues SET status = 'done', completed_at = ?1 WHERE id = ?2";
+    w.exec(over, &[STAMP, &half.to_string()]).await;
+    w.exec(unused, &[STAMP, &id.to_string()]).await;
+    let (_, generation) = w.store.begin_workspace_close(id, day).await.unwrap();
+    let head = git(&["rev-parse", "half"]);
+    let note = ClosingNote {
+        saved: Some(&head),
+        removing: true,
+        ..ClosingNote::default()
+    };
+    let noted = w.store.note_workspace_closing(id, generation, note);
+    assert!(noted.await.unwrap());
+    w.run("UPDATE issues SET status = 'todo' WHERE id = ?", half)
+        .await;
+    sweep(&state, &mut Stayed::default()).await;
+    let (_, told) = w.send("GET", &path, STRANGER, None).await;
+    assert_eq!(told["status"], "archived", "{told}");
+    assert!(!folder.exists());
+    let filed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activity_log WHERE actor_type = 'system' \
+         AND action = 'execution_workspace.issue_terminal_archived'",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(filed, 4);
 
     // What cannot be saved is not taken away.
     let next = w.task("Next", Some(site)).await;
@@ -7570,7 +7650,11 @@ async fn a_worktree_is_closed_without_losing_work() {
     // It fails after it was looked at: nothing is gone, and it is in use
     // again.
     let two_id: Uuid = two.rsplit('/').next().unwrap().parse().unwrap();
-    let (_, first) = w.store.begin_workspace_close(two_id).await.unwrap();
+    let (_, first) = w
+        .store
+        .begin_workspace_close(two_id, ClosedBy::People)
+        .await
+        .unwrap();
     let end = async |generation: i64| {
         let ended = w
             .store
@@ -7588,7 +7672,11 @@ async fn a_worktree_is_closed_without_losing_work() {
     // again where the work is.
     std::fs::remove_dir_all(folder.join("inner")).unwrap();
     git(&["branch", "saved"]);
-    let (_, second) = w.store.begin_workspace_close(two_id).await.unwrap();
+    let (_, second) = w
+        .store
+        .begin_workspace_close(two_id, ClosedBy::People)
+        .await
+        .unwrap();
     let noted = async |generation| {
         let note = ClosingNote {
             rescued: [Some("saved"), None],
