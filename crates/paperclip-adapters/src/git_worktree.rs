@@ -76,8 +76,12 @@ pub enum GitError {
         "The worktree holds a repository of its own in \"{0}\", which cannot be saved. Move it away."
     )]
     Nested(String),
-    #[error("Files changed while the worktree was closed. Try again.")]
+    #[error("Files changed meanwhile. Try again.")]
     StillUsed,
+    #[error(
+        "Git was told to leave out \"{0}\", so it is not saved, and it is in the way. Move it away."
+    )]
+    InTheWay(String),
     #[error("Somebody locked the worktree with git. Unlock it first.")]
     Locked,
     /// Whoever wants it removed could not go on.

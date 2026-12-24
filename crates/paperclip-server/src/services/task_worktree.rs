@@ -10,7 +10,7 @@ use paperclip_adapters::git_worktree::{
 use paperclip_db::project_workspaces::TaskFolder;
 use paperclip_db::task_workspace::TaskWorkspace;
 use paperclip_db::task_worktrees::{
-    MadeWorktree, NewWorktree, TaskWorktree, WorktreeCommands, WorktreeOwner,
+    BEING_CORRECTED, MadeWorktree, NewWorktree, TaskWorktree, WorktreeCommands, WorktreeOwner,
 };
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, Issue};
@@ -21,6 +21,8 @@ use crate::services::run_folder::RunFolderError;
 use crate::services::workspace_policy::{COMMANDS, filled};
 use crate::services::worktree_commands::stop_in_lost_folder;
 
+/// How often to look whether the branch of a worktree is put right.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
 const USUAL_BRANCH: &str = "{{issue.identifier}}-{{slug}}";
 const SHARED: &str = "shared_workspace";
 const ISOLATED: &str = "isolated_workspace";
@@ -284,6 +286,32 @@ fn reopened(closed: &TaskWorktree, new_branch: bool) -> String {
     said
 }
 
+/// Why there is no worktree this time.
+#[derive(Debug, thiserror::Error)]
+enum Missed {
+    /// Somebody puts its branch right.
+    #[error("{BEING_CORRECTED}")]
+    Corrected,
+    /// Not on the branch of the one that was closed. The settings name
+    /// another branch by now.
+    #[error("{0}")]
+    OldBranch(String),
+    #[error(transparent)]
+    Failed(#[from] RunFolderError),
+}
+
+impl From<StoreError> for Missed {
+    fn from(err: StoreError) -> Self {
+        Self::Failed(err.into())
+    }
+}
+
+impl From<std::io::Error> for Missed {
+    fn from(err: std::io::Error) -> Self {
+        Self::Failed(err.into())
+    }
+}
+
 /// The worktree of the task: the one it had, or a new one, which is saved
 /// before it is made.
 pub async fn worktree_of(
@@ -294,8 +322,31 @@ pub async fn worktree_of(
     cwd: &Path,
     wanted: &WantedWorktree,
 ) -> Result<TaskTree, RunFolderError> {
+    let mut again = true;
+    loop {
+        let found = one_worktree_of(store, agent, issue, of_project, cwd, wanted, again).await;
+        match found {
+            Ok(tree) => return Ok(tree),
+            Err(Missed::Corrected) => tokio::time::sleep(LOOK_AGAIN).await,
+            Err(Missed::OldBranch(_)) if again => again = false,
+            Err(Missed::OldBranch(why)) => return Err(RunFolderError::Refused(why)),
+            Err(Missed::Failed(err)) => return Err(err),
+        }
+    }
+}
+
+/// `again` is whether one that was closed is opened again.
+async fn one_worktree_of(
+    store: &Store,
+    agent: &Agent,
+    issue: &Issue,
+    of_project: &TaskFolder,
+    cwd: &Path,
+    wanted: &WantedWorktree,
+    again: bool,
+) -> Result<TaskTree, Missed> {
     let Some(project_id) = issue.project_id else {
-        return Err(RunFolderError::NoFolder);
+        return Err(RunFolderError::NoFolder.into());
     };
     let owner = WorktreeOwner {
         company_id: issue.company_id,
@@ -315,6 +366,17 @@ pub async fn worktree_of(
     let real = tokio::fs::canonicalize(cwd).await?;
     let folders = Folders::new([cwd, &real]);
     let had = store.worktree_of_task(&owner).await?;
+    let had = had.filter(|had| again || !had.closed);
+    let renamed = had
+        .as_ref()
+        .is_some_and(|had| had.closed && had.branch != plan.branch);
+    let old_branch = |why: String| {
+        if renamed {
+            Missed::OldBranch(why)
+        } else {
+            RunFolderError::Refused(why).into()
+        }
+    };
     if let Some(had) = &had {
         // Also when the title or the settings changed since.
         plan.branch.clone_from(&had.branch);
@@ -327,9 +389,8 @@ pub async fn worktree_of(
     let own = had.as_ref().map(|had| had.own.clone()).unwrap_or_default();
     let commands = own.or(&wanted.commands);
     let runs = commands != WorktreeCommands::default();
-    let refused = || RunFolderError::Refused(NOT_AGREED.to_owned());
     if runs && !agreed {
-        return Err(refused());
+        return Err(RunFolderError::Refused(NOT_AGREED.to_owned()).into());
     }
     let place = place_of(&plan).await.map_err(|err| folders.refuse(&err))?;
     let closed = had.as_ref().filter(|had| had.closed);
@@ -338,7 +399,8 @@ pub async fn worktree_of(
     if known.is_some_and(|known| known != place.folder) {
         return Err(RunFolderError::Refused(
             "The worktree of this task is not where it was made".to_owned(),
-        ));
+        )
+        .into());
     }
     let folders = Folders::new([cwd, &real, &place.folder, &place.repository]);
     let named = |folder: &Path| {
@@ -363,9 +425,10 @@ pub async fn worktree_of(
     };
     let claimed = store.claim_worktree(&owner, &new).await;
     let (claimed, fresh) = claimed.map_err(|err| match err {
+        StoreError::Conflict(why) if why == BEING_CORRECTED => Missed::Corrected,
         StoreError::Conflict(why) => {
             tracing::warn!(folder = %place.folder.display(), why, "no worktree for a run");
-            RunFolderError::Refused(why)
+            old_branch(why)
         }
         err => err.into(),
     })?;
@@ -378,7 +441,7 @@ pub async fn worktree_of(
         if fresh {
             store.forget_worktree(id).await?;
         }
-        return Err(refused());
+        return Err(old_branch(NOT_AGREED.to_owned()));
     }
     let ended = !fresh && !new.taken && stop_in_lost_folder(store, issue, id, &new.folder).await?;
     plan.same_work = !fresh;
@@ -394,13 +457,18 @@ pub async fn worktree_of(
         Ok(made) => made,
         Err(err) => {
             // One git was stopped in is known again the next time.
-            if fresh
+            // One that was closed is closed again.
+            let begun = had.as_ref().is_some_and(|had| had.reopening);
+            if (fresh || begun)
                 && !matches!(err, GitError::Timeout | GitError::Stopped)
                 && let Err(err) = store.forget_worktree(id).await
             {
                 tracing::error!(%id, ?err, "a worktree that was not made is still known");
             }
-            return Err(folders.refuse(&err));
+            return Err(match (&err, folders.refuse(&err)) {
+                (GitError::BranchInUse { .. }, RunFolderError::Refused(why)) => old_branch(why),
+                (_, err) => err.into(),
+            });
         }
     };
     if made.branch_created {
@@ -423,6 +491,7 @@ pub async fn worktree_of(
              stopped, and can be started again.";
         made.warnings.push(ended.to_owned());
     }
+    let closed = had.as_ref().filter(|had| had.closed || had.reopening);
     if let Some(closed) = closed {
         made.warnings.push(reopened(closed, made.branch_created));
     } else if had.is_some() && made.created {

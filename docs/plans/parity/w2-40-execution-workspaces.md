@@ -274,7 +274,9 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - O2 It is made from its branch, or from the base when that is gone. The run
   is told so, and on which branches closing it saved what was not committed.
   That is not put back by itself.
-- O3 One that cannot be made again is closed as before.
+- O3 One that cannot be made again is closed as before. When its branch is
+  somebody else's by now and the settings name another one, the task gets a
+  new workspace on that.
 - O4 A worktree that is in use can have commands and services of its own.
   They take the right to name commands, and agents may not. They win over
   what the project and the task say, also in later runs; in TS the next run
@@ -287,7 +289,8 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - O6 `reconcile-branch` records the branch that is checked out (`forward`,
   `override`), or saves what is not committed on a rescue branch and checks
   out the recorded one (`quarantine_restore`). For people who may assign work.
-  Not while a run, a service or a command is there. TS wants the workspace to
+  Not while a run, a service or a command is there (409); a run that begins
+  meanwhile waits. A reason has at most 2000 characters. TS wants the workspace to
   be `idle`; here it is `active` for as long as it is in use.
 - O7 A run goes on on the branch it finds, so a wrong one stops no task here.
   The status of the task stays, and there is no recovery action to resolve:
