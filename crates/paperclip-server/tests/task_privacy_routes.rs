@@ -6628,6 +6628,13 @@ async fn people_choose_where_a_task_is_worked_on() {
     assert_eq!(status, forbidden);
     let elsewhere = json!({ "projectWorkspaceId": null });
     assert_eq!(set(PLAIN, elsewhere).await, forbidden);
+    // The same place, and no other branch, need no right.
+    let without = json!({
+        "title": "Part", "projectId": site, "projectWorkspaceId": folder,
+        "executionWorkspaceSettings": { "mode": "shared_workspace" },
+    });
+    let (status, told) = w.send("POST", &children, PLAIN, Some(without)).await;
+    assert_eq!(status, StatusCode::CREATED, "{told}");
     let none = json!({ "executionWorkspacePolicy": null });
     let (status, _) = w.send("PATCH", &project, PLAIN, Some(none.clone())).await;
     assert_eq!(status, forbidden);
@@ -6643,7 +6650,8 @@ async fn people_choose_where_a_task_is_worked_on() {
     let store = &w.store;
     let late = store.change_task_workspace(w.company, id, &known, &late);
     assert!(late.await.is_err());
-    let late = store.replace_project_policy(w.company, site, &Value::Null, &json!({}));
+    let empty = json!({});
+    let late = store.replace_project_policy(w.company, site, &Value::Null, &empty);
     assert!(late.await.is_err());
     let (status, _) = w.send("PATCH", &project, STRANGER, Some(none)).await;
     assert_eq!(status, ok);
@@ -6685,6 +6693,10 @@ async fn people_choose_where_a_task_is_worked_on() {
     let set = "UPDATE issues SET execution_workspace_settings = ? WHERE id = ?";
     let hidden = json!({ "workspaceStrategy": { "baseRef": "hidden-word" } });
     w.exec(set, &[&hidden.to_string(), &open.to_string()]).await;
+    let grant = "INSERT INTO issue_access_grants (id, issue_id, subject_type, subject_id, \
+         source, created_at) SELECT 'grant', ?, 'user', id, 'explicit', created_at \
+         FROM \"user\" WHERE name = ?";
+    w.exec(grant, &[&open.to_string(), STRANGER]).await;
     let path = format!("/api/issues/{open}");
     let (status, read) = w.send("GET", &path, STRANGER, None).await;
     assert_eq!(status, ok);

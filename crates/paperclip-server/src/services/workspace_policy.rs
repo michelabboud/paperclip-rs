@@ -41,7 +41,7 @@ const STRATEGIES: [&str; 4] = [
     "cloud_sandbox",
 ];
 const STRATEGIES_HERE: [&str; 2] = ["project_primary", "git_worktree"];
-const COMMANDS: [&str; 3] = [
+pub(crate) const COMMANDS: [&str; 3] = [
     "provisionCommand",
     "runtimeProvisionCommand",
     "teardownCommand",
@@ -112,7 +112,7 @@ fn strategy(value: &Value, field: &str, kinds: &[&str]) -> Checked {
     Ok(())
 }
 
-fn filled(value: &Value) -> Option<&str> {
+pub(crate) fn filled(value: &Value) -> Option<&str> {
     let value = value.as_str().map(str::trim);
     value.filter(|value| !value.is_empty())
 }
@@ -258,8 +258,10 @@ async fn check_rights(
 
 fn has_commands(settings: &Value) -> bool {
     let strategy = &settings["workspaceStrategy"];
+    let services = settings["workspaceRuntime"].as_object();
     let mut commands = COMMANDS.into_iter();
     commands.any(|key| filled(&strategy[key]).is_some())
+        || services.is_some_and(|parts| !parts.is_empty())
 }
 
 /// The policy of a project as it is to be saved, from what somebody sent.
@@ -343,9 +345,12 @@ pub async fn new_task_workspace(
     parent: Option<&TaskWorkspace>,
 ) -> Result<TaskWorkspaceChange, ApiError> {
     // What is taken over needs no right; what somebody names does.
-    let none = TaskWorkspace::default();
-    let own = task_workspace_change(state, actor, company_id, project_id, sent, &none).await?;
     let mut taken = parent.map(inherited).unwrap_or_default();
+    let before = TaskWorkspace {
+        project_workspace_id: taken.project_workspace_id,
+        ..TaskWorkspace::default()
+    };
+    let own = task_workspace_change(state, actor, company_id, project_id, sent, &before).await?;
     // Another folder is another start; what was meant for the one of the
     // parent does not go along.
     let elsewhere = own
@@ -362,7 +367,7 @@ pub async fn new_task_workspace(
             let before = taken.settings.clone().unwrap_or_default();
             let settings = merged(taken.settings, own);
             let new = settings.clone().unwrap_or_default();
-            if has_commands(&before) {
+            if has_commands(&new) {
                 check_rights(state, actor, company_id, &new, &before).await?;
             }
             settings
@@ -449,7 +454,7 @@ pub async fn task_workspace_change(
             ["baseRef", "branchTemplate"].map(|key| settings["workspaceStrategy"][key].clone())
         };
         of_project.is_some_and(|policy| has_commands(&policy))
-            && named(&settings) != named(&saved.settings)
+            && (moved || named(&settings) != named(&saved.settings))
     };
     if steered {
         if matches!(actor, Actor::Agent { .. }) {
