@@ -184,8 +184,12 @@ fn derived_name(cwd: Option<&str>, repo_url: Option<&str>) -> String {
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let name = path.split_once('/').and_then(|(_, path)| last(path));
     let name = name.map(|name| name.strip_suffix(".git").unwrap_or(&name).to_owned());
+    // The host alone, as an old address may hold a login.
+    let host = path.split('/').next().unwrap_or(path);
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = if host.is_empty() { "Workspace" } else { host };
     name.filter(|name| !name.is_empty())
-        .unwrap_or_else(|| url.to_owned())
+        .unwrap_or_else(|| host.to_owned())
 }
 
 impl Saved {
@@ -606,7 +610,7 @@ mod tests {
             (Some("/"), None, "Local folder"),
             (None, Some("https://host.test/team/app.git"), "app"),
             (None, Some("https://host.test/team/app/?x=1"), "app"),
-            (None, Some("https://host.test"), "https://host.test"),
+            (None, Some("https://me:word@host.test"), "host.test"),
             (None, None, "Workspace"),
         ] {
             assert_eq!(derived_name(cwd, url), name);

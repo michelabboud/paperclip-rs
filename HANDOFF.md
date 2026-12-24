@@ -12,9 +12,11 @@ lane/w2-42-recovery-actions. TS original, read-only:
   done. S1 to S5 are landed, each after an accepted deep review. What
   is left over is in BACKLOG.md.
 - P10 routine history and trigger edits: done, S1 to S5d landed (6d3c3dd).
-- Agent rights and masked agent settings: accepted, on
-  lane/agent-settings-masked, landing when CI is green.
-- P12 project workspaces: S1 (managing them) on lane/p12-project-workspaces.
+- Agent rights and masked agent settings: done, landed (7e0ea3a).
+- P12 project workspaces: S1 (managing them) on lane/p12-project-workspaces,
+  accepted; S2 (jobs) on lane/p12-workspace-jobs, in review.
+- W2-34 secrets at the original addresses: on lane/w2-34-secret-addresses,
+  accepted, with fixes to come.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 

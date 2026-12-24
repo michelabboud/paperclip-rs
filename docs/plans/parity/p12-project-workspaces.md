@@ -71,7 +71,8 @@ S1, S2, then the plan for W2-40, then S3 with it. S1 needs nothing else.
   any address. Refs do not start with a dash.
 - W5 What can be a secret in commands, metadata and the run configuration
   is shown masked, like the settings of an agent, and restored when it
-  comes back as shown. An older address shows without its login. TS shows
+  comes back as shown. An older address shows without its login, which goes
+  when the address is cleared or another one is given. TS shows
   all of it. Metadata and run configuration are limited to 64 KiB each.
 - W6 Deleting one leaves its folder on the disk alone, as in TS.
 - W7 A repository that is taken off a workspace no longer brings its skills

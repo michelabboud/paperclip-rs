@@ -92,6 +92,11 @@ fn check_folder(cwd: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// A name like `sk-learn-experiments` only looks like a token.
+fn is_token(part: &str) -> bool {
+    looks_like_credential_token(part) && part.contains(|c: char| c.is_ascii_digit())
+}
+
 /// Everyone who opens the project sees the address, so it holds no login.
 fn check_address(address: &str) -> Result<(), ApiError> {
     let address = address.trim();
@@ -106,17 +111,13 @@ fn check_address(address: &str) -> Result<(), ApiError> {
     if address.contains(odd) || address.split('/').any(|part| matches!(part, "." | "..")) {
         return Err(ApiError::validation("repoUrl is not a plain web address"));
     }
-    // A name like `sk-learn-experiments` only looks like a token.
-    let token = |part: &str| {
-        looks_like_credential_token(part) && part.contains(|c: char| c.is_ascii_digit())
-    };
     let web = matches!(url.scheme(), "https" | "http");
     let telling = url.password().is_some()
         || (web && !url.username().is_empty())
-        || token(url.username())
+        || is_token(url.username())
         || url.query().is_some()
         || url.fragment().is_some()
-        || url.path().split('/').any(token);
+        || url.path().split('/').any(is_token);
     if telling {
         return Err(ApiError::validation(
             "repoUrl must not hold a user name, password or token",
@@ -135,10 +136,21 @@ fn shown_address(address: &str) -> String {
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     let host = rest.find('/').unwrap_or(rest.len());
     let login = rest[..host].rfind('@');
-    let from = login
-        .filter(|&at| &rest[..at] != "git")
-        .map_or(0, |at| at + 1);
-    format!("{scheme}{}", &rest[from..])
+    let user = |at: usize| {
+        let name = &rest[..at];
+        name == "git" || (scheme == "ssh://" && !name.contains(':') && !is_token(name))
+    };
+    let from = login.filter(|&at| !user(at)).map_or(0, |at| at + 1);
+    let rest = &rest[from..];
+    // An odd one, such as `https:/me:word@host`: only what follows it.
+    let odd = rest.rfind('@').filter(|&at| {
+        let start = rest[..at].rfind('/').map_or(0, |slash| slash + 1);
+        rest[start..at].contains(':')
+    });
+    match odd {
+        Some(at) => rest[at + 1..].to_owned(),
+        None => format!("{scheme}{rest}"),
+    }
 }
 
 const MASKED: [&str; 4] = [
@@ -163,6 +175,15 @@ pub(crate) fn shown(mut workspace: Value) -> Value {
             workspace["metadata"] = Value::Null;
         } else {
             workspace["metadata"] = masked(&workspace["metadata"]);
+        }
+    } else {
+        workspace["metadata"] = masked(&workspace["metadata"]);
+    }
+    // A service repeats the command and address it was started with.
+    let services = workspace["runtimeServices"].as_array_mut();
+    for service in services.into_iter().flatten() {
+        for key in ["command", "url", "stopPolicy"] {
+            service[key] = masked(&service[key]);
         }
     }
     // Not the states: they go by the names of services.
@@ -477,8 +498,27 @@ mod tests {
             ("git@host.test:a/b", "git@host.test:a/b"),
             ("me:word@host.test/a", "host.test/a"),
             ("https://me:wo@rd@host.test", "https://host.test"),
+            ("ssh://deploy@host.test/a", "ssh://deploy@host.test/a"),
+            ("ssh://me:word@host.test/a", "ssh://host.test/a"),
+            ("https:/me:word@host.test/a", "host.test/a"),
+            ("https:///me:word@host.test/a", "host.test/a"),
         ] {
             assert_eq!(shown_address(saved), told);
+        }
+    }
+
+    #[test]
+    fn a_repository_name_does_not_lead_out_of_the_projects_folder() {
+        use crate::routes_skills::{derive_repo_name_from_repo_url, managed_project_folder};
+        let config = crate::config::Config::from_getter(|_| None).unwrap();
+        let project = Uuid::now_v7();
+        for address in ["https://host.test/a/...git", "https://host.test/.."] {
+            let name = derive_repo_name_from_repo_url(Some(address));
+            let folder = managed_project_folder(&config, Uuid::now_v7(), project, name.as_deref());
+            assert!(
+                folder.ends_with(format!("{project}/_default")),
+                "{folder:?}"
+            );
         }
     }
 

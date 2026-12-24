@@ -2985,6 +2985,29 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
     let slugs = body["imported"].as_array().unwrap().iter();
     let slugs: Vec<_> = slugs.map(|skill| &skill["slug"]).collect();
     assert_eq!(slugs, ["tool"], "{body}");
+    // Looked through, the folder does not name the private one in it.
+    let main: String = sqlx::query_scalar(
+        "SELECT id FROM project_workspaces WHERE project_id = ? AND name = 'Main'",
+    )
+    .bind(shared.to_string())
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    let browse = format!("/api/companies/{company}/skills/browse-project");
+    for (key, named, into) in [
+        (ADMIN, &["nested", "tool"][..], StatusCode::OK),
+        (STRANGER, &["tool"][..], StatusCode::NOT_FOUND),
+    ] {
+        let mut body = json!({ "projectId": shared, "workspaceId": main });
+        let (status, told) = w.send("POST", &browse, key, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{key} {told}");
+        let entries = told["entries"].as_array().unwrap().iter();
+        let names: Vec<_> = entries.map(|entry| &entry["name"]).collect();
+        assert_eq!(names, named, "{key}");
+        body["path"] = json!("nested");
+        let (status, told) = w.send("POST", &browse, key, Some(body)).await;
+        assert_eq!(status, into, "{key} {told}");
+    }
     // An audit names the files of the folder only to its readers.
     let (status, body) = source(ADMIN, kit.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -4505,10 +4528,17 @@ async fn folders_are_for_the_installations_administrators_and_agents_need_trust(
     let other = format!("/api/projects/{}/workspaces", other.unwrap().id);
     w.exec(
         "UPDATE company_memberships SET membership_role = 'owner' \
-         WHERE principal_type = 'user' AND membership_role = 'operator'",
+         WHERE principal_type = 'user' AND membership_role = 'member'",
         &[],
     )
     .await;
+    let owners: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM company_memberships WHERE membership_role = 'owner'",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(owners, 3);
     let here = json!({ "cwd": "/srv/site" });
     let (status, body) = w.send("POST", &list, STRANGER, Some(here.clone())).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
