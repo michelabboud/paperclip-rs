@@ -85,8 +85,11 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - V11 A workspace with a running service is not deleted. TS lets the
   service run on without it.
 - V12 What should run is started with the server, one workspace after the
-  other, and never in place of one that runs. A failure is filed as an
-  operation of the workspace. While it runs, a service that says when it is
+  other, and never in place of one that runs. That is what somebody here left
+  running: a package that is imported does not say it, and a service that is
+  set up anew waits for its first start. Not for a deleted project; a paused
+  company keeps its services, as in TS. A failure is filed as an operation of
+  the workspace. While it runs, a service that says when it is
   ready is asked every 30 seconds whether it still answers.
 - V9 A failed start says so with the end of its log (422). TS answers 500.
 

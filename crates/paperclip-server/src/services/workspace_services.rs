@@ -2,7 +2,7 @@
 //! (W2-40 S3a; TS `services/workspace-runtime.ts` and
 //! `services/local-service-supervisor.ts`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -42,6 +42,9 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 /// How often to ask a service that runs whether it still answers.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
+/// How long to leave a workspace alone in which a command runs. As long as
+/// one of a server that crashed still counts as running.
+const BUSY_INTERVAL: Duration = Duration::from_secs(60);
 /// The end of a log that is told when a service does not start.
 const LOG_SHOWN: u64 = 16 * 1024;
 /// Exit by TERM, as when somebody ends it; and how a shell tells of it.
@@ -648,31 +651,55 @@ pub async fn find_again(store: &Store) -> Result<(), StoreError> {
 
 /// Start the services again that should run and do not, as after a start of
 /// the host. Those of one workspace after those of another; what fails is
-/// told in the operations of its workspace.
+/// told in the operations of its workspace. Where a command runs, it is tried
+/// again later.
 pub async fn start_wanted(state: AppState) {
-    let wanted = match state.store.workspaces_with_wanted_services().await {
+    let mut wanted = match state.store.workspaces_with_wanted_services().await {
         Ok(wanted) => wanted,
         Err(err) => {
             tracing::error!(?err, "could not look which services should run");
             return;
         }
     };
-    for (place, workspace_id) in wanted {
-        if state.shutdown.is_cancelled() {
+    loop {
+        let mut busy = Vec::new();
+        for (place, workspace_id) in wanted {
+            if state.shutdown.is_cancelled() {
+                return;
+            }
+            match start_wanted_in(&state, place, workspace_id).await {
+                Ok(true) => {}
+                Ok(false) => busy.push((place, workspace_id)),
+                Err(err) => {
+                    tracing::error!(%err, %workspace_id, "could not start the services that should run");
+                }
+            }
+        }
+        if busy.is_empty() {
             return;
         }
-        if let Err(err) = start_wanted_in(&state, place, workspace_id).await {
-            tracing::error!(%err, %workspace_id, "could not start the services that should run");
+        wanted = busy;
+        tokio::select! {
+            () = tokio::time::sleep(BUSY_INTERVAL) => {}
+            () = state.shutdown.cancelled() => return,
         }
     }
 }
 
-/// A workspace with its services that should run and do not.
-async fn missing_in(
+/// A workspace with one of its services that should run and does not.
+struct Missing {
+    workspace: Value,
+    command: WorkspaceCommand,
+    index: usize,
+}
+
+/// The first one that is not in `tried`, by what is saved now.
+async fn next_missing(
     store: &Store,
     place: WorkspacePlace,
     workspace_id: Uuid,
-) -> Result<Option<(Value, Vec<WorkspaceCommand>, Vec<usize>)>, StoreError> {
+    tried: &HashSet<String>,
+) -> Result<Option<Missing>, StoreError> {
     let rows = store.project_workspaces(place).await?;
     let id = json!(workspace_id);
     let Some(workspace) = rows.into_iter().find(|row| row["id"] == id) else {
@@ -681,102 +708,112 @@ async fn missing_in(
     if workspace["cwd"].is_null() {
         return Ok(None);
     }
-    let config = &workspace["runtimeConfig"];
-    let all = commands(&config["workspaceRuntime"]);
     let known = store
         .workspace_services(place.company_id, workspace_id)
         .await?;
-    let runs = |command: &WorkspaceCommand| {
-        let same = |service: &WorkspaceService| {
-            service.live && service.command_id.as_deref() == Some(command.id.as_str())
-        };
-        known.iter().any(same)
+    let runs = |id: &str| {
+        let mut live = known.iter().filter(|service| service.live);
+        live.any(|service| service.command_id.as_deref() == Some(id))
     };
-    let usual = config["desiredState"].as_str();
-    let missing = services(&all).into_iter().enumerate();
-    let missing = missing.filter(|(at, command)| {
-        let state = config["serviceStates"][at.to_string()].as_str().or(usual);
-        state == Some("running") && command.disabled_reason.is_none() && !runs(command)
-    });
-    let missing: Vec<usize> = missing.map(|(at, _)| at).collect();
-    Ok((!missing.is_empty()).then_some((workspace, all, missing)))
+    let config = &workspace["runtimeConfig"];
+    let all = commands(&config["workspaceRuntime"]);
+    let found = services(&all)
+        .into_iter()
+        .enumerate()
+        .find(|(at, command)| {
+            let state = config["serviceStates"][at.to_string()].as_str();
+            state.or(config["desiredState"].as_str()) == Some("running")
+                && command.disabled_reason.is_none()
+                && !tried.contains(&command.id)
+                && !runs(&command.id)
+        });
+    let found = found.map(|(index, command)| (index, command.clone()));
+    Ok(found.map(|(index, command)| Missing {
+        workspace,
+        command,
+        index,
+    }))
 }
 
+/// Whether it was seen to; not while a command runs there.
 async fn start_wanted_in(
     state: &AppState,
     place: WorkspacePlace,
     workspace_id: Uuid,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let store = &state.store;
-    let Some((workspace, ..)) = missing_in(store, place, workspace_id).await? else {
-        return Ok(());
+    let mut tried = HashSet::new();
+    let Some(first) = next_missing(store, place, workspace_id, &tried).await? else {
+        return Ok(true);
     };
-    check_folders_allowed(state, workspace["cwd"].as_str()).await?;
+    let folder = first.workspace["cwd"].as_str();
+    check_folders_allowed(state, folder).await?;
     let new = NewWorkspaceJob {
         company_id: place.company_id,
         project_id: place.project_id,
         workspace_id,
         phase: "workspace_provision",
         command: "workspace command start".to_owned(),
-        cwd: workspace["cwd"].as_str().unwrap_or_default().to_owned(),
+        cwd: folder.unwrap_or_default().to_owned(),
         metadata: json!({ "action": "start", "reason": "server_start" }),
     };
-    // Somebody is at it already, and says what should run.
     let Some(claim) = store.start_workspace_job(&new).await? else {
-        return Ok(());
+        return Ok(false);
+    };
+    let starter = Starter {
+        actor: JobActor {
+            agent_id: None,
+            name: "Paperclip",
+        },
+        run_id: None,
+        may_replace: false,
     };
     let work = async {
-        // Read again, now that nobody else changes it.
-        let found = missing_in(store, place, workspace_id).await;
-        let found = found.map_err(|err| {
-            tracing::error!(?err, %workspace_id, "workspace not read again");
-            vec!["The workspace could not be read".to_owned()]
-        })?;
-        let Some((workspace, all, missing)) = found else {
-            return Ok(());
-        };
-        let starter = Starter {
-            actor: JobActor {
-                agent_id: None,
-                name: "Paperclip",
-            },
-            run_id: None,
-            may_replace: false,
-        };
-        let all = services(&all);
         let mut failed = Vec::new();
-        for index in missing {
+        // Read again before each: one can take minutes, and people change
+        // their minds and settings meanwhile.
+        while !state.shutdown.is_cancelled() {
+            let next = match next_missing(store, place, workspace_id, &tried).await {
+                Ok(Some(next)) => next,
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::error!(?err, %workspace_id, "workspace not read again");
+                    failed.push("The workspace could not be read".to_owned());
+                    break;
+                }
+            };
+            tried.insert(next.command.id.clone());
             let what = ServiceToStart {
                 place,
                 workspace_id,
-                workspace: &workspace,
-                command: all[index],
-                index,
+                workspace: &next.workspace,
+                command: &next.command,
+                index: next.index,
             };
             // One that fails does not keep the others from it.
             failed.extend(start(state, &what, &starter).await.err());
         }
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(failed)
-        }
+        failed
     };
-    let end = match beating(store, &claim, work).await {
-        Ok(()) => WorkspaceJobEnd {
+    let failed = beating(store, &claim, work).await;
+    let end = if failed.is_empty() {
+        WorkspaceJobEnd {
             succeeded: true,
             exit_code: Some(0),
             system: "Started the services that should run.\n".to_owned(),
             ..WorkspaceJobEnd::default()
-        },
-        Err(failed) => WorkspaceJobEnd {
+        }
+    } else {
+        let count = failed.len();
+        tracing::warn!(%workspace_id, count, "services that should run did not start");
+        WorkspaceJobEnd {
             stderr: failed.join("\n"),
             metadata: json!({ "failureReason": "runtime_control_error" }),
             ..WorkspaceJobEnd::default()
-        },
+        }
     };
     file_end(store, &claim, &end).await?;
-    Ok(())
+    Ok(true)
 }
 
 /// The services that are set up, in their order.
@@ -814,6 +851,34 @@ pub fn wanted(
         "stopped"
     };
     (word, next)
+}
+
+/// Which services should run after they were set up anew. They are saved by
+/// their place, so each takes its state along to its new one; one that is new
+/// waits until somebody starts it.
+pub fn carried(before: &Value, runtime: &Value) -> Option<(&'static str, Map<String, Value>)> {
+    if before["desiredState"].is_null() && before["serviceStates"].is_null() {
+        return None;
+    }
+    let usual = before["desiredState"].as_str().unwrap_or("stopped");
+    let all = commands(&before["workspaceRuntime"]);
+    let known: HashMap<&str, &str> = services(&all)
+        .into_iter()
+        .enumerate()
+        .map(|(at, command)| {
+            let state = before["serviceStates"][at.to_string()].as_str();
+            (command.id.as_str(), state.unwrap_or(usual))
+        })
+        .collect();
+    let all = commands(runtime);
+    let all = services(&all);
+    let states = all.iter().enumerate().map(|(at, command)| {
+        let state = known.get(command.id.as_str()).copied();
+        (at.to_string(), json!(state.unwrap_or("stopped")))
+    });
+    let states: Map<String, Value> = states.collect();
+    let config = json!({ "serviceStates": states });
+    Some(wanted(&config, all.len(), &[], false))
 }
 
 #[cfg(test)]
@@ -931,5 +996,32 @@ mod tests {
         assert_eq!(word, "running");
         assert_eq!(json!(states), json!({ "0": "stopped", "1": "running" }));
         assert_eq!(wanted(&Value::Null, 0, &[], false).0, "stopped");
+    }
+
+    #[test]
+    fn a_service_keeps_its_state_when_others_come_and_go() {
+        let before = json!({
+            "workspaceRuntime": { "services": [{ "name": "web" }, { "name": "wipe" }, { "name": "hand" }] },
+            "desiredState": "running",
+            "serviceStates": { "0": "running", "1": "stopped", "2": "manual" },
+        });
+        let to = |names: &[&str]| {
+            let services: Vec<Value> = names.iter().map(|name| json!({ "name": name })).collect();
+            let (word, states) = carried(&before, &json!({ "services": services })).unwrap();
+            (word, Value::Object(states))
+        };
+        assert_eq!(
+            to(&["wipe", "hand"]),
+            ("manual", json!({ "0": "stopped", "1": "manual" }))
+        );
+        assert_eq!(
+            to(&["new", "wipe", "web"]),
+            (
+                "running",
+                json!({ "0": "stopped", "1": "stopped", "2": "running" })
+            )
+        );
+        assert_eq!(to(&[]), ("stopped", json!({})));
+        assert_eq!(carried(&json!({}), &json!({})), None);
     }
 }

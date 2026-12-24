@@ -552,6 +552,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0119_workspace_tasks",
         include_str!("../migrations/0119_workspace_tasks.sql"),
     ),
+    (
+        "0120_wanted_services",
+        include_str!("../migrations/0120_wanted_services.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -3019,11 +3023,8 @@ impl Store {
                         if let Some(key) = workspace.get("key").and_then(Value::as_str) {
                             workspace_keys.insert(key.to_owned(), workspace_id.clone());
                         }
-                        let metadata = match workspace.get("metadata") {
-                            Some(Value::String(text)) => Some(text.clone()),
-                            Some(other) => Some(other.to_string()),
-                            None => None,
-                        };
+                        let metadata =
+                            project_workspaces::imported_metadata(workspace.get("metadata"));
                         sqlx::query(
                             "INSERT INTO project_workspaces (id, company_id, project_id, name, \
                              source_type, cwd, repo_url, repo_ref, default_ref, visibility, \

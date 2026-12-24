@@ -251,15 +251,18 @@ impl Store {
         Ok(())
     }
 
-    /// The workspaces with a folder of which some services should run.
+    /// The workspaces with a folder of which some services should run, but
+    /// none of what was deleted, which is kept as archived.
     pub async fn workspaces_with_wanted_services(
         &self,
     ) -> StoreResult<Vec<(WorkspacePlace, Uuid)>> {
         let rows = sqlx::query(
-            "SELECT id, project_id, company_id FROM project_workspaces \
-             WHERE cwd IS NOT NULL AND json_valid(metadata) \
-               AND json_extract(metadata, '$.runtimeConfig.desiredState') = 'running' \
-             ORDER BY created_at, id",
+            "SELECT w.id, w.project_id, w.company_id FROM project_workspaces w \
+             JOIN projects p ON p.id = w.project_id AND p.archived_at IS NULL \
+             JOIN companies c ON c.id = w.company_id AND c.status <> 'archived' \
+             WHERE w.cwd IS NOT NULL AND json_valid(w.metadata) \
+               AND json_extract(w.metadata, '$.runtimeConfig.desiredState') = 'running' \
+             ORDER BY w.created_at, w.id",
         )
         .fetch_all(self.pool())
         .await?;

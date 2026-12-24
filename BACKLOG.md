@@ -102,3 +102,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · W2-40 · open · Fetching the base of a worktree through a connected GitHub account (TS `createGitRemoteAuthProvider`); until then the access of the host counts.
 - 2026-12-24 · W2-40 · open · HTTPS exposure of services, `repair` and the login handoff of execution workspaces.
 - 2026-12-24 · W2-40 E2a · open · A project workspace with only a repository is not cloned for runs (TS `resolveConfiguredOrManagedProjectCwd`).
+- 2026-12-24 · W2-40 S3b · open · Deleting a project or a company archives it and leaves its running services on; they should be stopped first.

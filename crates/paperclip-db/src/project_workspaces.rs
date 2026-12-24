@@ -17,6 +17,23 @@ use super::{
 const NO_FOLDER: &str = "/__paperclip_repo_only__";
 const RUN_CONFIG: &str = "runtimeConfig";
 
+/// What a package brings along about a workspace. It can set services up,
+/// but which of them run is for the people here to say.
+pub(super) fn imported_metadata(sent: Option<&Value>) -> Option<String> {
+    let mut metadata = match sent? {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_default(),
+        other => other.clone(),
+    };
+    let config = metadata
+        .as_object_mut()
+        .and_then(|metadata| metadata.get_mut(RUN_CONFIG));
+    if let Some(config) = config.and_then(Value::as_object_mut) {
+        config.remove("desiredState");
+        config.remove("serviceStates");
+    }
+    metadata.is_object().then(|| metadata.to_string())
+}
+
 /// A workspace a task may be worked on in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskFolder {
@@ -659,6 +676,23 @@ async fn oldest_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_does_not_say_what_runs() {
+        let sent = json!({ "note": "x", "runtimeConfig": {
+            "workspaceRuntime": { "services": [] },
+            "desiredState": "running", "serviceStates": { "0": "running" },
+        } });
+        let kept =
+            json!({ "note": "x", "runtimeConfig": { "workspaceRuntime": { "services": [] } } });
+        for sent in [json!(sent.to_string()), sent] {
+            let saved = imported_metadata(Some(&sent)).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), kept);
+        }
+        assert_eq!(imported_metadata(Some(&Value::Null)), None);
+        assert_eq!(imported_metadata(Some(&json!("odd"))), None);
+        assert_eq!(imported_metadata(None), None);
+    }
 
     #[test]
     fn a_workspace_is_named_after_what_it_holds() {
