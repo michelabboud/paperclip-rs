@@ -592,12 +592,16 @@ mod tests {
     async fn an_agent_sees_what_the_organization_reaches() {
         let world = World::new("PRLD").await;
         let store = &world.state.store;
+        let (kind, settings) = (
+            paperclip_domain::AdapterType::new("process").unwrap(),
+            json!({}),
+        );
         let agent = store.create_agent(
             world.company,
             "Worker",
             paperclip_domain::AgentRole::Engineer,
-            &paperclip_domain::AdapterType::new("process").unwrap(),
-            &json!({}),
+            &kind,
+            &settings,
             None,
             false,
         );

@@ -291,8 +291,8 @@ mod tests {
             Err(WorkspaceError::Store(StoreError::Conflict(_)))
         ));
         assert_eq!(store.project_workspaces(place).await.unwrap(), now);
-        let ended = store.finish_workspace_job(job.id(), &WorkspaceJobEnd::default());
-        ended.await.unwrap();
+        let end = WorkspaceJobEnd::default();
+        store.finish_workspace_job(job.id(), &end).await.unwrap();
         drop(job);
         // The folder stays without its repository.
         let now = set(&[], false, false).await.unwrap();
