@@ -118,7 +118,10 @@ async fn run_json(state: &AppState, row: &SkillTestRunRow) -> Value {
     let snapshot = serde_json::from_str::<Value>(&row.agent_config_snapshot)
         .ok()
         .filter(|value| value.is_object())
-        .unwrap_or_else(|| json!({}));
+        .map_or_else(
+            || json!({}),
+            |value| crate::services::agent_config::masked(&value),
+        );
     json!({
         "id": row.id,
         "companyId": row.company_id,

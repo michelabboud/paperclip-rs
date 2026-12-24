@@ -461,14 +461,45 @@ async fn agent_get_other_agent_strips_adapter_and_runtime_config() {
         assert_eq!(agent["adapterConfig"], serde_json::json!({}), "{agent}");
     }
 
-    // Board still sees the stored values.
+    // People see the settings with what may be a secret masked, wherever
+    // the agent is shown, and saving that keeps the secret.
+    let one = format!("/api/agents/{target_id}");
+    let hidden = serde_json::json!({ "type": "plain", "value": "***REDACTED***" });
+    let shown = serde_json::json!({ "env": { "API_KEY": hidden }, "headers": { "X": "y" } });
+    let (status, body) = send(router.clone(), board_request(Method::GET, &one, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["adapterConfig"], shown);
+    let list = format!("/api/companies/{}/agents", company.id);
+    let (_, body) = send(router.clone(), board_request(Method::GET, &list, None)).await;
+    assert!(!body.to_string().contains("s3cret"), "{body}");
+    let mut edited = shown.clone();
+    edited["headers"]["X"] = serde_json::json!("z");
+    let edited = serde_json::json!({ "adapterConfig": edited });
     let (status, body) = send(
-        router,
-        board_request(Method::GET, &format!("/api/agents/{target_id}"), None),
+        router.clone(),
+        board_request(Method::PATCH, &one, Some(edited)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["adapterConfig"], secret);
+    assert!(!body.to_string().contains("s3cret"), "{body}");
+    let mut wanted = secret.clone();
+    wanted["headers"]["X"] = serde_json::json!("z");
+    let kept = store.get_agent(target_id).await.expect("agent");
+    assert_eq!(kept.adapter_config, wanted);
+    // A mask in another place stands for nothing.
+    let moved = serde_json::json!({ "adapterConfig": { "env": { "OTHER": hidden } } });
+    let (status, body) = send(
+        router.clone(),
+        board_request(Method::PATCH, &one, Some(moved)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    for verb in ["pause", "resume", "terminate"] {
+        let path = format!("{one}/{verb}");
+        let (status, body) = send(router.clone(), board_request(Method::POST, &path, None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.to_string().contains("s3cret"), "{body}");
+    }
     let _ = viewer_id;
 }
 

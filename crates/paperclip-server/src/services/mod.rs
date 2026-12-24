@@ -1,5 +1,6 @@
 //! Background services: heartbeat execution, routine scheduling, cron translation.
 
+pub(crate) mod agent_config;
 pub mod ai_account_probe;
 pub mod ai_api_key;
 pub mod authorization;

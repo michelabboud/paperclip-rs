@@ -30,6 +30,7 @@ use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_privacy::note_change;
+use crate::services::agent_config::{masked, unmasked};
 use crate::services::authorization::{
     issue_readable, read_scope, redact_issue_references, require_readable_approval,
     require_readable_project, require_readable_run,
@@ -168,18 +169,37 @@ fn require_agent_self(actor: &Actor, agent_id: Uuid) -> Result<(), ApiError> {
 
 /// H1: agent actors must not see adapter/runtime config values (env,
 /// headers, commands). Replace those objects with `{}` in agent JSON;
-/// board actors get the stored values unchanged.
+/// people get them with everything masked that may be a secret.
 fn strip_agent_config(actor: &Actor, value: &mut Value) {
-    if !matches!(actor, Actor::Agent { .. }) {
-        return;
-    }
+    let hidden = matches!(actor, Actor::Agent { .. });
     if let Some(obj) = value.as_object_mut() {
         for key in ["adapterConfig", "runtimeConfig"] {
-            if obj.contains_key(key) {
-                obj.insert(key.to_owned(), json!({}));
+            if let Some(config) = obj.get_mut(key) {
+                *config = match hidden {
+                    true => json!({}),
+                    false => masked(config),
+                };
             }
         }
     }
+}
+
+/// The settings in a request, with what is masked in them put back from
+/// what is saved.
+fn unmask_settings(
+    mut body: Value,
+    saved: Option<&paperclip_domain::Agent>,
+) -> Result<Value, ApiError> {
+    let of = |config: fn(&paperclip_domain::Agent) -> &Value| saved.map_or(&Value::Null, config);
+    for (key, saved) in [
+        ("adapterConfig", of(|agent| &agent.adapter_config)),
+        ("runtimeConfig", of(|agent| &agent.runtime_config)),
+    ] {
+        if let Some(sent) = body.get_mut(key) {
+            *sent = unmasked(sent, saved)?;
+        }
+    }
+    Ok(body)
 }
 
 fn agent_value(actor: &Actor, agent: &paperclip_domain::Agent) -> Result<Value, ApiError> {
@@ -1185,6 +1205,7 @@ async fn create_agent(
     require_agent_manager(&state, &actor, cid).await?;
     let company = fetch_company(&state.store, cid).await?;
     object(&body)?;
+    let body = unmask_settings(body, None)?;
     let name = required_str(&body, "name")?;
     let role: Option<AgentRole> = opt_enum(&body, "role")?;
     let adapter_type = match opt_str(&body, "adapterType")? {
@@ -1272,7 +1293,7 @@ async fn create_agent(
         .await?;
     let entity = ("agent", agent.id);
     note_change(&state, &actor, cid, "agent.created", entity, &json!({})).await;
-    created(to_json(&agent)?)
+    created(agent_value(&actor, &agent)?)
 }
 
 async fn get_agent(
@@ -1289,7 +1310,12 @@ async fn get_agent(
 async fn agent_me(State(state): State<AppState>, actor: Actor) -> JsonResult {
     let (agent_id, _) = require_agent_actor(&actor)?;
     let agent = fetch_agent(&state.store, agent_id).await?;
-    ok(to_json(&agent)?)
+    // Its own settings, in the form people see.
+    let mut value = to_json(&agent)?;
+    for key in ["adapterConfig", "runtimeConfig"] {
+        value[key] = masked(&value[key]);
+    }
+    ok(value)
 }
 
 /// Tasks in an agent's short inbox.
@@ -1350,6 +1376,7 @@ async fn patch_agent(
             return Err(ApiError::unauthorized("authentication required"));
         }
     }
+    let body = unmask_settings(body, Some(&agent))?;
     let status: Option<AgentStatus> = opt_enum(&body, "status")?;
     // E: pending_approval is entered only via the hire gate, never PATCH.
     if status == Some(AgentStatus::PendingApproval) {
@@ -1433,7 +1460,7 @@ async fn patch_agent(
         &details,
     )
     .await;
-    ok(to_json(&updated)?)
+    ok(agent_value(&actor, &updated)?)
 }
 
 /// D: board-only agent budget PATCH (`monthlyCents >= 0`).
@@ -1487,7 +1514,7 @@ async fn patch_agent_budget(
         &details,
     )
     .await;
-    ok(to_json(&updated)?)
+    ok(agent_value(&actor, &updated)?)
 }
 
 async fn delete_agent(
@@ -1509,7 +1536,7 @@ async fn delete_agent(
         &json!({}),
     )
     .await;
-    ok(to_json(&terminated)?)
+    ok(agent_value(&actor, &terminated)?)
 }
 
 async fn transition_agent(
@@ -1542,7 +1569,7 @@ async fn transition_agent(
     let details = json!({ "_previous": { "status": agent.status } });
     let entity = ("agent", id);
     note_change(state, actor, agent.company_id, action, entity, &details).await;
-    ok(to_json(&updated)?)
+    ok(agent_value(actor, &updated)?)
 }
 
 async fn agent_pause(
@@ -1636,7 +1663,7 @@ async fn agent_terminate(
         &json!({}),
     )
     .await;
-    ok(to_json(&terminated)?)
+    ok(agent_value(&actor, &terminated)?)
 }
 
 async fn agent_wakeup(
