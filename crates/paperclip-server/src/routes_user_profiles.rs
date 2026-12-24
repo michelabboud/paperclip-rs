@@ -461,20 +461,14 @@ async fn get_user_profile(
                 "action": activity.action,
                 "entityType": activity.entity_type,
                 "entityId": activity.entity_id,
-                // Changes to a tree name other tasks in it.
-                "details": activity
-                    .details
-                    .as_ref()
-                    .filter(|_| !activity.action.starts_with("issue.tree_")),
                 "createdAt": activity.created_at,
             })
         })
         .collect();
-    let mut recent_activity =
+    // What each changed is not told: it can name what the caller may not see.
+    let recent_activity =
         crate::routes_issues::keep_visible_skills(&state, &actor, company_id, recent_activity)
             .await?;
-    crate::routes_issues::redact_entry_places(&state, &actor, company_id, &mut recent_activity)
-        .await?;
 
     json_response(
         StatusCode::OK,
@@ -1301,13 +1295,12 @@ mod tests {
             assert_eq!(issue["displayStatus"], issue["status"], "{issue}");
         }
 
-        // Recent activity: capped at 12, secret redacted.
+        // Recent activity: capped at 12, and without what was changed.
         let activity = body["recentActivity"].as_array().expect("recentActivity");
         assert_eq!(activity.len(), 12, "{body}");
-        assert_eq!(activity[0]["details"], Value::Null, "{activity:?}");
         let serialized = serde_json::to_string(&activity).expect("serialize");
         assert!(!serialized.contains("sk-secret-token"), "{serialized}");
-        assert!(serialized.contains("visible"), "{serialized}");
+        assert!(activity[0].get("details").is_none(), "{serialized}");
 
         // Top agents/providers by spend.
         let top_agents = body["topAgents"].as_array().expect("topAgents");

@@ -501,7 +501,9 @@ fn activity_participates(action: &str, details: Option<&Value>) -> bool {
             .get("trigger")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if source == "needs_you_responsibility_repair" {
+        // Handing on the tasks of a member who left is not taking part in
+        // them.
+        if ["needs_you_responsibility_repair", "member_archived"].contains(&source) {
             return false;
         }
         if suffix == "inbox_touched" && source == "manual_routine_run" {
@@ -894,7 +896,7 @@ async fn read_mine_facts(
 
     let mut receipt_at: BTreeMap<Uuid, String> = BTreeMap::new();
     let rows = sqlx::query(
-        "SELECT json_extract(details, '$.receipt.issueId') AS target, created_at \
+        "SELECT CAST(json_extract(details, '$.receipt.issueId') AS TEXT) AS target, created_at \
          FROM activity_log WHERE company_id = ? \
            AND json_extract(details, '$.handledForUserId') = ? \
            AND json_extract(details, '$.receipt.outcome') = 'withdrawn'",

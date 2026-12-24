@@ -1967,16 +1967,45 @@ async fn a_profile_does_not_tell_of_private_work() {
     let feed = format!("/api/issues/{open}/activity");
     for (key, readable) in [(ADMIN, true), (STRANGER, false)] {
         let (_, shown) = w.send("GET", &page, key, None).await;
+        let told = shown["recentActivity"].as_array().unwrap();
+        let row = told.iter().find(|row| row["entityId"] == json!(open));
+        assert!(row.unwrap().get("details").is_none(), "{key} {shown}");
         let (_, listed) = w.send("GET", &feed, key, None).await;
-        for rows in [&shown["recentActivity"], &listed] {
-            let rows = rows.as_array().unwrap();
-            let row = rows.iter().find(|row| row["entityId"] == json!(open));
-            let details = &row.unwrap()["details"];
-            assert_eq!(details["status"], "todo", "{key} {details}");
-            for place in ["parentId", "projectId"] {
-                assert_eq!(details[place].is_string(), readable, "{key} {details}");
-            }
+        let rows = listed.as_array().unwrap();
+        let row = rows.iter().find(|row| row["entityId"] == json!(open));
+        let details = &row.unwrap()["details"];
+        assert_eq!(details["status"], "todo", "{key} {details}");
+        for place in ["parentId", "projectId"] {
+            assert_eq!(details[place].is_string(), readable, "{key} {details}");
         }
+    }
+}
+
+/// An entry somebody made up does not keep a person from their work.
+#[tokio::test]
+async fn a_made_up_entry_breaks_no_inbox() {
+    let w = World::new().await;
+    let open = w.task("Open", None).await;
+    let company = format!("/api/companies/{}", w.company);
+    for (entity, named) in [("nowhere", json!(open)), ("nowhere", json!(5))] {
+        let entry = json!({
+            "action": "test.happened",
+            "entityType": "issue",
+            "entityId": entity,
+            "details": {
+                "handledForUserId": w.owner,
+                "receipt": { "outcome": "withdrawn", "issueId": named },
+            },
+        });
+        let path = format!("{company}/activity");
+        let (status, body) = w.send("POST", &path, AGENT, Some(entry)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    for path in ["inbox/mine", "issues/summaries"] {
+        let path = format!("{company}/{path}");
+        let (status, body) = w.send("GET", &path, OWNER, None).await;
+        assert_eq!(status, StatusCode::OK, "{path} {body}");
+        assert!(body.to_string().contains(&open.to_string()), "{body}");
     }
 }
 

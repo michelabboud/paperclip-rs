@@ -43491,7 +43491,7 @@ impl Store {
     ) -> StoreResult<Vec<UserProfileActivityRow>> {
         let condition = resource_visibility::activity_read_condition("a", scope);
         let sql = format!(
-            "SELECT a.id, a.action, a.entity_type, a.entity_id, a.details, a.created_at \
+            "SELECT a.id, a.action, a.entity_type, a.entity_id, a.created_at \
              FROM activity_log a \
              WHERE a.company_id = ? AND a.actor_type = 'user' AND a.actor_id = ? AND {} \
              ORDER BY a.created_at DESC, a.id DESC LIMIT ?",
@@ -43511,8 +43511,6 @@ impl Store {
                     action: text(row, "action")?,
                     entity_type: text(row, "entity_type")?,
                     entity_id: text(row, "entity_id")?,
-                    details: opt_json(row, "details")?
-                        .map(|value| paperclip_domain::redaction::redact_value(&value)),
                     created_at: text(row, "created_at")?,
                 })
             })
@@ -59470,7 +59468,6 @@ pub struct UserProfileActivityRow {
     pub action: String,
     pub entity_type: String,
     pub entity_id: String,
-    pub details: Option<Value>,
     pub created_at: String,
 }
 

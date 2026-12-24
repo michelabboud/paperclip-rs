@@ -3021,7 +3021,8 @@ async fn archive_member(
             }
             if let Ok(updated) = state.store.update_issue(issue.id, upd).await {
                 reassigned += 1;
-                let details = crate::routes_issues::issue_change(&issue, &updated);
+                let mut details = crate::routes_issues::issue_change(&issue, &updated);
+                details["source"] = json!("member_archived");
                 let entity = ("issue", issue.id);
                 let action = "issue.updated";
                 crate::routes_privacy::note_change(

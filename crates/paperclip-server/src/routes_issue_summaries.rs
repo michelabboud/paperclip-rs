@@ -1533,7 +1533,7 @@ fn activity_participates(action: &str, details_text: Option<&str>) -> bool {
             .get("trigger")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if source == "needs_you_responsibility_repair" {
+        if ["needs_you_responsibility_repair", "member_archived"].contains(&source) {
             return false;
         }
         if suffix == "inbox_touched" && source == "manual_routine_run" {
@@ -1739,10 +1739,10 @@ async fn read_summary_navigation(
     .fetch_all(store.pool())
     .await?;
     for row in &receipt_rows {
-        receipt_at.insert(
-            parse_issue_uuid(&row_text(row, "entity_id")?)?,
-            row_text(row, "created_at")?,
-        );
+        // Anyone who may write can file an entry, with any ID in it.
+        if let Ok(issue_id) = parse_issue_uuid(&row_text(row, "entity_id")?) {
+            receipt_at.insert(issue_id, row_text(row, "created_at")?);
+        }
     }
 
     #[derive(Clone)]

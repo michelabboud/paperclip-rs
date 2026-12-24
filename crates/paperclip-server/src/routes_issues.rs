@@ -902,10 +902,16 @@ async fn patch_issue(
     .await;
     // What was saved is filed also when a later part of it fails.
     if let Err(err) = rest {
-        if has_other_fields && let Ok(updated) = state.store.get_issue(id).await {
+        if let Ok(updated) = state.store.get_issue(id).await
+            && updated != issue
+        {
+            let (entity, company_id) = (("issue", id), issue.company_id);
+            if updated.visibility != issue.visibility {
+                let details = json!({ "from": issue.visibility, "to": updated.visibility });
+                let action = "issue.visibility_changed";
+                note_change(&state, &actor, company_id, action, entity, &details).await;
+            }
             let details = issue_change(&issue, &updated);
-            let entity = ("issue", id);
-            let company_id = issue.company_id;
             note_change(
                 &state,
                 &actor,
@@ -2935,7 +2941,7 @@ pub(crate) async fn keep_visible_skills(
 
 /// Leave out of feed entries the parent and project of a task where the
 /// caller may not read those, as the task's own answer does (D75).
-pub(crate) async fn redact_entry_places(
+async fn redact_entry_places(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
