@@ -1453,6 +1453,12 @@ async fn a_routine_is_changed_by_those_who_may() {
         ),
         (
             STRANGER,
+            json!({ "activityGatePolicy": "sometimes" }),
+            invalid,
+        ),
+        (STRANGER, json!({ "activityGateScope": "world" }), invalid),
+        (
+            STRANGER,
             json!({ "variables": [{ "name": "1x" }] }),
             invalid,
         ),
@@ -1486,6 +1492,8 @@ async fn a_routine_is_changed_by_those_who_may() {
         "priority": "high",
         "concurrencyPolicy": "always_enqueue",
         "catchUpPolicy": "enqueue_missed_with_cap",
+        "activityGatePolicy": "require_external_activity",
+        "activityGateScope": "project",
         "baseRevisionId": now["latestRevisionId"],
     });
     let (status, body) = patch(PLAIN, fields).await;
@@ -1494,6 +1502,8 @@ async fn a_routine_is_changed_by_those_who_may() {
     assert_eq!(body["priority"], "high");
     assert_eq!(body["concurrencyPolicy"], "always_enqueue");
     assert_eq!(body["catchUpPolicy"], "enqueue_missed_with_cap");
+    assert_eq!(body["activityGatePolicy"], "require_external_activity");
+    assert_eq!(body["activityGateScope"], "project");
     assert_eq!(body["latestRevisionNumber"], 2);
     let (_, body) = patch(PLAIN, json!({ "title": "Monthly" })).await;
     assert_eq!(body["latestRevisionNumber"], 2);

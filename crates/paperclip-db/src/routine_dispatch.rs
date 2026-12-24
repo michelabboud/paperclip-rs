@@ -21,6 +21,9 @@ use super::{
     identity_stampable, new_id, now, p10_canonical, p10_sha256_hex, parse_uuid,
 };
 
+/// Why a schedule that waits for something to happen started nothing.
+pub const NO_ACTIVITY: &str = "no_external_activity";
+
 /// What makes a routine fire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutineSource {
@@ -107,6 +110,7 @@ impl From<sqlx::Error> for DispatchError {
 }
 
 /// The routine as it is when it fires.
+#[derive(Default)]
 struct Firing {
     routine: Value,
     title: String,
@@ -173,7 +177,8 @@ async fn check_on(
         };
     };
     let on: Option<i64> = sqlx::query_scalar(
-        "SELECT enabled FROM routine_triggers WHERE id = ? AND routine_id = ? AND archived = 0",
+        "SELECT CASE WHEN setup_pending = 0 THEN enabled ELSE 0 END FROM routine_triggers \
+         WHERE id = ? AND routine_id = ? AND archived = 0",
     )
     .bind(trigger.to_string())
     .bind(request.routine_id.to_string())
@@ -403,7 +408,11 @@ async fn record_on(
             .and_then(|firing| firing.revision)
             .map(|id| id.to_string()),
     )
-    .bind(firing.map(|firing| firing.fingerprint.clone()))
+    .bind(
+        firing
+            .map(|firing| firing.fingerprint.clone())
+            .filter(|mark| !mark.is_empty()),
+    )
     .bind(outcome.joined.clone())
     .bind(done.then(|| stamp.clone()))
     .bind(&stamp)
@@ -428,7 +437,10 @@ async fn record_on(
              WHERE id = ?",
         )
         .bind(&stamp)
-        .bind(result_text(outcome.status).to_owned())
+        .bind(match outcome.failure.as_deref() {
+            Some(NO_ACTIVITY) => "Skipped because nothing happened since the last run".to_owned(),
+            _ => result_text(outcome.status).to_owned(),
+        })
         .bind(&stamp)
         .bind(trigger.to_string())
         .execute(&mut *conn)
@@ -469,6 +481,37 @@ impl Store {
             );
         }
         Err(failure)
+    }
+
+    /// Save that a routine came due but was not started, and why. The
+    /// request's payload is kept as what is known about it.
+    pub async fn skip_routine(
+        &self,
+        request: &RoutineDispatch<'_>,
+        reason: &str,
+    ) -> Result<Uuid, DispatchError> {
+        let mut tx = self.begin_write().await?;
+        let routine = routine_on(&mut tx, request).await?;
+        check_on(&mut tx, request, &routine).await?;
+        let latest = latest_on(&mut tx, request.routine_id)
+            .await?
+            .unwrap_or_default();
+        let firing = Firing {
+            payload: request.payload.cloned(),
+            revision: optional_uuid(&latest, "id")?,
+            responsible: routine["responsibleUserId"].as_str().map(str::to_owned),
+            ..Firing::default()
+        };
+        let outcome = Outcome {
+            run_id: new_id(),
+            status: "skipped",
+            issue: None,
+            joined: None,
+            failure: Some(reason.to_owned()),
+        };
+        record_on(&mut tx, request, Some(&firing), &outcome).await?;
+        tx.commit().await?;
+        Ok(outcome.run_id)
     }
 
     async fn save_failed(

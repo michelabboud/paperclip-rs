@@ -58,8 +58,9 @@ changes only status and folder.
      paused project comes with budget enforcement, which is what pauses one
      (see `BACKLOG.md`).
    - **S5c Gates and testing.** Only when something happened outside the
-     routine; a webhook's test mode; environment variables with their
-     secret bindings (E8). Security floor: deep review.
+     routine; a webhook's test mode. Security floor: deep review.
+   - **S5d Environment.** Environment variables of a routine with their
+     secret bindings (E8), used by its runs. Security floor: deep review.
 
 ## Decisions
 
@@ -75,8 +76,10 @@ changes only status and folder.
   `tasks:assign` for people. TS also lets an agent act for the person
   responsible for a routine; that comes with S4.
 - E4 Signing mode `none` stays refused here, also in a restore.
-- E5 Testing a webhook before it goes live (`setupPending: true`) is
-  refused until S5: firing here has no testing mode yet.
+- E5 A webhook being tested (`setupPending: true`) answers
+  `test_received` and starts nothing, as in TS, also when the same delivery
+  comes again later. Asking to test a schedule is refused also when it is
+  made; TS ignores it there.
 - E6 Deleting a trigger and rotating its secret need `tasks:assign` for
   people, as changing it does. TS asks for less there.
 - E7 A webhook made without naming a secret gets its own, as in TS; the
@@ -140,6 +143,9 @@ changes only status and folder.
   UTC.
 - E28 A revision whose schedule cannot fire, such as one in an unknown zone,
   is restored with that schedule off.
+- E29 A delivery that fails its check is noted on the trigger only. TS also
+  files each in the activity feed, which lets anyone who knows the address
+  fill it.
 
 ## Evidence
 

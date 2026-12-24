@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::routine_dispatch::{
-    DispatchError, DispatchedRoutine, RoutineDispatch, RoutineSource,
+    DispatchError, DispatchedRoutine, NO_ACTIVITY, RoutineDispatch, RoutineSource,
 };
 use paperclip_db::{IssueCreator, Store, StoreError};
 use paperclip_domain::now;
@@ -342,6 +342,69 @@ fn routine_uuid(routine: &Value, field: &str) -> Result<Uuid, RoutineError> {
         .ok_or_else(|| RoutineError::InvalidRoutine(format!("missing or invalid {field}")))
 }
 
+fn by_itself(
+    (company_id, routine_id, trigger_id): (Uuid, Uuid, Uuid),
+    source: RoutineSource,
+    by: &IssueCreator,
+) -> RoutineDispatch<'_> {
+    RoutineDispatch {
+        company_id,
+        routine_id,
+        trigger_id: Some(trigger_id),
+        source,
+        payload: None,
+        variables: None,
+        assignee_agent_id: None,
+        project_id: None,
+        scope: &ReadScope::System,
+        idempotency_key: None,
+        reject_replay: false,
+        by,
+        from_run: None,
+        note: None,
+    }
+}
+
+/// Skip a schedule that waits for something to happen, when nothing has.
+async fn skipped_as_quiet(
+    store: &Store,
+    which: (Uuid, Uuid, Uuid),
+    until: OffsetDateTime,
+) -> Result<bool, DispatchError> {
+    let (company_id, routine_id, trigger_id) = which;
+    let quiet = store.routine_quiet_since(company_id, routine_id, until);
+    let Some(since) = quiet.await? else {
+        return Ok(false);
+    };
+    let source = RoutineSource::Schedule;
+    let gate = json!({ "verdict": "quiet", "windowStart": since, "matchedActivityId": null });
+    let known = json!({ "activityGate": gate });
+    let by = IssueCreator::default();
+    let request = RoutineDispatch {
+        payload: Some(&known),
+        ..by_itself(which, source, &by)
+    };
+    let run = store.skip_routine(&request, NO_ACTIVITY).await?;
+    let details = json!({
+        "routineId": routine_id,
+        "triggerId": trigger_id,
+        "source": source.as_str(),
+        "status": "skipped",
+        "reason": NO_ACTIVITY,
+        "activityGate": gate,
+    });
+    file_run(
+        store,
+        company_id,
+        source,
+        "routine.run_skipped",
+        run,
+        &details,
+    )
+    .await;
+    Ok(true)
+}
+
 /// Fire a routine nobody started by hand, and file that it fired.
 pub async fn fire_by_itself(
     store: &Store,
@@ -351,22 +414,14 @@ pub async fn fire_by_itself(
     delivery: Option<&WebhookDelivery>,
     note: Option<&str>,
 ) -> Result<DispatchedRoutine, DispatchError> {
+    let by = IssueCreator::default();
     let fired = store
         .dispatch_routine(&RoutineDispatch {
-            company_id,
-            routine_id,
-            trigger_id: Some(trigger_id),
-            source,
             payload,
-            variables: None,
-            assignee_agent_id: None,
-            project_id: None,
-            scope: &ReadScope::System,
             idempotency_key: delivery.map(|delivery| delivery.idempotency_key.as_str()),
             reject_replay: delivery.is_some_and(|delivery| delivery.reject_replay),
-            by: &IssueCreator::default(),
-            from_run: None,
             note,
+            ..by_itself((company_id, routine_id, trigger_id), source, &by)
         })
         .await?;
     if fired.repeated {
@@ -586,6 +641,20 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
             }
         };
         let which = (company_id, routine_id, trigger_id);
+        if routine["activityGatePolicy"] == "require_external_activity" {
+            match skipped_as_quiet(store, which, current).await {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    tracing::error!(%routine_id, %trigger_id, error = %e, "routine gate failed");
+                    let result = format!("error: {}", e.told());
+                    if let Err(e) = store.set_trigger_result(trigger_id, &result).await {
+                        tracing::error!(%trigger_id, error = %e, "trigger error not recorded");
+                    }
+                    continue;
+                }
+            }
+        }
         for _ in 0..plan.map_or(0, |(times, _)| times) {
             let Err(e) =
                 fire_by_itself(store, which, RoutineSource::Schedule, None, None, None).await
@@ -1085,6 +1154,8 @@ mod tests {
             folder_id: None,
             concurrency_policy: policy,
             catch_up_policy: "skip_missed",
+            activity_gate_policy: "always",
+            activity_gate_scope: "company",
             variables: variables.as_array().expect("variables"),
         };
         store
@@ -1507,5 +1578,134 @@ mod tests {
         set(due, fmt_utc(missed)).await;
         assert_eq!(tick_once(&store).await.unwrap(), 0);
         assert_eq!(next().await, fmt_utc(missed));
+    }
+
+    #[tokio::test]
+    async fn a_schedule_can_wait_for_something_to_happen() {
+        let (store, company, agent) = seeded().await;
+        let words = ("Look", "always_enqueue", json!([]));
+        let routine = agent_routine(&store, company, agent, words).await;
+        let id = routine_id(&routine);
+        let _ = due_trigger(&store, company, &routine, Some("0 9 * * *"), None).await;
+        let project = store
+            .create_project(company, None, "Site", None)
+            .await
+            .unwrap()
+            .id;
+        let set = async |sql: &'static str, value: String| {
+            sqlx::query(sql)
+                .bind(value)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        };
+        let gate = "UPDATE routines SET activity_gate_policy = ?";
+        set(gate, "require_external_activity".to_owned()).await;
+        let mut minute = 0;
+        // Things happen in the minutes after the last run, whose own time is
+        // moved back to leave room for them.
+        let mut tick = async |happened: &[(&str, &str, &str, String, Value)]| -> usize {
+            let past = |minutes: i64| fmt_utc(now() - time::Duration::minutes(minutes));
+            set("UPDATE routine_runs SET triggered_at = ?", past(20)).await;
+            set("UPDATE activity_log SET created_at = ?", past(30)).await;
+            for (actor, action, kind, entity, details) in happened {
+                let actor_type = if *actor == "someone" {
+                    "user"
+                } else {
+                    "system"
+                };
+                store
+                    .log_activity(
+                        company, actor_type, actor, action, kind, entity, None, None, details,
+                    )
+                    .await
+                    .unwrap();
+            }
+            set(
+                "UPDATE activity_log SET created_at = ? WHERE created_at > '2026-01-01' \
+                 AND created_at > (SELECT MIN(triggered_at) FROM routine_runs)",
+                past(10),
+            )
+            .await;
+            minute += 1;
+            set(
+                "UPDATE routine_triggers SET next_run_at = ?",
+                past(60 + minute),
+            )
+            .await;
+            tick_once(&store).await.unwrap()
+        };
+        // It never ran: the first time it does.
+        assert_eq!(tick(&[]).await, 1);
+        assert_eq!(tick(&[]).await, 0);
+        let runs = store.list_routine_runs(id).await.unwrap();
+        assert_eq!(runs[0]["status"], "skipped");
+        assert_eq!(runs[0]["failureReason"], NO_ACTIVITY);
+        let own: String = sqlx::query_scalar("SELECT id FROM issues WHERE origin_id = ?")
+            .bind(id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        // Its own doings, and reading, are nothing new.
+        let quiet = [
+            (
+                "someone",
+                "issue.read_marked",
+                "issue",
+                own.clone(),
+                json!({}),
+            ),
+            (
+                "routine-scheduler",
+                "routine.updated",
+                "routine",
+                id.to_string(),
+                json!({}),
+            ),
+            (
+                "sweeper",
+                "issue.swept",
+                "agent",
+                agent.to_string(),
+                json!({ "sourceIssueId": own }),
+            ),
+        ];
+        assert_eq!(tick(&quiet).await, 0);
+        let news = || {
+            (
+                "someone",
+                "goal.updated",
+                "goal",
+                Uuid::now_v7().to_string(),
+                json!({}),
+            )
+        };
+        assert_eq!(tick(&[news()]).await, 1);
+        // In its project only.
+        set(
+            "UPDATE routines SET activity_gate_scope = ?",
+            "project".to_owned(),
+        )
+        .await;
+        assert_eq!(tick(&[news()]).await, 0);
+        set("UPDATE routines SET project_id = ?", project.to_string()).await;
+        assert_eq!(tick(&[news()]).await, 0);
+        let there = (
+            "someone",
+            "project.updated",
+            "project",
+            project.to_string(),
+            json!({}),
+        );
+        assert_eq!(tick(&[there]).await, 1);
+        let about = json!({ "projectId": project });
+        let there = (
+            "someone",
+            "goal.updated",
+            "goal",
+            Uuid::now_v7().to_string(),
+            about,
+        );
+        assert_eq!(tick(&[there]).await, 1);
     }
 }

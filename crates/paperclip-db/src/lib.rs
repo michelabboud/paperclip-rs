@@ -21,6 +21,7 @@ pub mod queued_comments;
 pub mod resource_visibility;
 pub mod routine_changes;
 pub mod routine_dispatch;
+pub mod routine_gates;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod tree_control;
@@ -516,6 +517,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0112_routine_dispatch",
         include_str!("../migrations/0112_routine_dispatch.sql"),
+    ),
+    (
+        "0113_routine_webhook_tests",
+        include_str!("../migrations/0113_routine_webhook_tests.sql"),
     ),
 ];
 
@@ -15469,6 +15474,8 @@ impl Store {
             folder_id: None,
             concurrency_policy: "coalesce_if_active",
             catch_up_policy: "skip_missed",
+            activity_gate_policy: "always",
+            activity_gate_scope: "company",
             variables: &[],
         };
         let mut tx = self.begin_write().await?;
@@ -15634,6 +15641,7 @@ impl Store {
             "enabled": int(&row, "enabled")? != 0,
             "archived": int(&row, "archived")? != 0,
             "signingMode": opt_text(&row, "signing_mode")?,
+            "setupPending": int(&row, "setup_pending")? != 0,
             // Webhook fire authentication inputs (Phase 8 contract
             // section 9): the secret reference and replay window the
             // public fire route verifies against. Server-side only.

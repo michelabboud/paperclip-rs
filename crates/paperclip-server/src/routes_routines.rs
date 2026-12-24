@@ -99,6 +99,8 @@ const DEFAULT_ROUTINE_RUNS: i64 = 50;
 const MAX_NOTED_PAYLOAD: usize = 16_384;
 /// Longest key of a run started by hand, as in TS.
 const MAX_IDEMPOTENCY_KEY: usize = 255;
+const GATE_POLICIES: [&str; 2] = ["always", "require_external_activity"];
+const GATE_SCOPES: [&str; 2] = ["company", "project"];
 const CATCH_UP_POLICIES: [&str; 2] = ["skip_missed", "enqueue_missed_with_cap"];
 const CONCURRENCY_POLICIES: [&str; 3] = ["coalesce_if_active", "always_enqueue", "skip_if_active"];
 
@@ -267,19 +269,15 @@ fn parse_optional_uuid(value: &Option<String>, field: &str) -> Result<Option<Uui
 struct FiringRules {
     concurrency_policy: Option<String>,
     catch_up_policy: Option<String>,
-    activity_gate_policy: Option<Value>,
-    activity_gate_scope: Option<Value>,
+    activity_gate_policy: Option<String>,
+    activity_gate_scope: Option<String>,
     variables: Option<Vec<Value>>,
     env: Option<Value>,
 }
 
 impl FiringRules {
     fn check(&self, now: &Value) -> Result<(), ApiError> {
-        for (field, wanted) in [
-            ("activityGatePolicy", &self.activity_gate_policy),
-            ("activityGateScope", &self.activity_gate_scope),
-            ("env", &self.env),
-        ] {
+        for (field, wanted) in [("env", &self.env)] {
             if wanted.as_ref().is_some_and(|wanted| *wanted != now[field]) {
                 return Err(ApiError::validation(format!(
                     "{field} cannot be changed yet"
@@ -291,32 +289,41 @@ impl FiringRules {
 
     /// What happens while the last task of the same work is open.
     fn concurrency(&self) -> Result<Option<String>, ApiError> {
-        match self.concurrency_policy.as_deref() {
-            None => Ok(None),
-            Some(policy) if CONCURRENCY_POLICIES.contains(&policy) => Ok(Some(policy.to_owned())),
-            Some(_) => Err(ApiError::validation(format!(
-                "concurrencyPolicy must be one of {}",
-                CONCURRENCY_POLICIES.join(", ")
-            ))),
-        }
+        let sent = self.concurrency_policy.as_deref();
+        one_of("concurrencyPolicy", sent, &CONCURRENCY_POLICIES)
     }
 
     /// What happens to runs missed while nothing was running.
     fn catch_up(&self) -> Result<Option<String>, ApiError> {
-        match self.catch_up_policy.as_deref() {
-            None => Ok(None),
-            Some(policy) if CATCH_UP_POLICIES.contains(&policy) => Ok(Some(policy.to_owned())),
-            Some(_) => Err(ApiError::validation(format!(
-                "catchUpPolicy must be one of {}",
-                CATCH_UP_POLICIES.join(", ")
-            ))),
-        }
+        let sent = self.catch_up_policy.as_deref();
+        one_of("catchUpPolicy", sent, &CATCH_UP_POLICIES)
+    }
+
+    /// Whether a schedule waits for something to happen, and where.
+    fn gate_policy(&self) -> Result<Option<String>, ApiError> {
+        let sent = self.activity_gate_policy.as_deref();
+        one_of("activityGatePolicy", sent, &GATE_POLICIES)
+    }
+
+    fn gate_scope(&self) -> Result<Option<String>, ApiError> {
+        let sent = self.activity_gate_scope.as_deref();
+        one_of("activityGateScope", sent, &GATE_SCOPES)
     }
 
     fn defined(&self) -> Result<Option<Vec<Value>>, ApiError> {
         let sent = self.variables.as_deref();
         let parsed = sent.map(routine_variables::parse_definitions);
         parsed.transpose().map_err(ApiError::validation)
+    }
+}
+
+fn one_of(field: &str, sent: Option<&str>, known: &[&str]) -> Result<Option<String>, ApiError> {
+    match sent {
+        Some(sent) if !known.contains(&sent) => Err(ApiError::validation(format!(
+            "{field} must be one of {}",
+            known.join(", ")
+        ))),
+        sent => Ok(sent.map(str::to_owned)),
     }
 }
 
@@ -411,11 +418,10 @@ async fn create_routine(
     };
     let policy = body.rules.concurrency()?;
     let catch_up = body.rules.catch_up()?;
+    let gate = body.rules.gate_policy()?;
+    let gate_scope = body.rules.gate_scope()?;
     let variables = body.rules.defined()?.unwrap_or_default();
-    body.rules.check(&json!({
-        "activityGatePolicy": "always",
-        "activityGateScope": "company",
-    }))?;
+    body.rules.check(&json!({}))?;
     let assignee_agent_id = parse_optional_uuid(&body.assignee_agent_id, "assigneeAgentId")?;
     if let Actor::Agent { agent_id, .. } = &actor
         && assignee_agent_id != Some(*agent_id)
@@ -448,6 +454,8 @@ async fn create_routine(
         folder_id,
         concurrency_policy: policy.as_deref().unwrap_or("coalesce_if_active"),
         catch_up_policy: catch_up.as_deref().unwrap_or("skip_missed"),
+        activity_gate_policy: gate.as_deref().unwrap_or("always"),
+        activity_gate_scope: gate_scope.as_deref().unwrap_or("company"),
         variables: &variables,
     };
     routine_variables::in_step(&title, new.description, &variables)
@@ -606,6 +614,8 @@ async fn patch_routine(
         base_revision_id: parse_optional_uuid(&body.base_revision_id, "baseRevisionId")?,
         concurrency_policy: body.rules.concurrency()?,
         catch_up_policy: body.rules.catch_up()?,
+        activity_gate_policy: body.rules.gate_policy()?,
+        activity_gate_scope: body.rules.gate_scope()?,
         variables: body.rules.defined()?,
     };
 
@@ -900,8 +910,9 @@ async fn create_trigger(
         .and_then(|text| Uuid::parse_str(text).ok())
         .ok_or_else(|| ApiError::internal("routine row missing companyId"))?;
 
-    if body.setup_pending == Some(true) {
-        return Err(ApiError::validation("setupPending is not supported"));
+    let setup_pending = body.setup_pending == Some(true);
+    if setup_pending && body.kind != "webhook" {
+        return Err(ApiError::validation("Only webhooks can be tested"));
     }
     let label = trigger_label(body.label.as_deref())?;
     let label = label.as_deref();
@@ -988,6 +999,7 @@ async fn create_trigger(
                 kind: "webhook",
                 label,
                 disabled,
+                setup_pending,
                 public_id: Some(&public_id),
                 secret,
                 replay_window_sec: body.replay_window_sec,
@@ -1247,8 +1259,8 @@ fn trigger_change(
             Some(text) => Ok(Some(text.to_owned())),
         },
     };
-    if body.setup_pending == Some(true) {
-        return Err(ApiError::validation("setupPending is not supported"));
+    if body.setup_pending == Some(true) && trigger.kind != "webhook" {
+        return Err(ApiError::validation("Only webhooks can be tested"));
     }
     let label = match &body.label {
         Some(label) => Some(trigger_label(label.as_deref())?),
@@ -1258,6 +1270,7 @@ fn trigger_change(
         label,
         enabled: body.enabled,
         archived: body.archived,
+        setup_pending: body.setup_pending,
         ..Default::default()
     };
     if trigger.kind == "webhook" {
@@ -1922,30 +1935,24 @@ fn payload_note(payload: &Value) -> String {
     note
 }
 
-/// Persist one delivery receipt (Phase 9 section 6.3):
-/// `{status, receivedAt, test:false}` on the trigger row.
-async fn record_webhook_delivery(
+/// File what became of a delivery, and whether it was only a test.
+async fn receive_delivery(
     state: &AppState,
     trigger_id: Uuid,
-    status: &str,
-) -> Result<(), ApiError> {
-    let delivery = json!({
-        "status": status,
-        "receivedAt": rfc3339_ms_z(),
-        "test": false,
-    });
-    state
+    accepted: bool,
+    key: Option<&str>,
+) -> Result<bool, ApiError> {
+    let filed = state
         .store
-        .set_trigger_last_webhook_delivery(trigger_id, &delivery)
-        .await?;
-    Ok(())
+        .receive_webhook_delivery(trigger_id, accepted, key);
+    Ok(filed.await?)
 }
 
 /// Post-load authentication refusal (Phase 9 section 6.3):
 /// best-effort `rejected` receipt (write failure ignored so the
 /// uniform 401 answer never changes), then the one 401.
 async fn reject_webhook(state: &AppState, trigger_id: Uuid) -> ApiError {
-    let _ = record_webhook_delivery(state, trigger_id, "rejected").await;
+    let _ = receive_delivery(state, trigger_id, false, None).await;
     invalid_webhook_signature()
 }
 
@@ -2031,7 +2038,9 @@ async fn fire_webhook_trigger(
         .ok_or_else(|| ApiError::internal("routine trigger row missing routineId"))?;
     // A paused or archived routine does not start from outside either.
     let routine = state.store.get_routine(routine_id).await?;
-    if routine["status"] != "active" {
+    // One being tested answers, but starts nothing.
+    let testing = trigger["setupPending"] == true && routine["status"] != "archived";
+    if routine["status"] != "active" && !testing {
         return Err(ApiError::conflict("routine trigger is not active"));
     }
 
@@ -2203,7 +2212,36 @@ async fn fire_webhook_trigger(
 
     // Receipt BEFORE firing (Phase 9 section 6.3): write failure
     // is a loud 500 and nothing fires.
-    record_webhook_delivery(&state, trigger_id, "received").await?;
+    let key = delivery
+        .as_ref()
+        .map(|delivery| delivery.idempotency_key.as_str());
+    let test = receive_delivery(&state, trigger_id, true, key).await?;
+    let action = if test {
+        "routine.webhook_test_received"
+    } else {
+        "routine.webhook_received"
+    };
+    let filed = state.store.log_activity(
+        company_id,
+        "system",
+        "routine-webhook",
+        action,
+        "routine",
+        &routine_id.to_string(),
+        None,
+        None,
+        &json!({ "triggerId": trigger_id, "test": test, "result": "passed" }),
+    );
+    warn_unlogged(filed.await.map(|_| ()).map_err(ApiError::from));
+    if test {
+        let answer = json!({
+            "status": "test_received",
+            "test": true,
+            "routineStarted": false,
+            "linkedIssueId": null,
+        });
+        return Ok((StatusCode::ACCEPTED, Json(answer)));
+    }
     let which = (company_id, routine_id, trigger_id);
     let note = (mode == "app_webhook").then(|| payload_note(&payload));
     let fired = fire_by_itself(
@@ -2218,7 +2256,7 @@ async fn fire_webhook_trigger(
     if matches!(fired, Err(DispatchError::Replay)) {
         // Replay refused (S8.1): the receipt becomes
         // `rejected` before the 409 answers.
-        let _ = record_webhook_delivery(&state, trigger_id, "rejected").await;
+        let _ = receive_delivery(&state, trigger_id, false, None).await;
     }
     let fired = fired.map_err(dispatch_error)?;
     Ok((
@@ -2442,6 +2480,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_webhook_being_tested_starts_nothing() {
+        let fx = mode_fixture().await;
+        let router = routes().with_state(fx.state.clone());
+        let patch = async |path: String, body: Value| {
+            let request = Request::builder()
+                .method("PATCH")
+                .uri(path)
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            send(router.clone(), peered(request)).await
+        };
+        let hook = json!({ "kind": "webhook", "signingMode": "bearer", "setupPending": true });
+        let (status, hook) = create_webhook(router.clone(), &fx, hook).await;
+        assert_eq!(status, StatusCode::CREATED, "{hook}");
+        assert_eq!(hook["trigger"]["setupPending"], true);
+        let public = hook["publicId"].as_str().expect("public").to_owned();
+        let secret = hook["secretMaterial"]["webhookSecret"]
+            .as_str()
+            .expect("secret");
+        let fire = async |key: &str| {
+            let headers = [
+                ("authorization", format!("Bearer {secret}")),
+                ("idempotency-key", key.to_owned()),
+            ];
+            send(router.clone(), fire_request(&public, "{}", &headers)).await
+        };
+        let runs = async || {
+            fx.store
+                .list_routine_runs(fx.routine_id)
+                .await
+                .expect("runs")
+                .len()
+        };
+        let routine = format!("/api/routines/{}", fx.routine_id);
+        // Also while the routine itself is paused.
+        let (status, _) = patch(routine.clone(), json!({ "status": "paused" })).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = fire("one").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "test_received");
+        assert_eq!(runs().await, 0);
+        let delivery = delivery_of(&fx.store, &public).await;
+        assert_eq!(delivery["test"], true, "{delivery}");
+        assert!(delivery["previous"].is_null());
+        let bad = [("authorization", "Bearer wrong".to_owned())];
+        let (status, _) = send(router.clone(), fire_request(&public, "{}", &bad)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Tested and on: the test sent again is still one.
+        let one = format!("/api/routine-triggers/{}", hook["id"].as_str().expect("id"));
+        let (status, body) = patch(one.clone(), json!({ "setupPending": false })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["lastWebhookDelivery"].is_null(), "{body}");
+        assert_eq!(fire("two").await.0, StatusCode::CONFLICT);
+        let (status, _) = patch(routine.clone(), json!({ "status": "active" })).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, body) = fire("one").await;
+        assert_eq!(body["status"], "test_received", "{body}");
+        assert_eq!(runs().await, 0);
+        let (_, body) = fire("two").await;
+        assert_eq!(body["status"], "issue_created", "{body}");
+        assert_eq!(runs().await, 1);
+        let real = delivery_of(&fx.store, &public).await;
+        assert_receipt(&real, "received");
+
+        // Tested again, and the last real delivery comes back after.
+        let (status, _) = patch(one.clone(), json!({ "setupPending": true })).await;
+        assert_eq!(status, StatusCode::OK);
+        for key in ["three", "four"] {
+            assert_eq!(fire(key).await.1["status"], "test_received");
+        }
+        assert_eq!(delivery_of(&fx.store, &public).await["previous"], real);
+        assert_eq!(runs().await, 1);
+        let (_, body) = patch(one.clone(), json!({ "setupPending": false })).await;
+        assert_eq!(body["lastWebhookDelivery"], real);
+        let off = json!({ "enabled": false, "setupPending": true });
+        assert_eq!(patch(one, off).await.0, StatusCode::CONFLICT);
+        let history = fx
+            .store
+            .list_routine_revisions(fx.company_id, fx.routine_id)
+            .await
+            .expect("history");
+        assert_eq!(history[0]["changeSummary"], "Finished testing webhook");
+    }
+
+    #[tokio::test]
     async fn what_a_webhook_sends_fills_in_the_task_as_data() {
         let fx = mode_fixture().await;
         let router = routes().with_state(fx.state.clone());
@@ -2601,7 +2727,6 @@ mod tests {
             json!({ "signingMode": "fireflies_hmac" }),
             json!({ "replayWindowSec": 29 }),
             json!({ "label": "x".repeat(121) }),
-            json!({ "setupPending": true }),
             json!({ "cronExpression": "0 9 * * *" }),
         ] {
             let (status, body) = call("PATCH", one.clone(), refused.clone()).await;
@@ -2667,6 +2792,10 @@ mod tests {
             ),
             (
                 json!({ "kind": "webhook", "setupPending": true }),
+                StatusCode::CREATED,
+            ),
+            (
+                json!({ "kind": "schedule", "cronExpression": "0 9 * * *", "setupPending": true }),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (

@@ -32,6 +32,8 @@ pub struct NewRoutineTrigger<'a> {
     pub label: Option<&'a str>,
     /// Made turned off.
     pub disabled: bool,
+    /// Made to be tested first.
+    pub setup_pending: bool,
     pub cron_expression: Option<&'a str>,
     pub timezone: Option<&'a str>,
     pub next_run_at: Option<time::OffsetDateTime>,
@@ -82,6 +84,8 @@ pub struct RoutineTriggerUpdate {
     pub label: Option<Option<String>>,
     pub enabled: Option<bool>,
     pub archived: Option<bool>,
+    /// Start or finish testing a webhook.
+    pub setup_pending: Option<bool>,
     pub cron_expression: Option<String>,
     pub timezone: Option<String>,
     /// Given along with a new schedule, or when turned on again.
@@ -253,6 +257,30 @@ async fn trigger_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<Option<Ro
     }))
 }
 
+/// Whether a trigger can be tested as it will be after this change.
+async fn check_testable_on(
+    conn: &mut AnyConnection,
+    trigger: &RoutineTrigger,
+    change: &RoutineTriggerUpdate,
+) -> StoreResult<()> {
+    let refuse = |why: &str| Err(StoreError::Conflict(why.to_owned()));
+    let archived = trigger.shown["archived"] == true;
+    if change.archived.unwrap_or(archived) {
+        return refuse("This webhook was removed");
+    }
+    if !change.enabled.unwrap_or(trigger.enabled) {
+        return refuse("Turn the webhook on before testing it");
+    }
+    let status: String = sqlx::query_scalar("SELECT status FROM routines WHERE id = ?")
+        .bind(trigger.routine_id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+    if status == "archived" {
+        return refuse("This routine is archived");
+    }
+    Ok(())
+}
+
 /// Refuse a restore into work its caller cannot open, or that is gone.
 /// Both answer the same.
 pub(crate) async fn check_places_on(
@@ -364,7 +392,7 @@ async fn restore_trigger_on(
     sqlx::query(
         "UPDATE routine_triggers SET label = ?, enabled = ?, archived = 0, cron_expression = ?, \
          timezone = ?, next_run_at = ?, signing_mode = ?, replay_window_sec = ?, \
-         updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? WHERE id = ?",
+         setup_pending = ?, updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? WHERE id = ?",
     )
     .bind(text("label"))
     .bind(i64::from(enabled))
@@ -373,6 +401,7 @@ async fn restore_trigger_on(
     .bind(next_run.map(fmt_time))
     .bind(text("signingMode").filter(|_| webhook))
     .bind(trigger["replayWindowSec"].as_i64().filter(|_| webhook))
+    .bind(i64::from(webhook && trigger["setupPending"] == true))
     .bind(agent)
     .bind(person)
     .bind(&stamp)
@@ -555,9 +584,9 @@ impl Store {
         sqlx::query(
             "INSERT INTO routine_triggers (id, company_id, routine_id, kind, label, enabled, \
              cron_expression, timezone, next_run_at, public_id, secret_id, \
-             own_secret_ciphertext, replay_window_sec, signing_mode, created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
+             own_secret_ciphertext, replay_window_sec, signing_mode, setup_pending, created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
              created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -573,6 +602,7 @@ impl Store {
         .bind(own_secret)
         .bind(new.replay_window_sec)
         .bind(new.signing_mode.map(str::to_owned))
+        .bind(i64::from(new.setup_pending))
         .bind(agent.clone())
         .bind(person.clone())
         .bind(agent)
@@ -610,9 +640,16 @@ impl Store {
         by: &IssueCreator,
     ) -> StoreResult<Option<(RoutineTrigger, Value)>> {
         let mut tx = self.begin_write().await?;
+        let Some(before) = trigger_on(&mut tx, id).await? else {
+            return Ok(None);
+        };
+        let testing = before.shown["setupPending"] == true;
+        if change.setup_pending == Some(true) {
+            check_testable_on(&mut tx, &before, change).await?;
+        }
         let set = |column: &str| format!("{column} = CASE WHEN ? = 1 THEN ? ELSE {column} END");
         let sql = format!(
-            "UPDATE routine_triggers SET {}, {}, {}, cron_expression = COALESCE(?, cron_expression), \
+            "UPDATE routine_triggers SET {}, {}, {}, {}, {}, cron_expression = COALESCE(?, cron_expression), \
              timezone = COALESCE(?, timezone), next_run_at = COALESCE(?, next_run_at), \
              signing_mode = COALESCE(?, signing_mode), \
              replay_window_sec = COALESCE(?, replay_window_sec), \
@@ -620,8 +657,17 @@ impl Store {
             set("label"),
             set("enabled"),
             set("archived"),
+            set("setup_pending"),
+            set("last_webhook_delivery"),
         );
         let flag = |given: bool| i64::from(given);
+        let last = &before.shown["lastWebhookDelivery"];
+        let ends = testing && change.setup_pending == Some(false);
+        // The last real delivery shows again.
+        let restored = (ends && last["test"] == true).then(|| {
+            let previous = &last["previous"];
+            (!previous.is_null()).then(|| previous.to_string())
+        });
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(flag(change.label.is_some()))
             .bind(change.label.clone().flatten())
@@ -629,6 +675,10 @@ impl Store {
             .bind(change.enabled.map(i64::from))
             .bind(flag(change.archived.is_some()))
             .bind(change.archived.map(i64::from))
+            .bind(flag(change.setup_pending.is_some()))
+            .bind(change.setup_pending.map(i64::from))
+            .bind(flag(restored.is_some()))
+            .bind(restored.flatten())
             .bind(change.cron_expression.clone())
             .bind(change.timezone.clone())
             .bind(change.next_run_at.map(fmt_time))
@@ -643,7 +693,11 @@ impl Store {
         let Some(trigger) = trigger_on(&mut tx, id).await? else {
             return Ok(None);
         };
-        let summary = format!("Updated {} trigger", trigger.kind);
+        let summary = match change.setup_pending {
+            Some(true) if !testing => "Started testing webhook".to_owned(),
+            Some(false) if testing => "Finished testing webhook".to_owned(),
+            _ => format!("Updated {} trigger", trigger.kind),
+        };
         let revision = append_on(&mut tx, trigger.routine_id, by, &summary).await?;
         tx.commit().await?;
         Ok(Some((trigger, revision)))
