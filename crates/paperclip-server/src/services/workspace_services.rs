@@ -281,8 +281,9 @@ async fn until_ready(
             && begun.elapsed() >= ready.timeout
         {
             let seconds = ready.timeout.as_secs();
+            let place = place_of(url);
             return Err(format!(
-                "{url} was not ready after {seconds} seconds ({why})"
+                "{place} was not ready after {seconds} seconds ({why})"
             ));
         }
         tokio::select! {

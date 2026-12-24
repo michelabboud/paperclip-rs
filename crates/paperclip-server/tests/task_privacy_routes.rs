@@ -5796,7 +5796,7 @@ async fn services_of_a_workspace_run_until_they_are_stopped() {
     // One that does not come up says why, without its secrets.
     let busy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = busy.local_addr().unwrap().port();
-    let silent = json!({ "type": "http", "urlTemplate": format!("http://127.0.0.1:{port}/"),
+    let silent = json!({ "type": "http", "urlTemplate": format!("http://127.0.0.1:{port}/?token=very-hidden"),
         "timeoutSec": 1 });
     let runtime = json!({ "services": [
         { "name": "bad", "command": "echo $API_TOKEN broken; exit 3",
