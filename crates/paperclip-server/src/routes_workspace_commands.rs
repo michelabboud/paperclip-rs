@@ -151,13 +151,13 @@ fn chosen_services(
         })
         .transpose()?;
     let named = command.is_some() || body.service_index.is_some() || row.is_some();
+    let differ =
+        || ApiError::validation("The command and the runtime service are not the same service");
     let of_row = row.as_ref().map(|row| row.command_id.as_deref());
     if let (Some(command), Some(of_row)) = (command, of_row)
         && of_row != Some(command.id.as_str())
     {
-        return Err(ApiError::validation(
-            "The command and the runtime service are not the same service",
-        ));
+        return Err(differ());
     }
     let index = match (command, body.service_index, &row) {
         (Some(command), ..) => place(&command.id),
@@ -168,6 +168,9 @@ fn chosen_services(
                     "Selected runtime service is not defined in this project workspace runtime \
                      config",
                 ));
+            }
+            if of_row.is_some_and(|of_row| of_row != Some(all[index].id.as_str())) {
+                return Err(differ());
             }
             Some(index)
         }
@@ -373,11 +376,16 @@ async fn control(
     };
     let workspace = saved().await?;
     may_run(&state, &actor, place, workspace_id).await?;
-    let Some(folder) = workspace["cwd"].as_str() else {
-        return Err(ApiError::validation(
-            "Project workspace needs a local path before Paperclip can run workspace commands",
-        ));
-    };
+    // What runs can be stopped, wherever the workspace is by now.
+    let folder = workspace["cwd"].as_str();
+    if action != "stop" {
+        if folder.is_none() {
+            return Err(ApiError::validation(
+                "Project workspace needs a local path before Paperclip can run workspace commands",
+            ));
+        }
+        check_folders_allowed(&state, folder).await?;
+    }
     // What a whole project shares is not for one agent to take away.
     let kept = matches!(actor, Actor::Agent { .. }) && !workspace["sharedWorkspaceKey"].is_null();
     if kept && matches!(action.as_str(), "stop" | "restart") {
@@ -392,7 +400,6 @@ async fn control(
         })
     });
     let named = named.transpose()?;
-    check_folders_allowed(&state, Some(folder)).await?;
 
     let (runner, run_id) = match &actor {
         Actor::Agent {
@@ -433,7 +440,7 @@ async fn control(
             "workspace_provision"
         },
         command: format!("workspace command {action}"),
-        cwd: folder.to_owned(),
+        cwd: folder.unwrap_or_default().to_owned(),
         metadata: Value::Null,
     };
     // Each is a task of its own from the start on: it ends properly when the

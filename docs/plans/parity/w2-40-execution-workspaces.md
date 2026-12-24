@@ -58,8 +58,9 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   every signal and when a service is found again. TS compares its command
   line, once. Where it cannot be read (not Linux) services cannot be
   started, and that is said.
-- V3 Stopping sends TERM to the group, KILL after a while, and is done when
-  the group is gone. Until then the service is not shown as stopped.
+- V3 Stopping sends TERM to each process of the service, KILL after a while,
+  and is done when all are gone. Until then the service is not shown as
+  stopped. One whose first process fails is ended whole and shown as failed.
 - V4 The rights, the environment and the folder checks are those of a job
   (J1, J2, W3). An agent does not stop or restart what a whole project
   shares, as in TS, nor replace it by a start or change what it is shared

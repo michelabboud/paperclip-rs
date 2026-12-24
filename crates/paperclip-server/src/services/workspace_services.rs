@@ -266,10 +266,16 @@ async fn until_ready(
             Some((url, _)) => answers(url).await.err(),
         };
         // Asked last, so that it is there when it is called ready.
+        // What it left behind only counts when it ended well.
         if let Some(status) = child.try_wait().map_err(|err| err.to_string())?
-            && !is_alive(process).await?
+            && (!status.success() || !is_alive(process).await?)
         {
             return Err(match status.code() {
+                Some(0) => {
+                    "it ended with exit code 0. A service has to stay in the foreground, so \
+                            turn off its daemon mode"
+                        .to_owned()
+                }
                 Some(code) => format!("it ended with exit code {code}"),
                 None => "it was ended by a signal".to_owned(),
             });
@@ -315,6 +321,10 @@ fn watch(
                 status.is_ok_and(|status| status.success() || signal(&status) == Some(SIGTERM));
             if !fine {
                 end = ServiceEnd::Failed;
+                // Helpers that are left do not make it a running service.
+                if let Err(err) = process.stop().await {
+                    tracing::warn!(%err, %id, "what a failed service left behind still runs");
+                }
             }
         }
         loop {
