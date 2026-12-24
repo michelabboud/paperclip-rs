@@ -262,7 +262,7 @@ pub(super) fn own_secrets(command: &WorkspaceCommand) -> Vec<String> {
 }
 
 /// Do the work, saying from time to time that it still goes on.
-pub(super) async fn beating<T>(
+pub(crate) async fn beating<T>(
     store: &Store,
     claim: &WorkspaceJobClaim,
     work: impl Future<Output = T>,
@@ -327,7 +327,7 @@ pub async fn run_filed_job(
 
 /// File how it ended. A busy database must not cost the result of a long
 /// job.
-pub(super) async fn file_end(
+pub(crate) async fn file_end(
     store: &Store,
     claim: &WorkspaceJobClaim,
     end: &WorkspaceJobEnd,
