@@ -185,6 +185,8 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StoreError;
+    use crate::workspace_operations::{NewWorkspaceJob, WorkspaceJobEnd};
     use uuid::Uuid;
 
     fn chosen(id: &str, name: &str) -> ChosenRepository {
@@ -270,6 +272,28 @@ mod tests {
         // Said again, it needs no right.
         let again = set(&renamed, true, false).await.unwrap();
         assert_eq!(again, now);
+        // While something runs in one of them, none is changed.
+        let more = [chosen("2", "acme/new"), chosen("3", "acme/three")];
+        let now = set(&more, false, false).await.unwrap();
+        let three = parse_uuid("id", now[1]["id"].as_str().unwrap()).unwrap();
+        let job = NewWorkspaceJob {
+            company_id: company,
+            project_id: project,
+            workspace_id: three,
+            phase: "workspace_provision",
+            command: "true".to_owned(),
+            cwd: "/".to_owned(),
+            metadata: json!({}),
+        };
+        let job = store.start_workspace_job(&job).await.unwrap().unwrap();
+        assert!(matches!(
+            set(&[], false, false).await,
+            Err(WorkspaceError::Store(StoreError::Conflict(_)))
+        ));
+        assert_eq!(store.project_workspaces(place).await.unwrap(), now);
+        let ended = store.finish_workspace_job(job.id(), &WorkspaceJobEnd::default());
+        ended.await.unwrap();
+        drop(job);
         // The folder stays without its repository.
         let now = set(&[], false, false).await.unwrap();
         assert_eq!(now.len(), 1);

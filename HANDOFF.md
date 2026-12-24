@@ -4,6 +4,8 @@ Goal: finish all Rust migration tasks. Branch
 lane/w2-42-recovery-actions. TS original, read-only:
 ~/projects/paperclip at d3d362864e.
 
+Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
+
 ## Where we are
 
 - W5-20 AI connections: closed. S1 to S4 and their review fixes are
@@ -22,17 +24,22 @@ lane/w2-42-recovery-actions. TS original, read-only:
   BACKLOG.md and the plan.
 - W2-41 the workspace of a task, plan
   docs/plans/parity/w2-41-task-workspace.md: T1 (choosing one) landed
-  (a8727da). T2 (sharing a worktree, 22ebb26) and T3 (further
-  repositories) are on lane/w2-41-task-workspace, in test and review.
-- The latest migration is 0128 there, 0126 on the main lane.
+  (a8727da), T2 (sharing a worktree) and T3 (further repositories)
+  landed (a54543a).
+- Renewal of GitHub sign-ins (ed51700, lane/w3-01-github-renewal):
+  done, landed.
+- P36 project repositories: step 1 on lane/w3-02-project-repositories
+  is being corrected after its review, step 2 on lane/p36-checkouts is
+  half written.
+- The latest migration here is 0128.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
 ## Next frontier
 
 Sources: docs/plans/parity/wave-{2,4,5}-split.md and the residuals in
-each plan's build record. Running: W2-41, next T4 (repositories of
-connected accounts, tools for agents). Then P16 (no plan file), then the W4 cluster (w4-02/w4-03 plans exist;
+each plan's build record. Running: P36, then W2-41 T4 (repositories of
+connected accounts). Then P16 (no plan file), then the W4 cluster (w4-02/w4-03 plans exist;
 w4-30/35/36/37 need plans), deferred b/c slices, remaining wave 5
 (W5-01..19, W5-21, W5-22; W5-01, W5-07 and W5-19 have no
 prerequisites). FINAL PHASE (user-mandated): about 10 scenarios,
@@ -66,6 +73,6 @@ before the next slice builds on it.
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
   crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0117 (on lane/p12-workspace-jobs).
+  0128; 0129 is taken by lane/w3-02-project-repositories.
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.

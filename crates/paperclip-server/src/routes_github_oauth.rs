@@ -4481,9 +4481,9 @@ mod tests {
             let store = &state.store;
             if renewed {
                 let found = store.grant_to_renew(cid, &grant).await.expect("read");
+                let found = found.expect("there");
                 let later = rfc3339_plus_seconds(120);
-                let taken =
-                    store.take_renewal_lease(cid, &found.expect("there"), "renewal", &later);
+                let taken = store.take_renewal_lease(cid, &found, "renewal", &later);
                 assert!(taken.await.expect("taken"));
             }
             let row = store.get_tool_connection_in_company(cid, conn).await;

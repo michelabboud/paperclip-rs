@@ -8,7 +8,8 @@ Status: running, 2026-12-24. Covers four routes and what they need:
 ## Threat sketch
 
 - A member learns the names of private repositories that only somebody else reaches. The list uses only sign-ins the
-  person may use, administrators and agents included; an agent needs a run with standard trust.
+  person may use, administrators included. A run without a task works for the owner, whoever caused it, so an agent
+  needs a run with a task and standard trust, and gets R-9.
 - Somebody steers commands of this machine by changing what they run on. Choosing repositories needs the same right as
   changing a workspace that has commands.
 - A project uses a person's sign-in without their word, or another account than they meant. Only that person can say
@@ -29,6 +30,9 @@ Status: running, 2026-12-24. Covers four routes and what they need:
   reach cannot be added.
 - **R-7. Giving a sign-in to a project is saved with the id of the GitHub account.** In TS it moves on to another
   account when that person signs in with it.
+- **R-9. An agent lists what the sign-ins of the organization reach**, those that whom it works for may use. In TS it
+  also sees what only that person reaches, although nobody gave it their sign-in.
+- **R-10. Consent ends when its person signs out or leaves**, and does not come back when they sign in again.
 - **R-8. A local installation without users gives none**, as it has no sign-ins of persons.
 
 ## Step 2: checkouts

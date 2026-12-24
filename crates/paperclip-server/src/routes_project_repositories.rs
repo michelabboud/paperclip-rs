@@ -559,7 +559,11 @@ mod tests {
         // Those who may not use credentials, and those who are no members.
         let viewer = signed_in(world.member("vic", "viewer").await, world.company);
         let guest = signed_in(Uuid::new_v4(), world.company);
-        for actor in [viewer, guest] {
+        let mut admin = signed_in(Uuid::new_v4(), world.company);
+        if let Actor::Board { instance_admin, .. } = &mut admin {
+            *instance_admin = true;
+        }
+        for actor in [viewer, guest, admin] {
             let list = world.list(&actor).await.unwrap();
             assert_eq!(
                 (names(&list).len(), &list["connectionCount"]),
@@ -574,17 +578,71 @@ mod tests {
             (names(&list).len(), &list["failedConnectionCount"]),
             (0, &json!(1))
         );
-        let agent = Actor::Agent {
-            agent_id: Uuid::new_v4(),
-            company_id: world.company,
-            responsible_user_id: world.ann.browser_user_id().unwrap().to_string(),
-            run_id: None,
-            relayed_human_user_id: None,
-        };
-        assert!(matches!(
-            world.list(&agent).await,
-            Err(ApiError::Forbidden(_))
-        ));
+        // It takes nothing from the others.
+        let path = "UPDATE tool_connections SET auth_kind = 'oauth' WHERE name = 'Team'";
+        run(&world.state, path, &[]).await;
+        let list = world.list(&world.ben).await.unwrap();
+        assert_eq!(names(&list), ["Acme/widgets", "ben/own"]);
+        assert_eq!(list["connectionCount"], 2);
+        assert_eq!(list["failedConnectionCount"], 1);
+    }
+
+    /// Whoever an agent works for did not let it use what is theirs alone.
+    #[tokio::test]
+    async fn an_agent_sees_what_the_organization_reaches() {
+        let world = World::new("PRLD").await;
+        let store = &world.state.store;
+        let agent = store.create_agent(
+            world.company,
+            "Worker",
+            paperclip_domain::AgentRole::Engineer,
+            &paperclip_domain::AdapterType::new("process").unwrap(),
+            &json!({}),
+            None,
+            false,
+        );
+        let agent = agent.await.unwrap().id;
+        let task = Uuid::new_v4().to_string();
+        run(
+            &world.state,
+            "INSERT INTO issues (id, company_id, title, status, priority, created_at, \
+             updated_at) VALUES (?, ?, 'T', 'todo', 'medium', ?, ?)",
+            &[&task, &world.company.to_string(), AT, AT],
+        )
+        .await;
+        let person = world.ben.browser_user_id().unwrap().to_string();
+        let mut actors = Vec::new();
+        for on_task in [true, false] {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO heartbeat_runs (id, company_id, agent_id, status, issue_id, \
+                 responsible_user_id, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'running', ?, ?, ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(world.company.to_string())
+            .bind(agent.to_string())
+            .bind(on_task.then(|| task.clone()))
+            .bind(&person)
+            .bind(AT)
+            .bind(AT)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            actors.push(Actor::Agent {
+                agent_id: agent,
+                company_id: world.company,
+                responsible_user_id: person.clone(),
+                run_id: Some(id),
+                relayed_human_user_id: None,
+            });
+        }
+        let list = world.list(&actors[0]).await.unwrap();
+        assert_eq!(names(&list), ["Acme/widgets"]);
+        assert_eq!(list["connections"][0]["name"], "Team");
+        assert_eq!(list["connectionCount"], 1);
+        let refused = world.list(&actors[1]).await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
     }
 
     #[tokio::test]
@@ -660,6 +718,72 @@ mod tests {
         // Everybody who may change the project can take it back.
         world.authorize(&world.ben, None).await.unwrap();
         assert_eq!(read().await, Value::Null);
+        // Nor after they signed out, or left.
+        world.authorize(&world.ann, Some(grant)).await.unwrap();
+        for (gone, back) in [
+            (
+                "UPDATE connection_grants SET status = 'revoked' WHERE kind = 'user'",
+                "UPDATE connection_grants SET status = 'active' WHERE kind = 'user'",
+            ),
+            (
+                "UPDATE company_memberships SET status = 'archived'",
+                "UPDATE company_memberships SET status = 'active'",
+            ),
+        ] {
+            let read = async || {
+                let store = &world.state.store;
+                let read = store.project_git_authorization(world.company, world.project);
+                read.await.unwrap().is_some()
+            };
+            assert!(read().await);
+            run(&world.state, gone, &[]).await;
+            assert!(!read().await, "{gone}");
+            run(&world.state, back, &[]).await;
+        }
+        // What was taken back stays so when they sign in again.
+        let config = json!({ "sourceTemplateKey": "github", "oauth": { "clientId": "c" } });
+        let path = "UPDATE tool_connections SET config = ? WHERE name = 'Own'";
+        run(&world.state, path, &[&config.to_string()]).await;
+        run(
+            &world.state,
+            "UPDATE connection_grants SET status = 'revoked' WHERE id = ?",
+            &[&grant.to_string()],
+        )
+        .await;
+        let store = &world.state.store;
+        let own = store.list_tool_connections(world.company).await.unwrap();
+        let own = own.iter().find(|one| one.name == "Own").unwrap().id;
+        let sealed = global_provider(&world.state.config).unwrap();
+        let sealed = sealed.encrypt(&world.company.to_string(), "ghu_ann");
+        let sealed = sealed.unwrap();
+        let again = paperclip_db::CompleteGithubSigninInput {
+            company_id: world.company,
+            connection_id: own,
+            actor_user_id: world.ann.browser_user_id().unwrap().to_string(),
+            expected_client_id: "c".to_owned(),
+            expected_policy: "per_user".to_owned(),
+            access: paperclip_db::CompleteGithubSigninSecret {
+                value_sha256: sha256_hex("ghu_ann"),
+                fingerprint_sha256: sha256_hex(&sealed),
+                ciphertext: sealed,
+            },
+            refresh: None,
+            access_expires_at: None,
+            refresh_expires_at: None,
+            github_id: "id-new".to_owned(),
+            github_login: "ann2".to_owned(),
+            now: AT.to_owned(),
+        };
+        let again = store.complete_github_oauth_signin(&again).await.unwrap();
+        assert_eq!(
+            again,
+            paperclip_db::CompleteGithubSigninOutcome::Connected {
+                grant_id: grant.to_string()
+            }
+        );
+        assert_eq!(read().await, Value::Null);
+        world.authorize(&world.ann, Some(grant)).await.unwrap();
+        assert_eq!(read().await, json!(grant));
         // Only through a connection the whole company has.
         run(&world.state, "DELETE FROM tool_connection_installs", &[]).await;
         let refused = world.authorize(&world.ann, Some(grant)).await;

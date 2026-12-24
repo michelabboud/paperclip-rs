@@ -93,6 +93,16 @@ impl SharedGitHubDeps {
     }
 }
 
+impl SharedGitHubDeps {
+    /// The same, for work that takes nothing from the limits of skill scans.
+    pub(crate) fn apart(&self) -> Self {
+        Self {
+            limiter: Arc::new(create_skill_source_scan_limiter(unix_time_millis)),
+            ..self.clone()
+        }
+    }
+}
+
 impl Default for SharedGitHubDeps {
     fn default() -> Self {
         Self::new()

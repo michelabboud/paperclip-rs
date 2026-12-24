@@ -3055,27 +3055,28 @@ pub(crate) async fn archive_member(
             }
         }
     }
-    let store = state.store.clone();
-    let removal = async move { store.archive_member_tx(company_id, member_uuid).await };
+    let details = json!({
+        "principalId": principal_id,
+        "reassignedIssueCount": reassigned,
+        "reassignment": map.get("reassignment").cloned().unwrap_or(Value::Null),
+    });
+    // It is filed also when whoever asked does not wait.
+    let (filing, by) = (state.clone(), actor.clone());
+    let removal = async move {
+        let archived = filing
+            .store
+            .archive_member_tx(company_id, member_uuid)
+            .await?;
+        let (action, id) = ("company_member.archived", member_uuid.to_string());
+        let on = "company_membership";
+        log_activity_best_effort(&filing, company_id, &by, action, on, &id, details).await;
+        Ok(archived)
+    };
     let archived = leave_company(&state, company_id, &principal_id, removal).await;
     let archived = archived.map_err(|err| match err {
         ApiError::NotFound(_) => ApiError::not_found("Member not found"),
         other => other,
     })?;
-    log_activity_best_effort(
-        &state,
-        company_id,
-        &actor,
-        "company_member.archived",
-        "company_membership",
-        &member_uuid.to_string(),
-        json!({
-            "principalId": principal_id,
-            "reassignedIssueCount": reassigned,
-            "reassignment": map.get("reassignment").cloned().unwrap_or(Value::Null),
-        }),
-    )
-    .await;
     let member_out = member_json(
         &state, &actor, company_id, &archived, "archive", None, false,
     )
