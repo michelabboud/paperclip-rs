@@ -111,6 +111,21 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - X9 The lock per workspace is a row claimed in one transaction plus a
   generation that each close and reopening raises.
 
+## Decisions for where a run works (E2a)
+
+- R1 A task of a project runs in the folder of that project, before the
+  folder set for the agent, as in TS: the workspace the task names, then the
+  primary one, then the oldest whose folder is there.
+- R2 When a project has folders set and none is there, the run fails and
+  names no path to people who may not see it. It does not work elsewhere.
+- R3 Without a folder of a project the one set for the agent counts; without
+  that, one of its own for the task, or for the agent, below the home of the
+  server, readable by the server's user alone. Until now it was the folder
+  the server was started in.
+- R4 A session of an agent goes on only in the folder it began in.
+- R5 A workspace that has only a repository is not checked out by the server
+  yet, so it counts as having no folder. TS clones it; in the backlog.
+
 ## Evidence
 
 Tests for every route with each refusal, and an attack test per line of the
