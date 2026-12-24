@@ -14,6 +14,7 @@ use paperclip_adapters::git_close::{
 use paperclip_adapters::git_worktree::{GitError, branch_name};
 use paperclip_db::StoreError;
 use paperclip_db::execution_workspace_close::{ClosingNote, WorkspaceToClose};
+use paperclip_db::workspace_services::ServiceSite;
 use paperclip_domain::AgentRole;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -27,6 +28,7 @@ use crate::routes_execution_workspaces::{require_trust, shown};
 use crate::routes_mcp5::readable_workspace;
 use crate::routes_privacy::note_change;
 use crate::services::agent_config::masked;
+use crate::services::workspace_services;
 use crate::services::worktree_commands::{held_back, tear_down, teardown_commands};
 
 const ARCHIVED: &str = "archived";
@@ -255,6 +257,30 @@ async fn readiness(
     let found = state.store.workspace_to_close(id).await?;
     let git = state_of(&found).await;
     let mut told = assess(id, &found, git);
+    // Also those that are no longer set up, which are not shown.
+    let site = ServiceSite::Task {
+        company_id: found.company_id,
+        workspace_id: id,
+    };
+    let services = state.store.services_of(site).await?;
+    let live: Vec<_> = services.iter().filter(|service| service.live).collect();
+    if let Some(actions) = told["plannedActions"].as_array_mut()
+        && let Some(first) = live.first()
+    {
+        let (label, what) = match live.len() {
+            1 => ("Stop attached runtime service", first.name.clone()),
+            count => (
+                "Stop attached runtime services",
+                format!("{count} runtime services"),
+            ),
+        };
+        actions.push(json!({
+            "kind": "stop_runtime_services",
+            "label": label,
+            "description": format!("{what} will be stopped before cleanup."),
+            "command": null,
+        }));
+    }
     told["runtimeServices"] = shown(workspace)["runtimeServices"].take();
     Ok(Json(told))
 }
@@ -395,7 +421,14 @@ async fn clean_up(
     generation: i64,
     mut said: Vec<String>,
 ) -> Result<Vec<String>, String> {
-    let done = take_files(state, id, found, generation, &mut said).await;
+    let site = ServiceSite::Task {
+        company_id: found.company_id,
+        workspace_id: id,
+    };
+    let done = match workspace_services::stop_all(&state.store, site).await {
+        Ok(()) => take_files(state, id, found, generation, &mut said).await,
+        Err(why) => Err(why),
+    };
     if let Err(why) = &done {
         tracing::warn!(%id, why, "a workspace was not cleaned up");
         said.insert(0, why.clone());

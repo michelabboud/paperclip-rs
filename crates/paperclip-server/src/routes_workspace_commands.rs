@@ -1,14 +1,16 @@
-//! Running the jobs set up for a workspace of a project, and starting and
-//! stopping its services (P12 S2, W2-40 S3a; TS
-//! `handleProjectWorkspaceRuntimeCommand` in `routes/projects.ts`).
+//! Running the jobs set up for a workspace of a project or the working copy
+//! of a task, and starting and stopping its services (P12 S2, W2-40 S3a and
+//! E4b; TS `handleProjectWorkspaceRuntimeCommand` in `routes/projects.ts` and
+//! `handleExecutionWorkspaceRuntimeCommand` in
+//! `routes/execution-workspaces.ts`).
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use paperclip_db::project_workspaces::WorkspacePlace;
-use paperclip_db::workspace_operations::{NewWorkspaceJob, WorkspaceJobEnd};
-use paperclip_db::workspace_services::WorkspaceService;
+use paperclip_db::workspace_operations::{SiteJob, WorkspaceControl, WorkspaceJobEnd};
+use paperclip_db::workspace_services::{ServiceSite, WorkspaceService};
 use paperclip_domain::AgentRole;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,6 +20,8 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
+use crate::routes_execution_workspaces::shown as shown_task_workspace;
+use crate::routes_mcp5::readable_workspace;
 use crate::routes_privacy::{note_change, readable_project};
 use crate::routes_project_workspaces::{check_folders_allowed, missing, shown};
 use crate::services::agent_config::masked;
@@ -28,7 +32,8 @@ use crate::services::trust_preset::{
 use crate::services::workspace_commands::{
     CommandKind, JobActor, WorkspaceCommand, beating, commands, file_end, run_filed_job, shell_job,
 };
-use crate::services::workspace_services::{self, ServiceToStart, Starter};
+use crate::services::workspace_services::{self, ServiceToStart, Starter, check_agreed};
+use crate::services::worktree_commands::before_services;
 
 const NOT_ALLOWED: &str = "Missing permission to manage workspace runtime services";
 
@@ -42,6 +47,14 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/projects/{id}/workspaces/{workspaceId}/runtime-services/{action}",
             post(control),
         )
+        .route(
+            "/api/execution-workspaces/{id}/runtime-commands/{action}",
+            post(control_task_workspace),
+        )
+        .route(
+            "/api/execution-workspaces/{id}/runtime-services/{action}",
+            post(control_task_workspace),
+        )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -54,19 +67,21 @@ struct ControlBody {
 
 /// People who may assign work. An agent where it, or one that reports to
 /// it, has an open task, or as the CEO. Neither the run nor the task may be
-/// one whose work is not trusted.
+/// one whose work is not trusted. What is returned is for what work an agent
+/// does it, where that counts.
 async fn may_run(
     state: &AppState,
     actor: &Actor,
-    place: WorkspacePlace,
-    workspace: Uuid,
-) -> Result<(), ApiError> {
-    let company_id = place.company_id;
+    site: ServiceSite,
+    action: &str,
+) -> Result<Option<WorkspaceControl>, ApiError> {
+    let company_id = site.company_id();
     let Actor::Agent {
         agent_id, run_id, ..
     } = *actor
     else {
-        return assert_company_permission(state, actor, company_id, "tasks:assign").await;
+        assert_company_permission(state, actor, company_id, "tasks:assign").await?;
+        return Ok(None);
     };
     let store = &state.store;
     if !agent_has_standard_trust(store, company_id, agent_id, run_id).await? {
@@ -74,17 +89,32 @@ async fn may_run(
             "Low-trust runs cannot manage workspace runtime services",
         ));
     }
-    if store.get_agent(agent_id).await?.role == AgentRole::Ceo {
-        return Ok(());
-    }
-    let tasks = store
-        .open_workspace_tasks(company_id, workspace, agent_id)
-        .await?;
-    for issue_id in tasks {
+    let tasks: Vec<(Uuid, Option<Uuid>)> = match site {
+        ServiceSite::Project(place, id) => {
+            let tasks = store.open_workspace_tasks(company_id, id, agent_id).await?;
+            let project = Some(place.project_id);
+            tasks.into_iter().map(|task| (task, project)).collect()
+        }
+        ServiceSite::Task { workspace_id, .. } => {
+            store
+                .open_tasks_in_worktree(company_id, workspace_id, agent_id)
+                .await?
+        }
+    };
+    let for_work = |issue_id: Option<Uuid>| {
+        let leased = matches!(site, ServiceSite::Task { .. }) && action != "run";
+        leased.then(|| WorkspaceControl {
+            action: action.to_owned(),
+            agent_id,
+            run_id,
+            issue_id,
+        })
+    };
+    for (issue_id, project_id) in tasks {
         let context = IssueTrustContext {
             issue_id,
             company_id,
-            project_id: Some(place.project_id),
+            project_id,
         };
         let source = SourceTrustActor {
             agent_id: Some(agent_id),
@@ -92,8 +122,11 @@ async fn may_run(
         };
         let trust = resolve_actor_source_trust_state(store, &context, &source).await;
         if matches!(trust, Ok(ActorSourceTrustState::Standard)) {
-            return Ok(());
+            return Ok(for_work(Some(issue_id)));
         }
+    }
+    if store.get_agent(agent_id).await?.role == AgentRole::Ceo {
+        return Ok(for_work(None));
     }
     Err(ApiError::forbidden(NOT_ALLOWED))
 }
@@ -145,9 +178,8 @@ fn chosen_services(
         .runtime_service_id
         .map(|id| {
             let row = known.iter().find(|service| service.id == id);
-            row.cloned().ok_or_else(|| {
-                ApiError::not_found("Runtime service not found for this project workspace")
-            })
+            row.cloned()
+                .ok_or_else(|| ApiError::not_found("Runtime service not found for this workspace"))
         })
         .transpose()?;
     let named = command.is_some() || body.service_index.is_some() || row.is_some();
@@ -165,8 +197,7 @@ fn chosen_services(
             let index = usize::try_from(index).unwrap_or(usize::MAX);
             if index >= all.len() {
                 return Err(ApiError::validation(
-                    "Selected runtime service is not defined in this project workspace runtime \
-                     config",
+                    "Selected runtime service is not defined in this workspace runtime config",
                 ));
             }
             if of_row.is_some_and(|of_row| of_row != Some(all[index].id.as_str())) {
@@ -198,7 +229,7 @@ fn chosen_services(
         };
         if chosen.start.is_empty() {
             return Err(ApiError::validation(
-                "Project workspace has no workspace command configuration",
+                "The workspace has no workspace command configuration",
             ));
         }
         chosen.changed.clone_from(&chosen.start);
@@ -232,12 +263,13 @@ fn chosen_services(
 /// What an action on services needs, as it runs without its caller.
 struct ServiceAction {
     state: AppState,
-    place: WorkspacePlace,
-    workspace_id: Uuid,
+    site: ServiceSite,
     workspace: Value,
     all: Vec<WorkspaceCommand>,
     chosen: ChosenServices,
     starter: Starter,
+    /// What a command wrote that ran before them.
+    said: String,
 }
 
 impl ServiceAction {
@@ -246,13 +278,11 @@ impl ServiceAction {
     async fn look_again(&mut self) -> Result<(), String> {
         let store = &self.state.store;
         let failed = |err: paperclip_db::StoreError| {
-            tracing::error!(?err, id = %self.workspace_id, "workspace not read again");
+            tracing::error!(?err, id = %self.site.id(), "workspace not read again");
             "The workspace could not be read".to_owned()
         };
-        let rows = store.project_workspaces(self.place).await.map_err(failed)?;
-        let id = json!(self.workspace_id);
-        let now = rows.into_iter().find(|row| row["id"] == id);
-        let now = now.ok_or("Project workspace not found")?;
+        let now = store.service_workspace(self.site).await.map_err(failed)?;
+        let now = now.ok_or("The workspace is closed, or not there any more")?;
         let same = |key: &str| now[key] == self.workspace[key];
         let runtime = |of: &Value| of["runtimeConfig"]["workspaceRuntime"].clone();
         let texts = [
@@ -261,13 +291,13 @@ impl ServiceAction {
             "repoRef",
             "defaultRef",
             "sharedWorkspaceKey",
+            "runtimeProvisionCommand",
+            "agreed",
         ];
         if !texts.into_iter().all(same) || runtime(&now) != runtime(&self.workspace) {
             return Err("The settings of the workspace changed meanwhile. Try again.".to_owned());
         }
-        let company = self.place.company_id;
-        let known = store.workspace_services(company, self.workspace_id).await;
-        let known = known.map_err(failed)?;
+        let known = store.services_of(self.site).await.map_err(failed)?;
         let ids: Vec<Uuid> = self.chosen.stop.iter().map(|service| service.id).collect();
         let stop = known.into_iter();
         let stop = stop.filter(|service| service.live && ids.contains(&service.id));
@@ -276,20 +306,45 @@ impl ServiceAction {
         Ok(())
     }
 
+    /// What the project set up to run before services start, unless all of
+    /// them run already.
+    async fn before_start(&mut self) -> Result<(), String> {
+        let known = self.state.store.services_of(self.site).await;
+        let known = known.map_err(|err| {
+            tracing::error!(?err, id = %self.site.id(), "services not read");
+            "The services could not be read".to_owned()
+        })?;
+        let services = workspace_services::services(&self.all);
+        let runs = |at: &usize| {
+            let id = Some(services[*at].id.as_str());
+            let mut live = known.iter().filter(|service| service.live);
+            live.any(|service| service.command_id.as_deref() == id)
+        };
+        if self.chosen.start.iter().all(runs) {
+            return Ok(());
+        }
+        let (agent, company) = (self.starter.actor.agent_id, self.site.company_id());
+        let stop = &self.state.shutdown;
+        let (said, done) = before_services(&self.workspace, agent, company, stop).await;
+        self.said = said;
+        done
+    }
+
     /// One after the other. What was done stays when the next one fails.
     async fn done(&mut self) -> Result<(), String> {
         self.look_again().await?;
-        let store = &self.state.store;
         for service in &self.chosen.stop {
-            workspace_services::stop(store, service).await?;
+            workspace_services::stop(&self.state.store, service).await?;
         }
+        // Those that were stopped for it stay stopped when this fails, and
+        // are still wanted.
+        self.before_start().await?;
         let services = workspace_services::services(&self.all);
         let mut started = Vec::new();
         let mut failed = Ok(());
         for index in &self.chosen.start {
             let what = ServiceToStart {
-                place: self.place,
-                workspace_id: self.workspace_id,
+                site: self.site,
                 workspace: &self.workspace,
                 command: services[*index],
                 index: *index,
@@ -300,14 +355,15 @@ impl ServiceAction {
             }
             started.push(*index);
         }
+        let store = &self.state.store;
         let run = !self.chosen.start.is_empty();
         let changed = if run { &started } else { &self.chosen.changed };
         if !changed.is_empty() {
             let changed: Vec<String> = changed.iter().map(|at| services[*at].id.clone()).collect();
             let next = |config: &Value| workspace_services::wanted_after(config, &changed, run);
-            let saved = store.want_workspace_services(self.place, self.workspace_id, next);
+            let saved = store.want_workspace_services(self.site, next);
             saved.await.map_err(|err| {
-                tracing::error!(?err, id = %self.workspace_id, "wanted services not saved");
+                tracing::error!(?err, id = %self.site.id(), "wanted services not saved");
                 "Which services should run could not be saved".to_owned()
             })?;
         }
@@ -318,14 +374,14 @@ impl ServiceAction {
 fn said_of(action: &str) -> &'static str {
     match action {
         "stop" => {
-            "Stopped project workspace runtime services.\n\
+            "Stopped workspace runtime services.\n\
              This does not pause issue work or held wake scheduling."
         }
         "restart" => {
-            "Restarted project workspace runtime services.\n\
+            "Restarted workspace runtime services.\n\
              This does not pause issue work or held wake scheduling."
         }
-        _ => "Started project workspace runtime services.\n",
+        _ => "Started workspace runtime services.\n",
     }
 }
 
@@ -333,7 +389,7 @@ fn said_of(action: &str) -> &'static str {
 async fn note_action(
     state: &AppState,
     actor: &Actor,
-    place: WorkspacePlace,
+    site: ServiceSite,
     done: &Value,
     mut details: Value,
 ) {
@@ -345,9 +401,25 @@ async fn note_action(
         details[key] = done[value].clone();
     }
     let action = details["action"].as_str().unwrap_or("run");
-    let action = format!("project.workspace_runtime_{action}");
-    let on = ("project", place.project_id);
-    note_change(state, actor, place.company_id, &action, on, &details).await;
+    let (action, on) = match site {
+        ServiceSite::Project(place, _) => {
+            let action = format!("project.workspace_runtime_{action}");
+            (action, ("project", place.project_id))
+        }
+        ServiceSite::Task { workspace_id, .. } => {
+            let action = format!("execution_workspace.runtime_{action}");
+            (action, ("execution_workspace", workspace_id))
+        }
+    };
+    note_change(state, actor, site.company_id(), &action, on, &details).await;
+}
+
+fn known_action(action: &str) -> Result<String, ApiError> {
+    let action = action.trim().to_lowercase();
+    if ["start", "stop", "restart", "run"].contains(&action.as_str()) {
+        return Ok(action);
+    }
+    Err(ApiError::not_found("Workspace command action not found"))
 }
 
 async fn control(
@@ -356,35 +428,75 @@ async fn control(
     Path((id, workspace, action)): Path<(String, String, String)>,
     Json(body): Json<ControlBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let action = action.trim().to_lowercase();
-    if !["start", "stop", "restart", "run"].contains(&action.as_str()) {
-        return Err(ApiError::not_found("Workspace command action not found"));
-    }
+    let action = known_action(&action)?;
     let project = readable_project(&state, &actor, &id).await?;
     let place = WorkspacePlace {
         company_id: project.company_id,
         project_id: project.id,
         may_name_folder: false,
     };
-    let workspace_id = Uuid::parse_str(&workspace).map_err(|_| missing())?;
-    let saved = async || -> Result<Value, ApiError> {
-        let all = state.store.project_workspaces(place).await?;
-        let own = json!(workspace_id);
-        all.into_iter()
-            .find(|row| row["id"] == own)
-            .ok_or_else(missing)
+    let id = Uuid::parse_str(&workspace).map_err(|_| missing())?;
+    let site = ServiceSite::Project(place, id);
+    let workspace = state.store.service_workspace(site).await?;
+    let workspace = workspace.ok_or_else(missing)?;
+    let done = act(&state, &actor, site, workspace, action, body).await?;
+    let workspace = state.store.service_workspace(site).await?;
+    let workspace = workspace.ok_or_else(missing)?;
+    Ok(Json(
+        json!({ "workspace": shown(workspace), "operation": done }),
+    ))
+}
+
+async fn control_task_workspace(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((raw, action)): Path<(String, String)>,
+    Json(body): Json<ControlBody>,
+) -> Result<Json<Value>, ApiError> {
+    let action = known_action(&action)?;
+    let (workspace_id, company_id, _) = readable_workspace(&state, &actor, &raw).await?;
+    let site = ServiceSite::Task {
+        company_id,
+        workspace_id,
     };
-    let workspace = saved().await?;
-    may_run(&state, &actor, place, workspace_id).await?;
+    let workspace = state.store.service_workspace(site).await?;
+    let workspace = workspace.ok_or_else(|| ApiError::conflict("This workspace is closed"))?;
+    if action != "stop" {
+        // Others have no folder of their own here.
+        if workspace["providerType"] != "git_worktree" {
+            return Err(ApiError::validation(
+                "Commands run only in a workspace that is a git worktree. Use the workspace of \
+                 the project for others.",
+            ));
+        }
+        check_agreed(&workspace).map_err(ApiError::conflict)?;
+    }
+    let done = act(&state, &actor, site, workspace, action, body).await?;
+    let (_, _, workspace) = readable_workspace(&state, &actor, &raw).await?;
+    Ok(Json(
+        json!({ "workspace": shown_task_workspace(workspace), "operation": done }),
+    ))
+}
+
+/// Do it, and return how it went when it went well.
+async fn act(
+    state: &AppState,
+    actor: &Actor,
+    site: ServiceSite,
+    workspace: Value,
+    action: String,
+    body: ControlBody,
+) -> Result<Value, ApiError> {
+    let control = may_run(state, actor, site, &action).await?;
     // What runs can be stopped, wherever the workspace is by now.
     let folder = workspace["cwd"].as_str();
     if action != "stop" {
         if folder.is_none() {
             return Err(ApiError::validation(
-                "Project workspace needs a local path before Paperclip can run workspace commands",
+                "The workspace needs a local path before Paperclip can run workspace commands",
             ));
         }
-        check_folders_allowed(&state, folder).await?;
+        check_folders_allowed(state, folder).await?;
     }
     // What a whole project shares is not for one agent to take away.
     let kept = matches!(actor, Actor::Agent { .. }) && !workspace["sharedWorkspaceKey"].is_null();
@@ -395,13 +507,11 @@ async fn control(
     let id = body.workspace_command_id.as_deref().map(str::trim);
     let named = id.filter(|id| !id.is_empty()).map(|id| {
         let found = all.iter().find(|command| command.id == id);
-        found.ok_or_else(|| {
-            ApiError::not_found("Workspace command not found for this project workspace")
-        })
+        found.ok_or_else(|| ApiError::not_found("Workspace command not found for this workspace"))
     });
     let named = named.transpose()?;
 
-    let (runner, run_id) = match &actor {
+    let (runner, run_id) = match actor {
         Actor::Agent {
             agent_id, run_id, ..
         } => {
@@ -419,10 +529,19 @@ async fn control(
             (board, None)
         }
     };
+    let (project, of_project, of_task) = match site {
+        ServiceSite::Project(place, id) => (json!(place.project_id), json!(id), Value::Null),
+        ServiceSite::Task { workspace_id, .. } => (
+            workspace["projectId"].clone(),
+            workspace["projectWorkspaceId"].clone(),
+            json!(workspace_id),
+        ),
+    };
     let mut facts = json!({
         "action": action,
-        "projectId": place.project_id,
-        "projectWorkspaceId": workspace_id,
+        "projectId": project,
+        "projectWorkspaceId": of_project,
+        "executionWorkspaceId": of_task,
         "workspaceCommandId": named.map(|command| &command.id),
         "workspaceCommandKind": named.map(|command| match command.kind {
             CommandKind::Job => "job",
@@ -430,10 +549,7 @@ async fn control(
         }),
         "workspaceCommandName": named.map(|command| &command.name),
     });
-    let mut new = NewWorkspaceJob {
-        company_id: place.company_id,
-        project_id: place.project_id,
-        workspace_id,
+    let mut new = SiteJob {
         phase: if action == "stop" {
             "workspace_teardown"
         } else {
@@ -442,6 +558,7 @@ async fn control(
         command: format!("workspace command {action}"),
         cwd: folder.unwrap_or_default().to_owned(),
         metadata: Value::Null,
+        control,
     };
     // Each is a task of its own from the start on: it ends properly when the
     // caller goes away, and when the server stops.
@@ -462,18 +579,15 @@ async fn control(
         let (state, actor, command) = (state.clone(), actor.clone(), command.clone());
         let jobs = state.workspace_jobs.clone();
         jobs.spawn(async move {
-            let Some(claim) = state.store.start_workspace_job(&new).await? else {
+            let Some(claim) = state.store.start_site_job(site, &new).await? else {
                 return Ok(None);
             };
             let done = run_filed_job(&state.store, &claim, &command, job).await?;
-            note_action(&state, &actor, place, &done, facts).await;
+            note_action(&state, &actor, site, &done, facts).await;
             Ok::<_, ApiError>(Some(done))
         })
     } else {
-        let known = state
-            .store
-            .workspace_services(place.company_id, workspace_id)
-            .await?;
+        let known = state.store.services_of(site).await?;
         let services = workspace_services::services(&all);
         let chosen = chosen_services(&action, named, &body, &services, known)?;
         facts["runtimeServiceId"] = json!(body.runtime_service_id);
@@ -485,8 +599,7 @@ async fn control(
         new.metadata = facts.clone();
         let mut work = ServiceAction {
             state: state.clone(),
-            place,
-            workspace_id,
+            site,
             workspace: workspace.clone(),
             all: all.clone(),
             chosen,
@@ -495,29 +608,34 @@ async fn control(
                 run_id,
                 may_replace: !kept,
             },
+            said: String::new(),
         };
         let (state, actor) = (state.clone(), actor.clone());
         let jobs = state.workspace_jobs.clone();
         jobs.spawn(async move {
             let store = &state.store;
-            let Some(claim) = store.start_workspace_job(&new).await? else {
+            let Some(claim) = store.start_site_job(site, &new).await? else {
                 return Ok(None);
             };
-            let end = match beating(store, &claim, work.done()).await {
+            let done = beating(store, &claim, work.done()).await;
+            let stdout = std::mem::take(&mut work.said);
+            let end = match done {
                 Ok(()) => WorkspaceJobEnd {
                     succeeded: true,
                     exit_code: Some(0),
                     system: said_of(&action).to_owned(),
+                    stdout,
                     ..WorkspaceJobEnd::default()
                 },
                 Err(why) => WorkspaceJobEnd {
                     stderr: why,
+                    stdout,
                     metadata: json!({ "failureReason": "runtime_control_error" }),
                     ..WorkspaceJobEnd::default()
                 },
             };
             let done = file_end(store, &claim, &end).await?;
-            note_action(&state, &actor, place, &done, facts).await;
+            note_action(&state, &actor, site, &done, facts).await;
             Ok::<_, ApiError>(Some(done))
         })
     };
@@ -529,7 +647,7 @@ async fn control(
             StatusCode::CONFLICT,
             "Another job or action is still running in this workspace.",
             "workspace_runtime_control_in_progress",
-            json!({ "projectWorkspaceId": workspace_id }),
+            json!({ "projectWorkspaceId": of_project, "executionWorkspaceId": of_task }),
         ));
     };
     done["command"] = masked(&done["command"]);
@@ -559,7 +677,5 @@ async fn control(
             json!({ "exitCode": done["exitCode"], "operationId": done["id"] }),
         ));
     }
-    Ok(Json(
-        json!({ "workspace": shown(saved().await?), "operation": done }),
-    ))
+    Ok(done)
 }

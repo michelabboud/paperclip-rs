@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
-use super::task_worktrees::{NOT_AGREED, PREPARED};
+use super::task_worktrees::{PREPARED, is_agreed};
 use super::workspace_operations::{Of, runs_on};
 use super::{Store, StoreError, StoreResult, fmt_time, now, opt_json, opt_text, text};
 
@@ -168,10 +168,7 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
     };
     // What a run was given counts; without that, what the project says now.
     let policy = opt_json(&row, "policy")?.unwrap_or_default();
-    // Not known who named it when its task is gone, or no run looked at that.
-    let agreed = row.try_get::<i64, _>("refs_unconfirmed")? == 0
-        && metadata[PREPARED].is_boolean()
-        && metadata[NOT_AGREED].is_null();
+    let agreed = is_agreed(&metadata, row.try_get("refs_unconfirmed")?);
     let of_project = Some(&policy["workspaceStrategy"])
         .filter(|_| policy["enabled"] == true)
         .filter(|strategy| matches!(strategy["type"].as_str(), None | Some("git_worktree")));
@@ -384,6 +381,9 @@ impl Store {
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
+        if gone {
+            super::workspace_leases::release_on(&mut tx, id).await?;
+        }
         if gone && found.is_shared() {
             sqlx::query(
                 "UPDATE issues SET execution_workspace_id = NULL, updated_at = ? \

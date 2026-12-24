@@ -40,6 +40,8 @@ pub struct TaskWorktree {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorktreeCommands {
     pub provision: Option<String>,
+    /// Before its services start.
+    pub runtime_provision: Option<String>,
     pub teardown: Option<String>,
 }
 
@@ -78,7 +80,13 @@ const OPEN: &str =
 const REPOSITORY: &str = "repositoryRoot";
 const LAST_BRANCH: &str = "lastBranch";
 pub(super) const PREPARED: &str = "prepared";
-pub(super) const NOT_AGREED: &str = "notAgreed";
+const NOT_AGREED: &str = "notAgreed";
+
+/// Whether somebody who may name commands agreed to what the worktree was
+/// made from. Not known when its task is gone, or no run looked at that.
+pub(super) fn is_agreed(metadata: &Value, unconfirmed: i64) -> bool {
+    unconfirmed == 0 && metadata[PREPARED].is_boolean() && metadata[NOT_AGREED].is_null()
+}
 
 fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
     let metadata = opt_json(row, "metadata_json")?.unwrap_or_default();
@@ -353,6 +361,7 @@ impl Store {
             NOT_AGREED: not_agreed,
             "config": {
                 "provisionCommand": commands.provision,
+                "runtimeProvisionCommand": commands.runtime_provision,
                 "teardownCommand": commands.teardown,
             },
         });

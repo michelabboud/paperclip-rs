@@ -21,8 +21,6 @@ use crate::services::workspace_policy::{COMMANDS, filled};
 const USUAL_BRANCH: &str = "{{issue.identifier}}-{{slug}}";
 const SHARED: &str = "shared_workspace";
 const ISOLATED: &str = "isolated_workspace";
-/// Runs before the services of a workspace, which are not here yet.
-const BEFORE_SERVICES: &str = "runtimeProvisionCommand";
 const NOT_AGREED: &str = "Nobody who may name commands agreed to the branch this task works on, and \
      its project has commands that would run there. Somebody who may configure agents has to save \
      the workspace settings of the task, or the ref of the project's workspace, once more. If \
@@ -164,11 +162,9 @@ pub fn folder_kind(
     }
     let strategy = Value::Object(strategy);
     let text = |key: &str| filled(&strategy[key]).map(str::to_owned);
-    if text(BEFORE_SERVICES).is_some() {
-        return Err(later(format!("The {BEFORE_SERVICES} of a workspace")));
-    }
     let commands = WorktreeCommands {
         provision: text("provisionCommand"),
+        runtime_provision: text("runtimeProvisionCommand"),
         teardown: text("teardownCommand"),
     };
     if !has_folder {

@@ -10,9 +10,10 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use paperclip_adapters::service_process::{ServiceIdentity, ServiceStart, log_tail, start_service};
-use paperclip_db::project_workspaces::WorkspacePlace;
-use paperclip_db::workspace_operations::{NewWorkspaceJob, WorkspaceJobEnd};
-use paperclip_db::workspace_services::{NewWorkspaceService, ServiceEnd, WorkspaceService};
+use paperclip_db::workspace_operations::{SiteJob, WorkspaceJobEnd};
+use paperclip_db::workspace_services::{
+    NewWorkspaceService, ServiceEnd, ServiceSite, WorkspaceService,
+};
 use paperclip_db::{Store, StoreError};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -27,6 +28,7 @@ use crate::services::workspace_commands::{
     CommandKind, JobActor, WorkspaceCommand, beating, commands, file_end, filled, own_secrets,
     render, surroundings, values_of,
 };
+use crate::services::worktree_commands::before_services;
 
 /// A service that is not asked whether it is ready has to live so long.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -254,8 +256,7 @@ pub struct Starter {
 
 /// One service of a workspace that is to be started.
 pub struct ServiceToStart<'a> {
-    pub place: WorkspacePlace,
-    pub workspace_id: Uuid,
+    pub site: ServiceSite,
     pub workspace: &'a Value,
     pub command: &'a WorkspaceCommand,
     /// Its place among the services that are set up.
@@ -440,10 +441,7 @@ pub async fn start(
         sha256_hex(&json!([text, keys, of]).to_string())
     };
 
-    let known = store
-        .workspace_services(what.place.company_id, what.workspace_id)
-        .await
-        .map_err(database)?;
+    let known = store.services_of(what.site).await.map_err(database)?;
     let before = known
         .into_iter()
         .find(|service| service.command_id.as_deref() == Some(command.id.as_str()));
@@ -529,7 +527,7 @@ pub async fn start(
         name: name.clone(),
         command: text.to_owned(),
         cwd: cwd.to_string_lossy().into_owned(),
-        reuse_key: format!("{}:{}", what.workspace_id, command.id),
+        reuse_key: format!("{}:{}", what.site.id(), command.id),
         config_index: what.index,
         port,
         url,
@@ -540,7 +538,7 @@ pub async fn start(
         identity: saved_identity(&identity, &settings, asked.as_deref()),
     };
     let id = store
-        .start_workspace_service(what.place, what.workspace_id, &new)
+        .start_workspace_service(what.site, &new)
         .await
         .map_err(database)?;
     let failed = async |why: String| {
@@ -624,6 +622,32 @@ pub async fn stop(store: &Store, service: &WorkspaceService) -> Result<(), Strin
     })
 }
 
+/// End all of a workspace that is being closed. Its files do not go while
+/// something may write there.
+pub async fn stop_all(store: &Store, site: ServiceSite) -> Result<(), String> {
+    let known = store.services_of(site).await.map_err(|err| {
+        tracing::error!(?err, id = %site.id(), "services not read");
+        "Its services could not be read".to_owned()
+    })?;
+    for service in known.iter().filter(|service| service.live) {
+        stop(store, service).await?;
+    }
+    Ok(())
+}
+
+/// Nothing runs on a branch that nobody agreed to who may name commands.
+/// Said of the working copies of tasks only.
+pub fn check_agreed(workspace: &Value) -> Result<(), &'static str> {
+    if workspace["agreed"] == false {
+        return Err(
+            "Nobody who may name commands agreed to the branch of this workspace. Somebody who \
+             may configure agents has to save the workspace settings of its task once more, and \
+             a run has to begin in it.",
+        );
+    }
+    Ok(())
+}
+
 /// Find the services again that an earlier server started. Those that are
 /// gone are filed as stopped.
 pub async fn find_again(store: &Store) -> Result<(), StoreError> {
@@ -668,7 +692,8 @@ pub async fn start_wanted(state: AppState) {
             }
         };
         let mut busy = Vec::new();
-        for (place, workspace_id) in wanted {
+        for site in wanted {
+            let workspace_id = site.id();
             if left
                 .as_ref()
                 .is_some_and(|left| !left.contains(&workspace_id))
@@ -678,7 +703,7 @@ pub async fn start_wanted(state: AppState) {
             if state.shutdown.is_cancelled() {
                 return;
             }
-            match start_wanted_in(&state, place, workspace_id).await {
+            match start_wanted_in(&state, site).await {
                 Ok(true) => {}
                 Ok(false) => busy.push(workspace_id),
                 Err(err) => {
@@ -707,21 +732,16 @@ struct Missing {
 /// The first one that is not in `tried`, by what is saved now.
 async fn next_missing(
     store: &Store,
-    place: WorkspacePlace,
-    workspace_id: Uuid,
+    site: ServiceSite,
     tried: &HashSet<String>,
 ) -> Result<Option<Missing>, StoreError> {
-    let rows = store.project_workspaces(place).await?;
-    let id = json!(workspace_id);
-    let Some(workspace) = rows.into_iter().find(|row| row["id"] == id) else {
+    let Some(workspace) = store.service_workspace(site).await? else {
         return Ok(None);
     };
-    if workspace["cwd"].is_null() {
+    if workspace["cwd"].is_null() || check_agreed(&workspace).is_err() {
         return Ok(None);
     }
-    let known = store
-        .workspace_services(place.company_id, workspace_id)
-        .await?;
+    let known = store.services_of(site).await?;
     let runs = |id: &str| {
         let mut live = known.iter().filter(|service| service.live);
         live.any(|service| service.command_id.as_deref() == Some(id))
@@ -747,28 +767,23 @@ async fn next_missing(
 }
 
 /// Whether it was seen to; not while a command runs there.
-async fn start_wanted_in(
-    state: &AppState,
-    place: WorkspacePlace,
-    workspace_id: Uuid,
-) -> Result<bool, ApiError> {
+async fn start_wanted_in(state: &AppState, site: ServiceSite) -> Result<bool, ApiError> {
     let store = &state.store;
+    let workspace_id = site.id();
     let mut tried = HashSet::new();
-    let Some(first) = next_missing(store, place, workspace_id, &tried).await? else {
+    let Some(first) = next_missing(store, site, &tried).await? else {
         return Ok(true);
     };
     let folder = first.workspace["cwd"].as_str();
     check_folders_allowed(state, folder).await?;
-    let new = NewWorkspaceJob {
-        company_id: place.company_id,
-        project_id: place.project_id,
-        workspace_id,
+    let new = SiteJob {
         phase: "workspace_provision",
         command: "workspace command start".to_owned(),
         cwd: folder.unwrap_or_default().to_owned(),
         metadata: json!({ "action": "start", "reason": "server_start" }),
+        control: None,
     };
-    let Some(claim) = store.start_workspace_job(&new).await? else {
+    let Some(claim) = store.start_site_job(site, &new).await? else {
         return Ok(false);
     };
     let starter = Starter {
@@ -781,10 +796,14 @@ async fn start_wanted_in(
     };
     let work = async {
         let mut failed = Vec::new();
+        let (company, stop) = (site.company_id(), &state.shutdown);
+        if let (_, Err(why)) = before_services(&first.workspace, None, company, stop).await {
+            return vec![why];
+        }
         // Read again before each: one can take minutes, and people change
         // their minds and settings meanwhile.
         loop {
-            let next = match next_missing(store, place, workspace_id, &tried).await {
+            let next = match next_missing(store, site, &tried).await {
                 Ok(Some(_)) if state.shutdown.is_cancelled() => {
                     failed.push("The server is stopping".to_owned());
                     break;
@@ -799,8 +818,7 @@ async fn start_wanted_in(
             };
             tried.insert(next.command.id.clone());
             let what = ServiceToStart {
-                place,
-                workspace_id,
+                site,
                 workspace: &next.workspace,
                 command: &next.command,
                 index: next.index,

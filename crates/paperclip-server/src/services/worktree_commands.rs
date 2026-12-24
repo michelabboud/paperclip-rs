@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use paperclip_adapters::shell_job::ShellJob;
+use paperclip_adapters::shell_job::{ShellJob, run_shell_job};
 use paperclip_db::Store;
 use paperclip_db::execution_workspace_close::WorkspaceToClose;
 use paperclip_db::project_workspaces::TaskFolder;
@@ -24,6 +24,8 @@ use crate::services::workspace_commands::{WorkspaceCommand, commands, run_filed_
 
 /// Somebody waits for a workspace to be closed.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The same before its services start.
+const BEFORE_SERVICES_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How often to look whether another command in the same worktree is done.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
@@ -149,6 +151,8 @@ pub async fn prepare(
         command: command.to_owned(),
         cwd: folder.clone().into_owned(),
         metadata: json!({ "branchName": made.branch }),
+        closing: false,
+        control: None,
     };
     let claim = tokio::time::timeout_at(*until, taken(store, &new, stop)).await;
     let claim = claim.map_err(|_| RunFolderError::Refused(TOO_LONG.to_owned()))??;
@@ -202,6 +206,67 @@ pub async fn prepare(
         store.mark_worktree_prepared(tree.id).await?;
     }
     Ok(())
+}
+
+/// What the project set up to run before the services of a worktree start,
+/// as part of the command that starts them. What it wrote, and whether it
+/// went well. `workspace` is as the store gives it for services.
+pub async fn before_services(
+    workspace: &Value,
+    agent_id: Option<Uuid>,
+    company_id: Uuid,
+    stop: &CancellationToken,
+) -> (String, Result<(), String>) {
+    let of = |key: &str| workspace[key].as_str().unwrap_or_default();
+    let command = of("runtimeProvisionCommand");
+    if command.trim().is_empty() {
+        return (String::new(), Ok(()));
+    }
+    let (folder, repository) = (of("cwd"), of("repositoryRoot"));
+    let env = environment(&[
+        ("WORKSPACE_CWD", folder),
+        ("WORKSPACE_PATH", folder),
+        ("WORKSPACE_WORKTREE_PATH", folder),
+        ("WORKSPACE_BRANCH", of("defaultRef")),
+        ("WORKSPACE_BASE_CWD", of("projectFolder")),
+        ("WORKSPACE_REPO_ROOT", repository),
+        ("WORKSPACE_REPO_REF", of("repoRef")),
+        ("WORKSPACE_REPO_URL", &shown_address(of("repoUrl"))),
+        ("WORKSPACE_CREATED", "false"),
+        ("PROJECT_ID", of("projectId")),
+        ("PROJECT_WORKSPACE_ID", of("projectWorkspaceId")),
+        (
+            "AGENT_ID",
+            &agent_id.map(|id| id.to_string()).unwrap_or_default(),
+        ),
+        ("COMPANY_ID", &company_id.to_string()),
+        ("ISSUE_ID", of("sourceIssueId")),
+    ]);
+    let job = ShellJob {
+        command: from_repository(command, Path::new(repository)),
+        cwd: folder.into(),
+        env,
+        timeout: BEFORE_SERVICES_TIMEOUT,
+        stop: stop.clone(),
+    };
+    let done = match run_shell_job(job).await {
+        Ok(done) => done,
+        Err(err) => {
+            let why = format!("The command that runs before services could not be started: {err}");
+            return (String::new(), Err(why));
+        }
+    };
+    let why = match done.exit_code {
+        Some(0) => return (done.stdout.text, Ok(())),
+        _ if done.timed_out => "it took too long".to_owned(),
+        Some(code) => format!("it ended with the exit code {code}"),
+        None => "it was stopped".to_owned(),
+    };
+    let why = format!(
+        "The command that runs before services failed: {why}\n{}",
+        done.stderr.text
+    );
+    (done.stdout.text, Err(why))
 }
 
 /// Why a command that is set up does not run.
@@ -283,6 +348,8 @@ pub async fn tear_down(
             command: command.to_owned(),
             cwd: folder.clone(),
             metadata: json!({ "branchName": found.branch }),
+            closing: true,
+            control: None,
         };
         let job = ShellJob {
             command: from_repository(command, Path::new(repository)),
