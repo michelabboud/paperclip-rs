@@ -169,8 +169,8 @@ fn assess(id: Uuid, found: &WorkspaceToClose, git: Result<Option<WorktreeState>,
         }
         if let Some(first) = git.nested.first() {
             blockers.push(format!(
-                "The workspace holds a repository of its own in \"{first}\", which cannot be \
-                 saved. Move it away."
+                "The workspace holds a repository of its own in \"{first}\", or files in the \
+                 place of one, which cannot be saved. Move them away."
             ));
         }
         warnings.extend(counted(

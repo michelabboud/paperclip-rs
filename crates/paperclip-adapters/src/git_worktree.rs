@@ -73,7 +73,8 @@ pub enum GitError {
     #[error("The folder for worktrees leads out of the repository")]
     ParentOutside,
     #[error(
-        "The worktree holds a repository of its own in \"{0}\", which cannot be saved. Move it away."
+        "The worktree holds a repository of its own in \"{0}\", or files in the place of one, which \
+         cannot be saved. Move them away."
     )]
     Nested(String),
     #[error("Files changed meanwhile. Try again.")]

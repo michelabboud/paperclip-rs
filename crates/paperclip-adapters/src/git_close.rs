@@ -168,7 +168,7 @@ pub async fn look_at(
     let mut state = WorktreeState {
         repository,
         head: hash_of(folder, "HEAD").await?.unwrap_or_default(),
-        nested: nested(folder, Some(turn)).await?,
+        nested: not_saved(folder, Some(turn)).await?,
         locked: known.locked && !known.unfinished,
         ..WorktreeState::default()
     };
@@ -249,6 +249,38 @@ async fn nested(
     });
     let found = found.await.map_err(std::io::Error::other)?;
     Ok(found?)
+}
+
+/// What git cannot save: repositories, and what lies in the place of a
+/// submodule that was never filled. Git does not say a word of that.
+async fn not_saved(
+    folder: &Path,
+    turn: Option<OwnedSemaphorePermit>,
+) -> Result<Vec<String>, GitError> {
+    let known = ask(folder, &["ls-files", "--stage", "-z"]).await?;
+    let mut found = nested(folder, turn).await?;
+    for entry in known.split('\0') {
+        let Some((_, name)) = entry.split_once('\t') else {
+            continue;
+        };
+        if !entry.starts_with("160000 ") || found.iter().any(|known| known == name) {
+            continue;
+        }
+        let place = folder.join(name);
+        // In the place of a link git sees that something changed.
+        let there = tokio::fs::symlink_metadata(&place).await;
+        if there.is_ok_and(|there| there.is_dir())
+            && tokio::fs::read_dir(&place)
+                .await?
+                .next_entry()
+                .await?
+                .is_some()
+        {
+            found.push(name.to_owned());
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// A folder for one index, for the server's user alone.
@@ -760,7 +792,7 @@ async fn save_now(plan: &ClosePlan) -> Result<Saved, GitError> {
                 ..Saved::default()
             });
         }
-        if let Some(first) = nested(&plan.folder, None).await?.first() {
+        if let Some(first) = not_saved(&plan.folder, None).await?.first() {
             return Err(GitError::Nested(first.clone()));
         }
     }
@@ -891,7 +923,7 @@ async fn take_away(
         // The same as was saved, a moment before it goes.
         if !gone {
             check_own(repository, folder).await?;
-            if let Some(first) = nested(folder, None).await?.first() {
+            if let Some(first) = not_saved(folder, None).await?.first() {
                 return Err(GitError::Nested(first.clone()));
             }
         }
@@ -1021,7 +1053,7 @@ pub async fn back_to_branch(plan: &ClosePlan, saved: &Saved, branch: &str) -> Re
         return Err(GitError::Failed(format!("there is no branch \"{branch}\"")));
     }
     check_own(&repository, folder).await?;
-    if let Some(first) = nested(folder, None).await?.first() {
+    if let Some(first) = not_saved(folder, None).await?.first() {
         return Err(GitError::Nested(first.clone()));
     }
     let (now, ..) = snapshot(&repository, &known, false, None).await?;
@@ -1439,6 +1471,19 @@ mod tests {
         let why = close(&plan(&home, &one)).await.unwrap_err();
         assert!(matches!(why, GitError::Nested(_)), "{why}");
         std::fs::remove_dir_all(one.folder.join("inner")).unwrap();
+
+        // Nor what lies in the place of a submodule that is not there.
+        let head = home.git(folder, &["rev-parse", "HEAD"]);
+        let link = format!("160000,{head},sub");
+        home.git(folder, &["update-index", "--add", "--cacheinfo", &link]);
+        home.git(folder, &["commit", "-q", "-m", "submodule"]);
+        std::fs::create_dir(one.folder.join("sub")).unwrap();
+        assert!(state(&home, &one).await.unwrap().nested.is_empty());
+        std::fs::write(one.folder.join("sub/mine"), "mine").unwrap();
+        assert_eq!(state(&home, &one).await.unwrap().nested, ["sub"]);
+        let why = close(&plan(&home, &one)).await.unwrap_err();
+        assert!(matches!(why, GitError::Nested(_)), "{why}");
+        std::fs::remove_file(one.folder.join("sub/mine")).unwrap();
 
         // A branch of that name is there already.
         std::fs::write(one.folder.join("new"), "new").unwrap();
