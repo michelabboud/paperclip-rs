@@ -243,6 +243,7 @@ impl Fetching<'_> {
             reference: Some(wanted.requested_ref.clone()).filter(|name| name != USUAL_REF),
             request: wanted.id.to_string(),
             known: wanted.pinned_commit.is_some(),
+            login: None,
         };
         let found = tokio::select! {
             found = tokio::time::timeout_at(limit(self.until), have_repository(&plan)) => found,

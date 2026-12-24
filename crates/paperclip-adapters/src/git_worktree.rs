@@ -16,6 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::LocalChild;
+use crate::git_login::Login;
+use crate::git_repositories::fetch_with_login;
 
 /// For what only looks at the repository or adds a worktree of it. A big
 /// one takes its time to be written out.
@@ -127,6 +129,8 @@ pub struct WorktreePlan {
     /// The folder is known to be of the same work, so it is used again also
     /// when that went on on another branch.
     pub same_work: bool,
+    /// For an `origin` that not everybody may read.
+    pub login: Option<Login>,
 }
 
 /// Where a worktree belongs.
@@ -397,13 +401,17 @@ struct Base {
 async fn base_of(
     repository: &Path,
     wanted: Option<&str>,
+    login: Option<&Login>,
     warnings: &mut Vec<String>,
 ) -> Result<Base, GitError> {
     let remotes = ask(repository, &["remote"]).await?;
     let remotes: Vec<&str> = remotes.lines().map(str::trim).collect();
     let mut why = None;
     let mut of_remote = async |remote: &str, branch: &str| -> Result<Option<Base>, GitError> {
-        let fetched = fetch(repository, remote, branch).await;
+        let fetched = match login.filter(|_| remote == "origin") {
+            Some(login) => fetch_with_login(repository, login, branch, "https").await,
+            None => fetch(repository, remote, branch).await,
+        };
         let hash = hash_of(repository, &format!("refs/remotes/{remote}/{branch}")).await?;
         if let Err(err) = fetched {
             if hash.is_some() {
@@ -680,7 +688,8 @@ pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
     let _turn = turn.lock().await;
 
     let mut warnings = Vec::new();
-    let base = base_of(&repository, plan.base.as_deref(), &mut warnings).await;
+    let (wanted, login) = (plan.base.as_deref(), plan.login.as_ref());
+    let base = base_of(&repository, wanted, login, &mut warnings).await;
     let place = folder
         .to_str()
         .ok_or_else(|| GitError::Failed("the folder has a name git cannot be told".to_owned()))?;

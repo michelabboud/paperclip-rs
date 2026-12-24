@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::git_close::filled_submodules;
+use crate::git_login::Login;
 use crate::git_worktree::{
     GitError, ask, folder_within, git, store_of, top_of, turn_of, worktrees,
 };
@@ -64,6 +65,19 @@ pub struct RepositoryPlan {
     pub request: String,
     /// It is known to have been fetched for that before.
     pub known: bool,
+    /// For one that not everybody may read.
+    pub login: Option<Login>,
+}
+
+/// The repository of a project that has no folder of its own on this host.
+#[derive(Debug, Clone)]
+pub struct CheckoutPlan {
+    /// A folder for it alone, which is there.
+    pub place: PathBuf,
+    pub address: String,
+    /// See [`RepositoryPlan::reference`].
+    pub reference: Option<String>,
+    pub login: Option<Login>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,15 +156,16 @@ async fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
     file.flush().await
 }
 
-/// Without a login, and with nothing the host or its user set for git.
-async fn plain_git(
+/// With nothing the host or its user set for git, and with no login but this.
+pub(crate) async fn plain_git(
     folder: &Path,
     home: &Path,
     protocol: &str,
+    login: Option<&Login>,
     args: &[&str],
 ) -> Result<String, GitError> {
     let home = home.to_string_lossy();
-    let with = [
+    let mut with = vec![
         // Logins can be in a file there that git does not say it reads.
         ("HOME", &*home),
         ("XDG_CONFIG_HOME", &*home),
@@ -159,7 +174,98 @@ async fn plain_git(
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_ALLOW_PROTOCOL", protocol),
     ];
+    with.extend(login.map(Login::variables).into_iter().flatten());
     git(folder, args, CLONE_TIMEOUT, &with).await
+}
+
+/// A repository that was fetched whole and is not in its place yet.
+struct Fresh {
+    folder: PathBuf,
+    home: PathBuf,
+    commit: String,
+    branch: Option<String>,
+}
+
+/// Fetch a repository into `staging`, an empty folder, and check this out.
+async fn fetch_whole(
+    staging: &Path,
+    address: &str,
+    reference: Option<&str>,
+    protocol: &str,
+    login: Option<&Login>,
+) -> Result<Fresh, RepositoryError> {
+    let home = staging.join("home");
+    tokio::fs::create_dir(&home).await?;
+    let new = staging.join("repository");
+    let args = [
+        "clone",
+        "--quiet",
+        "--no-checkout",
+        "--template=",
+        "--end-of-options",
+        address,
+        "repository",
+    ];
+    let cloned = plain_git(staging, &home, protocol, login, &args).await;
+    cloned.map_err(|err| match err {
+        GitError::Failed(why)
+            if [
+                "could not read Username",
+                "not found",
+                "Authentication failed",
+            ]
+            .iter()
+            .any(|said| why.contains(said)) =>
+        {
+            RepositoryError::NotPublic
+        }
+        err => err.into(),
+    })?;
+    let run = async |args: &[&str]| plain_git(&new, &home, protocol, None, args).await;
+    let find = async |name: &str| {
+        let commit = format!("{name}^{{commit}}");
+        let args = [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &commit,
+        ];
+        match run(&args).await {
+            Ok(hash) => Ok(Some(hash)),
+            Err(GitError::Failed(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    };
+    match reference {
+        None => {
+            find("HEAD").await?.ok_or(RepositoryError::Empty)?;
+            run(&["reset", "--hard", "--quiet"]).await?;
+        }
+        Some(name) => {
+            let of_remote = format!("refs/remotes/origin/{name}");
+            if find(&of_remote).await?.is_some() {
+                let args = ["checkout", "--quiet", "--force", "-B", name, "--track"];
+                run(&[&args[..], &[&of_remote, "--"]].concat()).await?;
+            } else {
+                let hash = find(name).await?;
+                let hash = hash.ok_or_else(|| RepositoryError::NoRef(name.to_owned()))?;
+                run(&["checkout", "--quiet", "--force", "--detach", &hash, "--"]).await?;
+            }
+        }
+    }
+    let commit = find("HEAD").await?.ok_or(RepositoryError::Empty)?;
+    let branch = match run(&["symbolic-ref", "--quiet", "--short", "HEAD"]).await {
+        Ok(branch) => Some(branch),
+        Err(GitError::Failed(_)) => None,
+        Err(err) => return Err(err.into()),
+    };
+    Ok(Fresh {
+        folder: new,
+        home,
+        commit,
+        branch,
+    })
 }
 
 /// Have the repository there.
@@ -208,67 +314,17 @@ pub(crate) async fn have(
     }
     tokio::fs::create_dir(&staging).await?;
     let staging = Staging(staging);
-    let home = staging.0.join("home");
-    tokio::fs::create_dir(&home).await?;
-    let new = staging.0.join("repository");
-    let args = [
-        "clone",
-        "--quiet",
-        "--no-checkout",
-        "--template=",
-        "--end-of-options",
-        &plan.address,
-        "repository",
-    ];
-    let cloned = plain_git(&staging.0, &home, protocol, &args).await;
-    cloned.map_err(|err| match err {
-        GitError::Failed(why)
-            if why.contains("could not read Username") || why.contains("not found") =>
-        {
-            RepositoryError::NotPublic
-        }
-        err => err.into(),
-    })?;
-    let run = async |args: &[&str]| plain_git(&new, &home, protocol, args).await;
-    let find = async |name: &str| {
-        let commit = format!("{name}^{{commit}}");
-        let args = [
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &commit,
-        ];
-        match run(&args).await {
-            Ok(hash) => Ok(Some(hash)),
-            Err(GitError::Failed(_)) => Ok(None),
-            Err(err) => Err(err),
-        }
-    };
-    match plan.reference.as_deref() {
-        None => {
-            find("HEAD").await?.ok_or(RepositoryError::Empty)?;
-            run(&["reset", "--hard", "--quiet"]).await?;
-        }
-        Some(name) => {
-            let of_remote = format!("refs/remotes/origin/{name}");
-            if find(&of_remote).await?.is_some() {
-                let args = ["checkout", "--quiet", "--force", "-B", name, "--track"];
-                run(&[&args[..], &[&of_remote, "--"]].concat()).await?;
-            } else {
-                let hash = find(name).await?;
-                let hash = hash.ok_or_else(|| RepositoryError::NoRef(name.to_owned()))?;
-                run(&["checkout", "--quiet", "--force", "--detach", &hash, "--"]).await?;
-            }
-        }
-    }
-    let commit = find("HEAD").await?.ok_or(RepositoryError::Empty)?;
-    let branch = match run(&["symbolic-ref", "--quiet", "--short", "HEAD"]).await {
-        Ok(branch) => Some(branch),
-        Err(GitError::Failed(_)) => None,
-        Err(err) => return Err(err.into()),
-    };
-    let tags = run(&["for-each-ref", REF_LINE, "refs/tags"]).await?;
+    let reference = plan.reference.as_deref();
+    let login = plan.login.as_ref();
+    let fresh = fetch_whole(&staging.0, &plan.address, reference, protocol, login).await?;
+    let Fresh {
+        folder: new,
+        home,
+        commit,
+        branch,
+    } = fresh;
+    let tags = ["for-each-ref", REF_LINE, "refs/tags"];
+    let tags = plain_git(&new, &home, protocol, None, &tags).await?;
     let notes = new.join(".git");
     write_new(&notes.join(TAGS), &tags).await?;
     let owner = json!({ "version": 1, "repositoryId": plan.request, "pinnedCommit": commit,
@@ -287,6 +343,131 @@ pub(crate) async fn have(
         }
         Err(err) => Err(err.into()),
     }
+}
+
+/// Beside a checkout that not everybody could fetch.
+const WITH_LOGIN: &str = "fetched-with-a-login";
+/// What a server that ended left is not older than this while it is written.
+const GIVEN_UP: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Where the checkout is, or will be.
+pub fn checkout_in(place: &Path) -> PathBuf {
+    place.join("repository")
+}
+
+/// Whether it is there, and whether it took a login to fetch it.
+pub async fn is_checked_out(place: &Path) -> std::io::Result<Option<bool>> {
+    let own = checkout_in(place).join(".git");
+    if !kind_of(&own).await?.is_some_and(|found| found.is_dir()) {
+        return Ok(None);
+    }
+    Ok(Some(kind_of(&place.join(WITH_LOGIN)).await?.is_some()))
+}
+
+/// Have the checkout of a project there. What is in it already stays.
+pub async fn have_checkout(plan: &CheckoutPlan) -> Result<PathBuf, RepositoryError> {
+    check_out(plan, "https").await
+}
+
+async fn check_out(plan: &CheckoutPlan, protocol: &str) -> Result<PathBuf, RepositoryError> {
+    let place = tokio::fs::canonicalize(&plan.place).await?;
+    let turn = turn_of(&place);
+    let _turn = turn.lock().await;
+    let folder = checkout_in(&place);
+    if is_checked_out(&place).await?.is_some() {
+        return Ok(folder);
+    }
+    let in_the_way = || RepositoryError::InTheWay("repository".to_owned());
+    if kind_of(&folder).await?.is_some() {
+        return Err(in_the_way());
+    }
+    clear_given_up(&place).await?;
+    // Another server can do the same.
+    let staging = place.join(format!("{NEW}{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir(&staging).await?;
+    let staging = Staging(staging);
+    let (reference, login) = (plan.reference.as_deref(), plan.login.as_ref());
+    let fresh = fetch_whole(&staging.0, &plan.address, reference, protocol, login).await?;
+    if login.is_some() {
+        tokio::fs::write(place.join(WITH_LOGIN), "").await?;
+    }
+    match tokio::fs::rename(&fresh.folder, &folder).await {
+        Ok(()) => Ok(folder),
+        Err(_) if is_checked_out(&place).await?.is_some() => Ok(folder),
+        Err(_) if kind_of(&folder).await?.is_some() => Err(in_the_way()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Delete what servers that ended were fetching here.
+async fn clear_given_up(place: &Path) -> std::io::Result<()> {
+    let mut entries = tokio::fs::read_dir(place).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let found = entry.metadata().await?;
+        let old = found.modified()?.elapsed().is_ok_and(|age| age > GIVEN_UP);
+        if old && found.is_dir() && entry.file_name().to_string_lossy().starts_with(NEW) {
+            tokio::fs::remove_dir_all(entry.path()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Bring a branch of `origin` up to date with a login. That is done in a
+/// repository of its own, as the settings of this one can be of whoever works
+/// in it, and could send the login elsewhere.
+pub(crate) async fn fetch_with_login(
+    repository: &Path,
+    login: &Login,
+    branch: &str,
+    protocol: &str,
+) -> Result<(), GitError> {
+    let store = store_of(repository).await?;
+    let staging = std::env::temp_dir().join(format!("paperclip-fetch-{}", uuid::Uuid::new_v4()));
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(&staging).await?;
+    let staging = Staging(staging);
+    let (home, bare) = (staging.0.join("home"), staging.0.join("bare"));
+    tokio::fs::create_dir(&home).await?;
+    let init = ["init", "--bare", "--quiet", "--template=", "bare"];
+    plain_git(&staging.0, &home, "file", None, &init).await?;
+    // With what is there, so that only the rest is sent.
+    let info = bare.join("objects").join("info");
+    tokio::fs::create_dir_all(&info).await?;
+    let known = format!("{}\n", store.join("objects").display());
+    tokio::fs::write(info.join("alternates"), known).await?;
+    let fetch = async |protocol: &str, login: Option<&Login>, from: &str, refs: &str| {
+        let args = [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--upload-pack=git-upload-pack",
+            "--end-of-options",
+            from,
+            refs,
+        ];
+        plain_git(&bare, &home, protocol, login, &args).await
+    };
+    let refs = "+refs/remotes/origin/*:refs/known/*";
+    fetch("file", None, &store.to_string_lossy(), refs).await?;
+    let refs = format!("+refs/heads/{branch}:refs/heads/{branch}");
+    fetch(protocol, Some(login), login.address(), &refs).await?;
+    let from = bare.to_string_lossy();
+    let refs = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--upload-pack=git-upload-pack",
+        "--end-of-options",
+        &from,
+        &refs,
+    ];
+    plain_git(repository, &home, "file", None, &args).await?;
+    Ok(())
 }
 
 const REF_LINE: &str = "--format=%(objectname) %(refname)";
@@ -452,6 +633,7 @@ mod tests {
             reference: reference.map(str::to_owned),
             request: "asked".to_owned(),
             known: false,
+            login: None,
         }
     }
 
@@ -503,6 +685,58 @@ mod tests {
         let left = std::fs::read_dir(place.parent().unwrap()).unwrap();
         let left: Vec<_> = left.map(|one| one.unwrap().file_name()).collect();
         assert_eq!(left, [".gitignore"]);
+    }
+
+    #[tokio::test]
+    async fn a_project_gets_a_checkout_once() {
+        let home = Home::new();
+        let place = home.0.join("place");
+        std::fs::create_dir(&place).unwrap();
+        home.git("far", &["checkout", "-q", "-b", "side"]);
+        let side = home.commit("far", "two");
+        let mut plan = CheckoutPlan {
+            place: place.clone(),
+            address: format!("file://{}", home.0.join("far").display()),
+            reference: Some("gone".to_owned()),
+            login: None,
+        };
+        let said = check_out(&plan, "file").await.unwrap_err();
+        assert!(matches!(said, RepositoryError::NoRef(_)), "{said}");
+        assert_eq!(is_checked_out(&place).await.unwrap(), None);
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
+        plan.reference = Some("side".to_owned());
+        let (one, two) = tokio::join!(check_out(&plan, "file"), check_out(&plan, "file"));
+        let folder = one.unwrap();
+        assert_eq!(folder, two.unwrap());
+        assert_eq!(home.git("place/repository", &["rev-parse", "HEAD"]), side);
+        assert_eq!(is_checked_out(&place).await.unwrap(), Some(false));
+        // What somebody did there stays.
+        std::fs::write(folder.join("file"), "mine").unwrap();
+        check_out(&plan, "file").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("file")).unwrap(),
+            "mine"
+        );
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_branch_is_brought_up_to_date_with_a_login() {
+        let home = Home::new();
+        let near = home.0.join("near");
+        let new = home.commit("far", "two");
+        // Whoever works there cannot lead it elsewhere.
+        for setting in ["http.proxy", "url.file:///nowhere/.insteadOf"] {
+            home.git("near", &["config", setting, "file:///"]);
+        }
+        let far = format!("file://{}", home.0.join("far").display());
+        let login = Login::new(&far, "word");
+        fetch_with_login(&near, &login, "main", "file")
+            .await
+            .unwrap();
+        assert_eq!(home.git("near", &["rev-parse", "origin/main"]), new);
+        let gone = fetch_with_login(&near, &login, "gone", "file").await;
+        assert!(matches!(gone, Err(GitError::Failed(_))), "{gone:?}");
     }
 
     #[tokio::test]
