@@ -171,7 +171,7 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   refused, also of another company. TS lets both work in it.
 - W3 A task keeps its worktree when its title or the settings change, and
   when it works in the shared folder for a while. One that moves to another
-  project gets a new one there.
+  project gets a new one there, unless it is the same repository.
 - W4 A task that works in the shared folder has no workspace of its own
   saved, as there is nothing to close. TS saves one each time.
 - W8 Getting the worktree ready ends after 20 minutes, waiting for others

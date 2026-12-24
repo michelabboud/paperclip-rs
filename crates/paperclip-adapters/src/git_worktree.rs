@@ -12,8 +12,10 @@ use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+
+use crate::LocalChild;
 
 /// For what only looks at the repository or adds a worktree of it. A big
 /// one takes its time to be written out.
@@ -135,8 +137,24 @@ pub fn branch_name(text: &str) -> String {
         }
     }
     let ends = |c: char| matches!(c, '-' | '/' | '.');
-    let name: String = name.trim_matches(ends).chars().take(BRANCH_CHARS).collect();
-    // What git allows in no part of a name.
+    let mut name: String = name.trim_matches(ends).chars().take(BRANCH_CHARS).collect();
+    loop {
+        // Taking one thing off can lay another bare.
+        let shorter = allowed(&name);
+        let shorter = shorter.trim_matches(ends);
+        if shorter == name {
+            break;
+        }
+        name = shorter.to_owned();
+    }
+    if matches!(name.as_str(), "" | "HEAD") {
+        return USUAL_BRANCH.to_owned();
+    }
+    name
+}
+
+/// Without what git allows in no part of a name.
+fn allowed(name: &str) -> String {
     let parts = name.split('/').map(|part| {
         let mut part = part.to_owned();
         while part.contains("..") {
@@ -149,13 +167,7 @@ pub fn branch_name(text: &str) -> String {
         part.to_owned()
     });
     let parts: Vec<String> = parts.filter(|part| !part.is_empty()).collect();
-    let name = parts.join("/");
-    let name = name.trim_matches(ends);
-    if name.is_empty() {
-        USUAL_BRANCH.to_owned()
-    } else {
-        name.to_owned()
-    }
+    parts.join("/")
 }
 
 /// Addresses in a message without their login and query.
@@ -178,18 +190,14 @@ fn without_logins(text: &str) -> String {
     clean
 }
 
-/// Git and what it started. All of them end when nobody waits any more: one
-/// that is left would go on writing.
-struct Group(Option<i32>);
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(id) = self.0 {
-            use nix::sys::signal::{Signal, killpg};
-            let _ = killpg(nix::unistd::Pid::from_raw(id), Signal::SIGKILL);
-        }
+async fn read_all(
+    from: Option<&mut (impl AsyncRead + Unpin)>,
+    to: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if let Some(from) = from {
+        from.read_to_end(to).await?;
     }
+    Ok(())
 }
 
 /// Run git in `folder`. What it writes, or why not.
@@ -223,24 +231,27 @@ async fn git(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
     let no_git = |err: std::io::Error| GitError::NoGit(err.to_string());
-    let child = command.spawn().map_err(no_git)?;
-    let id = child.id().and_then(|id| i32::try_from(id).ok());
-    let done = child.wait_with_output();
-    tokio::pin!(done);
-    // Dropped before the child, whose id is free for others after that.
-    let mut group = Group(id);
-    let done = tokio::time::timeout(timeout, &mut done).await;
-    let done = done.map_err(|_| GitError::Timeout)?;
-    group.0 = None;
-    let done = done.map_err(no_git)?;
-    if done.status.success() {
-        let said = String::from_utf8_lossy(&done.stdout);
+    // Ends with all it started when nobody waits any more, or the server is
+    // made to stop: one that is left would go on writing.
+    let mut child = LocalChild::spawn(command).map_err(no_git)?;
+    let (mut stdout, mut stderr) = (child.take_stdout(), child.take_stderr());
+    let done = async {
+        let (mut said, mut why) = (Vec::new(), Vec::new());
+        tokio::try_join!(
+            read_all(stdout.as_mut(), &mut said),
+            read_all(stderr.as_mut(), &mut why),
+        )?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, said, why))
+    };
+    let done = tokio::time::timeout(timeout, done).await;
+    let (status, said, why) = done.map_err(|_| GitError::Timeout)?.map_err(no_git)?;
+    if status.success() {
+        let said = String::from_utf8_lossy(&said);
         return Ok(said.trim_end_matches(['\n', '\r']).to_owned());
     }
-    let said = without_logins(String::from_utf8_lossy(&done.stderr).trim());
+    let said = without_logins(String::from_utf8_lossy(&why).trim());
     let skip = said.chars().count().saturating_sub(SAID_CHARS);
     Err(GitError::Failed(said.chars().skip(skip).collect()))
 }
@@ -330,7 +341,13 @@ async fn fetch(repository: &Path, remote: &str, branch: &str) -> Result<(), GitE
         &refs,
     ];
     // As the user of the host set it for all repositories.
-    let own = ["config", "--global", "--get", "core.sshCommand"];
+    let own = [
+        "config",
+        "--global",
+        "--includes",
+        "--get",
+        "core.sshCommand",
+    ];
     let own = maybe(repository, &own).await?;
     let ssh = own.filter(|own| !own.trim().is_empty());
     let ssh = ssh.as_deref().unwrap_or(USUAL_SSH);
@@ -447,7 +464,7 @@ async fn base_of(
 }
 
 async fn is_branch(repository: &Path, name: &str) -> Result<bool, GitError> {
-    if name.is_empty() || name.starts_with('-') || name.contains('\0') {
+    if matches!(name, "" | "HEAD") || name.starts_with('-') || name.contains('\0') {
         return Ok(false);
     }
     let full = format!("refs/heads/{name}");
@@ -470,8 +487,11 @@ async fn worktrees(repository: &Path) -> Result<Vec<Known>, GitError> {
     let mut found: Vec<Known> = Vec::new();
     for line in said.lines() {
         if let Some(folder) = line.strip_prefix("worktree ") {
+            // As it was when it was made; the way there can have changed.
+            let folder = PathBuf::from(folder);
+            let real = tokio::fs::canonicalize(&folder).await;
             found.push(Known {
-                folder: PathBuf::from(folder),
+                folder: real.unwrap_or(folder),
                 on: None,
                 unfinished: false,
             });
@@ -551,6 +571,22 @@ pub async fn place_of(plan: &WorktreePlan) -> Result<WorktreePlace, GitError> {
     Ok(WorktreePlace { repository, folder })
 }
 
+/// Whether git wrote the files of a worktree to the end: it writes the index
+/// after them.
+async fn has_index(repository: &Path, folder: &Path) -> Result<bool, GitError> {
+    let all = store_of(repository).await?.join("worktrees");
+    let own = folder.join(".git");
+    let mut all = tokio::fs::read_dir(all).await?;
+    while let Some(one) = all.next_entry().await? {
+        let named = tokio::fs::read_to_string(one.path().join("gitdir")).await;
+        if named.is_ok_and(|named| Path::new(named.trim_end()) == own) {
+            return Ok(tokio::fs::try_exists(one.path().join("index")).await?);
+        }
+    }
+    // Not known where: nothing is taken away.
+    Ok(true)
+}
+
 /// Make the worktree, or find it again.
 pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
     let WorktreePlace { repository, folder } = place_of(plan).await?;
@@ -568,9 +604,14 @@ pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
     // The first is the repository itself, which is no worktree of ours.
     let ours = |known: &[Known]| known.iter().skip(1).position(|one| one.folder == folder);
     if ours(&known).is_some_and(|at| known[at + 1].unfinished) {
-        // Nobody worked in it yet. Twice, as git keeps it locked.
-        let remove = ["worktree", "remove", "--force", "--force"];
-        let args = [&remove[..], &["--end-of-options", place]].concat();
+        // The word alone does not say it: anybody can write it there.
+        let args: &[&str] = if has_index(&repository, &folder).await? {
+            &["worktree", "unlock"]
+        } else {
+            // Nobody worked in it yet. Twice, as git keeps it locked.
+            &["worktree", "remove", "--force", "--force"]
+        };
+        let args = [args, &["--end-of-options", place]].concat();
         ask(&repository, &args).await?;
         known = worktrees(&repository).await?;
     }
@@ -580,6 +621,12 @@ pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
         && there.as_ref().is_some_and(|there| there.is_dir())
         && (listed.on.as_ref() == Some(&full) || plan.same_work)
     {
+        // Without its `.git`, or with another one, git would work elsewhere.
+        if top_of(&folder).await?.as_ref() != Some(&folder)
+            || store_of(&folder).await? != store_of(&repository).await?
+        {
+            return Err(GitError::FolderInUse { branch, folder });
+        }
         let on = listed.on.as_deref().unwrap_or("HEAD");
         let on = on.strip_prefix("refs/heads/").unwrap_or(on).to_owned();
         if on != branch {
@@ -639,8 +686,10 @@ pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
     if let Err(err) = ask(&repository, &args).await {
         // Else it would be taken for somebody else's the next time. Git does
         // so only while nothing was added to it.
-        if !exists && matches!(err, GitError::Failed(_)) {
-            let args = ["update-ref", "-d", &full, &base.hash];
+        let known = worktrees(&repository).await?;
+        let used = known.iter().any(|one| one.on.as_ref() == Some(&full));
+        if !exists && !used && matches!(err, GitError::Failed(_)) {
+            let args = ["update-ref", "--no-deref", "-d", &full, &base.hash];
             maybe(&repository, &args).await?;
         }
         return Err(err);
@@ -734,6 +783,8 @@ mod tests {
             ("feature/x.", "feature/x"),
             ("Ünïcode", "n-code"),
             ("update-Cargo.lock", "update-Cargo"),
+            ("Bump Cargo.lock (.lock)", "Bump-Cargo"),
+            ("HEAD", "paperclip-work"),
             ("v1..v2//.env", "v1.v2/env"),
             ("a/.lock.lock./b", "a/lock/b"),
             ("  ../ ", "paperclip-work"),
@@ -862,10 +913,25 @@ mod tests {
         let made = home.made("one", None).await;
         let notes = home.0.join("near/.git/worktrees/one");
         std::fs::write(notes.join("locked"), "initializing").unwrap();
+        // The word alone takes no work away.
+        std::fs::write(made.folder.join("new"), "work").unwrap();
+        let again = home.made("one", None).await;
+        assert!(!again.created && again.folder.join("new").exists());
+        assert!(!notes.join("locked").exists());
+
+        std::fs::write(notes.join("locked"), "initializing").unwrap();
+        std::fs::remove_file(notes.join("index")).unwrap();
         std::fs::remove_file(made.folder.join("file")).unwrap();
         let again = home.made("one", None).await;
         assert!(again.created, "{again:?}");
         assert!(again.folder.join("file").exists());
+
+        // Without its `.git` it would be the repository around it.
+        std::fs::remove_file(again.folder.join(".git")).unwrap();
+        let mut plan = home.plan("one", None);
+        plan.same_work = true;
+        let why = make_worktree(&plan).await.unwrap_err();
+        assert!(matches!(why, GitError::FolderInUse { .. }), "{why}");
     }
 
     #[tokio::test]

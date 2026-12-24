@@ -403,6 +403,13 @@ fn drop_unchanged(change: &mut WorkspaceChange, saved: &Value) {
         let none = ["desiredState", "serviceStates"].map(|key| (key.to_owned(), Value::Null));
         none.into_iter().collect()
     };
+    // One word sums up the states, so said again as it is it changes none.
+    if let Some(Some(config)) = &mut change.runtime_config
+        && !config.contains_key("serviceStates")
+        && config.get("desiredState") == Some(&saved["runtimeConfig"]["desiredState"])
+    {
+        config.remove("desiredState");
+    }
     match &mut change.runtime_config {
         Some(None) if known.is_null() => change.runtime_config = Some(Some(states())),
         Some(Some(config)) if config.get("workspaceRuntime") == Some(known) => {
@@ -587,6 +594,23 @@ async fn delete_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_said_again_leaves_the_states() {
+        let saved = json!({ "runtimeConfig": {
+            "desiredState": "running", "serviceStates": { "0": "running", "1": "stopped" },
+        } });
+        for (word, stays) in [("running", false), ("stopped", true)] {
+            let config = json!({ "desiredState": word });
+            let mut change = WorkspaceChange {
+                runtime_config: Some(config.as_object().cloned()),
+                ..WorkspaceChange::default()
+            };
+            drop_unchanged(&mut change, &saved);
+            let config = change.runtime_config.flatten().unwrap();
+            assert_eq!(config.contains_key("desiredState"), stays, "{word}");
+        }
+    }
 
     #[test]
     fn an_address_is_shown_without_its_login() {
