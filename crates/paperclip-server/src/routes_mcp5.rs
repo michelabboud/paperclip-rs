@@ -363,10 +363,20 @@ async fn get_execution_workspace(
     actor: Actor,
     Path(id): Path<String>,
 ) -> JsonResult {
+    let (_, _, workspace) = readable_workspace(&state, &actor, &id).await?;
+    ok(crate::routes_execution_workspaces::shown(workspace))
+}
+
+/// Its id, its company, and all of it, for who may read it.
+pub(crate) async fn readable_workspace(
+    state: &AppState,
+    actor: &Actor,
+    id: &str,
+) -> Result<(Uuid, Uuid, Value), ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
-    let workspace_id = path_uuid(&id)?;
+    let workspace_id = path_uuid(id)?;
     let workspace = state
         .store
         .get_execution_workspace(workspace_id, true)
@@ -379,13 +389,13 @@ async fn get_execution_workspace(
         .and_then(|text| Uuid::parse_str(text).ok())
         .ok_or_else(ApiError::resource_not_found)?;
     if !actor.can_access_company(company_id)
-        || !workspace_readable(&state, &actor, company_id, &workspace).await?
+        || !workspace_readable(state, actor, company_id, &workspace).await?
     {
         return Err(ApiError::resource_not_found());
     }
     actor.require_company(company_id)?;
-    crate::routes_execution_workspaces::require_trust(&state, &actor, company_id).await?;
-    ok(crate::routes_execution_workspaces::shown(workspace))
+    crate::routes_execution_workspaces::require_trust(state, actor, company_id).await?;
+    Ok((workspace_id, company_id, workspace))
 }
 
 async fn workspace_readable(

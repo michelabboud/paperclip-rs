@@ -111,7 +111,7 @@ pub async fn look_at(
     let on = maybe(folder, &["symbolic-ref", "--quiet", "HEAD"]).await?;
     state.branch = on.and_then(|on| on.strip_prefix("refs/heads/").map(str::to_owned));
     if let Some(base) = base
-        && let Some(base) = hash_of(folder, base).await?
+        && let Some(base) = hash_of(&state.repository, base).await?
         && !state.head.is_empty()
     {
         let range = format!("{base}...{}", state.head);
@@ -295,6 +295,17 @@ async fn delete_merged(
     let merged = ["merge-base", "--is-ancestor", &hash, &base];
     if maybe(repository, &merged).await?.is_none() {
         return Ok(Some("it holds commits that are not merged"));
+    }
+    // The base can be a hash, or what is checked out: then nothing else may
+    // hold these commits.
+    let held = ["for-each-ref", "--format=%(refname)", "--contains", &hash];
+    let held = [&held[..], &["refs/heads", "refs/remotes", "refs/tags"]].concat();
+    if !ask(repository, &held)
+        .await?
+        .lines()
+        .any(|name| name != full)
+    {
+        return Ok(Some("no other branch holds its commits"));
     }
     ask(repository, &["update-ref", "-d", &full, &hash]).await?;
     Ok(None)

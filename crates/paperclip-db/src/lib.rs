@@ -15,6 +15,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod ai_connections;
+pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
 pub mod issue_privacy;

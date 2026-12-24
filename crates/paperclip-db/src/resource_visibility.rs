@@ -462,6 +462,12 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
             "hr",
             run_read_condition("hr", scope),
         ),
+        (
+            "execution_workspace",
+            "execution_workspaces w",
+            "w",
+            workspace_read_condition(scope),
+        ),
     ];
     let mut kinds = Vec::new();
     let mut sql = String::new();
