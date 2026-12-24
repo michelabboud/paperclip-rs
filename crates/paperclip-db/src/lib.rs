@@ -17,6 +17,7 @@
 pub mod ai_connections;
 pub mod external_objects;
 pub mod issue_privacy;
+pub mod project_workspaces;
 pub mod queued_comments;
 pub mod resource_visibility;
 pub mod routine_changes;
@@ -530,6 +531,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0115_member_roles",
         include_str!("../migrations/0115_member_roles.sql"),
+    ),
+    (
+        "0116_project_workspaces",
+        include_str!("../migrations/0116_project_workspaces.sql"),
     ),
 ];
 

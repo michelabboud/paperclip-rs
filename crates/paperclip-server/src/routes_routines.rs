@@ -534,9 +534,9 @@ async fn get_routine(
 }
 
 /// A field that may be left out, cleared with null, or set.
-type Patched<T> = Option<Option<T>>;
+pub(crate) type Patched<T> = Option<Option<T>>;
 
-fn patched<'de, D, T>(deserializer: D) -> Result<Patched<T>, D::Error>
+pub(crate) fn patched<'de, D, T>(deserializer: D) -> Result<Patched<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,

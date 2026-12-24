@@ -77,7 +77,11 @@ fn parse_subject(body: Value) -> Result<SubjectBody, ApiError> {
 }
 
 /// Owners and administrators of the company, and the instance's.
-async fn administers(state: &AppState, actor: &Actor, company_id: Uuid) -> Result<bool, ApiError> {
+pub(crate) async fn administers(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<bool, ApiError> {
     let role = crate::routes_access::resolve_actor_role(state, actor, company_id).await?;
     Ok(role.is_some_and(|role| role == "owner" || role == "admin"))
 }
@@ -239,7 +243,11 @@ async fn managed_issue(state: &AppState, actor: &Actor, raw: &str) -> Result<Iss
     Ok(issue)
 }
 
-async fn readable_project(state: &AppState, actor: &Actor, raw: &str) -> Result<Project, ApiError> {
+pub(crate) async fn readable_project(
+    state: &AppState,
+    actor: &Actor,
+    raw: &str,
+) -> Result<Project, ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }

@@ -69,6 +69,7 @@ pub mod routes_portability;
 pub mod routes_primary_agent;
 pub mod routes_privacy;
 pub mod routes_project_side_panels;
+pub mod routes_project_workspaces;
 pub mod routes_prompt_injection_prevention;
 pub mod routes_public_mcp;
 pub mod routes_queued_comments;
@@ -385,6 +386,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_recent_tasks::routes())
         .merge(routes_resource_memberships::routes())
         .merge(routes_privacy::routes())
+        .merge(routes_project_workspaces::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
         .merge(routes_plugin_registry::routes())
@@ -1191,6 +1193,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/projects/{id}/access-members/{memberId}",
         &["delete"],
         "Remove a member of a private project",
+    ),
+    (
+        "/api/projects/{id}/workspaces",
+        &["get", "post"],
+        "List and add workspaces of a project",
+    ),
+    (
+        "/api/projects/{id}/workspaces/{workspaceId}",
+        &["patch", "delete"],
+        "Change or remove a workspace of a project",
     ),
     (
         "/api/issues/{id}/privacy-constraints",

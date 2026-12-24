@@ -4216,3 +4216,223 @@ async fn making_and_changing_agents_takes_the_right_to() {
     give().await.unwrap();
     assert_eq!(role().await.as_deref(), Some("viewer"));
 }
+
+/// Where a project's work happens, and who says so.
+#[tokio::test]
+async fn a_projects_workspaces_are_managed_by_those_who_may() {
+    let w = World::new().await;
+    w.plain_member().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let list = format!("/api/projects/{}/workspaces", site.unwrap().id);
+    let (forbidden, invalid) = (StatusCode::FORBIDDEN, StatusCode::UNPROCESSABLE_ENTITY);
+    let repo = json!({ "repoUrl": "https://host.test/team/app.git", "repoRef": "main" });
+    let here = json!({ "cwd": "/srv/site" });
+    let with = |more: Value| {
+        let mut body = repo.clone();
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        body
+    };
+    for (key, body, answer) in [
+        (VIEWER, repo.clone(), forbidden),
+        (PLAIN, repo.clone(), forbidden),
+        (AGENT, repo.clone(), forbidden),
+        // A folder of the machine is for administrators.
+        (STRANGER, here.clone(), forbidden),
+        (STRANGER, json!({}), invalid),
+        (STRANGER, json!({ "name": "Nothing" }), invalid),
+        (STRANGER, json!({ "sourceType": "remote_managed" }), invalid),
+        (STRANGER, with(json!({ "sourceType": "other" })), invalid),
+        (STRANGER, with(json!({ "visibility": "other" })), invalid),
+        (STRANGER, json!({ "repoUrl": "team/app" }), invalid),
+        (STRANGER, json!({ "repoUrl": "file:///etc" }), invalid),
+        (
+            STRANGER,
+            json!({ "repoUrl": "https://me:word@host.test/a" }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            json!({ "repoUrl": "https://word@host.test/a" }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            with(json!({ "metadata": { "apiToken": "words" } })),
+            invalid,
+        ),
+        (
+            STRANGER,
+            with(json!({ "metadata": { "a": "x".repeat(70_000) } })),
+            invalid,
+        ),
+        (
+            STRANGER,
+            with(json!({ "runtimeConfig": { "other": 1 } })),
+            invalid,
+        ),
+        (
+            STRANGER,
+            with(json!({ "runtimeConfig": { "desiredState": "off" } })),
+            invalid,
+        ),
+        (ADMIN, json!({ "cwd": "srv/site" }), invalid),
+        (ADMIN, json!({ "cwd": "/srv/../etc" }), invalid),
+    ] {
+        let (status, told) = w.send("POST", &list, key, Some(body.clone())).await;
+        assert_eq!(status, answer, "{key} {body} {told}");
+    }
+    let get = async |key: &str| w.send("GET", &list, key, None).await;
+    assert_eq!(get(VIEWER).await, (StatusCode::OK, json!([])));
+
+    // The first is the primary one.
+    let (status, first) = w.send("POST", &list, STRANGER, Some(repo.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    assert_eq!(first["name"], "app");
+    assert_eq!(first["sourceType"], "git_repo");
+    assert_eq!(first["defaultRef"], "main");
+    assert_eq!(first["isPrimary"], true);
+    assert_eq!(first["runtimeServices"], json!([]));
+    let (status, second) = w.send("POST", &list, ADMIN, Some(here)).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    assert_eq!(second["name"], "site");
+    assert_eq!(second["isPrimary"], false);
+    let path = |row: &Value| format!("{list}/{}", row["id"].as_str().unwrap());
+    let (one, two) = (path(&first), path(&second));
+    let patch =
+        async |path: &str, key: &str, body: Value| w.send("PATCH", path, key, Some(body)).await;
+    let primary = async || -> Vec<Value> {
+        let (_, rows) = get(STRANGER).await;
+        let rows = rows.as_array().unwrap().iter();
+        rows.filter(|row| row["isPrimary"] == true)
+            .map(|row| row["id"].clone())
+            .collect()
+    };
+    let (status, _) = patch(&two, STRANGER, json!({ "isPrimary": true })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(primary().await, [second["id"].clone()]);
+    let (_, body) = patch(&two, STRANGER, json!({ "isPrimary": false })).await;
+    assert_eq!(body["isPrimary"], false);
+    assert_eq!(primary().await, [first["id"].clone()]);
+
+    // Sent back as it is, the folder is no choice; another one is.
+    let (status, body) = patch(&two, STRANGER, json!({ "cwd": "/srv/site", "name": "S" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "S");
+    for cwd in ["/srv", "/srv/site/below"] {
+        let (status, body) = patch(&two, STRANGER, json!({ "cwd": cwd })).await;
+        assert_eq!(status, forbidden, "{body}");
+    }
+    let (status, body) = patch(&two, STRANGER, json!({ "cwd": null })).await;
+    assert_eq!(status, invalid, "nothing would be left: {body}");
+
+    // An agent that may assign work changes the repository, no command.
+    w.exec(
+        "INSERT INTO principal_permission_grants (id, company_id, principal_type, principal_id, \
+         permission_key, created_at, updated_at) VALUES ('g', ?1, 'agent', ?2, 'tasks:assign', \
+         ?3, ?3)",
+        &[&w.company.to_string(), &w.agent.to_string(), STAMP],
+    )
+    .await;
+    let (status, body) = patch(&one, AGENT, json!({ "repoRef": "next" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["repoRef"], "next");
+    let run = json!({ "workspaceRuntime": { "jobs": [{ "command": "id" }] } });
+    for body in [
+        json!({ "setupCommand": "id" }),
+        json!({ "cleanupCommand": null }),
+        json!({ "runtimeConfig": run }),
+        json!({ "cwd": "/srv" }),
+    ] {
+        let (status, told) = patch(&one, AGENT, body.clone()).await;
+        assert_eq!(status, forbidden, "{body} {told}");
+    }
+    let hidden = json!({ "metadata": { "note": "x", "runtimeConfig": run } });
+    let (status, body) = patch(&one, AGENT, hidden).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["runtimeConfig"], Value::Null);
+    assert_eq!(body["metadata"], json!({ "note": "x" }));
+    let (status, body) = patch(&one, STRANGER, json!({ "runtimeConfig": run })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["runtimeConfig"]["workspaceRuntime"],
+        run["workspaceRuntime"]
+    );
+
+    // Taken off, another one becomes the primary.
+    for key in [VIEWER, PLAIN] {
+        let (status, body) = w.send("DELETE", &one, key, None).await;
+        assert_eq!(status, forbidden, "{body}");
+    }
+    let (status, gone) = w.send("DELETE", &one, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["id"], first["id"]);
+    assert_eq!(primary().await, [second["id"].clone()]);
+    let (status, _) = w.send("DELETE", &one, STRANGER, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let filed: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT action FROM activity_log WHERE action LIKE 'project.workspace%' \
+         ORDER BY action",
+    )
+    .fetch_all(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        filed,
+        [
+            "project.workspace_created",
+            "project.workspace_deleted",
+            "project.workspace_updated"
+        ]
+    );
+}
+
+/// Of a private project nobody outside learns or changes anything.
+#[tokio::test]
+async fn a_private_projects_workspaces_are_not_told() {
+    let w = World::new().await;
+    let vault = w.private_project().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let open = format!("/api/projects/{}/workspaces", site.unwrap().id);
+    let list = format!("/api/projects/{vault}/workspaces");
+    let repo = json!({ "repoUrl": "https://host.test/team/app" });
+    let place = paperclip_db::project_workspaces::WorkspacePlace {
+        company_id: w.company,
+        project_id: vault,
+        may_name_folder: true,
+    };
+    let new = paperclip_db::project_workspaces::WorkspaceChange {
+        cwd: Some(Some("/srv/vault".to_owned())),
+        ..Default::default()
+    };
+    let made = w.store.create_project_workspace(place, &new).await.unwrap();
+    let id = made["id"].as_str().unwrap();
+    let missing = format!("/api/projects/{}/workspaces", Uuid::now_v7());
+    for key in [STRANGER, AGENT] {
+        for (method, below) in [
+            ("GET", String::new()),
+            ("POST", String::new()),
+            ("PATCH", format!("/{id}")),
+            ("DELETE", format!("/{id}")),
+        ] {
+            let body = (method != "GET").then(|| repo.clone());
+            let told = w
+                .send(method, &format!("{list}{below}"), key, body.clone())
+                .await;
+            assert_eq!(told.0, StatusCode::NOT_FOUND, "{key} {method} {told:?}");
+            let never = w
+                .send(method, &format!("{missing}{below}"), key, body)
+                .await;
+            assert_eq!(told, never, "{key} {method}");
+        }
+    }
+    // Nor through another project, nor by naming its folder.
+    let (status, _) = w
+        .send("DELETE", &format!("{open}/{id}"), STRANGER, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let folder = json!({ "cwd": "/srv/vault" });
+    let (status, _) = w.send("POST", &open, STRANGER, Some(folder)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

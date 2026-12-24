@@ -1,6 +1,6 @@
 # P12 Project workspaces
 
-Status: written 2026-12-24, not started. Dev mode as the project. A
+Status: written 2026-12-24, S1 in review. Dev mode as the project. A
 workspace names folders on the host and commands to run there, so every
 slice is on the security floor (deep review per slice).
 Owner: the coordinating Claude session, on `lane/p12-project-workspaces`.
@@ -68,6 +68,11 @@ S1, S2, then the plan for W2-40, then S3 with it. S1 needs nothing else.
 - W5 Metadata is limited to 64 KiB, and values that look like secrets are
   refused, as everyone who opens the project sees them.
 - W6 Deleting one leaves its folder on the disk alone, as in TS.
+- W7 A repository that is taken off a workspace no longer brings its skills
+  up to date, as in TS. One that is added is not looked through for skills
+  by itself; people adopt it on the skills page, as until now. TS queues it.
+- W8 The run configuration is changed through `runtimeConfig` only. What
+  `metadata` says of it is ignored; TS takes it from both.
 
 ## Evidence
 
