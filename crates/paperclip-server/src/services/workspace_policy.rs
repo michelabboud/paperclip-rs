@@ -609,6 +609,7 @@ mod tests {
             preference: Some("operator_branch".to_owned()),
             settings: Some(settings),
             refs_unconfirmed: true,
+            ..TaskWorkspace::default()
         };
         let parent = of(json!({ "mode": "operator_branch",
             "workspaceStrategy": { "type": "git_worktree", "baseRef": "main" } }));
