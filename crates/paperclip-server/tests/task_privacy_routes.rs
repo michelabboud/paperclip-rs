@@ -7601,6 +7601,320 @@ async fn a_run_gets_the_services_of_its_project() {
     }
 }
 
+/// Somebody chooses where a task is worked on: who may, when it takes effect,
+/// and what becomes of it when the right to it is gone.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_task_is_worked_on_where_somebody_chose() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    use paperclip_domain::HeartbeatRunStatus;
+    use paperclip_server::services::heartbeat;
+    use tokio_util::sync::CancellationToken;
+
+    let w = World::new().await;
+    w.plain_member().await;
+    let home = work_folder().canonicalize().unwrap();
+    // A project with one workspace, which is a repository.
+    let project = async |name: &str| {
+        let made = w.store.create_project(w.company, None, name, None).await;
+        let id = made.unwrap().id;
+        let folder = work_folder().canonicalize().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["commit", "-q", "--allow-empty", "-m", "one"],
+        ] {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.test"])
+                .args(args)
+                .current_dir(&folder)
+                .status();
+            assert!(done.unwrap().success());
+        }
+        let place = WorkspacePlace {
+            company_id: w.company,
+            project_id: id,
+            may_name_folder: true,
+        };
+        let new = WorkspaceChange {
+            cwd: Some(Some(folder.to_string_lossy().into_owned())),
+            ..WorkspaceChange::default()
+        };
+        let made = w.store.create_project_workspace(place, &new).await.unwrap();
+        let workspace: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+        (id, workspace, folder)
+    };
+    let (site, _, own) = project("Site").await;
+    let (other, source, elsewhere) = project("Other").await;
+    let (vault, hidden, secret) = project("Hidden").await;
+    let close = "UPDATE projects SET visibility = 'private' WHERE id = ?";
+    let open = "UPDATE projects SET visibility = 'open' WHERE id = ?";
+    w.run(close, vault).await;
+
+    let marker = home.join("found");
+    let config = json!({
+        "command": "sh", "args": ["-c", "pwd -P > \"$0\"", marker.to_string_lossy()],
+        "cwd": home.to_string_lossy(),
+    });
+    let set = "UPDATE agents SET adapter_config = ? WHERE id = ?";
+    w.exec(set, &[&config.to_string(), &w.agent.to_string()])
+        .await;
+    let registry = paperclip_adapters::Registry::new();
+    let task = w.task("Build it", Some(site)).await;
+    let assigned = "UPDATE issues SET assignee_agent_id = ? WHERE id = ?";
+    w.exec(assigned, &[&w.agent.to_string(), &task.to_string()])
+        .await;
+    // The folder a run of the task works in.
+    let work = async || -> Result<std::path::PathBuf, String> {
+        let _ = std::fs::remove_file(&marker);
+        let payload = json!({ "issueId": task });
+        let woken = w.store.enqueue_wakeup(
+            w.company,
+            w.agent,
+            Some(task),
+            "on_demand",
+            None,
+            &payload,
+            None,
+            None,
+            None,
+        );
+        woken.await.unwrap();
+        let never = CancellationToken::new();
+        let done = heartbeat::run_once_with_shutdown(
+            &w.store,
+            &registry,
+            w.agent,
+            None,
+            None,
+            Some(&*home),
+            &never,
+        );
+        let run = done.await.unwrap().unwrap().run;
+        if run.status == HeartbeatRunStatus::Failed {
+            assert!(!marker.exists());
+            return Err(run.error.unwrap_or_default());
+        }
+        let found = std::fs::read_to_string(&marker).unwrap();
+        Ok(found.trim_end().into())
+    };
+    let path = format!("/api/issues/{task}/workspace");
+    let look = async || {
+        let (status, told) = w.send("GET", &path, STRANGER, None).await;
+        assert_eq!(status, StatusCode::OK, "{told}");
+        told
+    };
+    let ask = |selection: &Value, revision: i64, name: &str| json!({ "selection": selection, "expectedBindingRevision": revision, "requestKey": name });
+    let of = |workspace: Uuid, mode: &str| json!({ "kind": "configured_source", "projectWorkspaceId": workspace, "mode": mode });
+    // By the revision as it is, with a key of its own.
+    let choose = async |key: &str, selection: Value| {
+        let revision = look().await["bindingRevision"].as_i64().unwrap();
+        let body = ask(&selection, revision, &Uuid::now_v7().to_string());
+        w.send("PUT", &path, key, Some(body)).await
+    };
+    let (ok, forbidden, missing) = (StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND);
+    let (conflict, wrong) = (StatusCode::CONFLICT, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let told = look().await;
+    assert_eq!(told["bindingRevision"], 0, "{told}");
+    assert_eq!(told["selection"], Value::Null, "{told}");
+    assert_eq!(work().await.unwrap(), own);
+
+    let there = of(source, "shared");
+    let apart = of(source, "managed_isolated");
+    let existing = json!({ "kind": "existing", "workspaceId": source });
+    let directory = json!({ "kind": "task_directory" });
+    for (key, selection, expected) in [
+        (VIEWER, &there, forbidden),
+        // An agent without a run of this task.
+        (AGENT, &there, forbidden),
+        (STRANGER, &existing, wrong),
+        // The installation does not make any yet.
+        (STRANGER, &apart, wrong),
+        // One that is hidden is like one that is not there.
+        (STRANGER, &of(hidden, "shared"), missing),
+        (STRANGER, &of(Uuid::now_v7(), "shared"), missing),
+        (STRANGER, &json!({ "kind": "elsewhere" }), wrong),
+    ] {
+        let (status, told) = choose(key, selection.clone()).await;
+        assert_eq!(status, expected, "{key} {selection} {told}");
+    }
+    assert_eq!(look().await["bindingRevision"], 0);
+
+    // It waits for the next run, and the same request is not another one.
+    let first = ask(&there, 0, "first");
+    for _ in 0..2 {
+        let (status, told) = w.send("PUT", &path, STRANGER, Some(first.clone())).await;
+        assert_eq!(status, ok, "{told}");
+        let expected = json!({ "kind": "scheduled", "applies": "next_normal_admission",
+            "bindingRevision": 1 });
+        assert_eq!(told, expected);
+    }
+    for body in [
+        ask(&directory, 0, "first"),
+        ask(&there, 1, "first"),
+        ask(&there, 0, "second"),
+    ] {
+        let (status, told) = w.send("PUT", &path, STRANGER, Some(body)).await;
+        assert_eq!(status, conflict, "{told}");
+    }
+    let told = look().await;
+    assert_eq!(told["selection"], Value::Null, "{told}");
+    assert_eq!(told["pendingSelection"]["intent"]["selection"], there);
+    // Not while another run of the task works.
+    let run = w.run_on(task).await;
+    w.run(
+        "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?",
+        run,
+    )
+    .await;
+    let saved = w.store.task_workspace(task).await.unwrap();
+    let late = w
+        .store
+        .take_over_selection(w.company, task, Uuid::now_v7(), &saved);
+    assert!(late.await.is_err());
+    w.run(
+        "UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?",
+        run,
+    )
+    .await;
+
+    // The right to it is asked when a run takes it over, and by each run.
+    w.run(close, other).await;
+    let said = work().await.unwrap_err();
+    assert!(said.contains("Choose another one"), "{said}");
+    assert!(!look().await["pendingSelection"].is_null());
+    w.run(open, other).await;
+    assert_eq!(work().await.unwrap(), elsewhere);
+    let told = look().await;
+    assert_eq!(told["selection"]["selection"], there, "{told}");
+    assert_eq!(told["pendingSelection"], Value::Null, "{told}");
+    assert_eq!(told["bindingRevision"], 2, "{told}");
+    let (_, told) = w.send("PUT", &path, STRANGER, Some(first)).await;
+    assert_eq!(told, json!({ "kind": "applied", "bindingRevision": 2 }));
+    w.run(close, other).await;
+    assert!(work().await.is_err());
+    w.run(open, other).await;
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    let trust = "UPDATE agents SET permissions = ? WHERE id = ?";
+    let agent = w.agent.to_string();
+    w.exec(trust, &[&low.to_string(), &agent]).await;
+    assert!(work().await.is_err());
+    w.exec(trust, &["{}", &agent]).await;
+    assert_eq!(work().await.unwrap(), elsewhere);
+
+    // One that is placed under it does not work there.
+    let tasks = format!("/api/companies/{}/issues", w.company);
+    let new = json!({ "title": "Part", "projectId": site, "parentId": task });
+    let (status, part) = w.send("POST", &tasks, STRANGER, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{part}");
+    assert_eq!(part["projectWorkspaceId"], Value::Null, "{part}");
+
+    // In a working copy of its own there, which is the one it is tied to.
+    let settings = "/api/instance/settings/experimental";
+    let on = json!({ "enableIsolatedWorkspaces": true });
+    let (status, told) = w.send("PATCH", settings, ADMIN, Some(on)).await;
+    assert_eq!(status, ok, "{told}");
+    let (status, told) = choose(STRANGER, apart.clone()).await;
+    assert_eq!(status, ok, "{told}");
+    let tree = work().await.unwrap();
+    assert!(
+        tree != elsewhere && tree.starts_with(&elsewhere),
+        "{tree:?}"
+    );
+    let told = look().await;
+    assert_eq!(told["workspace"]["projectId"], other.to_string(), "{told}");
+    // It waits, takes over, and is tied to it.
+    assert_eq!(told["bindingRevision"], 5, "{told}");
+    assert_eq!(work().await.unwrap(), tree);
+    assert_eq!(look().await["bindingRevision"], 5);
+    // Not in the shared folder when that is turned off.
+    let off = json!({ "enableIsolatedWorkspaces": false });
+    let (status, _) = w.send("PATCH", settings, ADMIN, Some(off)).await;
+    assert_eq!(status, ok);
+    let said = work().await.unwrap_err();
+    assert!(said.contains("does not make any"), "{said}");
+
+    // What somebody says in the settings of the task takes its place, and
+    // the task is back in its project.
+    let mode = json!({ "executionWorkspaceSettings": { "mode": "shared_workspace" } });
+    let issue = format!("/api/issues/{task}");
+    let (status, told) = w.send("PATCH", &issue, STRANGER, Some(mode)).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(told["workspaceSelection"], Value::Null, "{told}");
+    assert_eq!(told["projectWorkspaceId"], Value::Null, "{told}");
+    assert_eq!(work().await.unwrap(), own);
+
+    // Where commands of the project run, somebody chooses who may name them.
+    let policy = json!({ "enabled": true, "defaultMode": "shared_workspace",
+        "workspaceStrategy": { "type": "git_worktree", "provisionCommand": "true" } });
+    let set = w
+        .store
+        .set_project_execution_policy(w.company, other, &policy);
+    set.await.unwrap();
+    let (status, told) = choose(PLAIN, there.clone()).await;
+    assert_eq!(status, forbidden, "{told}");
+    // An agent chooses for the task its run works on.
+    let run = w.run_on(task).await;
+    let (router, token) = w.run_token(run).await;
+    let by_run = World {
+        router,
+        store: w.store.clone(),
+        ..w
+    };
+    let part = format!("/api/issues/{}/workspace", part["id"].as_str().unwrap());
+    let revision = look().await["bindingRevision"].as_i64().unwrap();
+    for (path, selection, expected) in [
+        (&part, &directory, forbidden),
+        (&path, &there, forbidden),
+        (&path, &directory, ok),
+    ] {
+        let revision = if path == &part { 0 } else { revision };
+        let body = Some(ask(selection, revision, "by run"));
+        let (status, told) = by_run.send("PUT", path, &token, body).await;
+        assert_eq!(status, expected, "{path} {selection} {told}");
+    }
+    w.exec(trust, &[&low.to_string(), &agent]).await;
+    let body = Some(ask(&directory, revision + 1, "low"));
+    let (status, _) = by_run.send("PUT", &path, &token, body).await;
+    assert_eq!(status, forbidden);
+    w.exec(trust, &["{}", &agent]).await;
+    w.run(
+        "UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?",
+        run,
+    )
+    .await;
+    // A folder of its own, also when one is set for the agent.
+    let folder = home.join("run-folders/tasks").join(task.to_string());
+    assert_eq!(work().await.unwrap(), folder);
+
+    // One that is gone is not replaced by another one.
+    let none = json!({});
+    let set = w
+        .store
+        .set_project_execution_policy(w.company, other, &none);
+    set.await.unwrap();
+    let (status, told) = choose(STRANGER, there).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(work().await.unwrap(), elsewhere);
+    w.run("DELETE FROM project_workspaces WHERE id = ?", source)
+        .await;
+    let said = work().await.unwrap_err();
+    assert!(said.contains("not there any more"), "{said}");
+
+    // Who sees the task and not its project is not told what was chosen.
+    let grant = "INSERT INTO issue_access_grants (id, issue_id, subject_type, subject_id, \
+         source, created_at) SELECT 'grant', ?, 'user', id, 'explicit', created_at \
+         FROM \"user\" WHERE name = ?";
+    w.exec(grant, &[&task.to_string(), STRANGER]).await;
+    w.run(close, site).await;
+    assert_eq!(look().await["selection"], Value::Null);
+    let (_, told) = w.send("GET", &issue, STRANGER, None).await;
+    assert_eq!(told["workspaceSelection"], Value::Null, "{told}");
+    for folder in [own, elsewhere, secret, home] {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
 /// Closing the working copy of a task: who may, when, and what becomes of
 /// what is in it.
 #[cfg(unix)]

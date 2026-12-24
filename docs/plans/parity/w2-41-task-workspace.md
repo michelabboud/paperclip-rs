@@ -58,6 +58,22 @@ repositories, which are put below that folder before a run begins.
 - T-7 Only `https` addresses without a login are fetched, by the runner of
   W2-40 without hooks, helpers or keys. TS also asks connected accounts (T4).
 
+- T-8 The choice replaces the workspace settings of the task, and settings
+  given to the task later replace the choice, as in TS. A task whose source
+  is of another project is then back in its own.
+- T-9 A task placed under another one does not take over a source of another
+  project. TS passes the choice on; here somebody chooses it for each task,
+  so that the right to it is asked for each.
+- T-10 Whoever chooses a source whose project names commands needs the right
+  to name commands (P7), and agents never have it. A working copy that the
+  installation does not make is refused, not replaced by the shared folder.
+- T-11 The revision counts choices, their taking over, a change of the
+  worktree, and settings given to the task. It is shown with the task. Who
+  may not read the project of the task is not told of a choice.
+- T-12 A run of an agent whose work is not trusted works in a source of its
+  own project only, and nobody's run works in one whose project asks for
+  such work.
+
 ## Evidence
 
 Tests for every route with each refusal, and an attack test per line of the

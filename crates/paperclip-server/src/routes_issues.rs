@@ -259,7 +259,7 @@ pub(crate) async fn load_issue_by_ref(
 }
 
 /// Agent-actor gate for PATCH / title: only the current agent assignee.
-fn require_assignee_actor(actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
+pub(crate) fn require_assignee_actor(actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
     if let Actor::Agent { agent_id, .. } = actor
         && issue.assignee_agent_id != Some(*agent_id)
     {

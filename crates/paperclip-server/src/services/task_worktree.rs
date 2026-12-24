@@ -356,13 +356,10 @@ async fn one_worktree_of(
     wanted: &WantedWorktree,
     again: bool,
 ) -> Result<TaskTree, Missed> {
-    let Some(project_id) = issue.project_id else {
-        return Err(RunFolderError::NoFolder.into());
-    };
     let owner = WorktreeOwner {
         company_id: issue.company_id,
         issue_id: issue.id,
-        project_id,
+        project_id: of_project.project_id,
         project_workspace_id: of_project.workspace_id,
     };
     let base = wanted.base.clone().or(of_project.repo_ref.clone());
@@ -609,6 +606,7 @@ mod tests {
         assert_eq!(wanted.commands.provision.as_deref(), Some("make"));
         let mut of_project = TaskFolder {
             workspace_id: Uuid::nil(),
+            project_id: Uuid::nil(),
             cwd: None,
             repo_url: None,
             repo_ref: None,

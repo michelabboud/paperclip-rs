@@ -1109,6 +1109,8 @@ pub async fn redact_issue_references(
                         "projectWorkspaceId",
                         "executionWorkspacePreference",
                         "executionWorkspaceSettings",
+                        "workspaceSelection",
+                        "workspacePendingSelection",
                     ] {
                         if let Some(value) = row.get_mut(name) {
                             *value = Value::Null;

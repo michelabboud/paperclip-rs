@@ -38,6 +38,7 @@ pub(super) fn imported_metadata(sent: Option<&Value>) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskFolder {
     pub workspace_id: Uuid,
+    pub project_id: Uuid,
     pub cwd: Option<String>,
     pub repo_url: Option<String>,
     /// What work there starts from.
@@ -656,21 +657,26 @@ impl Store {
         Ok(Some(changed))
     }
 
-    /// The folders set for the project of a task: the one the task names,
-    /// also when it has none, the primary one, then the oldest.
+    /// The folders set for the project of a task, or for the one whose
+    /// workspace was chosen for it: the one the task names, also when it has
+    /// none, the primary one, then the oldest.
     pub async fn folders_of_task(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
     ) -> StoreResult<Vec<TaskFolder>> {
         let rows = sqlx::query(
-            "SELECT w.id, w.cwd, w.repo_url, COALESCE(w.repo_ref, w.default_ref) AS repo_ref, \
+            "SELECT w.id, w.project_id, w.cwd, w.repo_url, COALESCE(w.repo_ref, w.default_ref) AS repo_ref, \
                w.refs_unconfirmed, p.workspace_refs_unconfirmed, \
                CASE WHEN w.id = COALESCE(i.project_workspace_id, \
                  CASE WHEN json_valid(p.execution_workspace_policy) THEN lower(json_extract( \
                    p.execution_workspace_policy, '$.defaultProjectWorkspaceId')) END) \
                THEN 1 ELSE 0 END AS named FROM project_workspaces w \
-             JOIN issues i ON i.project_id = w.project_id AND i.company_id = w.company_id \
+             JOIN issues i ON i.company_id = w.company_id AND w.project_id = COALESCE(( \
+               SELECT s.project_id FROM project_workspaces s \
+               WHERE s.id = i.project_workspace_id AND s.company_id = i.company_id \
+                 AND s.id = CASE WHEN json_valid(i.workspace_selection) THEN json_extract( \
+                   i.workspace_selection, '$.selection.projectWorkspaceId') END), i.project_id) \
              JOIN projects p ON p.id = w.project_id \
              WHERE i.id = ? AND i.company_id = ? \
              ORDER BY named DESC, w.is_primary DESC, w.created_at, w.id",
@@ -683,6 +689,7 @@ impl Store {
         for row in &rows {
             let found = TaskFolder {
                 workspace_id: super::parse_uuid("id", &text(row, "id")?)?,
+                project_id: super::parse_uuid("project_id", &text(row, "project_id")?)?,
                 cwd: folder(opt_text(row, "cwd")?),
                 repo_url: opt_text(row, "repo_url")?,
                 repo_ref: opt_text(row, "repo_ref")?,

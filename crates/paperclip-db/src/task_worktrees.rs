@@ -191,14 +191,23 @@ async fn bind_on(
     .execute(&mut *conn)
     .await?;
     let bound = sqlx::query(
-        "UPDATE issues SET execution_workspace_id = ?, updated_at = ? \
-         WHERE id = ? AND company_id = ? AND project_id = ?",
+        "UPDATE issues SET execution_workspace_id = ?1, updated_at = ?2, \
+           workspace_pending_selection = CASE WHEN COALESCE(execution_workspace_id, '') = ?1 \
+             THEN workspace_pending_selection \
+             ELSE json_set(workspace_pending_selection, '$.expectedBindingRevision', \
+               workspace_binding_revision + 1) END, \
+           workspace_binding_revision = workspace_binding_revision \
+             + CASE WHEN COALESCE(execution_workspace_id, '') = ?1 THEN 0 ELSE 1 END \
+         WHERE id = ?3 AND company_id = ?4 AND (project_id = ?5 OR ( \
+           project_workspace_id = ?6 AND CASE WHEN json_valid(workspace_selection) \
+             THEN json_extract(workspace_selection, '$.selection.projectWorkspaceId') END = ?6))",
     )
     .bind(id.to_string())
     .bind(&stamp)
     .bind(owner.issue_id.to_string())
     .bind(owner.company_id.to_string())
     .bind(owner.project_id.to_string())
+    .bind(owner.project_workspace_id.to_string())
     .execute(&mut *conn)
     .await?;
     if bound.rows_affected() == 0 {

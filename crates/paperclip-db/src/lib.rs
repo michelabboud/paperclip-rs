@@ -32,6 +32,7 @@ pub mod secret_removal;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
+pub mod workspace_choice;
 mod workspace_leases;
 pub mod workspace_operations;
 pub mod workspace_services;
@@ -579,6 +580,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0125_services_of_runs",
         include_str!("../migrations/0125_services_of_runs.sql"),
+    ),
+    (
+        "0126_task_workspace_selection",
+        include_str!("../migrations/0126_task_workspace_selection.sql"),
     ),
 ];
 

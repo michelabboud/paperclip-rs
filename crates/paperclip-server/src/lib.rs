@@ -95,6 +95,7 @@ pub mod routes_skill_test_fixtures;
 pub mod routes_skill_test_reads;
 pub mod routes_skill_test_runs;
 pub mod routes_skills;
+pub mod routes_task_workspace;
 pub mod routes_tool_access_handoff;
 pub mod routes_tool_applications;
 pub mod routes_tool_applications_list;
@@ -405,6 +406,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_execution_workspace_close::routes())
         .merge(routes_workspace_operations::routes())
         .merge(routes_workspace_commands::routes())
+        .merge(routes_task_workspace::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
         .merge(routes_plugin_registry::routes())
@@ -2058,6 +2060,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/execution-workspaces/{id}",
         &["get"],
         "Get an execution workspace with runtime services",
+    ),
+    (
+        "/api/issues/{id}/workspace",
+        &["get", "put"],
+        "Read and choose the workspace a task is worked on in",
     ),
     (
         "/api/execution-workspaces/{id}/workspace-operations",

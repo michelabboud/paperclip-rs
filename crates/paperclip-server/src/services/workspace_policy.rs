@@ -313,7 +313,7 @@ pub fn refuse_later(fields: [(&str, &Option<Value>); 3]) -> Result<(), ApiError>
 
 /// A task says where its next run works, so an agent whose work is not
 /// trusted does not say it, nor does who may not see the project.
-async fn check_place(
+pub(crate) async fn check_place(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -414,7 +414,9 @@ pub async fn task_workspace_change(
             id.ok_or_else(wrong)
         });
         let workspace = workspace.transpose()?;
-        if let Some(id) = workspace {
+        // The one it has can be of another project, by a choice.
+        let same = saved.elsewhere && workspace == saved.project_workspace_id;
+        if let Some(id) = workspace.filter(|_| !same) {
             let found = match project_id {
                 Some(project) => {
                     let store = &state.store;
@@ -428,7 +430,7 @@ pub async fn task_workspace_change(
                 ));
             }
         }
-        change.project_workspace_id = Some(workspace);
+        change.project_workspace_id = (!same).then_some(workspace);
     }
     if let Some(preference) = sent.preference {
         let value = json!(preference);
@@ -516,6 +518,9 @@ pub fn show_on(task: &mut Value, workspace: &TaskWorkspace) {
     task["projectWorkspaceId"] = json!(workspace.project_workspace_id);
     task["executionWorkspacePreference"] = json!(workspace.preference);
     task["executionWorkspaceSettings"] = shown(workspace.settings.as_ref());
+    task["workspaceBindingRevision"] = json!(workspace.revision);
+    task["workspaceSelection"] = json!(workspace.selection);
+    task["workspacePendingSelection"] = json!(workspace.pending);
 }
 
 #[cfg(test)]

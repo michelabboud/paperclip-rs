@@ -15,6 +15,16 @@ pub struct TaskWorkspace {
     /// Somebody without the right to name commands said what branch it is,
     /// and nobody with that right agreed since.
     pub refs_unconfirmed: bool,
+    /// Its workspace is one of another project than it is in.
+    pub elsewhere: bool,
+    /// What it is tied to on this host.
+    pub bound: Option<Uuid>,
+    /// Counts each change of these.
+    pub revision: i64,
+    /// What somebody chose, as it is told.
+    pub selection: Option<Value>,
+    /// What the next run takes over.
+    pub pending: Option<Value>,
 }
 
 /// What the settings of a task say about its branch.
@@ -126,7 +136,8 @@ pub(super) async fn save_on(
 /// `buildIndependentTaskWorkspaceSettings`). A branch somebody named is the
 /// other task's own.
 pub fn inherited(parent: &TaskWorkspace) -> TaskWorkspace {
-    if parent.project_workspace_id.is_none() {
+    // Nor does a choice of another project's workspace go along.
+    if parent.project_workspace_id.is_none() || parent.elsewhere {
         return TaskWorkspace::default();
     }
     let mut settings = parent.settings.clone().unwrap_or_default();
@@ -145,6 +156,7 @@ pub fn inherited(parent: &TaskWorkspace) -> TaskWorkspace {
         preference: None,
         refs_unconfirmed: parent.refs_unconfirmed && named,
         settings,
+        ..TaskWorkspace::default()
     }
 }
 
@@ -175,10 +187,17 @@ impl TaskWorkspaceChange {
     }
 }
 
-async fn read_on(conn: &mut AnyConnection, issue_id: Uuid) -> StoreResult<TaskWorkspace> {
+pub(super) async fn read_on(
+    conn: &mut AnyConnection,
+    issue_id: Uuid,
+) -> StoreResult<TaskWorkspace> {
     let row = sqlx::query(
         "SELECT project_workspace_id, execution_workspace_preference, \
-         execution_workspace_settings, workspace_refs_unconfirmed FROM issues WHERE id = ?",
+         execution_workspace_settings, workspace_refs_unconfirmed, execution_workspace_id, \
+         workspace_binding_revision, workspace_selection, workspace_pending_selection, \
+         (SELECT COUNT(*) FROM project_workspaces w WHERE w.id = issues.project_workspace_id \
+           AND w.project_id IS NOT issues.project_id) AS elsewhere \
+         FROM issues WHERE id = ?",
     )
     .bind(issue_id.to_string())
     .fetch_optional(&mut *conn)
@@ -186,11 +205,18 @@ async fn read_on(conn: &mut AnyConnection, issue_id: Uuid) -> StoreResult<TaskWo
     .ok_or_else(|| StoreError::NotFound(format!("issue {issue_id}")))?;
     let workspace = opt_text(&row, "project_workspace_id")?;
     let workspace = workspace.map(|id| super::parse_uuid("project_workspace_id", &id));
+    let bound = opt_text(&row, "execution_workspace_id")?;
+    let bound = bound.map(|id| super::parse_uuid("execution_workspace_id", &id));
     Ok(TaskWorkspace {
         project_workspace_id: workspace.transpose()?,
         preference: opt_text(&row, "execution_workspace_preference")?,
         settings: opt_json(&row, "execution_workspace_settings")?,
         refs_unconfirmed: row.try_get::<i64, _>("workspace_refs_unconfirmed")? != 0,
+        elsewhere: row.try_get::<i64, _>("elsewhere")? != 0,
+        bound: bound.transpose()?,
+        revision: row.try_get("workspace_binding_revision")?,
+        selection: opt_json(&row, "workspace_selection")?,
+        pending: opt_json(&row, "workspace_pending_selection")?,
     })
 }
 
@@ -224,7 +250,7 @@ pub(super) async fn taken_over_on(
     })
 }
 
-fn changed_meanwhile() -> StoreError {
+pub(super) fn changed_meanwhile() -> StoreError {
     StoreError::Conflict(
         "Somebody else changed this meanwhile. Read it again, then change it.".to_owned(),
     )
@@ -271,7 +297,8 @@ impl Store {
         read_on(&mut conn, issue_id).await
     }
 
-    /// In place of what was looked at.
+    /// In place of what was looked at. It takes the place of what somebody
+    /// chose, also of what still waits.
     pub async fn change_task_workspace(
         &self,
         company_id: Uuid,
@@ -283,7 +310,21 @@ impl Store {
         if read_on(&mut tx, issue_id).await? != *saved {
             return Err(changed_meanwhile());
         }
-        save_on(&mut tx, company_id, issue_id, change).await?;
+        let mut change = change.clone();
+        if !change.changed(saved).is_empty() {
+            if saved.elsewhere && change.project_workspace_id.is_none() {
+                // Without the choice the task works in its own project.
+                change.project_workspace_id = Some(None);
+            }
+            sqlx::query(
+                "UPDATE issues SET workspace_binding_revision = workspace_binding_revision + 1, \
+                 workspace_selection = NULL, workspace_pending_selection = NULL WHERE id = ?",
+            )
+            .bind(issue_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        save_on(&mut tx, company_id, issue_id, &change).await?;
         Ok(tx.commit().await?)
     }
 

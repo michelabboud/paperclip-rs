@@ -1,0 +1,174 @@
+//! Whether the workspace chosen for a task may be used, when it is chosen and
+//! by each run that works there (W2-41 T1; TS `validateSelection` in
+//! `services/execution-workspaces.ts` and
+//! `services/task-workspace-access.ts`).
+
+use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::task_workspace::TaskWorkspace;
+use paperclip_db::workspace_choice::{Selection, SourceMode};
+use paperclip_db::{Store, StoreError};
+use paperclip_domain::{Agent, HeartbeatRun, Issue};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::Actor;
+use crate::error::ApiError;
+use crate::routes_access::assert_company_permission;
+use crate::services::authorization::{agent_person, require_read_scope};
+use crate::services::run_folder::RunFolderError;
+use crate::services::trust_preset::{
+    ActorSourceTrustState, IssueTrustContext, SourceTrustActor, agent_has_standard_trust,
+    resolve_actor_source_trust_state,
+};
+use crate::services::workspace_policy::{check_place, has_commands};
+
+/// Not which of them it is, nor what it was.
+const GONE: &str = "The workspace chosen for this task is not there any more, or this agent may \
+     not work in it. Choose another one for the task.";
+pub(super) const NOT_APART: &str = "This task is to be worked on in a working copy of its own, \
+     and this installation or the project of that workspace does not make any. Choose another \
+     workspace for the task.";
+const NOT_YET: &str = "Working in the workspace of another task is not supported yet";
+
+/// Whether somebody may have the task worked on there.
+pub async fn check_choice(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    saved: &TaskWorkspace,
+    selection: &Selection,
+) -> Result<(), ApiError> {
+    let (store, company_id) = (&state.store, issue.company_id);
+    check_place(state, actor, company_id, issue.project_id).await?;
+    let mut steers = saved.settings.as_ref().is_some_and(has_commands);
+    match selection {
+        Selection::TaskDirectory {} => {}
+        Selection::Existing { .. } => return Err(ApiError::validation(NOT_YET)),
+        Selection::ConfiguredSource {
+            project_workspace_id,
+            mode,
+        } => {
+            let missing = || ApiError::not_found("Workspace source is unavailable or inaccessible");
+            let source = store.workspace_source(company_id, *project_workspace_id);
+            let source = source.await?.ok_or_else(missing)?;
+            let scope = require_read_scope(actor)?;
+            let project = source.project_id;
+            if !store.project_readable(company_id, &scope, project).await? {
+                return Err(missing());
+            }
+            if !source.has_folder {
+                return Err(ApiError::validation(
+                    "This workspace has no folder on this host",
+                ));
+            }
+            if *mode == SourceMode::ManagedIsolated {
+                let settings = store.get_instance_settings().await?;
+                if settings["experimental"]["enableIsolatedWorkspaces"] != true {
+                    return Err(ApiError::validation(
+                        "This installation does not make working copies for tasks",
+                    ));
+                }
+            }
+            // The commands of that project would run on what is there.
+            if saved.project_workspace_id != Some(*project_workspace_id) {
+                let policy = store.get_project_execution_policy(project).await?;
+                steers = steers || policy.as_ref().is_some_and(has_commands);
+            }
+        }
+    }
+    if steers {
+        if matches!(actor, Actor::Agent { .. }) {
+            return Err(ApiError::forbidden(
+                "Agent keys cannot choose what host-executed workspace commands run on",
+            ));
+        }
+        assert_company_permission(state, actor, company_id, "agents:configure").await?;
+    }
+    Ok(())
+}
+
+/// Whether this run may work in a workspace of this project. Of its own
+/// project when it may read it; of another one also only with trusted work.
+async fn may_use(
+    store: &Store,
+    agent: &Agent,
+    run: &HeartbeatRun,
+    issue: &Issue,
+    project_id: Uuid,
+) -> Result<bool, StoreError> {
+    let company_id = run.company_id;
+    let person = run.responsible_user_id.as_deref();
+    let scope = ReadScope::Agent {
+        agent_id: agent.id,
+        on_behalf_of: person.and_then(agent_person),
+    };
+    if !store
+        .project_readable(company_id, &scope, project_id)
+        .await?
+    {
+        return Ok(false);
+    }
+    if issue.project_id == Some(project_id) {
+        return Ok(true);
+    }
+    if !agent_has_standard_trust(store, company_id, agent.id, Some(run.id)).await? {
+        return Ok(false);
+    }
+    // Nor does the other project ask for work that is looked at first.
+    let there = IssueTrustContext {
+        issue_id: Uuid::nil(),
+        company_id,
+        project_id: Some(project_id),
+    };
+    let by = SourceTrustActor {
+        agent_id: Some(agent.id),
+        run_id: None,
+    };
+    match resolve_actor_source_trust_state(store, &there, &by).await {
+        Ok(trust) => Ok(trust == ActorSourceTrustState::Standard),
+        Err(deny) if deny.reason == "store_error" => Err(StoreError::InvalidData(
+            "trust preset".to_owned(),
+            deny.detail,
+        )),
+        Err(_) => Ok(false),
+    }
+}
+
+/// What is chosen for the task of a run that begins, after it took over what
+/// waited. The right to it is asked each time, as it can be gone.
+pub async fn choice_for_run(
+    store: &Store,
+    agent: &Agent,
+    run: &HeartbeatRun,
+    issue: &Issue,
+) -> Result<Option<Selection>, RunFolderError> {
+    let refused = |why: &str| RunFolderError::Refused(why.to_owned());
+    let task = store.task_workspace(issue.id).await?;
+    let waiting = task.waiting()?;
+    let waits = waiting.is_some();
+    let Some(selection) = waiting.map_or_else(|| task.chosen(), |found| Ok(Some(found)))? else {
+        return Ok(None);
+    };
+    match &selection {
+        Selection::TaskDirectory {} => {}
+        Selection::Existing { .. } => return Err(refused(NOT_YET)),
+        Selection::ConfiguredSource {
+            project_workspace_id,
+            ..
+        } => {
+            let source = store.workspace_source(run.company_id, *project_workspace_id);
+            let source = source.await?.ok_or_else(|| refused(GONE))?;
+            if !may_use(store, agent, run, issue, source.project_id).await? {
+                return Err(refused(GONE));
+            }
+        }
+    }
+    if waits {
+        let taken = store.take_over_selection(run.company_id, issue.id, run.id, &task);
+        taken.await.map_err(|err| match err {
+            StoreError::Conflict(why) => RunFolderError::Refused(why),
+            err => err.into(),
+        })?;
+    }
+    Ok(Some(selection))
+}

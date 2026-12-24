@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use paperclip_adapters::WORKSPACE_ENV;
 use paperclip_db::project_workspaces::TaskFolder;
+use paperclip_db::workspace_choice::{Selection, SourceMode};
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ use uuid::Uuid;
 use crate::routes_project_workspaces::shown_address;
 use crate::services::run_services::{ServicesOfRun, ready_comment, services_of_run};
 use crate::services::task_worktree::{FolderKind, folder_kind, worktree_of};
+use crate::services::workspace_choice::{NOT_APART, choice_for_run};
 use crate::services::worktree_commands::{Prepare, prepare};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -158,7 +160,9 @@ async fn kind_for(
 ) -> Result<FolderKind, RunFolderError> {
     let settings = store.get_instance_settings().await?;
     let task = store.task_workspace(issue.id).await?;
-    let policy = match issue.project_id {
+    // That of another project when one of its workspaces is chosen.
+    let project = folders.first().map(|folder| folder.project_id);
+    let policy = match project.or(issue.project_id) {
         Some(id) => store.get_project_execution_policy(id).await?,
         None => None,
     };
@@ -169,8 +173,8 @@ async fn kind_for(
         .map_err(RunFolderError::Refused)
 }
 
-/// The folder of the task's project first, then the one of the agent, then
-/// one of its own below `home`.
+/// What somebody chose for the task, or else the folder of its project first,
+/// then the one of the agent, then one of its own below `home`.
 pub async fn folder_of_run(
     store: &Store,
     agent: &Agent,
@@ -182,10 +186,29 @@ pub async fn folder_of_run(
     let until = Instant::now() + READY_TIMEOUT;
     let set = configured(&agent.adapter_config).map(std::path::absolute);
     let set = set.transpose()?;
-    if let Some(issue) = issue {
+    let choice = match issue {
+        Some(issue) => choice_for_run(store, agent, run, issue).await?,
+        None => None,
+    };
+    let own = matches!(choice, Some(Selection::TaskDirectory {}));
+    if let Some(issue) = issue.filter(|_| !own) {
         let mut folders = store.folders_of_task(run.company_id, issue.id).await?;
         let kind = kind_for(store, agent, issue, &folders).await?;
-        if kind == FolderKind::OfAgent {
+        if let Some(Selection::ConfiguredSource {
+            project_workspace_id: chosen,
+            mode,
+        }) = choice
+        {
+            let apart = matches!(kind, FolderKind::Worktree(_));
+            if mode == SourceMode::ManagedIsolated && !apart {
+                return Err(RunFolderError::Refused(NOT_APART.to_owned()));
+            }
+            // No other one in its place.
+            folders.retain(|folder| folder.workspace_id == chosen);
+            if folders.is_empty() {
+                return Err(RunFolderError::NoFolder);
+            }
+        } else if kind == FolderKind::OfAgent {
             folders.clear();
         }
         for of_project in &folders {
@@ -270,7 +293,7 @@ pub async fn folder_of_run(
     } else {
         "agent_home"
     };
-    let (cwd, moved) = match (set, home) {
+    let (cwd, moved) = match (set.filter(|_| !own), home) {
         (Some(cwd), _) => (cwd, false),
         (None, Some(home)) => {
             let all = std::path::absolute(home.join("run-folders"))?;
@@ -280,6 +303,11 @@ pub async fn folder_of_run(
             };
             make_private(&all, &own).await?;
             (own, true)
+        }
+        (None, None) if own => {
+            return Err(RunFolderError::Refused(
+                "There is no place for folders of tasks".to_owned(),
+            ));
         }
         (None, None) => (std::path::absolute(".")?, false),
     };
