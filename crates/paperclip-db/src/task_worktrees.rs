@@ -25,6 +25,7 @@ pub struct WorktreeOwner {
 pub struct TaskWorktree {
     pub id: Uuid,
     pub folder: String,
+    /// The one work was last seen on.
     pub branch: String,
     /// It was made, and can hold work.
     pub opened: bool,
@@ -33,6 +34,7 @@ pub struct TaskWorktree {
 /// What is known of a worktree before it is made.
 #[derive(Debug, Clone)]
 pub struct NewWorktree {
+    pub repository: String,
     pub folder: String,
     pub branch: String,
     pub base: Option<String>,
@@ -42,6 +44,8 @@ pub struct NewWorktree {
 /// What is known of it afterwards.
 #[derive(Debug, Clone)]
 pub struct MadeWorktree {
+    /// `HEAD` when on none.
+    pub branch: String,
     pub base: String,
     pub base_hash: String,
     pub branch_created: bool,
@@ -52,11 +56,18 @@ const COLUMNS: &str = "w.id, w.company_id, w.project_id, w.provider_ref, w.branc
 const OPEN: &str =
     "w.strategy_type = 'git_worktree' AND w.status <> 'archived' AND w.closed_at IS NULL";
 
+/// In the metadata: where the repository is, and the branch work went on on
+/// when that is another one than the worktree was made with.
+const REPOSITORY: &str = "repositoryRoot";
+const LAST_BRANCH: &str = "lastBranch";
+
 fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
+    let metadata = opt_json(row, "metadata_json")?.unwrap_or_default();
+    let last = metadata[LAST_BRANCH].as_str().map(str::to_owned);
     Ok(TaskWorktree {
         id: super::parse_uuid("id", &text(row, "id")?)?,
         folder: opt_text(row, "provider_ref")?.unwrap_or_default(),
-        branch: opt_text(row, "branch_name")?.unwrap_or_default(),
+        branch: last.or(opt_text(row, "branch_name")?).unwrap_or_default(),
         opened: opt_text(row, "opened_at")?.is_some(),
     })
 }
@@ -75,10 +86,11 @@ async fn bind_on(
     metadata[WORKSPACE_TASKS][owner.issue_id.to_string()] = json!(true);
     let stamp = fmt_time(now());
     sqlx::query(
-        "UPDATE execution_workspaces SET metadata_json = ?, project_workspace_id = ?, \
-         updated_at = ? WHERE id = ?",
+        "UPDATE execution_workspaces SET metadata_json = ?, project_id = ?, \
+         project_workspace_id = ?, updated_at = ? WHERE id = ?",
     )
     .bind(metadata.to_string())
+    .bind(owner.project_id.to_string())
     .bind(owner.project_workspace_id.to_string())
     .bind(&stamp)
     .bind(id.to_string())
@@ -104,16 +116,19 @@ async fn bind_on(
 }
 
 impl Store {
-    /// The one the task has, unless it is of another project or workspace.
+    /// The one the task has in this workspace of its project, also when it
+    /// worked in another one since.
     pub async fn worktree_of_task(
         &self,
         owner: &WorktreeOwner,
     ) -> StoreResult<Option<TaskWorktree>> {
         let sql = format!(
             "SELECT {COLUMNS} FROM execution_workspaces w \
-             JOIN issues i ON i.execution_workspace_id = w.id AND i.company_id = w.company_id \
+             JOIN issues i ON i.id = w.source_issue_id AND i.company_id = w.company_id \
              WHERE i.id = ? AND w.company_id = ? AND w.project_id = ? \
-               AND w.project_workspace_id = ? AND {OPEN}"
+               AND w.project_workspace_id = ? AND w.opened_at IS NOT NULL AND {OPEN} \
+             ORDER BY CASE WHEN i.execution_workspace_id = w.id THEN 0 ELSE 1 END, \
+               w.last_used_at DESC, w.id LIMIT 1"
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(owner.issue_id.to_string())
@@ -125,8 +140,8 @@ impl Store {
         row.as_ref().map(worktree).transpose()
     }
 
-    /// Take a folder for the task. One that is another task's is refused, of
-    /// whichever company. Whether it was not known before.
+    /// Take a folder and a branch for the task. What is another task's is
+    /// refused, of whichever company. Whether it was not known before.
     pub async fn claim_worktree(
         &self,
         owner: &WorktreeOwner,
@@ -142,6 +157,13 @@ impl Store {
             .bind(&new.folder)
             .fetch_all(&mut *tx)
             .await?;
+        let taken = || {
+            StoreError::Conflict(format!(
+                "The branch \"{}\" is the working copy of another task. Give this one a \
+                 branch of its own.",
+                new.branch
+            ))
+        };
         let mut mine = None;
         for row in &known {
             let metadata = opt_json(row, "metadata_json")?;
@@ -152,18 +174,40 @@ impl Store {
                 let others = tasks.is_some_and(|tasks| tasks.keys().any(|held| held != id));
                 source.as_ref() == Some(id) && !others
             };
-            let same = text(row, "company_id")? == owner.company_id.to_string()
-                && opt_text(row, "project_id")? == Some(owner.project_id.to_string());
+            let same = text(row, "company_id")? == owner.company_id.to_string();
             if !same || !holds(&task) {
-                return Err(StoreError::Conflict(format!(
-                    "The branch \"{}\" is the working copy of another task. Give this one a \
-                     branch of its own.",
-                    new.branch
-                )));
+                return Err(taken());
             }
             mine.get_or_insert((worktree(row)?, metadata));
         }
         let fresh = mine.is_none();
+        if fresh {
+            // In another folder, but with the commits of somebody else.
+            let part = |key: &str| {
+                format!(
+                    "CASE WHEN json_valid(w.metadata_json) \
+                     THEN json_extract(w.metadata_json, '$.{key}') END"
+                )
+            };
+            let sql = format!(
+                "SELECT COUNT(*) FROM execution_workspaces w WHERE {OPEN} \
+                 AND (w.source_issue_id IS NULL OR w.source_issue_id <> ?) \
+                 AND (w.branch_name = ? OR {} = ?) AND (w.project_workspace_id = ? OR {} = ?)",
+                part(LAST_BRANCH),
+                part(REPOSITORY),
+            );
+            let others: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(&task)
+                .bind(&new.branch)
+                .bind(&new.branch)
+                .bind(owner.project_workspace_id.to_string())
+                .bind(&new.repository)
+                .fetch_one(&mut *tx)
+                .await?;
+            if others > 0 {
+                return Err(taken());
+            }
+        }
         let (found, metadata) = match mine {
             Some(mine) => mine,
             None => {
@@ -196,7 +240,7 @@ impl Store {
                 .bind(&stamp)
                 .execute(&mut *tx)
                 .await?;
-                (found, None)
+                (found, Some(json!({ REPOSITORY: new.repository })))
             }
         };
         bind_on(&mut tx, owner, found.id, metadata).await?;
@@ -219,7 +263,7 @@ impl Store {
     pub async fn open_worktree(&self, id: Uuid, made: &MadeWorktree) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
-            "SELECT opened_at, metadata_json FROM execution_workspaces \
+            "SELECT opened_at, branch_name, metadata_json FROM execution_workspaces \
              WHERE id = ? AND status <> 'archived' AND closed_at IS NULL",
         )
         .bind(id.to_string())
@@ -232,6 +276,11 @@ impl Store {
         if first {
             metadata["createdByRuntime"] = json!(made.branch_created);
             metadata["baseRefSha"] = json!(made.base_hash);
+        }
+        if made.branch != "HEAD" {
+            let first = opt_text(&row, "branch_name")?;
+            let other = Some(&made.branch).filter(|now| Some(*now) != first.as_ref());
+            metadata[LAST_BRANCH] = json!(other);
         }
         let stamp = fmt_time(now());
         sqlx::query(

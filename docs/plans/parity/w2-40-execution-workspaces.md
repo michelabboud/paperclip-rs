@@ -146,7 +146,8 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   the one for large files, and helpers for logins do run, as in TS: a checkout
   or a fetch is wrong without. So who can write the `.git` of a repository can
   have the server run a program as its user, and can have it fetch from any
-  address that user reaches. Agents run as that user as well.
+  address that user reaches. Agents run as that user as well. Hooks that newer
+  versions of git (2.54) read from the settings count among these programs.
 - G2 One folder per branch, `.paperclip/worktrees/<branch>` with `+` for `/`.
   A link on the way to it is refused. TS nests folders.
 - G3 A branch that is checked out elsewhere, or a folder that is no worktree
@@ -173,6 +174,11 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   project gets a new one there.
 - W4 A task that works in the shared folder has no workspace of its own
   saved, as there is nothing to close. TS saves one each time.
+- W8 Getting the worktree ready ends after 20 minutes, waiting for others
+  included, and when the run is cancelled. What is half made is made again.
+- W9 `environmentId`, `cleanupPolicy`, `branchPolicy`, `pullRequestPolicy`
+  and `runtimePolicy` of a project have no effect on a run yet. With the
+  installation setting off, neither has the rest; runs share the folder.
 - W5 A setting the server does not know yet refuses the run and is named:
   storage by a plugin, another strategy, commands, services, and running one
   after the other in a shared folder.

@@ -2,6 +2,7 @@
 //! `resolveAnchorWorkspaceForRun` in `services/heartbeat/workspaces.ts`).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use paperclip_adapters::WORKSPACE_ENV;
 use paperclip_db::project_workspaces::TaskFolder;
@@ -40,6 +41,11 @@ const SESSION_SETTINGS: [&str; 4] = [
     "continueSession",
     "forkSession",
 ];
+
+/// With what others of the same repository take before it. Well below what
+/// a run may take before it starts.
+const PREPARATION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const TOO_LONG: &str = "The worktree of this task was not ready in time. Try again.";
 
 impl RunFolder {
     /// What the run is told of it, in [`WORKSPACE_ENV`]; nothing for what
@@ -100,8 +106,9 @@ pub enum RunFolderError {
     /// In words for whoever reads of the run.
     #[error("{0}")]
     Refused(String),
-    #[error("The server is stopping")]
-    Stopping,
+    /// The run was cancelled, or the server stops.
+    #[error("Cancelled while its folder was prepared")]
+    Cancelled,
     #[error("The folder for this run could not be made: {0}")]
     Own(#[from] std::io::Error),
     #[error(transparent)]
@@ -158,7 +165,7 @@ pub async fn folder_of_run(
     run: &HeartbeatRun,
     issue: Option<&Issue>,
     home: Option<&Path>,
-    shutdown: &CancellationToken,
+    cancelled: &CancellationToken,
 ) -> Result<RunFolder, RunFolderError> {
     let set = configured(&agent.adapter_config).map(std::path::absolute);
     let set = set.transpose()?;
@@ -189,8 +196,13 @@ pub async fn folder_of_run(
                 };
                 if let FolderKind::Worktree(wanted) = &kind {
                     let cwd = &folder.cwd;
-                    let made = worktree_of(store, agent, issue, of_project, cwd, wanted, shutdown);
-                    let made = made.await?;
+                    let made = worktree_of(store, agent, issue, of_project, cwd, wanted);
+                    // What is left half made is known, and made again later.
+                    let made = tokio::select! {
+                        made = tokio::time::timeout(PREPARATION_TIMEOUT, made) => made,
+                        () = cancelled.cancelled() => return Err(RunFolderError::Cancelled),
+                    };
+                    let made = made.map_err(|_| RunFolderError::Refused(TOO_LONG.to_owned()))??;
                     folder.cwd = made.folder;
                     folder.repo_ref = Some(made.base);
                     folder.branch = Some(made.branch);

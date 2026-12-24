@@ -13,7 +13,6 @@ use paperclip_db::task_worktrees::{MadeWorktree, NewWorktree, WorktreeOwner};
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, Issue};
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
 
 use crate::services::run_folder::RunFolderError;
 use crate::services::workspace_policy::{COMMANDS, filled};
@@ -82,6 +81,13 @@ pub fn folder_kind(
     if filled(&project["storageProviderPluginId"]).is_some() {
         return Err(later("Storage of workspaces by a plugin"));
     }
+    let services = |of: &Value| {
+        let parts = of["workspaceRuntime"].as_object();
+        parts.is_some_and(|parts| !parts.is_empty())
+    };
+    if services(&project) || services(&own) {
+        return Err(later("Setting up services for the runs of a task"));
+    }
     match mode {
         ISOLATED => {}
         // A branch of the operator is the one the project folder is on.
@@ -125,14 +131,6 @@ pub fn folder_kind(
         .find(|name| filled(&strategy[**name]).is_some())
     {
         return Err(later(format!("The {name} of a workspace")));
-    }
-    let services = |of: &Value| {
-        of["workspaceRuntime"]
-            .as_object()
-            .is_some_and(|parts| !parts.is_empty())
-    };
-    if services(&project) || services(&own) {
-        return Err(later("Setting up services for the worktree of a task"));
     }
     if !has_folder {
         return Err(
@@ -233,7 +231,6 @@ pub async fn worktree_of(
     of_project: &TaskFolder,
     cwd: &Path,
     wanted: &WantedWorktree,
-    shutdown: &CancellationToken,
 ) -> Result<Worktree, RunFolderError> {
     let Some(project_id) = issue.project_id else {
         return Err(RunFolderError::NoFolder);
@@ -250,85 +247,81 @@ pub async fn worktree_of(
         branch: branch_for(wanted, issue, agent, base.as_deref()),
         base,
         parent: wanted.parent.clone(),
+        place: None,
         same_work: false,
     };
-    let folders = Folders::new([cwd]);
+    let real = tokio::fs::canonicalize(cwd).await?;
+    let folders = Folders::new([cwd, &real]);
     let had = store.worktree_of_task(&owner).await?;
-    let had = had.filter(|had| had.opened);
     if let Some(had) = &had {
         // Also when the title or the settings changed since.
         plan.branch.clone_from(&had.branch);
-        plan.same_work = true;
+        plan.place = Some(PathBuf::from(&had.folder));
     }
-    let mut place = place_of(&plan).await.map_err(|err| folders.refuse(&err))?;
-    if let Some(had) = &had
-        && place.folder != Path::new(&had.folder)
-    {
-        plan.parent = Path::new(&had.folder).parent().map(Path::to_owned);
-        place = place_of(&plan).await.map_err(|err| folders.refuse(&err))?;
-        if place.folder != Path::new(&had.folder) {
-            return Err(RunFolderError::Refused(
-                "The worktree of this task is not where it was made".to_owned(),
-            ));
-        }
+    let place = place_of(&plan).await.map_err(|err| folders.refuse(&err))?;
+    let known = had.as_ref().map(|had| Path::new(&had.folder));
+    if known.is_some_and(|known| known != place.folder) {
+        return Err(RunFolderError::Refused(
+            "The worktree of this task is not where it was made".to_owned(),
+        ));
     }
-    let folders = Folders::new([cwd, &place.folder, &place.repository]);
-    let (id, fresh) = match &had {
-        Some(had) => (had.id, false),
-        None => {
-            let folder = place.folder.to_str().ok_or_else(|| {
-                RunFolderError::Refused("The folder of the project has an odd name".to_owned())
-            })?;
-            let new = NewWorktree {
-                folder: folder.to_owned(),
-                branch: plan.branch.clone(),
-                base: plan.base.clone(),
-                repo_url: of_project.repo_url.clone(),
-            };
-            let claimed = store.claim_worktree(&owner, &new).await;
-            let (claimed, fresh) = claimed.map_err(|err| match err {
-                StoreError::Conflict(why) => RunFolderError::Refused(why),
-                err => err.into(),
-            })?;
-            (claimed.id, fresh)
-        }
+    let folders = Folders::new([cwd, &real, &place.folder, &place.repository]);
+    let named = |folder: &Path| {
+        let name = folder.to_str().map(str::to_owned);
+        let odd = "The folder of the project has an odd name";
+        name.ok_or_else(|| RunFolderError::Refused(odd.to_owned()))
     };
+    let new = NewWorktree {
+        repository: named(&place.repository)?,
+        folder: named(&place.folder)?,
+        branch: plan.branch.clone(),
+        base: plan.base.clone(),
+        repo_url: of_project.repo_url.clone(),
+    };
+    let claimed = store.claim_worktree(&owner, &new).await;
+    let (claimed, fresh) = claimed.map_err(|err| match err {
+        StoreError::Conflict(why) => RunFolderError::Refused(why),
+        err => err.into(),
+    })?;
+    let id = claimed.id;
     plan.same_work = !fresh;
-    let made = tokio::select! {
-        made = make_worktree(&plan) => made.map_err(|err| folders.refuse(&err)),
-        () = shutdown.cancelled() => Err(RunFolderError::Stopping),
-    };
-    let made = made.and_then(|made| {
+    let made = make_worktree(&plan).await.and_then(|made| {
         if fresh && !made.created {
             // It was there, and nobody here knows of it.
             let (branch, folder) = (made.branch, made.folder);
-            return Err(folders.refuse(&GitError::FolderInUse { branch, folder }));
+            return Err(GitError::FolderInUse { branch, folder });
         }
         Ok(made)
     });
     let mut made = match made {
         Ok(made) => made,
         Err(err) => {
-            if had.is_none()
+            // One git was stopped in is known again the next time.
+            if fresh
+                && !matches!(err, GitError::Timeout)
                 && let Err(err) = store.forget_worktree(id).await
             {
                 tracing::error!(%id, ?err, "a worktree that was not made is still known");
             }
-            return Err(err);
+            return Err(folders.refuse(&err));
         }
     };
     let details = MadeWorktree {
+        branch: made.branch.clone(),
         base: made.base.clone(),
         base_hash: made.base_hash.clone(),
         branch_created: made.branch_created,
     };
     store.open_worktree(id, &details).await?;
     if had.is_some() && made.created {
-        made.warnings.push(
-            "The worktree of this task was gone and was made again from its branch. What was \
-             not committed is lost."
-                .to_owned(),
-        );
+        let lost = if made.branch_created {
+            "The worktree of this task was gone, and so was its branch. Both were made anew from \
+             the base, so the earlier commits of this task are not in it."
+        } else {
+            "The worktree of this task was gone and was made again from its branch. What was not \
+             committed is lost."
+        };
+        made.warnings.push(lost.to_owned());
     }
     for warning in &mut made.warnings {
         *warning = folders.hide(warning);

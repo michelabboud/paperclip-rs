@@ -101,6 +101,8 @@ pub struct WorktreePlan {
     pub base: Option<String>,
     /// Where worktrees are kept, when not in the repository.
     pub parent: Option<PathBuf>,
+    /// The folder itself, for one that was made before.
+    pub place: Option<PathBuf>,
     /// The folder is known to be of the same work, so it is used again also
     /// when that went on on another branch.
     pub same_work: bool,
@@ -543,8 +545,19 @@ pub async fn place_of(plan: &WorktreePlan) -> Result<WorktreePlace, GitError> {
     if !is_branch(&repository, &plan.branch).await? {
         return Err(GitError::BranchName(plan.branch.clone()));
     }
-    let parent = parent_of(&repository, plan.parent.as_deref()).await?;
-    let folder = folder_in(&parent, &plan.branch);
+    let place = plan.place.as_deref();
+    let place = place.and_then(|place| Some((place.parent()?, place.file_name()?)));
+    let folder = match place {
+        Some((parent, name)) => {
+            let usual = repository.join(USUAL_PARENT[0]).join(USUAL_PARENT[1]);
+            let parent = (parent != usual).then_some(parent);
+            parent_of(&repository, parent).await?.join(name)
+        }
+        None => {
+            let parent = parent_of(&repository, plan.parent.as_deref()).await?;
+            folder_in(&parent, &plan.branch)
+        }
+    };
     Ok(WorktreePlace { repository, folder })
 }
 
@@ -709,6 +722,7 @@ pub(crate) mod tests {
                 branch: branch.to_owned(),
                 base: base.map(str::to_owned),
                 parent: None,
+                place: None,
                 same_work: false,
             }
         }
@@ -877,6 +891,16 @@ pub(crate) mod tests {
         let again = make_worktree(&plan).await.unwrap();
         assert!(!again.created);
         assert_eq!((again.branch.as_str(), again.warnings.len()), ("other", 1));
+        // Also when the folder is gone.
+        std::fs::remove_dir_all(&made.folder).unwrap();
+        plan.branch = "other".to_owned();
+        plan.place = Some(made.folder.clone());
+        let again = make_worktree(&plan).await.unwrap();
+        assert!(again.created && !again.branch_created);
+        assert_eq!(
+            (again.folder, again.branch.as_str()),
+            (made.folder, "other")
+        );
     }
 
     #[tokio::test]

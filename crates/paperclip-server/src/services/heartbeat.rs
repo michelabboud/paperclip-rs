@@ -1454,8 +1454,22 @@ async fn prepare_heartbeat_execution(
         }
     }
 
-    let folder = match folder_of_run(store, &agent, run, issue.as_ref(), home, shutdown).await {
+    // From here on, as a folder can take a while.
+    let cancellation = shutdown.child_token();
+    register_cancellation(run.id, cancellation.clone());
+    let folder = folder_of_run(store, &agent, run, issue.as_ref(), home, &cancellation).await;
+    let folder = match folder {
         Ok(folder) => folder,
+        Err(err @ RunFolderError::Cancelled) => {
+            let why = err.to_string();
+            let stops = shutdown.is_cancelled();
+            let why = if stops { SERVER_SHUTDOWN_ERROR } else { &why };
+            let settled = settle_cancelled(store, run.id, why).await?;
+            return Ok(ControlFlow::Break(RunOutcome {
+                run: settled,
+                budget_blocked: false,
+            }));
+        }
         Err(err) => {
             if matches!(err, RunFolderError::Own(_) | RunFolderError::Store(_)) {
                 tracing::error!(run_id = %run.id, %err, "no folder for a run");
@@ -1571,7 +1585,6 @@ async fn prepare_heartbeat_execution(
     }
 
     let snapshot = context_snapshot_json(store, run.id).await;
-    let cancellation = shutdown.child_token();
     let mut ctx = ExecCtx::new(
         run.id,
         agent_id,
@@ -1656,9 +1669,8 @@ async fn prepare_heartbeat_execution(
             .insert("PAPERCLIP_RUN_ID".to_owned(), run.id.to_string());
     }
     ctx.timeout = config_timeout(&agent.adapter_config);
-    ctx.cancellation = cancellation.clone();
-    register_cancellation(run.id, cancellation);
-    // Register first. A cancellation committed before registration is visible
+    ctx.cancellation = cancellation;
+    // Registered before. A cancellation committed before registration is visible
     // in the admission check; a later commit can reach the token.
     let admitted_at = Instant::now();
     let (admitted, interaction_comment) = store.admit_heartbeat_execution(run).await?;

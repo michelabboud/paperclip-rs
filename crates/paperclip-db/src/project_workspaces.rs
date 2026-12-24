@@ -615,8 +615,8 @@ impl Store {
         let rows = sqlx::query(
             "SELECT w.id, w.cwd, w.repo_url, COALESCE(w.repo_ref, w.default_ref) AS repo_ref, \
                CASE WHEN w.id = COALESCE(i.project_workspace_id, \
-                 CASE WHEN json_valid(p.execution_workspace_policy) THEN json_extract( \
-                   p.execution_workspace_policy, '$.defaultProjectWorkspaceId') END) \
+                 CASE WHEN json_valid(p.execution_workspace_policy) THEN lower(json_extract( \
+                   p.execution_workspace_policy, '$.defaultProjectWorkspaceId')) END) \
                THEN 1 ELSE 0 END AS named FROM project_workspaces w \
              JOIN issues i ON i.project_id = w.project_id AND i.company_id = w.company_id \
              JOIN projects p ON p.id = w.project_id \
