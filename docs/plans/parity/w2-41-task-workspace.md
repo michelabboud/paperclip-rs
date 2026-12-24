@@ -1,0 +1,64 @@
+# W2-41 The workspace of a task, and further repositories in it
+
+Status: written 2026-12-24, next after W2-40. Dev mode as the project.
+Everything here says where programs work and what is fetched, so every slice
+is on the security floor (deep review per slice, before it lands).
+Owner: the coordinating Claude session. Tasks run back to back.
+TS original (d3d362864e): `routes/task-workspaces.ts`,
+`services/execution-workspaces.ts` (`inspectTaskWorkspace`,
+`selectTaskWorkspace`, `validateSelection`,
+`applyPendingTaskWorkspaceSelection`), `services/task-workspace-access.ts`,
+`services/execution-workspace-repositories.ts`,
+`services/task-workspace-tools.ts`.
+
+A task says where its next run works: in a folder of its own, in a workspace
+of a project, or in the working copy of another task. It can ask for further
+repositories, which are put below that folder before a run begins.
+
+## Threat sketch
+
+- Somebody has a task work in the files of a project or task they may not
+  read, or an agent that is not trusted does.
+- A choice that was allowed when it was made is used after the right to it is
+  gone.
+- A branch or folder is chosen that commands of a project then run on, by
+  somebody who may not name commands (P7 of W2-40).
+- Two tasks work in one folder at once, or one closes it under the other.
+- An address leads the server to a host inside its network, to a file, or to
+  a helper program; or a login for one repository goes to another.
+- A repository is put outside of the folder, or over files that are there.
+- An answer tells of a private task or project, or shows a login in an
+  address.
+
+## Slices
+
+| # | Slice | Needs |
+|---|---|---|
+| T1 | `GET` and `PUT /issues/:id/workspace` for `task_directory` and `configured_source`: revision, request key, what waits, and taking it over when the next run begins | W2-40 E2d |
+| T2 | `existing`: the working copy of another task, and closing one that several tasks use | T1, W2-40 E6 |
+| T3 | `POST /issues/:id/workspace/repositories` for public addresses: saved, listed, and fetched before a run | T1 |
+| T4 | Repositories of a connected account, and the tools for agents | T3 |
+
+## Decisions
+
+- T-1 A choice waits until no run of the task works any more and the next one
+  begins, as in TS. Until then the task shows both.
+- T-2 The right to it is asked when it is chosen and again when it is taken
+  over, for the agent that runs then. When it is gone the run is refused, and
+  says so without naming what it is.
+- T-3 An agent chooses only for the task its run works on, and not with low
+  trust (P6 of W2-40).
+- T-4 `configured_source` can be of another project, as in TS. The policy of
+  that project then says how it is worked on; the task stays in its own.
+- T-5 A workspace that several tasks use stays open until all of them are
+  over, and one run works there at a time.
+- T-6 Further repositories go below `.paperclip-repositories/`, which git is
+  told to ignore there and not in the repository, under a name made from the
+  address. What is there is never written over or switched to another ref.
+- T-7 Only `https` addresses without a login are fetched, by the runner of
+  W2-40 without hooks, helpers or keys. TS also asks connected accounts (T4).
+
+## Evidence
+
+Tests for every route with each refusal, and an attack test per line of the
+threat sketch, with real repositories in temporary folders.
