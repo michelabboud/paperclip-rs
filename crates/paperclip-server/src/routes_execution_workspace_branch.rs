@@ -211,6 +211,9 @@ async fn correct(
         Err(err) => return refuse(format!("The work there could not be saved: {err}")),
     };
     let rescued = saved.rescued.as_deref();
+    let kept = rescued.map_or_else(String::new, |rescued| {
+        format!(" What was not committed is saved on the branch \"{rescued}\".")
+    });
     // Should the server stop meanwhile, people still find it.
     if let Some(rescued) = rescued
         && let Err(why) = state
@@ -219,14 +222,11 @@ async fn correct(
             .await
             .map_err(failed)
     {
-        return refuse(why);
+        return refuse(format!("{why}.{kept}"));
     }
     let back = back_to_branch(&plan, &saved, from).await;
     let branch = back.is_ok().then_some(from);
     let noted = state.store.end_branch_correction(id, branch).await;
-    let kept = rescued.map_or_else(String::new, |rescued| {
-        format!(" What was not committed is saved on the branch \"{rescued}\".")
-    });
     if let Err(err) = back {
         return refuse(format!(
             "The recorded branch could not be checked out: {err}.{kept}"
