@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::routes_execution_workspace_close::close_finished;
+use crate::routes_execution_workspace_close::{close_finished, finish_closing};
 
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// One whose work is not in the base is looked at again after this, then
@@ -18,7 +18,7 @@ const KEPT: (Duration, Duration) = (
     Duration::from_secs(24 * 60 * 60),
 );
 /// The same for one that could not be closed.
-const FAILED: (Duration, Duration) = (INTERVAL, Duration::from_secs(4 * 60 * 60));
+const FAILED: (Duration, Duration) = (INTERVAL, Duration::from_secs(24 * 60 * 60));
 
 /// When to look at those again that stayed, and how often that was so.
 #[derive(Debug, Default)]
@@ -55,8 +55,31 @@ pub async fn sweep(state: &AppState, stayed: &mut Stayed) -> usize {
             return 0;
         }
     };
+    let unfinished = match state.store.unfinished_closings().await {
+        Ok(unfinished) => unfinished,
+        Err(err) => {
+            tracing::error!(?err, "could not look which worktrees are half closed");
+            Vec::new()
+        }
+    };
     // One whose task went on begins anew when that is over again.
-    stayed.0.retain(|id, _| found.contains(id));
+    let known = |id: &Uuid| found.contains(id) || unfinished.contains(id);
+    stayed.0.retain(|id, _| known(id));
+    // The server stopped, or files could not be removed. Their tasks wait.
+    for id in unfinished {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        if !stayed.is_due(id) {
+            continue;
+        }
+        if let Err(err) = finish_closing(state, id).await {
+            tracing::warn!(%id, ?err, "a worktree is still half closed");
+            stayed.again(id, FAILED);
+        } else {
+            stayed.0.remove(&id);
+        }
+    }
     let mut closed = 0;
     for id in found {
         if state.shutdown.is_cancelled() {

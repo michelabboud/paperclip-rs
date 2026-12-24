@@ -13,7 +13,9 @@ use paperclip_adapters::git_close::{
 };
 use paperclip_adapters::git_worktree::{GitError, branch_name};
 use paperclip_db::StoreError;
-use paperclip_db::execution_workspace_close::{ClosingNote, WorkspaceToClose};
+use paperclip_db::execution_workspace_close::{
+    ClosedBy, ClosingNote, STILL_USED, WorkspaceToClose,
+};
 use paperclip_db::workspace_services::ServiceSite;
 use paperclip_domain::AgentRole;
 use serde::Deserialize;
@@ -44,6 +46,8 @@ const CONFIG_TEXTS: [&str; 4] = [
 ];
 const WORKTREE: &str = "git_worktree";
 const FOLDER: &str = "local_fs";
+/// Why a workspace was closed that nobody asked to close (TS).
+const ISSUE_TERMINAL: &str = "issue_terminal";
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -353,12 +357,14 @@ fn noted(saved: &Saved) -> ClosingNote<'_> {
 }
 
 /// Take the files away. What people should know of it is put in `said` as
-/// soon as it is so, also when the rest fails.
+/// soon as it is so, also when the rest fails. With `delivered`, it stays
+/// unless all that is in it is that commit.
 async fn take_files(
     state: &AppState,
     id: Uuid,
     found: &WorkspaceToClose,
     generation: i64,
+    delivered: Option<&str>,
     said: &mut Vec<String>,
 ) -> Result<(), String> {
     if found.provider != WORKTREE || found.is_shared() {
@@ -394,6 +400,12 @@ async fn take_files(
     };
     tell(&saved, said);
     note(noted(&saved)).await?;
+    // Somebody went on in it since it was looked at.
+    if delivered
+        .is_some_and(|head| saved.rescued.is_some() || saved.commit.as_deref() != Some(head))
+    {
+        return Err("Something changed in it meanwhile".to_owned());
+    }
     let commands = teardown_commands(found);
     let held = format!("closing/{id}");
     let there = FilePath::new(folder).join(".git").exists();
@@ -446,6 +458,7 @@ async fn clean_up(
     id: Uuid,
     found: &WorkspaceToClose,
     generation: i64,
+    delivered: Option<&str>,
     mut said: Vec<String>,
 ) -> Result<Vec<String>, String> {
     let site = ServiceSite::Task {
@@ -453,7 +466,7 @@ async fn clean_up(
         workspace_id: id,
     };
     let done = match workspace_services::stop_all(&state.store, site).await {
-        Ok(()) => take_files(state, id, found, generation, &mut said).await,
+        Ok(()) => take_files(state, id, found, generation, delivered, &mut said).await,
         Err(why) => Err(why),
     };
     if let Err(why) = &done {
@@ -473,11 +486,14 @@ async fn clean_up(
     }
 }
 
-/// Whether nothing would be lost with it: all is committed, and the base has
-/// all of it. Files git ignores are not asked about.
-fn is_delivered(git: &WorktreeState) -> bool {
+/// Whether nothing would be lost with it: all is committed, it is on its own
+/// branch, and the base has all of that. Files git ignores are not asked
+/// about.
+fn is_delivered(git: &WorktreeState, found: &WorkspaceToClose) -> bool {
     git.changed + git.unknown == 0
         && git.ahead == Some(0)
+        && git.branch.is_some()
+        && git.branch == found.branch
         && git.nested.is_empty()
         && !git.locked
         && !git.head.is_empty()
@@ -487,24 +503,50 @@ fn is_delivered(git: &WorktreeState) -> bool {
 /// The commands that tear it down do not run (TS `runCleanupCommands`).
 /// Whether it was closed.
 pub(crate) async fn close_finished(state: &AppState, id: Uuid) -> Result<bool, ApiError> {
-    let found = state.store.workspace_to_close(id).await?;
-    let git = state_of(&found).await.map_err(ApiError::conflict)?;
-    if !git.as_ref().is_some_and(is_delivered) {
-        return Ok(false);
-    }
-    // Looking takes a while.
-    let cooldown = state.config.workspace_reaper_cooldown;
-    let still = state.store.worktrees_of_finished_tasks(cooldown, Some(id));
-    if still.await?.is_empty() {
-        return Ok(false);
-    }
-    close(state, id, true).await?;
-    Ok(true)
+    let by = ClosedBy::Finished(state.config.workspace_reaper_cooldown);
+    Ok(close(state, id, by).await?.is_some())
 }
 
-async fn close(state: &AppState, id: Uuid, by_itself: bool) -> Result<Vec<String>, ApiError> {
-    let turn = Closing::of(id);
-    let turn = turn.ok_or_else(|| ApiError::conflict("This workspace is being closed already"))?;
+/// Go on with a closing that nobody asked for and that was not finished: back
+/// into use when all is there still, else to the end.
+pub(crate) async fn finish_closing(state: &AppState, id: Uuid) -> Result<(), ApiError> {
+    {
+        let turn = Closing::of(id);
+        let _turn = turn.ok_or_else(being_closed)?;
+        if state.store.undo_workspace_close(id).await? {
+            return Ok(());
+        }
+    }
+    close(state, id, ClosedBy::Unfinished).await.map(|_| ())
+}
+
+fn being_closed() -> ApiError {
+    ApiError::conflict("This workspace is being closed already")
+}
+
+/// File in the feed what became of a workspace nobody asked to close. Its
+/// readers are those of the workspace.
+async fn note_by_itself(state: &AppState, company_id: Uuid, id: Uuid, closed: bool) {
+    let action = if closed {
+        "execution_workspace.issue_terminal_archived"
+    } else {
+        "execution_workspace.issue_terminal_cleanup_failed"
+    };
+    let (kind, id) = ("execution_workspace", id.to_string());
+    let details = json!({ "cleanupReason": ISSUE_TERMINAL });
+    let by = "workspace_terminality_reaper";
+    let filed = state.store.log_activity(
+        company_id, "system", by, action, kind, &id, None, None, &details,
+    );
+    if let Err(err) = filed.await {
+        tracing::error!(?err, %id, action, "not filed in the activity feed");
+    }
+}
+
+/// What people should know of it, or `None` when it stays as it is still
+/// needed. That is only so of one nobody asked to close.
+async fn close(state: &AppState, id: Uuid, by: ClosedBy) -> Result<Option<Vec<String>>, ApiError> {
+    let turn = Closing::of(id).ok_or_else(being_closed)?;
     let found = state.store.workspace_to_close(id).await?;
     if ![WORKTREE, FOLDER].contains(&found.provider.as_str()) {
         return Err(ApiError::validation(format!(
@@ -514,12 +556,25 @@ async fn close(state: &AppState, id: Uuid, by_itself: bool) -> Result<Vec<String
     }
     let git = state_of(&found).await;
     let mut said: Vec<String> = git.iter().flatten().filter_map(ignored).collect();
+    let by_itself = by != ClosedBy::People;
     if by_itself {
-        said.insert(0, "issue_terminal".to_owned());
+        said.insert(0, ISSUE_TERMINAL.to_owned());
     }
-    let readiness = assess(id, &found, git);
-    if let Some(why) = readiness["blockingReasons"][0].as_str() {
-        return Err(ApiError::conflict(why));
+    let mut delivered = None;
+    if matches!(by, ClosedBy::Finished(_))
+        && let Ok(git) = &git
+    {
+        match git.as_ref().filter(|git| is_delivered(git, &found)) {
+            Some(git) => delivered = Some(git.head.clone()),
+            None => return Ok(None),
+        }
+    }
+    // Looked at before one that goes on began.
+    if by != ClosedBy::Unfinished {
+        let readiness = assess(id, &found, git);
+        if let Some(why) = readiness["blockingReasons"][0].as_str() {
+            return Err(ApiError::conflict(why));
+        }
     }
     // It goes on when whoever asked for it does not wait, and the server
     // waits for it.
@@ -527,16 +582,34 @@ async fn close(state: &AppState, id: Uuid, by_itself: bool) -> Result<Vec<String
         let (state, jobs) = (state.clone(), state.workspace_jobs.clone());
         jobs.spawn(async move {
             let _turn = turn;
-            let (mut found, generation) = state.store.begin_workspace_close(id).await?;
+            let begun = state.store.begin_workspace_close(id, by).await;
+            let (mut found, generation) = match begun {
+                Err(StoreError::Conflict(why)) if why == STILL_USED => return Ok(None),
+                begun => begun?,
+            };
             if by_itself {
                 found = found.without_commands();
             }
-            Ok::<_, StoreError>(clean_up(&state, id, &found, generation, said).await)
+            let head = delivered.as_deref();
+            let done = clean_up(&state, id, &found, generation, head, said).await;
+            if by_itself {
+                let mut tell = done.is_ok();
+                // Each time it is tried again would fill the feed.
+                if !tell && by != ClosedBy::Unfinished {
+                    let now = state.store.workspace_to_close(id).await;
+                    tell = now.is_ok_and(|now| now.is_half_closed());
+                }
+                if tell {
+                    note_by_itself(&state, found.company_id, id, done.is_ok()).await;
+                }
+            }
+            Ok::<_, StoreError>(Some(done))
         })
     };
     let done = task
         .await
         .map_err(|err| ApiError::internal(format!("closing a workspace: {err}")))??;
+    let done = done.transpose();
     done.map_err(|why| ApiError::conflict(format!("The workspace could not be closed: {why}")))
 }
 
@@ -656,8 +729,8 @@ async fn change(
     }
     let mut failed = None;
     if closes && !store.workspace_to_close(id).await?.is_closed() {
-        match close(&state, id, false).await {
-            Ok(said) if said.is_empty() => {}
+        match close(&state, id, ClosedBy::People).await {
+            Ok(said) if said.as_ref().is_none_or(Vec::is_empty) => {}
             Ok(said) => details["cleanupWarnings"] = json!(said),
             Err(err) => failed = Some(err),
         }
