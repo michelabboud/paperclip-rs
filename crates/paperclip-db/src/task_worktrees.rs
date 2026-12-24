@@ -37,6 +37,9 @@ pub struct NewWorktree {
     pub repository: String,
     pub folder: String,
     pub branch: String,
+    /// Something is in that place already. When nobody here knows of it, it
+    /// is somebody else's.
+    pub taken: bool,
     pub base: Option<String>,
     pub repo_url: Option<String>,
 }
@@ -181,6 +184,12 @@ impl Store {
             mine.get_or_insert((worktree(row)?, metadata));
         }
         let fresh = mine.is_none();
+        if fresh && new.taken {
+            return Err(StoreError::Conflict(format!(
+                "The folder for the worktree of \"{}\" is there and is no worktree of it",
+                new.branch
+            )));
+        }
         if fresh {
             // In another folder, but with the commits of somebody else.
             let part = |key: &str| {

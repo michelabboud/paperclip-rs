@@ -271,7 +271,10 @@ pub async fn worktree_of(
         let odd = "The folder of the project has an odd name";
         name.ok_or_else(|| RunFolderError::Refused(odd.to_owned()))
     };
+    // Looked at before it is saved: one that is saved and not made yet is
+    // taken for the task's own later.
     let new = NewWorktree {
+        taken: tokio::fs::symlink_metadata(&place.folder).await.is_ok(),
         repository: named(&place.repository)?,
         folder: named(&place.folder)?,
         branch: plan.branch.clone(),
@@ -319,7 +322,7 @@ pub async fn worktree_of(
              the base, so the earlier commits of this task are not in it."
         } else {
             "The worktree of this task was gone and was made again from its branch. What was not \
-             committed is lost."
+             committed, or not on that branch, is lost."
         };
         made.warnings.push(lost.to_owned());
     }
