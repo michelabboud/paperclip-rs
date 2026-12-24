@@ -402,6 +402,8 @@ async fn snapshot(
         let all = run(&staged, &["ls-files", "-t", "-z"]).await?;
         let all = all.split('\0').filter_map(|one| one.strip_prefix("S "));
         absent.extend(all.map(str::to_owned));
+        let raw = run(&staged, &["ls-files", "-t"]).await?;
+        eprintln!("DEBUG absent {absent:?} raw {raw:?} notes {notes:?}");
     }
     let index = if copied {
         match run(&staged, &["write-tree"]).await {
@@ -448,6 +450,11 @@ async fn snapshot(
         let deleted = run(&files, &["ls-files", "--deleted", "-z"]).await?;
         let deleted = deleted.split('\0').filter(|one| !one.is_empty());
         let deleted: Vec<&str> = deleted.filter(|one| !absent.contains(*one)).collect();
+        {
+            let now = run(&files, &["ls-files", "-t"]).await?;
+            let config = ask(folder, &["config", "--list", "--show-origin"]).await?;
+            eprintln!("DEBUG deleted {deleted:?} files {now:?} index {index} own {own}\n{config}");
+        }
         if !deleted.is_empty() {
             let list = scratch.0.join("deleted");
             tokio::fs::write(&list, deleted.join("\0")).await?;
@@ -465,7 +472,10 @@ async fn snapshot(
             ];
             run(&files, &args).await?;
         }
-        run(&files, &["write-tree"]).await?
+        let tree = run(&files, &["write-tree"]).await?;
+        let all = ask(repository, &["ls-tree", "-r", "--name-only", &tree]).await?;
+        eprintln!("DEBUG work {all:?}");
+        tree
     };
 
     let mut aside = Vec::new();
