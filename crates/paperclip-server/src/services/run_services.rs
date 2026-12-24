@@ -98,7 +98,17 @@ async fn as_it_is(store: &Store, site: ServiceSite) -> Result<Value, String> {
     found.ok_or_else(|| "The workspace was closed meanwhile".to_owned())
 }
 
-async fn start_all(host: &ServiceHost<'_>, site: ServiceSite, starter: &Starter) -> Done {
+const NOT_TRUSTED: &str = "Services are set up for the runs of this task, and an agent whose \
+     work is not trusted does not get any.";
+
+/// `trusted` is whether the agent gets any: they can be set up while it
+/// waits for its turn.
+async fn start_all(
+    host: &ServiceHost<'_>,
+    site: ServiceSite,
+    starter: &Starter,
+    trusted: bool,
+) -> Done {
     let mut done = Done::default();
     let work = async {
         let mut workspace = as_it_is(host.store, site).await?;
@@ -120,6 +130,9 @@ async fn start_all(host: &ServiceHost<'_>, site: ServiceSite, starter: &Starter)
         }
         if for_a_run(&workspace).is_empty() {
             return Ok(());
+        }
+        if !trusted {
+            return Err(NOT_TRUSTED.to_owned());
         }
         check_usable(&workspace)?;
         if !for_a_run(&workspace)
@@ -176,17 +189,20 @@ pub async fn services_of_run(
     };
     let all = commands(&workspace["runtimeConfig"]["workspaceRuntime"]);
     let any = workspace["forRuns"] == true && !services(&all).is_empty();
-    if any && !agent_has_standard_trust(store, run.company_id, agent.id, Some(run.id)).await? {
-        return Err(RunFolderError::Refused(
-            "Services are set up for the runs of this task, and an agent whose work is not \
-             trusted does not get any."
-                .to_owned(),
-        ));
-    }
-    if !for_a_run(&workspace).is_empty() {
-        check_usable(&workspace).map_err(|why| RunFolderError::Refused(why.to_owned()))?;
-    } else if left_over(store, site, &workspace).await?.is_empty() {
+    let starts = !for_a_run(&workspace).is_empty();
+    let idle = !starts && left_over(store, site, &workspace).await?.is_empty();
+    if idle && !any {
         return Ok(Vec::new());
+    }
+    let trusted = agent_has_standard_trust(store, run.company_id, agent.id, Some(run.id)).await?;
+    if any && !trusted {
+        return Err(RunFolderError::Refused(NOT_TRUSTED.to_owned()));
+    }
+    if idle {
+        return Ok(Vec::new());
+    }
+    if starts {
+        check_usable(&workspace).map_err(|why| RunFolderError::Refused(why.to_owned()))?;
     }
     let home = what.home.ok_or_else(|| {
         RunFolderError::Refused("There is no folder for the logs of services".to_owned())
@@ -223,7 +239,7 @@ pub async fn services_of_run(
     };
     let mut late = false;
     let done = {
-        let work = beating(store, &claim, start_all(&host, site, &starter));
+        let work = beating(store, &claim, start_all(&host, site, &starter, trusted));
         tokio::pin!(work);
         tokio::select! {
             done = &mut work => done,

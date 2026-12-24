@@ -927,6 +927,15 @@ pub fn services(all: &[WorkspaceCommand]) -> Vec<&WorkspaceCommand> {
 /// run gets it; the server does not start it for people.
 pub const NEW: &str = "new";
 
+/// The state of a service that has none of its own. Where others have theirs
+/// it was set up after them, so nobody stopped it.
+fn usual_state<'a>(config: &'a Value, unsaid: &'a str) -> Option<&'a str> {
+    match config["desiredState"].as_str() {
+        Some("stopped") if config["serviceStates"].is_object() => Some(unsaid),
+        usual => usual,
+    }
+}
+
 /// Which services should run after an action on some of `count`, and in one
 /// word. One that is left to people stays so (TS
 /// `buildWorkspaceRuntimeDesiredStatePatch`).
@@ -948,7 +957,7 @@ fn wanted_or(
     unsaid: &str,
 ) -> (&'static str, Map<String, Value>) {
     let states = &config["serviceStates"];
-    let usual = config["desiredState"].as_str().unwrap_or(unsaid);
+    let usual = usual_state(config, unsaid).unwrap_or(unsaid);
     let mut next = Map::new();
     for at in 0..count {
         let key = at.to_string();
@@ -981,12 +990,7 @@ fn carried_with(before: &Value, mut config: Value, new: &str) -> Value {
     if before["desiredState"].is_null() && before["serviceStates"].is_null() {
         return config;
     }
-    // One without a state, where others have theirs, was set up after them:
-    // nobody stopped it.
-    let usual = match before["desiredState"].as_str() {
-        Some("stopped") if before["serviceStates"].is_object() => new,
-        usual => usual.unwrap_or("stopped"),
-    };
+    let usual = usual_state(before, new).unwrap_or("stopped");
     let all = commands(&before["workspaceRuntime"]);
     let known: HashMap<&str, &str> = services(&all)
         .into_iter()
@@ -1211,6 +1215,10 @@ mod tests {
         }
         let (_, states) = wanted_after(&unsaid, &["service:web".to_owned()], true, true);
         assert!(states.values().any(|state| state == NEW), "{states:?}");
+        unsaid["desiredState"] = json!("stopped");
+        unsaid["serviceStates"] = json!({ "1": "stopped" });
+        let (_, states) = wanted_after(&unsaid, &["service:web".to_owned()], true, true);
+        assert_eq!(json!(states), json!({ "0": NEW, "1": "running" }));
         let (word, states) = wanted_after(&now, &["service:web".to_owned()], true, false);
         assert_eq!(word, "running");
         assert_eq!(json!(states), json!({ "0": "stopped", "1": "running" }));
