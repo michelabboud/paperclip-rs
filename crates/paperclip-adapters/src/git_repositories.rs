@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::git_close::filled_submodules;
 use crate::git_worktree::{
     GitError, ask, folder_within, git, store_of, top_of, turn_of, worktrees,
 };
