@@ -3,6 +3,8 @@
 //!
 //! Git runs without the hooks of the repository and without the keys and
 //! settings of the server. Names are handed to it as full refs or hashes.
+//! Whoever can write the settings of a repository can still have it run a
+//! program as the server's user: a filter, or a helper for logins.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -10,6 +12,7 @@ use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// For what only looks at the repository or adds a worktree of it. A big
@@ -37,12 +40,15 @@ const PASSED_ON: [&str; 9] = [
     "SSL_CERT_DIR",
 ];
 /// Commands that the repository or an address could name.
-const WITHOUT: [&str; 4] = [
+const WITHOUT: [&str; 5] = [
     "core.hooksPath=/dev/null",
     "core.fsmonitor=false",
     "protocol.ext.allow=never",
     "submodule.recurse=false",
+    // Nothing that goes on after git is done.
+    "maintenance.auto=false",
 ];
+const USUAL_SSH: &str = "ssh";
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -50,6 +56,9 @@ pub enum GitError {
     NoGit(String),
     #[error("The folder of the project is not in a git repository")]
     NoRepository,
+    /// As when its `.git` names the one of another project.
+    #[error("The folder of the project belongs to a git repository that is somewhere else")]
+    RepositoryElsewhere,
     #[error("\"{0}\" is not a valid name of a branch")]
     BranchName(String),
     #[error("The base \"{base}\" was not found{}", because(.why))]
@@ -86,12 +95,23 @@ pub struct WorktreePlan {
     pub base: Option<String>,
     /// Where worktrees are kept, when not in the repository.
     pub parent: Option<PathBuf>,
+    /// The folder is known to be of the same work, so it is used again also
+    /// when that went on on another branch.
+    pub same_work: bool,
+}
+
+/// Where a worktree belongs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreePlace {
+    pub repository: PathBuf,
+    pub folder: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worktree {
     pub repository: PathBuf,
     pub folder: PathBuf,
+    /// The one it is on; `HEAD` when on none.
     pub branch: String,
     pub base: String,
     pub base_hash: String,
@@ -114,6 +134,20 @@ pub fn branch_name(text: &str) -> String {
     }
     let ends = |c: char| matches!(c, '-' | '/' | '.');
     let name: String = name.trim_matches(ends).chars().take(BRANCH_CHARS).collect();
+    // What git allows in no part of a name.
+    let parts = name.split('/').map(|part| {
+        let mut part = part.to_owned();
+        while part.contains("..") {
+            part = part.replace("..", ".");
+        }
+        let mut part = part.trim_matches('.');
+        while let Some(shorter) = part.strip_suffix(".lock") {
+            part = shorter.trim_end_matches('.');
+        }
+        part.to_owned()
+    });
+    let parts: Vec<String> = parts.filter(|part| !part.is_empty()).collect();
+    let name = parts.join("/");
     let name = name.trim_matches(ends);
     if name.is_empty() {
         USUAL_BRANCH.to_owned()
@@ -124,25 +158,45 @@ pub fn branch_name(text: &str) -> String {
 
 /// Addresses in a message without their login and query.
 fn without_logins(text: &str) -> String {
-    let words = text.split_inclusive(char::is_whitespace);
-    let clean = words.map(|word| {
-        let Some((scheme, rest)) = word.split_once("://") else {
-            return word.to_owned();
+    let mut parts = text.split("://");
+    let mut clean = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let ends = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>');
+        let (address, rest) = part.split_at(part.find(ends).unwrap_or(part.len()));
+        let (address, query) = match address.split_once('?') {
+            Some((address, _)) => (address, "?***"),
+            None => (address, ""),
         };
-        let end = rest.find(['/', '\'', '"']).unwrap_or(rest.len());
-        let (host, path) = rest.split_at(end);
-        let host = host.rsplit('@').next().unwrap_or(host);
-        let path = path.split_once('?').map_or(path.to_owned(), |(path, _)| {
-            let space = word.ends_with(char::is_whitespace);
-            format!("{path}?***{}", if space { " " } else { "" })
-        });
-        format!("{scheme}://{host}{path}")
-    });
-    clean.collect()
+        let address = address.rsplit('@').next().unwrap_or(address);
+        clean.push_str("://");
+        for text in [address, query, rest] {
+            clean.push_str(text);
+        }
+    }
+    clean
+}
+
+/// Git and what it started. All of them end when nobody waits any more: one
+/// that is left would go on writing.
+struct Group(Option<i32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(id) = self.0 {
+            use nix::sys::signal::{Signal, killpg};
+            let _ = killpg(nix::unistd::Pid::from_raw(id), Signal::SIGKILL);
+        }
+    }
 }
 
 /// Run git in `folder`. What it writes, or why not.
-async fn git(folder: &Path, args: &[&str], timeout: Duration) -> Result<String, GitError> {
+async fn git(
+    folder: &Path,
+    args: &[&str],
+    timeout: Duration,
+    ssh: &str,
+) -> Result<String, GitError> {
     let mut command = Command::new("git");
     command.env_clear();
     for key in PASSED_ON {
@@ -153,7 +207,10 @@ async fn git(folder: &Path, args: &[&str], timeout: Duration) -> Result<String, 
     command
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        // Empty, they go before what the repository names.
+        .env("GIT_ASKPASS", "")
+        .env("GIT_PROXY_COMMAND", "")
+        .env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"));
     for setting in WITHOUT {
         command.args(["-c", setting]);
     }
@@ -161,11 +218,22 @@ async fn git(folder: &Path, args: &[&str], timeout: Duration) -> Result<String, 
         .args(args)
         .current_dir(folder)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let done = tokio::time::timeout(timeout, command.output()).await;
-    let done = done
-        .map_err(|_| GitError::Timeout)?
-        .map_err(|err| GitError::NoGit(err.to_string()))?;
+    #[cfg(unix)]
+    command.process_group(0);
+    let no_git = |err: std::io::Error| GitError::NoGit(err.to_string());
+    let child = command.spawn().map_err(no_git)?;
+    let id = child.id().and_then(|id| i32::try_from(id).ok());
+    let done = child.wait_with_output();
+    tokio::pin!(done);
+    // Dropped before the child, whose id is free for others after that.
+    let mut group = Group(id);
+    let done = tokio::time::timeout(timeout, &mut done).await;
+    let done = done.map_err(|_| GitError::Timeout)?;
+    group.0 = None;
+    let done = done.map_err(no_git)?;
     if done.status.success() {
         let said = String::from_utf8_lossy(&done.stdout);
         return Ok(said.trim_end_matches(['\n', '\r']).to_owned());
@@ -176,7 +244,7 @@ async fn git(folder: &Path, args: &[&str], timeout: Duration) -> Result<String, 
 }
 
 async fn ask(folder: &Path, args: &[&str]) -> Result<String, GitError> {
-    git(folder, args, LOCAL_TIMEOUT).await
+    git(folder, args, LOCAL_TIMEOUT, USUAL_SSH).await
 }
 
 /// `None` when git says no, as for a ref that is not there.
@@ -201,21 +269,38 @@ async fn hash_of(repository: &Path, name: &str) -> Result<Option<String>, GitErr
     maybe(repository, &args).await
 }
 
-/// The repository a folder belongs to: for a worktree the one it is of.
+/// The folder git works in, for one that is in a repository.
+async fn top_of(folder: &Path) -> Result<Option<PathBuf>, GitError> {
+    let top = maybe(folder, &["rev-parse", "--show-toplevel"]).await?;
+    match top.filter(|top| !top.is_empty()) {
+        Some(top) => Ok(Some(tokio::fs::canonicalize(top).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Where the commits and branches of a repository are.
+async fn store_of(top: &Path) -> Result<PathBuf, GitError> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    Ok(tokio::fs::canonicalize(ask(top, &args).await?).await?)
+}
+
+/// The repository a folder belongs to: for a worktree the one it is of. Its
+/// files and settings can name another one, so that has to know the folder.
 async fn repository_of(folder: &Path) -> Result<PathBuf, GitError> {
-    let top = ["rev-parse", "--show-toplevel"];
-    let own = maybe(folder, &top).await?;
-    let own = own.filter(|own| !own.is_empty());
-    let own = tokio::fs::canonicalize(own.ok_or(GitError::NoRepository)?).await?;
-    let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let common = tokio::fs::canonicalize(ask(&own, &common).await?).await?;
+    let folder = tokio::fs::canonicalize(folder).await?;
+    let own = top_of(&folder).await?.ok_or(GitError::NoRepository)?;
+    let known = worktrees(&own).await?;
+    if !folder.starts_with(&own) || !known.iter().any(|one| one.folder == own) {
+        return Err(GitError::RepositoryElsewhere);
+    }
     // Not so for a bare one, or one whose `.git` is kept elsewhere.
-    if let Some(first) = common.parent()
-        && first != own
-        && let Some(found) = maybe(first, &top).await?
-        && tokio::fs::canonicalize(found).await? == first
+    if let Some(first) = known.first().map(|one| &one.folder)
+        && *first != own
+        && first.is_dir()
+        && top_of(first).await?.as_ref() == Some(first)
+        && store_of(first).await? == store_of(&own).await?
     {
-        return Ok(first.to_owned());
+        return Ok(first.clone());
     }
     Ok(own)
 }
@@ -237,11 +322,18 @@ async fn fetch(repository: &Path, remote: &str, branch: &str) -> Result<(), GitE
         "--quiet",
         "--no-tags",
         "--no-recurse-submodules",
+        "--upload-pack=git-upload-pack",
         "--end-of-options",
         remote,
         &refs,
     ];
-    git(repository, &args, FETCH_TIMEOUT).await.map(|_| ())
+    // As the user of the host set it for all repositories.
+    let own = ["config", "--global", "--get", "core.sshCommand"];
+    let own = maybe(repository, &own).await?;
+    let ssh = own.filter(|own| !own.trim().is_empty());
+    let ssh = ssh.as_deref().unwrap_or(USUAL_SSH);
+    git(repository, &args, FETCH_TIMEOUT, ssh).await?;
+    Ok(())
 }
 
 struct Base {
@@ -361,17 +453,31 @@ async fn is_branch(repository: &Path, name: &str) -> Result<bool, GitError> {
     Ok(maybe(repository, &args).await?.is_some())
 }
 
-/// The worktrees git knows of, the repository's own folder first, with the
-/// full name of the branch each is on.
-async fn worktrees(repository: &Path) -> Result<Vec<(PathBuf, Option<String>)>, GitError> {
+/// A worktree git knows of.
+struct Known {
+    folder: PathBuf,
+    /// The full name of its branch.
+    on: Option<String>,
+    /// Git was stopped while it wrote the files.
+    unfinished: bool,
+}
+
+/// All of them, the repository's own folder first.
+async fn worktrees(repository: &Path) -> Result<Vec<Known>, GitError> {
     let said = ask(repository, &["worktree", "list", "--porcelain"]).await?;
-    let mut found: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut found: Vec<Known> = Vec::new();
     for line in said.lines() {
         if let Some(folder) = line.strip_prefix("worktree ") {
-            found.push((PathBuf::from(folder), None));
-        } else if let (Some(branch), Some(last)) = (line.strip_prefix("branch "), found.last_mut())
-        {
-            last.1 = Some(branch.to_owned());
+            found.push(Known {
+                folder: PathBuf::from(folder),
+                on: None,
+                unfinished: false,
+            });
+        } else if let Some(last) = found.last_mut() {
+            if let Some(branch) = line.strip_prefix("branch ") {
+                last.on = Some(branch.to_owned());
+            }
+            last.unfinished |= line == "locked initializing";
         }
     }
     Ok(found)
@@ -400,77 +506,114 @@ async fn parent_of(repository: &Path, own: Option<&Path>) -> Result<PathBuf, Git
             return Err(GitError::ParentOutside);
         }
     }
-    // They are not files of the repository around them.
-    let ignore = parent.join(".gitignore");
-    if tokio::fs::symlink_metadata(&ignore).await.is_err() {
-        tokio::fs::write(&ignore, "*\n").await?;
+    // They are not files of the repository around them. One that is there
+    // stays, and a link is not followed.
+    let mut ignore = tokio::fs::OpenOptions::new();
+    let ignore = ignore.write(true).create_new(true);
+    match ignore.open(parent.join(".gitignore")).await {
+        Ok(mut file) => {
+            file.write_all(b"*\n").await?;
+            file.flush().await?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err.into()),
     }
     Ok(parent)
 }
 
+/// One folder per branch, with nothing between it and its parent. No name of
+/// a branch made here holds a `+`.
+fn folder_in(parent: &Path, branch: &str) -> PathBuf {
+    parent.join(branch.replace('/', "+"))
+}
+
+/// Where the worktree of a plan is, or would be.
+pub async fn place_of(plan: &WorktreePlan) -> Result<WorktreePlace, GitError> {
+    let repository = repository_of(&plan.folder).await?;
+    if !is_branch(&repository, &plan.branch).await? {
+        return Err(GitError::BranchName(plan.branch.clone()));
+    }
+    let parent = parent_of(&repository, plan.parent.as_deref()).await?;
+    let folder = folder_in(&parent, &plan.branch);
+    Ok(WorktreePlace { repository, folder })
+}
+
 /// Make the worktree, or find it again.
 pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
-    let repository = repository_of(&plan.folder).await?;
+    let WorktreePlace { repository, folder } = place_of(plan).await?;
     let branch = plan.branch.clone();
-    if !is_branch(&repository, &branch).await? {
-        return Err(GitError::BranchName(branch));
-    }
     let turn = turn_of(&repository);
     let _turn = turn.lock().await;
 
     let mut warnings = Vec::new();
     let base = base_of(&repository, plan.base.as_deref(), &mut warnings).await;
-    let parent = parent_of(&repository, plan.parent.as_deref()).await?;
-    // One folder per branch, with nothing between it and its parent. No name
-    // of a branch made here holds a `+`.
-    let folder = parent.join(branch.replace('/', "+"));
+    let place = folder
+        .to_str()
+        .ok_or_else(|| GitError::Failed("the folder has a name git cannot be told".to_owned()))?;
     let full = format!("refs/heads/{branch}");
-    let known = worktrees(&repository).await?;
-    let on_branch = known.iter().enumerate();
-    let on_branch = on_branch.filter(|(_, (_, on))| on.as_ref() == Some(&full));
+    let mut known = worktrees(&repository).await?;
+    // The first is the repository itself, which is no worktree of ours.
+    let ours = |known: &[Known]| known.iter().skip(1).position(|one| one.folder == folder);
+    if ours(&known).is_some_and(|at| known[at + 1].unfinished) {
+        // Nobody worked in it yet. Twice, as git keeps it locked.
+        let remove = ["worktree", "remove", "--force", "--force"];
+        let args = [&remove[..], &["--end-of-options", place]].concat();
+        ask(&repository, &args).await?;
+        known = worktrees(&repository).await?;
+    }
+    let listed = ours(&known).map(|at| &known[at + 1]);
     let there = tokio::fs::symlink_metadata(&folder).await.ok();
-    for (at, (used, _)) in on_branch {
-        // The first is the repository itself, which is no worktree of ours.
-        if at > 0 && *used == folder && there.as_ref().is_some_and(|there| there.is_dir()) {
-            let own = hash_of(&repository, &full).await?.unwrap_or_default();
-            let base = match base {
-                Ok(base) => base,
-                // Known no more, and not needed any more.
-                Err(GitError::NoBase { base, .. }) => Base {
-                    name: base,
-                    hash: own,
-                },
-                Err(err) => return Err(err),
-            };
-            return Ok(Worktree {
-                repository,
-                folder,
-                branch,
-                base: base.name,
-                base_hash: base.hash,
-                created: false,
-                branch_created: false,
-                warnings,
-            });
+    if let Some(listed) = listed
+        && there.as_ref().is_some_and(|there| there.is_dir())
+        && (listed.on.as_ref() == Some(&full) || plan.same_work)
+    {
+        let on = listed.on.as_deref().unwrap_or("HEAD");
+        let on = on.strip_prefix("refs/heads/").unwrap_or(on).to_owned();
+        if on != branch {
+            warnings.push(format!(
+                "Work in this folder went on on \"{on}\" and not on \"{branch}\""
+            ));
         }
-        if *used != folder || there.is_some() {
-            return Err(GitError::BranchInUse {
-                branch,
-                folder: used.clone(),
-            });
-        }
-        // Git remembers one that somebody removed by hand; see below.
+        let base = match base {
+            Ok(base) => base,
+            // Known no more, and not needed any more.
+            Err(GitError::NoBase { base, .. }) => Base {
+                name: base,
+                hash: hash_of(&folder, "HEAD").await?.unwrap_or_default(),
+            },
+            Err(err) => return Err(err),
+        };
+        return Ok(Worktree {
+            repository,
+            folder,
+            branch: on,
+            base: base.name,
+            base_hash: base.hash,
+            created: false,
+            branch_created: false,
+            warnings,
+        });
+    }
+    // Git remembers one that somebody removed by hand; that is made again.
+    let gone = listed.is_some() && there.is_none();
+    let used = known.iter().find(|one| one.on.as_ref() == Some(&full));
+    if let Some(used) = used
+        && !(gone && used.folder == folder)
+    {
+        return Err(GitError::BranchInUse {
+            branch,
+            folder: used.folder.clone(),
+        });
     }
     if there.is_some() {
         return Err(GitError::FolderInUse { branch, folder });
     }
     let base = base?;
-    let place = folder
-        .to_str()
-        .ok_or_else(|| GitError::Failed("the folder has a name git cannot be told".to_owned()))?;
     let exists = hash_of(&repository, &full).await?.is_some();
-    // Twice `--force` would take a locked one; once only one that is gone.
-    let mut args = vec!["worktree", "add", "--force"];
+    let mut args = vec!["worktree", "add"];
+    if gone {
+        args.push("--force");
+    }
     if exists {
         args.extend(["--end-of-options", place, &branch]);
         warnings.push(format!(
@@ -480,7 +623,19 @@ pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
         args.extend(["--no-track", "-b", &branch]);
         args.extend(["--end-of-options", place, &base.hash]);
     }
-    ask(&repository, &args).await?;
+    if let Err(err) = ask(&repository, &args).await {
+        // Else it would be taken for somebody else's the next time. Git does
+        // so only while nothing was added to it.
+        if !exists && matches!(err, GitError::Failed(_)) {
+            let args = ["update-ref", "-d", &full, &base.hash];
+            maybe(&repository, &args).await?;
+        }
+        return Err(err);
+    }
+    // Somebody could have put a link on the way meanwhile.
+    if tokio::fs::canonicalize(&folder).await? != folder {
+        return Err(GitError::ParentOutside);
+    }
     Ok(Worktree {
         repository,
         folder,
@@ -544,6 +699,7 @@ mod tests {
                 branch: branch.to_owned(),
                 base: base.map(str::to_owned),
                 parent: None,
+                same_work: false,
             }
         }
 
@@ -563,6 +719,9 @@ mod tests {
             ("--force", "force"),
             ("feature/x.", "feature/x"),
             ("Ünïcode", "n-code"),
+            ("update-Cargo.lock", "update-Cargo"),
+            ("v1..v2//.env", "v1.v2/env"),
+            ("a/.lock.lock./b", "a/lock/b"),
             ("  ../ ", "paperclip-work"),
         ] {
             assert_eq!(branch_name(text), name, "{text}");
@@ -577,6 +736,8 @@ mod tests {
         assert!(!clean.contains("word"), "{clean}");
         assert!(clean.contains("host.test/a.git/"), "{clean}");
         assert_eq!(without_logins("no address, a@b"), "no address, a@b");
+        let two = "'https://a:word@one.test' https://two.test?key=word,ssh://b:word@three.test";
+        assert!(!without_logins(two).contains("word"));
     }
 
     #[tokio::test]
@@ -660,7 +821,8 @@ mod tests {
         let why = home.refused("theirs", None).await;
         assert!(matches!(why, GitError::BranchInUse { .. }), "{why}");
         // Told without the folder.
-        assert!(!why.to_string().contains("out"), "{why}");
+        let out = home.0.join("out");
+        assert!(!why.to_string().contains(&*out.to_string_lossy()), "{why}");
 
         let parent = home.0.join("near/.paperclip/worktrees");
         std::fs::create_dir_all(parent.join("taken")).unwrap();
@@ -677,6 +839,56 @@ mod tests {
             let why = home.refused(name, None).await;
             assert!(matches!(why, GitError::BranchName(_)), "{name} {why}");
         }
+    }
+
+    /// The server can be stopped while git writes the files.
+    #[tokio::test]
+    async fn one_that_was_not_finished_is_made_again() {
+        let home = Home::new();
+        let made = home.made("one", None).await;
+        let notes = home.0.join("near/.git/worktrees/one");
+        std::fs::write(notes.join("locked"), "initializing").unwrap();
+        std::fs::remove_file(made.folder.join("file")).unwrap();
+        let again = home.made("one", None).await;
+        assert!(again.created, "{again:?}");
+        assert!(again.folder.join("file").exists());
+    }
+
+    #[tokio::test]
+    async fn the_same_work_goes_on_on_another_branch() {
+        let home = Home::new();
+        let made = home.made("one", None).await;
+        let folder = made.folder.to_str().unwrap();
+        home.git(folder, &["checkout", "-qb", "other"]);
+        let why = home.refused("one", None).await;
+        assert!(matches!(why, GitError::FolderInUse { .. }), "{why}");
+        let mut plan = home.plan("one", None);
+        plan.same_work = true;
+        let again = make_worktree(&plan).await.unwrap();
+        assert!(!again.created);
+        assert_eq!((again.branch.as_str(), again.warnings.len()), ("other", 1));
+    }
+
+    #[tokio::test]
+    async fn a_folder_cannot_name_the_repository_of_another_project() {
+        let home = Home::new();
+        let other = home.0.join("far/.git");
+        let mine = home.0.join("mine");
+        std::fs::create_dir(&mine).unwrap();
+        std::fs::write(mine.join(".git"), format!("gitdir: {}\n", other.display())).unwrap();
+        let far = home.0.join("far");
+        let named = ["config", "core.worktree", far.to_str().unwrap()];
+        home.git("near", &named);
+        for folder in ["mine", "near"] {
+            let mut plan = home.plan("one", None);
+            plan.folder = home.0.join(folder);
+            let why = make_worktree(&plan).await.unwrap_err();
+            assert!(
+                matches!(why, GitError::RepositoryElsewhere),
+                "{folder} {why}"
+            );
+        }
+        assert_eq!(home.git("far", &["branch", "--list", "one"]), "");
     }
 
     #[tokio::test]

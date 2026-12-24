@@ -141,9 +141,12 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 
 ## Decisions for worktrees (E2c)
 
-- G1 Git runs without hooks, without the watcher a repository can name, and
-  with the user's own access only. Filters set up in a repository, such as
-  the one for large files, do run, as in TS: a checkout is wrong without.
+- G1 Git runs without hooks, without the watcher and most other programs a
+  repository can name, and with the user's own access only. Filters, such as
+  the one for large files, and helpers for logins do run, as in TS: a checkout
+  or a fetch is wrong without. So who can write the `.git` of a repository can
+  have the server run a program as its user, and can have it fetch from any
+  address that user reaches. Agents run as that user as well.
 - G2 One folder per branch, `.paperclip/worktrees/<branch>` with `+` for `/`.
   A link on the way to it is refused. TS nests folders.
 - G3 A branch that is checked out elsewhere, or a folder that is no worktree
@@ -152,6 +155,10 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   and follows no remote branch, so a push names where it goes.
 - G5 Without a base the branch the remote calls its usual one counts, then
   `master` and `main`. TS tries `master` before asking the remote.
+- G7 A folder whose `.git` or settings lead to another repository is refused,
+  and so is one git keeps apart from its files, as for a submodule.
+- G8 A worktree git was stopped in the middle of is made again. One a task
+  works in is used again also when the agent went to another branch in it.
 - G6 An old worktree is not moved to a newer base by itself (TS does while
   nothing was done in it).
 

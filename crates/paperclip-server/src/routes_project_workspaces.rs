@@ -536,9 +536,17 @@ async fn patch_workspace(
         serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))?;
     let mut change = body.restored(saved)?.checked(&actor)?;
     drop_unchanged(&mut change, saved);
-    let states = change.runtime_config.iter().flatten().next();
-    let states = states.is_some_and(|config| config.contains_key("serviceStates"));
-    change.settle_services = (!states).then_some(carried);
+    let config = change.runtime_config.iter_mut().flatten().next();
+    let mut said = false;
+    if let Some(config) = config {
+        said = config.contains_key("serviceStates") || config.contains_key("desiredState");
+        // One word for all of them counts for each.
+        if said {
+            let states = config.entry("serviceStates");
+            states.or_insert(Value::Null);
+        }
+    }
+    change.settle_services = (!said).then_some(carried);
     let moved = change.cwd.as_ref();
     let moved = moved.is_some_and(|cwd| cwd.as_deref() != saved["cwd"].as_str());
     if moved && matches!(actor, Actor::Agent { .. }) && !saved["sharedWorkspaceKey"].is_null() {

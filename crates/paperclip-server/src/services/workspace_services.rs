@@ -661,7 +661,10 @@ pub async fn start_wanted(state: AppState) {
             Ok(wanted) => wanted,
             Err(err) => {
                 tracing::error!(?err, "could not look which services should run");
-                return;
+                tokio::select! {
+                    () = tokio::time::sleep(BUSY_INTERVAL) => continue,
+                    () = state.shutdown.cancelled() => return,
+                }
             }
         };
         let mut busy = Vec::new();
