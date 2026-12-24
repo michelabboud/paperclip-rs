@@ -703,7 +703,7 @@ async fn get_secret(
 /// value. Value changes go through `POST .../{id}/rotate`.
 /// Owner references are immutable here (unknown-field 422);
 /// user-scope rows are patchable by their owner only.
-async fn patch_secret(
+pub(crate) async fn patch_secret(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, id)): Path<(String, String)>,
@@ -779,7 +779,7 @@ async fn patch_secret(
 /// fence — user-scope rows answer 404 here), board only. Bumps
 /// the version, supersedes the prior version row, and stamps
 /// `lastRotatedAt` in the store transaction.
-async fn rotate_secret_value(
+pub(crate) async fn rotate_secret_value(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, id)): Path<(String, String)>,
@@ -827,7 +827,7 @@ async fn rotate_secret_value(
 /// Binding usage read (Phase 12 S3): company-scope only, board
 /// only. Bindings are the raw `company_secret_bindings` rows for
 /// this secret in this company.
-async fn secret_usage(
+pub(crate) async fn secret_usage(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, id)): Path<(String, String)>,
@@ -881,7 +881,7 @@ async fn list_catalog(
     json_response(StatusCode::OK, Value::Array(items))
 }
 
-async fn delete_secret(
+pub(crate) async fn delete_secret(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, id)): Path<(String, String)>,
@@ -1827,7 +1827,7 @@ async fn entity_audit(
         .map_err(ApiError::from)
 }
 
-fn not_found_provider_config() -> ApiError {
+pub(crate) fn not_found_provider_config() -> ApiError {
     ApiError::not_found("Provider vault not found")
 }
 
@@ -2086,7 +2086,7 @@ async fn create_provider_config(
     json_response(StatusCode::CREATED, provider_config_json(&created))
 }
 
-async fn get_provider_config(
+pub(crate) async fn get_provider_config(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, id)): Path<(String, String)>,
@@ -2097,7 +2097,7 @@ async fn get_provider_config(
     json_response(StatusCode::OK, provider_config_json(&config))
 }
 
-async fn patch_provider_config(
+pub(crate) async fn patch_provider_config(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, id)): Path<(String, String)>,
@@ -2181,7 +2181,7 @@ async fn patch_provider_config(
     json_response(StatusCode::OK, provider_config_json(&updated))
 }
 
-async fn delete_provider_config(
+pub(crate) async fn delete_provider_config(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, id)): Path<(String, String)>,
@@ -2213,7 +2213,7 @@ async fn delete_provider_config(
     json_response(StatusCode::OK, provider_config_json(&removed))
 }
 
-async fn set_default_provider_config(
+pub(crate) async fn set_default_provider_config(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, id)): Path<(String, String)>,
@@ -2245,7 +2245,7 @@ async fn set_default_provider_config(
     json_response(StatusCode::OK, provider_config_json(&updated))
 }
 
-async fn provider_config_health_check(
+pub(crate) async fn provider_config_health_check(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, id)): Path<(String, String)>,

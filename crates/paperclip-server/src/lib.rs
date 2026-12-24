@@ -82,6 +82,7 @@ pub mod routes_routine_annotations;
 pub mod routes_routines;
 pub mod routes_runner;
 pub mod routes_scheduler_heartbeats;
+pub mod routes_secret_addresses;
 pub mod routes_secrets;
 pub mod routes_setup_progress_read;
 pub mod routes_skill_policy;
@@ -364,6 +365,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_auth::routes())
         .merge(routes_adapters::routes())
         .merge(routes_llms::routes())
+        .merge(routes_secret_addresses::routes())
         .merge(routes_secrets::routes())
         .merge(routes_environments::routes())
         .merge(routes_mcp3::routes())
@@ -1652,6 +1654,36 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/secrets/{id}/usage",
         &["get"],
         "List a secret's binding usage",
+    ),
+    (
+        "/api/secret-provider-configs/{id}",
+        &["get", "patch", "delete"],
+        "Read, change or remove a provider vault",
+    ),
+    (
+        "/api/secret-provider-configs/{id}/default",
+        &["post"],
+        "Make a provider vault the default one",
+    ),
+    (
+        "/api/secret-provider-configs/{id}/health",
+        &["post"],
+        "Check a provider vault",
+    ),
+    (
+        "/api/secrets/{id}",
+        &["patch", "delete"],
+        "Change or delete a secret",
+    ),
+    (
+        "/api/secrets/{id}/usage",
+        &["get"],
+        "List where a secret is used",
+    ),
+    (
+        "/api/secrets/{id}/rotate",
+        &["post"],
+        "Give a secret a new value",
     ),
     // Phase 16 X2 (INT integration): board access-events list
     // and the reduced run-bound agent-me core (no secrets:read

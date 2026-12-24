@@ -4216,3 +4216,107 @@ async fn making_and_changing_agents_takes_the_right_to() {
     give().await.unwrap();
     assert_eq!(role().await.as_deref(), Some("viewer"));
 }
+
+/// Secrets and vaults by their own address: the company is that of the row.
+#[tokio::test]
+async fn secrets_are_reached_without_naming_their_company() {
+    let w = World::new().await;
+    let home = std::env::temp_dir().join(format!("task-privacy-{}", Uuid::new_v4()));
+    let config = Config::from_getter(|key| match key {
+        "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+        "PAPERCLIP_SECRETS_MASTER_KEY" => Some("01234567890123456789012345678901".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    let w = World {
+        router: app(AppState::new(w.store.clone(), config)),
+        ..w
+    };
+    // Someone of another company.
+    const FAR: &str = "privacy-far-key";
+    let other = w.store.create_company("Other", "OTH").await.unwrap().id;
+    let far = w.store.create_user(FAR, "far@example.test", None).await;
+    let far = far.unwrap().id;
+    let named = far.to_string();
+    let joined = w
+        .store
+        .ensure_membership(other, "user", &named, Some("owner"));
+    joined.await.unwrap();
+    let hash = hash_agent_key(FAR);
+    let key = w
+        .store
+        .create_board_key(far, None, FAR, &hash, None, None, None);
+    key.await.unwrap();
+
+    let base = format!("/api/companies/{}", w.company);
+    let body = json!({ "name": "PLACE", "value": "one" });
+    let (status, made) = w
+        .send("POST", &format!("{base}/secrets"), ADMIN, Some(body))
+        .await;
+    assert!(status.is_success(), "{made}");
+    let secret = format!("/api/secrets/{}", made["id"].as_str().unwrap());
+    let body = json!({ "provider": "local_encrypted", "displayName": "Vault", "config": {} });
+    let vaults = format!("{base}/secret-provider-configs");
+    let (status, made) = w.send("POST", &vaults, ADMIN, Some(body)).await;
+    assert!(status.is_success(), "{made}");
+    let vault = format!(
+        "/api/secret-provider-configs/{}",
+        made["id"].as_str().unwrap()
+    );
+    let calls = |secret: &str, vault: &str| {
+        [
+            ("GET", vault.to_owned(), None),
+            (
+                "PATCH",
+                vault.to_owned(),
+                Some(json!({ "displayName": "New" })),
+            ),
+            ("POST", format!("{vault}/default"), None),
+            ("POST", format!("{vault}/health"), None),
+            ("GET", format!("{secret}/usage"), None),
+            (
+                "PATCH",
+                secret.to_owned(),
+                Some(json!({ "description": "Where" })),
+            ),
+            (
+                "POST",
+                format!("{secret}/rotate"),
+                Some(json!({ "value": "two" })),
+            ),
+            ("DELETE", secret.to_owned(), None),
+            ("DELETE", vault.to_owned(), None),
+        ]
+    };
+    // To others a row is missing, exactly like one that never was.
+    let never = Uuid::now_v7();
+    let none = calls(
+        &format!("/api/secrets/{never}"),
+        &format!("/api/secret-provider-configs/{never}"),
+    );
+    for ((method, path, body), (_, missing, _)) in calls(&secret, &vault).into_iter().zip(none) {
+        let told = w.send(method, &path, FAR, body.clone()).await;
+        assert_eq!(told.0, StatusCode::NOT_FOUND, "{method} {path} {}", told.1);
+        let absent = w.send(method, &missing, ADMIN, body.clone()).await;
+        assert_eq!(told, absent, "{method} {path}");
+        let (status, _) = w.send(method, &path, AGENT, body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        if method != "GET" {
+            let (status, _) = w.send(method, &path, VIEWER, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+    }
+    let mut said = Vec::new();
+    for (method, path, body) in calls(&secret, &vault) {
+        let (status, body) = w.send(method, &path, ADMIN, body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path} {body}");
+        said.push(body);
+    }
+    assert_eq!(said[1]["displayName"], "New");
+    assert_eq!(said[2]["isDefault"], true);
+    assert_eq!(said[4]["bindings"], json!([]));
+    assert_eq!(said[5]["description"], "Where");
+    assert_eq!(said[7], json!({ "ok": true }));
+    let (status, _) = w.send("DELETE", &secret, ADMIN, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
