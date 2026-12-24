@@ -449,7 +449,10 @@ async fn snapshot(
             let saved = run(&files, &["ls-files", "-z"]).await?;
             warnings.extend(left_out(&new, &saved));
         }
-        let deleted = run(&files, &["ls-files", "--deleted", "-z"]).await?;
+        // Also one that a folder took the place of, or that is now behind a
+        // link: `ls-files --deleted` does not name those.
+        let missing = ["diff-files", "--name-only", "--diff-filter=D", "-z"];
+        let deleted = run(&files, &missing).await?;
         let deleted = deleted.split('\0').filter(|one| !one.is_empty());
         let deleted: Vec<&str> = deleted.filter(|one| !absent.contains(*one)).collect();
         if !deleted.is_empty() {
@@ -950,16 +953,12 @@ async fn in_the_way(
         let names = said.split('\0').filter(|name| !name.is_empty());
         names.map(str::to_owned).collect()
     };
-    // As one that is to be added, but was not: git forgets it with the index.
+    // What git knows and was not saved, as one that is to be added, but was
+    // not: git forgets it with the index.
     let held: HashSet<String> = names(run(&["ls-files", "-z"]).await?).into_iter().collect();
-    for name in names(ask(folder, &["ls-files", "-z"]).await?) {
-        if !held.contains(&name) && !is_gone(&folder.join(&name)).await.unwrap_or(false) {
-            return Ok(Some(name));
-        }
-    }
-    // Where files come that are not there now: what is in that place, below
-    // it, or instead of a folder above it.
-    let mut places = std::collections::BTreeSet::new();
+    let mut asked = names(ask(folder, &["ls-files", "-z"]).await?);
+    asked.retain(|name| !held.contains(name));
+    // And where files come that are not there now.
     for tree in trees {
         let args = [
             "diff-tree",
@@ -971,20 +970,23 @@ async fn in_the_way(
             tree,
             work,
         ];
-        for name in names(ask(repository, &args).await?) {
-            if name.contains(char::REPLACEMENT_CHARACTER) {
-                // Not to be asked about by this name.
-                return Ok(Some(name));
-            }
-            let above = Path::new(&name).ancestors().skip(1);
-            for above in above.filter(|above| !above.as_os_str().is_empty()) {
-                let found = tokio::fs::symlink_metadata(folder.join(above)).await;
-                if found.is_ok_and(|found| !found.is_dir()) {
-                    places.insert(above.to_string_lossy().into_owned());
-                }
-            }
-            places.insert(name);
+        asked.extend(names(ask(repository, &args).await?));
+    }
+    // What is in that place, below it, or instead of a folder above it.
+    let mut places = std::collections::BTreeSet::new();
+    for name in asked {
+        if name.contains(char::REPLACEMENT_CHARACTER) {
+            // Not to be asked about by this name.
+            return Ok(Some(name));
         }
+        let above = Path::new(&name).ancestors().skip(1);
+        for above in above.filter(|above| !above.as_os_str().is_empty()) {
+            let found = tokio::fs::symlink_metadata(folder.join(above)).await;
+            if found.is_ok_and(|found| !found.is_dir()) {
+                places.insert(above.to_string_lossy().into_owned());
+            }
+        }
+        places.insert(name);
     }
     let places: Vec<&str> = places.iter().map(String::as_str).collect();
     for some in places.chunks(NAMES_AT_ONCE) {
@@ -1267,6 +1269,86 @@ mod tests {
             let left = std::fs::read_to_string(one.folder.join(in_the_way)).unwrap();
             assert_eq!(left, "real");
             assert!(one.folder.join(".gitignore").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn what_took_the_place_of_a_file_is_saved_or_stays() {
+        // Each on a branch that still has `data` and `a/b`. What git ignores,
+        // what is in the way of going back, and what is saved else.
+        type Change = fn(&Path);
+        let cases: [(&str, Option<&str>, &str, Change); 6] = [
+            ("*.log", Some("data/x.log"), "", |at| {
+                std::fs::remove_file(at.join("data")).unwrap();
+                std::fs::create_dir(at.join("data")).unwrap();
+                std::fs::write(at.join("data/x.log"), "real").unwrap();
+            }),
+            ("/a", Some("a"), "", |at| {
+                std::fs::create_dir(at.join("near")).unwrap();
+                std::fs::write(at.join("near/b"), "real").unwrap();
+                std::fs::remove_dir_all(at.join("a")).unwrap();
+                std::os::unix::fs::symlink("near", at.join("a")).unwrap();
+            }),
+            ("*.log", None, "a", |at| {
+                std::fs::remove_dir_all(at.join("a")).unwrap();
+                std::fs::write(at.join("a"), "real").unwrap();
+            }),
+            ("*.log", None, "data/x", |at| {
+                std::fs::remove_file(at.join("data")).unwrap();
+                std::fs::create_dir(at.join("data")).unwrap();
+                std::fs::write(at.join("data/x"), "real").unwrap();
+            }),
+            ("*.log", None, "a", |at| {
+                std::fs::create_dir(at.join("near")).unwrap();
+                std::fs::write(at.join("near/b"), "real").unwrap();
+                std::fs::remove_dir_all(at.join("a")).unwrap();
+                std::os::unix::fs::symlink("near", at.join("a")).unwrap();
+            }),
+            ("*.log", None, ".gitignore", |at| {
+                std::fs::remove_file(at.join("data")).unwrap();
+                std::fs::create_dir(at.join("data")).unwrap();
+            }),
+        ];
+        let home = Home::new();
+        for (turn, (rule, in_the_way, new, change)) in cases.into_iter().enumerate() {
+            let one = made(&home, &format!("one-{turn}")).await;
+            let at = one.folder.to_string_lossy().into_owned();
+            std::fs::create_dir(one.folder.join("a")).unwrap();
+            for name in ["data", "a/b"] {
+                std::fs::write(one.folder.join(name), "committed").unwrap();
+            }
+            home.git(&at, &["add", "."]);
+            home.git(&at, &["commit", "-q", "-m", "all"]);
+            home.git(&at, &["checkout", "-q", "-b", &format!("other-{turn}")]);
+            std::fs::write(one.folder.join(".gitignore"), format!("{rule}\n")).unwrap();
+            change(&one.folder);
+            let plan = ClosePlan {
+                rescue: format!("rescue-{turn}"),
+                ..plan(&home, &one)
+            };
+            let saved = save_work(&plan).await.unwrap();
+            let rescue = saved.rescued.clone().unwrap();
+            let kept = home.git(&at, &["ls-tree", "-r", "--name-only", &rescue]);
+            let kept: Vec<&str> = kept.lines().collect();
+            // It does not claim to have what is not there any more.
+            assert!(
+                !(kept.contains(&"data") && kept.contains(&"a/b")),
+                "{kept:?}"
+            );
+            let back = back_to_branch(&plan, &saved, &one.branch).await;
+            if let Some(in_the_way) = in_the_way {
+                let named = matches!(&back, Err(GitError::InTheWay(name)) if name == in_the_way);
+                assert!(named, "{turn} {back:?}");
+                assert!(one.folder.join(in_the_way).symlink_metadata().is_ok());
+                assert!(!kept.contains(&in_the_way), "{kept:?}");
+                continue;
+            }
+            assert!(back.is_ok(), "{turn} {back:?}");
+            assert!(kept.contains(&new), "{turn} {kept:?}");
+            for name in ["data", "a/b"] {
+                let text = std::fs::read_to_string(one.folder.join(name)).unwrap();
+                assert_eq!(text, "committed", "{turn}");
+            }
         }
     }
 

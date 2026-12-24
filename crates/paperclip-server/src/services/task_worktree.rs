@@ -437,8 +437,10 @@ async fn one_worktree_of(
     // were made from what was asked for then.
     let mut not_agreed = claimed.not_agreed.clone();
     not_agreed.take_if(|before| agreed && *before == asked);
+    // One that was closed, and that a run did not get to open.
+    let begun = had.as_ref().is_some_and(|had| had.reopening);
     if runs && not_agreed.is_some() {
-        if fresh {
+        if fresh || (begun && !new.taken) {
             store.forget_worktree(id).await?;
         }
         return Err(old_branch(NOT_AGREED.to_owned()));
@@ -458,7 +460,6 @@ async fn one_worktree_of(
         Err(err) => {
             // One git was stopped in is known again the next time.
             // One that was closed is closed again.
-            let begun = had.as_ref().is_some_and(|had| had.reopening);
             if (fresh || begun)
                 && !matches!(err, GitError::Timeout | GitError::Stopped)
                 && let Err(err) = store.forget_worktree(id).await
