@@ -20,7 +20,9 @@ pub mod issue_privacy;
 pub mod queued_comments;
 pub mod resource_visibility;
 pub mod routine_changes;
+pub mod routine_dispatch;
 pub mod routine_revisions;
+pub mod routine_variables;
 pub mod tree_control;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -510,6 +512,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0111_routine_history",
         include_str!("../migrations/0111_routine_history.sql"),
+    ),
+    (
+        "0112_routine_dispatch",
+        include_str!("../migrations/0112_routine_dispatch.sql"),
     ),
 ];
 
@@ -12197,7 +12203,7 @@ impl Store {
             .map(|comment| vec![comment.id])
             .unwrap_or_default();
         // Step 4 (D48): routine linkage arrives in the
-        // server-built wake payload (fire_routine stamps both).
+        // server-built wake payload (`dispatch_routine` stamps both).
         let routine_id = payload
             .get("routineId")
             .and_then(Value::as_str)
@@ -15456,6 +15462,8 @@ impl Store {
             priority,
             status: "active",
             folder_id: None,
+            concurrency_policy: "coalesce_if_active",
+            variables: &[],
         };
         let mut tx = self.begin_write().await?;
         let by = IssueCreator::default();
@@ -15729,34 +15737,6 @@ impl Store {
         idempotency_key: Option<&str>,
         routine_revision_id: Option<Uuid>,
     ) -> StoreResult<Uuid> {
-        self.insert_routine_run_for(
-            company_id,
-            routine_id,
-            trigger_id,
-            source,
-            linked_issue_id,
-            status,
-            idempotency_key,
-            routine_revision_id,
-            None,
-        )
-        .await
-    }
-
-    /// [`Store::insert_routine_run`] started by hand: it works for whoever
-    /// started it, not for the routine's person.
-    pub async fn insert_routine_run_for(
-        &self,
-        company_id: Uuid,
-        routine_id: Uuid,
-        trigger_id: Option<Uuid>,
-        source: &str,
-        linked_issue_id: Option<Uuid>,
-        status: &str,
-        idempotency_key: Option<&str>,
-        routine_revision_id: Option<Uuid>,
-        runner: Option<&str>,
-    ) -> StoreResult<Uuid> {
         let routine_responsible: Option<String> = sqlx::query_scalar(
             "SELECT responsible_user_id FROM routines \
              WHERE id = ? AND company_id = ?",
@@ -15782,7 +15762,6 @@ impl Store {
             }
             None => routine_responsible,
         };
-        let responsible = runner.map(str::to_owned).or(responsible);
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
@@ -15839,7 +15818,8 @@ impl Store {
 
     pub async fn list_routine_runs(&self, routine_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
-            "SELECT id, source, status, triggered_at, linked_issue_id, failure_reason FROM routine_runs \
+            "SELECT id, source, status, triggered_at, linked_issue_id, failure_reason, \
+             trigger_payload, coalesced_into_run_id, completed_at FROM routine_runs \
              WHERE routine_id = ? ORDER BY created_at DESC, id DESC",
         )
         .bind(routine_id.to_string())
@@ -15854,6 +15834,10 @@ impl Store {
                 "triggeredAt": text(row, "triggered_at")?,
                 "linkedIssueId": opt_text(row, "linked_issue_id")?,
                 "failureReason": opt_text(row, "failure_reason")?,
+                "triggerPayload": opt_text(row, "trigger_payload")?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+                "coalescedIntoRunId": opt_text(row, "coalesced_into_run_id")?,
+                "completedAt": opt_text(row, "completed_at")?,
             }));
         }
         Ok(out)

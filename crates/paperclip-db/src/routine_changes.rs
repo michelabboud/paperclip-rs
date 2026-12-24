@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::issue_privacy::is_member_on;
 use super::resource_visibility::ReadScope;
 use super::routine_revisions::{append_on, check_places_on, latest_on, snapshot_on};
+use super::routine_variables;
 use super::{
     IssueCreator, Store, StoreError, StoreResult, fmt_time, identity_stampable, new_id, now,
     parse_uuid,
@@ -30,6 +31,9 @@ pub struct NewRoutine<'a> {
     pub priority: IssuePriority,
     pub status: &'a str,
     pub folder_id: Option<Uuid>,
+    pub concurrency_policy: &'a str,
+    /// As checked by `routine_variables::parse_definitions`.
+    pub variables: &'a [Value],
 }
 
 /// New values of a routine. What is `None` stays.
@@ -45,6 +49,8 @@ pub struct RoutineChange {
     pub priority: Option<IssuePriority>,
     pub status: Option<String>,
     pub responsible_user_id: Option<String>,
+    pub concurrency_policy: Option<String>,
+    pub variables: Option<Vec<Value>>,
     /// The one time it runs at, or none at all.
     pub schedule: Option<Option<RoutineSchedule>>,
     /// The revision the caller started from.
@@ -68,7 +74,7 @@ pub struct ChangedRoutine {
 #[derive(Debug, thiserror::Error)]
 pub enum RoutineChangeError {
     #[error("{0}")]
-    Invalid(&'static str),
+    Invalid(String),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -130,13 +136,15 @@ pub(crate) async fn insert_routine_on(
 ) -> StoreResult<Uuid> {
     let id = new_id();
     let stamp = fmt_time(now());
+    let variables = routine_variables::in_step(new.title, new.description, new.variables);
     let person = by.user_id.clone().filter(|id| identity_stampable(id));
     let agent = by.agent_id.map(|id| id.to_string());
     sqlx::query(
         "INSERT INTO routines (id, company_id, title, description, project_id, goal_id, \
          parent_issue_id, assignee_agent_id, priority, status, folder_id, responsible_user_id, \
          created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
-         created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         concurrency_policy, variables, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(new.company_id.to_string())
@@ -154,6 +162,8 @@ pub(crate) async fn insert_routine_on(
     .bind(person.clone())
     .bind(agent)
     .bind(person)
+    .bind(new.concurrency_policy.to_owned())
+    .bind(Value::from(variables).to_string())
     .bind(&stamp)
     .bind(&stamp)
     .execute(&mut *conn)
@@ -220,13 +230,18 @@ async fn replace_schedule_on(
             .await?;
             zone = saved.flatten();
         }
-        let zone = zone.ok_or(RoutineChangeError::Invalid(
-            "Name a time zone for this schedule: the routine has no schedule yet and its person \
-             has no time zone saved",
-        ))?;
-        let next = next_run(&schedule.cron_expression, now()).ok_or(
-            RoutineChangeError::Invalid("invalid cron expression or no upcoming fire time"),
-        )?;
+        let zone = zone.ok_or_else(|| {
+            RoutineChangeError::Invalid(
+                "Name a time zone for this schedule: the routine has no schedule yet and its \
+                 person has no time zone saved"
+                    .to_owned(),
+            )
+        })?;
+        let next = next_run(&schedule.cron_expression, now()).ok_or_else(|| {
+            RoutineChangeError::Invalid(
+                "invalid cron expression or no upcoming fire time".to_owned(),
+            )
+        })?;
         let trigger = match &first {
             Some(first) => first.try_get::<String, _>("id")?,
             None => {
@@ -362,7 +377,9 @@ impl Store {
         // Nobody would do its work.
         if routine["assigneeAgentId"].is_null() && routine["status"] == "active" {
             if change.status.is_some() {
-                return Err(RoutineChangeError::Invalid("Default agent required"));
+                return Err(RoutineChangeError::Invalid(
+                    "Default agent required".to_owned(),
+                ));
             }
             if change.assignee_agent_id.is_some() {
                 routine["status"] = json!("paused");
@@ -371,7 +388,7 @@ impl Store {
         if let Some(person) = &change.responsible_user_id {
             if !is_member_on(&mut tx, company_id, person).await? {
                 return Err(RoutineChangeError::Invalid(
-                    "Responsible user must be an active company member",
+                    "Responsible user must be an active company member".to_owned(),
                 ));
             }
             routine["responsibleUserId"] = json!(person);
@@ -381,11 +398,22 @@ impl Store {
             routine["responsibleUserId"] = json!(person);
         }
 
+        if let Some(policy) = &change.concurrency_policy {
+            routine["concurrencyPolicy"] = json!(policy);
+        }
+        let known = routine["variables"].as_array().cloned().unwrap_or_default();
+        let variables = routine_variables::in_step(
+            routine["title"].as_str().unwrap_or_default(),
+            routine["description"].as_str(),
+            change.variables.as_ref().unwrap_or(&known),
+        );
+        routine["variables"] = json!(variables);
+
         sqlx::query(
             "UPDATE routines SET title = ?, description = ?, project_id = ?, goal_id = ?, \
              parent_issue_id = ?, assignee_agent_id = ?, priority = ?, status = ?, \
-             responsible_user_id = ?, updated_by_agent_id = ?, updated_by_user_id = ?, \
-             updated_at = ? WHERE id = ?",
+             responsible_user_id = ?, concurrency_policy = ?, variables = ?, \
+             updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? WHERE id = ?",
         )
         .bind(text(&routine, "title"))
         .bind(text(&routine, "description"))
@@ -396,6 +424,8 @@ impl Store {
         .bind(text(&routine, "priority"))
         .bind(text(&routine, "status"))
         .bind(text(&routine, "responsibleUserId"))
+        .bind(text(&routine, "concurrencyPolicy"))
+        .bind(routine["variables"].to_string())
         .bind(by.agent_id.map(|id| id.to_string()))
         .bind(by.user_id.clone().filter(|id| identity_stampable(id)))
         .bind(fmt_time(now()))
@@ -418,6 +448,17 @@ impl Store {
         }
         if let Some(schedule) = &change.schedule {
             replace_schedule_on(&mut tx, &routine, schedule.as_ref(), next_run, by).await?;
+        }
+        let scheduled: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM routine_triggers WHERE routine_id = ? AND kind = 'schedule' \
+             AND enabled = 1 AND archived = 0 LIMIT 1",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if scheduled.is_some() {
+            routine_variables::check_schedulable(&variables)
+                .map_err(RoutineChangeError::Invalid)?;
         }
 
         let mut changed = ChangedRoutine {

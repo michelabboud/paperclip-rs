@@ -44,15 +44,16 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::services::routines::{RoutineError, WebhookDelivery, fire_routine, next_fire_after};
+use crate::services::routines::{WebhookDelivery, fire_by_itself, next_fire_after};
 use paperclip_db::routine_changes::{
     NewRoutine, RoutineChange, RoutineChangeError, RoutineSchedule,
 };
+use paperclip_db::routine_dispatch::{DispatchError, RoutineDispatch, RoutineSource};
 use paperclip_db::routine_revisions::{
     NewRoutineTrigger, RoutineRestore, RoutineTrigger, RoutineTriggerUpdate, SealedSecret,
     TriggerSecret,
 };
-use paperclip_db::{NewSecretAccessEvent, SecretRow};
+use paperclip_db::{IssueCreator, NewSecretAccessEvent, SecretRow, routine_variables};
 
 use crate::services::authorization::issue_creator;
 use crate::services::secrets::{global_provider, record_secret_access_event};
@@ -93,15 +94,20 @@ pub fn routes() -> Router<AppState> {
 const MAX_TRIGGER_LABEL: usize = 120;
 /// Longest title of a routine, as in TS.
 const MAX_ROUTINE_TITLE: usize = 200;
+/// Longest key of a run started by hand, as in TS.
+const MAX_IDEMPOTENCY_KEY: usize = 255;
+const CONCURRENCY_POLICIES: [&str; 3] = ["coalesce_if_active", "always_enqueue", "skip_if_active"];
 
-fn map_routine_error(err: RoutineError) -> ApiError {
+/// Why a routine did not fire.
+fn dispatch_error(err: DispatchError) -> ApiError {
     match err {
-        RoutineError::Store(store_err) => ApiError::from(store_err),
-        RoutineError::InvalidRoutine(msg) => ApiError::validation(msg),
-        RoutineError::NoAssignee(_) => ApiError::validation("routine has no assignee agent"),
-        // Phase 10 S8.1 duplicate-delivery refusals (409).
-        RoutineError::WebhookReplay => ApiError::conflict("Webhook replay detected"),
-        RoutineError::DuplicateDeliveryFailed => ApiError::conflict("previous delivery failed"),
+        DispatchError::NotActive(_) | DispatchError::Replay | DispatchError::PreviousFailed => {
+            ApiError::conflict(err.to_string())
+        }
+        DispatchError::NoAssignee | DispatchError::Invalid(_) => {
+            ApiError::validation(err.to_string())
+        }
+        DispatchError::Store(err) => named_missing(err),
     }
 }
 
@@ -249,27 +255,26 @@ fn parse_optional_uuid(value: &Option<String>, field: &str) -> Result<Option<Uui
     }
 }
 
-/// Settings the firing does not follow yet (P10 S5). A value other than
-/// the one in force is refused, so that nobody relies on it.
+/// What a routine does when it fires. Some of it the firing does not
+/// follow yet (P10 S5): there, a value other than the one in force is
+/// refused, so that nobody relies on it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FiringRules {
-    concurrency_policy: Option<Value>,
+    concurrency_policy: Option<String>,
     catch_up_policy: Option<Value>,
     activity_gate_policy: Option<Value>,
     activity_gate_scope: Option<Value>,
-    variables: Option<Value>,
+    variables: Option<Vec<Value>>,
     env: Option<Value>,
 }
 
 impl FiringRules {
     fn check(&self, now: &Value) -> Result<(), ApiError> {
         for (field, wanted) in [
-            ("concurrencyPolicy", &self.concurrency_policy),
             ("catchUpPolicy", &self.catch_up_policy),
             ("activityGatePolicy", &self.activity_gate_policy),
             ("activityGateScope", &self.activity_gate_scope),
-            ("variables", &self.variables),
             ("env", &self.env),
         ] {
             if wanted.as_ref().is_some_and(|wanted| *wanted != now[field]) {
@@ -279,6 +284,24 @@ impl FiringRules {
             }
         }
         Ok(())
+    }
+
+    /// What happens while the last task of the same work is open.
+    fn concurrency(&self) -> Result<Option<String>, ApiError> {
+        match self.concurrency_policy.as_deref() {
+            None => Ok(None),
+            Some(policy) if CONCURRENCY_POLICIES.contains(&policy) => Ok(Some(policy.to_owned())),
+            Some(_) => Err(ApiError::validation(format!(
+                "concurrencyPolicy must be one of {}",
+                CONCURRENCY_POLICIES.join(", ")
+            ))),
+        }
+    }
+
+    fn defined(&self) -> Result<Option<Vec<Value>>, ApiError> {
+        let sent = self.variables.as_deref();
+        let parsed = sent.map(routine_variables::parse_definitions);
+        parsed.transpose().map_err(ApiError::validation)
     }
 }
 
@@ -371,12 +394,12 @@ async fn create_routine(
         None => IssuePriority::Medium,
         Some(priority) => routine_priority(priority)?,
     };
+    let policy = body.rules.concurrency()?;
+    let variables = body.rules.defined()?.unwrap_or_default();
     body.rules.check(&json!({
-        "concurrencyPolicy": "coalesce_if_active",
         "catchUpPolicy": "skip_missed",
         "activityGatePolicy": "always",
         "activityGateScope": "company",
-        "variables": [],
     }))?;
     let assignee_agent_id = parse_optional_uuid(&body.assignee_agent_id, "assigneeAgentId")?;
     if let Actor::Agent { agent_id, .. } = &actor
@@ -408,6 +431,8 @@ async fn create_routine(
         priority,
         status: &status,
         folder_id,
+        concurrency_policy: policy.as_deref().unwrap_or("coalesce_if_active"),
+        variables: &variables,
     };
     // Work may only be placed where its author can look.
     let scope = crate::services::authorization::require_read_scope(&actor)?;
@@ -551,6 +576,8 @@ async fn patch_routine(
             .map(|schedule| schedule.map(routine_schedule).transpose())
             .transpose()?,
         base_revision_id: parse_optional_uuid(&body.base_revision_id, "baseRevisionId")?,
+        concurrency_policy: body.rules.concurrency()?,
+        variables: body.rules.defined()?,
     };
 
     // Who may change what, as in TS.
@@ -610,18 +637,20 @@ async fn patch_routine(
     shown_one(&state, &actor, updated).await
 }
 
-/// The person a run started by hand works for: whoever starts it. Its task
-/// is theirs to read, so someone who cannot open the project or parent task
-/// starts it as the schedule does, for the routine's person.
+/// Whom a run started by hand is by: whoever starts it. Its task is theirs
+/// to read, so someone who cannot open the project or parent task starts it
+/// as the schedule does, for the routine's person.
 async fn routine_runner(
     state: &AppState,
     actor: &Actor,
     routine: &Value,
-) -> Result<Option<String>, ApiError> {
-    let Some(person) = issue_creator(actor).user_id else {
-        return Ok(None);
-    };
-    let mut seen = [routine.clone()];
+    project: Option<Uuid>,
+) -> Result<IssueCreator, ApiError> {
+    let mut placed = routine.clone();
+    if let Some(project) = project {
+        placed["projectId"] = json!(project);
+    }
+    let mut seen = [placed.clone()];
     crate::services::authorization::blank_hidden_references(
         &state.store,
         actor,
@@ -631,13 +660,75 @@ async fn routine_runner(
         &["projectId"],
     )
     .await?;
-    Ok((seen[0] == *routine).then_some(person))
+    Ok(if seen[0] == placed {
+        issue_creator(actor)
+    } else {
+        IssueCreator::default()
+    })
+}
+
+/// How to run it this once. Nothing sent runs it as it is.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunRoutineBody {
+    trigger_id: Option<String>,
+    payload: Option<serde_json::Map<String, Value>>,
+    variables: Option<routine_variables::Values>,
+    project_id: Option<String>,
+    assignee_agent_id: Option<String>,
+    idempotency_key: Option<String>,
+    source: Option<String>,
+    project_workspace_id: Option<Value>,
+    execution_workspace_id: Option<Value>,
+    execution_workspace_preference: Option<Value>,
+    execution_workspace_settings: Option<Value>,
+}
+
+fn run_body(headers: &HeaderMap, body: &Bytes) -> Result<RunRoutineBody, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(RunRoutineBody::default());
+    }
+    // A page of another site can send anything but this type.
+    let kind = header_value(headers, "content-type").unwrap_or_default();
+    let kind = kind.split(';').next().unwrap_or_default().trim();
+    if !kind.eq_ignore_ascii_case("application/json") {
+        return Err(ApiError::validation("send the run as application/json"));
+    }
+    let sent: RunRoutineBody = serde_json::from_slice(body)
+        .map_err(|err| ApiError::validation(format!("invalid run: {err}")))?;
+    for (field, value) in [
+        ("projectWorkspaceId", &sent.project_workspace_id),
+        ("executionWorkspaceId", &sent.execution_workspace_id),
+        (
+            "executionWorkspacePreference",
+            &sent.execution_workspace_preference,
+        ),
+        (
+            "executionWorkspaceSettings",
+            &sent.execution_workspace_settings,
+        ),
+    ] {
+        if value.is_some() {
+            return Err(ApiError::validation(format!(
+                "{field} is not supported for a routine run"
+            )));
+        }
+    }
+    let mut values = sent.variables.iter().flat_map(|values| values.values());
+    if values.any(|value| value.is_array() || value.is_object()) {
+        return Err(ApiError::validation(
+            "variables must be text, numbers or booleans",
+        ));
+    }
+    Ok(sent)
 }
 
 async fn run_routine(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
@@ -647,34 +738,83 @@ async fn run_routine(
     if routine["status"] == "archived" {
         return Err(ApiError::conflict("Routine is archived"));
     }
-    if let Some(agent) = routine_assignee(&routine) {
-        check_assignee(&state, routine_company(&routine)?, agent).await?;
+    let sent = run_body(&headers, &body)?;
+    let company_id = routine_company(&routine)?;
+    let assignee = parse_optional_uuid(&sent.assignee_agent_id, "assigneeAgentId")?;
+    let project = parse_optional_uuid(&sent.project_id, "projectId")?;
+    let key = sent.idempotency_key.as_deref().map(str::trim);
+    let key = key.filter(|key| !key.is_empty());
+    if key.is_some_and(|key| key.chars().count() > MAX_IDEMPOTENCY_KEY) {
+        return Err(ApiError::validation(
+            "idempotencyKey must be at most 255 characters",
+        ));
     }
-    let runner = routine_runner(&state, &actor, &routine).await?;
-    let runner = runner.as_deref();
-    let (issue_id, run_id) = fire_routine(&state.store, &routine, None, "manual", None, runner)
+    let source = match (&actor, sent.source.as_deref()) {
+        (Actor::Agent { .. }, None | Some("manual" | "api")) => RoutineSource::Manual,
+        (_, None | Some("manual")) => RoutineSource::Manual,
+        (_, Some("api")) => RoutineSource::Api,
+        _ => return Err(ApiError::validation("source must be manual or api")),
+    };
+    // Different from TS, which does not ask: giving this run to another
+    // agent needs what changing the routine's agent does.
+    if let Some(assignee) = assignee
+        && Some(assignee) != routine_assignee(&routine)
+        && !matches!(&actor, Actor::Agent { agent_id, .. } if *agent_id == assignee)
+    {
+        require_assigner_unless(&state, &actor, &routine, false).await?;
+    }
+    if let Some(agent) = assignee.or_else(|| routine_assignee(&routine)) {
+        check_assignee(&state, company_id, agent).await?;
+    }
+    let scope = crate::services::authorization::require_read_scope(&actor)?;
+    let by = routine_runner(&state, &actor, &routine, project).await?;
+    let payload = sent.payload.map(Value::Object);
+    let fired = state
+        .store
+        .dispatch_routine(&RoutineDispatch {
+            company_id,
+            routine_id: id,
+            trigger_id: parse_optional_uuid(&sent.trigger_id, "triggerId")?,
+            source,
+            payload: payload.as_ref(),
+            variables: sent.variables.as_ref(),
+            assignee_agent_id: assignee,
+            project_id: project,
+            scope: &scope,
+            idempotency_key: key,
+            reject_replay: false,
+            by: &by,
+        })
         .await
-        .map_err(map_routine_error)?;
-    crate::routes_privacy::log_change(
-        &state,
-        &actor,
-        routine_company(&routine)?,
-        "routine.run_triggered",
-        ("routine_run", run_id),
-        &json!({ "routineId": id, "source": "manual", "status": "issue_created" }),
-    )
-    .await?;
+        .map_err(dispatch_error)?;
+    if !fired.repeated {
+        crate::routes_privacy::log_change(
+            &state,
+            &actor,
+            company_id,
+            "routine.run_triggered",
+            ("routine_run", fired.run_id),
+            &json!({ "routineId": id, "source": source.as_str(), "status": fired.status }),
+        )
+        .await?;
+    }
     // Whoever may run a routine need not be a reader of its task.
-    let mut answer = [json!({
-        "issueId": issue_id.to_string(),
-        "routineRunId": run_id.to_string(),
-    })];
+    let answer = json!({
+        "id": fired.run_id,
+        "routineId": id,
+        "source": source.as_str(),
+        "status": fired.status,
+        "linkedIssueId": fired.issue_id,
+        "issueId": fired.issue_id,
+        "routineRunId": fired.run_id,
+    });
+    let mut answer = [answer];
     crate::services::authorization::blank_hidden_references(
         &state.store,
         &actor,
-        routine_company(&routine)?,
+        company_id,
         &mut answer,
-        &["issueId"],
+        &["issueId", "linkedIssueId"],
         &[],
     )
     .await?;
@@ -746,6 +886,9 @@ async fn create_trigger(
                 next_fire_after(expression, paperclip_domain::now()).ok_or_else(|| {
                     ApiError::validation("invalid cron expression or no upcoming fire time")
                 })?;
+            if !disabled {
+                check_schedulable(&routine)?;
+            }
             let new = NewRoutineTrigger {
                 kind: "schedule",
                 label,
@@ -856,7 +999,14 @@ async fn list_runs(
     let id = path_uuid(&id)?;
     let company_id = routine_company(&load_routine(&state, &actor, id).await?)?;
     let runs = state.store.list_routine_runs(id).await?;
-    Ok(Json(json!(shown(&state, &actor, company_id, runs).await?)))
+    let mut runs = shown(&state, &actor, company_id, runs).await?;
+    // What was sent is for readers of the task it went into.
+    for run in &mut runs {
+        if run["linkedIssueId"].is_null() {
+            run["triggerPayload"] = Value::Null;
+        }
+    }
+    Ok(Json(json!(runs)))
 }
 
 /// Signing mode of a webhook. Phase 9 section 6.2: absent stores
@@ -922,6 +1072,13 @@ async fn require_assigner_unless(
         "Agents can change who runs a routine, turn it on or change its schedule only on \
          routines they run, unless the person they act for may assign tasks",
     ))
+}
+
+/// Nobody is there to ask when a schedule fires.
+fn check_schedulable(routine: &Value) -> Result<(), ApiError> {
+    let variables = routine["variables"].as_array();
+    routine_variables::check_schedulable(variables.map_or(&[], Vec::as_slice))
+        .map_err(ApiError::validation)
 }
 
 /// A random secret for one webhook: its value, and what is stored.
@@ -1097,6 +1254,9 @@ async fn patch_trigger(
     let (trigger, routine) = managed_trigger(&state, &actor, &id).await?;
     require_assigner(&state, &actor, &routine).await?;
     let change = trigger_change(&trigger, body)?;
+    if trigger.kind == "schedule" && change.enabled.unwrap_or(trigger.enabled) {
+        check_schedulable(&routine)?;
+    }
     let (updated, revision) = state
         .store
         .update_routine_trigger(trigger.id, &change, &issue_creator(&actor))
@@ -1979,30 +2139,27 @@ async fn fire_webhook_trigger(
     // Receipt BEFORE firing (Phase 9 section 6.3): write failure
     // is a loud 500 and nothing fires.
     record_webhook_delivery(&state, trigger_id, "received").await?;
-    let (issue_id, run_id) = match fire_routine(
+    let which = (company_id, routine_id, trigger_id);
+    let fired = fire_by_itself(
         &state.store,
-        &routine,
-        Some(trigger_id),
-        "webhook",
+        which,
+        RoutineSource::Webhook,
+        Some(&payload),
         delivery.as_ref(),
-        None,
     )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(RoutineError::WebhookReplay) => {
-            // Replay refused (S8.1): the receipt becomes
-            // `rejected` before the 409 answers.
-            let _ = record_webhook_delivery(&state, trigger_id, "rejected").await;
-            return Err(ApiError::conflict("Webhook replay detected"));
-        }
-        Err(err) => return Err(map_routine_error(err)),
-    };
+    .await;
+    if matches!(fired, Err(DispatchError::Replay)) {
+        // Replay refused (S8.1): the receipt becomes
+        // `rejected` before the 409 answers.
+        let _ = record_webhook_delivery(&state, trigger_id, "rejected").await;
+    }
+    let fired = fired.map_err(dispatch_error)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
-            "issueId": issue_id.to_string(),
-            "routineRunId": run_id.to_string(),
+            "issueId": fired.issue_id,
+            "routineRunId": fired.run_id,
+            "status": fired.status,
         })),
     ))
 }

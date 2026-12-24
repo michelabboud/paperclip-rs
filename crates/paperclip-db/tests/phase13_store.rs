@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 111);
+        assert_eq!(versions.len(), 112);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -357,6 +357,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[108], "0109_task_privacy");
         assert_eq!(versions[109], "0110_chat_responsible_person");
         assert_eq!(versions[110], "0111_routine_history");
+        assert_eq!(versions[111], "0112_routine_dispatch");
     });
 }
 

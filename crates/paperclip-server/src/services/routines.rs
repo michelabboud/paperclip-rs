@@ -6,16 +6,17 @@
 //!   carried through but not applied yet (no tz database dependency).
 //! - The public webhook fire endpoint lives in `routes_routines`
 //!   (Phase 8 contract section 9: timestamped HMAC + replay window);
-//!   firing itself goes through `fire_routine` below.
-//! - A routine with no assignee agent records a `failed` run and fires
-//!   nothing; there is no user-assignee fallback.
+//!   firing itself is `Store::dispatch_routine`.
 
 use std::collections::BTreeSet;
-use std::str::FromStr;
 use std::time::Duration;
 
-use paperclip_db::{IssueCreator, NewIssue, Store, StoreError};
-use paperclip_domain::{IssuePriority, now};
+use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::routine_dispatch::{
+    DispatchError, DispatchedRoutine, RoutineDispatch, RoutineSource,
+};
+use paperclip_db::{IssueCreator, Store, StoreError};
+use paperclip_domain::now;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -27,17 +28,6 @@ pub enum RoutineError {
     Store(#[from] StoreError),
     #[error("invalid routine: {0}")]
     InvalidRoutine(String),
-    #[error("routine {0} has no assignee agent")]
-    NoAssignee(Uuid),
-    /// Duplicate delivery of a replay-protected (timestamped
-    /// HMAC) webhook: 409 `Webhook replay detected` (Phase 10
-    /// S8.1).
-    #[error("Webhook replay detected")]
-    WebhookReplay,
-    /// Duplicate delivery whose original run failed (no linked
-    /// issue): 409 `previous delivery failed` (Phase 10 S8.1).
-    #[error("previous delivery failed")]
-    DuplicateDeliveryFailed,
 }
 
 /// Idempotency delivery context for webhook fires (Phase 10
@@ -310,208 +300,62 @@ fn routine_uuid(routine: &Value, field: &str) -> Result<Uuid, RoutineError> {
         .ok_or_else(|| RoutineError::InvalidRoutine(format!("missing or invalid {field}")))
 }
 
-fn routine_opt_uuid(routine: &Value, field: &str) -> Option<Uuid> {
-    routine
-        .get(field)
-        .and_then(Value::as_str)
-        .and_then(|text| Uuid::parse_str(text).ok())
-}
-
-/// Resolve one existing delivery row (Phase 10 S8.1 duplicate
-/// handling): replay-protected deliveries refuse, joinable runs
-/// (linked issue) return their ids, failed originals refuse.
-fn duplicate_delivery_outcome(
-    existing: &Value,
-    delivery: &WebhookDelivery,
-) -> Result<(Uuid, Uuid), RoutineError> {
-    if delivery.reject_replay {
-        return Err(RoutineError::WebhookReplay);
-    }
-    let run_id = existing
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|text| Uuid::parse_str(text).ok())
-        .ok_or_else(|| {
-            RoutineError::InvalidRoutine("duplicate routine run row missing id".to_owned())
-        })?;
-    let linked = existing
-        .get("linkedIssueId")
-        .or_else(|| existing.get("linked_issue_id"))
-        .and_then(Value::as_str)
-        .and_then(|text| Uuid::parse_str(text).ok());
-    match linked {
-        Some(issue_id) => Ok((issue_id, run_id)),
-        None => Err(RoutineError::DuplicateDeliveryFailed),
-    }
-}
-
-/// Fire one routine: create its issue, record the run, enqueue the
-/// assignee's wakeup. Returns `(issue_id, routine_run_id)`.
-///
-/// `runner` is the person who started it by hand. The run then works for
-/// them, and its task is theirs, whoever the routine is for.
-///
-/// With no assignee agent, a `failed` run row is recorded (no issue,
-/// no wakeup) and [`RoutineError::NoAssignee`] is returned. If the
-/// wakeup enqueue fails after the issue and run exist, the error
-/// propagates; the issue and `issue_created` run already landed.
-///
-/// Phase 10 S8.1: with a webhook `delivery`, an existing run for
-/// the same `(company, routine, trigger, source, key)` is resolved
-/// BEFORE any issue is created — joined when it linked an issue,
-/// refused as replay/previous-failure otherwise. A unique-violation
-/// race on insert re-finds and applies the same handling (the
-/// just-created issue is orphaned in that race; SQLite serializes
-/// writers, so this is PG-only).
-pub async fn fire_routine(
+/// Fire a routine nobody started by hand, and file that it fired.
+pub async fn fire_by_itself(
     store: &Store,
-    routine: &Value,
-    trigger_id: Option<Uuid>,
-    source: &str,
+    (company_id, routine_id, trigger_id): (Uuid, Uuid, Uuid),
+    source: RoutineSource,
+    payload: Option<&Value>,
     delivery: Option<&WebhookDelivery>,
-    runner: Option<&str>,
-) -> Result<(Uuid, Uuid), RoutineError> {
-    let routine_id = routine_uuid(routine, "id")?;
-    let company_id = routine_uuid(routine, "companyId")?;
-    let title = routine
-        .get("title")
-        .and_then(Value::as_str)
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| RoutineError::InvalidRoutine("missing title".to_owned()))?
-        .to_owned();
-    let priority = routine
-        .get("priority")
-        .and_then(Value::as_str)
-        .and_then(|text| IssuePriority::from_str(text).ok())
-        .unwrap_or(IssuePriority::Medium);
-
-    // Dedup is trigger-scoped; a delivery without a trigger id
-    // cannot join, so it behaves as an undelivered fire.
-    let delivery = delivery.filter(|_| trigger_id.is_some());
-    if let (Some(delivery), Some(trigger)) = (delivery, trigger_id) {
-        let existing = store
-            .find_routine_run_by_delivery(
-                company_id,
-                routine_id,
-                trigger,
-                source,
-                &delivery.idempotency_key,
-            )
-            .await?;
-        if let Some(existing) = existing {
-            return duplicate_delivery_outcome(&existing, delivery);
-        }
-    }
-    let idempotency_key = delivery.map(|d| d.idempotency_key.as_str());
-
-    // Run-identity step 4 (D44): freeze the revision this fire
-    // starts from before either insert leg (failed rows too).
-    let routine_revision_id = store
-        .latest_routine_revision_id(company_id, routine_id)
-        .await?;
-
-    let Some(assignee) = routine_opt_uuid(routine, "assigneeAgentId") else {
-        store
-            .insert_routine_run(
-                company_id,
-                routine_id,
-                trigger_id,
-                source,
-                None,
-                "failed",
-                idempotency_key,
-                routine_revision_id,
-            )
-            .await?;
-        return Err(RoutineError::NoAssignee(routine_id));
-    };
-
-    let issue = store
-        .create_issue_stamped(
-            company_id,
-            Uuid::now_v7(),
-            None,
-            &NewIssue {
-                project_id: routine_opt_uuid(routine, "projectId"),
-                goal_id: routine_opt_uuid(routine, "goalId"),
-                parent_id: routine_opt_uuid(routine, "parentIssueId"),
-                title,
-                description: routine
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.trim().is_empty())
-                    .map(str::to_owned),
-                priority,
-                assignee_agent_id: Some(assignee),
-                assignee_user_id: None,
-                blocked_by_issue_ids: vec![],
-            },
-            &IssueCreator {
-                user_id: runner.map(str::to_owned),
-                // Before the parent task's person.
-                responsible_user_id: runner.map(str::to_owned),
-                ..IssueCreator::default()
-            },
-        )
-        .await?;
-
-    let run_id = match store
-        .insert_routine_run_for(
+) -> Result<DispatchedRoutine, DispatchError> {
+    let fired = store
+        .dispatch_routine(&RoutineDispatch {
             company_id,
             routine_id,
-            trigger_id,
+            trigger_id: Some(trigger_id),
             source,
-            Some(issue.id),
-            "issue_created",
-            idempotency_key,
-            routine_revision_id,
-            runner,
+            payload,
+            variables: None,
+            assignee_agent_id: None,
+            project_id: None,
+            scope: &ReadScope::System,
+            idempotency_key: delivery.map(|delivery| delivery.idempotency_key.as_str()),
+            reject_replay: delivery.is_some_and(|delivery| delivery.reject_replay),
+            by: &IssueCreator::default(),
+        })
+        .await?;
+    if fired.repeated {
+        return Ok(fired);
+    }
+    let actor = match source {
+        RoutineSource::Webhook => "routine-webhook",
+        _ => "routine-scheduler",
+    };
+    let details = json!({
+        "routineId": routine_id,
+        "triggerId": trigger_id,
+        "source": source.as_str(),
+        "status": fired.status,
+    });
+    let run = fired.run_id.to_string();
+    // It has fired: a feed that cannot be written changes nothing.
+    if let Err(err) = store
+        .log_activity(
+            company_id,
+            "system",
+            actor,
+            "routine.run_triggered",
+            "routine_run",
+            &run,
+            None,
+            None,
+            &details,
         )
         .await
     {
-        Ok(run_id) => run_id,
-        Err(StoreError::Conflict(_)) => {
-            // Unique backstop fired: re-find and apply duplicate
-            // handling (orphan issue documented above).
-            let (Some(delivery), Some(trigger)) = (delivery, trigger_id) else {
-                return Err(RoutineError::InvalidRoutine(
-                    "routine run insert conflict without delivery context".to_owned(),
-                ));
-            };
-            let existing = store
-                .find_routine_run_by_delivery(
-                    company_id,
-                    routine_id,
-                    trigger,
-                    source,
-                    &delivery.idempotency_key,
-                )
-                .await?;
-            return match existing {
-                Some(existing) => duplicate_delivery_outcome(&existing, delivery),
-                None => Err(RoutineError::InvalidRoutine(
-                    "routine run insert conflict without existing delivery".to_owned(),
-                )),
-            };
-        }
-        Err(err) => return Err(err.into()),
-    };
-
-    store
-        .enqueue_wakeup(
-            company_id,
-            assignee,
-            Some(issue.id),
-            source,
-            None,
-            &json!({ "routineId": routine_id.to_string(), "routineRunId": run_id.to_string() }),
-            None,
-            None,
-            None,
-        )
-        .await?;
-
-    Ok((issue.id, run_id))
+        tracing::warn!(%routine_id, %run, error = %err, "routine run could not be filed");
+    }
+    Ok(fired)
 }
 
 /// Advance every due schedule trigger once and fire its routine.
@@ -535,6 +379,9 @@ pub async fn fire_routine(
 /// - If the CAS loses (another tick advanced the trigger first),
 ///   this tick does not fire.
 pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
+    if let Err(err) = store.settle_routine_runs().await {
+        tracing::error!(error = %err, "routine runs could not be brought in line");
+    }
     let current = now();
     let due = store.due_schedule_triggers(&fmt_utc(current)).await?;
     let mut fired = 0_usize;
@@ -666,17 +513,16 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
         let Some(routine) = routine else {
             continue;
         };
-        match fire_routine(store, &routine, Some(trigger_id), "schedule", None, None).await {
-            Ok(_) => {
-                fired += 1;
-                if let Err(e) = store.set_trigger_result(trigger_id, "ok").await {
-                    tracing::error!(
-                        trigger_id = %trigger_id,
-                        error = %e,
-                        "failed to record routine trigger result"
-                    );
-                }
+        let company_id = match routine_uuid(&routine, "companyId") {
+            Ok(company_id) => company_id,
+            Err(e) => {
+                tracing::error!(routine_id = %routine_id, error = %e, "routine skipped");
+                continue;
             }
+        };
+        let which = (company_id, routine_id, trigger_id);
+        match fire_by_itself(store, which, RoutineSource::Schedule, None, None).await {
+            Ok(_) => fired += 1,
             Err(e) => {
                 tracing::error!(
                     routine_id = %routine_id,
@@ -716,7 +562,7 @@ pub fn spawn_ticker(store: Store, interval: Duration) -> tokio::task::JoinHandle
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paperclip_domain::{AdapterType, AgentRole};
+    use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
     use time::format_description::well_known::Rfc3339;
 
     fn dt(text: &str) -> OffsetDateTime {
@@ -857,6 +703,31 @@ mod tests {
         Uuid::parse_str(routine["id"].as_str().unwrap()).unwrap()
     }
 
+    async fn fire(
+        store: &Store,
+        company_id: Uuid,
+        routine: &Value,
+        source: RoutineSource,
+        trigger_id: Option<Uuid>,
+    ) -> Result<DispatchedRoutine, DispatchError> {
+        store
+            .dispatch_routine(&RoutineDispatch {
+                company_id,
+                routine_id: routine_id(routine),
+                trigger_id,
+                source,
+                payload: None,
+                variables: None,
+                assignee_agent_id: None,
+                project_id: None,
+                scope: &ReadScope::System,
+                idempotency_key: None,
+                reject_replay: false,
+                by: &IssueCreator::default(),
+            })
+            .await
+    }
+
     #[tokio::test]
     async fn tick_fires_due_trigger_and_advances_it() {
         let (store, company_id, agent_id) = seeded().await;
@@ -923,8 +794,8 @@ mod tests {
             .await
             .unwrap();
 
-        let err = fire_routine(&store, &routine, None, "manual", None, None).await;
-        assert!(matches!(err, Err(RoutineError::NoAssignee(id)) if id == routine_id(&routine)));
+        let err = fire(&store, company_id, &routine, RoutineSource::Manual, None).await;
+        assert!(matches!(err, Err(DispatchError::NoAssignee)), "{err:?}");
 
         let runs = store.list_routine_runs(routine_id(&routine)).await.unwrap();
         assert_eq!(runs.len(), 1, "{runs:?}");
@@ -1104,5 +975,215 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    async fn agent_routine(
+        store: &Store,
+        company_id: Uuid,
+        agent_id: Uuid,
+        (title, policy, variables): (&str, &str, Value),
+    ) -> Value {
+        let new = paperclip_db::routine_changes::NewRoutine {
+            company_id,
+            title,
+            description: None,
+            project_id: None,
+            goal_id: None,
+            parent_issue_id: None,
+            assignee_agent_id: Some(agent_id),
+            priority: IssuePriority::Medium,
+            status: "active",
+            folder_id: None,
+            concurrency_policy: policy,
+            variables: variables.as_array().expect("variables"),
+        };
+        store
+            .add_routine(&new, &ReadScope::System, &IssueCreator::default())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_firing_joins_skips_or_adds_while_the_last_is_open() {
+        let (store, company, agent) = seeded().await;
+        for (policy, second, tasks) in [
+            ("coalesce_if_active", "coalesced", 1),
+            ("skip_if_active", "skipped", 1),
+            ("always_enqueue", "issue_created", 2),
+        ] {
+            let routine = agent_routine(&store, company, agent, ("Look", policy, json!([]))).await;
+            let id = routine_id(&routine);
+            let manual = RoutineSource::Manual;
+            let first = fire(&store, company, &routine, manual, None).await.unwrap();
+            let again = fire(&store, company, &routine, manual, None).await.unwrap();
+            assert_eq!(first.status, "issue_created");
+            assert_eq!(again.status, second, "{policy}");
+            assert_ne!(first.run_id, again.run_id);
+            assert_eq!(first.issue_id == again.issue_id, tasks == 1, "{policy}");
+            let made: i64 = sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT origin_fingerprint) FROM issues \
+                 WHERE origin_kind = 'routine_execution' AND origin_id = ?",
+            )
+            .bind(id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(made, tasks, "{policy}");
+            if tasks == 1 {
+                let runs = store.list_routine_runs(id).await.unwrap();
+                let joined = runs.iter().find(|run| run["status"] == second).unwrap();
+                assert_eq!(joined["coalescedIntoRunId"], json!(first.run_id));
+                assert!(joined["completedAt"].is_string());
+            }
+            // Its task is done: the next firing is new work.
+            sqlx::query("UPDATE issues SET status = 'done' WHERE origin_id = ?")
+                .bind(id.to_string())
+                .execute(store.pool())
+                .await
+                .unwrap();
+            let next = fire(&store, company, &routine, manual, None).await.unwrap();
+            assert_eq!(next.status, "issue_created", "{policy}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_follows_its_task() {
+        let (store, company, agent) = seeded().await;
+        let words = ("Look", "coalesce_if_active", json!([]));
+        let routine = agent_routine(&store, company, agent, words).await;
+        let fired = fire(&store, company, &routine, RoutineSource::Manual, None)
+            .await
+            .unwrap();
+        for (task, run, reason, settled) in [
+            ("in_progress", "issue_created", None, 0),
+            (
+                "blocked",
+                "failed",
+                Some("Execution issue moved to blocked"),
+                1,
+            ),
+            (
+                "blocked",
+                "failed",
+                Some("Execution issue moved to blocked"),
+                0,
+            ),
+            (
+                "cancelled",
+                "failed",
+                Some("Execution issue moved to cancelled"),
+                1,
+            ),
+            ("todo", "issue_created", None, 1),
+            ("done", "completed", None, 1),
+            ("done", "completed", None, 0),
+        ] {
+            sqlx::query("UPDATE issues SET status = ? WHERE id = ?")
+                .bind(task)
+                .bind(fired.issue_id.to_string())
+                .execute(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                store.settle_routine_runs().await.unwrap(),
+                settled,
+                "{task}"
+            );
+            let runs = store.list_routine_runs(routine_id(&routine)).await.unwrap();
+            assert_eq!(runs[0]["status"], run, "{task}");
+            assert_eq!(runs[0]["failureReason"], json!(reason), "{task}");
+            assert_eq!(runs[0]["completedAt"].is_null(), run == "issue_created");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_firing_is_saved_whole_or_as_failed() {
+        let (store, company, agent) = seeded().await;
+        let words = ("Look", "coalesce_if_active", json!([]));
+        let routine = agent_routine(&store, company, agent, words).await;
+        let id = routine_id(&routine);
+        let trigger = due_trigger(&store, company, &routine, Some("0 9 * * *"), None).await;
+        let count = async |sql: &'static str| -> i64 {
+            sqlx::query_scalar(sql)
+                .fetch_one(store.pool())
+                .await
+                .unwrap()
+        };
+
+        // The wake-up cannot be saved: neither is the task.
+        for sql in [
+            "ALTER TABLE agent_wakeup_requests RENAME TO wakeups_away",
+            "ALTER TABLE wakeups_away RENAME TO agent_wakeup_requests",
+        ] {
+            sqlx::query(sql).execute(store.pool()).await.unwrap();
+            if sql.ends_with("away") {
+                let fired = fire(&store, company, &routine, RoutineSource::Manual, None).await;
+                assert!(matches!(fired, Err(DispatchError::Store(_))), "{fired:?}");
+            }
+        }
+        assert_eq!(count("SELECT COUNT(*) FROM issues").await, 0);
+        let runs = store.list_routine_runs(id).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["status"], "failed");
+        assert!(runs[0]["failureReason"].is_string());
+
+        // Turned off after it was decided on: nothing is saved.
+        for (off, on) in [
+            (
+                "UPDATE routine_triggers SET enabled = 0",
+                "UPDATE routine_triggers SET enabled = 1",
+            ),
+            (
+                "UPDATE routines SET status = 'paused'",
+                "UPDATE routines SET status = 'active'",
+            ),
+        ] {
+            sqlx::query(off).execute(store.pool()).await.unwrap();
+            for source in [RoutineSource::Schedule, RoutineSource::Webhook] {
+                let fired = fire(&store, company, &routine, source, Some(trigger)).await;
+                assert!(
+                    matches!(fired, Err(DispatchError::NotActive(_))),
+                    "{fired:?}"
+                );
+            }
+            sqlx::query(on).execute(store.pool()).await.unwrap();
+        }
+        // Nor without a trigger, or with one of another routine.
+        let fired = fire(&store, company, &routine, RoutineSource::Schedule, None).await;
+        assert!(
+            matches!(fired, Err(DispatchError::NotActive(_))),
+            "{fired:?}"
+        );
+        let words = ("Other", "coalesce_if_active", json!([]));
+        let other = agent_routine(&store, company, agent, words).await;
+        let fired = fire(
+            &store,
+            company,
+            &other,
+            RoutineSource::Manual,
+            Some(trigger),
+        )
+        .await;
+        assert!(
+            matches!(fired, Err(DispatchError::Store(StoreError::NotFound(_)))),
+            "{fired:?}"
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM routine_runs").await, 1);
+
+        // On again, the schedule fires, and says so.
+        assert_eq!(tick_once(&store).await.unwrap(), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM issues").await, 1);
+        let result: String = sqlx::query_scalar("SELECT last_result FROM routine_triggers")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(result.starts_with("Created execution issue "), "{result}");
+        let filed: (String, String) = sqlx::query_as(
+            "SELECT actor_type, actor_id FROM activity_log WHERE action = 'routine.run_triggered'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(filed, ("system".to_owned(), "routine-scheduler".to_owned()));
     }
 }

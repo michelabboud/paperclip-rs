@@ -1442,7 +1442,17 @@ async fn a_routine_is_changed_by_those_who_may() {
         ),
         (
             STRANGER,
-            json!({ "concurrencyPolicy": "always_enqueue" }),
+            json!({ "concurrencyPolicy": "sometimes" }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            json!({ "catchUpPolicy": "enqueue_missed_with_cap" }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            json!({ "variables": [{ "name": "1x" }] }),
             invalid,
         ),
         // Nobody here has a time zone saved.
@@ -1473,13 +1483,14 @@ async fn a_routine_is_changed_by_those_who_may() {
         "title": " Monthly ",
         "description": "Look twice",
         "priority": "high",
-        "concurrencyPolicy": "coalesce_if_active",
+        "concurrencyPolicy": "always_enqueue",
         "baseRevisionId": now["latestRevisionId"],
     });
     let (status, body) = patch(PLAIN, fields).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["title"], "Monthly");
     assert_eq!(body["priority"], "high");
+    assert_eq!(body["concurrencyPolicy"], "always_enqueue");
     assert_eq!(body["latestRevisionNumber"], 2);
     let (_, body) = patch(PLAIN, json!({ "title": "Monthly" })).await;
     assert_eq!(body["latestRevisionNumber"], 2);
@@ -1696,6 +1707,236 @@ async fn a_routine_is_changed_by_those_who_may() {
     assert_eq!(filed[1], ("routine.run_triggered".to_owned(), 3));
     assert_eq!(filed[2], ("routine.trigger_created".to_owned(), 1));
     assert_eq!(filed[3].0, "routine.updated");
+}
+
+/// A routine says what to do in words with gaps, which a run fills in.
+#[tokio::test]
+async fn a_run_fills_in_the_variables_of_its_routine() {
+    let w = World::new().await;
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let new = json!({
+        "title": "Look at {{topic}}",
+        "description": "As {{tone}}",
+        "assigneeAgentId": w.agent,
+        "variables": [
+            { "name": "tone", "type": "select", "options": ["kind", "plain"], "defaultValue": "kind" },
+            { "name": "unused" },
+        ],
+    });
+    let (status, made) = w.send("POST", &routines, STRANGER, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    // One for each gap, in their order.
+    let names = |body: &Value| -> Vec<Value> {
+        let rows = body["variables"].as_array().unwrap();
+        rows.iter().map(|row| row["name"].clone()).collect()
+    };
+    assert_eq!(names(&made), ["topic", "tone"]);
+    let one = format!("/api/routines/{}", made["id"].as_str().unwrap());
+    let run = format!("{one}/run");
+    let invalid = StatusCode::UNPROCESSABLE_ENTITY;
+
+    // Nobody can be asked when a schedule fires.
+    let daily = json!({ "kind": "schedule", "cronExpression": "0 9 * * *" });
+    let triggers = format!("{one}/triggers");
+    let post = async |path: &str, body: Value| w.send("POST", path, STRANGER, Some(body)).await;
+    let (status, body) = post(&triggers, daily.clone()).await;
+    assert_eq!(status, invalid, "{body}");
+    let mut off = daily.clone();
+    off["enabled"] = json!(false);
+    let (status, body) = post(&triggers, off).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let trigger = format!("/api/routine-triggers/{}", body["id"].as_str().unwrap());
+    let on = json!({ "enabled": true });
+    let (status, _) = w.send("PATCH", &trigger, STRANGER, Some(on.clone())).await;
+    assert_eq!(status, invalid);
+
+    let topic = |topic: &str| json!({ "variables": { "topic": topic } });
+    for (sent, why) in [
+        (json!({}), "Missing routine variables: topic"),
+        (topic(" "), "Missing routine variables: topic"),
+        (
+            json!({ "variables": { "topic": "x", "tone": "rude" } }),
+            "one of: kind, plain",
+        ),
+        (json!({ "variables": { "topic": ["x"] } }), "variables must"),
+        (json!({ "source": "webhook" }), "source must"),
+        (
+            json!({ "executionWorkspaceId": Uuid::now_v7() }),
+            "not supported",
+        ),
+        (json!({ "idempotencyKey": "x".repeat(256) }), "at most 255"),
+    ] {
+        let (status, body) = post(&run, sent.clone()).await;
+        assert_eq!(status, invalid, "{sent} {body}");
+        assert!(body["error"].as_str().unwrap().contains(why), "{body}");
+    }
+    let count = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM routine_runs")
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    assert_eq!(count().await, 0);
+
+    // Filled in once: what was sent is not a template.
+    let (status, first) = post(&run, topic("{{tone}}")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    assert_eq!(first["status"], "issue_created");
+    let said: (String, String) =
+        sqlx::query_as("SELECT title, description FROM issues WHERE id = ?")
+            .bind(first["issueId"].as_str().unwrap().to_owned())
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(said, ("Look at {{tone}}".to_owned(), "As kind".to_owned()));
+    // The same words join it, other words are other work.
+    let (_, joined) = post(&run, topic("{{tone}}")).await;
+    assert_eq!(joined["status"], "coalesced", "{joined}");
+    assert_eq!(joined["issueId"], first["issueId"]);
+    let (_, other) = post(&run, topic("Cats")).await;
+    assert_eq!(other["status"], "issue_created", "{other}");
+    // One run for each key.
+    let mut keyed = topic("Dogs");
+    keyed["idempotencyKey"] = json!("k");
+    let (_, dogs) = post(&run, keyed.clone()).await;
+    let before = count().await;
+    let (status, again) = post(&run, keyed).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+    assert_eq!(again["id"], dogs["id"]);
+    assert_eq!(count().await, before);
+
+    // With a default it can be scheduled, and then keeps needing one.
+    let defaults = json!({ "variables": [{ "name": "topic", "defaultValue": "Birds" }] });
+    let (status, body) = w.send("PATCH", &one, STRANGER, Some(defaults)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = w.send("PATCH", &trigger, STRANGER, Some(on)).await;
+    assert_eq!(status, invalid, "tone lost its definition: {body}");
+    let plain = json!({ "description": "Plainly" });
+    let (status, _) = w.send("PATCH", &one, STRANGER, Some(plain)).await;
+    assert_eq!(status, StatusCode::OK);
+    let on = json!({ "enabled": true });
+    let (status, body) = w.send("PATCH", &trigger, STRANGER, Some(on)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let gap = json!({ "description": "For {{who}}" });
+    let (status, body) = w.send("PATCH", &one, STRANGER, Some(gap)).await;
+    assert_eq!(status, invalid, "{body}");
+}
+
+/// Where a run goes, whom it is given to, and who sees what was sent.
+#[tokio::test]
+async fn a_run_is_only_as_open_as_where_it_came_from() {
+    let w = World::new().await;
+    let vault = w.private_project().await;
+    let other = w
+        .store
+        .create_agent(
+            w.company,
+            "Second",
+            AgentRole::Engineer,
+            &AdapterType::new("process").unwrap(),
+            &json!({}),
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .id;
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let new = json!({ "title": "Weekly", "assigneeAgentId": w.agent });
+    let (_, made) = w.send("POST", &routines, STRANGER, Some(new)).await;
+    let one = format!("/api/routines/{}", made["id"].as_str().unwrap());
+    let run = format!("{one}/run");
+    let send = async |key: &str, body: Value| w.send("POST", &run, key, Some(body)).await;
+
+    // Another project or agent for one run, within the caller's reach.
+    for (key, body, answer) in [
+        (
+            STRANGER,
+            json!({ "projectId": vault }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            AGENT,
+            json!({ "assigneeAgentId": other }),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            STRANGER,
+            json!({ "assigneeAgentId": Uuid::now_v7() }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            STRANGER,
+            json!({ "triggerId": Uuid::now_v7() }),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, told) = send(key, body.clone()).await;
+        assert_eq!(status, answer, "{key} {body} {told}");
+    }
+    let (status, given) = send(STRANGER, json!({ "assigneeAgentId": other })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{given}");
+    let to: String = sqlx::query_scalar("SELECT assignee_agent_id FROM issues WHERE id = ?")
+        .bind(given["issueId"].as_str().unwrap().to_owned())
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(to, other.to_string());
+
+    // What was sent into a private place is not shown to others.
+    let words = json!({ "projectId": vault, "payload": { "note": "Private words" } });
+    let (status, hidden) = send(ADMIN, words).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{hidden}");
+    let runs = format!("{one}/runs");
+    for (key, shown) in [(ADMIN, true), (STRANGER, false)] {
+        let (_, body) = w.send("GET", &runs, key, None).await;
+        assert_eq!(body.to_string().contains("Private words"), shown, "{key}");
+    }
+
+    // An agent on a private task starts private work.
+    let (secret, open) = (w.private_task().await, w.task("Open", None).await);
+    w.exec(
+        "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+        &[&w.agent.to_string(), &secret.to_string()],
+    )
+    .await;
+    for (task, private) in [(secret, true), (open, false)] {
+        let by = w.run_on(task).await;
+        let (router, token) = w.run_token(by).await;
+        let request = Request::builder()
+            .method("POST")
+            .uri(&run)
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "payload": { "note": "x" } }).to_string(),
+            ))
+            .unwrap();
+        let answer = router.oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::ACCEPTED);
+        let made: (String, Option<String>) = sqlx::query_as(
+            "SELECT visibility, created_by_agent_id FROM issues \
+             WHERE origin_kind = 'routine_execution' ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(made.0 == "private", private, "{made:?}");
+        assert_eq!(made.1, Some(w.agent.to_string()));
+    }
+
+    // A page of another site cannot send one as text.
+    let request = Request::builder()
+        .method("POST")
+        .uri(&run)
+        .header("host", "localhost")
+        .header("authorization", format!("Bearer {STRANGER}"))
+        .header("content-type", "text/plain")
+        .body(Body::from("{}"))
+        .unwrap();
+    let answer = w.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

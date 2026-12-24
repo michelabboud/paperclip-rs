@@ -1,6 +1,6 @@
 # P10 Routine history and trigger edits
 
-Status: S1 to S4 landed 2026-12-24 after an accepted deep review; S5 next.
+Status: S1 to S4 landed 2026-12-24 after an accepted deep review; S5a in review.
 Written 2026-12-24. Dev mode as the project; webhook
 secrets put S2 and S3 on the security floor (deep review per slice).
 Owner: the coordinating Claude session, on `lane/p10-routine-history`.
@@ -102,6 +102,22 @@ changes only status and folder.
   responsible person; without a public address `webhookUrl` is only the
   path; a trigger answer does not name its secret or its editors.
 - E10 A routine made without an agent starts paused, as in TS.
+- E17 A firing is one transaction. When it fails, nothing of it stays but a
+  failed run that says why; one that is refused (turned off, a missing
+  variable, a replay) saves no run.
+- E18 A run an agent starts follows the task that agent is on: from a
+  private task its work is private. TS looks at the project and parent
+  only.
+- E19 Giving one run to another agent needs what changing the routine's
+  agent does, also for the routine's own agent. TS does not ask.
+- E20 What was sent with a run is shown only to readers of its task.
+- E21 With `always_enqueue` each task has a mark of its own, so that two
+  can be worked on at once; in TS the second cannot start.
+- E22 A run for one execution workspace is refused, as nothing here would
+  follow it. Tasks an agent's routine makes keep their depth under the
+  parent; TS flattens them. Both wait for execution workspaces.
+- E23 A run is brought in line with its task on the next scheduler tick,
+  not at once.
 
 ## Evidence
 
