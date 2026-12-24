@@ -282,6 +282,12 @@ impl WorkspaceBody {
                 "Agent keys cannot modify host-executed workspace commands",
             ));
         }
+        // What is shared is kept from being stopped by an agent.
+        if matches!(actor, Actor::Agent { .. }) && self.shared_workspace_key.is_some() {
+            return Err(ApiError::forbidden(
+                "Agent keys cannot change what a workspace is shared under",
+            ));
+        }
         one_of(self.source_type.as_deref(), &SOURCES, "sourceType")?;
         one_of(
             self.visibility.as_deref(),

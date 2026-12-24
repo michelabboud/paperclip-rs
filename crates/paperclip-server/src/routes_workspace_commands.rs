@@ -151,6 +151,14 @@ fn chosen_services(
         })
         .transpose()?;
     let named = command.is_some() || body.service_index.is_some() || row.is_some();
+    let of_row = row.as_ref().map(|row| row.command_id.as_deref());
+    if let (Some(command), Some(of_row)) = (command, of_row)
+        && of_row != Some(command.id.as_str())
+    {
+        return Err(ApiError::validation(
+            "The command and the runtime service are not the same service",
+        ));
+    }
     let index = match (command, body.service_index, &row) {
         (Some(command), ..) => place(&command.id),
         (None, Some(index), _) => {
@@ -230,8 +238,44 @@ struct ServiceAction {
 }
 
 impl ServiceAction {
+    /// What was looked up before the workspace was claimed may have changed
+    /// since: by another action, or by somebody who sets it up.
+    async fn look_again(&mut self) -> Result<(), String> {
+        let store = &self.state.store;
+        let failed = |err: paperclip_db::StoreError| {
+            tracing::error!(?err, id = %self.workspace_id, "workspace not read again");
+            "The workspace could not be read".to_owned()
+        };
+        let rows = store.project_workspaces(self.place).await.map_err(failed)?;
+        let id = json!(self.workspace_id);
+        let now = rows.into_iter().find(|row| row["id"] == id);
+        let now = now.ok_or("Project workspace not found")?;
+        let same = |key: &str| now[key] == self.workspace[key];
+        let runtime = |of: &Value| of["runtimeConfig"]["workspaceRuntime"].clone();
+        let texts = [
+            "cwd",
+            "repoUrl",
+            "repoRef",
+            "defaultRef",
+            "sharedWorkspaceKey",
+        ];
+        if !texts.into_iter().all(same) || runtime(&now) != runtime(&self.workspace) {
+            return Err("The settings of the workspace changed meanwhile. Try again.".to_owned());
+        }
+        let company = self.place.company_id;
+        let known = store.workspace_services(company, self.workspace_id).await;
+        let known = known.map_err(failed)?;
+        let ids: Vec<Uuid> = self.chosen.stop.iter().map(|service| service.id).collect();
+        let stop = known.into_iter();
+        let stop = stop.filter(|service| service.live && ids.contains(&service.id));
+        self.chosen.stop = stop.collect();
+        self.workspace = now;
+        Ok(())
+    }
+
     /// One after the other. What was done stays when the next one fails.
-    async fn done(&self) -> Result<(), String> {
+    async fn done(&mut self) -> Result<(), String> {
+        self.look_again().await?;
         let store = &self.state.store;
         for service in &self.chosen.stop {
             workspace_services::stop(store, service).await?;
@@ -335,10 +379,8 @@ async fn control(
         ));
     };
     // What a whole project shares is not for one agent to take away.
-    if matches!(actor, Actor::Agent { .. })
-        && !workspace["sharedWorkspaceKey"].is_null()
-        && matches!(action.as_str(), "stop" | "restart")
-    {
+    let kept = matches!(actor, Actor::Agent { .. }) && !workspace["sharedWorkspaceKey"].is_null();
+    if kept && matches!(action.as_str(), "stop" | "restart") {
         return Err(ApiError::forbidden(NOT_ALLOWED));
     }
     let all = commands(&workspace["runtimeConfig"]["workspaceRuntime"]);
@@ -444,6 +486,7 @@ async fn control(
             starter: Starter {
                 actor: runner,
                 run_id,
+                may_replace: !kept,
             },
         };
         let (state, actor) = (state.clone(), actor.clone());
@@ -453,13 +496,6 @@ async fn control(
             let Some(claim) = store.start_workspace_job(&new).await? else {
                 return Ok(None);
             };
-            // Another action may have ended since they were looked up.
-            let now = store
-                .workspace_services(place.company_id, workspace_id)
-                .await?;
-            let ids: Vec<Uuid> = work.chosen.stop.iter().map(|service| service.id).collect();
-            let same = |service: &WorkspaceService| service.live && ids.contains(&service.id);
-            work.chosen.stop = now.into_iter().filter(same).collect();
             let end = match beating(store, &claim, work.done()).await {
                 Ok(()) => WorkspaceJobEnd {
                     succeeded: true,

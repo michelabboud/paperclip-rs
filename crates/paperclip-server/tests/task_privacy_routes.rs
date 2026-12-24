@@ -5830,8 +5830,40 @@ async fn services_of_a_workspace_run_until_they_are_stopped() {
         let (status, told) = act(&w, &base, action, AGENT, json!({})).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{told}");
     }
-    let (status, _) = act(&w, &base, "start", AGENT, json!({ "serviceIndex": 0 })).await;
-    assert_eq!(status, invalid);
+    let unshared = json!({ "sharedWorkspaceKey": null });
+    let (status, told) = w.send("PATCH", &base, AGENT, Some(unshared)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{told}");
+    let set = async |service: Value| {
+        let config = json!({ "workspaceRuntime": { "services": [service] } });
+        let body = json!({ "runtimeConfig": config });
+        let (status, told) = w.send("PATCH", &base, STRANGER, Some(body)).await;
+        assert_eq!(status, ok, "{told}");
+    };
+    let pid = |told: &Value| found(told, "idle")["providerRef"].clone();
+    set(json!({ "name": "idle", "command": "exec sleep 120" })).await;
+    let (status, told) = act(&w, &base, "start", AGENT, json!({})).await;
+    assert_eq!(status, ok, "{told}");
+    let first = pid(&told);
+    // Nor does it take it away by starting it anew. What cannot start leaves
+    // the one that runs alone.
+    set(json!({ "name": "idle", "command": "exec sleep 120", "port": port })).await;
+    for (key, why) in [(AGENT, "does not replace"), (STRANGER, "is in use")] {
+        let (status, told) = act(&w, &base, "start", key, json!({})).await;
+        assert_eq!(status, invalid, "{told}");
+        assert!(told["error"].as_str().unwrap().contains(why), "{told}");
+    }
+    let known = w.store.workspace_services(w.company, id).await.unwrap();
+    assert!(known.iter().any(|service| service.live), "{known:?}");
+    set(json!({ "name": "idle", "command": "exec sleep 121" })).await;
+    let (status, told) = act(&w, &base, "start", STRANGER, json!({})).await;
+    assert_eq!(status, ok, "{told}");
+    assert_ne!(pid(&told), first);
+    assert!(!std::path::Path::new(&format!("/proc/{}", first.as_str().unwrap())).exists());
+    let odd = json!({ "workspaceCommandId": "service:idle", "runtimeServiceId": left[0].id });
+    let (status, told) = act(&w, &base, "stop", STRANGER, odd).await;
+    assert_eq!(status, invalid, "{told}");
+    let (status, told) = act(&w, &base, "stop", STRANGER, json!({})).await;
+    assert_eq!(status, ok, "{told}");
     let _ = std::fs::remove_dir_all(&folder);
 }
 

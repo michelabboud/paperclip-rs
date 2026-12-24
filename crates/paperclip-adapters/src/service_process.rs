@@ -20,18 +20,26 @@ const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long the host may take to end what was killed.
 const KILL_GRACE: Duration = Duration::from_secs(5);
-const STOP_POLL: Duration = Duration::from_millis(100);
+const STOP_POLL: Duration = Duration::from_millis(200);
 
-/// Which process it is, on which boot of the host.
+/// Which processes are the service's, on which boot of the host. Made and
+/// saved before the service starts, so that it is never running unknown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceIdentity {
+    pub boot: String,
+    /// In the environment of the service and of all it starts.
+    pub mark: Uuid,
+    /// The first one, once it has started.
+    pub leader: Option<Leader>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leader {
     /// Also the id of its process group.
     pub pid: i32,
     /// Clock ticks from the boot to its start.
     pub started: u64,
-    pub boot: String,
-    pub mark: Uuid,
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +54,7 @@ pub struct ServiceStart {
 /// A service this process has started.
 #[derive(Debug)]
 pub struct StartedService {
-    pub identity: ServiceIdentity,
+    pub leader: Leader,
     /// Where in the log its output begins.
     pub log_from: u64,
     /// To be waited for. Dropped, the service runs on.
@@ -84,56 +92,82 @@ fn boot() -> io::Result<String> {
     Ok(boot.trim().to_owned())
 }
 
-/// The live processes of a group.
-fn members(group: i32) -> io::Result<Vec<Seen>> {
+/// The live processes of the host.
+fn processes() -> io::Result<Vec<Seen>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let name = entry?.file_name();
         let pid = name.to_str().and_then(|name| name.parse().ok());
         // One that ends meanwhile is not there.
-        if let Some(process) = pid.and_then(seen)
-            && process.group == group
-            && !process.ended
-        {
-            found.push(process);
-        }
+        found.extend(pid.and_then(seen).filter(|process| !process.ended));
     }
     Ok(found)
 }
 
+fn is_marked(pid: i32, mark: &str) -> bool {
+    // Those of other people cannot be read, and are none of ours.
+    let env = std::fs::read(format!("/proc/{pid}/environ"));
+    env.is_ok_and(|env| {
+        env.split(|byte| *byte == 0)
+            .any(|part| part == mark.as_bytes())
+    })
+}
+
 impl ServiceIdentity {
-    /// The live processes of the service, when the group is still its own.
+    /// Of a service that is about to start.
+    pub fn new() -> io::Result<Self> {
+        if !cfg!(target_os = "linux") {
+            return Err(unsupported());
+        }
+        Ok(Self {
+            boot: boot()?,
+            mark: Uuid::new_v4(),
+            leader: None,
+        })
+    }
+
+    fn is_leader(&self, process: &Seen) -> bool {
+        let same = |leader: Leader| {
+            // Ids 0 and below mean other things than one process.
+            leader.pid > 1 && (leader.pid, leader.started) == (process.pid, process.started)
+        };
+        self.leader.is_some_and(same)
+    }
+
+    /// The live processes of the service: those with its mark, wherever they
+    /// went, and all of its group while one of that is proven to be its own.
     /// `known` were found to be before: no other group gets the same id
     /// while one of them is there.
-    fn own_members(&self, known: &HashSet<(i32, u64)>) -> io::Result<Vec<Seen>> {
-        // Ids 0 and below mean other things than one group.
-        if self.pid <= 1 || boot()? != self.boot {
+    fn own_processes(&self, known: &HashSet<(i32, u64)>) -> io::Result<Vec<Seen>> {
+        if boot()? != self.boot {
             return Ok(Vec::new());
         }
-        let found = members(self.pid)?;
         let mark = format!("{MARK}={}", self.mark);
-        let own = found.iter().any(|process| {
-            let leader = (process.pid, process.started) == (self.pid, self.started);
-            leader || known.contains(&(process.pid, process.started)) || {
-                let env = std::fs::read(format!("/proc/{}/environ", process.pid));
-                env.is_ok_and(|env| {
-                    env.split(|byte| *byte == 0)
-                        .any(|part| part == mark.as_bytes())
-                })
-            }
+        let (own, others): (Vec<_>, Vec<_>) = processes()?.into_iter().partition(|process| {
+            self.is_leader(process)
+                || known.contains(&(process.pid, process.started))
+                || is_marked(process.pid, &mark)
         });
-        Ok(if own { found } else { Vec::new() })
+        let group = self.leader.map(|leader| leader.pid).filter(|group| {
+            let inside = |process: &Seen| process.group == *group;
+            *group > 1 && own.iter().any(inside)
+        });
+        let beside = others
+            .into_iter()
+            .filter(|process| Some(process.group) == group);
+        Ok(own.iter().copied().chain(beside).collect())
     }
 
     /// Whether anything of the service still runs.
     pub fn is_alive(&self) -> io::Result<bool> {
-        Ok(!self.own_members(&HashSet::new())?.is_empty())
-    }
-
-    /// Whether this process is one of the service.
-    pub fn has_member(&self, pid: i32) -> io::Result<bool> {
-        let own = self.own_members(&HashSet::new())?;
-        Ok(own.iter().any(|process| process.pid == pid))
+        // The usual case, without a look at every process of the host.
+        let leader = self.leader.and_then(|leader| seen(leader.pid));
+        if leader.is_some_and(|found| !found.ended && self.is_leader(&found))
+            && boot()? == self.boot
+        {
+            return Ok(true);
+        }
+        Ok(!self.own_processes(&HashSet::new())?.is_empty())
     }
 
     /// End the service and what it started. An error when it is still there
@@ -144,21 +178,24 @@ impl ServiceIdentity {
 
     #[cfg(unix)]
     async fn stop_within(&self, grace: Duration) -> io::Result<()> {
-        use nix::sys::signal::{Signal, killpg};
+        use nix::sys::signal::Signal;
         let mut known = HashSet::new();
         for (signal, grace) in [(Signal::SIGTERM, grace), (Signal::SIGKILL, KILL_GRACE)] {
             let until = tokio::time::Instant::now() + grace;
-            let mut sent = false;
+            // Each is told once, also one that is new.
+            let mut told = HashSet::new();
             loop {
-                let own = self.own_members(&known)?;
+                let (service, before) = (self.clone(), known.clone());
+                let own = tokio::task::spawn_blocking(move || service.own_processes(&before));
+                let own = own.await.map_err(io::Error::other)??;
                 if own.is_empty() {
                     return Ok(());
                 }
-                known.extend(own.iter().map(|process| (process.pid, process.started)));
-                if !sent {
-                    match killpg(nix::unistd::Pid::from_raw(self.pid), signal) {
-                        Ok(()) | Err(nix::errno::Errno::ESRCH) => sent = true,
-                        Err(err) => return Err(err.into()),
+                for process in own {
+                    let id = (process.pid, process.started);
+                    known.insert(id);
+                    if told.insert(id) {
+                        end_process(process, signal)?;
                     }
                 }
                 if tokio::time::Instant::now() >= until {
@@ -176,6 +213,19 @@ impl ServiceIdentity {
     #[cfg(not(unix))]
     async fn stop_within(&self, _grace: Duration) -> io::Result<()> {
         Err(unsupported())
+    }
+}
+
+/// Tell one process, if it still is the one that was seen.
+#[cfg(unix)]
+fn end_process(process: Seen, signal: nix::sys::signal::Signal) -> io::Result<()> {
+    let same = seen(process.pid).is_some_and(|now| now.started == process.started);
+    if !same || process.pid <= 1 {
+        return Ok(());
+    }
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(process.pid), signal) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -202,41 +252,46 @@ fn open_log(path: &Path) -> io::Result<(std::fs::File, u64)> {
     Ok((log, length))
 }
 
-/// Start a program in a process group of its own. It has started, which
-/// does not say that it is ready.
-pub fn start_service(start: &ServiceStart) -> io::Result<StartedService> {
-    if !cfg!(target_os = "linux") {
-        return Err(unsupported());
-    }
-    let boot = boot()?;
-    let mark = Uuid::new_v4();
+/// Start a program in a session of its own, with the mark of `identity`. It
+/// has started, which does not say that it is ready.
+pub fn start_service(
+    start: &ServiceStart,
+    identity: &ServiceIdentity,
+) -> io::Result<StartedService> {
     let (log, log_from) = open_log(&start.log)?;
     let mut command = tokio::process::Command::new(shell());
+    // As when somebody logs in: tools of people are often only known there.
     command
-        .arg("-c")
+        .arg("-lc")
         .arg(&start.command)
         .current_dir(&start.cwd)
         .env_clear()
         .envs(&start.env)
-        .env(MARK, mark.to_string())
+        .env(MARK, identity.mark.to_string())
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    // SAFETY: setsid is async-signal-safe and uses no shared state.
     #[cfg(unix)]
-    command.process_group(0);
-    let child = command.spawn()?;
+    unsafe {
+        command.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(io::Error::from));
+    }
+    let mut child = command.spawn()?;
     // Not waited for yet, so its id is its own even when it has ended.
     let process = child
         .id()
         .and_then(|pid| i32::try_from(pid).ok())
-        .and_then(seen)
-        .ok_or_else(|| io::Error::other("the service that was started cannot be found"))?;
+        .and_then(seen);
+    let Some(process) = process else {
+        child.start_kill()?;
+        return Err(io::Error::other(
+            "the service that was started cannot be found",
+        ));
+    };
     Ok(StartedService {
-        identity: ServiceIdentity {
+        leader: Leader {
             pid: process.pid,
             started: process.started,
-            boot,
-            mark,
         },
         log_from,
         child,
@@ -268,14 +323,17 @@ mod tests {
             Self(home)
         }
 
-        fn start(&self, command: &str) -> StartedService {
-            start_service(&ServiceStart {
+        fn start(&self, command: &str) -> (ServiceIdentity, StartedService) {
+            let mut identity = ServiceIdentity::new().unwrap();
+            let start = ServiceStart {
                 command: command.to_owned(),
                 cwd: self.0.clone(),
                 env: [("PATH".to_owned(), "/usr/bin:/bin".to_owned())].into(),
                 log: self.0.join("log"),
-            })
-            .unwrap()
+            };
+            let started = start_service(&start, &identity).unwrap();
+            identity.leader = Some(started.leader);
+            (identity, started)
         }
 
         async fn says(&self, text: &str) {
@@ -312,14 +370,13 @@ mod tests {
     #[tokio::test]
     async fn a_service_runs_on_and_is_stopped_with_its_helpers() {
         let home = Home::new();
-        let started = home.start("echo \"$CARGO.\"; sleep 300 & echo ready; wait");
+        let (identity, started) = home.start("echo \"[$CARGO]\"; sleep 300 & echo ready; wait");
         home.says("ready").await;
         assert!(
-            log_tail(&home.0.join("log"), 0, 100)
+            log_tail(&home.0.join("log"), 0, 1000)
                 .unwrap()
-                .starts_with(".\n")
+                .contains("[]\n")
         );
-        let identity = started.identity.clone();
         // Nobody holds on to it any more, as after a restart.
         drop(started);
         let saved = serde_json::to_string(&identity).unwrap();
@@ -327,7 +384,6 @@ mod tests {
         assert!(found.is_alive().unwrap());
         found.stop().await.unwrap();
         assert!(!found.is_alive().unwrap());
-        assert!(members(identity.pid).unwrap().is_empty());
         // Again is fine.
         found.stop().await.unwrap();
     }
@@ -335,41 +391,32 @@ mod tests {
     #[tokio::test]
     async fn another_process_under_the_same_id_is_left_alone() {
         let home = Home::new();
-        let mut started = home.start("echo ready; exec sleep 300");
+        let (own, mut started) = home.start("echo ready; exec sleep 300");
         home.says("ready").await;
-        let own = started.identity.clone();
+        let Leader { pid, started: at } = started.leader;
         let mark = Uuid::new_v4();
-        let earlier = ServiceIdentity {
-            started: own.started - 1,
+        let led = |pid: i32, started: u64| ServiceIdentity {
+            leader: Some(Leader { pid, started }),
             mark,
             ..own.clone()
         };
+        let init = seen(1).unwrap().started;
         let rebooted = ServiceIdentity {
             boot: "another".to_owned(),
             ..own.clone()
         };
         for other in [
-            earlier,
+            led(pid, at - 1),
             rebooted,
-            ServiceIdentity {
-                pid: 0,
-                ..own.clone()
-            },
-            ServiceIdentity {
-                pid: -1,
-                ..own.clone()
-            },
-            ServiceIdentity {
-                pid: 1,
-                ..own.clone()
-            },
+            led(0, 0),
+            led(-1, at),
+            led(1, init),
         ] {
             assert!(!other.is_alive().unwrap(), "{other:?}");
             other.stop().await.unwrap();
         }
         assert!(started.child.try_wait().unwrap().is_none());
-        assert!(own.has_member(own.pid).unwrap());
-        assert!(!own.has_member(1).unwrap());
+        assert!(own.is_alive().unwrap());
         own.stop().await.unwrap();
     }
 
@@ -377,10 +424,9 @@ mod tests {
     #[tokio::test]
     async fn what_a_service_leaves_behind_is_still_its_own() {
         let home = Home::new();
-        let mut started = home.start("sleep 300 & echo ready");
+        let (own, mut started) = home.start("sleep 300 & echo ready");
         home.says("ready").await;
         started.child.wait().await.unwrap();
-        let own = started.identity;
         assert!(own.is_alive().unwrap());
         let unmarked = ServiceIdentity {
             mark: Uuid::new_v4(),
@@ -388,15 +434,31 @@ mod tests {
         };
         assert!(!unmarked.is_alive().unwrap());
         own.stop().await.unwrap();
-        assert!(members(own.pid).unwrap().is_empty());
+        assert!(!own.is_alive().unwrap());
+    }
+
+    /// As when the server ended before it could write down which process it
+    /// is, or the program went off into a session of its own.
+    #[tokio::test]
+    async fn the_mark_alone_finds_a_service() {
+        let home = Home::new();
+        let (own, mut started) = home.start("setsid sleep 300 & echo ready");
+        home.says("ready").await;
+        started.child.wait().await.unwrap();
+        let unled = ServiceIdentity {
+            leader: None,
+            ..own.clone()
+        };
+        assert!(own.is_alive().unwrap() && unled.is_alive().unwrap());
+        unled.stop().await.unwrap();
+        assert!(!own.is_alive().unwrap());
     }
 
     #[tokio::test]
     async fn one_that_does_not_listen_is_killed() {
         let home = Home::new();
-        let started = home.start("trap '' TERM; echo ready; while :; do sleep 1; done");
+        let (own, _started) = home.start("trap '' TERM; echo ready; while :; do sleep 1; done");
         home.says("ready").await;
-        let own = started.identity.clone();
         own.stop_within(Duration::from_millis(300)).await.unwrap();
         assert!(!own.is_alive().unwrap());
     }
@@ -406,21 +468,21 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = Home::new();
         let log = home.0.join("log");
-        let mut first = home.start("echo one");
+        let (_, mut first) = home.start("echo one");
         first.child.wait().await.unwrap();
         let mode = std::fs::metadata(&log).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        let mut second = home.start("echo two");
+        let (_, mut second) = home.start("echo two");
         second.child.wait().await.unwrap();
-        assert_eq!(second.log_from, 4);
-        assert_eq!(log_tail(&log, second.log_from, 100).unwrap(), "two\n");
+        let said = log_tail(&log, second.log_from, 1000).unwrap();
+        assert!(said.ends_with("two\n") && !said.contains("one"), "{said}");
         assert_eq!(log_tail(&log, 0, 4).unwrap(), "two\n");
         let file = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
         file.set_len(LOG_LIMIT + 1).unwrap();
-        let mut third = home.start("echo three");
+        let (_, mut third) = home.start("echo three");
         third.child.wait().await.unwrap();
         assert_eq!(third.log_from, 0);
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "three\n");
+        assert!(std::fs::metadata(&log).unwrap().len() < LOG_LIMIT);
         assert!(home.0.join("log.1").exists());
     }
 }

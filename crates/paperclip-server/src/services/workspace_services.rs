@@ -169,9 +169,15 @@ fn address(name: &str, template: &str, values: &BTreeMap<&str, String>) -> Resul
     })
 }
 
-fn is_free(port: u16) -> bool {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-        && TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+/// Whether something listens there. A port that is only not allowed is left
+/// for the program to try.
+fn is_used(port: u16) -> bool {
+    [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED]
+        .into_iter()
+        .any(|host| {
+            let tried = TcpListener::bind((host, port));
+            tried.is_err_and(|err| err.kind() == std::io::ErrorKind::AddrInUse)
+        })
 }
 
 fn any_port() -> std::io::Result<u16> {
@@ -205,23 +211,33 @@ async fn is_alive(process: &ServiceIdentity) -> Result<bool, String> {
     found.map_err(|err| format!("The processes of the host cannot be read: {err}"))
 }
 
-/// Which process runs a service, as it is saved with it. `settings` tells
-/// whether they changed since; it is never shown, as it is made of values
-/// that may be secret.
-fn saved_process(process: &ServiceIdentity, settings: &str) -> Value {
-    json!({ "process": process, "settings": settings })
+/// By which its processes are found, as it is saved with a service.
+/// `settings` tells whether they changed since; it is never shown, as it is
+/// made of values that may be secret.
+fn saved_identity(identity: &ServiceIdentity, settings: &str) -> Value {
+    json!({ "process": identity, "settings": settings })
 }
 
-fn process_of(service: &WorkspaceService) -> Option<(ServiceIdentity, &str)> {
+fn identity_of(service: &WorkspaceService) -> Option<(ServiceIdentity, &str)> {
     let saved = service.identity.as_ref()?;
-    let process = serde_json::from_value(saved["process"].clone()).ok()?;
-    Some((process, saved["settings"].as_str().unwrap_or_default()))
+    let identity = serde_json::from_value(saved["process"].clone()).ok()?;
+    Some((identity, saved["settings"].as_str().unwrap_or_default()))
+}
+
+/// The part of an address that holds no secret.
+fn place_of(url: &str) -> String {
+    reqwest::Url::parse(url).map_or_else(
+        |_| "its address".to_owned(),
+        |url| url.origin().ascii_serialization(),
+    )
 }
 
 /// Who starts it, and for whom.
 pub struct Starter {
     pub actor: JobActor,
     pub run_id: Option<Uuid>,
+    /// Whether one that runs may be ended for it.
+    pub may_replace: bool,
 }
 
 /// One service of a workspace that is to be started.
@@ -361,10 +377,11 @@ pub async fn start(
     };
     let plan = plan(command, text)?;
     let mut values = values_of(what.workspace, &starter.actor);
+    // Without who starts it, and without the surroundings of the server.
     let settings = {
-        let (cwd, env) = surroundings(command, what.workspace, &values);
-        let keys = ["port", "readiness", "expose"].map(|key| command.setting(key));
-        sha256_hex(&json!([text, cwd, env, keys]).to_string())
+        let keys = ["cwd", "env", "port", "readiness", "expose"].map(|key| command.setting(key));
+        let of = ["cwd", "defaultRef", "repoUrl", "repoRef"].map(|key| &what.workspace[key]);
+        sha256_hex(&json!([text, keys, of]).to_string())
     };
 
     let known = store
@@ -374,41 +391,48 @@ pub async fn start(
     let before = known
         .into_iter()
         .find(|service| service.command_id.as_deref() == Some(command.id.as_str()));
+    let last_port = before.as_ref().and_then(|before| before.port);
+    // The one that runs, with whether it was started like this.
+    let mut running = None;
     if let Some(before) = &before
         && before.live
-        && let Some((process, same)) = process_of(before)
-        && is_alive(&process).await.map_err(refuse)?
+        && let Some((identity, same)) = identity_of(before)
+        && is_alive(&identity).await.map_err(refuse)?
     {
-        let url = before
+        running = Some((before, same == settings));
+    }
+    if let Some((before, true)) = running {
+        let port = before
             .port
             .map_or_else(String::new, |port| port.to_string());
-        values.insert("port", url);
+        values.insert("port", port);
         let healthy = match &plan.ready {
             Some(ready) => Some(answers(&address(name, &ready.url, &values)?).await.is_ok()),
             None => None,
         };
-        if same == settings && healthy != Some(false) {
-            return store
+        if healthy != Some(false) {
+            store
                 .service_runs(before.id, healthy)
                 .await
-                .map_err(database);
+                .map_err(database)?;
+            return Ok(());
         }
-        stop(store, before).await?;
+    }
+    if running.is_some() && !starter.may_replace {
+        return Err(refuse(
+            "it runs already, and an agent does not replace what a project shares".to_owned(),
+        ));
     }
 
+    // All that can be known is looked at before the one that runs is ended.
+    let own = |port: u16| running.is_some() && last_port == Some(port);
     let port = match plan.port {
         Port::None => None,
-        Port::Fixed(port) if is_free(port) => Some(port),
-        Port::Fixed(port) => {
-            return Err(refuse(format!(
-                "port {port} is in use. Stop what uses it, or set another port or \"auto\""
-            )));
-        }
+        Port::Fixed(port) if own(port) || !is_used(port) => Some(port),
+        Port::Fixed(port) => return Err(refuse(in_use(port))),
         // The one people know, when it can be had.
         Port::Any => {
-            let last = before
-                .and_then(|before| before.port)
-                .filter(|port| is_free(*port));
+            let last = last_port.filter(|port| own(*port) || !is_used(*port));
             let port = last.map_or_else(any_port, Ok);
             Some(port.map_err(|err| refuse(format!("there is no free port: {err}")))?)
         }
@@ -436,7 +460,14 @@ pub async fn start(
         .as_ref()
         .map(|ready| address(name, &ready.url, &values));
     let asked = asked.transpose()?;
+    let mut identity = ServiceIdentity::new().map_err(|err| refuse(err.to_string()))?;
 
+    if let Some((before, _)) = running {
+        stop(store, before).await?;
+        if let Some(port) = port.filter(|port| is_used(*port)) {
+            return Err(refuse(in_use(port)));
+        }
+    }
     let new = NewWorkspaceService {
         command_id: command.id.clone(),
         name: name.clone(),
@@ -449,6 +480,8 @@ pub async fn start(
         stop_policy: plan.stop_policy,
         owner_agent_id: starter.actor.agent_id,
         run_id: starter.run_id,
+        // Whatever happens from here on, it can be found again.
+        identity: saved_identity(&identity, &settings),
     };
     let id = store
         .start_workspace_service(what.place, what.workspace_id, &new)
@@ -461,7 +494,7 @@ pub async fn start(
         refuse(why)
     };
     let home = state.config.paperclip_home.clone();
-    let shell = text.to_owned();
+    let (shell, marked) = (text.to_owned(), identity.clone());
     let started = tokio::task::spawn_blocking(move || {
         let log = log_folder(&home)?.join(format!("{id}.log"));
         let start = ServiceStart {
@@ -470,52 +503,60 @@ pub async fn start(
             env,
             log,
         };
-        Ok::<_, std::io::Error>((start_service(&start)?, start.log))
+        Ok::<_, std::io::Error>((start_service(&start, &marked)?, start.log))
     });
     let (mut started, log) = match started.await.map_err(std::io::Error::other) {
         Ok(Ok(started)) => started,
         Ok(Err(err)) | Err(err) => return Err(failed(err.to_string()).await),
     };
-    let process = started.identity;
-    let saved = saved_process(&process, &settings);
-    // Known before anything else, so that it can be stopped after a crash.
-    let ran = match store.note_service_process(id, process.pid, &saved).await {
+    identity.leader = Some(started.leader);
+    let saved = saved_identity(&identity, &settings);
+    let noted = store.note_service_process(id, started.leader.pid, &saved);
+    let ran = match noted.await {
         Ok(()) => {
             let ready = asked.as_deref().zip(ready.as_ref());
-            until_ready(&mut started.child, &process, ready, &state.shutdown).await
+            until_ready(&mut started.child, &identity, ready, &state.shutdown).await
         }
         Err(err) => Err(database(err)),
     };
-    let healthy = match ran {
-        Ok(healthy) => healthy,
-        Err(why) => {
-            let left = process.stop().await;
-            // Nobody else waits for it.
-            let _ = started.child.try_wait();
-            if let Err(err) = left {
-                // Still there, so still shown, and to be stopped.
-                watch(store.clone(), id, process, saved, Some(started.child));
-                return Err(refuse(format!("{why}, and it could not be ended: {err}")));
-            }
-            let said = said(command, &log, started.log_from);
-            let said = said.trim();
-            let mut why = failed(why).await;
-            if !said.is_empty() {
-                why = format!("{why}\n{said}");
-            }
-            return Err(why);
-        }
+    let ran = match ran {
+        Ok(healthy) => match store.service_runs(id, healthy).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("somebody else changed it meanwhile".to_owned()),
+            Err(err) => Err(database(err)),
+        },
+        Err(why) => Err(why),
     };
-    let filed = store.service_runs(id, healthy).await;
-    watch(store.clone(), id, process, saved, Some(started.child));
-    filed.map_err(database)
+    let Err(why) = ran else {
+        watch(store.clone(), id, identity, saved, Some(started.child));
+        return Ok(());
+    };
+    if let Err(err) = identity.stop().await {
+        // Still there, so still shown, and to be stopped.
+        watch(store.clone(), id, identity, saved, Some(started.child));
+        return Err(refuse(format!("{why}, and it could not be ended: {err}")));
+    }
+    // Nobody else waits for it.
+    let _ = started.child.try_wait();
+    let said = said(command, &log, started.log_from);
+    let why = failed(why).await;
+    let said = said.trim();
+    Err(if said.is_empty() {
+        why
+    } else {
+        format!("{why}\n{said}")
+    })
+}
+
+fn in_use(port: u16) -> String {
+    format!("port {port} is in use. Stop what uses it, or set another port or \"auto\"")
 }
 
 /// End a service. It is shown as stopped only when it is gone.
 pub async fn stop(store: &Store, service: &WorkspaceService) -> Result<(), String> {
     let name = &service.name;
-    if let Some((process, _)) = process_of(service) {
-        process
+    if let Some((identity, _)) = identity_of(service) {
+        identity
             .stop()
             .await
             .map_err(|err| format!("Workspace service \"{name}\" could not be stopped: {err}"))?;
@@ -532,7 +573,7 @@ pub async fn stop(store: &Store, service: &WorkspaceService) -> Result<(), Strin
 pub async fn find_again(store: &Store) -> Result<(), StoreError> {
     for service in store.live_workspace_services().await? {
         let id = service.id;
-        let process = process_of(&service).map(|(process, _)| process);
+        let process = identity_of(&service).map(|(identity, _)| identity);
         let alive = match &process {
             Some(process) => is_alive(process).await,
             None => Ok(false),
@@ -675,6 +716,8 @@ mod tests {
         ] {
             assert!(of(bad).is_err(), "{bad}");
         }
+        let place = place_of("https://host.test:81/health?token=very-hidden");
+        assert_eq!(place, "https://host.test:81");
     }
 
     #[test]
