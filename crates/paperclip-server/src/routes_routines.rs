@@ -2221,16 +2221,18 @@ async fn fire_webhook_trigger(
     } else {
         "routine.webhook_received"
     };
+    let entity = routine_id.to_string();
+    let details = json!({ "triggerId": trigger_id, "test": test, "result": "passed" });
     let filed = state.store.log_activity(
         company_id,
         "system",
         "routine-webhook",
         action,
         "routine",
-        &routine_id.to_string(),
+        &entity,
         None,
         None,
-        &json!({ "triggerId": trigger_id, "test": test, "result": "passed" }),
+        &details,
     );
     warn_unlogged(filed.await.map(|_| ()).map_err(ApiError::from));
     if test {
