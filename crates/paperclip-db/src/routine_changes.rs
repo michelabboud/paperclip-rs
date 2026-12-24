@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::issue_privacy::is_member_on;
 use super::resource_visibility::ReadScope;
+use super::routine_env;
 use super::routine_revisions::{append_on, check_places_on, latest_on, snapshot_on};
 use super::routine_variables;
 use super::{
@@ -37,6 +38,8 @@ pub struct NewRoutine<'a> {
     pub activity_gate_scope: &'a str,
     /// As checked by `routine_variables::parse_definitions`.
     pub variables: &'a [Value],
+    /// In the form of `routine_env`.
+    pub env: Option<&'a Value>,
 }
 
 /// New values of a routine. What is `None` stays.
@@ -57,6 +60,8 @@ pub struct RoutineChange {
     pub activity_gate_policy: Option<String>,
     pub activity_gate_scope: Option<String>,
     pub variables: Option<Vec<Value>>,
+    /// In the form of `routine_env`.
+    pub env: Option<Option<Value>>,
     /// The one time it runs at, or none at all.
     pub schedule: Option<Option<RoutineSchedule>>,
     /// The revision the caller started from.
@@ -151,8 +156,8 @@ pub(crate) async fn insert_routine_on(
          parent_issue_id, assignee_agent_id, priority, status, folder_id, responsible_user_id, \
          created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
          concurrency_policy, catch_up_policy, activity_gate_policy, activity_gate_scope, \
-         variables, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         variables, env, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(new.company_id.to_string())
@@ -175,10 +180,14 @@ pub(crate) async fn insert_routine_on(
     .bind(new.activity_gate_policy.to_owned())
     .bind(new.activity_gate_scope.to_owned())
     .bind(Value::from(variables).to_string())
+    .bind(new.env.map(Value::to_string))
     .bind(&stamp)
     .bind(&stamp)
     .execute(&mut *conn)
     .await?;
+    if let Some(env) = new.env {
+        routine_env::bind_on(conn, new.company_id, id, env).await?;
+    }
     append_on(conn, id, by, "Created routine").await?;
     Ok(id)
 }
@@ -322,6 +331,8 @@ impl Store {
         check_places_on(&mut tx, new.company_id, scope, &places).await?;
         let parent = new.parent_issue_id.map(|id| id.to_string());
         let person = default_person_on(&mut tx, new.company_id, parent.as_deref(), by).await?;
+        let made = json!({ "env": new.env, "responsibleUserId": person });
+        routine_env::check_own_secrets(&Value::Null, &made, by)?;
         let id = insert_routine_on(&mut tx, new, person, by).await?;
         tx.commit().await?;
         self.get_routine(id).await
@@ -429,12 +440,16 @@ impl Store {
         )
         .map_err(RoutineChangeError::Invalid)?;
         routine["variables"] = json!(variables);
+        if let Some(env) = &change.env {
+            routine["env"] = json!(env);
+        }
+        routine_env::check_own_secrets(&before["routine"], &routine, by)?;
 
         sqlx::query(
             "UPDATE routines SET title = ?, description = ?, project_id = ?, goal_id = ?, \
              parent_issue_id = ?, assignee_agent_id = ?, priority = ?, status = ?, \
              responsible_user_id = ?, concurrency_policy = ?, catch_up_policy = ?, \
-             activity_gate_policy = ?, activity_gate_scope = ?, variables = ?, \
+             activity_gate_policy = ?, activity_gate_scope = ?, variables = ?, env = ?, \
              updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? WHERE id = ?",
         )
         .bind(text(&routine, "title"))
@@ -451,12 +466,20 @@ impl Store {
         .bind(text(&routine, "activityGatePolicy"))
         .bind(text(&routine, "activityGateScope"))
         .bind(routine["variables"].to_string())
+        .bind(
+            Some(&routine["env"])
+                .filter(|env| !env.is_null())
+                .map(Value::to_string),
+        )
         .bind(by.agent_id.map(|id| id.to_string()))
         .bind(by.user_id.clone().filter(|id| identity_stampable(id)))
         .bind(fmt_time(now()))
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
+        if change.env.is_some() {
+            routine_env::bind_on(&mut tx, company_id, id, &routine["env"]).await?;
+        }
         let mut moved = 0;
         if let Some(folder) = change.folder_id {
             let folder = folder.map(|id| id.to_string());

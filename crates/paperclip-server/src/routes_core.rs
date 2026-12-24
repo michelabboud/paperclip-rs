@@ -565,14 +565,14 @@ fn reject_credential_adapter_config(value: &Value) -> Result<(), ApiError> {
 /// `allowMissingOverride` absent or bool. Any other shape is
 /// invalid and the collector silently skips it (upstream
 /// `safeParse` failure parity).
-struct ParsedUserSecretBinding {
-    key: String,
-    version_selector: String,
-    required: bool,
-    allow_missing_override: bool,
+pub(crate) struct ParsedUserSecretBinding {
+    pub(crate) key: String,
+    pub(crate) version_selector: String,
+    pub(crate) required: bool,
+    pub(crate) allow_missing_override: bool,
 }
 
-fn parse_user_secret_binding(value: &Value) -> Option<ParsedUserSecretBinding> {
+pub(crate) fn parse_user_secret_binding(value: &Value) -> Option<ParsedUserSecretBinding> {
     let binding = value.as_object()?;
     if binding.get("type").and_then(Value::as_str) != Some("user_secret_ref") {
         return None;
@@ -773,7 +773,7 @@ fn segment_run(part: &[u8], min: usize, in_class: impl Fn(u8) -> bool) -> bool {
 /// the 16 `CREDENTIAL_TOKEN_PATTERNS`, trimmed first; the
 /// `PRIVATE KEY` pattern is an unanchored search and the
 /// `Bearer` pattern a case-insensitive prefix.
-fn looks_like_credential_token(value: &str) -> bool {
+pub(crate) fn looks_like_credential_token(value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return false;
@@ -908,7 +908,7 @@ fn contains_private_key_header(text: &[u8]) -> bool {
 }
 
 /// `ENV_VAR_NAME_RE` (`validators/secret.ts:15`).
-fn is_env_var_name(text: &str) -> bool {
+pub(crate) fn is_env_var_name(text: &str) -> bool {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
@@ -998,14 +998,14 @@ fn is_guid_shape(text: &str) -> bool {
 /// shape is invalid and the collector silently skips it.
 /// Deliberately NOT `parse_secret_ref_binding` reuse
 /// (Phase 25 section 12 E25-9).
-struct ParsedPlainSecretBinding {
-    secret_id: Uuid,
-    version_selector: String,
-    projection_class: Option<String>,
+pub(crate) struct ParsedPlainSecretBinding {
+    pub(crate) secret_id: Uuid,
+    pub(crate) version_selector: String,
+    pub(crate) projection_class: Option<String>,
     projection_allowlist_key: Option<String>,
 }
 
-fn parse_plain_secret_binding(value: &Value) -> Option<ParsedPlainSecretBinding> {
+pub(crate) fn parse_plain_secret_binding(value: &Value) -> Option<ParsedPlainSecretBinding> {
     let binding = value.as_object()?;
     if binding.get("type").and_then(Value::as_str) != Some("secret_ref") {
         return None;

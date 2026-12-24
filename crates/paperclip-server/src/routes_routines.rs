@@ -55,6 +55,7 @@ use paperclip_db::routine_revisions::{
 use paperclip_db::{IssueCreator, NewSecretAccessEvent, SecretRow, routine_variables};
 
 use crate::services::authorization::issue_creator;
+use crate::services::routine_env;
 use crate::services::secrets::{global_provider, record_secret_access_event};
 
 pub fn routes() -> Router<AppState> {
@@ -261,9 +262,7 @@ fn parse_optional_uuid(value: &Option<String>, field: &str) -> Result<Option<Uui
     }
 }
 
-/// What a routine does when it fires. Some of it the firing does not
-/// follow yet (P10 S5): there, a value other than the one in force is
-/// refused, so that nobody relies on it.
+/// What a routine does when it fires.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FiringRules {
@@ -272,19 +271,16 @@ struct FiringRules {
     activity_gate_policy: Option<String>,
     activity_gate_scope: Option<String>,
     variables: Option<Vec<Value>>,
-    env: Option<Value>,
+    #[serde(default, deserialize_with = "patched")]
+    env: Patched<Value>,
 }
 
 impl FiringRules {
-    fn check(&self, now: &Value) -> Result<(), ApiError> {
-        for (field, wanted) in [("env", &self.env)] {
-            if wanted.as_ref().is_some_and(|wanted| *wanted != now[field]) {
-                return Err(ApiError::validation(format!(
-                    "{field} cannot be changed yet"
-                )));
-            }
-        }
-        Ok(())
+    /// What the runs find in their environment. Null is none.
+    fn environment(&self) -> Result<Patched<Value>, ApiError> {
+        let sent = self.env.as_ref();
+        sent.map(|env| routine_env::normalize(env.as_ref().unwrap_or(&Value::Null)))
+            .transpose()
     }
 
     /// What happens while the last task of the same work is open.
@@ -399,6 +395,36 @@ async fn assert_routine_folder(
     Ok(())
 }
 
+/// Who may change a routine's environment. It goes over what the agent
+/// has and can hold secrets, so agents may not (TS lets them), and whoever
+/// adds a secret must be able to read it.
+async fn check_env_change(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    now: &Value,
+    next: &Value,
+) -> Result<(), ApiError> {
+    if !matches!(actor, Actor::Board { .. }) {
+        return Err(ApiError::forbidden(
+            "Only people can change a routine's environment",
+        ));
+    }
+    let known = routine_env::named_secrets(now);
+    for id in routine_env::named_secrets(next) {
+        if known.contains(&id) {
+            continue;
+        }
+        let secret = state
+            .store
+            .get_active_company_secret(company_id, id)
+            .await?;
+        let secret = secret.ok_or_else(|| ApiError::not_found("Secret not found"))?;
+        crate::routes_secrets::require_value_reader(state, actor, company_id, &secret).await?;
+    }
+    Ok(())
+}
+
 async fn create_routine(
     State(state): State<AppState>,
     actor: Actor,
@@ -421,7 +447,6 @@ async fn create_routine(
     let gate = body.rules.gate_policy()?;
     let gate_scope = body.rules.gate_scope()?;
     let variables = body.rules.defined()?.unwrap_or_default();
-    body.rules.check(&json!({}))?;
     let assignee_agent_id = parse_optional_uuid(&body.assignee_agent_id, "assigneeAgentId")?;
     if let Actor::Agent { agent_id, .. } = &actor
         && assignee_agent_id != Some(*agent_id)
@@ -438,6 +463,10 @@ async fn create_routine(
     };
     if let Some(agent) = assignee_agent_id {
         check_assignee(&state, cid, agent).await?;
+    }
+    let env = body.rules.environment()?.flatten();
+    if let Some(env) = &env {
+        check_env_change(&state, &actor, cid, &Value::Null, env).await?;
     }
     let folder_id = parse_optional_uuid(&body.folder_id, "folderId")?;
     assert_routine_folder(&state, cid, folder_id).await?;
@@ -457,6 +486,7 @@ async fn create_routine(
         activity_gate_policy: gate.as_deref().unwrap_or("always"),
         activity_gate_scope: gate_scope.as_deref().unwrap_or("company"),
         variables: &variables,
+        env: env.as_ref(),
     };
     routine_variables::in_step(&title, new.description, &variables)
         .map_err(ApiError::validation)?;
@@ -591,7 +621,6 @@ async fn patch_routine(
     let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
     require_manager(&state, &actor, &routine).await?;
-    body.rules.check(&routine)?;
     let company_id = routine_company(&routine)?;
     let responsible = body
         .responsible_user_id
@@ -617,6 +646,7 @@ async fn patch_routine(
         activity_gate_policy: body.rules.gate_policy()?,
         activity_gate_scope: body.rules.gate_scope()?,
         variables: body.rules.defined()?,
+        env: body.rules.environment()?,
     };
 
     // Who may change what, as in TS.
@@ -632,6 +662,12 @@ async fn patch_routine(
     }
     if next_assignee != assignee {
         require_assigner_unless(&state, &actor, &routine, false).await?;
+    }
+    if let Some(env) = &change.env
+        && json!(env) != routine["env"]
+    {
+        require_assigner(&state, &actor, &routine).await?;
+        check_env_change(&state, &actor, company_id, &routine["env"], &json!(env)).await?;
     }
     let turns_on = change.status.as_deref() == Some("active") && routine["status"] != "active";
     if turns_on || change.schedule.is_some() {
@@ -1538,6 +1574,10 @@ async fn restore_revision(
         return Err(ApiError::forbidden(
             "Agents can only restore routine revisions assigned to themselves",
         ));
+    }
+    let env = &target["snapshot"]["routine"]["env"];
+    if *env != routine["env"] {
+        check_env_change(&state, &actor, company_id, &routine["env"], env).await?;
     }
     let mut values = HashMap::new();
     let mut secrets = HashMap::new();

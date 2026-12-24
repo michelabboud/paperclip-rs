@@ -21,6 +21,7 @@ pub mod queued_comments;
 pub mod resource_visibility;
 pub mod routine_changes;
 pub mod routine_dispatch;
+pub mod routine_env;
 pub mod routine_gates;
 pub mod routine_revisions;
 pub mod routine_variables;
@@ -15477,6 +15478,7 @@ impl Store {
             activity_gate_policy: "always",
             activity_gate_scope: "company",
             variables: &[],
+            env: None,
         };
         let mut tx = self.begin_write().await?;
         let by = IssueCreator::default();
@@ -15508,6 +15510,7 @@ impl Store {
             "activityGateScope": text(&row, "activity_gate_scope")?,
             "variables": serde_json::from_str::<Value>(&text(&row, "variables")?)
                 .map_err(|err| StoreError::InvalidJson("variables".to_owned(), err.to_string()))?,
+            "env": opt_json(&row, "env")?,
             "responsibleUserId": opt_text(&row, "responsible_user_id")?,
             "createdByAgentId": opt_text(&row, "created_by_agent_id")?,
             "createdByUserId": opt_text(&row, "created_by_user_id")?,

@@ -598,6 +598,7 @@ async fn record_guard_access_event(
     store: &Store,
     company_id: Uuid,
     agent_id: Uuid,
+    consumer: (&str, Uuid),
     run_id: Uuid,
     responsible_user_id: Option<&str>,
     definition_id: Option<Uuid>,
@@ -623,8 +624,8 @@ async fn record_guard_access_event(
             credential_subject_id: None,
             actor_type: "agent".to_owned(),
             actor_id: Some(agent_id.to_string()),
-            consumer_type: "agent".to_owned(),
-            consumer_id: agent_id.to_string(),
+            consumer_type: consumer.0.to_owned(),
+            consumer_id: consumer.1.to_string(),
             config_path: Some(config_path.to_owned()),
             issue_id: None,
             heartbeat_run_id: Some(run_id),
@@ -638,7 +639,7 @@ async fn record_guard_access_event(
 
 /// Whether an env key is stripped before any binding parse (the
 /// same loader-injection / run-token stripping as [`config_env`]).
-fn env_key_skipped(key: &str) -> bool {
+pub(crate) fn env_key_skipped(key: &str) -> bool {
     key.starts_with("LD_")
         || key.starts_with("DYLD_")
         || key == "PAPERCLIP_RUN_TOKEN"
@@ -699,6 +700,36 @@ async fn resolve_user_secret_env(
     env_config: &Value,
     out: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
+    resolve_user_secret_env_for(
+        store,
+        provider,
+        company_id,
+        agent_id,
+        ("agent", agent_id),
+        run_id,
+        responsible_user_id,
+        low_trust_allowed_bindings,
+        env_config,
+        out,
+    )
+    .await
+}
+
+/// The same for the environment of anything a run works for: `consumer`
+/// is what the secrets are declared for.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_user_secret_env_for(
+    store: &Store,
+    provider: Option<&Arc<dyn SecretProvider>>,
+    company_id: Uuid,
+    agent_id: Uuid,
+    consumer: (&str, Uuid),
+    run_id: Uuid,
+    responsible_user_id: Option<&str>,
+    low_trust_allowed_bindings: Option<&[Uuid]>,
+    env_config: &Value,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
     let Some(obj) = env_config.as_object() else {
         return Ok(());
     };
@@ -741,6 +772,7 @@ async fn resolve_user_secret_env(
                 store,
                 company_id,
                 agent_id,
+                consumer,
                 run_id,
                 responsible_user_id,
                 None,
@@ -767,6 +799,7 @@ async fn resolve_user_secret_env(
                     store,
                     company_id,
                     agent_id,
+                    consumer,
                     run_id,
                     responsible_user_id,
                     definition_id,
@@ -792,6 +825,7 @@ async fn resolve_user_secret_env(
                     store,
                     company_id,
                     agent_id,
+                    consumer,
                     run_id,
                     responsible_user_id,
                     definition_id,
@@ -823,6 +857,7 @@ async fn resolve_user_secret_env(
                     store,
                     company_id,
                     agent_id,
+                    consumer,
                     run_id,
                     responsible_user_id,
                     definition_id,
@@ -868,6 +903,7 @@ async fn resolve_user_secret_env(
                         store,
                         company_id,
                         agent_id,
+                        consumer,
                         run_id,
                         responsible_user_id,
                         definition_id,
@@ -895,8 +931,8 @@ async fn resolve_user_secret_env(
             .get_user_secret_declaration(
                 company_id,
                 definition.id,
-                "agent",
-                &agent_id.to_string(),
+                consumer.0,
+                &consumer.1.to_string(),
                 &config_path,
             )
             .await
@@ -907,6 +943,7 @@ async fn resolve_user_secret_env(
                     store,
                     company_id,
                     agent_id,
+                    consumer,
                     run_id,
                     responsible_user_id,
                     definition_id,
@@ -924,7 +961,10 @@ async fn resolve_user_secret_env(
         if declaration.is_none() {
             fail!(
                 "binding_missing",
-                format!("User secret is not declared for agent:{agent_id} at env.{env_key}")
+                format!(
+                    "User secret is not declared for {}:{} at env.{env_key}",
+                    consumer.0, consumer.1
+                )
             );
         }
         // Step 4b (run-identity D7): under a low-trust boundary the
@@ -952,6 +992,7 @@ async fn resolve_user_secret_env(
                     store,
                     company_id,
                     agent_id,
+                    consumer,
                     run_id,
                     responsible_user_id,
                     definition_id,
@@ -996,6 +1037,7 @@ async fn resolve_user_secret_env(
                     store,
                     company_id,
                     agent_id,
+                    consumer,
                     run_id,
                     responsible_user_id,
                     definition_id,
@@ -1014,6 +1056,7 @@ async fn resolve_user_secret_env(
                     store,
                     company_id,
                     agent_id,
+                    consumer,
                     run_id,
                     responsible_user_id,
                     definition_id,
@@ -1510,7 +1553,7 @@ async fn prepare_heartbeat_execution(
         .get("env")
         .cloned()
         .unwrap_or(Value::Null);
-    if let Err(message) = resolve_user_secret_env(
+    let mut resolved = resolve_user_secret_env(
         store,
         provider.as_ref(),
         run.company_id,
@@ -1521,8 +1564,20 @@ async fn prepare_heartbeat_execution(
         &env_config,
         &mut ctx.env,
     )
-    .await
-    {
+    .await;
+    // What the routine sets goes over what the agent has.
+    if resolved.is_ok() {
+        resolved = crate::services::routine_env::add_routine_env(
+            store,
+            provider.as_ref(),
+            run,
+            responsible_raw.as_deref(),
+            low_trust_allowed_bindings.as_deref(),
+            &mut ctx.env,
+        )
+        .await;
+    }
+    if let Err(message) = resolved {
         let settled = store
             .settle_run(
                 run.id,

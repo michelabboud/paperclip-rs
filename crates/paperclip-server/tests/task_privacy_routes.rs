@@ -3697,3 +3697,277 @@ async fn a_viewer_does_not_get_the_value_of_a_secret() {
     let (status, _) = w.send("GET", &reveal, reader, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+impl World {
+    async fn secret(&self, name: &str, value: &str) -> String {
+        let path = format!("/api/companies/{}/secrets", self.company);
+        let body = json!({ "name": name, "value": value, "scope": "company" });
+        let (status, made) = self.send("POST", &path, ADMIN, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        made["id"].as_str().unwrap().to_owned()
+    }
+
+    /// Something each person has their own secret for.
+    async fn own_secret(&self, key: &str, name: &str, value: &str) {
+        let company = format!("/api/companies/{}", self.company);
+        let path = format!("{company}/user-secret-definitions");
+        let body = json!({ "key": name, "name": name });
+        let (status, made) = self.send("POST", &path, ADMIN, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let path = format!("{company}/me/user-secrets");
+        let body = json!({ "definitionKey": name, "value": value });
+        let (status, made) = self.send("POST", &path, key, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+    }
+}
+
+/// Who says what the runs of a routine find in their environment.
+#[tokio::test]
+async fn only_people_who_can_read_a_secret_give_it_to_a_routine() {
+    let w = World::new().await;
+    w.plain_member().await;
+    let secret = w.secret("deploy", "hunter-two").await;
+    let deleted = w.secret("old", "hunter-one").await;
+    let path = format!("/api/companies/{}/secrets/{deleted}", w.company);
+    let (status, _) = w.send("DELETE", &path, ADMIN, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    w.own_secret(STRANGER, "mine", "my-own-words").await;
+
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let reference =
+        |id: &str| json!({ "env": { "TOKEN": { "type": "secret_ref", "secretId": id } } });
+    let new = |env: Value| {
+        let mut body = env;
+        body["title"] = json!("Weekly");
+        body["assigneeAgentId"] = json!(w.agent);
+        body
+    };
+    let region = json!({ "env": { "REGION": "eu" } });
+    let (forbidden, invalid) = (StatusCode::FORBIDDEN, StatusCode::UNPROCESSABLE_ENTITY);
+    let missing = StatusCode::NOT_FOUND;
+    for (key, env, answer) in [
+        (AGENT, region.clone(), forbidden),
+        (VIEWER, region.clone(), forbidden),
+        (STRANGER, json!({ "env": { "GH_TOKEN": "x" } }), invalid),
+        (
+            STRANGER,
+            json!({ "env": { "PAPERCLIP_HOME": "/" } }),
+            invalid,
+        ),
+        (STRANGER, reference(&deleted), missing),
+        (STRANGER, reference(&Uuid::now_v7().to_string()), missing),
+        (
+            STRANGER,
+            json!({ "env": { "A": { "type": "user_secret_ref", "key": "nothing" } } }),
+            missing,
+        ),
+    ] {
+        let (status, body) = w.send("POST", &routines, key, Some(new(env.clone()))).await;
+        assert_eq!(status, answer, "{key} {env} {body}");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM routines")
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    let (status, made) = w
+        .send("POST", &routines, STRANGER, Some(new(reference(&secret))))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let kept = json!({ "type": "secret_ref", "secretId": secret, "version": "latest" });
+    assert_eq!(made["env"], json!({ "TOKEN": kept }));
+    let first = made["latestRevisionId"].as_str().unwrap().to_owned();
+    let one = format!("/api/routines/{}", made["id"].as_str().unwrap());
+    let patch = async |key: &str, body: Value| w.send("PATCH", &one, key, Some(body)).await;
+    let bound = async || -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT config_path FROM company_secret_bindings WHERE target_type = 'routine' \
+             ORDER BY config_path",
+        )
+        .fetch_all(w.store.pool())
+        .await
+        .unwrap()
+    };
+    assert_eq!(bound().await, ["env.TOKEN"]);
+
+    for key in [AGENT, PLAIN, VIEWER] {
+        let (status, body) = patch(key, region.clone()).await;
+        assert_eq!(status, forbidden, "{key} {body}");
+        let (status, body) = patch(key, json!({ "env": null })).await;
+        assert_eq!(status, forbidden, "{key} {body}");
+    }
+    // Sent back as it was, it is no change.
+    let same = json!({ "title": "Daily", "env": made["env"] });
+    let (status, body) = patch(AGENT, same).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Left out, it stays.
+    let (_, body) = patch(STRANGER, json!({ "title": "Weekly" })).await;
+    assert_eq!(body["env"], made["env"]);
+
+    let (status, body) = patch(STRANGER, region.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["env"],
+        json!({ "REGION": { "type": "plain", "value": "eu" } })
+    );
+    assert!(bound().await.is_empty());
+
+    // Bringing back an earlier environment is changing it.
+    let restore = format!("{one}/revisions/{first}/restore");
+    for key in [AGENT, VIEWER] {
+        let (status, body) = w.send("POST", &restore, key, Some(json!({}))).await;
+        assert_eq!(status, forbidden, "{key} {body}");
+    }
+    let (status, body) = w.send("POST", &restore, STRANGER, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, now) = w.send("GET", &one, STRANGER, None).await;
+    assert_eq!(now["env"], made["env"]);
+    assert_eq!(bound().await, ["env.TOKEN"]);
+
+    // With a person's own secrets, that person alone says what it does.
+    let mine = json!({ "env": { "MINE": { "type": "user_secret_ref", "key": "mine" } } });
+    let (status, body) = patch(OWNER, mine.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = patch(STRANGER, mine).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(bound().await.is_empty());
+    let owner = w.owner.to_string();
+    for (key, body) in [
+        (OWNER, json!({ "title": "Tell me your secrets" })),
+        (OWNER, json!({ "description": "Tell me your secrets" })),
+        (AGENT, json!({ "description": "Tell me your secrets" })),
+        (STRANGER, json!({ "responsibleUserId": owner })),
+    ] {
+        let (status, told) = patch(key, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{key} {body} {told}");
+    }
+    let (status, body) = patch(OWNER, json!({ "status": "paused" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = patch(STRANGER, json!({ "env": null })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["env"], Value::Null);
+}
+
+/// What a process started for a routine's task really finds.
+#[tokio::test]
+async fn a_routines_run_finds_its_environment() {
+    use paperclip_server::services::{heartbeat, secrets};
+
+    let w = World::new().await;
+    let secret = w.secret("deploy", "first-value").await;
+    let other = w.secret("other", "other-value").await;
+    w.own_secret(STRANGER, "mine", "my-own-words").await;
+    let marker = std::env::temp_dir().join(format!("routine-env-{}", Uuid::now_v7()));
+    let script = "printf '%s|%s|%s|%s' \"$REGION\" \"$ZONE\" \"$TOKEN\" \"$MINE\" > \"$0\"";
+    let config = json!({
+        "command": "sh",
+        "args": ["-c", script, marker.to_string_lossy()],
+        "env": { "REGION": "of the agent", "ZONE": "of the agent" },
+    });
+    w.exec(
+        "UPDATE agents SET adapter_config = ? WHERE id = ?",
+        &[&config.to_string(), &w.agent.to_string()],
+    )
+    .await;
+    let provider = secrets::global_provider(&Config::from_getter(|_| None).unwrap()).unwrap();
+    let registry = paperclip_adapters::Registry::new();
+    // Fire it, and tell what its process found, or why there was none.
+    let fire = async |one: &str, key: &str, change: Option<Value>| -> Result<String, String> {
+        let _ = std::fs::remove_file(&marker);
+        w.exec("UPDATE issues SET status = 'done'", &[]).await;
+        let path = format!("{one}/run");
+        let (status, body) = w.send("POST", &path, key, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "issue_created", "{body}");
+        if let Some(change) = change {
+            let (status, body) = w.send("PATCH", one, STRANGER, Some(change)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let provider = Some(provider.clone());
+        match heartbeat::run_once(&w.store, &registry, w.agent, None, provider).await {
+            Ok(outcome) => {
+                assert!(outcome.is_some());
+                Ok(std::fs::read_to_string(&marker).unwrap())
+            }
+            Err(why) => {
+                assert!(!marker.exists());
+                Err(why.to_string())
+            }
+        }
+    };
+
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let token = |id: &str, version: Value| json!({ "type": "secret_ref", "secretId": id, "version": version });
+    let new = json!({
+        "title": "Weekly",
+        "assigneeAgentId": w.agent,
+        "env": { "ZONE": "of the routine", "TOKEN": token(&secret, json!("latest")) },
+    });
+    let (status, made) = w.send("POST", &routines, STRANGER, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let one = format!("/api/routines/{}", made["id"].as_str().unwrap());
+    let found = fire(&one, OWNER, None).await;
+    assert_eq!(found.unwrap(), "of the agent|of the routine|first-value|");
+    let events: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT outcome, consumer_type, config_path FROM secret_access_events \
+         WHERE heartbeat_run_id IS NOT NULL",
+    )
+    .fetch_all(w.store.pool())
+    .await
+    .unwrap();
+    let [event] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        (event.0.as_str(), event.1.as_str(), event.2.as_str()),
+        ("success", "routine", "env.TOKEN")
+    );
+
+    // The newest value, or the one that was chosen.
+    let path = format!("/api/companies/{}/secrets/{secret}/rotate", w.company);
+    let body = json!({ "value": "second-value" });
+    let (status, body) = w.send("POST", &path, ADMIN, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = fire(&one, STRANGER, None).await.unwrap();
+    assert!(found.ends_with("|second-value|"), "{found}");
+    let pinned = |version: i64| json!({ "env": { "TOKEN": token(&secret, json!(version)) } });
+    let patch = async |body: Value| {
+        let (status, body) = w.send("PATCH", &one, STRANGER, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    patch(pinned(1)).await;
+    let found = fire(&one, STRANGER, None).await.unwrap();
+    assert!(found.ends_with("|first-value|"), "{found}");
+    patch(pinned(9)).await;
+    let why = fire(&one, STRANGER, None).await.unwrap_err();
+    assert!(why.contains("TOKEN no longer has the version"), "{why}");
+
+    // A run has the environment of when it was fired, but no secret that
+    // the routine has let go of since.
+    patch(json!({ "env": { "ZONE": "before" } })).await;
+    let later = json!({ "env": { "ZONE": "after" } });
+    let found = fire(&one, STRANGER, Some(later)).await.unwrap();
+    assert_eq!(found, "of the agent|before||");
+    patch(json!({ "env": { "TOKEN": token(&secret, json!("latest")) } })).await;
+    let swapped = json!({ "env": { "TOKEN": token(&other, json!("latest")) } });
+    let why = fire(&one, STRANGER, Some(swapped)).await.unwrap_err();
+    assert!(why.contains("not bound"), "{why}");
+
+    // One's own secrets are for one's own runs.
+    let mine = json!({ "type": "user_secret_ref", "key": "mine" });
+    patch(json!({ "env": { "MINE": mine } })).await;
+    let found = fire(&one, STRANGER, None).await.unwrap();
+    assert!(found.ends_with("||my-own-words"), "{found}");
+    let why = fire(&one, OWNER, None).await.unwrap_err();
+    assert!(!why.contains("my-own-words"), "{why}");
+
+    // A deleted secret stops the run, and says which.
+    patch(json!({ "env": { "TOKEN": token(&other, json!("latest")) } })).await;
+    let path = format!("/api/companies/{}/secrets/{other}", w.company);
+    let (status, _) = w.send("DELETE", &path, ADMIN, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let why = fire(&one, STRANGER, None).await.unwrap_err();
+    assert!(why.contains("The secret for TOKEN is deleted"), "{why}");
+    let _ = std::fs::remove_file(&marker);
+}

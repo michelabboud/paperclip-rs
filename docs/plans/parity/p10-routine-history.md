@@ -84,9 +84,8 @@ changes only status and folder.
   people, as changing it does. TS asks for less there.
 - E7 A webhook made without naming a secret gets its own, as in TS; the
   answer shows it once.
-- E8 A restore leaves a routine's environment variables as they are.
-  Nothing here edits or reads them yet, and their secret bindings have to
-  move with them; whoever adds that adds it to the restore.
+- E8 A restore brings a routine's environment variables back, with their
+  secret bindings, as in TS. It counts as changing them (E36).
 - E9 A project or parent task that is hidden from the caller is shown to
   them as empty. Sending the empty value back does not take the routine
   out of it, and a restore leaves it there too. Naming another place the
@@ -164,6 +163,24 @@ changes only status and folder.
 - E34 Older zone names that the system leaves out are read from the copy
   built in. `Etc/Unknown` and `Factory` are no places, and refused.
 - E35 Notes of test deliveries are kept as long as their trigger, as in TS.
+- E36 Only people change a routine's environment, with `tasks:assign`, and
+  whoever adds a company secret must be allowed to read its value. TS lets
+  agents change it too. It goes over what the agent has, as in TS.
+- E37 A plain value that looks like a secret is refused, as everyone who
+  sees the routine sees it; TS does that in strict mode only. Names that
+  only the server sets, and those that change how a shell starts, are
+  refused, and left out of a run. At most 100 names, 32 KiB each.
+- E38 A person's own secrets are used only in runs that work for the
+  person the routine works for. While its environment names any, only that
+  person changes its words, variables, agent, person or environment. TS
+  has neither rule.
+- E39 A run has the environment of the revision that fired it. A company
+  secret has to be bound to the routine still, and be there; otherwise the
+  run fails and says which name is the trouble. One that the routine let
+  go of and that is deleted since is left out, as in TS. Each use is noted
+  with the secret, for the routine.
+- E40 Static leases (`class_3_static_lease`) are refused here; no list of
+  approved ones exists in this port.
 
 ## Evidence
 

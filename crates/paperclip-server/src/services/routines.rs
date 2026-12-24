@@ -1215,6 +1215,7 @@ mod tests {
             activity_gate_policy: "always",
             activity_gate_scope: "company",
             variables: variables.as_array().expect("variables"),
+            env: None,
         };
         store
             .add_routine(&new, &ReadScope::System, &IssueCreator::default())

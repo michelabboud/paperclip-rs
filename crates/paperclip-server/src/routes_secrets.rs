@@ -197,7 +197,7 @@ fn require_company_board(actor: &Actor, company_id: Uuid) -> Result<(), ApiError
 
 /// Read-only keys get no values, and viewers none of the company's: their
 /// own personal ones stay theirs.
-async fn require_value_reader(
+pub(crate) async fn require_value_reader(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,

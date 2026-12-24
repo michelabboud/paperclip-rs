@@ -11,6 +11,7 @@ pub mod heartbeat;
 pub mod mcp_app_views;
 pub mod mcp_skills;
 pub mod public_mcp_oauth;
+pub(crate) mod routine_env;
 pub mod routines;
 pub mod run_token;
 pub mod runtime_tools_token;

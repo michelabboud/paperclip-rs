@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, project_read_condition, readable_issue_ids_on};
 use super::routine_changes::sees_on;
+use super::routine_env;
 use super::{
     IssueCreator, Store, StoreError, StoreResult, fmt_time, identity_stampable, new_id, now,
     parse_uuid,
@@ -809,12 +810,18 @@ impl Store {
             }
         }
         check_places_on(&mut tx, company, restore.scope, &places).await?;
+        // Whom it works for is not brought back.
+        routine["responsibleUserId"] = now_in["responsibleUserId"].clone();
+        routine_env::check_own_secrets(&now_in, &routine, by)?;
+        if routine["env"] != now_in["env"] {
+            routine_env::bind_on(&mut tx, company, routine_id, &routine["env"]).await?;
+        }
         let text = |field: &str| routine[field].as_str().map(str::to_owned);
         sqlx::query(
             "UPDATE routines SET project_id = ?, goal_id = ?, parent_issue_id = ?, title = ?, \
              description = ?, assignee_agent_id = ?, priority = ?, status = ?, \
              concurrency_policy = ?, catch_up_policy = ?, activity_gate_policy = ?, \
-             activity_gate_scope = ?, variables = ?, updated_by_agent_id = ?, \
+             activity_gate_scope = ?, variables = ?, env = ?, updated_by_agent_id = ?, \
              updated_by_user_id = ?, updated_at = ? WHERE id = ? AND company_id = ?",
         )
         .bind(text("projectId"))
@@ -830,6 +837,11 @@ impl Store {
         .bind(text("activityGatePolicy"))
         .bind(text("activityGateScope"))
         .bind(routine["variables"].to_string())
+        .bind(
+            Some(&routine["env"])
+                .filter(|env| !env.is_null())
+                .map(Value::to_string),
+        )
         .bind(by.agent_id.map(|id| id.to_string()))
         .bind(by.user_id.clone().filter(|id| identity_stampable(id)))
         .bind(fmt_time(now()))
