@@ -90,6 +90,14 @@ pub trait LocalSpawnGuard: std::fmt::Debug + Send + Sync {
     async fn finish_probe(&self, pid: u32) -> Result<(), AdapterError>;
 }
 
+/// Where a run works: the folder, how it was chosen, and the workspace. A
+/// run speaks of its files all the time, so these are not hidden.
+pub const WORKSPACE_ENV: [&str; 3] = [
+    "PAPERCLIP_WORKSPACE_CWD",
+    "PAPERCLIP_WORKSPACE_SOURCE",
+    "PAPERCLIP_WORKSPACE_ID",
+];
+
 /// Everything an adapter needs for one execution.
 #[derive(Debug, Clone)]
 pub struct ExecCtx {
@@ -153,16 +161,17 @@ impl ExecCtx {
     }
 
     /// Values that must never appear in log output or result tails:
-    /// every ctx env value of at least 4 bytes, plus secret-ish values
+    /// every ctx env value of at least 4 bytes but the server's own word on
+    /// where the run works ([`WORKSPACE_ENV`]), plus secret-ish values
     /// found in `ctx.config` (header values, values under secret-ish
     /// keys, and argv values following secret-ish flags), longest first
     /// so longer secrets are replaced before their prefixes can match.
     pub fn secret_values(&self) -> Vec<String> {
         let mut secrets: Vec<String> = self
             .env
-            .values()
-            .filter(|v| v.len() >= 4)
-            .cloned()
+            .iter()
+            .filter(|(key, v)| v.len() >= 4 && !WORKSPACE_ENV.contains(&key.as_str()))
+            .map(|(_, v)| v.clone())
             .collect();
         collect_config_secrets(&self.config, &mut secrets);
         sort_secrets(&mut secrets);

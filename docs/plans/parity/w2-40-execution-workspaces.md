@@ -122,9 +122,12 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   that, one of its own for the task, or for the agent, below the home of the
   server, readable by the server's user alone. Until now it was the folder
   the server was started in.
-- R4 A session of an agent goes on only in the folder it began in.
+- R4 A session of an agent goes on only in the folder it began in. One named
+  in its settings belongs to the folder named there, and is left out of a run
+  that works elsewhere.
 - R5 A workspace that has only a repository is not checked out by the server
-  yet, so it counts as having no folder. TS clones it; in the backlog.
+  yet, so it counts as having no folder. TS clones it; in the backlog. When
+  the task names that one, the run fails and says so.
 
 ## Evidence
 

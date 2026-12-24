@@ -6060,7 +6060,7 @@ async fn a_run_works_in_the_folder_of_its_project() {
     let primary = add(&first).await;
     let other = add(&second).await;
     // The settings of an agent cannot say where it works.
-    let script = "printf '%s|%s|%s|%s' \"$(pwd -P)\" \"$PAPERCLIP_WORKSPACE_CWD\" \
+    let script = "pwd -P; printf '%s|%s|%s|%s' \"$(pwd -P)\" \"$PAPERCLIP_WORKSPACE_CWD\" \
                   \"$PAPERCLIP_WORKSPACE_SOURCE\" \"$PAPERCLIP_WORKSPACE_ID\" > \"$0\"";
     let marker = home.join("found");
     let configure = async |cwd: Option<&std::path::Path>| {
@@ -6074,6 +6074,11 @@ async fn a_run_works_in_the_folder_of_its_project() {
         }
         let set = "UPDATE agents SET adapter_config = ? WHERE id = ?";
         w.exec(set, &[&config.to_string(), &w.agent.to_string()])
+            .await;
+    };
+    let assign = async |task: Uuid| {
+        let set = "UPDATE issues SET assignee_agent_id = ? WHERE id = ?";
+        w.exec(set, &[&w.agent.to_string(), &task.to_string()])
             .await;
     };
     let registry = paperclip_adapters::Registry::new();
@@ -6109,7 +6114,16 @@ async fn a_run_works_in_the_folder_of_its_project() {
             assert!(!marker.exists());
             return Err(run.error.unwrap_or_default());
         }
-        Ok(std::fs::read_to_string(&marker).unwrap())
+        let found = std::fs::read_to_string(&marker).unwrap();
+        // It may name its own files in what it says.
+        let said: Option<String> =
+            sqlx::query_scalar("SELECT stdout_excerpt FROM heartbeat_runs WHERE id = ?")
+                .bind(run.id.to_string())
+                .fetch_one(w.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(said.unwrap().trim(), found.split('|').next().unwrap());
+        Ok(found)
     };
     let found = |folder: &std::path::Path, source: &str, id: &str| {
         let folder = folder.display();
@@ -6118,6 +6132,7 @@ async fn a_run_works_in_the_folder_of_its_project() {
 
     configure(Some(&of_agent)).await;
     let task = w.task("Build it", Some(site)).await;
+    assign(task).await;
     let expected = found(&first, "project_primary", &primary);
     assert_eq!(work(Some(task)).await, expected);
     let named = "UPDATE issues SET project_workspace_id = ? WHERE id = ?";
@@ -6134,15 +6149,34 @@ async fn a_run_works_in_the_folder_of_its_project() {
     assert!(why.contains("is not there"), "{why}");
     assert!(!why.contains(&*first.to_string_lossy()), "{why}");
 
+    // One it names that has no folder is not passed over for another.
+    let bare = WorkspaceChange {
+        repo_url: Some(Some("https://host.test/a".to_owned())),
+        ..WorkspaceChange::default()
+    };
+    let bare = w.store.create_project_workspace(place, &bare).await;
+    let bare = bare.unwrap()["id"].as_str().unwrap().to_owned();
+    w.exec(named, &[&bare, &task.to_string()]).await;
+    let why = work(Some(task)).await.unwrap_err();
+    assert!(why.contains("has no folder"), "{why}");
+
     let loose = w.task("No project", None).await;
+    assign(loose).await;
     let expected = found(&of_agent, "task_session", "");
     assert_eq!(work(Some(loose)).await, expected);
+    // The folders of the server's own are closed to others, also when they
+    // were there before.
+    let all = home.join("run-folders");
+    std::fs::create_dir(&all).unwrap();
+    std::fs::set_permissions(&all, std::fs::Permissions::from_mode(0o755)).unwrap();
     configure(None).await;
     let own = home.join("run-folders/tasks").join(loose.to_string());
     let expected = found(&own, "task_session", "");
     assert_eq!(work(Some(loose)).await, expected);
-    let mode = std::fs::metadata(&own).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
+    for folder in [&all, &own] {
+        let mode = std::fs::metadata(folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
     let own = home.join("run-folders/agents").join(w.agent.to_string());
     assert_eq!(work(None).await, found(&own, "agent_home", ""));
     for folder in [home, of_agent] {

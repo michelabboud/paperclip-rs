@@ -383,6 +383,15 @@ both entrypoints against what should be one database.
 inside the sandbox (§1). Re-run troll outside it. Do not hand-edit
 anything under `~/.config/fleet/ports/` to work around it.
 
+## Folders of runs
+
+A run works in the folder of its task's project, else in the one set for the
+agent. Without either it has one of its own in
+`<PAPERCLIP_HOME>/run-folders/tasks/<task id>` or `agents/<agent id>`, readable
+by the server's user alone. These are not cleaned up by themselves. One of a
+task that is done can be removed by hand. Codex refuses to work outside of a
+git repository unless `skipGitRepoCheck` is set for the agent.
+
 ## Services of workspaces
 
 A service that somebody started for a workspace (a development server, for

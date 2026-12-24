@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use paperclip_db::project_workspaces::TaskFolder;
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
 use serde_json::Value;
@@ -15,6 +16,9 @@ pub struct RunFolder {
     pub workspace_id: Option<Uuid>,
     /// `project_primary`, `task_session` or `agent_home`.
     pub source: &'static str,
+    /// Another one than is set for the agent, or than it had before there
+    /// were others. A session of its settings did not begin there.
+    pub moved: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +29,11 @@ pub enum RunFolderError {
          then try again."
     )]
     Missing,
+    #[error(
+        "The workspace this task names has no folder on this host. Set one, or choose another \
+         workspace for the task."
+    )]
+    NoFolder,
     #[error("The folder for this run could not be made: {0}")]
     Own(#[from] std::io::Error),
     #[error(transparent)]
@@ -38,12 +47,19 @@ fn configured(config: &Value) -> Option<PathBuf> {
 }
 
 /// For the server's user alone.
-async fn make_private(folder: &Path) -> std::io::Result<()> {
+async fn make_private(all: &Path, folder: &Path) -> std::io::Result<()> {
     let mut builder = tokio::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     builder.mode(0o700);
-    builder.create(folder).await
+    builder.create(folder).await?;
+    // One that was there before may be open to others.
+    #[cfg(unix)]
+    {
+        let private: std::fs::Permissions = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        tokio::fs::set_permissions(all, private).await?;
+    }
+    Ok(())
 }
 
 /// The folder of the task's project first, then the one of the agent, then
@@ -55,13 +71,24 @@ pub async fn folder_of_run(
     issue: Option<&Issue>,
     home: Option<&Path>,
 ) -> Result<RunFolder, RunFolderError> {
+    let set = configured(&agent.adapter_config).map(std::path::absolute);
+    let set = set.transpose()?;
     if let Some(issue) = issue {
         let folders = store.folders_of_task(run.company_id, issue.id).await?;
-        for (workspace_id, cwd) in &folders {
+        for TaskFolder {
+            workspace_id, cwd, ..
+        } in &folders
+        {
+            // The others are left out by the store.
+            let Some(cwd) = cwd else {
+                return Err(RunFolderError::NoFolder);
+            };
             let found = tokio::fs::metadata(cwd).await;
             if found.is_ok_and(|found| found.is_dir()) {
+                let cwd = std::path::absolute(cwd)?;
                 return Ok(RunFolder {
-                    cwd: PathBuf::from(cwd),
+                    moved: set.as_ref() != Some(&cwd),
+                    cwd,
                     workspace_id: Some(*workspace_id),
                     source: "project_primary",
                 });
@@ -77,22 +104,23 @@ pub async fn folder_of_run(
     } else {
         "agent_home"
     };
-    let cwd = match (configured(&agent.adapter_config), home) {
-        (Some(cwd), _) => cwd,
+    let (cwd, moved) = match (set, home) {
+        (Some(cwd), _) => (cwd, false),
         (None, Some(home)) => {
-            let own = home.join("run-folders");
+            let all = std::path::absolute(home.join("run-folders"))?;
             let own = match issue {
-                Some(issue) => own.join("tasks").join(issue.id.to_string()),
-                None => own.join("agents").join(agent.id.to_string()),
+                Some(issue) => all.join("tasks").join(issue.id.to_string()),
+                None => all.join("agents").join(agent.id.to_string()),
             };
-            make_private(&own).await?;
-            own
+            make_private(&all, &own).await?;
+            (own, true)
         }
-        (None, None) => PathBuf::from("."),
+        (None, None) => (std::path::absolute(".")?, false),
     };
     Ok(RunFolder {
         cwd,
         workspace_id: None,
         source,
+        moved,
     })
 }

@@ -17,6 +17,15 @@ use super::{
 const NO_FOLDER: &str = "/__paperclip_repo_only__";
 const RUN_CONFIG: &str = "runtimeConfig";
 
+/// A workspace a task may be worked on in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFolder {
+    pub workspace_id: Uuid,
+    pub cwd: Option<String>,
+    /// The task asks for this one.
+    pub named: bool,
+}
+
 /// New values. What is `None` stays; `Some(None)` clears.
 #[derive(Debug, Default, Clone)]
 pub struct WorkspaceChange {
@@ -562,18 +571,18 @@ impl Store {
     }
 
     /// The folders set for the project of a task: the one the task names,
-    /// the primary one, then the oldest.
+    /// also when it has none, the primary one, then the oldest.
     pub async fn folders_of_task(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
-    ) -> StoreResult<Vec<(Uuid, String)>> {
+    ) -> StoreResult<Vec<TaskFolder>> {
         let rows = sqlx::query(
-            "SELECT w.id, w.cwd FROM project_workspaces w \
+            "SELECT w.id, w.cwd, CASE WHEN w.id = i.project_workspace_id THEN 1 ELSE 0 END \
+               AS named FROM project_workspaces w \
              JOIN issues i ON i.project_id = w.project_id AND i.company_id = w.company_id \
-             WHERE i.id = ? AND i.company_id = ? AND w.cwd IS NOT NULL \
-             ORDER BY CASE WHEN w.id = i.project_workspace_id THEN 0 ELSE 1 END, \
-               w.is_primary DESC, w.created_at, w.id",
+             WHERE i.id = ? AND i.company_id = ? \
+             ORDER BY named DESC, w.is_primary DESC, w.created_at, w.id",
         )
         .bind(issue_id.to_string())
         .bind(company_id.to_string())
@@ -581,8 +590,13 @@ impl Store {
         .await?;
         let mut folders = Vec::new();
         for row in &rows {
-            if let Some(cwd) = folder(opt_text(row, "cwd")?) {
-                folders.push((super::parse_uuid("id", &text(row, "id")?)?, cwd));
+            let found = TaskFolder {
+                workspace_id: super::parse_uuid("id", &text(row, "id")?)?,
+                cwd: folder(opt_text(row, "cwd")?),
+                named: row.try_get::<i64, _>("named")? != 0,
+            };
+            if found.named || found.cwd.is_some() {
+                folders.push(found);
             }
         }
         Ok(folders)

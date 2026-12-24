@@ -535,6 +535,15 @@ fn build_prompt(snapshot: Option<&Value>, issue: Option<&Issue>) -> String {
     parts.join("\n\n")
 }
 
+/// Which session of its program an agent goes on with. It belongs to the
+/// folder it began in.
+const SESSION_SETTINGS: [&str; 4] = [
+    "sessionId",
+    "newSessionId",
+    "continueSession",
+    "forkSession",
+];
+
 /// `adapter_config.env` object, texts only, bare or as `{type: plain}`,
 /// the form people are shown; others are skipped.
 /// Loader-injection keys (`LD_*` / `DYLD_*`) are never folded into the
@@ -1457,7 +1466,7 @@ async fn prepare_heartbeat_execution(
     let folder = match folder_of_run(store, &agent, run, issue.as_ref(), home).await {
         Ok(folder) => folder,
         Err(err) => {
-            if !matches!(err, RunFolderError::Missing) {
+            if !matches!(err, RunFolderError::Missing | RunFolderError::NoFolder) {
                 tracing::error!(run_id = %run.id, %err, "no folder for a run");
             }
             let settled = store
@@ -1480,11 +1489,16 @@ async fn prepare_heartbeat_execution(
             }));
         }
     };
-    // Adapters go by the folder set for the agent before any other.
-    if folder.workspace_id.is_some()
-        && let Some(config) = agent.adapter_config.as_object_mut()
-    {
-        config.remove("cwd");
+    if let Some(config) = agent.adapter_config.as_object_mut() {
+        // Adapters go by the folder set for the agent before any other.
+        if let Some(cwd) = config.get_mut("cwd") {
+            *cwd = json!(folder.cwd.to_string_lossy());
+        }
+        if folder.moved {
+            for key in SESSION_SETTINGS {
+                config.remove(key);
+            }
+        }
     }
 
     // Build the adapter from the agent's stored config (registry falls
