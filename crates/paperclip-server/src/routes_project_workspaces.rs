@@ -194,6 +194,9 @@ pub(crate) fn mask_services(services: &mut Value) {
         for key in ["command", "url", "stopPolicy"] {
             service[key] = masked(&service[key]);
         }
+        if let Some(exposure) = service.get_mut("exposure") {
+            *exposure = masked(exposure);
+        }
     }
 }
 

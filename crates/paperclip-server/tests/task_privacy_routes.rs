@@ -5991,6 +5991,19 @@ async fn working_copies_are_listed_for_who_may_read_them() {
     )
     .await;
     assert_eq!(w.ids(&list, STRANGER).await, [&*shared, &gone, &new]);
+    // It goes on hiding it once it is gone, as its name may tell of it.
+    let held = json!({ "_issuePrivacySources": { secret.to_string(): true } });
+    let set = "UPDATE execution_workspaces SET metadata_json = ? WHERE id = ?";
+    w.exec(set, &[&held.to_string(), &old]).await;
+    let one = format!("/api/execution-workspaces/{old}");
+    let (status, row) = w.send("GET", &one, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert!(!row.to_string().contains(&secret.to_string()), "{row}");
+    w.run("DELETE FROM issues WHERE id = ?", secret).await;
+    assert_eq!(w.ids(&list, STRANGER).await, [&*shared, &gone, &new]);
+    let (status, _) = w.send("GET", &one, STRANGER, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(w.ids(&list, VIEWER).await, [&*shared, &gone, &new]);
 
     for query in [
         "limit=0",
@@ -6021,10 +6034,134 @@ async fn working_copies_are_listed_for_who_may_read_them() {
         &[&low.to_string(), &w.agent.to_string()],
     )
     .await;
-    for path in [&list, &overview] {
+    let single = format!("/api/execution-workspaces/{new}");
+    for path in [&list, &overview, &single] {
         let (status, _) = w.send("GET", path, AGENT, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
+}
+
+/// The services shown are those set up now, in their order; a workspace that
+/// shares the folder of its project has the ones of that folder.
+#[tokio::test]
+async fn working_copies_show_the_services_set_up_for_them() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+
+    let w = World::new().await;
+    let company = w.company.to_string();
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let runtime = json!({ "workspaceRuntime": { "services": [
+        { "name": "web", "command": "serve" },
+        { "name": "api", "command": "serve api" },
+    ] } });
+    let new = WorkspaceChange {
+        repo_url: Some(Some("https://host.test/site".to_owned())),
+        runtime_config: Some(runtime.as_object().cloned()),
+        ..WorkspaceChange::default()
+    };
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let folder = w.store.create_project_workspace(place, &new).await.unwrap();
+    let folder = folder["id"].as_str().unwrap().to_owned();
+    let task = w.task("Build it", Some(site)).await;
+    let make = async |mode: &str| {
+        let id = Uuid::now_v7().to_string();
+        w.exec(
+            "INSERT INTO execution_workspaces (id, company_id, project_id, project_workspace_id, \
+             mode, strategy_type, name, status, cleanup_reason, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'x', 'Copy', 'active', 'API_KEY=hidden-word rm', ?6, ?6)",
+            &[&id, &company, &site.to_string(), &folder, mode, STAMP],
+        )
+        .await;
+        id
+    };
+    let shared = make("shared_workspace").await;
+    let apart = make("isolated_workspace").await;
+    let serve = async |command: &str, status: &str, of: Option<&String>, at: &str| {
+        let scope = if of.is_some() {
+            "execution_workspace"
+        } else {
+            "project_workspace"
+        };
+        let id = Uuid::now_v7().to_string();
+        w.exec(
+            "INSERT INTO workspace_runtime_services (id, company_id, project_id, \
+             project_workspace_id, scope_type, scope_id, service_name, status, lifecycle, command, \
+             command_id, url, exposure_json, health_status, created_at, updated_at) VALUES (?1, \
+             ?2, ?3, ?4, ?5, ?4, ?6, ?7, 'shared', 'TOKEN=hidden-word serve', ?6, \
+             'http://127.0.0.1:1/?token=hidden-word', '{\"apiKey\":\"hidden-word\"}', 'healthy', \
+             ?8, ?8)",
+            &[
+                &id,
+                &company,
+                &site.to_string(),
+                &folder,
+                scope,
+                command,
+                status,
+                at,
+            ],
+        )
+        .await;
+        if let Some(of) = of {
+            let set =
+                "UPDATE workspace_runtime_services SET execution_workspace_id = ? WHERE id = ?";
+            w.exec(set, &[of, &id]).await;
+        }
+    };
+    // The one taken out of the settings is the newest and still runs.
+    serve("service:api", "running", None, "2026-01-02T00:00:00.000Z").await;
+    serve("service:web", "stopped", None, "2026-01-01T00:00:00.000Z").await;
+    serve("service:old", "running", None, "2026-01-03T00:00:00.000Z").await;
+    serve("own", "running", Some(&apart), STAMP).await;
+
+    let names = |workspace: &Value| -> Vec<String> {
+        let services = workspace["runtimeServices"].as_array().unwrap().iter();
+        let names = services.map(|service| service["serviceName"].as_str().unwrap().to_owned());
+        names.collect()
+    };
+    let list = format!("/api/companies/{company}/execution-workspaces");
+    let (_, rows) = w.send("GET", &list, STRANGER, None).await;
+    for (id, expected) in [
+        (&shared, vec!["service:web", "service:api"]),
+        (&apart, vec!["own"]),
+    ] {
+        let mut rows = rows.as_array().unwrap().iter();
+        let row = rows.find(|row| row["id"] == id.as_str()).unwrap();
+        let path = format!("/api/execution-workspaces/{id}");
+        let (status, one) = w.send("GET", &path, STRANGER, None).await;
+        assert_eq!(status, StatusCode::OK, "{one}");
+        for shown in [row, &one] {
+            assert_eq!(names(shown), expected, "{shown}");
+            let text = shown.to_string();
+            assert!(!text.contains("hidden-word"), "{text}");
+            assert!(!text.contains("commandId") && shown["folder"].is_null());
+        }
+    }
+    let path = format!("/api/companies/{company}/workspace-overview");
+    let (_, page) = w.send("GET", &path, STRANGER, None).await;
+    assert!(!page.to_string().contains("hidden-word"), "{page}");
+    let mut items = page["items"].as_array().unwrap().iter();
+    let item = items.find(|item| item["workspaceId"] == shared.as_str());
+    let item = item.unwrap();
+    assert_eq!(item["serviceCount"], 2, "{item}");
+    assert_eq!(item["runningServiceCount"], 1, "{item}");
+    assert_eq!(item["primaryService"]["serviceName"], "service:api");
+    assert_eq!(item["hasRuntimeConfig"], true);
+
+    // A run is told of the live ones only, and of no metadata.
+    let set = "UPDATE issues SET execution_workspace_id = ? WHERE id = ?";
+    w.exec(set, &[&shared, &task.to_string()]).await;
+    let path = format!("/api/issues/{task}/heartbeat-context");
+    let (status, context) = w.send("GET", &path, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK, "{context}");
+    let told = &context["currentExecutionWorkspace"];
+    assert_eq!(names(told), ["service:api"], "{told}");
+    assert!(told["metadata"].is_null() && !told.to_string().contains("hidden-word"));
 }
 
 /// The project's folder first, then the one of the agent, then one of the

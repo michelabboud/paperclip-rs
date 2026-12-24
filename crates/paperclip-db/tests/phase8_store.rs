@@ -434,12 +434,14 @@ fn execution_workspaces_read_tier_includes_services_and_issue_link() {
             .expect("workspace present");
         let services = full["runtimeServices"].as_array().expect("services array");
         assert_eq!(services.len(), 2);
-        assert_eq!(services[0]["serviceName"], "api");
-        assert_eq!(services[0]["status"], "running");
-        assert_eq!(services[0]["url"], "http://127.0.0.1:9");
+        // The newest first.
+        assert_eq!(services[0]["serviceName"], "web");
+        assert_eq!(services[1]["serviceName"], "api");
+        assert_eq!(services[1]["status"], "running");
+        assert_eq!(services[1]["url"], "http://127.0.0.1:9");
         // Server-private handle is stored but never projected.
-        assert!(services[0].get("exposureHandle").is_none());
-        assert!(services[0].get("backendUrl").is_none());
+        assert!(services[1].get("exposureHandle").is_none());
+        assert!(services[1].get("backendUrl").is_none());
 
         assert!(
             store

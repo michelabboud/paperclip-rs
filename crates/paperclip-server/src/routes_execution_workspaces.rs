@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use paperclip_db::execution_workspaces::{Page, WorkspaceFilter, WorkspaceOverviewRow};
-use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::resource_visibility::{ReadScope, WORKSPACE_TASKS};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -17,8 +17,11 @@ use crate::services::agent_config::masked;
 use crate::services::authorization::read_scope;
 use crate::services::skill_publish::normalize_agent_url_key;
 use crate::services::trust_preset::agent_has_standard_trust;
+use crate::services::workspace_commands::{CommandKind, commands};
 
 const STATUSES: [&str; 5] = ["active", "idle", "in_review", "archived", "cleanup_failed"];
+/// What a service is wanted to be.
+const STATES: [&str; 3] = ["running", "stopped", "manual"];
 const IDS_MAX: usize = 100;
 const SUMMARY_PAGE: i64 = 51;
 const SUMMARY_PAGE_MAX: i64 = 101;
@@ -42,21 +45,84 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/companies/{cid}/workspace-overview", get(overview))
 }
 
+fn is_state(value: &Value) -> bool {
+    value.as_str().is_some_and(|value| STATES.contains(&value))
+}
+
+/// The services that are set up in `runtime`, in its order. One that was
+/// taken out of the settings is no longer shown (TS
+/// `selectConfiguredRuntimeServiceRows`).
+fn set_up(runtime: &Value, mut services: Vec<Value>) -> Vec<Value> {
+    let all = commands(runtime).into_iter();
+    let all = all.filter(|command| command.kind == CommandKind::Service);
+    let mut chosen = Vec::new();
+    for (at, command) in all.enumerate() {
+        let of_it = |service: &Value| match service["commandId"].as_str() {
+            Some(id) => id == command.id,
+            None => service["serviceName"] == command.name.as_str(),
+        };
+        if let Some(place) = services.iter().position(of_it) {
+            let mut service = services.remove(place);
+            service["configIndex"] = json!(at);
+            chosen.push(service);
+        }
+    }
+    chosen
+}
+
+/// The services that count for a workspace as the store gives it: of those
+/// that are set up, its own and the ones of the folder it shares.
+fn choose_services(workspace: &mut Value) {
+    let taken = |value: &mut Value| match value.take() {
+        Value::Array(services) => services,
+        _ => Vec::new(),
+    };
+    let mut own = taken(&mut workspace["runtimeServices"]);
+    let folder = workspace
+        .as_object_mut()
+        .and_then(|fields| fields.remove("folder"));
+    let mut services = if let Some(mut folder) = folder {
+        own.retain(|service| service["scopeType"] != "project_workspace");
+        let mut all = taken(&mut folder["services"]);
+        all.extend(own);
+        set_up(&folder["workspaceRuntime"], all)
+    } else {
+        let config = config_of(&workspace["metadata"]);
+        let runtime = &config["workspaceRuntime"];
+        if runtime.is_null() {
+            own
+        } else {
+            set_up(runtime, own)
+        }
+    };
+    for service in &mut services {
+        if let Some(service) = service.as_object_mut() {
+            service.remove("commandId");
+        }
+    }
+    workspace["runtimeServices"] = json!(services);
+}
+
 /// The settings in their full form, or none (TS
 /// `readExecutionWorkspaceConfig`).
 fn config_of(metadata: &Value) -> Value {
     let raw = &metadata["config"];
     let mut config = json!({});
     for key in CONFIG {
-        let value = &raw[key];
+        let mut value = raw[key].clone();
+        if key == "serviceStates"
+            && let Some(states) = value.as_object_mut()
+        {
+            states.retain(|_, state| is_state(state));
+        }
         let known = match key {
             "workspaceRuntime" | "serviceStates" => {
                 value.as_object().is_some_and(|value| !value.is_empty())
             }
-            "desiredState" => matches!(value.as_str(), Some("running" | "stopped" | "manual")),
+            "desiredState" => is_state(&value),
             _ => value.as_str().is_some_and(|value| !value.trim().is_empty()),
         };
-        config[key] = if known { value.clone() } else { Value::Null };
+        config[key] = if known { value } else { Value::Null };
     }
     let mut values = config.as_object().into_iter().flatten();
     if values.all(|(_, value)| value.is_null()) {
@@ -68,6 +134,7 @@ fn config_of(metadata: &Value) -> Value {
 /// A workspace as people see it: what can be a secret in its commands,
 /// address and metadata is masked, as for the workspaces of a project.
 pub(crate) fn shown(mut workspace: Value) -> Value {
+    choose_services(&mut workspace);
     let mut config = config_of(&workspace["metadata"]);
     // Not the states: they go by the names of services.
     if let Some(config) = config.as_object_mut() {
@@ -80,15 +147,30 @@ pub(crate) fn shown(mut workspace: Value) -> Value {
     if let Some(metadata) = workspace["metadata"].as_object_mut() {
         metadata.remove("config");
         metadata.remove("workspaceProviderPreparationPlacement");
+        metadata.remove(WORKSPACE_TASKS);
     }
     workspace["config"] = config;
-    workspace["metadata"] = masked(&workspace["metadata"]);
+    for key in ["metadata", "cleanupReason"] {
+        workspace[key] = masked(&workspace[key]);
+    }
     if let Some(address) = workspace["repoUrl"].as_str() {
         workspace["repoUrl"] = json!(shown_address(address));
     }
     // Whether it was merged is only looked up for a single one.
     workspace["deliveryState"] = json!("unknown");
     mask_services(&mut workspace["runtimeServices"]);
+    workspace
+}
+
+/// What a run is told of the workspace of its task (TS
+/// `compactIssueExecutionWorkspace`).
+pub(crate) fn shown_to_run(workspace: Value) -> Value {
+    let mut workspace = shown(workspace);
+    workspace["metadata"] = Value::Null;
+    if let Some(services) = workspace["runtimeServices"].as_array_mut() {
+        let live = ["provisioning", "starting", "running"];
+        services.retain(|service| live.iter().any(|state| service["status"] == *state));
+    }
     workspace
 }
 
@@ -109,13 +191,16 @@ fn summary(workspace: &Value) -> Value {
     short
 }
 
-/// Members, and agents whose work is trusted.
-async fn reader(state: &AppState, actor: &Actor, raw: &str) -> Result<(Uuid, ReadScope), ApiError> {
-    let company_id = Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))?;
-    actor.require_company(company_id)?;
-    let denied = || {
-        ApiError::forbidden("Execution workspaces are outside this actor's authorization boundary")
-    };
+fn denied() -> ApiError {
+    ApiError::forbidden("Execution workspaces are outside this actor's authorization boundary")
+}
+
+/// Not for an agent whose work is not trusted.
+pub(crate) async fn require_trust(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<(), ApiError> {
     if let Actor::Agent {
         agent_id, run_id, ..
     } = *actor
@@ -123,6 +208,14 @@ async fn reader(state: &AppState, actor: &Actor, raw: &str) -> Result<(Uuid, Rea
     {
         return Err(denied());
     }
+    Ok(())
+}
+
+/// Members, and agents whose work is trusted.
+async fn reader(state: &AppState, actor: &Actor, raw: &str) -> Result<(Uuid, ReadScope), ApiError> {
+    let company_id = Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))?;
+    actor.require_company(company_id)?;
+    require_trust(state, actor, company_id).await?;
     Ok((company_id, read_scope(actor).ok_or_else(denied)?))
 }
 
@@ -200,10 +293,11 @@ async fn list(
             .await?;
         return Ok(Json(rows.iter().map(summary).collect()));
     }
+    let short = yes("summary");
     let rows = store
-        .execution_workspaces(company_id, &scope, &filter)
+        .execution_workspaces(company_id, &scope, &filter, !short)
         .await?;
-    Ok(Json(if yes("summary") {
+    Ok(Json(if short {
         rows.iter().map(summary).collect()
     } else {
         rows.into_iter().map(shown).collect()
@@ -222,13 +316,7 @@ fn project_url_key(name: &str, id: &str) -> String {
 }
 
 fn overview_entry(row: WorkspaceOverviewRow) -> Value {
-    let folder_runs = &row
-        .project_metadata
-        .as_ref()
-        .map_or(
-            &Value::Null,
-            |metadata| &metadata["runtimeConfig"]["workspaceRuntime"],
-        );
+    let folder_runs = row.workspace["folder"]["workspaceRuntime"].is_object();
     let workspace = shown(row.workspace);
     let services = workspace["runtimeServices"].as_array();
     let services = services.map_or(&[][..], Vec::as_slice);
@@ -256,7 +344,6 @@ fn overview_entry(row: WorkspaceOverviewRow) -> Value {
         }
         short
     });
-    let shares = workspace["mode"] == "shared_workspace";
     let own_runs = !workspace["config"]["workspaceRuntime"].is_null();
     // Saved in one form, so the greatest text is the latest time.
     let latest = [
@@ -295,7 +382,7 @@ fn overview_entry(row: WorkspaceOverviewRow) -> Value {
         "primaryServiceUrl": first.as_ref().map(|first| &first["url"]),
         "primaryServiceUrlRunning": first.as_ref().is_some_and(|first| first["status"] == "running"),
         "primaryService": first,
-        "hasRuntimeConfig": own_runs || (shares && folder_runs.is_object()),
+        "hasRuntimeConfig": own_runs || folder_runs,
         "linkedIssueCount": row.task_count,
         "linkedIssues": row.tasks,
     })
@@ -359,6 +446,7 @@ mod tests {
                     "provisionCommand": "API_KEY=hidden-word make",
                     "workspaceRuntime": { "services": [{ "env": { "TOKEN": "hidden-word" } }] },
                     "desiredState": "odd",
+                    "serviceStates": { "0": "running", "1": "hidden-word" },
                 },
                 "apiKey": "hidden-word",
                 "note": "seen",
@@ -374,6 +462,10 @@ mod tests {
         assert!(workspace["metadata"]["config"].is_null());
         assert_eq!(workspace["config"]["desiredState"], Value::Null);
         assert!(workspace["config"]["workspaceRuntime"].is_object());
+        assert_eq!(
+            workspace["config"]["serviceStates"],
+            json!({ "0": "running" })
+        );
         assert_eq!(shown(json!({ "metadata": {} }))["config"], Value::Null);
     }
 
