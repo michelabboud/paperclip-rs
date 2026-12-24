@@ -44,6 +44,8 @@ pub struct NewWorkspaceService {
     pub stop_policy: Value,
     pub owner_agent_id: Option<Uuid>,
     pub run_id: Option<Uuid>,
+    /// By which its processes are found, known before it starts.
+    pub identity: Value,
 }
 
 /// How a service that ended is shown.
@@ -135,9 +137,9 @@ impl Store {
              project_workspace_id, scope_type, scope_id, service_name, status, lifecycle, \
              reuse_key, command, cwd, port, url, provider, owner_agent_id, started_by_run_id, \
              last_used_at, started_at, stop_policy_json, health_status, config_index, command_id, \
-             created_at, updated_at) \
+             process_identity, created_at, updated_at) \
              SELECT ?, company_id, project_id, id, 'project_workspace', id, ?, 'starting', \
-               'shared', ?, ?, ?, ?, ?, 'local_process', ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ? \
+               'shared', ?, ?, ?, ?, ?, 'local_process', ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?, ? \
              FROM project_workspaces WHERE id = ? AND project_id = ? AND company_id = ? \
              ON CONFLICT (project_workspace_id, command_id) \
                WHERE command_id IS NOT NULL AND project_workspace_id IS NOT NULL \
@@ -145,7 +147,7 @@ impl Store {
              DO UPDATE SET service_name = excluded.service_name, status = excluded.status, \
                reuse_key = excluded.reuse_key, command = excluded.command, cwd = excluded.cwd, \
                port = excluded.port, url = excluded.url, provider = excluded.provider, \
-               provider_ref = NULL, process_identity = NULL, \
+               provider_ref = NULL, process_identity = excluded.process_identity, \
                owner_agent_id = excluded.owner_agent_id, \
                started_by_run_id = excluded.started_by_run_id, \
                last_used_at = excluded.last_used_at, started_at = excluded.started_at, \
@@ -168,6 +170,7 @@ impl Store {
         .bind((!new.stop_policy.is_null()).then(|| new.stop_policy.to_string()))
         .bind(i64::try_from(new.config_index).unwrap_or(i64::MAX))
         .bind(new.command_id.clone())
+        .bind(new.identity.to_string())
         .bind(&stamp)
         .bind(&stamp)
         .bind(workspace_id.to_string())
@@ -188,7 +191,7 @@ impl Store {
     ) -> StoreResult<()> {
         let noted = sqlx::query(
             "UPDATE workspace_runtime_services SET provider_ref = ?, process_identity = ?, \
-             updated_at = ? WHERE id = ?",
+             updated_at = ? WHERE id = ? AND status = 'starting'",
         )
         .bind(pid.to_string())
         .bind(identity.to_string())
@@ -202,8 +205,9 @@ impl Store {
         Ok(())
     }
 
-    /// The service runs. `healthy` when it was asked and answered.
-    pub async fn service_runs(&self, id: Uuid, healthy: Option<bool>) -> StoreResult<()> {
+    /// The service runs. `healthy` when it was asked and answered. Not when
+    /// somebody else has filed its end meanwhile.
+    pub async fn service_runs(&self, id: Uuid, healthy: Option<bool>) -> StoreResult<bool> {
         let health = match healthy {
             Some(true) => "healthy",
             Some(false) => "unhealthy",
@@ -214,14 +218,14 @@ impl Store {
             "UPDATE workspace_runtime_services SET status = 'running', health_status = ?, \
              last_used_at = ?, updated_at = ? WHERE id = ? AND status IN {LIVE}"
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        let noted = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(health)
             .bind(&stamp)
             .bind(&stamp)
             .bind(id.to_string())
             .execute(self.pool())
             .await?;
-        Ok(())
+        Ok(noted.rows_affected() > 0)
     }
 
     /// The service is gone. With an `identity`, only while the row still

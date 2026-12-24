@@ -48,19 +48,21 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 
 ## Decisions for services
 
-- V1 A service lives on when the server stops, as in TS. It is a process
-  group of its own, writing to a file.
-- V2 A process is known by its id, its start time and the boot of the host,
-  saved with the service. What it leaves behind when it ends first is known
-  by a random mark in its environment. One of the two is compared before
+- V1 A service lives on when the server stops, as in TS. It has a session
+  of its own, runs as when somebody logs in, and writes to a file.
+- V2 A random mark in its environment is saved before a service starts. All
+  that carries it is the service's, wherever it went, and so is the group of
+  the first process while one of its members is proven: by the mark, or by
+  the id, start time and boot of the first one. This is compared before
   every signal and when a service is found again. TS compares its command
-  line, once. Where they cannot be read (not Linux) services cannot be
+  line, once. Where it cannot be read (not Linux) services cannot be
   started, and that is said.
 - V3 Stopping sends TERM to the group, KILL after a while, and is done when
   the group is gone. Until then the service is not shown as stopped.
 - V4 The rights, the environment and the folder checks are those of a job
   (J1, J2, W3). An agent does not stop or restart what a whole project
-  shares, as in TS.
+  shares, as in TS, nor replace it by a start or change what it is shared
+  under.
 - V5 One start, stop or restart at a time per workspace, and none during a
   job, by the same claim (J3).
 - V6 The log is one file per service, readable by the server's user alone,
@@ -76,7 +78,8 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   stop is saved and does nothing, as in TS for what no run uses; until E6.
 - V10 One row and one process for each service that is set up. Starting one
   whose settings changed, or that does not answer, replaces it. In TS the
-  one before may go on beside it.
+  one before may go on beside it. What can be known to fail is
+  looked at before the one that runs is ended.
 - V11 A workspace with a running service is not deleted. TS lets the
   service run on without it.
 - V9 A failed start says so with the end of its log (422). TS answers 500.
