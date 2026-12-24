@@ -4436,3 +4436,207 @@ async fn a_private_projects_workspaces_are_not_told() {
     let (status, _) = w.send("POST", &open, STRANGER, Some(folder)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+/// An empty folder for a workspace.
+#[cfg(unix)]
+fn work_folder() -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("workspace-{}", Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    folder
+}
+
+/// Jobs of a workspace: who runs them, what they see, how they end.
+#[cfg(unix)]
+#[tokio::test]
+async fn jobs_run_in_the_folder_of_their_workspace() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    let w = World::new().await;
+    w.plain_member().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let folder = work_folder();
+    let cwd = folder.canonicalize().unwrap();
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let config = json!({ "workspaceRuntime": {
+        "services": [{ "name": "web", "command": "true" }],
+        "jobs": [
+            { "name": "where", "command": "pwd; echo \"$WHO\"; env | grep -c CARGO || true",
+              "env": { "WHO": "{{agent.name}}" } },
+            { "name": "bad", "command": "echo no >&2; exit 7" },
+            { "name": "slow", "command": "touch began; while [ ! -e go ]; do sleep 0.1; done" },
+            { "name": "empty" },
+            { "name": "away", "command": "true", "cwd": "nowhere" },
+        ],
+    } });
+    let new = WorkspaceChange {
+        cwd: Some(Some(cwd.to_string_lossy().into_owned())),
+        runtime_config: Some(config.as_object().cloned()),
+        ..Default::default()
+    };
+    let made = w.store.create_project_workspace(place, &new).await.unwrap();
+    let id = made["id"].as_str().unwrap().to_owned();
+    let base = format!("/api/projects/{site}/workspaces/{id}");
+    let ask = async |key: &str, action: &str, command: &str| {
+        let body = json!({ "workspaceCommandId": command });
+        let path = format!("{base}/runtime-commands/{action}");
+        w.send("POST", &path, key, Some(body)).await
+    };
+
+    let (forbidden, invalid) = (StatusCode::FORBIDDEN, StatusCode::UNPROCESSABLE_ENTITY);
+    for key in [VIEWER, PLAIN, AGENT] {
+        let (status, body) = ask(key, "run", "job:where").await;
+        assert_eq!(status, forbidden, "{key} {body}");
+    }
+    for (action, command, answer) in [
+        ("run", "job:none", StatusCode::NOT_FOUND),
+        ("run", "", invalid),
+        ("run", "service:web", invalid),
+        ("run", "job:empty", invalid),
+        ("run", "job:away", invalid),
+        ("start", "job:where", invalid),
+        ("start", "service:web", invalid),
+        ("explode", "job:where", StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = ask(STRANGER, action, command).await;
+        assert_eq!(status, answer, "{action} {command} {body}");
+    }
+
+    // It runs there, and sees nothing of the server's own.
+    let (status, body) = ask(STRANGER, "run", "job:bad").await;
+    assert_eq!(status, invalid, "{body}");
+    assert_eq!(body["code"], "workspace_job_failed");
+    assert_eq!(body["details"]["exitCode"], 7);
+    assert!(body["error"].as_str().unwrap().ends_with("failed: no"));
+    let said = |who: &str| format!("{}\n{who}\n0\n", cwd.display());
+    let (status, body) = ask(STRANGER, "run", "job:where").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = &body["operation"];
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["exitCode"], 0);
+    assert_eq!(done["stdoutExcerpt"], said("Board"));
+    assert_eq!(done["metadata"]["workspaceCommandId"], "job:where");
+    assert_eq!(body["workspace"]["id"], json!(id));
+
+    // An agent does once it has an open task there.
+    let task = w.task("Here", None).await;
+    w.exec(
+        "UPDATE issues SET project_id = ?1, project_workspace_id = ?2, assignee_agent_id = ?3, \
+         status = 'todo' WHERE id = ?4",
+        &[
+            &site.to_string(),
+            &id,
+            &w.agent.to_string(),
+            &task.to_string(),
+        ],
+    )
+    .await;
+    let (status, body) = ask(AGENT, "run", "job:where").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["operation"]["stdoutExcerpt"], said("Agent"));
+    w.exec(
+        "UPDATE issues SET status = 'done' WHERE id = ?1",
+        &[&task.to_string()],
+    )
+    .await;
+    assert_eq!(ask(AGENT, "run", "job:where").await.0, forbidden);
+
+    // One at a time.
+    let slow = ask(STRANGER, "run", "job:slow");
+    let other = async {
+        while !cwd.join("began").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let answer = ask(STRANGER, "run", "job:where").await;
+        std::fs::write(cwd.join("go"), "").unwrap();
+        answer
+    };
+    let both = async { tokio::join!(slow, other) };
+    let limit = std::time::Duration::from_secs(30);
+    let ((slow, _), (busy, told)) = tokio::time::timeout(limit, both).await.unwrap();
+    assert_eq!(slow, StatusCode::OK);
+    assert_eq!(busy, StatusCode::CONFLICT, "{told}");
+
+    // One that a stopped server left behind does not block the next.
+    w.exec(
+        "UPDATE workspace_operations SET status = 'running', finished_at = NULL, \
+         updated_at = ?1 WHERE id = (SELECT id FROM workspace_operations LIMIT 1)",
+        &[STAMP],
+    )
+    .await;
+    assert_eq!(ask(STRANGER, "run", "job:where").await.0, StatusCode::OK);
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workspace_operations WHERE status = 'running' OR finished_at IS NULL",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    let filed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activity_log WHERE action = 'project.workspace_runtime_run'",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(filed, 5);
+}
+
+/// A job goes on, and is filed, when the one who asked goes away.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_job_outlives_its_caller() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    let w = World::new().await;
+    let vault = w.private_project().await;
+    let folder = work_folder();
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: vault,
+        may_name_folder: true,
+    };
+    let command = "touch began; sleep 1; touch ended";
+    let config = json!({ "workspaceRuntime": { "jobs": [{ "id": "j", "command": command }] } });
+    let new = WorkspaceChange {
+        cwd: Some(Some(folder.to_string_lossy().into_owned())),
+        runtime_config: Some(config.as_object().cloned()),
+        ..Default::default()
+    };
+    let made = w.store.create_project_workspace(place, &new).await.unwrap();
+    let id = made["id"].as_str().unwrap();
+    let path = format!("/api/projects/{vault}/workspaces/{id}/runtime-commands/run");
+    let body = json!({ "workspaceCommandId": "j" });
+    for key in [STRANGER, AGENT] {
+        let (status, _) = w.send("POST", &path, key, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let opened = "UPDATE projects SET visibility = 'open' WHERE id = ?";
+    w.run(opened, vault).await;
+    let began = async {
+        while !folder.join("began").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        answer = w.send("POST", &path, STRANGER, Some(body)) => panic!("{answer:?}"),
+        () = began => {}
+    }
+    let filed = async {
+        loop {
+            let status: String = sqlx::query_scalar("SELECT status FROM workspace_operations")
+                .fetch_one(w.store.pool())
+                .await
+                .unwrap();
+            if status != "running" {
+                return status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(20);
+    let status = tokio::time::timeout(limit, filed).await.unwrap();
+    assert_eq!(status, "succeeded");
+    assert!(folder.join("ended").exists());
+}

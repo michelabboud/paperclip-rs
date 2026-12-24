@@ -1,0 +1,340 @@
+//! The commands people set up for a workspace, and running one of its jobs
+//! (P12 S2; TS `packages/shared/src/workspace-commands.ts` and
+//! `runWorkspaceJobForControl`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use paperclip_adapters::shell_job::{ShellJob, ShellOutput, run_shell_job};
+use paperclip_db::Store;
+use paperclip_db::workspace_operations::{OPERATION_BEAT, WorkspaceJobEnd};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+/// Builds and test suites take long; a job that hangs ends some time.
+const JOB_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
+/// What a program needs of the server's surroundings. Its keys and
+/// settings are not among them.
+const PASSED_ON: [&str; 10] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "SystemRoot",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind {
+    Job,
+    Service,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceCommand {
+    pub id: String,
+    pub name: String,
+    pub kind: CommandKind,
+    pub command: Option<String>,
+    pub disabled_reason: Option<String>,
+    raw: Map<String, Value>,
+}
+
+fn filled(value: Option<&Value>) -> Option<&str> {
+    let value = value.and_then(Value::as_str).map(str::trim);
+    value.filter(|value| !value.is_empty())
+}
+
+fn slug(value: &str) -> Option<String> {
+    let lower = value.to_lowercase();
+    let words = lower.split(|c: char| !c.is_ascii_alphanumeric());
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    (!words.is_empty()).then(|| words.join("-"))
+}
+
+/// All commands of a run configuration, with ids that differ. An entry in
+/// `commands` says what it is; without any, `services` and `jobs` count.
+pub fn commands(runtime: &Value) -> Vec<WorkspaceCommand> {
+    let listed = |key: &str| -> Vec<Map<String, Value>> {
+        let entries = runtime[key].as_array().into_iter().flatten();
+        entries.filter_map(Value::as_object).cloned().collect()
+    };
+    let all = listed("commands");
+    let entries: Vec<_> = if all.is_empty() {
+        [
+            ("services", CommandKind::Service),
+            ("jobs", CommandKind::Job),
+        ]
+        .into_iter()
+        .flat_map(|(key, kind)| {
+            let entries = listed(key).into_iter().enumerate();
+            entries.map(move |(at, entry)| (key, at, kind, entry))
+        })
+        .collect()
+    } else {
+        let kind = |entry: &Map<String, Value>| {
+            let job = entry.get("kind").and_then(Value::as_str) == Some("job");
+            if job {
+                CommandKind::Job
+            } else {
+                CommandKind::Service
+            }
+        };
+        let entries = all.into_iter().enumerate();
+        entries
+            .map(|(at, entry)| ("commands", at, kind(&entry), entry))
+            .collect()
+    };
+    let mut seen = HashSet::new();
+    entries
+        .into_iter()
+        .map(|(key, at, kind, raw)| {
+            let (prefix, fallback) = match kind {
+                CommandKind::Job => ("job", "Job"),
+                CommandKind::Service => ("service", "Service"),
+            };
+            let name = ["name", "label", "title"]
+                .iter()
+                .find_map(|key| filled(raw.get(*key)));
+            let name = name.map_or_else(|| format!("{fallback} {}", at + 1), str::to_owned);
+            let own = filled(raw.get("id")).and_then(slug);
+            let mut id = own.unwrap_or_else(|| {
+                slug(&name).map_or_else(
+                    || format!("{prefix}:{}", at + 1),
+                    |name| format!("{prefix}:{name}"),
+                )
+            });
+            if seen.contains(&id) {
+                id = format!("{id}-{key}-{}", at + 1);
+            }
+            seen.insert(id.clone());
+            WorkspaceCommand {
+                id,
+                name,
+                kind,
+                command: filled(raw.get("command")).map(str::to_owned),
+                disabled_reason: filled(raw.get("disabledReason")).map(str::to_owned),
+                raw,
+            }
+        })
+        .collect()
+}
+
+/// `{{ a.b }}` becomes the value of that name, or nothing.
+fn render(template: &str, values: &BTreeMap<&str, String>) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let name = rest[2..].split_once("}}").map(|(name, _)| name);
+        let known = |c: char| c.is_ascii_alphanumeric() || "_.-".contains(c);
+        match name.filter(|name| !name.trim().is_empty() && name.trim().chars().all(known)) {
+            Some(name) => {
+                out.push_str(values.get(name.trim()).map_or("", String::as_str));
+                rest = &rest[name.len() + 4..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
+}
+
+/// Who runs it, for the values a command may name.
+pub struct JobActor {
+    pub agent_id: Option<Uuid>,
+    pub name: &'static str,
+}
+
+/// Where a job runs and what it sees.
+pub fn shell_job(
+    command: &WorkspaceCommand,
+    text: &str,
+    workspace: &Value,
+    actor: &JobActor,
+) -> ShellJob {
+    let of = |key: &str| workspace[key].as_str().unwrap_or_default().to_owned();
+    let folder = of("cwd");
+    let values = BTreeMap::from([
+        ("workspace.cwd", folder.clone()),
+        ("workspace.branchName", of("defaultRef")),
+        ("workspace.repoUrl", of("repoUrl")),
+        ("workspace.repoRef", of("repoRef")),
+        (
+            "agent.id",
+            actor.agent_id.map(|id| id.to_string()).unwrap_or_default(),
+        ),
+        ("agent.name", actor.name.to_owned()),
+    ]);
+    let below = render(filled(command.raw.get("cwd")).unwrap_or("."), &values);
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    let cwd = match below.strip_prefix("~/") {
+        Some(below) => home().map_or_else(|| Path::new(&folder).join(below), |h| h.join(below)),
+        None if below == "." => PathBuf::from(&folder),
+        None => Path::new(&folder).join(&below),
+    };
+    let mut env: BTreeMap<String, String> = PASSED_ON
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), std::env::var(key).ok()?)))
+        .collect();
+    let own = command.raw.get("env").and_then(Value::as_object);
+    for (key, value) in own.into_iter().flatten() {
+        // A name with one of these cannot be handed to a program.
+        let fine = !key.is_empty() && !key.contains(['=', '\0']);
+        if let Some(value) = value.as_str().filter(|value| fine && !value.contains('\0')) {
+            env.insert(key.clone(), render(value, &values));
+        }
+    }
+    ShellJob {
+        command: text.to_owned(),
+        cwd,
+        env,
+        timeout: JOB_TIMEOUT,
+    }
+}
+
+fn output_facts(stdout: &ShellOutput, stderr: &ShellOutput) -> Value {
+    if !stdout.truncated && !stderr.truncated {
+        return json!({});
+    }
+    json!({
+        "stdoutTruncated": stdout.truncated, "stdoutBytes": stdout.bytes,
+        "stderrTruncated": stderr.truncated, "stderrBytes": stderr.bytes,
+    })
+}
+
+/// Run a job whose operation is filed as running, and file its end.
+pub async fn run_filed_job(
+    store: Store,
+    operation: Uuid,
+    name: String,
+    job: ShellJob,
+) -> paperclip_db::StoreResult<Value> {
+    let run = run_shell_job(job);
+    tokio::pin!(run);
+    let mut beat = tokio::time::interval(OPERATION_BEAT);
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut run => break outcome,
+            _ = beat.tick() => {
+                if let Err(err) = store.beat_workspace_job(operation).await {
+                    tracing::warn!(?err, %operation, "could not say that a job still runs");
+                }
+            }
+        }
+    };
+    let end = match outcome {
+        Ok(done) => {
+            let succeeded = done.exit_code == Some(0);
+            let mut metadata = output_facts(&done.stdout, &done.stderr);
+            let mut stderr = done.stderr.text;
+            if done.timed_out {
+                metadata["failureReason"] = json!("runtime_control_timeout");
+                stderr.push_str("\nThe job took too long and was stopped.");
+            }
+            let system = succeeded.then(|| format!("Completed workspace job \"{name}\"\n"));
+            WorkspaceJobEnd {
+                succeeded,
+                exit_code: done.exit_code,
+                stdout: done.stdout.text,
+                stderr,
+                system: system.unwrap_or_default(),
+                metadata,
+            }
+        }
+        Err(err) => WorkspaceJobEnd {
+            stderr: format!("The job could not be started: {err}"),
+            metadata: json!({ "failureReason": "runtime_control_error" }),
+            ..WorkspaceJobEnd::default()
+        },
+    };
+    store.finish_workspace_job(operation, &end).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(runtime: &Value) -> Vec<String> {
+        commands(runtime)
+            .into_iter()
+            .map(|found| found.id)
+            .collect()
+    }
+
+    #[test]
+    fn commands_are_named_as_in_the_original() {
+        let runtime = json!({
+            "services": [{ "name": "Web App", "command": "serve" }, {}],
+            "jobs": [
+                { "name": "Build", "command": " make " },
+                { "label": "Build" },
+                { "id": "My Id", "title": "x" },
+                "none",
+            ],
+        });
+        assert_eq!(
+            ids(&runtime),
+            [
+                "service:web-app",
+                "service:service-2",
+                "job:build",
+                "job:build-jobs-2",
+                "my-id"
+            ]
+        );
+        let all = commands(&runtime);
+        assert_eq!(all[2].command.as_deref(), Some("make"));
+        assert_eq!(all[2].kind, CommandKind::Job);
+        // One list that says what each is wins over the two older ones.
+        let runtime = json!({
+            "commands": [{ "name": "A" }, { "name": "B", "kind": "job" }],
+            "jobs": [{ "name": "C" }],
+        });
+        assert_eq!(ids(&runtime), ["service:a", "job:b"]);
+        assert!(ids(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn names_in_braces_are_filled_in() {
+        let values = BTreeMap::from([("workspace.cwd", "/srv".to_owned())]);
+        for (template, text) in [
+            ("{{workspace.cwd}}/a", "/srv/a"),
+            ("{{ workspace.cwd }}{{none}}!", "/srv!"),
+            ("a {{ b c }} {{", "a {{ b c }} {{"),
+            ("é{{{workspace.cwd}}}", "é{/srv}"),
+        ] {
+            assert_eq!(render(template, &values), text);
+        }
+    }
+
+    #[test]
+    fn a_job_gets_its_own_values_and_none_of_the_servers() {
+        let runtime = json!({ "jobs": [{
+            "name": "a", "command": "x", "cwd": "web",
+            "env": { "ROOT": "{{workspace.cwd}}", "N": 1, "A=B": "x" },
+        }] });
+        let found = commands(&runtime).remove(0);
+        let actor = JobActor {
+            agent_id: None,
+            name: "Board",
+        };
+        let job = shell_job(&found, "x", &json!({ "cwd": "/srv/site" }), &actor);
+        assert_eq!(job.cwd, Path::new("/srv/site/web"));
+        assert_eq!(job.env["ROOT"], "/srv/site");
+        let passed = |key: &str| key == "ROOT" || PASSED_ON.contains(&key);
+        assert!(
+            job.env.keys().all(|key| passed(key)),
+            "{:?}",
+            job.env.keys()
+        );
+    }
+}

@@ -113,6 +113,7 @@ pub mod routes_tool_stdio_templates;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
 pub mod routes_work_products;
+pub mod routes_workspace_commands;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
 pub mod services;
@@ -387,6 +388,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_resource_memberships::routes())
         .merge(routes_privacy::routes())
         .merge(routes_project_workspaces::routes())
+        .merge(routes_workspace_commands::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
         .merge(routes_plugin_registry::routes())
@@ -1203,6 +1205,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/projects/{id}/workspaces/{workspaceId}",
         &["patch", "delete"],
         "Change or remove a workspace of a project",
+    ),
+    (
+        "/api/projects/{id}/workspaces/{workspaceId}/runtime-commands/{action}",
+        &["post"],
+        "Run a job set up for a workspace of a project",
+    ),
+    (
+        "/api/projects/{id}/workspaces/{workspaceId}/runtime-services/{action}",
+        &["post"],
+        "Run a job set up for a workspace of a project",
     ),
     (
         "/api/issues/{id}/privacy-constraints",

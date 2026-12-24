@@ -239,8 +239,11 @@ async fn writable(
 }
 
 /// An installation that only runs agents elsewhere has no folders.
-async fn check_folders_allowed(state: &AppState, change: &WorkspaceChange) -> Result<(), ApiError> {
-    if change.cwd.as_ref().is_none_or(Option::is_none) {
+pub(crate) async fn check_folders_allowed(
+    state: &AppState,
+    folder: Option<&str>,
+) -> Result<(), ApiError> {
+    if folder.is_none() {
         return Ok(());
     }
     let settings = state.store.get_instance_settings().await?;
@@ -261,7 +264,7 @@ fn told(err: WorkspaceError) -> ApiError {
     }
 }
 
-fn missing() -> ApiError {
+pub(crate) fn missing() -> ApiError {
     ApiError::not_found("Project workspace not found")
 }
 
@@ -298,7 +301,7 @@ async fn create_workspace(
 ) -> Result<Response, ApiError> {
     let place = writable(&state, &actor, &id).await?;
     let new = body.checked(&actor)?;
-    check_folders_allowed(&state, &new).await?;
+    check_folders_allowed(&state, new.cwd.iter().flatten().next().map(String::as_str)).await?;
     let made = state.store.create_project_workspace(place, &new).await;
     let made = made.map_err(told)?;
     let details = json!({
@@ -325,7 +328,11 @@ async fn patch_workspace(
     let body: WorkspaceBody =
         serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))?;
     let change = body.checked(&actor)?;
-    check_folders_allowed(&state, &change).await?;
+    check_folders_allowed(
+        &state,
+        change.cwd.iter().flatten().next().map(String::as_str),
+    )
+    .await?;
     let changed = state
         .store
         .update_project_workspace(place, workspace, &change)

@@ -27,6 +27,7 @@ pub mod routine_gates;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod tree_control;
+pub mod workspace_operations;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
@@ -535,6 +536,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0116_project_workspaces",
         include_str!("../migrations/0116_project_workspaces.sql"),
+    ),
+    (
+        "0117_workspace_operations",
+        include_str!("../migrations/0117_workspace_operations.sql"),
     ),
 ];
 
