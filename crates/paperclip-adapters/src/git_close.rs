@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::git_repositories::{is_only_fetched, is_place};
+use crate::git_repositories::{is_left_over, is_only_fetched, is_place, take_repositories};
 use crate::git_worktree::{
     GitError, Known, LOCAL_TIMEOUT, ask, git, has_index, hash_of, maybe, notes_of, repository_of,
     store_of, top_of, turn_of, worktrees,
@@ -169,7 +169,7 @@ pub async fn look_at(
     let mut state = WorktreeState {
         repository,
         head: hash_of(folder, "HEAD").await?.unwrap_or_default(),
-        nested: not_saved(folder, Some(turn)).await?,
+        nested: not_saved(folder, Some(turn), false).await?.unsaved,
         locked: known.locked && !known.unfinished,
         ..WorktreeState::default()
     };
@@ -252,16 +252,31 @@ async fn nested(
     Ok(found?)
 }
 
-/// Without those that were fetched for the task and hold nothing else, which
-/// can be fetched again.
-async fn unsaved_repositories(
+/// The repositories in a worktree, by whether they can go with it.
+#[derive(Debug, Default)]
+struct Inner {
+    /// Fetched for the task and holding nothing else, so that they can be
+    /// fetched again.
+    fetched: Vec<String>,
+    /// They would be lost.
+    unsaved: Vec<String>,
+}
+
+/// `removing` is that the removal began, so that what it left is no work.
+async fn inner_repositories(
     folder: &Path,
     turn: Option<OwnedSemaphorePermit>,
-) -> Result<Vec<String>, GitError> {
-    let mut found = Vec::new();
+    removing: bool,
+) -> Result<Inner, GitError> {
+    let mut found = Inner::default();
     for name in nested(folder, turn).await? {
-        if !(is_place(&name) && is_only_fetched(&folder.join(&name)).await?) {
-            found.push(name);
+        if removing && is_left_over(&name) {
+            continue;
+        }
+        if is_place(&name) && is_only_fetched(&folder.join(&name)).await? {
+            found.fetched.push(name);
+        } else {
+            found.unsaved.push(name);
         }
     }
     Ok(found)
@@ -272,16 +287,26 @@ async fn unsaved_repositories(
 async fn not_saved(
     folder: &Path,
     turn: Option<OwnedSemaphorePermit>,
-) -> Result<Vec<String>, GitError> {
+    removing: bool,
+) -> Result<Inner, GitError> {
+    let mut found = inner_repositories(folder, turn, removing).await?;
+    for name in filled_submodules(folder).await? {
+        if !found.unsaved.contains(&name) {
+            found.unsaved.push(name);
+        }
+    }
+    found.unsaved.sort();
+    Ok(found)
+}
+
+/// The places of submodules with something in them.
+pub(crate) async fn filled_submodules(folder: &Path) -> Result<Vec<String>, GitError> {
     let known = ask(folder, &["ls-files", "--stage", "-z"]).await?;
-    let mut found = unsaved_repositories(folder, turn).await?;
-    for entry in known.split('\0') {
+    let mut found = Vec::new();
+    for entry in known.split('\0').filter(|one| one.starts_with("160000 ")) {
         let Some((_, name)) = entry.split_once('\t') else {
             continue;
         };
-        if !entry.starts_with("160000 ") || found.iter().any(|known| known == name) {
-            continue;
-        }
         let place = folder.join(name);
         // In the place of a link git sees that something changed.
         let there = tokio::fs::symlink_metadata(&place).await;
@@ -295,7 +320,6 @@ async fn not_saved(
             found.push(name.to_owned());
         }
     }
-    found.sort();
     Ok(found)
 }
 
@@ -808,7 +832,8 @@ async fn save_now(plan: &ClosePlan) -> Result<Saved, GitError> {
                 ..Saved::default()
             });
         }
-        if let Some(first) = not_saved(&plan.folder, None).await?.first() {
+        let inner = not_saved(&plan.folder, None, plan.removing).await?;
+        if let Some(first) = inner.unsaved.first() {
             return Err(GitError::Nested(first.clone()));
         }
     }
@@ -858,7 +883,8 @@ async fn check_rest(repository: &Path, folder: &Path) -> Result<(), GitError> {
     if is_another(repository, folder).await? {
         return Err(GitError::Nested(".".to_owned()));
     }
-    if let Some(first) = unsaved_repositories(folder, None).await?.first() {
+    let inner = inner_repositories(folder, None, true).await?;
+    if let Some(first) = inner.unsaved.first() {
         return Err(GitError::Nested(first.clone()));
     }
     Ok(())
@@ -933,15 +959,18 @@ async fn take_away(
     if known.locked && !known.unfinished {
         return Err(GitError::Locked);
     }
+    let mut fetched = Vec::new();
     if !gone && is_half_gone(plan).await? {
         delete_rest(repository, folder, commit).await?;
     } else if gone || !known.unfinished || has_index(repository, folder).await? {
         // The same as was saved, a moment before it goes.
         if !gone {
             check_own(repository, folder).await?;
-            if let Some(first) = not_saved(folder, None).await?.first() {
+            let inner = not_saved(folder, None, plan.removing).await?;
+            if let Some(first) = inner.unsaved.first() {
                 return Err(GitError::Nested(first.clone()));
             }
+            fetched = inner.fetched;
         }
         let began = began_with(repository, plan).await?;
         let (now, ..) = snapshot(repository, &known, gone, began.as_deref()).await?;
@@ -950,6 +979,10 @@ async fn take_away(
         }
     }
     begin.await.map_err(GitError::Kept)?;
+    if !gone {
+        // Before git begins, which can be stopped in the middle of one.
+        take_repositories(folder, &fetched).await?;
+    }
     let place = folder.to_string_lossy();
     // All there is to save is saved, and that is what it would ask about.
     let mut args = vec!["worktree", "remove", "--force"];
@@ -1069,7 +1102,8 @@ pub async fn back_to_branch(plan: &ClosePlan, saved: &Saved, branch: &str) -> Re
         return Err(GitError::Failed(format!("there is no branch \"{branch}\"")));
     }
     check_own(&repository, folder).await?;
-    if let Some(first) = not_saved(folder, None).await?.first() {
+    let inner = not_saved(folder, None, false).await?;
+    if let Some(first) = inner.unsaved.first() {
         return Err(GitError::Nested(first.clone()));
     }
     let (now, ..) = snapshot(&repository, &known, false, None).await?;
@@ -1509,7 +1543,15 @@ mod tests {
         std::fs::remove_dir_all(inner.join("deeper")).unwrap();
         wanted.known = true;
         have(&wanted, "file").await.unwrap();
-        let (rescued, _) = close(&plan(&home, &one)).await.unwrap();
+        // The removal was stopped when a part of one was gone.
+        let left = one.folder.join(".paperclip-repositories/.gone-before");
+        home.git(".", &["clone", "-q", "far", left.to_str().unwrap()]);
+        std::fs::remove_file(left.join("file")).unwrap();
+        let why = close(&plan(&home, &one)).await.unwrap_err();
+        assert!(matches!(why, GitError::Nested(_)), "{why}");
+        let mut again = plan(&home, &one);
+        again.removing = true;
+        let (rescued, _) = close(&again).await.unwrap();
         assert_eq!(rescued, None);
         assert!(!one.folder.exists());
     }

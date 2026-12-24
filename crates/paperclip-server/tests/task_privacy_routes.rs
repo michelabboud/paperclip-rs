@@ -9135,6 +9135,14 @@ async fn a_task_gets_further_repositories() {
     let w = World::new().await;
     w.plain_member().await;
     let home = work_folder().canonicalize().unwrap();
+    // The server that is asked is the one that runs them.
+    let config = Config::from_getter(|key| {
+        (key == "PAPERCLIP_HOME").then(|| home.to_string_lossy().into_owned())
+    });
+    let w = World {
+        router: app(AppState::new(w.store.clone(), config.unwrap())),
+        ..w
+    };
     let marker = home.join("found");
     let config = json!({
         "command": "sh", "args": ["-c", "pwd -P > \"$0\"", marker.to_string_lossy()],
@@ -9251,7 +9259,7 @@ async fn a_task_gets_further_repositories() {
     let now = &look().await["repositories"][0];
     assert_eq!(now["state"], "needs_repair", "{now}");
     assert_eq!(now["failureCode"], "repository_preparation_failed", "{now}");
-    // Its ref is not what was wrong.
+    // Not on another ref while something is there.
     let sent = body(of(site), Some("side"), "third");
     let (status, _) = w.send("POST", &path, PLAIN, Some(sent)).await;
     assert_eq!(status, conflict);
@@ -9327,6 +9335,26 @@ async fn a_task_gets_further_repositories() {
     w.exec(mode, &["standard", &task.to_string()]).await;
     assert_eq!(by_run(&sent).await, ok);
 
+    // One that was fetched before and is gone can get another ref, as the
+    // first can be gone too.
+    std::fs::remove_dir_all(&place).unwrap();
+    let again = body(of(site), Some("side"), "third");
+    let (status, told) = w.send("POST", &path, PLAIN, Some(again)).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(told["operationId"], *id, "{told}");
+    assert_eq!(told["repository"]["pinnedCommit"], Value::Null, "{told}");
+    assert_eq!(told["repository"]["state"], "pending", "{told}");
+    // Or be taken back, but not while a run fetches it.
+    let begun = "UPDATE execution_workspace_repositories SET state = 'preparing' WHERE id = ?";
+    w.exec(begun, &[&id]).await;
+    let back = format!("{path}/{id}");
+    let (status, told) = w.send("DELETE", &back, PLAIN, None).await;
+    assert_eq!(status, conflict, "{told}");
+    let over = "UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?";
+    w.run(over, run).await;
+    let (status, told) = w.send("DELETE", &back, PLAIN, None).await;
+    assert_eq!(status, ok, "{told}");
+
     // A task below it begins with the same requests, one time, and not when
     // the one above is hidden from who reads it.
     let private = "UPDATE issues SET visibility = 'private' WHERE id = ?";
@@ -9335,7 +9363,7 @@ async fn a_task_gets_further_repositories() {
     let above = "UPDATE issues SET parent_id = ? WHERE id = ?";
     w.exec(above, &[&task.to_string(), &part.to_string()]).await;
     let first = Uuid::now_v7();
-    for (set, expected) in [(private, 0), (open, 2), (open, 0)] {
+    for (set, expected) in [(private, 0), (open, 1), (open, 0)] {
         w.run(set, task).await;
         let taken = w.store.inherit_repositories(w.company, part, first).await;
         assert_eq!(taken.unwrap().len(), expected);

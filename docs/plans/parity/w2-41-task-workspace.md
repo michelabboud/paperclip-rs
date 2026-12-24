@@ -111,14 +111,17 @@ repositories, which are put below that folder before a run begins.
 - T-22 One that is there is not looked into again. When its folder is gone it
   is fetched anew at the ref that was asked for. TS fetches the old commit,
   and is stuck when the remote does not have it any more.
-- T-23 A request for one that never came can be taken back, with `DELETE`.
-  In TS a task whose repository cannot be fetched is refused every run until
+- T-23 A request can be taken back with `DELETE`, or get another ref, while
+  nothing is in its place and no run fetches it, also when it was fetched
+  before: the branch can be gone since, or the repository. In TS a task whose repository cannot be fetched is refused every run until
   it gets another workspace.
 - T-24 Closing a worktree takes along what was fetched when git finds nothing
   there that the remote did not have. Else it is refused, as for any other
-  repository in it. TS deletes it with the work in it.
+  repository in it. TS deletes it with the work in it. Commits that only the
+  log of git still names are not looked for, as in the worktree itself.
 - T-25 A task under another one takes over the requests in the folder of that
-  one for its first run, as in TS, but not from one that is hidden.
+  one for its first run, as in TS, but only from one that is open: others can
+  read the task below than the one above.
 
 ## Evidence
 

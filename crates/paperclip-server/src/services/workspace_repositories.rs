@@ -123,8 +123,8 @@ pub fn place_of_task(
     ))
 }
 
-/// Whether anything is where the repository would be, for one whose ref was
-/// not found. When that cannot be said, it counts as there.
+/// Whether nothing is where the repository would be. When that cannot be said,
+/// something is.
 pub(crate) async fn is_absent(root: Option<&Path>, relative: &str) -> bool {
     let name = relative.rsplit('/').next().unwrap_or(relative);
     match root {
@@ -154,13 +154,17 @@ impl Fetching<'_> {
             Some(id) => RepositoryPlace::Worktree(id),
             None if folder.own => own,
             None => {
-                let asked = store.repositories_in(run.company_id, own).await?;
-                let said = "Further repositories were asked for in the folder of this task \
-                     alone, and this run works elsewhere, so they are not there.";
-                return Ok((!asked.is_empty())
-                    .then(|| said.to_owned())
-                    .into_iter()
-                    .collect());
+                let mut places = vec![own];
+                let task = store.task_workspace(issue.id).await?;
+                places.extend(task.bound.map(RepositoryPlace::Worktree));
+                let mut asked = false;
+                for place in places {
+                    let there = store.repositories_in(run.company_id, place).await?;
+                    asked = asked || !there.is_empty();
+                }
+                let said = "Further repositories were asked for in the folder or worktree of this \
+                     task, and this run works elsewhere, so they are not there.";
+                return Ok(asked.then(|| said.to_owned()).into_iter().collect());
             }
         };
         let mut wanted = store.repositories_in(run.company_id, place).await?;

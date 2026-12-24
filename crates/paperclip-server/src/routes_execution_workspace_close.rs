@@ -11,6 +11,7 @@ use axum::routing::{get, patch};
 use paperclip_adapters::git_close::{
     ClosePlan, Saved, WorktreeState, hold_work, let_go, look_at, remove_worktree, save_work,
 };
+use paperclip_adapters::git_repositories::is_left_over;
 use paperclip_adapters::git_worktree::{GitError, branch_name};
 use paperclip_db::StoreError;
 use paperclip_db::execution_workspace_close::{
@@ -103,7 +104,12 @@ async fn state_of(found: &WorkspaceToClose) -> Result<Option<WorktreeState>, Str
         // Git may know no more what is left of it.
         return Ok(None);
     }
-    state.map_err(|err| format!("Git could not say what this workspace holds: {err}"))
+    let mut state =
+        state.map_err(|err| format!("Git could not say what this workspace holds: {err}"))?;
+    if let Some(state) = state.as_mut().filter(|_| found.removing) {
+        state.nested.retain(|name| !is_left_over(name));
+    }
+    Ok(state)
 }
 
 fn counted(count: usize, one: &str, many: &str) -> Option<String> {

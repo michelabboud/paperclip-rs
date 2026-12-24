@@ -110,5 +110,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · W2-40 E2b · open · A task below another one does not take over its project when none is named (TS `issues.ts:10744`).
 - 2026-12-24 · W2-41 T2 · open · A task that joined a worktree, was made private and then deleted hides the worktree from everybody. Administrators should be able to close it.
 - 2026-12-24 · W2-41 T3 · open · Further repositories do not go into the shared folder of a project (TS does that); a task there is told to choose a folder of its own.
-- 2026-12-24 · W2-41 T3 · open · Files of Git LFS come as their pointers, and submodules stay empty, in further repositories. How big one may be is not limited, only how long it takes.
+- 2026-12-24 · W2-41 T3 · open · Files of Git LFS come as their pointers, and submodules stay empty, in further repositories. How big one may be is not limited, only how long it takes. Leftovers of a big one that failed are deleted on a thread of the async runtime.
 - 2026-12-24 · W2-41 T3 · open · A server that ends while it fetches a repository leaves a folder `.new-*` behind. The next run removes it; until then the worktree cannot be closed.

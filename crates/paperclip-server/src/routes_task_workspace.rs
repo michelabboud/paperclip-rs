@@ -328,8 +328,8 @@ async fn ask_for_repository(
     })))
 }
 
-/// Take back the request for one that could not be fetched, which every run
-/// of the task would be refused for.
+/// Take back the request for one that is not there. When it cannot be fetched
+/// every run of the task is refused.
 async fn withdraw_repository(
     State(state): State<AppState>,
     actor: Actor,
@@ -338,9 +338,14 @@ async fn withdraw_repository(
     let issue = load_issue_by_ref(&state, &actor, &reference).await?;
     let missing = || ApiError::not_found("Repository not found");
     let id = Uuid::parse_str(&id).map_err(|_| missing())?;
-    let (place, _) = place_for(&state, &actor, &issue).await?;
+    let (place, folder) = place_for(&state, &actor, &issue).await?;
     let company_id = issue.company_id;
-    let gone = state.store.withdraw_repository(company_id, place, id);
+    let there = state.store.repositories_in(company_id, place).await?;
+    let found = there.iter().find(|one| one.id == id).ok_or_else(missing)?;
+    let absent = is_absent(folder.as_deref(), &found.relative_path).await;
+    let gone = state
+        .store
+        .withdraw_repository(company_id, place, id, absent);
     let gone = gone.await?.ok_or_else(missing)?;
     let details = json!({ "repositoryId": id, "issueId": issue.id, "projectId": issue.project_id });
     let action = "workspace.repository.withdrawn";

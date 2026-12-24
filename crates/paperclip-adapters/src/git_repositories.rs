@@ -23,6 +23,9 @@ pub const REPOSITORIES: &str = ".paperclip-repositories";
 const OWNER: &str = "paperclip-workspace-owner.json";
 /// The tags that came with it.
 const TAGS: &str = "paperclip-fetched-tags";
+/// Before the name of one that goes with its worktree. Nothing in it is asked
+/// about any more, as it can be deleted in part.
+const GOING: &str = ".gone-";
 /// More is no note of ours.
 const OWNER_BYTES: u64 = 4096;
 const TAGS_BYTES: u64 = 64 << 20;
@@ -30,8 +33,9 @@ const TAGS_BYTES: u64 = 64 << 20;
 const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Refs of its own that are looked at one by one; more count as new work.
 const REFS_LOOKED_AT: usize = 200;
-/// What git notes while something is not finished.
-const UNFINISHED: [&str; 8] = [
+/// What git notes while something is not finished, and where the commits of
+/// submodules are, which are not fetched with it.
+const UNFINISHED: [&str; 9] = [
     "MERGE_HEAD",
     "MERGE_AUTOSTASH",
     "CHERRY_PICK_HEAD",
@@ -40,6 +44,7 @@ const UNFINISHED: [&str; 8] = [
     "rebase-merge",
     "rebase-apply",
     "sequencer",
+    "modules",
 ];
 
 /// Which repository is wanted, and where.
@@ -297,7 +302,47 @@ pub async fn is_repository_there(root: &Path, name: &str) -> std::io::Result<boo
 pub(crate) fn is_place(name: &str) -> bool {
     let name = name.strip_prefix(REPOSITORIES);
     let name = name.and_then(|name| name.strip_prefix('/'));
-    name.is_some_and(|name| !name.is_empty() && !name.contains('/'))
+    name.is_some_and(|name| !name.is_empty() && !name.contains('/') && !name.starts_with(GOING))
+}
+
+/// Whether `name`, a folder in a worktree, is in what [`take_repositories`]
+/// did not get to delete. Only so for a worktree whose removal has begun.
+pub fn is_left_over(name: &str) -> bool {
+    let name = name.strip_prefix(REPOSITORIES);
+    let name = name.and_then(|name| name.strip_prefix('/'));
+    name.is_some_and(|name| name.starts_with(GOING))
+}
+
+/// Delete the repositories in a worktree that goes, `names` of which were
+/// found to hold nothing else, and what is left over from before. Each gets
+/// another name first: a part of one looks like one with work in it.
+pub(crate) async fn take_repositories(folder: &Path, names: &[String]) -> Result<(), GitError> {
+    let all = folder.join(REPOSITORIES);
+    if !kind_of(&all).await?.is_some_and(|found| found.is_dir()) {
+        return Ok(());
+    }
+    if tokio::fs::canonicalize(&all).await? != all {
+        return Err(GitError::ParentOutside);
+    }
+    clear(&all).await?;
+    for name in names.iter().filter(|name| is_place(name)) {
+        let place = folder.join(name);
+        if let Some(name) = place.file_name().and_then(|name| name.to_str()) {
+            tokio::fs::rename(&place, all.join(format!("{GOING}{name}"))).await?;
+        }
+    }
+    clear(&all).await
+}
+
+async fn clear(all: &Path) -> Result<(), GitError> {
+    let mut entries = tokio::fs::read_dir(all).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let going = entry.file_name().to_string_lossy().starts_with(GOING);
+        if going && entry.file_type().await?.is_dir() {
+            tokio::fs::remove_dir_all(entry.path()).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether a repository that was fetched holds nothing that its remote does
@@ -336,6 +381,10 @@ async fn only_fetched(folder: &Path) -> Result<bool, GitError> {
     if files.any(|file| !file.starts_with("H ")) {
         return Ok(false);
     }
+    // Nor does it say what somebody put in the place of a submodule.
+    if !filled_submodules(folder).await?.is_empty() {
+        return Ok(false);
+    }
     let status = [
         "--no-optional-locks",
         "status",
@@ -354,7 +403,7 @@ async fn only_fetched(folder: &Path) -> Result<bool, GitError> {
         let Some((hash, name)) = line.split_once(' ') else {
             return Ok(false);
         };
-        if !name.starts_with("refs/remotes/") && !known_tags.contains(line) {
+        if !name.starts_with("refs/remotes/origin/") && !known_tags.contains(line) {
             new.push(hash);
         }
     }
@@ -363,7 +412,7 @@ async fn only_fetched(folder: &Path) -> Result<bool, GitError> {
     }
     let mut args = vec!["rev-list", "--max-count=1"];
     args.extend(new);
-    args.extend(["--not", "--remotes"]);
+    args.extend(["--not", "--remotes=origin"]);
     // A tag or commit that no branch of the remote has.
     let pin = owner["pinnedCommit"].as_str().filter(|hash| is_hash(hash));
     args.extend(pin);
@@ -535,6 +584,15 @@ mod tests {
             change();
             assert!(!is_only_fetched(&place).await.unwrap(), "{which}");
         }
+        // Git does not say a word of what lies in the place of a submodule.
+        let head = home.git("far", &["rev-parse", "HEAD"]);
+        let link = format!("160000,{head},sub");
+        home.git("far", &["update-index", "--add", "--cacheinfo", &link]);
+        home.git("far", &["commit", "-q", "-m", "submodule"]);
+        begin().await;
+        std::fs::write(place.join("sub/mine"), "mine").unwrap();
+        assert_eq!(home.git(at, &["status", "--porcelain"]), "");
+        assert!(!is_only_fetched(&place).await.unwrap());
         // What the remote got is not only there.
         begin().await;
         home.git(at, &["checkout", "-q", "-b", "sent"]);
@@ -546,9 +604,11 @@ mod tests {
             (".paperclip-repositories/one/deeper", false),
             (".paperclip-repositories/", false),
             (".paperclip-repositories", false),
+            (".paperclip-repositories/.gone-one", false),
             ("other/one", false),
         ] {
             assert_eq!(is_place(name), expected, "{name}");
+            assert_eq!(is_left_over(name), name.contains("gone"), "{name}");
         }
     }
 }

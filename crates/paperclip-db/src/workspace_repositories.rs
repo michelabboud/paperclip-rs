@@ -7,7 +7,6 @@ use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::resource_visibility::private_project;
-use super::task_workspace::changed_meanwhile;
 use super::{Store, StoreError, StoreResult, fmt_time, new_id, now, opt_text, opt_uuid, text};
 
 /// Asked for in one place. Each is fetched whole.
@@ -70,15 +69,6 @@ pub struct WorkspaceRepository {
     pub failure_code: Option<String>,
     pub created_at: String,
     pub updated_at: String,
-}
-
-impl WorkspaceRepository {
-    /// Its ref can still be put right while there is nothing on another one.
-    pub fn is_ref_missing(&self) -> bool {
-        self.state == "needs_repair"
-            && self.failure_code.as_deref() == Some(REF_NOT_FOUND)
-            && self.pinned_commit.is_none()
-    }
 }
 
 /// What somebody asks for.
@@ -238,8 +228,32 @@ async fn check_place(
     if there {
         Ok(())
     } else {
-        Err(changed_meanwhile())
+        Err(StoreError::Conflict(
+            "The workspace of this task is not open any more. Start the task, then ask for the \
+             repository."
+                .to_owned(),
+        ))
     }
+}
+
+/// Whether a run fetches it. One that ended with its server can have left it
+/// in that state.
+async fn is_fetched_now(
+    conn: &mut AnyConnection,
+    found: &WorkspaceRepository,
+) -> StoreResult<bool> {
+    if found.state != "preparing" {
+        return Ok(false);
+    }
+    let working: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM heartbeat_runs h WHERE h.status = 'running' AND (h.issue_id = ? \
+           OR h.id = (SELECT working_run_id FROM execution_workspaces WHERE id = ?))",
+    )
+    .bind(found.task_id.map(|id| id.to_string()))
+    .bind(found.execution_workspace_id.map(|id| id.to_string()))
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(working > 0)
 }
 
 impl Store {
@@ -284,12 +298,15 @@ impl Store {
         let mut now = found.clone();
         let corrected = found.requested_ref != asked.reference;
         if corrected {
-            if !(asked.absent && found.is_ref_missing()) {
+            // Nothing is on another ref when nothing is there.
+            if !asked.absent || found.state == "pending" || is_fetched_now(&mut tx, found).await? {
                 return Err(other_ref());
             }
             now.requested_ref.clone_from(&asked.reference);
             "pending".clone_into(&mut now.state);
             now.failure_code = None;
+            now.pinned_commit = None;
+            now.branch_name = None;
             now.updated_at = stamp;
         }
         if !now.request_keys.contains(&asked.key) {
@@ -300,11 +317,14 @@ impl Store {
         if now != *found {
             sqlx::query(
                 "UPDATE execution_workspace_repositories SET requested_ref = ?, state = ?, \
-                 failure_code = ?, request_keys = ?, updated_at = ? WHERE id = ?",
+                 failure_code = ?, pinned_commit = ?, branch_name = ?, request_keys = ?, \
+                 updated_at = ? WHERE id = ?",
             )
             .bind(&now.requested_ref)
             .bind(&now.state)
             .bind(&now.failure_code)
+            .bind(&now.pinned_commit)
+            .bind(&now.branch_name)
             .bind(serde_json::json!(now.request_keys).to_string())
             .bind(&now.updated_at)
             .bind(now.id.to_string())
@@ -322,22 +342,23 @@ impl Store {
         })
     }
 
-    /// Take back the request for one that never came. `None` when there is no
-    /// such request in this place.
+    /// Take back the request for one that is not there; `absent` says so.
+    /// `None` when there is no such request in this place.
     pub async fn withdraw_repository(
         &self,
         company_id: Uuid,
         place: RepositoryPlace,
         id: Uuid,
+        absent: bool,
     ) -> StoreResult<Option<WorkspaceRepository>> {
         let mut tx = self.begin_write().await?;
         let there = all_in(&mut tx, company_id, place).await?;
         let Some(found) = there.into_iter().find(|one| one.id == id) else {
             return Ok(None);
         };
-        if found.pinned_commit.is_some() || found.state == "preparing" {
+        if !absent || is_fetched_now(&mut tx, &found).await? {
             return Err(StoreError::Conflict(
-                "This repository was fetched already, or is being fetched".to_owned(),
+                "Something is in the place of this repository, or it is being fetched".to_owned(),
             ));
         }
         sqlx::query("DELETE FROM execution_workspace_repositories WHERE id = ?")
@@ -406,8 +427,9 @@ impl Store {
     }
 
     /// A task that is placed under another one begins with the repositories
-    /// that one asked for in its own folder, when nothing of it was hidden
-    /// and both are in the same project. Only for the first run.
+    /// that one asked for in its own folder, when both are in the same project
+    /// and that one is open, as others can read this one than that. Only for
+    /// the first run.
     pub async fn inherit_repositories(
         &self,
         company_id: Uuid,
@@ -418,10 +440,9 @@ impl Store {
         let hidden = private_project("p");
         let sql = format!(
             "SELECT p.id FROM issues i JOIN issues p ON p.company_id = i.company_id \
-               AND p.id = COALESCE(i.privacy_parent_issue_id, i.parent_id) \
+               AND p.id = i.parent_id \
              WHERE i.id = ? AND i.company_id = ? AND p.project_id IS i.project_id \
-               AND (i.privacy_parent_issue_id IS NOT NULL OR (p.visibility = 'open' \
-                 AND p.privacy_parent_issue_id IS NULL AND NOT {hidden})) \
+               AND p.visibility = 'open' AND p.privacy_parent_issue_id IS NULL AND NOT {hidden} \
                AND NOT EXISTS (SELECT 1 FROM heartbeat_runs h \
                  WHERE h.issue_id = i.id AND h.id <> ? AND h.started_at IS NOT NULL)"
         );
@@ -441,7 +462,10 @@ impl Store {
         let above = super::parse_uuid("id", &row.try_get::<String, _>("id")?)?;
         let stamp = fmt_time(now());
         let mut taken = Vec::new();
-        for one in all_in(&mut tx, company_id, RepositoryPlace::Task(above)).await? {
+        let mut asked_above = all_in(&mut tx, company_id, RepositoryPlace::Task(above)).await?;
+        // Not one that is known not to come.
+        asked_above.retain(|one| one.state != "needs_repair");
+        for one in asked_above {
             let asked = AskedRepository {
                 company_id,
                 issue_id,
