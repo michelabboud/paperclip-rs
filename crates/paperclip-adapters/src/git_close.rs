@@ -1100,7 +1100,8 @@ mod tests {
         home.git("near", &["add", "."]);
         home.git("near", &["commit", "-qm", "folders"]);
         let mut wanted = home.plan("one", None);
-        wanted.base = Some("main".to_owned());
+        // Not `main`: that is the one of the remote, without the folders.
+        wanted.base = Some(home.git("near", &["rev-parse", "HEAD"]));
         let one = make_worktree(&wanted).await.unwrap();
         let folder = one.folder.to_str().unwrap();
         home.git(folder, &["sparse-checkout", "set", "--cone", "in"]);
