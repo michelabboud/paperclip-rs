@@ -6568,6 +6568,188 @@ async fn a_run_gets_the_worktree_of_its_task() {
     }
 }
 
+/// Closing the working copy of a task: who may, when, and what becomes of
+/// what is in it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worktree_is_closed_without_losing_work() {
+    use paperclip_adapters::git_worktree::{WorktreePlan, make_worktree};
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    use paperclip_db::task_worktrees::{MadeWorktree, NewWorktree, WorktreeOwner};
+
+    let w = World::new().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let repository = work_folder().canonicalize().unwrap();
+    let git = |args: &[&str]| -> String {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=T", "-c", "user.email=t@example.test"]);
+        let done = git.args(args).current_dir(&repository).output().unwrap();
+        let why = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{args:?} {why}");
+        String::from_utf8_lossy(&done.stdout).trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    let new = WorkspaceChange {
+        cwd: Some(Some(repository.to_string_lossy().into_owned())),
+        ..WorkspaceChange::default()
+    };
+    let made = w.store.create_project_workspace(place, &new).await.unwrap();
+    let workspace: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    let open = async |task: Uuid, branch: &str| {
+        let plan = WorktreePlan {
+            folder: repository.clone(),
+            branch: branch.to_owned(),
+            ..WorktreePlan::default()
+        };
+        let made = make_worktree(&plan).await.unwrap();
+        let owner = WorktreeOwner {
+            company_id: w.company,
+            issue_id: task,
+            project_id: site,
+            project_workspace_id: workspace,
+        };
+        let new = NewWorktree {
+            repository: repository.to_string_lossy().into_owned(),
+            folder: made.folder.to_string_lossy().into_owned(),
+            branch: branch.to_owned(),
+            taken: false,
+            base: None,
+            repo_url: None,
+        };
+        let (known, _) = w.store.claim_worktree(&owner, &new).await.unwrap();
+        let details = MadeWorktree {
+            branch: made.branch,
+            base: made.base,
+            base_hash: made.base_hash,
+            branch_created: true,
+        };
+        w.store.open_worktree(known.id, &details).await.unwrap();
+        (
+            format!("/api/execution-workspaces/{}", known.id),
+            made.folder,
+        )
+    };
+    let (ok, conflict) = (StatusCode::OK, StatusCode::CONFLICT);
+    let task = w.task("Build it", Some(site)).await;
+    let (one, folder) = open(task, "one").await;
+    let readiness = format!("{one}/close-readiness");
+    let look = async || {
+        let (status, told) = w.send("GET", &readiness, STRANGER, None).await;
+        assert_eq!(status, ok, "{told}");
+        told
+    };
+    let archive = || Some(json!({ "status": "archived" }));
+
+    // Not while its task is open, or a run is in it.
+    let told = look().await;
+    assert_eq!(told["state"], "blocked", "{told}");
+    let (status, _) = w.send("PATCH", &one, STRANGER, archive()).await;
+    assert_eq!(status, conflict);
+    w.run("UPDATE issues SET status = 'done' WHERE id = ?", task)
+        .await;
+    let run = w.run_on(task).await;
+    w.run(
+        "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?",
+        run,
+    )
+    .await;
+    let (status, told) = w.send("PATCH", &one, STRANGER, archive()).await;
+    assert_eq!(status, conflict, "{told}");
+    w.run(
+        "UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?",
+        run,
+    )
+    .await;
+
+    // Only its name and its state are for people to change.
+    for (key, body, expected) in [
+        (VIEWER, archive(), StatusCode::FORBIDDEN),
+        (AGENT, archive(), StatusCode::FORBIDDEN),
+        (
+            ADMIN,
+            Some(json!({ "providerRef": "/" })),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            ADMIN,
+            Some(json!({ "status": "cleanup_failed" })),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            STRANGER,
+            Some(json!({ "name": "Mine", "status": "idle" })),
+            ok,
+        ),
+    ] {
+        let (status, told) = w.send("PATCH", &one, key, body).await;
+        assert_eq!(status, expected, "{key} {told}");
+    }
+
+    std::fs::write(folder.join("new"), "work").unwrap();
+    let told = look().await;
+    assert_eq!(told["state"], "ready_with_warnings", "{told}");
+    assert_eq!(told["git"]["untrackedEntryCount"], 1);
+    let (status, told) = w.send("PATCH", &one, STRANGER, archive()).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(
+        (&told["name"], &told["status"]),
+        (&json!("Mine"), &json!("archived"))
+    );
+    assert!(told["cleanupReason"].as_str().unwrap().contains("rescue"));
+    assert!(!folder.exists());
+    let rescue = git(&[
+        "branch",
+        "--list",
+        "--format=%(refname:short)",
+        "paperclip/*",
+    ]);
+    assert_eq!(git(&["show", &format!("{rescue}:new")]), "work");
+    // Its own branch held nothing that is not in the base.
+    assert_eq!(git(&["branch", "--list", "one"]), "");
+    // Once more is no other closing; opening it again comes later.
+    let (status, _) = w.send("PATCH", &one, STRANGER, archive()).await;
+    assert_eq!(status, ok);
+    let again = Some(json!({ "status": "active" }));
+    let (status, _) = w.send("PATCH", &one, STRANGER, again).await;
+    assert_eq!(status, conflict);
+
+    // What cannot be saved is not taken away.
+    let next = w.task("Next", Some(site)).await;
+    let (two, folder) = open(next, "two").await;
+    w.run("UPDATE issues SET status = 'done' WHERE id = ?", next)
+        .await;
+    git(&["init", "-q", folder.join("inner").to_str().unwrap()]);
+    let (status, told) = w.send("PATCH", &two, STRANGER, archive()).await;
+    assert_eq!(status, conflict, "{told}");
+    assert!(folder.join("inner").exists());
+    let (_, told) = w.send("GET", &two, STRANGER, None).await;
+    assert_eq!(told["status"], "active");
+
+    // Who may not read the task learns nothing of it here.
+    let feed = format!("/api/companies/{}/activity", w.company);
+    let (_, told) = w.send("GET", &feed, STRANGER, None).await;
+    assert!(told.to_string().contains("execution_workspace.updated"));
+    w.run(
+        "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
+        task,
+    )
+    .await;
+    let (_, told) = w.send("GET", &feed, STRANGER, None).await;
+    assert!(!told.to_string().contains("execution_workspace.updated"));
+    for (method, path, body) in [("GET", &readiness, None), ("PATCH", &one, archive())] {
+        let (status, _) = w.send(method, path, STRANGER, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let _ = std::fs::remove_dir_all(&repository);
+}
+
 /// After a start of the host the services come back that should run, and no
 /// others.
 #[cfg(target_os = "linux")]

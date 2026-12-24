@@ -163,6 +163,24 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - G6 An old worktree is not moved to a newer base by itself (TS does while
   nothing was done in it).
 
+## Decisions for changing and closing (E3)
+
+- C1 People change the name of a workspace and its state, and close it. All
+  else is the server's (X1). TS lets them change its folder and branch.
+- C2 It takes the right to assign tasks. Of agents only the CEO may, while
+  its work is trusted. In TS it goes by the rules for running services.
+- C3 It is not closed while a task tied to it, or the one it was made for, is
+  open or a run works in it. TS looks at the tied ones and their state only.
+- C4 What is not committed is saved first, on
+  `paperclip/rescue/<task>/<time>`, and so are commits on no branch. A
+  repository inside of it cannot be saved that way, so it stops the closing.
+- C5 While it is closed it is saved as `cleanup_failed`, with the reason. A
+  server that stops in the middle leaves that, and it can be closed again.
+- C6 Its branch is deleted when the server made it, the base has all of it,
+  and another branch or tag holds its commits.
+- C7 Cleaning up by itself (`cleanupEligibleAt`), commands and settings of a
+  workspace are refused here until E4 and E6.
+
 ## Decisions for the worktree of a run (E2d)
 
 - W1 A worktree is saved, and tied to its task, before it is made. So one a

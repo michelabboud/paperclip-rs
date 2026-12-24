@@ -410,7 +410,11 @@ log of the server only. "Is the working copy of another task": two tasks
 come to the same branch, so change the `branchTemplate`. "Is there and is no
 worktree of it": somebody made that folder by hand; move it away, or remove
 it with `git worktree remove` once nothing in it is needed. Nothing removes
-the worktree of a finished task yet.
+the worktree of a finished task by itself yet. Somebody closes it with
+`PATCH /api/execution-workspaces/<id>` and `{"status": "archived"}`; what was
+not committed is then on a branch `paperclip/rescue/<task>/<time>`. In the
+state `cleanup_failed` the reason is in `cleanupReason`, and it can be closed
+again.
 
 ## Services of workspaces
 

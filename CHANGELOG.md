@@ -20,6 +20,8 @@
   own, when its project or the task says so. An administrator of the
   installation turns this on (`enableIsolatedWorkspaces`, and
   `enableIsolatedWorkspacesByDefault` for projects that say nothing).
+- The worktree of a finished task can be closed. What was not committed in
+  it is first saved on a branch of its own.
 - A run works in the folder of its task's project, and fails when that is
   missing. Without one it works in the folder set for the agent, or in one
   of its own below the server's home, no longer where the server started.
