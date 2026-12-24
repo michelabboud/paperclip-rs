@@ -5834,3 +5834,162 @@ async fn services_of_a_workspace_run_until_they_are_stopped() {
     assert_eq!(status, invalid);
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// Lists of working copies: what they hold, and what they leave out for
+/// whom.
+#[tokio::test]
+async fn working_copies_are_listed_for_who_may_read_them() {
+    let w = World::new().await;
+    let company = w.company.to_string();
+    let list = format!("/api/companies/{company}/execution-workspaces");
+    let overview = format!("/api/companies/{company}/workspace-overview");
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let vault = w.private_project().await;
+    let make = async |name: &str, project: Uuid, mode: &str, status: &str, used: &str| {
+        let id = Uuid::now_v7().to_string();
+        let metadata = json!({ "config": { "provisionCommand": "API_KEY=hidden-word make" } });
+        w.exec(
+            "INSERT INTO execution_workspaces (id, company_id, project_id, mode, strategy_type, \
+             name, status, branch_name, last_used_at, metadata_json, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 'git_worktree', ?5, ?6, 'b', ?7, ?8, ?9, ?9)",
+            &[
+                &id,
+                &company,
+                &project.to_string(),
+                mode,
+                name,
+                status,
+                used,
+                &metadata.to_string(),
+                STAMP,
+            ],
+        )
+        .await;
+        id
+    };
+    let own = "isolated_workspace";
+    let old = make("Old", site, own, "active", "2026-01-01T00:00:00.000Z").await;
+    let new = make("New", site, own, "in_review", "2026-01-02T00:00:00.000Z").await;
+    let gone = make("Gone", site, own, "archived", "2026-01-03T00:00:00.000Z").await;
+    let shared = make(
+        "Shared",
+        site,
+        "shared_workspace",
+        "active",
+        "2026-01-04T00:00:00.000Z",
+    );
+    let shared = shared.await;
+    let hidden = make("Hidden", vault, own, "active", "2026-01-05T00:00:00.000Z").await;
+
+    assert_eq!(w.ids(&list, STRANGER).await, [&*shared, &gone, &new, &old]);
+    assert_eq!(w.ids(&list, ADMIN).await[0], hidden);
+    for (query, expected) in [
+        ("status=active,in_review", vec![&shared, &new, &old]),
+        ("reuseEligible=true", vec![&new, &old]),
+        ("selectableForTask=true", vec![&shared, &old]),
+        ("summary=true&limit=2", vec![&old, &new]),
+        (&format!("summary=true&cursor={new}"), vec![&gone, &shared]),
+        (&format!("ids={old},{hidden}"), vec![&old]),
+        (&format!("projectId={vault}"), vec![]),
+    ] {
+        let found = w.ids(&format!("{list}?{query}"), STRANGER).await;
+        assert!(found.iter().eq(expected), "{query} {found:?}");
+    }
+    let (_, rows) = w.send("GET", &list, STRANGER, None).await;
+    assert!(!rows.to_string().contains("hidden-word"), "{rows}");
+    assert!(rows[0]["config"]["provisionCommand"].is_string(), "{rows}");
+    let (_, rows) = w
+        .send("GET", &format!("{list}?summary=true"), STRANGER, None)
+        .await;
+    assert_eq!(rows[0].as_object().unwrap().len(), 8, "{rows}");
+    let (_, row) = w
+        .send(
+            "GET",
+            &format!("/api/execution-workspaces/{old}"),
+            STRANGER,
+            None,
+        )
+        .await;
+    assert!(!row.to_string().contains("hidden-word"), "{row}");
+
+    // The overview counts only what is seen, and names the newest tasks.
+    for at in 0..6 {
+        let task = w.task(&format!("Task {at}"), Some(site)).await;
+        w.exec(
+            "UPDATE issues SET execution_workspace_id = ?1 WHERE id = ?2",
+            &[&new, &task.to_string()],
+        )
+        .await;
+    }
+    let (status, page) = w
+        .send("GET", &format!("{overview}?limit=2"), STRANGER, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 3, "{page}");
+    assert_eq!(
+        (&page["hasMore"], &page["nextOffset"]),
+        (&json!(true), &json!(2))
+    );
+    let row = &page["items"][1];
+    assert_eq!(row["workspaceId"], new.as_str());
+    assert_eq!(row["linkedIssueCount"], 6);
+    assert_eq!(row["linkedIssues"].as_array().unwrap().len(), 4);
+    assert_eq!(row["projectUrlKey"], "site");
+    let (_, page) = w
+        .send(
+            "GET",
+            &format!("{overview}?status=archived"),
+            STRANGER,
+            None,
+        )
+        .await;
+    assert_eq!(page["items"][0]["workspaceId"], gone.as_str());
+    assert_eq!(
+        (&page["total"], &page["nextOffset"]),
+        (&json!(1), &Value::Null)
+    );
+
+    // One private task hides the working copy it is in from others.
+    let secret = w.task("Mine", Some(site)).await;
+    w.exec(
+        "UPDATE issues SET execution_workspace_id = ?1, visibility = 'private' WHERE id = ?2",
+        &[&old, &secret.to_string()],
+    )
+    .await;
+    assert_eq!(w.ids(&list, STRANGER).await, [&*shared, &gone, &new]);
+
+    for query in [
+        "limit=0",
+        "limit=101",
+        "offset=-1",
+        "status=odd",
+        "projectId=x",
+        "odd=1",
+    ] {
+        let path = format!("{overview}?{query}");
+        let (status, _) = w.send("GET", &path, STRANGER, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+    for query in [
+        "ids=",
+        "ids=x",
+        "summary=true&limit=102",
+        "summary=true&cursor=x",
+    ] {
+        let path = format!("{list}?{query}");
+        let (status, _) = w.send("GET", &path, STRANGER, None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    assert_eq!(w.send("GET", &list, AGENT, None).await.0, StatusCode::OK);
+    w.exec(
+        "UPDATE agents SET permissions = ?1 WHERE id = ?2",
+        &[&low.to_string(), &w.agent.to_string()],
+    )
+    .await;
+    for path in [&list, &overview] {
+        let (status, _) = w.send("GET", path, AGENT, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+}
