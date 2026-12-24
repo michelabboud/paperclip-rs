@@ -7,7 +7,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch};
 use paperclip_db::project_workspaces::{WorkspaceChange, WorkspaceError, WorkspacePlace};
-use paperclip_domain::redaction::redact_value;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -16,9 +15,11 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
-use crate::routes_core::looks_like_credential_token;
-use crate::routes_privacy::{administers, note_change, readable_project};
+use crate::routes_core::{changed_keys, looks_like_credential_token};
+use crate::routes_privacy::{note_change, readable_project};
 use crate::routes_routines::{Patched, patched};
+use crate::services::agent_config::{masked, unmasked};
+use crate::services::trust_preset::agent_has_standard_trust;
 
 const MAX_TEXT: usize = 10_000;
 const MAX_METADATA: usize = 64 * 1024;
@@ -93,24 +94,83 @@ fn check_folder(cwd: &str) -> Result<(), ApiError> {
 
 /// Everyone who opens the project sees the address, so it holds no login.
 fn check_address(address: &str) -> Result<(), ApiError> {
-    let url = reqwest::Url::parse(address.trim())
+    let address = address.trim();
+    let url = reqwest::Url::parse(address)
         .map_err(|_| ApiError::validation("repoUrl must be a web address"))?;
     if !matches!(url.scheme(), "https" | "http" | "ssh" | "git") || url.host_str().is_none() {
         return Err(ApiError::validation(
             "repoUrl must start with https, http, ssh or git",
         ));
     }
+    let odd = |c: char| c.is_whitespace() || c.is_control() || c == '\\';
+    if address.contains(odd) || address.split('/').any(|part| matches!(part, "." | "..")) {
+        return Err(ApiError::validation("repoUrl is not a plain web address"));
+    }
+    // A name like `sk-learn-experiments` only looks like a token.
+    let token = |part: &str| {
+        looks_like_credential_token(part) && part.contains(|c: char| c.is_ascii_digit())
+    };
     let web = matches!(url.scheme(), "https" | "http");
     let telling = url.password().is_some()
         || (web && !url.username().is_empty())
+        || token(url.username())
         || url.query().is_some()
-        || url.path().split('/').any(looks_like_credential_token);
+        || url.fragment().is_some()
+        || url.path().split('/').any(token);
     if telling {
         return Err(ApiError::validation(
             "repoUrl must not hold a user name, password or token",
         ));
     }
     Ok(())
+}
+
+/// An address without what may be a login; older ones can have one.
+fn shown_address(address: &str) -> String {
+    let (scheme, rest) = address
+        .split_once("://")
+        .map_or(("", address), |(scheme, rest)| {
+            (&address[..scheme.len() + 3], rest)
+        });
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let host = rest.find('/').unwrap_or(rest.len());
+    let login = rest[..host].rfind('@');
+    let from = login
+        .filter(|&at| &rest[..at] != "git")
+        .map_or(0, |at| at + 1);
+    format!("{scheme}{}", &rest[from..])
+}
+
+const MASKED: [&str; 4] = [
+    "setupCommand",
+    "cleanupCommand",
+    "remoteWorkspaceRef",
+    "sharedWorkspaceKey",
+];
+
+/// A workspace as people and agents see it: what can be a secret is
+/// masked, like the settings of an agent.
+pub(crate) fn shown(mut workspace: Value) -> Value {
+    if let Some(address) = workspace["repoUrl"].as_str() {
+        workspace["repoUrl"] = json!(shown_address(address));
+    }
+    for key in MASKED {
+        workspace[key] = masked(&workspace[key]);
+    }
+    if let Some(metadata) = workspace["metadata"].as_object_mut() {
+        metadata.remove("runtimeConfig");
+        if metadata.is_empty() {
+            workspace["metadata"] = Value::Null;
+        } else {
+            workspace["metadata"] = masked(&workspace["metadata"]);
+        }
+    }
+    // Not the states: they go by the names of services.
+    if !workspace["runtimeConfig"].is_null() {
+        let runtime = masked(&workspace["runtimeConfig"]["workspaceRuntime"]);
+        workspace["runtimeConfig"]["workspaceRuntime"] = runtime;
+    }
+    workspace
 }
 
 fn check_run_config(config: &Map<String, Value>) -> Result<(), ApiError> {
@@ -133,21 +193,60 @@ fn check_run_config(config: &Map<String, Value>) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Shown to everyone who opens the project.
-fn check_open(field: &str, value: Option<&Map<String, Value>>) -> Result<(), ApiError> {
-    let value = value.map_or(Value::Null, |value| Value::Object(value.clone()));
-    if value.to_string().len() > MAX_METADATA {
+fn check_size(field: &str, value: Option<&Map<String, Value>>) -> Result<(), ApiError> {
+    let size = value.map_or(0, |value| json!(value).to_string().len());
+    if size > MAX_METADATA {
         return Err(ApiError::validation(format!("{field} is too long")));
     }
-    if redact_value(&value) != value {
-        return Err(ApiError::validation(format!(
-            "{field} holds what looks like a secret. Save it as a company secret instead."
-        )));
+    Ok(())
+}
+
+/// Handed to git later, which reads a leading dash as an option.
+fn check_ref(name: &str) -> Result<(), ApiError> {
+    let odd = |c: char| c.is_whitespace() || c.is_control();
+    if name.trim().starts_with('-') || name.trim().contains(odd) {
+        return Err(ApiError::validation("a ref is not a valid name"));
     }
     Ok(())
 }
 
 impl WorkspaceBody {
+    /// What comes back as it was shown stands for what is saved. `saved` is
+    /// null for a new workspace.
+    fn restored(mut self, saved: &Value) -> Result<Self, ApiError> {
+        if let (Some(Some(sent)), Some(known)) = (&self.repo_url, saved["repoUrl"].as_str())
+            && (sent.trim() == known || sent.trim() == shown_address(known))
+        {
+            self.repo_url = None;
+        }
+        for (key, field) in [
+            ("setupCommand", &mut self.setup_command),
+            ("cleanupCommand", &mut self.cleanup_command),
+            ("remoteWorkspaceRef", &mut self.remote_workspace_ref),
+            ("sharedWorkspaceKey", &mut self.shared_workspace_key),
+        ] {
+            if let Some(Some(text)) = field {
+                let whole = unmasked(&json!(text), &saved[key])?;
+                *text = whole.as_str().unwrap_or_default().to_owned();
+            }
+        }
+        if let Some(Some(metadata)) = &mut self.metadata {
+            metadata.remove("runtimeConfig");
+            let mut known = saved["metadata"].clone();
+            if let Some(known) = known.as_object_mut() {
+                known.remove("runtimeConfig");
+            }
+            let whole = unmasked(&json!(metadata), &known)?;
+            *metadata = whole.as_object().cloned().unwrap_or_default();
+        }
+        if let Some(Some(config)) = &mut self.runtime_config
+            && let Some(runtime) = config.get_mut("workspaceRuntime")
+        {
+            *runtime = unmasked(runtime, &saved["runtimeConfig"]["workspaceRuntime"])?;
+        }
+        Ok(self)
+    }
+
     /// The checks that need nothing but the request.
     fn checked(self, actor: &Actor) -> Result<WorkspaceChange, ApiError> {
         let commands = self.setup_command.is_some()
@@ -181,11 +280,6 @@ impl WorkspaceBody {
         if texts.iter().any(|text| text.len() > MAX_TEXT) {
             return Err(ApiError::validation("a text of the workspace is too long"));
         }
-        if texts.iter().any(|text| looks_like_credential_token(text)) {
-            return Err(ApiError::validation(
-                "a text of the workspace looks like a token",
-            ));
-        }
         let given = |value: &Patched<String>| {
             let value = value.clone().flatten();
             value.filter(|value| !value.trim().is_empty())
@@ -196,9 +290,12 @@ impl WorkspaceBody {
         if let Some(address) = given(&self.repo_url) {
             check_address(&address)?;
         }
-        check_open("metadata", self.metadata.iter().flatten().next())?;
+        for name in [&self.repo_ref, &self.default_ref] {
+            given(name).map_or(Ok(()), |name| check_ref(&name))?;
+        }
+        check_size("metadata", self.metadata.iter().flatten().next())?;
         let config = self.runtime_config.iter().flatten().next();
-        check_open("runtimeConfig", config)?;
+        check_size("runtimeConfig", config)?;
         config.map_or(Ok(()), check_run_config)?;
         Ok(WorkspaceChange {
             name: self.name,
@@ -229,12 +326,22 @@ async fn writable(
     let project = readable_project(state, actor, project).await?;
     let company_id = project.company_id;
     assert_company_permission(state, actor, company_id, "tasks:assign").await?;
-    let person = matches!(actor, Actor::Board { .. });
+    if let Actor::Agent {
+        agent_id, run_id, ..
+    } = *actor
+        && !agent_has_standard_trust(&state.store, company_id, agent_id, run_id).await?
+    {
+        return Err(ApiError::forbidden(
+            "Low-trust agents cannot modify project workspaces",
+        ));
+    }
     Ok(WorkspacePlace {
         company_id,
         project_id: project.id,
-        // Skills may be imported from there, so its files can be read.
-        may_name_folder: person && administers(state, actor, company_id).await?,
+        // Skills may be imported from there, so its files can be read. A
+        // company's own administrators may not read every project, nor
+        // other companies.
+        may_name_folder: actor.require_instance_admin().is_ok(),
     })
 }
 
@@ -287,7 +394,8 @@ async fn list_workspaces(
         project_id: project.id,
         may_name_folder: false,
     };
-    Ok(Json(state.store.project_workspaces(place).await?))
+    let rows = state.store.project_workspaces(place).await?;
+    Ok(Json(rows.into_iter().map(shown).collect()))
 }
 
 async fn create_workspace(
@@ -297,7 +405,7 @@ async fn create_workspace(
     Json(body): Json<WorkspaceBody>,
 ) -> Result<Response, ApiError> {
     let place = writable(&state, &actor, &id).await?;
-    let new = body.checked(&actor)?;
+    let new = body.restored(&Value::Null)?.checked(&actor)?;
     check_folders_allowed(&state, &new).await?;
     let made = state.store.create_project_workspace(place, &new).await;
     let made = made.map_err(told)?;
@@ -305,7 +413,7 @@ async fn create_workspace(
         "workspaceId": made["id"], "name": made["name"], "isPrimary": made["isPrimary"],
     });
     note(&state, &actor, place, "project.workspace_created", details).await;
-    Ok((StatusCode::CREATED, Json(made)).into_response())
+    Ok((StatusCode::CREATED, Json(shown(made))).into_response())
 }
 
 async fn patch_workspace(
@@ -316,15 +424,14 @@ async fn patch_workspace(
 ) -> Result<Json<Value>, ApiError> {
     let place = writable(&state, &actor, &id).await?;
     let workspace = Uuid::parse_str(&workspace).map_err(|_| missing())?;
-    let keys: Vec<String> = body
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(key, _)| key.clone())
-        .collect();
+    let rows = state.store.project_workspaces(place).await?;
+    let saved = rows.iter().find(|row| row["id"] == json!(workspace));
+    let saved = saved.ok_or_else(missing)?;
+    let mut details = changed_keys(&body);
+    details["workspaceId"] = json!(workspace);
     let body: WorkspaceBody =
         serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))?;
-    let change = body.checked(&actor)?;
+    let change = body.restored(saved)?.checked(&actor)?;
     check_folders_allowed(&state, &change).await?;
     let changed = state
         .store
@@ -332,9 +439,8 @@ async fn patch_workspace(
         .await
         .map_err(told)?
         .ok_or_else(missing)?;
-    let details = json!({ "workspaceId": workspace, "changedKeys": keys });
     note(&state, &actor, place, "project.workspace_updated", details).await;
-    Ok(Json(changed))
+    Ok(Json(shown(changed)))
 }
 
 async fn delete_workspace(
@@ -351,5 +457,49 @@ async fn delete_workspace(
         .ok_or_else(missing)?;
     let details = json!({ "workspaceId": workspace, "name": gone["name"] });
     note(&state, &actor, place, "project.workspace_deleted", details).await;
-    Ok(Json(gone))
+    Ok(Json(shown(gone)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_is_shown_without_its_login() {
+        for (saved, told) in [
+            (
+                "https://me:word@host.test/a/b.git",
+                "https://host.test/a/b.git",
+            ),
+            ("https://word@host.test/a?key=x#y", "https://host.test/a"),
+            ("https://host.test/a@b", "https://host.test/a@b"),
+            ("ssh://git@host.test/a", "ssh://git@host.test/a"),
+            ("git@host.test:a/b", "git@host.test:a/b"),
+            ("me:word@host.test/a", "host.test/a"),
+            ("https://me:wo@rd@host.test", "https://host.test"),
+        ] {
+            assert_eq!(shown_address(saved), told);
+        }
+    }
+
+    #[test]
+    fn plain_addresses_pass_and_telling_ones_do_not() {
+        for fine in [
+            "https://host.test/team/sk-learn-experiments",
+            "https://host.test/ééa",
+            "ssh://git@host.test:22/a.git",
+        ] {
+            check_address(fine).unwrap();
+        }
+        for telling in [
+            "https://host.test/a#access_token=x",
+            "https://host.test/a?x=1",
+            "ssh://ghp_abcdefghijklmnop1234@host.test/a",
+            "https://host.test/..",
+            "https://host.test/a b",
+            "https:\\\\host.test\\a",
+        ] {
+            assert!(check_address(telling).is_err(), "{telling}");
+        }
+    }
 }

@@ -4259,11 +4259,6 @@ async fn a_projects_workspaces_are_managed_by_those_who_may() {
         ),
         (
             STRANGER,
-            with(json!({ "metadata": { "apiToken": "words" } })),
-            invalid,
-        ),
-        (
-            STRANGER,
             with(json!({ "metadata": { "a": "x".repeat(70_000) } })),
             invalid,
         ),
@@ -4435,4 +4430,170 @@ async fn a_private_projects_workspaces_are_not_told() {
     let folder = json!({ "cwd": "/srv/vault" });
     let (status, _) = w.send("POST", &open, STRANGER, Some(folder)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Settings show without what may be secret in them, and come back so.
+#[tokio::test]
+async fn secrets_in_a_workspace_are_masked_and_kept() {
+    let w = World::new().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let list = format!("/api/projects/{}/workspaces", site.unwrap().id);
+    let runtime = json!({ "jobs": [
+        { "name": "a", "command": "pnpm run session:start", "env": { "REGION": "eu-words" } },
+        { "name": "b", "command": "deploy --token very-hidden" },
+    ] });
+    let states = json!({ "token-service": "running" });
+    let body = json!({
+        "repoUrl": "https://host.test/ééa",
+        "setupCommand": "DB_PASSWORD=$DB_PASSWORD npm start",
+        "metadata": { "apiToken": "words-one", "note": "Uses basic authentication" },
+        "runtimeConfig": { "workspaceRuntime": runtime, "serviceStates": states },
+    });
+    let (status, made) = w.send("POST", &list, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let path = format!("{list}/{}", made["id"].as_str().unwrap());
+    // One that an older import or the original saved.
+    w.exec(
+        "UPDATE project_workspaces SET repo_url = 'https://me:pass-two@host.test/ééa#t=pass-two'",
+        &[],
+    )
+    .await;
+    let (_, rows) = w.send("GET", &list, VIEWER, None).await;
+    let shown = &rows[0];
+    for text in [shown.to_string(), made.to_string()] {
+        for secret in ["words-one", "eu-words", "very-hidden", "pass-two"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+    assert_eq!(shown["repoUrl"], "https://host.test/ééa");
+    assert_eq!(shown["metadata"]["note"], made["metadata"]["note"]);
+    assert_eq!(shown["runtimeConfig"]["serviceStates"], states);
+
+    // All of it sent back as shown changes nothing but the name.
+    let saved = async || -> (String, String, String) {
+        sqlx::query_as("SELECT repo_url, setup_command, metadata FROM project_workspaces")
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    let before = saved().await;
+    let mut body = shown.clone();
+    body["name"] = json!("Other");
+    let (status, told) = w.send("PATCH", &path, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+    assert_eq!(told["name"], "Other");
+    assert_eq!(saved().await, before);
+    // A mask in another place carries nothing there.
+    let mask = shown["metadata"]["apiToken"].clone();
+    let body = json!({ "metadata": { "note2": mask } });
+    let (status, _) = w.send("PATCH", &path, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Such an address does not break the pages of the skills.
+    let skills = format!("/api/companies/{}/skills", w.company);
+    let (status, body) = w.send("GET", &skills, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Who may not, although they manage the company or hold the right.
+#[tokio::test]
+async fn folders_are_for_the_installations_administrators_and_agents_need_trust() {
+    let w = World::new().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let other = w.store.create_project(w.company, None, "Other", None).await;
+    let list = format!("/api/projects/{}/workspaces", site.unwrap().id);
+    let other = format!("/api/projects/{}/workspaces", other.unwrap().id);
+    w.exec(
+        "UPDATE company_memberships SET membership_role = 'owner' \
+         WHERE principal_type = 'user' AND membership_role = 'operator'",
+        &[],
+    )
+    .await;
+    let here = json!({ "cwd": "/srv/site" });
+    let (status, body) = w.send("POST", &list, STRANGER, Some(here.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let repo = json!({ "repoUrl": "https://host.test/a", "defaultRef": "-x" });
+    let (status, _) = w.send("POST", &list, STRANGER, Some(repo)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, made) = w.send("POST", &list, ADMIN, Some(here.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap();
+    let name = json!({ "name": "x" });
+    let astray = format!("{other}/{id}");
+    let (status, _) = w.send("PATCH", &astray, ADMIN, Some(name.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // An import left none, or two, as the primary one.
+    let path = format!("{list}/{id}");
+    let (status, _) = w.send("POST", &list, ADMIN, Some(here.clone())).await;
+    assert_eq!(status, StatusCode::CREATED);
+    for sql in [
+        "UPDATE project_workspaces SET is_primary = 0",
+        "UPDATE project_workspaces SET is_primary = 1",
+    ] {
+        w.exec(sql, &[]).await;
+        let (status, _) = w.send("PATCH", &path, STRANGER, Some(name.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, rows) = w.send("GET", &list, STRANGER, None).await;
+        let primary = rows.as_array().unwrap().iter();
+        assert_eq!(primary.filter(|row| row["isPrimary"] == true).count(), 1);
+    }
+
+    // Skills of a repository that is gone are not brought up to date.
+    let repo = "https://github.com/team/app";
+    let body = json!({ "repoUrl": repo, "defaultRef": "main" });
+    let (status, body) = w.send("PATCH", &path, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    w.exec(
+        "INSERT INTO project_skill_sources (id, company_id, project_id, workspace_id, \
+         repository_url, tracking_ref, active, status, created_at) \
+         SELECT 's', company_id, project_id, id, 'https://github.com/team/app', 'main', 1, \
+         'ready', created_at FROM project_workspaces WHERE id = ?1",
+        &[id],
+    )
+    .await;
+    let active = async || -> i64 {
+        sqlx::query_scalar("SELECT active FROM project_skill_sources")
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    let (_, _) = w.send("PATCH", &path, STRANGER, Some(name.clone())).await;
+    assert_eq!(active().await, 1);
+    let body = json!({ "repoUrl": "https://github.com/team/next" });
+    let (status, _) = w.send("PATCH", &path, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(active().await, 0);
+
+    // The right alone is not enough for an agent whose work is not trusted.
+    w.exec(
+        "INSERT INTO principal_permission_grants (id, company_id, principal_type, principal_id, \
+         permission_key, created_at, updated_at) VALUES ('g', ?1, 'agent', ?2, 'tasks:assign', \
+         ?3, ?3)",
+        &[&w.company.to_string(), &w.agent.to_string(), STAMP],
+    )
+    .await;
+    let (status, body) = w.send("PATCH", &path, AGENT, Some(name.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    w.exec(
+        "UPDATE agents SET permissions = ?1 WHERE id = ?2",
+        &[&low.to_string(), &w.agent.to_string()],
+    )
+    .await;
+    for (method, body) in [("PATCH", Some(name)), ("DELETE", None)] {
+        let (status, _) = w.send(method, &path, AGENT, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    // An installation that only runs agents elsewhere takes no folders.
+    let experimental = json!({ "enableManagedSandboxOnly": true });
+    w.store.get_instance_settings().await.unwrap();
+    w.exec(
+        "UPDATE instance_settings SET experimental_json = ?1",
+        &[&experimental.to_string()],
+    )
+    .await;
+    let (status, _) = w.send("POST", &list, ADMIN, Some(here)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }

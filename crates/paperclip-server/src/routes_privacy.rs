@@ -77,11 +77,7 @@ fn parse_subject(body: Value) -> Result<SubjectBody, ApiError> {
 }
 
 /// Owners and administrators of the company, and the instance's.
-pub(crate) async fn administers(
-    state: &AppState,
-    actor: &Actor,
-    company_id: Uuid,
-) -> Result<bool, ApiError> {
+async fn administers(state: &AppState, actor: &Actor, company_id: Uuid) -> Result<bool, ApiError> {
     let role = crate::routes_access::resolve_actor_role(state, actor, company_id).await?;
     Ok(role.is_some_and(|role| role == "owner" || role == "admin"))
 }

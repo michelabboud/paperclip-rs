@@ -3045,6 +3045,7 @@ impl Store {
                         .await?;
                     }
                 }
+                project_workspaces::settle_primary_on(&mut tx, &project_id).await?;
                 if !workspace_keys.is_empty() {
                     imported_workspaces_by_project
                         .insert(project_id.clone(), workspace_keys.clone());
