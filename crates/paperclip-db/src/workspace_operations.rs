@@ -46,6 +46,19 @@ pub struct NewTaskWorkspaceJob {
     pub command: String,
     pub cwd: String,
     pub metadata: Value,
+    /// It is part of closing the workspace.
+    pub closing: bool,
+    /// An agent starts or stops services with it.
+    pub control: Option<WorkspaceControl>,
+}
+
+/// Which agent controls services, and for what work.
+#[derive(Debug, Clone)]
+pub struct WorkspaceControl {
+    pub action: String,
+    pub agent_id: Uuid,
+    pub run_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
 }
 
 /// How a command ended.
@@ -237,6 +250,10 @@ impl Store {
         if !free_on(&mut tx, Of::Task, job.workspace_id).await? {
             return Ok(None);
         }
+        if let Some(control) = &job.control {
+            let workspace = job.workspace_id;
+            super::workspace_leases::claim_on(&mut tx, job.company_id, workspace, control).await?;
+        }
         let stamp = fmt_time(now());
         let claim = WorkspaceJobClaim::default();
         let made = sqlx::query(
@@ -244,7 +261,8 @@ impl Store {
              heartbeat_run_id, issue_id, phase, command, cwd, status, metadata, started_at, \
              created_at, updated_at) \
              SELECT ?, company_id, id, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ? \
-             FROM execution_workspaces WHERE id = ? AND company_id = ?",
+             FROM execution_workspaces WHERE id = ? AND company_id = ? \
+               AND (closed_at IS NULL OR ? = 1)",
         )
         .bind(claim.id().to_string())
         .bind(job.run_id.map(|id| id.to_string()))
@@ -258,15 +276,52 @@ impl Store {
         .bind(&stamp)
         .bind(job.workspace_id.to_string())
         .bind(job.company_id.to_string())
+        .bind(i64::from(job.closing))
         .execute(&mut *tx)
         .await?;
         if made.rows_affected() == 0 {
-            return Err(StoreError::NotFound(
-                "Execution workspace not found".to_owned(),
+            return Err(StoreError::Conflict(
+                "This workspace is closed, or not there any more".to_owned(),
             ));
         }
         tx.commit().await?;
         Ok(Some(claim))
+    }
+
+    /// The open tasks this agent, or one that reports to it, has in the
+    /// working copy of a task, with their projects.
+    pub async fn open_tasks_in_worktree(
+        &self,
+        company_id: Uuid,
+        workspace_id: Uuid,
+        agent_id: Uuid,
+    ) -> StoreResult<Vec<(Uuid, Option<Uuid>)>> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "WITH RECURSIVE team (id) AS ( \
+               SELECT id FROM agents WHERE id = ? AND company_id = ? \
+               UNION SELECT a.id FROM agents a JOIN team t ON a.reports_to = t.id \
+                 WHERE a.company_id = ? AND a.status <> 'terminated') \
+             SELECT i.id, i.project_id FROM issues i JOIN execution_workspaces w ON w.id = ? \
+               AND (i.execution_workspace_id = w.id OR i.id = w.source_issue_id) \
+             WHERE i.company_id = ? AND i.assignee_agent_id IN (SELECT id FROM team) \
+               AND i.hidden_at IS NULL \
+               AND i.status IN ('backlog', 'todo', 'in_progress', 'in_review', 'blocked') \
+             ORDER BY i.updated_at DESC, i.id",
+        )
+        .bind(agent_id.to_string())
+        .bind(company_id.to_string())
+        .bind(company_id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        let uuid = |name: &'static str, id: &str| super::parse_uuid(name, id);
+        rows.iter()
+            .map(|(id, project)| {
+                let project = project.as_deref().map(|id| uuid("project_id", id));
+                Ok((uuid("id", id)?, project.transpose()?))
+            })
+            .collect()
     }
 
     /// What was done in the working copy of a task, the latest first.

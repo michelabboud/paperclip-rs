@@ -9,6 +9,7 @@ use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::task_worktrees::PREPARED;
+use super::workspace_operations::{Of, runs_on};
 use super::{Store, StoreError, StoreResult, fmt_time, now, opt_json, opt_text, text};
 
 const GENERATION: &str = "lifecycleGeneration";
@@ -243,6 +244,11 @@ impl Store {
         if let Some(why) = found.blockers().into_iter().next() {
             return Err(StoreError::Conflict(why));
         }
+        if runs_on(&mut tx, Of::Task, id).await? {
+            return Err(StoreError::Conflict(
+                "A command still runs in this workspace.".to_owned(),
+            ));
+        }
         let mut metadata = metadata_on(&mut tx, id).await?;
         let generation = metadata[GENERATION].as_i64().unwrap_or(0) + 1;
         metadata[GENERATION] = json!(generation);
@@ -348,6 +354,9 @@ impl Store {
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
+        if gone {
+            super::workspace_leases::release_on(&mut tx, id).await?;
+        }
         if gone && found.is_shared() {
             sqlx::query(
                 "UPDATE issues SET execution_workspace_id = NULL, updated_at = ? \

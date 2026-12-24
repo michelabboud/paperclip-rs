@@ -14,6 +14,41 @@ const LIVE: &str = "('provisioning', 'starting', 'running')";
 const COLUMNS: &str = "id, company_id, project_workspace_id, service_name, status, command_id, \
                        reuse_key, port, url, process_identity";
 
+/// Whose services: those of the folder of a project, or of the working copy
+/// of a task.
+#[derive(Debug, Clone, Copy)]
+pub enum ServiceSite {
+    Project(WorkspacePlace, Uuid),
+    Task {
+        company_id: Uuid,
+        workspace_id: Uuid,
+    },
+}
+
+impl ServiceSite {
+    pub fn company_id(self) -> Uuid {
+        match self {
+            Self::Project(place, _) => place.company_id,
+            Self::Task { company_id, .. } => company_id,
+        }
+    }
+
+    /// The workspace.
+    pub fn id(self) -> Uuid {
+        match self {
+            Self::Project(_, id) => id,
+            Self::Task { workspace_id, .. } => workspace_id,
+        }
+    }
+
+    fn condition(self) -> &'static str {
+        match self {
+            Self::Project(..) => "project_workspace_id = ? AND execution_workspace_id IS NULL",
+            Self::Task { .. } => "execution_workspace_id = ?",
+        }
+    }
+}
+
 /// What the server knows of a service.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceService {
@@ -93,24 +128,98 @@ pub(super) async fn any_live_on(conn: &mut AnyConnection, workspace_id: Uuid) ->
 }
 
 impl Store {
-    /// The services of the folder of a project, those it no longer has
-    /// configured among them.
+    /// Where services run and what is set up for them, in the shape of a
+    /// workspace of a project. The working copy of a task takes over the
+    /// services of the workspace it was made from; which of them run is its
+    /// own. `None` when it is closed or not there.
+    pub async fn service_workspace(&self, site: ServiceSite) -> StoreResult<Option<Value>> {
+        let (company_id, workspace_id) = match site {
+            ServiceSite::Project(place, id) => {
+                let id = json!(id);
+                let all = self.project_workspaces(place).await?;
+                return Ok(all.into_iter().find(|row| row["id"] == id));
+            }
+            ServiceSite::Task {
+                company_id,
+                workspace_id,
+            } => (company_id, workspace_id),
+        };
+        let row = sqlx::query(
+            "SELECT w.provider_type, w.provider_ref, w.repo_url, w.base_ref, w.branch_name, \
+               w.project_id, w.project_workspace_id, w.source_issue_id, w.metadata_json, \
+               p.cwd AS project_cwd, p.metadata AS project_metadata, \
+               COALESCE(i.workspace_refs_unconfirmed, 0) AS refs_unconfirmed \
+             FROM execution_workspaces w LEFT JOIN project_workspaces p \
+               ON p.id = w.project_workspace_id AND p.company_id = w.company_id \
+             LEFT JOIN issues i ON i.id = w.source_issue_id AND i.company_id = w.company_id \
+             WHERE w.id = ? AND w.company_id = ? AND w.closed_at IS NULL \
+               AND w.status <> 'archived'",
+        )
+        .bind(workspace_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let metadata = opt_json(&row, "metadata_json")?.unwrap_or_default();
+        let config = &metadata["config"];
+        let of_project = opt_json(&row, "project_metadata")?.unwrap_or_default();
+        let own = Some(&config["workspaceRuntime"]).filter(|own| own.is_object());
+        let runtime = own.unwrap_or(&of_project["runtimeConfig"]["workspaceRuntime"]);
+        let shown = |key: &str| opt_text(&row, key);
+        Ok(Some(json!({
+            "id": workspace_id,
+            "providerType": shown("provider_type")?,
+            "cwd": shown("provider_ref")?,
+            "repoUrl": shown("repo_url")?,
+            "repoRef": shown("base_ref")?,
+            "defaultRef": metadata["lastBranch"].as_str().map(str::to_owned)
+                .or(shown("branch_name")?),
+            "sharedWorkspaceKey": null,
+            "projectId": shown("project_id")?,
+            "projectWorkspaceId": shown("project_workspace_id")?,
+            "projectFolder": shown("project_cwd")?,
+            "repositoryRoot": metadata["repositoryRoot"],
+            "sourceIssueId": shown("source_issue_id")?,
+            "refsUnconfirmed": row.try_get::<i64, _>("refs_unconfirmed")? != 0,
+            "runtimeProvisionCommand": config["runtimeProvisionCommand"],
+            "runtimeConfig": {
+                "workspaceRuntime": runtime,
+                "desiredState": config["desiredState"],
+                "serviceStates": config["serviceStates"],
+            },
+        })))
+    }
+
+    /// The services of a workspace, those it no longer has configured among
+    /// them.
+    pub async fn services_of(&self, site: ServiceSite) -> StoreResult<Vec<WorkspaceService>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM workspace_runtime_services \
+             WHERE company_id = ? AND {} ORDER BY config_index, created_at, id",
+            site.condition()
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(site.company_id().to_string())
+            .bind(site.id().to_string())
+            .fetch_all(self.pool())
+            .await?;
+        rows.iter().map(service_from).collect()
+    }
+
     pub async fn workspace_services(
         &self,
         company_id: Uuid,
         workspace_id: Uuid,
     ) -> StoreResult<Vec<WorkspaceService>> {
-        let sql = format!(
-            "SELECT {COLUMNS} FROM workspace_runtime_services \
-             WHERE company_id = ? AND project_workspace_id = ? \
-               AND execution_workspace_id IS NULL ORDER BY config_index, created_at, id"
-        );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(company_id.to_string())
-            .bind(workspace_id.to_string())
-            .fetch_all(self.pool())
-            .await?;
-        rows.iter().map(service_from).collect()
+        let place = WorkspacePlace {
+            company_id,
+            project_id: Uuid::nil(),
+            may_name_folder: false,
+        };
+        self.services_of(ServiceSite::Project(place, workspace_id))
+            .await
     }
 
     /// All services that were running when somebody last looked.
@@ -127,23 +236,41 @@ impl Store {
     /// File a service as starting. It keeps the id it had before.
     pub async fn start_workspace_service(
         &self,
-        place: WorkspacePlace,
-        workspace_id: Uuid,
+        site: ServiceSite,
         new: &NewWorkspaceService,
     ) -> StoreResult<Uuid> {
         let stamp = fmt_time(now());
-        let id: String = sqlx::query_scalar(
+        let (from, known) = match site {
+            ServiceSite::Project(..) => (
+                "id, NULL, NULL, 'project_workspace', id, ?, 'starting', 'shared', ?, ?, ?, ?, ?, \
+                 'local_process', ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?, ? \
+                 FROM project_workspaces WHERE id = ? AND company_id = ? AND project_id = ?",
+                "(project_workspace_id, command_id) \
+                 WHERE command_id IS NOT NULL AND project_workspace_id IS NOT NULL \
+                   AND execution_workspace_id IS NULL",
+            ),
+            ServiceSite::Task { .. } => (
+                "project_workspace_id, id, source_issue_id, 'execution_workspace', id, ?, \
+                 'starting', 'shared', ?, ?, ?, ?, ?, 'local_process', ?, ?, ?, ?, ?, 'unknown', \
+                 ?, ?, ?, ?, ? \
+                 FROM execution_workspaces WHERE id = ? AND company_id = ? \
+                   AND closed_at IS NULL AND CAST(? AS TEXT) IS NULL",
+                "(execution_workspace_id, command_id) \
+                 WHERE command_id IS NOT NULL AND execution_workspace_id IS NOT NULL",
+            ),
+        };
+        let project = match site {
+            ServiceSite::Project(place, _) => Some(place.project_id.to_string()),
+            ServiceSite::Task { .. } => None,
+        };
+        let sql = format!(
             "INSERT INTO workspace_runtime_services (id, company_id, project_id, \
-             project_workspace_id, scope_type, scope_id, service_name, status, lifecycle, \
-             reuse_key, command, cwd, port, url, provider, owner_agent_id, started_by_run_id, \
-             last_used_at, started_at, stop_policy_json, health_status, config_index, command_id, \
-             process_identity, created_at, updated_at) \
-             SELECT ?, company_id, project_id, id, 'project_workspace', id, ?, 'starting', \
-               'shared', ?, ?, ?, ?, ?, 'local_process', ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?, ? \
-             FROM project_workspaces WHERE id = ? AND project_id = ? AND company_id = ? \
-             ON CONFLICT (project_workspace_id, command_id) \
-               WHERE command_id IS NOT NULL AND project_workspace_id IS NOT NULL \
-                 AND execution_workspace_id IS NULL \
+             project_workspace_id, execution_workspace_id, issue_id, scope_type, scope_id, \
+             service_name, status, lifecycle, reuse_key, command, cwd, port, url, provider, \
+             owner_agent_id, started_by_run_id, last_used_at, started_at, stop_policy_json, \
+             health_status, config_index, command_id, process_identity, created_at, updated_at) \
+             SELECT ?, company_id, project_id, {from} \
+             ON CONFLICT {known} \
              DO UPDATE SET service_name = excluded.service_name, status = excluded.status, \
                reuse_key = excluded.reuse_key, command = excluded.command, cwd = excluded.cwd, \
                port = excluded.port, url = excluded.url, provider = excluded.provider, \
@@ -154,31 +281,32 @@ impl Store {
                stopped_at = NULL, stop_policy_json = excluded.stop_policy_json, \
                health_status = excluded.health_status, config_index = excluded.config_index, \
                updated_at = excluded.updated_at \
-             RETURNING id",
-        )
-        .bind(new_id().to_string())
-        .bind(new.name.clone())
-        .bind(new.reuse_key.clone())
-        .bind(new.command.clone())
-        .bind(new.cwd.clone())
-        .bind(new.port.map(i64::from))
-        .bind(new.url.clone())
-        .bind(new.owner_agent_id.map(|id| id.to_string()))
-        .bind(new.run_id.map(|id| id.to_string()))
-        .bind(&stamp)
-        .bind(&stamp)
-        .bind((!new.stop_policy.is_null()).then(|| new.stop_policy.to_string()))
-        .bind(i64::try_from(new.config_index).unwrap_or(i64::MAX))
-        .bind(new.command_id.clone())
-        .bind(new.identity.to_string())
-        .bind(&stamp)
-        .bind(&stamp)
-        .bind(workspace_id.to_string())
-        .bind(place.project_id.to_string())
-        .bind(place.company_id.to_string())
-        .fetch_optional(self.pool())
-        .await?
-        .ok_or_else(|| StoreError::NotFound("Project workspace not found".to_owned()))?;
+             RETURNING id"
+        );
+        let id: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(new_id().to_string())
+            .bind(new.name.clone())
+            .bind(new.reuse_key.clone())
+            .bind(new.command.clone())
+            .bind(new.cwd.clone())
+            .bind(new.port.map(i64::from))
+            .bind(new.url.clone())
+            .bind(new.owner_agent_id.map(|id| id.to_string()))
+            .bind(new.run_id.map(|id| id.to_string()))
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind((!new.stop_policy.is_null()).then(|| new.stop_policy.to_string()))
+            .bind(i64::try_from(new.config_index).unwrap_or(i64::MAX))
+            .bind(new.command_id.clone())
+            .bind(new.identity.to_string())
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(site.id().to_string())
+            .bind(site.company_id().to_string())
+            .bind(project)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or_else(|| StoreError::NotFound("Workspace not found".to_owned()))?;
         super::parse_uuid("id", &id)
     }
 
@@ -253,9 +381,7 @@ impl Store {
 
     /// The workspaces with a folder of which some services should run, but
     /// none of what was deleted, which is kept as archived.
-    pub async fn workspaces_with_wanted_services(
-        &self,
-    ) -> StoreResult<Vec<(WorkspacePlace, Uuid)>> {
+    pub async fn workspaces_with_wanted_services(&self) -> StoreResult<Vec<ServiceSite>> {
         let rows = sqlx::query(
             "SELECT w.id, w.project_id, w.company_id FROM project_workspaces w \
              JOIN projects p ON p.id = w.project_id AND p.archived_at IS NULL \
@@ -269,16 +395,33 @@ impl Store {
         let id = |row: &sqlx::any::AnyRow, key: &'static str| -> StoreResult<Uuid> {
             super::parse_uuid(key, &text(row, key)?)
         };
-        rows.iter()
-            .map(|row| {
-                let place = WorkspacePlace {
-                    company_id: id(row, "company_id")?,
-                    project_id: id(row, "project_id")?,
-                    may_name_folder: false,
-                };
-                Ok((place, id(row, "id")?))
+        let of_projects = rows.iter().map(|row| {
+            let place = WorkspacePlace {
+                company_id: id(row, "company_id")?,
+                project_id: id(row, "project_id")?,
+                may_name_folder: false,
+            };
+            Ok(ServiceSite::Project(place, id(row, "id")?))
+        });
+        let trees = sqlx::query(
+            "SELECT w.id, w.company_id FROM execution_workspaces w \
+             JOIN projects p ON p.id = w.project_id AND p.archived_at IS NULL \
+             JOIN companies c ON c.id = w.company_id AND c.status <> 'archived' \
+             WHERE w.closed_at IS NULL AND w.status <> 'archived' \
+               AND w.provider_type = 'git_worktree' AND w.provider_ref IS NOT NULL \
+               AND json_valid(w.metadata_json) \
+               AND json_extract(w.metadata_json, '$.config.desiredState') = 'running' \
+             ORDER BY w.created_at, w.id",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        let of_tasks = trees.iter().map(|row| {
+            Ok(ServiceSite::Task {
+                company_id: id(row, "company_id")?,
+                workspace_id: id(row, "id")?,
             })
-            .collect()
+        });
+        of_projects.chain(of_tasks).collect()
     }
 
     /// The service is gone. With an `identity`, only while the row still
@@ -318,10 +461,13 @@ impl Store {
     /// moment. What else is saved of the workspace stays as it is.
     pub async fn want_workspace_services(
         &self,
-        place: WorkspacePlace,
-        workspace_id: Uuid,
+        site: ServiceSite,
         next: impl FnOnce(&Value) -> (&'static str, Map<String, Value>),
     ) -> StoreResult<()> {
+        let (place, workspace_id) = match site {
+            ServiceSite::Project(place, id) => (place, id),
+            ServiceSite::Task { .. } => return self.want_services_of_task(site, next).await,
+        };
         let mut tx = self.begin_write().await?;
         let saved: Option<String> = sqlx::query_scalar(
             "SELECT COALESCE(metadata, '{}') FROM project_workspaces \
@@ -348,5 +494,33 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         Ok(tx.commit().await?)
+    }
+
+    async fn want_services_of_task(
+        &self,
+        site: ServiceSite,
+        next: impl FnOnce(&Value) -> (&'static str, Map<String, Value>),
+    ) -> StoreResult<()> {
+        let missing = || StoreError::NotFound("Execution workspace not found".to_owned());
+        let workspace = self.service_workspace(site).await?.ok_or_else(missing)?;
+        let (desired, states) = next(&workspace["runtimeConfig"]);
+        // Which there were before go, as they are known by their place.
+        let clear = json!({ "config": { "serviceStates": null } });
+        let set = json!({ "config": { "desiredState": desired, "serviceStates": states } });
+        let saved = sqlx::query(
+            "UPDATE execution_workspaces SET metadata_json = json_patch(json_patch( \
+               CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, ?), ?), \
+             updated_at = ? WHERE id = ? AND closed_at IS NULL",
+        )
+        .bind(clear.to_string())
+        .bind(set.to_string())
+        .bind(fmt_time(now()))
+        .bind(site.id().to_string())
+        .execute(self.pool())
+        .await?;
+        if saved.rows_affected() == 0 {
+            return Err(missing());
+        }
+        Ok(())
     }
 }
