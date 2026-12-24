@@ -74,11 +74,23 @@ changes only status and folder.
   move with them; whoever adds that adds it to the restore.
 - E9 A project or parent task that is hidden from the caller is shown to
   them as empty. Sending the empty value back does not take the routine
-  out of it.
+  out of it, and a restore leaves it there too. Naming another place the
+  caller can open does move it, as in TS.
 - E11 A trigger's change refuses fields of another kind of trigger; null
   for `enabled`, `signingMode` or `replayWindowSec` leaves them. TS
   ignores the first and clears the last two.
 - E12 A webhook of a paused or archived routine answers 409, as in TS.
+- E13 A run started by hand works for whoever starts it, and its task is
+  theirs, as in TS; for the routine's person when the starter cannot open
+  the project or parent task. TS does not look at that.
+- E14 Whoever may assign tasks may name any member as the person a routine
+  is for, as in TS, and its scheduled runs then work for that member.
+- E15 An agent acts for a person only in a run that person directed: on a
+  task they made, or woken by their message. As in TS, except that a task
+  only named in the run's context does not count.
+- E16 Smaller differences: a routine in a company without owners has no
+  responsible person; without a public address `webhookUrl` is only the
+  path; a trigger answer does not name its secret or its editors.
 - E10 A routine made without an agent starts paused, as in TS.
 
 ## Evidence

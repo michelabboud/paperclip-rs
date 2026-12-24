@@ -195,11 +195,13 @@ fn require_company_board(actor: &Actor, company_id: Uuid) -> Result<(), ApiError
     actor.require_board()
 }
 
-/// Viewers and read-only keys do not get the values of company secrets.
+/// Read-only keys get no values, and viewers none of the company's: their
+/// own personal ones stay theirs.
 async fn require_value_reader(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
+    secret: &SecretRow,
 ) -> Result<(), ApiError> {
     let read_only = matches!(
         actor,
@@ -209,7 +211,8 @@ async fn require_value_reader(
         }
     );
     let role = crate::routes_access::resolve_actor_role(state, actor, company_id).await?;
-    if read_only || role.as_deref() == Some("viewer") {
+    let viewer = role.as_deref() == Some("viewer") && secret.scope == "company";
+    if read_only || viewer {
         return Err(ApiError::forbidden("Viewer access is read-only"));
     }
     Ok(())
@@ -646,9 +649,7 @@ async fn get_secret(
             }
             // Reading a value takes the same rights as resolving one,
             // which is a write: a GET alone would let a viewer through.
-            if secret.scope == "company" {
-                require_value_reader(&state, &actor, cid).await?;
-            }
+            require_value_reader(&state, &actor, cid, &secret).await?;
             // Phase 16 X2 pin 4b: reveal is a value read already
             // audited as `secret.revealed`; record the matching
             // access event (success, or `provider_error` failure

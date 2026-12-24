@@ -163,7 +163,7 @@ pub(crate) async fn insert_routine_on(
 }
 
 /// Whether the caller may read the project or task a routine is in now.
-async fn sees_on(
+pub(crate) async fn sees_on(
     conn: &mut AnyConnection,
     company_id: Uuid,
     scope: &ReadScope,
@@ -202,7 +202,9 @@ async fn replace_schedule_on(
     if let Some(schedule) = schedule {
         let mut zone = schedule.timezone.clone();
         if let (None, Some(first)) = (&zone, &first) {
-            zone = first.try_get::<Option<String>, _>("timezone")?;
+            // One saved without a zone runs in UTC.
+            let known = first.try_get::<Option<String>, _>("timezone")?;
+            zone = Some(known.unwrap_or_else(|| "UTC".to_owned()));
         }
         if zone.is_none() {
             let saved: Option<Option<String>> = sqlx::query_scalar(
@@ -431,6 +433,40 @@ impl Store {
         }
         tx.commit().await?;
         Ok(changed)
+    }
+
+    /// Whether this person directed a run of this agent: they wrote a
+    /// message that woke it, or its own task is one they made (TS
+    /// `agentRunDirectedByPerson`). A run also works for people nobody
+    /// asked, such as a routine's person or the company's default; it does
+    /// not borrow their rights. Only the task the run is bound to counts,
+    /// not one its context names.
+    pub async fn run_directed_by(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        run_id: Uuid,
+        person: &str,
+    ) -> StoreResult<bool> {
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT r.id FROM heartbeat_runs r \
+             WHERE r.id = ? AND r.company_id = ? AND r.agent_id = ? \
+               AND r.status = 'running' AND ( \
+               EXISTS (SELECT 1 FROM issues i WHERE i.id = r.issue_id \
+                 AND i.company_id = r.company_id AND i.created_by_user_id = ?) \
+               OR EXISTS (SELECT 1 FROM queued_comments q JOIN issue_comments c \
+                 ON c.id = q.comment_id AND c.company_id = q.company_id \
+                 WHERE q.company_id = r.company_id AND q.queue_id = r.wakeup_request_id \
+                   AND c.author_user_id = ?))",
+        )
+        .bind(run_id.to_string())
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(person.to_owned())
+        .bind(person.to_owned())
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(found.is_some())
     }
 
     /// The triggers a routine has now, oldest first.

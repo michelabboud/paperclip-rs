@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Duration;
 
-use paperclip_db::{NewIssue, Store, StoreError};
+use paperclip_db::{IssueCreator, NewIssue, Store, StoreError};
 use paperclip_domain::{IssuePriority, now};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -348,6 +348,9 @@ fn duplicate_delivery_outcome(
 /// Fire one routine: create its issue, record the run, enqueue the
 /// assignee's wakeup. Returns `(issue_id, routine_run_id)`.
 ///
+/// `runner` is the person who started it by hand. The run then works for
+/// them, and its task is theirs, whoever the routine is for.
+///
 /// With no assignee agent, a `failed` run row is recorded (no issue,
 /// no wakeup) and [`RoutineError::NoAssignee`] is returned. If the
 /// wakeup enqueue fails after the issue and run exist, the error
@@ -366,6 +369,7 @@ pub async fn fire_routine(
     trigger_id: Option<Uuid>,
     source: &str,
     delivery: Option<&WebhookDelivery>,
+    runner: Option<&str>,
 ) -> Result<(Uuid, Uuid), RoutineError> {
     let routine_id = routine_uuid(routine, "id")?;
     let company_id = routine_uuid(routine, "companyId")?;
@@ -423,9 +427,11 @@ pub async fn fire_routine(
     };
 
     let issue = store
-        .create_issue(
+        .create_issue_stamped(
             company_id,
-            NewIssue {
+            Uuid::now_v7(),
+            None,
+            &NewIssue {
                 project_id: routine_opt_uuid(routine, "projectId"),
                 goal_id: routine_opt_uuid(routine, "goalId"),
                 parent_id: routine_opt_uuid(routine, "parentIssueId"),
@@ -440,11 +446,15 @@ pub async fn fire_routine(
                 assignee_user_id: None,
                 blocked_by_issue_ids: vec![],
             },
+            &IssueCreator {
+                user_id: runner.map(str::to_owned),
+                ..IssueCreator::default()
+            },
         )
         .await?;
 
     let run_id = match store
-        .insert_routine_run(
+        .insert_routine_run_for(
             company_id,
             routine_id,
             trigger_id,
@@ -453,6 +463,7 @@ pub async fn fire_routine(
             "issue_created",
             idempotency_key,
             routine_revision_id,
+            runner,
         )
         .await
     {
@@ -653,7 +664,7 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
         let Some(routine) = routine else {
             continue;
         };
-        match fire_routine(store, &routine, Some(trigger_id), "schedule", None).await {
+        match fire_routine(store, &routine, Some(trigger_id), "schedule", None, None).await {
             Ok(_) => {
                 fired += 1;
                 if let Err(e) = store.set_trigger_result(trigger_id, "ok").await {
@@ -910,7 +921,7 @@ mod tests {
             .await
             .unwrap();
 
-        let err = fire_routine(&store, &routine, None, "manual", None).await;
+        let err = fire_routine(&store, &routine, None, "manual", None, None).await;
         assert!(matches!(err, Err(RoutineError::NoAssignee(id)) if id == routine_id(&routine)));
 
         let runs = store.list_routine_runs(routine_id(&routine)).await.unwrap();

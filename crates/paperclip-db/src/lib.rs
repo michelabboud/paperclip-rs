@@ -15534,10 +15534,10 @@ impl Store {
             ..Default::default()
         };
         let by = IssueCreator::default();
-        let (id, _) = self
+        let (trigger, _) = self
             .add_routine_trigger(company_id, routine_id, &new, &by)
             .await?;
-        Ok(id)
+        Ok(trigger.id)
     }
 
     /// Enabled schedule triggers whose next fire time has arrived.
@@ -15578,7 +15578,8 @@ impl Store {
 
     /// Claim a due trigger and set its next time: only when its
     /// current `next_run_at` still equals `expected_next_run_at_text`
-    /// (another worker has not already claimed this slot). Returns
+    /// (another worker has not already claimed this slot) and nobody has
+    /// turned it off since. Returns
     /// whether the update landed.
     pub async fn mark_trigger_fired_cas(
         &self,
@@ -15588,7 +15589,8 @@ impl Store {
         result: &str,
     ) -> StoreResult<bool> {
         let result_row = sqlx::query(
-            "UPDATE routine_triggers SET last_fired_at = ?, next_run_at = ?, last_result = ?, updated_at = ? WHERE id = ? AND next_run_at = ?",
+            "UPDATE routine_triggers SET last_fired_at = ?, next_run_at = ?, last_result = ?, updated_at = ? \
+             WHERE id = ? AND next_run_at = ? AND enabled = 1 AND archived = 0",
         )
         .bind(fmt_time(now()))
         .bind(next_run_at.map(fmt_time))
@@ -15727,6 +15729,34 @@ impl Store {
         idempotency_key: Option<&str>,
         routine_revision_id: Option<Uuid>,
     ) -> StoreResult<Uuid> {
+        self.insert_routine_run_for(
+            company_id,
+            routine_id,
+            trigger_id,
+            source,
+            linked_issue_id,
+            status,
+            idempotency_key,
+            routine_revision_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Store::insert_routine_run`] started by hand: it works for whoever
+    /// started it, not for the routine's person.
+    pub async fn insert_routine_run_for(
+        &self,
+        company_id: Uuid,
+        routine_id: Uuid,
+        trigger_id: Option<Uuid>,
+        source: &str,
+        linked_issue_id: Option<Uuid>,
+        status: &str,
+        idempotency_key: Option<&str>,
+        routine_revision_id: Option<Uuid>,
+        runner: Option<&str>,
+    ) -> StoreResult<Uuid> {
         let routine_responsible: Option<String> = sqlx::query_scalar(
             "SELECT responsible_user_id FROM routines \
              WHERE id = ? AND company_id = ?",
@@ -15752,6 +15782,7 @@ impl Store {
             }
             None => routine_responsible,
         };
+        let responsible = runner.map(str::to_owned).or(responsible);
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(

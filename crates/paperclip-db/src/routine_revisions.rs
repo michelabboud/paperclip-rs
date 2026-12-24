@@ -12,6 +12,7 @@ use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, project_read_condition, readable_issue_ids_on};
+use super::routine_changes::sees_on;
 use super::{
     IssueCreator, Store, StoreError, StoreResult, fmt_time, identity_stampable, new_id, now,
     parse_uuid,
@@ -207,8 +208,8 @@ async fn trigger_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<Option<Ro
     let row = sqlx::query(
         "SELECT id, company_id, routine_id, kind, label, enabled, archived, cron_expression, \
          timezone, next_run_at, last_fired_at, public_id, signing_mode, last_result, \
-         replay_window_sec, last_rotated_at, created_at, updated_at \
-         FROM routine_triggers WHERE id = ?",
+         replay_window_sec, last_rotated_at, setup_pending, last_webhook_delivery, \
+         created_at, updated_at FROM routine_triggers WHERE id = ?",
     )
     .bind(id.to_string())
     .fetch_optional(&mut *conn)
@@ -244,6 +245,8 @@ async fn trigger_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<Option<Ro
             "lastResult": text("last_result")?,
             "replayWindowSec": row.try_get::<Option<i64>, _>("replay_window_sec")?,
             "lastRotatedAt": text("last_rotated_at")?,
+            "setupPending": row.try_get::<i64, _>("setup_pending")? != 0,
+            "lastWebhookDelivery": stored_json(&row, "last_webhook_delivery")?,
             "createdAt": text("created_at")?,
             "updatedAt": text("updated_at")?,
         }),
@@ -514,14 +517,14 @@ impl Store {
         Ok(Some(revision))
     }
 
-    /// Add a trigger to a routine. Returns its ID and the revision.
+    /// Add a trigger to a routine. Returns it and the revision.
     pub async fn add_routine_trigger(
         &self,
         company_id: Uuid,
         routine_id: Uuid,
         new: &NewRoutineTrigger<'_>,
         by: &IssueCreator,
-    ) -> StoreResult<(Uuid, Value)> {
+    ) -> StoreResult<(RoutineTrigger, Value)> {
         let id = new_id();
         let stamp = fmt_time(now());
         let person = by.user_id.clone().filter(|id| identity_stampable(id));
@@ -583,8 +586,11 @@ impl Store {
         })?;
         let summary = format!("Created {} trigger", new.kind);
         let revision = append_on(&mut tx, routine_id, by, &summary).await?;
+        let trigger = trigger_on(&mut tx, id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("routine trigger {id}")))?;
         tx.commit().await?;
-        Ok((id, revision))
+        Ok((trigger, revision))
     }
 
     pub async fn get_routine_trigger(&self, id: Uuid) -> StoreResult<Option<RoutineTrigger>> {
@@ -733,8 +739,19 @@ impl Store {
                 .bind(routine_id.to_string())
                 .fetch_one(&mut *tx)
                 .await?;
-        let routine = &revision["snapshot"]["routine"];
-        check_places_on(&mut tx, company, restore.scope, routine).await?;
+        let mut routine = revision["snapshot"]["routine"].clone();
+        // Where it is now stays when the caller cannot see it: they were
+        // shown nothing there, and its work must not come out unnoticed.
+        let now_in = snapshot_on(&mut tx, routine_id).await?["routine"].take();
+        let mut places = routine.clone();
+        for field in ["projectId", "parentIssueId"] {
+            let place = &now_in[field];
+            if !place.is_null() && !sees_on(&mut tx, company, restore.scope, field, place).await? {
+                routine[field] = place.clone();
+                places[field] = Value::Null;
+            }
+        }
+        check_places_on(&mut tx, company, restore.scope, &places).await?;
         let text = |field: &str| routine[field].as_str().map(str::to_owned);
         sqlx::query(
             "UPDATE routines SET project_id = ?, goal_id = ?, parent_issue_id = ?, title = ?, \
@@ -801,5 +818,55 @@ impl Store {
             previous_description: previous.unwrap_or_default(),
             new_webhooks,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paperclip_domain::IssuePriority;
+
+    #[test]
+    fn a_firing_leaves_a_schedule_changed_meanwhile() {
+        sqlx::test_block_on(async {
+            let store = Store::connect_memory().await.unwrap();
+            let company = store.create_company("Acme", "SCH").await.unwrap().id;
+            let routine = store
+                .create_routine(company, "Daily", None, None, None, IssuePriority::Low)
+                .await
+                .unwrap();
+            let routine = parse_uuid("id", routine["id"].as_str().unwrap()).unwrap();
+            let due = now();
+            let later = due + time::Duration::days(7);
+            let id = store
+                .create_routine_trigger(company, routine, "schedule", None, None, Some(due), None)
+                .await
+                .unwrap();
+            let next = async || -> Option<String> {
+                sqlx::query_scalar("SELECT next_run_at FROM routine_triggers WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap()
+            };
+            let by = IssueCreator::default();
+            let change = RoutineTriggerUpdate {
+                next_run_at: Some(later),
+                ..Default::default()
+            };
+            store
+                .update_routine_trigger(id, &change, &by)
+                .await
+                .unwrap();
+            store.set_trigger_result(id, "ok").await.unwrap();
+            assert_eq!(next().await, Some(fmt_time(later)));
+            // Turned off after it was found due: it is not claimed.
+            store.turn_off_routine_trigger(id, &by).await.unwrap();
+            let claimed = store
+                .mark_trigger_fired_cas(id, &fmt_time(later), None, "firing")
+                .await
+                .unwrap();
+            assert!(!claimed);
+        });
     }
 }

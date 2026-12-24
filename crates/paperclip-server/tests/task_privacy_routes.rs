@@ -1370,6 +1370,10 @@ async fn a_restore_puts_work_only_where_its_caller_can_look() {
         let (status, body) = w.send("POST", path, key, Some(json!({}))).await;
         assert_eq!(status, StatusCode::OK, "{key} {body}");
     }
+    // The last one could not see the project it was in, so it is still there.
+    let (_, now) = w.send("GET", &one, ADMIN, None).await;
+    assert_eq!(now["projectId"], json!(vault), "{now}");
+    assert_eq!(now["assigneeAgentId"], json!(agent));
     // The agent has the routine now, and may not hand it on.
     let (status, body) = w.send("POST", task, AGENT, Some(json!({}))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -1509,20 +1513,86 @@ async fn a_routine_is_changed_by_those_who_may() {
     assert_eq!(status, StatusCode::OK);
     assert!(times().await.iter().all(|(_, on)| on == false));
 
-    // Whoever it is for has an agent that may do for them what they may.
-    let (status, body) = patch(STRANGER, json!({ "responsibleUserId": owner })).await;
+    // Handed to another agent, and for the owner. The first agent carries
+    // the owner's name, which is not enough to manage it.
+    let on = json!({ "responsibleUserId": owner, "assigneeAgentId": second });
+    let (status, body) = patch(STRANGER, on).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = patch(AGENT, json!({ "assigneeAgentId": second })).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, _) = patch(AGENT, json!({ "description": "For them" })).await;
-    assert_eq!(status, StatusCode::OK);
-    refused(vec![(LABELLED, json!({ "title": "Mine" }), forbidden)]).await;
+    refused(vec![
+        (AGENT, json!({ "title": "Mine" }), forbidden),
+        (LABELLED, json!({ "title": "Mine" }), forbidden),
+    ])
+    .await;
+    // Nor is a run that works for them on a task they did not make. One on
+    // their own task, or that their message woke, may do what they may.
+    let theirs = w.task("Ask", None).await;
+    let others = w.task("Other", None).await;
+    w.exec(
+        "UPDATE issues SET created_by_user_id = NULL WHERE id = ?",
+        &[&others.to_string()],
+    )
+    .await;
+    let mut runs = Vec::new();
+    for task in [theirs, others] {
+        let run = w.run_on(task).await;
+        w.exec(
+            "UPDATE heartbeat_runs SET responsible_user_id = ? WHERE id = ?",
+            &[&owner, &run.to_string()],
+        )
+        .await;
+        runs.push((run, w.run_token(run).await));
+    }
+    let by_run = async |index: usize, body: Value| {
+        let (_, (router, token)) = &runs[index];
+        let request = Request::builder()
+            .method("PATCH")
+            .uri(&one)
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        router.clone().oneshot(request).await.unwrap().status()
+    };
+    let words = json!({ "description": "For them" });
+    assert_eq!(by_run(1, words.clone()).await, forbidden);
+    assert_eq!(by_run(0, words.clone()).await, StatusCode::OK);
+    let back = json!({ "assigneeAgentId": second, "priority": "low" });
+    assert_eq!(by_run(0, back).await, StatusCode::OK);
+    let (run, comment, wake) = (runs[1].0, Uuid::now_v7(), Uuid::now_v7());
+    for sql in [
+        "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, status, \
+         requested_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'test', 'claimed', ?6, ?6, ?6)",
+        "INSERT INTO issue_comments (id, company_id, issue_id, author_user_id, body, \
+         created_at, updated_at) VALUES (?4, ?2, ?5, ?7, 'Please', ?6, ?6)",
+        "INSERT INTO queued_comments (company_id, issue_id, queue_id, comment_id, position, \
+         created_at) VALUES (?2, ?5, ?1, ?4, 0, ?6)",
+        "UPDATE heartbeat_runs SET wakeup_request_id = ?1 WHERE id = ?8",
+    ] {
+        let values = [
+            wake.to_string(),
+            w.company.to_string(),
+            w.agent.to_string(),
+            comment.to_string(),
+            others.to_string(),
+            STAMP.to_owned(),
+            owner.clone(),
+            run.to_string(),
+        ];
+        let used = (1..=8).rev().find(|n| sql.contains(&format!("?{n}")));
+        let mut query = sqlx::query(sql);
+        for value in values.into_iter().take(used.unwrap()) {
+            query = query.bind(value);
+        }
+        query.execute(w.store.pool()).await.unwrap();
+    }
+    assert_eq!(by_run(1, words.clone()).await, StatusCode::OK);
     w.exec(
         "UPDATE company_memberships SET status = 'suspended' WHERE principal_id = ?",
         &[&owner],
     )
     .await;
-    refused(vec![(AGENT, json!({ "title": "Mine" }), forbidden)]).await;
+    assert_ne!(by_run(0, json!({ "title": "Mine" })).await, StatusCode::OK);
     w.exec(
         "UPDATE company_memberships SET status = 'active' WHERE principal_id = ?",
         &[&owner],
@@ -1551,10 +1621,10 @@ async fn a_routine_is_changed_by_those_who_may() {
     assert_eq!(body["parentIssueId"], json!(secret));
 
     // Its task carries what it says, where it says.
-    let run = format!("{one}/run");
-    let (status, _) = w.send("POST", &run, PLAIN, None).await;
+    let run_path = format!("{one}/run");
+    let (status, _) = w.send("POST", &run_path, PLAIN, None).await;
     assert_eq!(status, forbidden);
-    let (status, body) = w.send("POST", &run, ADMIN, None).await;
+    let (status, body) = w.send("POST", &run_path, ADMIN, None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let made: (Option<String>, Option<String>) =
         sqlx::query_as("SELECT parent_id, description FROM issues WHERE id = ?")
@@ -1566,6 +1636,39 @@ async fn a_routine_is_changed_by_those_who_may() {
         made,
         (Some(secret.to_string()), Some("For them".to_owned()))
     );
+    // It works for whoever started it, unless they cannot look there.
+    let person = async |email: String| -> String {
+        sqlx::query_scalar("SELECT id FROM \"user\" WHERE email = ?")
+            .bind(email)
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    let latest = async || -> (Option<String>, Option<String>) {
+        sqlx::query_as(
+            "SELECT r.responsible_user_id, i.created_by_user_id FROM routine_runs r \
+             JOIN issues i ON i.id = r.linked_issue_id ORDER BY r.created_at DESC, r.id DESC LIMIT 1",
+        )
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap()
+    };
+    let admin = person("admin@example.test".to_owned()).await;
+    let stranger = person(format!("{STRANGER}@example.test")).await;
+    assert_eq!(latest().await, (Some(admin.clone()), Some(admin)));
+    let (status, body) = w.send("POST", &run_path, STRANGER, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(body["issueId"].is_null(), "{body}");
+    assert_eq!(latest().await, (Some(owner.clone()), None));
+    let open = json!({ "projectId": null, "parentIssueId": null });
+    let (status, _) = patch(ADMIN, open).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = w.send("POST", &run_path, STRANGER, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(latest().await, (Some(stranger.clone()), Some(stranger)));
+    patch(STRANGER, json!({ "status": "archived" })).await;
+    let (status, _) = w.send("POST", &run_path, STRANGER, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
     let filed: Vec<(String, i64)> = sqlx::query_as(
         "SELECT action, COUNT(*) FROM activity_log WHERE action IN ('routine.created', \
          'routine.updated', 'routine.trigger_created', 'routine.run_triggered') \
@@ -1575,7 +1678,7 @@ async fn a_routine_is_changed_by_those_who_may() {
     .await
     .unwrap();
     assert_eq!(filed[0], ("routine.created".to_owned(), 1));
-    assert_eq!(filed[1], ("routine.run_triggered".to_owned(), 1));
+    assert_eq!(filed[1], ("routine.run_triggered".to_owned(), 3));
     assert_eq!(filed[2], ("routine.trigger_created".to_owned(), 1));
     assert_eq!(filed[3].0, "routine.updated");
 }
@@ -2892,4 +2995,15 @@ async fn a_viewer_does_not_get_the_value_of_a_secret() {
     let (status, body) = w.send("GET", &reveal, STRANGER, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["value"], "not-for-viewers");
+    // Nor does a key that may only read, whoever it belongs to.
+    let (reader, hash) = ("read-only-key", hash_agent_key("read-only-key"));
+    let scopes = Some("[\"read\"]");
+    w.store
+        .create_board_key(w.owner, Some(w.company), reader, &hash, scopes, None, None)
+        .await
+        .unwrap();
+    let (status, _) = w.send("GET", &one, reader, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = w.send("GET", &reveal, reader, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

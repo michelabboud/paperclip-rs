@@ -178,15 +178,18 @@ fn routine_assignee(routine: &Value) -> Option<Uuid> {
         .and_then(|text| Uuid::parse_str(text).ok())
 }
 
-/// The person an agent acts for on this routine: whoever directs it, when
-/// the routine is theirs (TS `agentActsForRoutinePerson`).
+/// The person an agent acts for on this routine: whoever directed its run,
+/// when the routine is theirs (TS `agentActsForRoutinePerson`). A run that
+/// only works for them, without their asking, gets none of their rights.
 async fn acts_for(
     state: &AppState,
     actor: &Actor,
     routine: &Value,
 ) -> Result<Option<String>, ApiError> {
     let Actor::Agent {
+        agent_id,
         responsible_user_id,
+        run_id: Some(run_id),
         ..
     } = actor
     else {
@@ -202,9 +205,14 @@ async fn acts_for(
         .store
         .find_membership(company_id, "user", &person)
         .await?;
-    Ok(member
-        .filter(|row| row["status"] == "active")
-        .map(|_| person))
+    if member.is_none_or(|row| row["status"] != "active") {
+        return Ok(None);
+    }
+    let directed = state
+        .store
+        .run_directed_by(company_id, *agent_id, *run_id, &person)
+        .await?;
+    Ok(directed.then_some(person))
 }
 
 /// People, the agent that runs the routine, and an agent acting for the
@@ -602,6 +610,30 @@ async fn patch_routine(
     shown_one(&state, &actor, updated).await
 }
 
+/// The person a run started by hand works for: whoever starts it. Its task
+/// is theirs to read, so someone who cannot open the project or parent task
+/// starts it as the schedule does, for the routine's person.
+async fn routine_runner(
+    state: &AppState,
+    actor: &Actor,
+    routine: &Value,
+) -> Result<Option<String>, ApiError> {
+    let Some(person) = issue_creator(actor).user_id else {
+        return Ok(None);
+    };
+    let mut seen = [routine.clone()];
+    crate::services::authorization::blank_hidden_references(
+        &state.store,
+        actor,
+        routine_company(routine)?,
+        &mut seen,
+        &["parentIssueId"],
+        &["projectId"],
+    )
+    .await?;
+    Ok((seen[0] == *routine).then_some(person))
+}
+
 async fn run_routine(
     State(state): State<AppState>,
     actor: Actor,
@@ -612,7 +644,15 @@ async fn run_routine(
     require_manager(&state, &actor, &routine).await?;
     // Starting it starts its agent's work, as assigning a task does.
     require_assigner(&state, &actor, &routine).await?;
-    let (issue_id, run_id) = fire_routine(&state.store, &routine, None, "manual", None)
+    if routine["status"] == "archived" {
+        return Err(ApiError::conflict("Routine is archived"));
+    }
+    if let Some(agent) = routine_assignee(&routine) {
+        check_assignee(&state, routine_company(&routine)?, agent).await?;
+    }
+    let runner = routine_runner(&state, &actor, &routine).await?;
+    let runner = runner.as_deref();
+    let (issue_id, run_id) = fire_routine(&state.store, &routine, None, "manual", None, runner)
         .await
         .map_err(map_routine_error)?;
     crate::routes_privacy::log_change(
@@ -711,24 +751,23 @@ async fn create_trigger(
                 label,
                 disabled,
                 cron_expression: Some(expression),
-                timezone: body.timezone.as_deref(),
+                timezone: Some(body.timezone.as_deref().map_or("UTC", str::trim)),
                 next_run_at: Some(next_run_at),
                 ..Default::default()
             };
-            let (trigger_id, revision) = state
+            let (trigger, revision) = state
                 .store
                 .add_routine_trigger(company_id, id, &new, &issue_creator(&actor))
                 .await?;
-            log_new_trigger(&state, &actor, trigger_id).await?;
+            log_trigger(&state, &actor, &trigger, "routine.trigger_created").await?;
             log_revision(&state, &actor, &routine, Some(&revision)).await?;
-            let trigger = state.store.get_routine_trigger(trigger_id).await?;
             Ok((
                 StatusCode::CREATED,
                 Json(json!({
-                    "trigger": trigger.map(|trigger| trigger.shown),
+                    "trigger": trigger.shown,
                     "secretMaterial": null,
                     "revision": shown_revision(&state, &actor, company_id, revision).await?,
-                    "id": trigger_id.to_string(),
+                    "id": trigger.id.to_string(),
                     "kind": "schedule",
                     "nextRunAt": next_run_at
                         .format(&time::format_description::well_known::Rfc3339)
@@ -779,21 +818,20 @@ async fn create_trigger(
                 signing_mode: Some(signing_mode),
                 ..Default::default()
             };
-            let (trigger_id, revision) = state
+            let (trigger, revision) = state
                 .store
                 .add_routine_trigger(company_id, id, &new, &issue_creator(&actor))
                 .await?;
-            warn_unlogged(log_new_trigger(&state, &actor, trigger_id).await);
+            warn_unlogged(log_trigger(&state, &actor, &trigger, "routine.trigger_created").await);
             warn_unlogged(log_revision(&state, &actor, &routine, Some(&revision)).await);
-            let trigger = state.store.get_routine_trigger(trigger_id).await?;
             let mut response = json!({
-                "trigger": trigger.map(|trigger| trigger.shown),
+                "trigger": trigger.shown,
                 "secretMaterial": own.map(|value| json!({
                     "webhookUrl": webhook_url(&state, &public_id),
                     "webhookSecret": value,
                 })),
-                "revision": shown_revision(&state, &actor, company_id, revision).await?,
-                "id": trigger_id.to_string(),
+                "revision": or_null(shown_revision(&state, &actor, company_id, revision).await),
+                "id": trigger.id.to_string(),
                 "kind": "webhook",
                 "publicId": public_id,
                 "signingMode": signing_mode,
@@ -907,6 +945,15 @@ fn warn_unlogged(logged: Result<(), ApiError>) {
     if let Err(err) = logged {
         tracing::error!(error = ?err, "routine activity could not be filed");
     }
+}
+
+/// The rest of an answer that shows a new secret: left out when it cannot
+/// be read, for the same reason.
+fn or_null(part: Result<Value, ApiError>) -> Value {
+    part.unwrap_or_else(|err| {
+        tracing::error!(error = ?err, "part of a routine answer could not be read");
+        Value::Null
+    })
 }
 
 /// A revision as this caller may see it: it names the project and task
@@ -1110,7 +1157,7 @@ async fn rotate_trigger_secret(
         .ok_or_else(|| ApiError::not_found("Routine trigger not found"))?;
     warn_unlogged(log_trigger(&state, &actor, &trigger, "routine.trigger_secret_rotated").await);
     warn_unlogged(log_revision(&state, &actor, &routine, Some(&revision)).await);
-    let revision = shown_revision(&state, &actor, trigger.company_id, revision).await?;
+    let revision = or_null(shown_revision(&state, &actor, trigger.company_id, revision).await);
     Ok(Json(json!({
         "trigger": updated.shown,
         "secretMaterial": {
@@ -1146,14 +1193,6 @@ async fn log_trigger(
     };
     let company_id = trigger.company_id;
     crate::routes_privacy::log_change(state, actor, company_id, action, entity, &details).await
-}
-
-async fn log_new_trigger(state: &AppState, actor: &Actor, id: Uuid) -> Result<(), ApiError> {
-    match state.store.get_routine_trigger(id).await? {
-        Some(trigger) => log_trigger(state, actor, &trigger, "routine.trigger_created").await,
-        // Deleted again already.
-        None => Ok(()),
-    }
 }
 
 async fn log_routine(
@@ -1351,8 +1390,14 @@ async fn restore_revision(
             })
         })
         .collect();
-    let Json(routine) = shown_one(&state, &actor, state.store.get_routine(id).await?).await?;
-    let revision = shown_revision(&state, &actor, company_id, revision).await?;
+    let routine = match state.store.get_routine(id).await {
+        Ok(routine) => shown_one(&state, &actor, routine)
+            .await
+            .map(|Json(row)| row),
+        Err(err) => Err(err.into()),
+    };
+    let routine = or_null(routine);
+    let revision = or_null(shown_revision(&state, &actor, company_id, revision).await);
     Ok(Json(json!({
         "routine": routine,
         "revision": revision,
@@ -1806,9 +1851,8 @@ async fn fire_webhook_trigger(
             };
             let Some(secret) = state
                 .store
-                .get_secret(secret_id)
+                .get_active_company_secret(company_id, secret_id)
                 .await?
-                .filter(|row| row.company_id == company_id)
             else {
                 return Err(reject_webhook(&state, trigger_id).await);
             };
@@ -1941,6 +1985,7 @@ async fn fire_webhook_trigger(
         Some(trigger_id),
         "webhook",
         delivery.as_ref(),
+        None,
     )
     .await
     {
@@ -2215,7 +2260,7 @@ mod tests {
         let one = format!("/api/routine-triggers/{}", field(&own, "id"));
         let (status, turned) = call("POST", format!("{one}/rotate-secret"), json!({})).await;
         assert_eq!(status, StatusCode::OK, "{turned}");
-        let second = field(&turned["secretMaterial"], "webhookSecret");
+        let mut second = field(&turned["secretMaterial"], "webhookSecret");
         assert_eq!(turned["secretMaterial"]["webhookUrl"], json!(url));
         assert!(turned["trigger"]["lastRotatedAt"].is_string(), "{turned}");
         assert_eq!(
@@ -2225,6 +2270,29 @@ mod tests {
         assert_eq!(fire(&public, &first).await, StatusCode::UNAUTHORIZED);
         assert_eq!(fire(&public, &second).await, StatusCode::ACCEPTED);
         assert_eq!(secrets().await, 1);
+
+        // A feed that cannot be written does not keep a new secret back.
+        for sql in [
+            "ALTER TABLE activity_log RENAME TO activity_log_away",
+            "ALTER TABLE activity_log_away RENAME TO activity_log",
+        ] {
+            let away = sql.ends_with("away");
+            if away {
+                sqlx::query(sql)
+                    .execute(fx.store.pool())
+                    .await
+                    .expect("away");
+                let (status, body) = call("POST", format!("{one}/rotate-secret"), json!({})).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                second = field(&body["secretMaterial"], "webhookSecret");
+            } else {
+                sqlx::query(sql)
+                    .execute(fx.store.pool())
+                    .await
+                    .expect("back");
+            }
+        }
+        assert_eq!(fire(&public, &second).await, StatusCode::ACCEPTED);
 
         // Changes to it.
         let (status, body) = call(
