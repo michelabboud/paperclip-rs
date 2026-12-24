@@ -4256,243 +4256,6 @@ async fn making_and_changing_agents_takes_the_right_to() {
     assert_eq!(role().await.as_deref(), Some("viewer"));
 }
 
-/// Secrets and vaults by their own address: the company is that of the row.
-#[tokio::test]
-async fn secrets_are_reached_without_naming_their_company() {
-    let w = World::with_secrets().await;
-    // Someone of another company.
-    const FAR: &str = "privacy-far-key";
-    let other = w.store.create_company("Other", "OTH").await.unwrap().id;
-    let far = w.store.create_user(FAR, "far@example.test", None).await;
-    let far = far.unwrap().id;
-    let named = far.to_string();
-    let joined = w
-        .store
-        .ensure_membership(other, "user", &named, Some("owner"));
-    joined.await.unwrap();
-    let hash = hash_agent_key(FAR);
-    let key = w
-        .store
-        .create_board_key(far, None, FAR, &hash, None, None, None);
-    key.await.unwrap();
-
-    let base = format!("/api/companies/{}", w.company);
-    let body = json!({ "name": "PLACE", "value": "one" });
-    let (status, made) = w
-        .send("POST", &format!("{base}/secrets"), ADMIN, Some(body))
-        .await;
-    assert!(status.is_success(), "{made}");
-    let secret = format!("/api/secrets/{}", made["id"].as_str().unwrap());
-    let body = json!({ "provider": "local_encrypted", "displayName": "Vault", "config": {} });
-    let vaults = format!("{base}/secret-provider-configs");
-    let (status, made) = w.send("POST", &vaults, ADMIN, Some(body)).await;
-    assert!(status.is_success(), "{made}");
-    let vault = format!(
-        "/api/secret-provider-configs/{}",
-        made["id"].as_str().unwrap()
-    );
-    let calls = |secret: &str, vault: &str| {
-        [
-            ("GET", vault.to_owned(), None),
-            (
-                "PATCH",
-                vault.to_owned(),
-                Some(json!({ "displayName": "New" })),
-            ),
-            ("POST", format!("{vault}/default"), None),
-            ("POST", format!("{vault}/health"), None),
-            ("GET", format!("{secret}/usage"), None),
-            (
-                "PATCH",
-                secret.to_owned(),
-                Some(json!({ "description": "Where" })),
-            ),
-            (
-                "POST",
-                format!("{secret}/rotate"),
-                Some(json!({ "value": "two", "providerConfigId": null })),
-            ),
-            ("DELETE", secret.to_owned(), None),
-            ("DELETE", vault.to_owned(), None),
-        ]
-    };
-    // To others a row is missing, exactly like one that never was.
-    let never = Uuid::now_v7();
-    let none = calls(
-        &format!("/api/secrets/{never}"),
-        &format!("/api/secret-provider-configs/{never}"),
-    );
-    for ((method, path, body), (_, missing, _)) in calls(&secret, &vault).into_iter().zip(none) {
-        let told = w.send(method, &path, FAR, body.clone()).await;
-        assert_eq!(told.0, StatusCode::NOT_FOUND, "{method} {path} {}", told.1);
-        let absent = w.send(method, &missing, ADMIN, body.clone()).await;
-        assert_eq!(told, absent, "{method} {path}");
-        let (status, _) = w.send(method, &path, AGENT, body.clone()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
-        if method != "GET" {
-            let (status, _) = w.send(method, &path, VIEWER, body).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
-        }
-    }
-    for (method, path, body) in calls("/api/secrets/no", "/api/secret-provider-configs/no") {
-        let (status, _) = w.send(method, &path, ADMIN, body).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
-    }
-    // A personal one is not known here, not even to its owner.
-    let own = json!({ "name": "MINE", "value": "own", "scope": "user" });
-    let (status, own) = w
-        .send("POST", &format!("{base}/secrets"), STRANGER, Some(own))
-        .await;
-    assert!(status.is_success(), "{own}");
-    let row = async || -> (String, String, i64) {
-        sqlx::query_as("SELECT ciphertext, updated_at, version FROM company_secrets WHERE id = ?")
-            .bind(own["id"].as_str().unwrap().to_owned())
-            .fetch_one(w.store.pool())
-            .await
-            .unwrap()
-    };
-    let before = row().await;
-    let mine = format!("/api/secrets/{}", own["id"].as_str().unwrap());
-    for (method, path, body) in calls(&mine, "/none") {
-        if path.starts_with(&mine) {
-            let (status, _) = w.send(method, &path, STRANGER, body).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
-        }
-    }
-    assert_eq!(row().await, before);
-    // Where it is used, by name for those who may know it.
-    let hidden = w.private_project().await;
-    for (kind, id) in [
-        ("agent", w.agent.to_string()),
-        ("project", hidden.to_string()),
-        ("plugin", "tool".to_owned()),
-    ] {
-        w.exec(
-            "INSERT INTO company_secret_bindings (id, company_id, secret_id, target_type, \
-             target_id, config_path, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, 'env.PLACE', ?6, ?6)",
-            &[
-                &Uuid::now_v7().to_string(),
-                &w.company.to_string(),
-                secret.rsplit('/').next().unwrap(),
-                kind,
-                &id,
-                STAMP,
-            ],
-        )
-        .await;
-    }
-    for (key, project) in [(ADMIN, "Vault".to_owned()), (STRANGER, hidden.to_string())] {
-        let (status, body) = w.send("GET", &format!("{secret}/usage"), key, None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let label = |kind: &str| {
-            let mut all = body["bindings"].as_array().unwrap().iter();
-            let found = all.find(|row| row["targetType"] == kind).unwrap();
-            found["target"]["label"].as_str().unwrap().to_owned()
-        };
-        assert_eq!(label("agent"), "Worker");
-        assert_eq!(label("project"), project);
-        assert_eq!(label("plugin"), "tool");
-    }
-    // The vault goes with the new value, and has to be one of the company.
-    let rotate = format!("{secret}/rotate");
-    let body = json!({ "value": "next", "providerConfigId": never });
-    let (status, _) = w.send("POST", &rotate, ADMIN, Some(body)).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let body = json!({ "value": "next", "providerConfigId": vault.rsplit('/').next() });
-    let (status, told) = w.send("POST", &rotate, ADMIN, Some(body)).await;
-    assert_eq!(status, StatusCode::OK, "{told}");
-    assert_eq!(told["latestVersion"], 2);
-    assert_eq!(told["providerConfigId"], json!(vault.rsplit('/').next()));
-    let mut said = Vec::new();
-    for (method, path, body) in calls(&secret, &vault) {
-        let (status, body) = w.send(method, &path, ADMIN, body).await;
-        assert_eq!(status, StatusCode::OK, "{method} {path} {body}");
-        said.push(body);
-    }
-    assert_eq!(said[1]["displayName"], "New");
-    assert_eq!(said[2]["isDefault"], true);
-    assert_eq!(said[6]["providerConfigId"], Value::Null);
-    assert_eq!(said[5]["description"], "Where");
-    assert_eq!(said[7], json!({ "ok": true }));
-    let (status, _) = w.send("DELETE", &secret, ADMIN, None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-}
-
-/// A secret goes with the settings that use it, for those who may change
-/// all of them.
-#[tokio::test]
-async fn a_deleted_secret_leaves_the_settings_that_used_it() {
-    let w = World::with_secrets().await;
-    w.plain_member().await;
-    let all = format!("/api/companies/{}/secrets", w.company);
-    let make = async |name: &str| -> String {
-        let body = json!({ "name": name, "value": "words" });
-        let (status, made) = w.send("POST", &all, ADMIN, Some(body)).await;
-        assert!(status.is_success(), "{made}");
-        made["id"].as_str().unwrap().to_owned()
-    };
-    let bind = async |secret: &str, kind: &str, target: &str, path: &str| {
-        w.exec(
-            "INSERT INTO company_secret_bindings (id, company_id, secret_id, target_type, \
-             target_id, config_path, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-            &[
-                &Uuid::now_v7().to_string(),
-                &w.company.to_string(),
-                secret,
-                kind,
-                target,
-                path,
-                STAMP,
-            ],
-        )
-        .await;
-    };
-    let delete = async |key: &str, secret: &str| {
-        let path = format!("/api/secrets/{secret}");
-        w.send("DELETE", &path, key, None).await
-    };
-    let (ok, forbidden) = (StatusCode::OK, StatusCode::FORBIDDEN);
-    let agent = w.agent.to_string();
-    let site = w.store.create_project(w.company, None, "Site", None).await;
-    let site = site.unwrap().id.to_string();
-    let vault = w.private_project().await.to_string();
-    let routines = format!("/api/companies/{}/routines", w.company);
-    let body = json!({ "title": "Daily", "assigneeAgentId": agent });
-    let (status, made) = w.send("POST", &routines, STRANGER, Some(body)).await;
-    assert!(status.is_success(), "{made}");
-    let routine = made["id"].as_str().unwrap().to_owned();
-
-    // Used by an agent, a project and a routine; one variable has another
-    // value by now.
-    let one = make("ONE").await;
-    let env = json!({
-        "KEY": { "type": "secret_ref", "secretId": one },
-        "OLD": { "type": "plain", "value": "x" },
-        "STAYS": { "type": "plain", "value": "y" },
-    });
-    let left = json!({ "OLD": env["OLD"], "STAYS": env["STAYS"] });
-    let config = json!({ "command": "true", "env": env });
-    w.exec(
-        "UPDATE agents SET adapter_config = ?1 WHERE id = ?2",
-        &[&config.to_string(), &agent],
-    )
-    .await;
-    for (sql, id) in [
-        ("UPDATE projects SET env = ?1 WHERE id = ?2", &site),
-        ("UPDATE routines SET env = ?1 WHERE id = ?2", &routine),
-    ] {
-        w.exec(sql, &[&env.to_string(), id]).await;
-    }
-    for (kind, id) in [("agent", &agent), ("project", &site), ("routine", &routine)] {
-        bind(&one, kind, id, "env.KEY").await;
-    }
-    bind(&one, "agent", &agent, "env.OLD").await;
-    let revisions = async || -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM routine_revisions")
-}
-
 /// Where a project's work happens, and who says so.
 #[tokio::test]
 async fn a_projects_workspaces_are_managed_by_those_who_may() {
@@ -4962,7 +4725,523 @@ async fn secrets_in_a_workspace_are_masked_and_kept() {
             .await
             .unwrap()
     };
-<<<<<<< HEAD
+    let before = saved().await;
+    let mut body = shown.clone();
+    body["name"] = json!("Other");
+    let (status, told) = w.send("PATCH", &path, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+    assert_eq!(told["name"], "Other");
+    assert_eq!(saved().await, before);
+    // A mask in another place carries nothing there.
+    let mask = shown["metadata"]["apiToken"].clone();
+    let body = json!({ "metadata": { "note2": mask } });
+    let (status, _) = w.send("PATCH", &path, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Such an address does not break the pages of the skills.
+    let skills = format!("/api/companies/{}/skills", w.company);
+    let (status, body) = w.send("GET", &skills, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Who may not, although they manage the company or hold the right.
+#[tokio::test]
+async fn folders_are_for_the_installations_administrators_and_agents_need_trust() {
+    let w = World::new().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let other = w.store.create_project(w.company, None, "Other", None).await;
+    let list = format!("/api/projects/{}/workspaces", site.unwrap().id);
+    let other = format!("/api/projects/{}/workspaces", other.unwrap().id);
+    w.exec(
+        "UPDATE company_memberships SET membership_role = 'owner' \
+         WHERE principal_type = 'user' AND membership_role = 'member'",
+        &[],
+    )
+    .await;
+    let owners: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM company_memberships WHERE membership_role = 'owner'",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(owners, 3);
+    let here = json!({ "cwd": "/srv/site" });
+    let (status, body) = w.send("POST", &list, STRANGER, Some(here.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let repo = json!({ "repoUrl": "https://host.test/a", "defaultRef": "-x" });
+    let (status, _) = w.send("POST", &list, STRANGER, Some(repo)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, made) = w.send("POST", &list, ADMIN, Some(here.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap();
+    let name = json!({ "name": "x" });
+    let astray = format!("{other}/{id}");
+    let (status, _) = w.send("PATCH", &astray, ADMIN, Some(name.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // An import left none, or two, as the primary one.
+    let path = format!("{list}/{id}");
+    let (status, _) = w.send("POST", &list, ADMIN, Some(here.clone())).await;
+    assert_eq!(status, StatusCode::CREATED);
+    for sql in [
+        "UPDATE project_workspaces SET is_primary = 0",
+        "UPDATE project_workspaces SET is_primary = 1",
+    ] {
+        w.exec(sql, &[]).await;
+        let (status, _) = w.send("PATCH", &path, STRANGER, Some(name.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, rows) = w.send("GET", &list, STRANGER, None).await;
+        let primary = rows.as_array().unwrap().iter();
+        assert_eq!(primary.filter(|row| row["isPrimary"] == true).count(), 1);
+    }
+
+    // Skills of a repository that is gone are not brought up to date.
+    let repo = "https://github.com/team/app";
+    let body = json!({ "repoUrl": repo, "defaultRef": "main" });
+    let (status, body) = w.send("PATCH", &path, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    w.exec(
+        "INSERT INTO project_skill_sources (id, company_id, project_id, workspace_id, \
+         repository_url, tracking_ref, active, status, created_at) \
+         SELECT 's', company_id, project_id, id, 'https://github.com/team/app', 'main', 1, \
+         'ready', created_at FROM project_workspaces WHERE id = ?1",
+        &[id],
+    )
+    .await;
+    let active = async || -> i64 {
+        sqlx::query_scalar("SELECT active FROM project_skill_sources")
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    let (_, _) = w.send("PATCH", &path, STRANGER, Some(name.clone())).await;
+    assert_eq!(active().await, 1);
+    let body = json!({ "repoUrl": "https://github.com/team/next" });
+    let (status, _) = w.send("PATCH", &path, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(active().await, 0);
+
+    // The right alone is not enough for an agent whose work is not trusted.
+    w.exec(
+        "INSERT INTO principal_permission_grants (id, company_id, principal_type, principal_id, \
+         permission_key, created_at, updated_at) VALUES ('g', ?1, 'agent', ?2, 'tasks:assign', \
+         ?3, ?3)",
+        &[&w.company.to_string(), &w.agent.to_string(), STAMP],
+    )
+    .await;
+    let (status, body) = w.send("PATCH", &path, AGENT, Some(name.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    w.exec(
+        "UPDATE agents SET permissions = ?1 WHERE id = ?2",
+        &[&low.to_string(), &w.agent.to_string()],
+    )
+    .await;
+    for (method, body) in [("PATCH", Some(name)), ("DELETE", None)] {
+        let (status, _) = w.send(method, &path, AGENT, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    // An installation that only runs agents elsewhere takes no folders.
+    let experimental = json!({ "enableManagedSandboxOnly": true });
+    w.store.get_instance_settings().await.unwrap();
+    w.exec(
+        "UPDATE instance_settings SET experimental_json = ?1",
+        &[&experimental.to_string()],
+    )
+    .await;
+    let (status, _) = w.send("POST", &list, ADMIN, Some(here)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// Who may say what runs, and who may only start it.
+#[cfg(unix)]
+#[tokio::test]
+async fn naming_a_command_takes_more_than_starting_it() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    let w = World::new().await;
+    w.plain_member().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let runtime = json!({ "jobs": [
+        { "name": "a", "command": "echo $API_TOKEN $REGION", "env": {
+            "API_TOKEN": "very-hidden", "REGION": "eu" } },
+        { "name": "slow", "command": "touch began; sleep 60" },
+        { "name": "fetch", "command": "git fetch $FROM", "env": {
+            "FROM": "{{ workspace.repoUrl }}" } },
+    ] });
+    let config = json!({ "workspaceRuntime": runtime });
+    let folder = work_folder();
+    let new = WorkspaceChange {
+        cwd: Some(Some(folder.to_string_lossy().into_owned())),
+        setup_command: Some(Some("make".to_owned())),
+        runtime_config: Some(config.as_object().cloned()),
+        ..Default::default()
+    };
+    let made = w.store.create_project_workspace(place, &new).await.unwrap();
+    let list = format!("/api/projects/{site}/workspaces");
+    let base = format!("{list}/{}", made["id"].as_str().unwrap());
+    let run = format!("{base}/runtime-commands/run");
+    let first = json!({ "workspaceCommandId": "job:a" });
+    let start = async |key: &str| w.send("POST", &run, key, Some(first.clone())).await;
+    let (ok, forbidden) = (StatusCode::OK, StatusCode::FORBIDDEN);
+
+    // Someone who may assign work, and nothing else.
+    w.exec(
+        "INSERT INTO principal_permission_grants (id, company_id, principal_type, principal_id, \
+         permission_key, created_at, updated_at) SELECT 'p', ?1, 'user', id, 'tasks:assign', \
+         ?2, ?2 FROM \"user\" WHERE email = 'plain@example.test'",
+        &[&w.company.to_string(), STAMP],
+    )
+    .await;
+    let other = json!({ "workspaceRuntime": { "jobs": [{ "name": "a", "command": "id" }] } });
+    for body in [
+        json!({ "runtimeConfig": other }),
+        json!({ "runtimeConfig": null }),
+        json!({ "setupCommand": "id" }),
+        json!({ "cleanupCommand": "id" }),
+        // One of the commands works with it.
+        json!({ "repoUrl": "https://host.test/other" }),
+    ] {
+        let (status, told) = w.send("PATCH", &base, PLAIN, Some(body.clone())).await;
+        assert_eq!(status, forbidden, "{body} {told}");
+        let mut new = body.clone();
+        new["repoUrl"] = json!("https://host.test/a");
+        if new["runtimeConfig"].is_object() || new["setupCommand"].is_string() {
+            let (status, told) = w.send("POST", &list, PLAIN, Some(new)).await;
+            assert_eq!(status, forbidden, "{body} {told}");
+        }
+    }
+    let body = json!({ "repoRef": "next" });
+    let (status, told) = w.send("PATCH", &base, PLAIN, Some(body)).await;
+    assert_eq!(status, ok, "{told}");
+    // The page sends all of it back; only the name is new.
+    let (_, rows) = w.send("GET", &list, PLAIN, None).await;
+    let mut body = rows[0].clone();
+    body["name"] = json!("Other");
+    let (status, told) = w.send("PATCH", &base, PLAIN, Some(body)).await;
+    assert_eq!(status, ok, "{told}");
+    let (status, told) = start(PLAIN).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(told["operation"]["stdoutExcerpt"], "*** eu\n");
+    assert!(!told.to_string().contains("very-hidden"), "{told}");
+
+    // An agent through the one that reports to it, or as the CEO.
+    assert_eq!(start(AGENT).await.0, forbidden);
+    let (kind, empty) = (AdapterType::new("process").unwrap(), json!({}));
+    let report = w.store.create_agent(
+        w.company,
+        "Report",
+        AgentRole::Engineer,
+        &kind,
+        &empty,
+        None,
+        false,
+    );
+    let report = report.await.unwrap().id;
+    w.exec(
+        "UPDATE agents SET reports_to = ?1 WHERE id = ?2",
+        &[&w.agent.to_string(), &report.to_string()],
+    )
+    .await;
+    let task = w.task("Here", Some(site)).await;
+    w.exec(
+        "UPDATE issues SET assignee_agent_id = ?1, status = 'todo' WHERE id = ?2",
+        &[&report.to_string(), &task.to_string()],
+    )
+    .await;
+    assert_eq!(start(AGENT).await.0, ok);
+    w.run("DELETE FROM issues WHERE id = ?", task).await;
+    assert_eq!(start(AGENT).await.0, forbidden);
+    w.run("UPDATE agents SET role = 'ceo' WHERE id = ?", w.agent)
+        .await;
+    assert_eq!(start(AGENT).await.0, ok);
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    w.exec(
+        "UPDATE agents SET permissions = ?1 WHERE id = ?2",
+        &[&low.to_string(), &w.agent.to_string()],
+    )
+    .await;
+    assert_eq!(start(AGENT).await.0, forbidden);
+
+    // When the server stops, so does the job, and says so.
+    let config = Config::from_getter(|_| None).unwrap();
+    let state = AppState::new(w.store.clone(), config);
+    let (stop, jobs) = (state.shutdown.clone(), state.workspace_jobs.clone());
+    let w = World {
+        router: app(state),
+        ..w
+    };
+    let body = json!({ "workspaceCommandId": "job:slow" });
+    let slow = w.send("POST", &run, STRANGER, Some(body));
+    let stopped = async {
+        while !folder.join("began").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+    };
+    let limit = std::time::Duration::from_secs(30);
+    let both = async { tokio::join!(slow, stopped) };
+    let ((status, told), ()) = tokio::time::timeout(limit, both).await.unwrap();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{told}");
+    assert!(told["error"].as_str().unwrap().contains("server stopped"));
+    jobs.close();
+    tokio::time::timeout(limit, jobs.wait()).await.unwrap();
+
+    // An installation that only runs agents elsewhere runs no jobs.
+    let experimental = json!({ "enableManagedSandboxOnly": true });
+    w.store
+        .set_instance_experimental(&experimental)
+        .await
+        .unwrap();
+    let (status, _) = w.send("POST", &run, STRANGER, Some(first)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// Secrets and vaults by their own address: the company is that of the row.
+#[tokio::test]
+async fn secrets_are_reached_without_naming_their_company() {
+    let w = World::with_secrets().await;
+    // Someone of another company.
+    const FAR: &str = "privacy-far-key";
+    let other = w.store.create_company("Other", "OTH").await.unwrap().id;
+    let far = w.store.create_user(FAR, "far@example.test", None).await;
+    let far = far.unwrap().id;
+    let named = far.to_string();
+    let joined = w
+        .store
+        .ensure_membership(other, "user", &named, Some("owner"));
+    joined.await.unwrap();
+    let hash = hash_agent_key(FAR);
+    let key = w
+        .store
+        .create_board_key(far, None, FAR, &hash, None, None, None);
+    key.await.unwrap();
+
+    let base = format!("/api/companies/{}", w.company);
+    let body = json!({ "name": "PLACE", "value": "one" });
+    let (status, made) = w
+        .send("POST", &format!("{base}/secrets"), ADMIN, Some(body))
+        .await;
+    assert!(status.is_success(), "{made}");
+    let secret = format!("/api/secrets/{}", made["id"].as_str().unwrap());
+    let body = json!({ "provider": "local_encrypted", "displayName": "Vault", "config": {} });
+    let vaults = format!("{base}/secret-provider-configs");
+    let (status, made) = w.send("POST", &vaults, ADMIN, Some(body)).await;
+    assert!(status.is_success(), "{made}");
+    let vault = format!(
+        "/api/secret-provider-configs/{}",
+        made["id"].as_str().unwrap()
+    );
+    let calls = |secret: &str, vault: &str| {
+        [
+            ("GET", vault.to_owned(), None),
+            (
+                "PATCH",
+                vault.to_owned(),
+                Some(json!({ "displayName": "New" })),
+            ),
+            ("POST", format!("{vault}/default"), None),
+            ("POST", format!("{vault}/health"), None),
+            ("GET", format!("{secret}/usage"), None),
+            (
+                "PATCH",
+                secret.to_owned(),
+                Some(json!({ "description": "Where" })),
+            ),
+            (
+                "POST",
+                format!("{secret}/rotate"),
+                Some(json!({ "value": "two", "providerConfigId": null })),
+            ),
+            ("DELETE", secret.to_owned(), None),
+            ("DELETE", vault.to_owned(), None),
+        ]
+    };
+    // To others a row is missing, exactly like one that never was.
+    let never = Uuid::now_v7();
+    let none = calls(
+        &format!("/api/secrets/{never}"),
+        &format!("/api/secret-provider-configs/{never}"),
+    );
+    for ((method, path, body), (_, missing, _)) in calls(&secret, &vault).into_iter().zip(none) {
+        let told = w.send(method, &path, FAR, body.clone()).await;
+        assert_eq!(told.0, StatusCode::NOT_FOUND, "{method} {path} {}", told.1);
+        let absent = w.send(method, &missing, ADMIN, body.clone()).await;
+        assert_eq!(told, absent, "{method} {path}");
+        let (status, _) = w.send(method, &path, AGENT, body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        if method != "GET" {
+            let (status, _) = w.send(method, &path, VIEWER, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+    }
+    for (method, path, body) in calls("/api/secrets/no", "/api/secret-provider-configs/no") {
+        let (status, _) = w.send(method, &path, ADMIN, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    // A personal one is not known here, not even to its owner.
+    let own = json!({ "name": "MINE", "value": "own", "scope": "user" });
+    let (status, own) = w
+        .send("POST", &format!("{base}/secrets"), STRANGER, Some(own))
+        .await;
+    assert!(status.is_success(), "{own}");
+    let row = async || -> (String, String, i64) {
+        sqlx::query_as("SELECT ciphertext, updated_at, version FROM company_secrets WHERE id = ?")
+            .bind(own["id"].as_str().unwrap().to_owned())
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    let before = row().await;
+    let mine = format!("/api/secrets/{}", own["id"].as_str().unwrap());
+    for (method, path, body) in calls(&mine, "/none") {
+        if path.starts_with(&mine) {
+            let (status, _) = w.send(method, &path, STRANGER, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+    assert_eq!(row().await, before);
+    // Where it is used, by name for those who may know it.
+    let hidden = w.private_project().await;
+    for (kind, id) in [
+        ("agent", w.agent.to_string()),
+        ("project", hidden.to_string()),
+        ("plugin", "tool".to_owned()),
+    ] {
+        w.exec(
+            "INSERT INTO company_secret_bindings (id, company_id, secret_id, target_type, \
+             target_id, config_path, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'env.PLACE', ?6, ?6)",
+            &[
+                &Uuid::now_v7().to_string(),
+                &w.company.to_string(),
+                secret.rsplit('/').next().unwrap(),
+                kind,
+                &id,
+                STAMP,
+            ],
+        )
+        .await;
+    }
+    for (key, project) in [(ADMIN, "Vault".to_owned()), (STRANGER, hidden.to_string())] {
+        let (status, body) = w.send("GET", &format!("{secret}/usage"), key, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let label = |kind: &str| {
+            let mut all = body["bindings"].as_array().unwrap().iter();
+            let found = all.find(|row| row["targetType"] == kind).unwrap();
+            found["target"]["label"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(label("agent"), "Worker");
+        assert_eq!(label("project"), project);
+        assert_eq!(label("plugin"), "tool");
+    }
+    // The vault goes with the new value, and has to be one of the company.
+    let rotate = format!("{secret}/rotate");
+    let body = json!({ "value": "next", "providerConfigId": never });
+    let (status, _) = w.send("POST", &rotate, ADMIN, Some(body)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let body = json!({ "value": "next", "providerConfigId": vault.rsplit('/').next() });
+    let (status, told) = w.send("POST", &rotate, ADMIN, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+    assert_eq!(told["latestVersion"], 2);
+    assert_eq!(told["providerConfigId"], json!(vault.rsplit('/').next()));
+    let mut said = Vec::new();
+    for (method, path, body) in calls(&secret, &vault) {
+        let (status, body) = w.send(method, &path, ADMIN, body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path} {body}");
+        said.push(body);
+    }
+    assert_eq!(said[1]["displayName"], "New");
+    assert_eq!(said[2]["isDefault"], true);
+    assert_eq!(said[6]["providerConfigId"], Value::Null);
+    assert_eq!(said[5]["description"], "Where");
+    assert_eq!(said[7], json!({ "ok": true }));
+    let (status, _) = w.send("DELETE", &secret, ADMIN, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A secret goes with the settings that use it, for those who may change
+/// all of them.
+#[tokio::test]
+async fn a_deleted_secret_leaves_the_settings_that_used_it() {
+    let w = World::with_secrets().await;
+    w.plain_member().await;
+    let all = format!("/api/companies/{}/secrets", w.company);
+    let make = async |name: &str| -> String {
+        let body = json!({ "name": name, "value": "words" });
+        let (status, made) = w.send("POST", &all, ADMIN, Some(body)).await;
+        assert!(status.is_success(), "{made}");
+        made["id"].as_str().unwrap().to_owned()
+    };
+    let bind = async |secret: &str, kind: &str, target: &str, path: &str| {
+        w.exec(
+            "INSERT INTO company_secret_bindings (id, company_id, secret_id, target_type, \
+             target_id, config_path, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            &[
+                &Uuid::now_v7().to_string(),
+                &w.company.to_string(),
+                secret,
+                kind,
+                target,
+                path,
+                STAMP,
+            ],
+        )
+        .await;
+    };
+    let delete = async |key: &str, secret: &str| {
+        let path = format!("/api/secrets/{secret}");
+        w.send("DELETE", &path, key, None).await
+    };
+    let (ok, forbidden) = (StatusCode::OK, StatusCode::FORBIDDEN);
+    let agent = w.agent.to_string();
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id.to_string();
+    let vault = w.private_project().await.to_string();
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let body = json!({ "title": "Daily", "assigneeAgentId": agent });
+    let (status, made) = w.send("POST", &routines, STRANGER, Some(body)).await;
+    assert!(status.is_success(), "{made}");
+    let routine = made["id"].as_str().unwrap().to_owned();
+
+    // Used by an agent, a project and a routine; one variable has another
+    // value by now.
+    let one = make("ONE").await;
+    let env = json!({
+        "KEY": { "type": "secret_ref", "secretId": one },
+        "OLD": { "type": "plain", "value": "x" },
+        "STAYS": { "type": "plain", "value": "y" },
+    });
+    let left = json!({ "OLD": env["OLD"], "STAYS": env["STAYS"] });
+    let config = json!({ "command": "true", "env": env });
+    w.exec(
+        "UPDATE agents SET adapter_config = ?1 WHERE id = ?2",
+        &[&config.to_string(), &agent],
+    )
+    .await;
+    for (sql, id) in [
+        ("UPDATE projects SET env = ?1 WHERE id = ?2", &site),
+        ("UPDATE routines SET env = ?1 WHERE id = ?2", &routine),
+    ] {
+        w.exec(sql, &[&env.to_string(), id]).await;
+    }
+    for (kind, id) in [("agent", &agent), ("project", &site), ("routine", &routine)] {
+        bind(&one, kind, id, "env.KEY").await;
+    }
+    bind(&one, "agent", &agent, "env.OLD").await;
+    let revisions = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM routine_revisions")
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
     let before = revisions().await;
     // It takes the right to change the agent.
     let (status, body) = delete(PLAIN, &one).await;
@@ -5042,3 +5321,5 @@ async fn secrets_in_a_workspace_are_masked_and_kept() {
     let (status, _) = w
         .send("POST", &format!("{path}/rotate"), ADMIN, Some(body))
         .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
