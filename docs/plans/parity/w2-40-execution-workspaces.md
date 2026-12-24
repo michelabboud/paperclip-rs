@@ -139,6 +139,22 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   yet, so it counts as having no folder. TS clones it; in the backlog. When
   the task names that one, the run fails and says so.
 
+## Decisions for worktrees (E2c)
+
+- G1 Git runs without hooks, without the watcher a repository can name, and
+  with the user's own access only. Filters set up in a repository, such as
+  the one for large files, do run, as in TS: a checkout is wrong without.
+- G2 One folder per branch, `.paperclip/worktrees/<branch>` with `+` for `/`.
+  A link on the way to it is refused. TS nests folders.
+- G3 A branch that is checked out elsewhere, or a folder that is no worktree
+  of it, is refused. TS uses any worktree of that branch.
+- G4 The base is fetched before each use. A new branch starts from its hash
+  and follows no remote branch, so a push names where it goes.
+- G5 Without a base the branch the remote calls its usual one counts, then
+  `master` and `main`. TS tries `master` before asking the remote.
+- G6 An old worktree is not moved to a newer base by itself (TS does while
+  nothing was done in it).
+
 ## Decisions for the policy and the choice (E2b)
 
 - P1 Who names or changes a command needs the right to configure agents, and
