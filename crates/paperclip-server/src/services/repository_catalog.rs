@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -23,8 +25,10 @@ use crate::services::skill_github_auth::{
 use crate::services::skill_publish::scan_api_error;
 use crate::services::skill_scan::{AccountList, GitHubRead, ScanError};
 
-/// For what one sign-in reaches.
+/// For the whole list. What is not read by then is missing in it.
 const TIME: Duration = Duration::from_secs(60);
+/// Lists that are read at once.
+static READING: Semaphore = Semaphore::const_new(8);
 /// Of one hundred each. Whoever reaches more names the address instead.
 const MAX_PAGES: u32 = 100;
 
@@ -83,21 +87,19 @@ fn is_full_name(name: &str) -> bool {
     let Some((owner, repo)) = name.split_once('/') else {
         return false;
     };
-    let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    // Those of a business have an underscore.
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
     owner.starts_with(|first: char| first.is_ascii_alphanumeric())
         && owner.bytes().all(plain)
         && !matches!(repo, "" | "." | "..")
-        && repo
-            .bytes()
-            .all(|byte| plain(byte) || matches!(byte, b'_' | b'.'))
+        && repo.bytes().all(|byte| plain(byte) || byte == b'.')
 }
 
-fn repository_in(row: &Value) -> Result<Repository, ScanError> {
-    let invalid = || odd("invalid repository metadata");
-    let id = github_id(&row["id"]).ok_or_else(invalid)?;
+fn repository_in(row: &Value) -> Option<Repository> {
+    let id = github_id(&row["id"])?;
     let full_name = row["full_name"].as_str().filter(|name| is_full_name(name));
-    let full_name = full_name.ok_or_else(invalid)?.to_owned();
-    Ok(Repository {
+    let full_name = full_name?.to_owned();
+    Some(Repository {
         id,
         url: format!("https://github.com/{full_name}"),
         full_name,
@@ -112,52 +114,79 @@ fn repository_in(row: &Value) -> Result<Repository, ScanError> {
     })
 }
 
-async fn rows_of(reader: &dyn GitHubRead, list: AccountList) -> Result<Vec<Value>, ScanError> {
+/// Have `each` take the rows of every page.
+async fn pages_of(
+    reader: &dyn GitHubRead,
+    list: AccountList,
+    mut each: impl FnMut(&Value) -> Result<(), ScanError>,
+) -> Result<(), ScanError> {
     let cancel = CancellationToken::new();
-    let mut all = Vec::new();
     for page in 1..=MAX_PAGES {
-        let (mut answer, next) = reader.account_page(list, page, &cancel).await?;
-        let rows = match list.rows() {
-            Some(key) => answer[key].take(),
-            None => answer,
-        };
-        let Value::Array(rows) = rows else {
-            return Err(odd("invalid access metadata"));
-        };
+        let (answer, next) = reader.account_page(list, page, &cancel).await?;
+        let rows = list.rows().map_or(&answer, |key| &answer[key]);
+        let rows = rows.as_array();
+        let rows = rows.ok_or_else(|| odd("invalid access metadata"))?;
         if next && rows.is_empty() {
             return Err(odd("invalid pagination"));
         }
-        all.extend(rows);
+        rows.iter().try_for_each(&mut each)?;
         if !next {
-            return Ok(all);
+            return Ok(());
         }
     }
     Err(odd("more repositories than can be listed"))
 }
 
-/// What one credential reaches. The sign-in of an app reaches what is in its
-/// installations, of which those that are suspended give nothing.
-async fn reached(reader: &dyn GitHubRead, app: bool) -> Result<Vec<Repository>, ScanError> {
-    if !app {
-        let rows = rows_of(reader, AccountList::Repositories).await?;
-        return rows.iter().map(repository_in).collect();
+async fn repositories_of(
+    reader: &dyn GitHubRead,
+    list: AccountList,
+    all: &mut Vec<Repository>,
+) -> Result<(), ScanError> {
+    let mut left_out = 0;
+    let done = pages_of(reader, list, |row| {
+        match repository_in(row) {
+            Some(repository) => all.push(repository),
+            None => left_out += 1,
+        }
+        Ok(())
+    });
+    let done = done.await;
+    if left_out > 0 {
+        tracing::warn!(
+            left_out,
+            "GitHub named repositories in a way that is not known"
+        );
     }
-    let mut all = Vec::new();
-    for installation in rows_of(reader, AccountList::Installations).await? {
-        if !installation["suspended_at"].is_null() {
-            continue;
+    done
+}
+
+/// What one credential reaches, added to `all` as it is read. The sign-in of
+/// an app reaches what is in its installations, of which those that are
+/// suspended give nothing.
+async fn reached(
+    reader: &dyn GitHubRead,
+    app: bool,
+    all: &mut Vec<Repository>,
+) -> Result<(), ScanError> {
+    if !app {
+        return repositories_of(reader, AccountList::Repositories, all).await;
+    }
+    let mut installations = Vec::new();
+    pages_of(reader, AccountList::Installations, |row| {
+        if row["suspended_at"].is_null() {
+            let id = row["id"].as_u64();
+            installations.push(id.ok_or_else(|| odd("invalid access metadata"))?);
         }
-        let id = installation["id"].as_u64();
-        let id = id.ok_or_else(|| odd("invalid access metadata"))?;
-        let rows = rows_of(reader, AccountList::OfInstallation(id)).await?;
-        for row in &rows {
-            all.push(repository_in(row)?);
-        }
+        Ok(())
+    })
+    .await?;
+    for id in installations {
+        repositories_of(reader, AccountList::OfInstallation(id), all).await?;
     }
     if all.is_empty() {
         return Err(odd("no repository this app is installed for"));
     }
-    Ok(all)
+    Ok(())
 }
 
 /// Whether a connection signs in with an app, and not with a token somebody
@@ -190,11 +219,19 @@ impl Loading<'_> {
         } else {
             None
         };
+        let until = Instant::now() + TIME;
+        let turn = tokio::time::timeout_at(until, READING.acquire()).await;
+        let Ok(Ok(_turn)) = turn else {
+            return Err(ApiError::conflict(
+                "Many lists of repositories are being read. Try again shortly.",
+            ));
+        };
+        let shared = state.skill_scan_shared.apart();
         let caller = scan_caller(self.actor, self.company_id);
         let resolver = provider.as_ref().map(|provider| SkillScanFallback {
             store: &state.store,
             provider,
-            shared: &state.skill_scan_shared,
+            shared: &shared,
             base_url: &state.config.github_api_base_url,
             caller: &caller,
             actor: self.actor,
@@ -207,18 +244,17 @@ impl Loading<'_> {
                 let mut failed = false;
                 for grant in &one.grants {
                     let app = is_app(&connection.auth_kind);
-                    let list = self.list(resolver.as_ref(), connection.id, grant.as_deref(), app);
-                    let list = tokio::time::timeout(TIME, list).await;
-                    match list.unwrap_or_else(|_| Err(odd("nothing in time"))) {
-                        Ok(rows) => {
-                            for row in rows {
-                                merge(&mut all, row, connection.id, &connection.name);
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(connection = %connection.id, %err, "repositories of a GitHub connection not listed");
-                            failed = true;
-                        }
+                    let grant = grant.as_deref();
+                    let mut rows = Vec::new();
+                    let list = self.list(resolver.as_ref(), connection.id, grant, app, &mut rows);
+                    let list = tokio::time::timeout_at(until, list).await;
+                    if let Err(err) = list.unwrap_or_else(|_| Err(odd("not all of it in time"))) {
+                        tracing::warn!(connection = %connection.id, %err, "repositories of a GitHub connection not listed");
+                        failed = true;
+                    }
+                    // Also of one that was not read to its end.
+                    for row in rows {
+                        merge(&mut all, row, connection.id, &connection.name);
                     }
                 }
                 catalog.connection_count += 1;
@@ -246,7 +282,8 @@ impl Loading<'_> {
         connection_id: Uuid,
         grant_id: Option<&str>,
         app: bool,
-    ) -> Result<Vec<Repository>, ScanError> {
+        all: &mut Vec<Repository>,
+    ) -> Result<(), ScanError> {
         let reader = async || -> Result<Arc<dyn GitHubRead>, ScanError> {
             let Some(resolver) = resolver else {
                 return Ok(Arc::clone(&self.state.skill_scan.github));
@@ -256,11 +293,11 @@ impl Loading<'_> {
             let none = || ScanError::Unprocessable("Its credential cannot be used".to_owned());
             Ok(found.ok_or_else(none)?.reader)
         };
-        let first = reached(reader().await?.as_ref(), app).await;
-        match first {
+        match reached(reader().await?.as_ref(), app, all).await {
             // It is renewed when it is asked for again.
             Err(err) if grant_id.is_some() && is_refreshable(&err) => {
-                reached(reader().await?.as_ref(), app).await
+                all.clear();
+                reached(reader().await?.as_ref(), app, all).await
             }
             done => done,
         }
@@ -302,6 +339,7 @@ mod tests {
         for (name, fine) in [
             ("acme/widgets", true),
             ("acme/a_b.c-d", true),
+            ("ann_acme/a", true),
             ("acme/..", false),
             ("-acme/a", false),
             ("acme", false),
