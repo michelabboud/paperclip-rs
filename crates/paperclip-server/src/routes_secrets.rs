@@ -195,6 +195,26 @@ fn require_company_board(actor: &Actor, company_id: Uuid) -> Result<(), ApiError
     actor.require_board()
 }
 
+/// Viewers and read-only keys do not get the values of company secrets.
+async fn require_value_reader(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<(), ApiError> {
+    let read_only = matches!(
+        actor,
+        Actor::Board {
+            read_only: true,
+            ..
+        }
+    );
+    let role = crate::routes_access::resolve_actor_role(state, actor, company_id).await?;
+    if read_only || role.as_deref() == Some("viewer") {
+        return Err(ApiError::forbidden("Viewer access is read-only"));
+    }
+    Ok(())
+}
+
 /// In strict mode agents get nothing secret-adjacent. Callers run
 /// this before any store fetch so the 403 cannot oracle existence.
 fn forbid_strict_agent(actor: &Actor, strict: bool) -> Result<(), ApiError> {
@@ -623,6 +643,11 @@ async fn get_secret(
             require_user_scope_visible(&secret, &actor)?;
             if !reveal {
                 return json_response(StatusCode::OK, metadata(&secret));
+            }
+            // Reading a value takes the same rights as resolving one,
+            // which is a write: a GET alone would let a viewer through.
+            if secret.scope == "company" {
+                require_value_reader(&state, &actor, cid).await?;
             }
             // Phase 16 X2 pin 4b: reveal is a value read already
             // audited as `secret.revealed`; record the matching

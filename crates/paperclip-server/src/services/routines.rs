@@ -640,7 +640,7 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
         }
 
         if let Some(result) = load_error {
-            if let Err(e) = store.mark_trigger_fired(trigger_id, next, &result).await {
+            if let Err(e) = store.set_trigger_result(trigger_id, &result).await {
                 tracing::error!(
                     trigger_id = %trigger_id,
                     error = %e,
@@ -656,7 +656,7 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
         match fire_routine(store, &routine, Some(trigger_id), "schedule", None).await {
             Ok(_) => {
                 fired += 1;
-                if let Err(e) = store.mark_trigger_fired(trigger_id, next, "ok").await {
+                if let Err(e) = store.set_trigger_result(trigger_id, "ok").await {
                     tracing::error!(
                         trigger_id = %trigger_id,
                         error = %e,
@@ -672,7 +672,7 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
                     "routine fire failed"
                 );
                 let result = format!("error: {e}");
-                if let Err(e) = store.mark_trigger_fired(trigger_id, next, &result).await {
+                if let Err(e) = store.set_trigger_result(trigger_id, &result).await {
                     tracing::error!(
                         trigger_id = %trigger_id,
                         error = %e,

@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, project_read_condition, readable_issue_ids_on};
 use super::{
-    IssueCreator, NewSecret, Store, StoreError, StoreResult, fmt_time, identity_stampable, new_id,
-    now, parse_uuid,
+    IssueCreator, Store, StoreError, StoreResult, fmt_time, identity_stampable, new_id, now,
+    parse_uuid,
 };
 
 /// TS `MAX_ROUTINE_REVISIONS`.
@@ -28,6 +28,9 @@ const COLUMNS: &str = "id, company_id, routine_id, revision_number, title, snaps
 #[derive(Debug, Clone, Default)]
 pub struct NewRoutineTrigger<'a> {
     pub kind: &'a str,
+    pub label: Option<&'a str>,
+    /// Made turned off.
+    pub disabled: bool,
     pub cron_expression: Option<&'a str>,
     pub timezone: Option<&'a str>,
     pub next_run_at: Option<time::OffsetDateTime>,
@@ -44,22 +47,18 @@ pub enum TriggerSecret {
     None,
     /// A secret of the company, which others may use too.
     Company(Uuid),
-    /// One made for this trigger.
-    Own(NewTriggerSecret),
+    /// One made for this trigger, kept with it.
+    Own(SealedSecret),
 }
 
-/// An encrypted secret for one trigger. The caller made the value and
+/// The encrypted secret of one trigger. The caller made the value and
 /// shows it once.
 #[derive(Clone)]
-pub struct NewTriggerSecret {
-    pub ciphertext: String,
-    pub value_sha256: String,
-    pub fingerprint_sha256: String,
-}
+pub struct SealedSecret(pub String);
 
-impl std::fmt::Debug for NewTriggerSecret {
+impl std::fmt::Debug for SealedSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("NewTriggerSecret(..)")
+        f.write_str("SealedSecret(..)")
     }
 }
 
@@ -99,7 +98,7 @@ pub struct RoutineRestore<'a> {
     pub scope: &'a ReadScope,
     /// One new secret for each webhook of the revision, by trigger ID.
     /// Only a webhook that was deleted since takes its one.
-    pub secrets: &'a HashMap<Uuid, NewTriggerSecret>,
+    pub secrets: &'a HashMap<Uuid, SealedSecret>,
     pub next_run: fn(&str, time::OffsetDateTime) -> Option<time::OffsetDateTime>,
 }
 
@@ -251,72 +250,6 @@ async fn trigger_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<Option<Ro
     }))
 }
 
-/// The secret made for this trigger, if nothing else has come to use it.
-async fn own_secret_on(conn: &mut AnyConnection, trigger: Uuid) -> StoreResult<Option<Uuid>> {
-    let id: Option<String> = sqlx::query_scalar(
-        "SELECT t.secret_id FROM routine_triggers t JOIN company_secrets s \
-           ON s.id = t.secret_id AND s.company_id = t.company_id AND s.deleted_at IS NULL \
-         WHERE t.id = ? AND t.owns_secret = 1 \
-           AND NOT EXISTS (SELECT 1 FROM routine_triggers o \
-             WHERE o.secret_id = t.secret_id AND o.id <> t.id) \
-           AND NOT EXISTS (SELECT 1 FROM company_secret_bindings b \
-             WHERE b.secret_id = t.secret_id) \
-           AND NOT EXISTS (SELECT 1 FROM chat_endpoints c \
-             WHERE c.company_id = t.company_id \
-               AND (c.signing_secret_id = t.secret_id OR c.webhook_secret_id = t.secret_id))",
-    )
-    .bind(trigger.to_string())
-    .fetch_optional(&mut *conn)
-    .await?;
-    id.map(|id| parse_uuid("secret_id", &id)).transpose()
-}
-
-/// Store a new secret for a trigger (TS `createWebhookSecret`).
-async fn insert_own_secret_on(
-    conn: &mut AnyConnection,
-    company_id: Uuid,
-    routine_id: Uuid,
-    secret: &NewTriggerSecret,
-    by: &IssueCreator,
-) -> StoreResult<Uuid> {
-    let new = NewSecret {
-        company_id,
-        name: format!("routine-{routine_id}-{}", new_id().simple()),
-        key: None,
-        scope: "company".to_owned(),
-        ciphertext: secret.ciphertext.clone(),
-        created_by_user_id: by.user_id.clone().filter(|id| identity_stampable(id)),
-        provider: None,
-        description: Some(format!("Webhook auth for routine {routine_id}")),
-        external_ref: None,
-        provider_config_id: None,
-        owner_user_id: None,
-        user_secret_definition_id: None,
-        owner_agent_id: None,
-        owner_project_id: None,
-        owner_plugin_id: None,
-        value_sha256: secret.value_sha256.clone(),
-        fingerprint_sha256: secret.fingerprint_sha256.clone(),
-    };
-    Store::insert_secret_on(conn, &new).await
-}
-
-/// Remove a trigger, and its secret if that was made for it.
-async fn delete_trigger_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<()> {
-    let secret = own_secret_on(conn, id).await?;
-    sqlx::query("DELETE FROM routine_triggers WHERE id = ?")
-        .bind(id.to_string())
-        .execute(&mut *conn)
-        .await?;
-    if let Some(secret) = secret {
-        sqlx::query("DELETE FROM company_secrets WHERE id = ?")
-            .bind(secret.to_string())
-            .execute(&mut *conn)
-            .await?;
-    }
-    Ok(())
-}
-
 /// Refuse a restore into work its caller cannot open, or that is gone.
 /// Both answer the same.
 pub(crate) async fn check_places_on(
@@ -391,27 +324,24 @@ async fn restore_trigger_on(
             .await?;
     let mut made = None;
     if exists.is_none() {
-        let mut secret_id = None;
+        let mut secret = None;
         if webhook {
-            let secret = restore.secrets.get(&id).ok_or_else(|| {
+            secret = Some(restore.secrets.get(&id).ok_or_else(|| {
                 StoreError::InvalidData("trigger".to_owned(), "no new secret given".to_owned())
-            })?;
-            let (company, routine) = (restore.company_id, restore.routine_id);
-            secret_id = Some(insert_own_secret_on(conn, company, routine, secret, by).await?);
+            })?);
             made = Some((id, format!("rt_{}", new_id().simple())));
         }
         sqlx::query(
             "INSERT INTO routine_triggers (id, company_id, routine_id, kind, public_id, \
-             secret_id, owns_secret, created_by_agent_id, created_by_user_id, created_at, \
-             updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             own_secret_ciphertext, created_by_agent_id, created_by_user_id, created_at, \
+             updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(restore.company_id.to_string())
         .bind(restore.routine_id.to_string())
         .bind(kind)
         .bind(made.as_ref().map(|(_, public)| public.clone()))
-        .bind(secret_id.map(|id| id.to_string()))
-        .bind(i64::from(secret_id.is_some()))
+        .bind(secret.map(|secret| secret.0.clone()))
         .bind(agent.clone())
         .bind(person.clone())
         .bind(&stamp)
@@ -597,31 +527,44 @@ impl Store {
         let person = by.user_id.clone().filter(|id| identity_stampable(id));
         let agent = by.agent_id.map(|id| id.to_string());
         let mut tx = self.begin_write().await?;
-        let (secret, own) = match &new.secret {
-            TriggerSecret::None => (None, false),
-            TriggerSecret::Company(id) => (Some(*id), false),
-            TriggerSecret::Own(secret) => {
-                let id = insert_own_secret_on(&mut tx, company_id, routine_id, secret, by).await?;
-                (Some(id), true)
-            }
+        let (company_secret, own_secret) = match &new.secret {
+            TriggerSecret::None => (None, None),
+            TriggerSecret::Company(id) => (Some(id.to_string()), None),
+            TriggerSecret::Own(secret) => (None, Some(secret.0.clone())),
         };
+        if let Some(secret) = &company_secret {
+            // It may have gone since the caller looked.
+            let there: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM company_secrets WHERE id = ? AND company_id = ? \
+                 AND scope = 'company' AND status = 'active' AND deleted_at IS NULL",
+            )
+            .bind(secret.clone())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if there.is_none() {
+                return Err(StoreError::NotFound(format!("secret {secret}")));
+            }
+        }
         sqlx::query(
-            "INSERT INTO routine_triggers (id, company_id, routine_id, kind, cron_expression, \
-             timezone, next_run_at, public_id, secret_id, owns_secret, replay_window_sec, \
-             signing_mode, created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
+            "INSERT INTO routine_triggers (id, company_id, routine_id, kind, label, enabled, \
+             cron_expression, timezone, next_run_at, public_id, secret_id, \
+             own_secret_ciphertext, replay_window_sec, signing_mode, created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
              created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
         .bind(routine_id.to_string())
         .bind(new.kind.to_owned())
+        .bind(new.label.map(str::to_owned))
+        .bind(i64::from(!new.disabled))
         .bind(new.cron_expression.map(str::to_owned))
         .bind(new.timezone.map(str::to_owned))
         .bind(new.next_run_at.map(fmt_time))
         .bind(new.public_id.map(str::to_owned))
-        .bind(secret.map(|id| id.to_string()))
-        .bind(i64::from(own))
+        .bind(company_secret)
+        .bind(own_secret)
         .bind(new.replay_window_sec)
         .bind(new.signing_mode.map(str::to_owned))
         .bind(agent.clone())
@@ -697,8 +640,7 @@ impl Store {
         Ok(Some((trigger, revision)))
     }
 
-    /// Delete a trigger, and its secret if that was made for it. Returns
-    /// the revision, or nothing when the trigger is gone.
+    /// Delete a trigger. Returns the revision, or nothing when the trigger is gone.
     pub async fn delete_routine_trigger(
         &self,
         id: Uuid,
@@ -708,7 +650,10 @@ impl Store {
         let Some(trigger) = trigger_on(&mut tx, id).await? else {
             return Ok(None);
         };
-        delete_trigger_on(&mut tx, id).await?;
+        sqlx::query("DELETE FROM routine_triggers WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
         let summary = format!("Deleted {} trigger", trigger.kind);
         let revision = append_on(&mut tx, trigger.routine_id, by, &summary).await?;
         tx.commit().await?;
@@ -720,7 +665,7 @@ impl Store {
     pub async fn rotate_routine_trigger_secret(
         &self,
         id: Uuid,
-        secret: &NewTriggerSecret,
+        secret: &SealedSecret,
         by: &IssueCreator,
     ) -> StoreResult<Option<(RoutineTrigger, Value)>> {
         let mut tx = self.begin_write().await?;
@@ -729,32 +674,13 @@ impl Store {
         };
         let person = by.user_id.clone().filter(|id| identity_stampable(id));
         let agent = by.agent_id.map(|id| id.to_string());
-        let secret_id = match own_secret_on(&mut tx, id).await? {
-            Some(own) => {
-                Store::rotate_secret_on(
-                    &mut tx,
-                    own,
-                    &secret.ciphertext,
-                    &secret.value_sha256,
-                    &secret.fingerprint_sha256,
-                    person.as_deref(),
-                    agent.as_deref(),
-                )
-                .await?;
-                own
-            }
-            None => {
-                let (company, routine) = (trigger.company_id, trigger.routine_id);
-                insert_own_secret_on(&mut tx, company, routine, secret, by).await?
-            }
-        };
         let stamp = fmt_time(now());
         sqlx::query(
-            "UPDATE routine_triggers SET secret_id = ?, owns_secret = 1, last_rotated_at = ?, \
+            "UPDATE routine_triggers SET secret_id = NULL, own_secret_ciphertext = ?, last_rotated_at = ?, \
              last_webhook_delivery = NULL, updated_by_agent_id = ?, updated_by_user_id = ?, \
              updated_at = ? WHERE id = ?",
         )
-        .bind(secret_id.to_string())
+        .bind(secret.0.clone())
         .bind(&stamp)
         .bind(agent)
         .bind(person)
@@ -849,7 +775,10 @@ impl Store {
                 .await?;
         for id in current {
             if !triggers.iter().any(|trigger| trigger["id"] == id.as_str()) {
-                delete_trigger_on(&mut tx, parse_uuid("id", &id)?).await?;
+                sqlx::query("DELETE FROM routine_triggers WHERE id = ?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
             }
         }
         let mut new_webhooks = Vec::new();

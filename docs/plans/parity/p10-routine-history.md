@@ -44,15 +44,17 @@ changes only status and folder.
    for the person a routine is for. Not in the wave split; noted here as
    found while planning. Security floor: deep review.
 5. **S5 Firing rules.** Concurrency and catch-up policies, activity gates,
-   variables, environment variables and real time zones: nothing here
-   follows them when a routine fires. Until then a value other than the
+   variables, environment variables, real time zones and testing a
+   webhook: nothing here follows them when a routine fires. The run, its
+   task and its wake-up become one transaction. Until then a value other than the
    one in force is refused.
 
 ## Decisions
 
-- E1 A trigger's secret is rotated or removed only when it was made for
-  that trigger. When the trigger names a company secret, rotating gives
-  the trigger a secret of its own and leaves the company's as it is.
+- E1 A secret made for a trigger is kept, encrypted, on the trigger
+  itself. TS files it with the company's secrets; here those can be named
+  by other things and read back. A trigger that names a company secret
+  uses that one, and rotating gives it one of its own.
 - E2 Restoring needs read access to the project and parent task in the
   revision (404 as if missing). History names either only to its readers,
   like every other routine answer.
@@ -62,7 +64,7 @@ changes only status and folder.
   responsible for a routine; that comes with S4.
 - E4 Signing mode `none` stays refused here, also in a restore.
 - E5 Testing a webhook before it goes live (`setupPending: true`) is
-  refused: firing here has no testing mode yet.
+  refused until S5: firing here has no testing mode yet.
 - E6 Deleting a trigger and rotating its secret need `tasks:assign` for
   people, as changing it does. TS asks for less there.
 - E7 A webhook made without naming a secret gets its own, as in TS; the
@@ -73,6 +75,10 @@ changes only status and folder.
 - E9 A project or parent task that is hidden from the caller is shown to
   them as empty. Sending the empty value back does not take the routine
   out of it.
+- E11 A trigger's change refuses fields of another kind of trigger; null
+  for `enabled`, `signingMode` or `replayWindowSec` leaves them. TS
+  ignores the first and clears the last two.
+- E12 A webhook of a paused or archived routine answers 409, as in TS.
 - E10 A routine made without an agent starts paused, as in TS.
 
 ## Evidence

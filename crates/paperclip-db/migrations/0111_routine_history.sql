@@ -5,6 +5,7 @@ ALTER TABLE routine_revisions ADD COLUMN created_by_run_id TEXT
 CREATE INDEX routine_revisions_run_idx ON routine_revisions (created_by_run_id)
   WHERE created_by_run_id IS NOT NULL;
 
--- Whether the trigger's secret was made for it. Only then is it rotated or
--- removed with the trigger: a trigger can also name a company secret.
-ALTER TABLE routine_triggers ADD COLUMN owns_secret INTEGER NOT NULL DEFAULT 0;
+-- The encrypted secret made for a webhook trigger. It is not one of the
+-- company's secrets: nothing else can list, read or use it, and it goes
+-- with the trigger. A trigger that names a company secret has none.
+ALTER TABLE routine_triggers ADD COLUMN own_secret_ciphertext TEXT;

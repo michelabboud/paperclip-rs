@@ -15564,26 +15564,19 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn mark_trigger_fired(
-        &self,
-        trigger_id: Uuid,
-        next_run_at: Option<OffsetDateTime>,
-        result: &str,
-    ) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE routine_triggers SET last_fired_at = ?, next_run_at = ?, last_result = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(fmt_time(now()))
-        .bind(next_run_at.map(fmt_time))
-        .bind(result)
-        .bind(fmt_time(now()))
-        .bind(trigger_id.to_string())
-        .execute(&self.pool)
-        .await?;
+    /// Record how a firing went. Its next time was set when it was
+    /// claimed, and may have been changed since.
+    pub async fn set_trigger_result(&self, trigger_id: Uuid, result: &str) -> StoreResult<()> {
+        sqlx::query("UPDATE routine_triggers SET last_result = ?, updated_at = ? WHERE id = ?")
+            .bind(result)
+            .bind(fmt_time(now()))
+            .bind(trigger_id.to_string())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
-    /// CAS form of `mark_trigger_fired`: only fires when the trigger's
+    /// Claim a due trigger and set its next time: only when its
     /// current `next_run_at` still equals `expected_next_run_at_text`
     /// (another worker has not already claimed this slot). Returns
     /// whether the update landed.
@@ -15609,7 +15602,7 @@ impl Store {
     }
 
     pub async fn trigger_by_public_id(&self, public_id: &str) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT id,company_id,routine_id,kind,label,enabled,archived,cron_expression,timezone,next_run_at,last_fired_at,public_id,signing_mode,last_result,setup_pending,secret_id,replay_window_sec,last_rotated_at,last_webhook_delivery,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,created_at,updated_at FROM routine_triggers WHERE public_id = ?")
+        let row = sqlx::query("SELECT id,company_id,routine_id,kind,label,enabled,archived,cron_expression,timezone,next_run_at,last_fired_at,public_id,signing_mode,last_result,setup_pending,secret_id,own_secret_ciphertext,replay_window_sec,last_rotated_at,last_webhook_delivery,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,created_at,updated_at FROM routine_triggers WHERE public_id = ?")
             .bind(public_id)
             .fetch_optional(&self.pool)
             .await?
@@ -15628,6 +15621,7 @@ impl Store {
             // section 9): the secret reference and replay window the
             // public fire route verifies against. Server-side only.
             "secretId": opt_text(&row, "secret_id")?,
+            "ownSecretCiphertext": opt_text(&row, "own_secret_ciphertext")?,
             "replayWindowSec": opt_int(&row, "replay_window_sec")?,
             "lastWebhookDelivery": opt_text(&row, "last_webhook_delivery")?,
         }))
@@ -15647,7 +15641,7 @@ impl Store {
         signing_mode: Option<&str>,
     ) -> StoreResult<()> {
         let result = sqlx::query(
-            "UPDATE routine_triggers SET secret_id = ?, owns_secret = 0, replay_window_sec = ?, signing_mode = ?, updated_at = ? \
+            "UPDATE routine_triggers SET secret_id = ?, own_secret_ciphertext = NULL, replay_window_sec = ?, signing_mode = ?, updated_at = ? \
              WHERE id = ?",
         )
         .bind(secret_id.map(|id| id.to_string()))

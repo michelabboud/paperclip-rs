@@ -18,6 +18,7 @@ use tower::ServiceExt;
 const OWNER: &str = "privacy-owner-key";
 const STRANGER: &str = "privacy-stranger-key";
 const VIEWER: &str = "privacy-viewer-key";
+const PLAIN: &str = "privacy-plain-key";
 const AGENT: &str = "privacy-agent-key";
 const LABELLED: &str = "privacy-labelled-key";
 const ADMIN: &str = "privacy-admin-key";
@@ -138,6 +139,30 @@ impl World {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    /// Someone who may write but holds no role, so may not assign tasks.
+    async fn plain_member(&self) {
+        let user = self
+            .store
+            .create_user(PLAIN, "plain@example.test", None)
+            .await
+            .unwrap()
+            .id;
+        self.store
+            .ensure_membership(self.company, "user", &user.to_string(), None)
+            .await
+            .unwrap();
+        self.exec(
+            "UPDATE company_memberships SET membership_role = NULL WHERE principal_id = ?",
+            &[&user.to_string()],
+        )
+        .await;
+        let hash = hash_agent_key(PLAIN);
+        self.store
+            .create_board_key(user, Some(self.company), PLAIN, &hash, None, None, None)
+            .await
+            .unwrap();
     }
 
     /// A task of the owner's.
@@ -1168,6 +1193,7 @@ async fn cases_and_routines_follow_what_they_were_made_from() {
 #[tokio::test]
 async fn a_trigger_is_changed_only_by_who_manages_its_routine() {
     let w = World::new().await;
+    w.plain_member().await;
     let routines = format!("/api/companies/{}/routines", w.company);
     let (_, made) = w
         .send("POST", &routines, ADMIN, Some(json!({ "title": "Weekly" })))
@@ -1191,7 +1217,7 @@ async fn a_trigger_is_changed_only_by_who_manages_its_routine() {
     let state = async || -> (i64, i64, String) {
         sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM routine_revisions), \
-             (SELECT COUNT(*) FROM company_secret_versions), \
+             (SELECT COUNT(*) FROM activity_log), \
              (SELECT updated_at FROM routine_triggers)",
         )
         .fetch_one(w.store.pool())
@@ -1200,7 +1226,7 @@ async fn a_trigger_is_changed_only_by_who_manages_its_routine() {
     };
     let before = state().await;
     // Someone who may not assign tasks, and an agent the routine is not for.
-    for key in [VIEWER, AGENT] {
+    for key in [PLAIN, VIEWER, AGENT] {
         for (method, path, body) in calls(&id) {
             let (status, body) = w.send(method, &path, key, body).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{key} {method} {body}");
@@ -1241,7 +1267,7 @@ async fn a_trigger_is_changed_only_by_who_manages_its_routine() {
         ("active", StatusCode::FORBIDDEN),
     ] {
         let (got, body) = w
-            .send("PATCH", &one, VIEWER, Some(json!({ "status": status })))
+            .send("PATCH", &one, PLAIN, Some(json!({ "status": status })))
             .await;
         assert_eq!(got, answer, "{body}");
     }
@@ -1270,6 +1296,7 @@ async fn a_trigger_is_changed_only_by_who_manages_its_routine() {
 #[tokio::test]
 async fn a_restore_puts_work_only_where_its_caller_can_look() {
     let w = World::new().await;
+    w.plain_member().await;
     let (secret, vault) = (w.private_task().await, w.private_project().await);
     let routines = format!("/api/companies/{}/routines", w.company);
     let (_, made) = w
@@ -1329,6 +1356,7 @@ async fn a_restore_puts_work_only_where_its_caller_can_look() {
         (project, OWNER, StatusCode::NOT_FOUND),
         (task, STRANGER, StatusCode::NOT_FOUND),
         (own, VIEWER, StatusCode::FORBIDDEN),
+        (own, PLAIN, StatusCode::FORBIDDEN),
         (own, AGENT, StatusCode::FORBIDDEN),
     ] {
         let (status, body) = w.send("POST", path, key, Some(json!({}))).await;
@@ -1350,6 +1378,7 @@ async fn a_restore_puts_work_only_where_its_caller_can_look() {
 #[tokio::test]
 async fn a_routine_is_changed_by_those_who_may() {
     let w = World::new().await;
+    w.plain_member().await;
     let (secret, vault) = (w.private_task().await, w.private_project().await);
     let second = w
         .store
@@ -1369,7 +1398,7 @@ async fn a_routine_is_changed_by_those_who_may() {
     let mine = json!({ "title": "Weekly", "description": "Look", "assigneeAgentId": w.agent });
     // An agent makes routines for itself only, a viewer none.
     let others = json!({ "title": "Weekly", "assigneeAgentId": second });
-    for (key, body) in [(AGENT, &others), (VIEWER, &mine)] {
+    for (key, body) in [(AGENT, &others), (PLAIN, &mine)] {
         let (status, body) = w.send("POST", &routines, key, Some(body.clone())).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{key} {body}");
     }
@@ -1389,9 +1418,9 @@ async fn a_routine_is_changed_by_those_who_may() {
     let daily = json!({ "schedule": { "cronExpression": "0 9 * * *" } });
 
     refused(vec![
-        (VIEWER, json!({ "assigneeAgentId": second }), forbidden),
-        (VIEWER, daily.clone(), forbidden),
-        (VIEWER, json!({ "responsibleUserId": owner }), forbidden),
+        (PLAIN, json!({ "assigneeAgentId": second }), forbidden),
+        (PLAIN, daily.clone(), forbidden),
+        (PLAIN, json!({ "responsibleUserId": owner }), forbidden),
         // The agent's own routine, but it works for somebody else.
         (AGENT, json!({ "responsibleUserId": owner }), forbidden),
         (AGENT, json!({ "assigneeAgentId": second }), forbidden),
@@ -1443,12 +1472,12 @@ async fn a_routine_is_changed_by_those_who_may() {
         "concurrencyPolicy": "coalesce_if_active",
         "baseRevisionId": now["latestRevisionId"],
     });
-    let (status, body) = patch(VIEWER, fields).await;
+    let (status, body) = patch(PLAIN, fields).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["title"], "Monthly");
     assert_eq!(body["priority"], "high");
     assert_eq!(body["latestRevisionNumber"], 2);
-    let (_, body) = patch(VIEWER, json!({ "title": "Monthly" })).await;
+    let (_, body) = patch(PLAIN, json!({ "title": "Monthly" })).await;
     assert_eq!(body["latestRevisionNumber"], 2);
 
     // One schedule at a time, in the zone of the person it is for.
@@ -1523,7 +1552,7 @@ async fn a_routine_is_changed_by_those_who_may() {
 
     // Its task carries what it says, where it says.
     let run = format!("{one}/run");
-    let (status, _) = w.send("POST", &run, VIEWER, None).await;
+    let (status, _) = w.send("POST", &run, PLAIN, None).await;
     assert_eq!(status, forbidden);
     let (status, body) = w.send("POST", &run, ADMIN, None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -2844,4 +2873,23 @@ async fn an_administrators_limited_key_gains_nothing_by_closing_a_project() {
     assert!(members.await.unwrap().is_empty());
     let (status, _) = w.send("GET", &project, ADMIN, None).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_viewer_does_not_get_the_value_of_a_secret() {
+    let w = World::new().await;
+    let secrets = format!("/api/companies/{}/secrets", w.company);
+    let new = json!({ "name": "DEPLOY_KEY", "value": "not-for-viewers" });
+    let (status, made) = w.send("POST", &secrets, ADMIN, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let one = format!("{secrets}/{}", made["id"].as_str().unwrap());
+    let (status, _) = w.send("GET", &one, VIEWER, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let reveal = format!("{one}?reveal=true");
+    let (status, body) = w.send("GET", &reveal, VIEWER, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!body.to_string().contains("not-for-viewers"));
+    let (status, body) = w.send("GET", &reveal, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["value"], "not-for-viewers");
 }

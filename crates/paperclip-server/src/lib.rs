@@ -1455,6 +1455,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     ("/api/routines/{id}/runs", &["get"], "List a routine's runs"),
     (
+        "/api/routines/{id}/revisions",
+        &["get"],
+        "List a routine's revisions",
+    ),
+    (
+        "/api/routines/{id}/revisions/{revisionId}/restore",
+        &["post"],
+        "Put a routine back as it was in a revision",
+    ),
+    (
+        "/api/routine-triggers/{id}",
+        &["patch", "delete"],
+        "Change or delete a routine trigger",
+    ),
+    (
+        "/api/routine-triggers/{id}/rotate-secret",
+        &["post"],
+        "Give a webhook trigger a new secret",
+    ),
+    (
         "/api/routines/{id}/description/annotations",
         &["get", "post"],
         "List or create routine description annotation threads",
