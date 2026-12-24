@@ -414,7 +414,10 @@ the worktree of a finished task by itself yet. Somebody closes it with
 `PATCH /api/execution-workspaces/<id>` and `{"status": "archived"}`; what was
 not committed is then on a branch `paperclip/rescue/<task>/<time>`. In the
 state `cleanup_failed` the reason is in `cleanupReason`, and it can be closed
-again.
+again; a task that is opened again gets no worktree before that. Files the
+server may not delete (made by a container as root) are such a reason: change
+their owner, then close it again. "Is not there any more": the folder of the
+project was moved. Move it back, or close the workspace of the task.
 
 ## Services of workspaces
 

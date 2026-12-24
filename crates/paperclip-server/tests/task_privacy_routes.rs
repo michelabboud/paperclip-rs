@@ -6765,6 +6765,53 @@ async fn a_worktree_is_closed_without_losing_work() {
     let (_, told) = w.send("GET", &two, STRANGER, None).await;
     assert_eq!(told["status"], "active");
 
+    // It fails after it was looked at: nothing is gone, and it is in use
+    // again.
+    let two_id: Uuid = two.rsplit('/').next().unwrap().parse().unwrap();
+    let (_, first) = w.store.begin_workspace_close(two_id).await.unwrap();
+    let end = async |generation: i64| {
+        let ended = w
+            .store
+            .end_workspace_close(two_id, generation, false, Some("why"));
+        assert!(ended.await.unwrap());
+        w.send("GET", &two, STRANGER, None).await.1
+    };
+    let told = end(first).await;
+    assert_eq!(
+        (&told["status"], &told["closedAt"]),
+        (&json!("active"), &Value::Null)
+    );
+
+    // The server stopped while it removed the files: that goes on, and says
+    // again where the work is.
+    std::fs::remove_dir_all(folder.join("inner")).unwrap();
+    git(&["branch", "saved"]);
+    let (_, second) = w.store.begin_workspace_close(two_id).await.unwrap();
+    let noted = async |generation| {
+        let noted = w
+            .store
+            .note_workspace_removal(two_id, generation, Some("saved"));
+        noted.await.unwrap()
+    };
+    assert!(!noted(first).await && noted(second).await);
+    std::fs::remove_file(folder.join(".git")).unwrap();
+    std::fs::write(folder.join("rest"), "rest").unwrap();
+    let told = end(second).await;
+    assert_eq!(told["status"], "cleanup_failed");
+    let (status, told) = w.send("PATCH", &two, STRANGER, archive()).await;
+    assert_eq!(
+        (status, &told["status"]),
+        (ok, &json!("archived")),
+        "{told}"
+    );
+    assert!(
+        told["cleanupReason"]
+            .as_str()
+            .unwrap()
+            .contains("\"saved\"")
+    );
+    assert!(!folder.exists());
+
     // Who may not read the task learns nothing of it here.
     let feed = format!("/api/companies/{}/activity", w.company);
     let (_, told) = w.send("GET", &feed, STRANGER, None).await;

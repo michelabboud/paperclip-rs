@@ -295,6 +295,7 @@ impl Store {
         sqlx::query(
             "UPDATE execution_workspaces SET base_ref = CASE WHEN opened_at IS NULL THEN ? \
              ELSE base_ref END, opened_at = COALESCE(opened_at, ?), status = 'active', \
+             cleanup_reason = NULL, \
              last_used_at = ?, updated_at = ?, metadata_json = ? WHERE id = ?",
         )
         .bind(&made.base)

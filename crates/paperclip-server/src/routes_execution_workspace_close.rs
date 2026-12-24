@@ -1,13 +1,18 @@
 //! Changing and closing the working copy of a task (W2-40 E3; TS
 //! `routes/execution-workspaces.ts:199-211, 1195-1438`).
 
+use std::collections::BTreeSet;
 use std::path::{Path as FilePath, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::routing::{get, patch};
-use paperclip_adapters::git_close::{ClosePlan, WorktreeState, close_worktree, look_at};
-use paperclip_adapters::git_worktree::branch_name;
+use paperclip_adapters::git_close::{
+    ClosePlan, WorktreeState, look_at, remove_worktree, save_work,
+};
+use paperclip_adapters::git_worktree::{GitError, branch_name};
+use paperclip_db::StoreError;
 use paperclip_db::execution_workspace_close::WorkspaceToClose;
 use paperclip_domain::AgentRole;
 use serde::Deserialize;
@@ -71,6 +76,10 @@ async fn state_of(found: &WorkspaceToClose) -> Result<Option<WorktreeState>, Str
     };
     let (folder, repository) = (FilePath::new(folder), FilePath::new(repository));
     let state = look_at(repository, folder, found.base.as_deref()).await;
+    if found.removing && state.is_err() {
+        // Git may know no more what is left of it.
+        return Ok(None);
+    }
     state.map_err(|err| format!("Git could not say what this workspace holds: {err}"))
 }
 
@@ -80,6 +89,18 @@ fn counted(count: usize, one: &str, many: &str) -> Option<String> {
         1 => Some(format!("The workspace has 1 {one}.")),
         _ => Some(format!("The workspace has {count} {many}.")),
     }
+}
+
+/// What goes with the folder although git holds none of it.
+fn ignored(git: &WorktreeState) -> Option<String> {
+    let first = git.ignored_names.join("\", \"");
+    let more = git.ignored > git.ignored_names.len();
+    (git.ignored > 0).then(|| {
+        format!(
+            "Files that git is told to ignore are not saved. They go with the folder: \"{first}\"{}.",
+            if more { " and more" } else { "" }
+        )
+    })
 }
 
 /// What stands in the way, what will be done, and what to know before.
@@ -105,7 +126,17 @@ fn assess(id: Uuid, found: &WorkspaceToClose, git: Result<Option<WorktreeState>,
         );
     }
     let is_worktree = found.provider == WORKTREE;
+    if found.removing {
+        warnings.push(
+            "Removing this workspace was begun and not finished. Closing it goes on with that."
+                .to_owned(),
+        );
+    }
     if let Some(git) = &git {
+        if git.locked {
+            let why = "Somebody locked the worktree of this workspace with git. Unlock it first.";
+            blockers.push(why.to_owned());
+        }
         if let Some(first) = git.nested.first() {
             blockers.push(format!(
                 "The workspace holds a repository of its own in \"{first}\", which cannot be \
@@ -136,16 +167,14 @@ fn assess(id: Uuid, found: &WorkspaceToClose, git: Result<Option<WorktreeState>,
                 "command": null,
             }));
         }
-        warnings.push(
-            "Files that git is told to ignore are not saved. They go with the folder.".to_owned(),
-        );
+        warnings.extend(ignored(git));
         actions.push(json!({
             "kind": "git_worktree_remove",
             "label": "Remove git worktree",
             "description": "Paperclip will remove the folder of this workspace.",
             "command": null,
         }));
-    } else if is_worktree && blockers.is_empty() {
+    } else if is_worktree && blockers.is_empty() && !found.removing {
         warnings.push("The folder of this workspace is not there any more.".to_owned());
     }
     if is_worktree && found.own_branch && found.branch.is_some() {
@@ -228,48 +257,104 @@ fn rescue_branch(task: Option<&str>, id: Uuid) -> String {
     format!("paperclip/rescue/{task}/{at}")
 }
 
-/// Take the files away and say how that went.
+/// One closing at a time of each workspace.
+struct Closing(Uuid);
+
+static CLOSINGS: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
+
+impl Closing {
+    fn of(id: Uuid) -> Option<Self> {
+        let mut all = CLOSINGS.lock().unwrap_or_else(PoisonError::into_inner);
+        all.insert(id).then_some(Self(id))
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        let mut all = CLOSINGS.lock().unwrap_or_else(PoisonError::into_inner);
+        all.remove(&self.0);
+    }
+}
+
+fn not_noted(id: Uuid) -> impl Fn(StoreError) -> String {
+    move |err| {
+        tracing::error!(%id, ?err, "how closing a workspace went is not saved");
+        "How it went could not be saved".to_owned()
+    }
+}
+
+/// Take the files away. What people should know of it is put in `said` as
+/// soon as it is so, also when the rest fails.
+async fn take_files(
+    state: &AppState,
+    id: Uuid,
+    found: &WorkspaceToClose,
+    generation: i64,
+    said: &mut Vec<String>,
+) -> Result<(), String> {
+    if found.provider != WORKTREE || found.is_shared() {
+        return Ok(());
+    }
+    let (Some(folder), Some(repository)) = (&found.folder, &found.repository) else {
+        return Ok(());
+    };
+    let kept =
+        |branch: &String| format!("What was not committed is saved on the branch \"{branch}\".");
+    said.extend(found.rescued.iter().map(kept));
+    let plan = ClosePlan {
+        project: PathBuf::from(repository),
+        folder: PathBuf::from(folder),
+        branch: found.branch.clone().filter(|_| found.own_branch),
+        base: found.base.clone(),
+        rescue: rescue_branch(found.task.as_deref(), id),
+        saved: found.rescued.last().cloned(),
+        removing: found.removing,
+    };
+    let failed = |err: GitError| err.to_string();
+    let saved = save_work(&plan).await.map_err(failed)?;
+    said.extend(saved.rescued.iter().map(kept));
+    let noted = state
+        .store
+        .note_workspace_removal(id, generation, saved.rescued.as_deref())
+        .await
+        .map_err(not_noted(id))?;
+    if !noted {
+        return Err("Another closing of this workspace began meanwhile".to_owned());
+    }
+    let removed = remove_worktree(&plan, &saved).await.map_err(failed)?;
+    said.extend(removed.warnings);
+    Ok(())
+}
+
+/// Close it, and save how that went.
 async fn clean_up(
     state: &AppState,
     id: Uuid,
     found: &WorkspaceToClose,
     generation: i64,
+    mut said: Vec<String>,
 ) -> Result<Vec<String>, String> {
-    let mut said = Vec::new();
-    if found.provider == WORKTREE
-        && let (Some(folder), Some(repository)) = (&found.folder, &found.repository)
-    {
-        let plan = ClosePlan {
-            project: PathBuf::from(repository),
-            folder: PathBuf::from(folder),
-            branch: found.branch.clone().filter(|_| found.own_branch),
-            base: found.base.clone(),
-            rescue: rescue_branch(found.task.as_deref(), id),
-        };
-        let closed = close_worktree(&plan).await.map_err(|err| err.to_string())?;
-        if let Some(branch) = closed.rescued {
-            said.push(format!(
-                "What was not committed is saved on the branch \"{branch}\"."
-            ));
-        }
-        said.extend(closed.warnings);
+    let done = take_files(state, id, found, generation, &mut said).await;
+    if let Err(why) = &done {
+        tracing::warn!(%id, why, "a workspace was not cleaned up");
+        said.insert(0, why.clone());
     }
     let reason = (!said.is_empty()).then(|| said.join(" | "));
     let ended = state
         .store
-        .end_workspace_close(id, generation, true, reason.as_deref())
+        .end_workspace_close(id, generation, done.is_ok(), reason.as_deref())
         .await;
-    match ended {
-        Ok(true) => Ok(said),
-        Ok(false) => Err("Another closing of this workspace began meanwhile".to_owned()),
-        Err(err) => {
-            tracing::error!(%id, ?err, "a workspace is closed and not saved as such");
-            Err("Its files are gone, but that could not be saved. Close it again".to_owned())
-        }
+    let ended = ended.map_err(not_noted(id))?;
+    match done {
+        Ok(()) if ended => Ok(said),
+        Ok(()) => Err("Another closing of this workspace began meanwhile".to_owned()),
+        Err(_) => Err(reason.unwrap_or_default()),
     }
 }
 
 async fn close(state: &AppState, id: Uuid) -> Result<Vec<String>, ApiError> {
+    let turn = Closing::of(id);
+    let turn = turn.ok_or_else(|| ApiError::conflict("This workspace is being closed already"))?;
     let found = state.store.workspace_to_close(id).await?;
     if ![WORKTREE, FOLDER].contains(&found.provider.as_str()) {
         return Err(ApiError::validation(format!(
@@ -277,30 +362,25 @@ async fn close(state: &AppState, id: Uuid) -> Result<Vec<String>, ApiError> {
             found.provider
         )));
     }
-    let readiness = assess(id, &found, state_of(&found).await);
+    let git = state_of(&found).await;
+    let said: Vec<String> = git.iter().flatten().filter_map(ignored).collect();
+    let readiness = assess(id, &found, git);
     if let Some(why) = readiness["blockingReasons"][0].as_str() {
         return Err(ApiError::conflict(why));
     }
-    let (found, generation) = state.store.begin_workspace_close(id).await?;
-    // It goes on when whoever asked for it does not wait.
+    // It goes on when whoever asked for it does not wait, and the server
+    // waits for it.
     let task = {
-        let state = state.clone();
-        tokio::spawn(async move {
-            let done = clean_up(&state, id, &found, generation).await;
-            if let Err(why) = &done {
-                tracing::warn!(%id, why, "a workspace was not cleaned up");
-                let store = &state.store;
-                let saved = store.end_workspace_close(id, generation, false, Some(why));
-                if let Err(err) = saved.await {
-                    tracing::error!(%id, ?err, "why a workspace was not cleaned up is not saved");
-                }
-            }
-            done
+        let (state, jobs) = (state.clone(), state.workspace_jobs.clone());
+        jobs.spawn(async move {
+            let _turn = turn;
+            let (found, generation) = state.store.begin_workspace_close(id).await?;
+            Ok::<_, StoreError>(clean_up(&state, id, &found, generation, said).await)
         })
     };
     let done = task
         .await
-        .map_err(|err| ApiError::internal(format!("closing a workspace: {err}")))?;
+        .map_err(|err| ApiError::internal(format!("closing a workspace: {err}")))??;
     done.map_err(|why| ApiError::conflict(format!("The workspace could not be closed: {why}")))
 }
 

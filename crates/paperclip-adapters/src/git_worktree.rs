@@ -78,6 +78,14 @@ pub enum GitError {
     Nested(String),
     #[error("Files changed while the worktree was closed. Try again.")]
     StillUsed,
+    #[error("Somebody locked the worktree with git. Unlock it first.")]
+    Locked,
+    /// As when the folder of the project got another name.
+    #[error(
+        "The folder this worktree was kept in is not there any more. Bring it back, or close the \
+         workspace of the task."
+    )]
+    PlaceGone,
     #[error("git took too long")]
     Timeout,
     /// By somebody else; it could not clean up.
@@ -493,8 +501,12 @@ pub(crate) struct Known {
     pub(crate) folder: PathBuf,
     /// The full name of its branch.
     pub(crate) on: Option<String>,
+    /// The commit it is on.
+    pub(crate) head: Option<String>,
     /// Git was stopped while it wrote the files.
-    unfinished: bool,
+    pub(crate) unfinished: bool,
+    /// Somebody wants it to stay.
+    pub(crate) locked: bool,
 }
 
 /// All of them, the repository's own folder first.
@@ -509,13 +521,20 @@ pub(crate) async fn worktrees(repository: &Path) -> Result<Vec<Known>, GitError>
             found.push(Known {
                 folder: real.unwrap_or(folder),
                 on: None,
+                head: None,
                 unfinished: false,
+                locked: false,
             });
         } else if let Some(last) = found.last_mut() {
             if let Some(branch) = line.strip_prefix("branch ") {
                 last.on = Some(branch.to_owned());
             }
+            if let Some(head) = line.strip_prefix("HEAD ") {
+                let none = head.bytes().all(|byte| byte == b'0');
+                last.head = (!none).then(|| head.to_owned());
+            }
             last.unfinished |= line == "locked initializing";
+            last.locked |= line == "locked" || line.starts_with("locked ");
         }
     }
     Ok(found)
@@ -577,6 +596,13 @@ pub async fn place_of(plan: &WorktreePlan) -> Result<WorktreePlace, GitError> {
         Some((parent, name)) => {
             let usual = repository.join(USUAL_PARENT[0]).join(USUAL_PARENT[1]);
             let parent = (parent != usual).then_some(parent);
+            // Made again, it would be a new one far from the work.
+            if let Some(parent) = parent
+                && plan.parent.as_deref() != Some(parent)
+                && !tokio::fs::try_exists(parent).await?
+            {
+                return Err(GitError::PlaceGone);
+            }
             parent_of(&repository, parent).await?.join(name)
         }
         None => {
@@ -587,12 +613,17 @@ pub async fn place_of(plan: &WorktreePlan) -> Result<WorktreePlace, GitError> {
     Ok(WorktreePlace { repository, folder })
 }
 
-/// Whether git wrote the files of a worktree to the end: it writes the index
-/// after them.
-async fn has_index(repository: &Path, folder: &Path) -> Result<bool, GitError> {
+/// Where the repository notes what it knows of a worktree.
+pub(crate) async fn notes_of(
+    repository: &Path,
+    folder: &Path,
+) -> Result<Option<PathBuf>, GitError> {
     let all = store_of(repository).await?.join("worktrees");
     let own = folder.join(".git");
-    let mut all = tokio::fs::read_dir(all).await?;
+    let mut all = match tokio::fs::read_dir(all).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        all => all?,
+    };
     while let Some(one) = all.next_entry().await? {
         let named = tokio::fs::read_to_string(one.path().join("gitdir")).await;
         let Ok(named) = named else {
@@ -605,11 +636,20 @@ async fn has_index(repository: &Path, folder: &Path) -> Result<bool, GitError> {
             None => None,
         };
         if named == own || real.as_deref() == Some(folder) {
-            return Ok(tokio::fs::try_exists(one.path().join("index")).await?);
+            return Ok(Some(one.path()));
         }
     }
-    // Not known where: nothing is taken away.
-    Ok(true)
+    Ok(None)
+}
+
+/// Whether git wrote the files of a worktree to the end: it writes the index
+/// after them.
+pub(crate) async fn has_index(repository: &Path, folder: &Path) -> Result<bool, GitError> {
+    match notes_of(repository, folder).await? {
+        Some(notes) => Ok(tokio::fs::try_exists(notes.join("index")).await?),
+        // Not known where: nothing is taken away.
+        None => Ok(true),
+    }
 }
 
 /// Make the worktree, or find it again.
@@ -713,9 +753,11 @@ pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
     if let Err(err) = ask(&repository, &args).await {
         // Else it would be taken for somebody else's the next time. Git does
         // so only while nothing was added to it.
+        if exists || !matches!(err, GitError::Failed(_)) {
+            return Err(err);
+        }
         let known = worktrees(&repository).await?;
-        let used = known.iter().any(|one| one.on.as_ref() == Some(&full));
-        if !exists && !used && matches!(err, GitError::Failed(_)) {
+        if !known.iter().any(|one| one.on.as_ref() == Some(&full)) {
             let args = ["update-ref", "--no-deref", "-d", &full, &base.hash];
             maybe(&repository, &args).await?;
         }
@@ -1017,6 +1059,21 @@ pub(crate) mod tests {
             (again.folder, again.branch.as_str()),
             (made.folder, "other")
         );
+    }
+
+    /// The project got another name; the worktree is still in the old one.
+    #[tokio::test]
+    async fn a_worktree_is_not_made_again_away_from_its_work() {
+        let home = Home::new();
+        let made = home.made("one", None).await;
+        std::fs::rename(home.0.join("near"), home.0.join("moved")).unwrap();
+        let mut plan = home.plan("one", None);
+        plan.folder = home.0.join("moved");
+        plan.place = Some(made.folder);
+        plan.same_work = true;
+        let why = make_worktree(&plan).await.unwrap_err();
+        assert!(matches!(why, GitError::PlaceGone), "{why}");
+        assert!(!home.0.join("near").exists());
     }
 
     #[tokio::test]

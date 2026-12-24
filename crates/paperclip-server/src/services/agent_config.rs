@@ -20,9 +20,10 @@ const SECRET_NOUNS: [&str; 8] = [
     "password", "passwd", "passcode", "pwd", "pin", "secret", "token", "key",
 ];
 
-/// Whether what goes by this name is a secret. The key of a skill is not.
+/// Whether what goes by this name is a secret. The key of a skill is not,
+/// nor what an agent is trusted with.
 pub(crate) fn is_secret_name(name: &str) -> bool {
-    is_credential_key(name) && !matches!(name, "key" | "skillKey")
+    is_credential_key(name) && !matches!(name, "key" | "skillKey" | "authorizationPolicy")
 }
 
 fn is_number_secret(name: &str) -> bool {
