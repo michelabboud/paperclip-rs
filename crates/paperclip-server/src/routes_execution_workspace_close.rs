@@ -13,7 +13,7 @@ use paperclip_adapters::git_close::{
 };
 use paperclip_adapters::git_worktree::{GitError, branch_name};
 use paperclip_db::StoreError;
-use paperclip_db::execution_workspace_close::WorkspaceToClose;
+use paperclip_db::execution_workspace_close::{ClosingNote, WorkspaceToClose};
 use paperclip_domain::AgentRole;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -265,7 +265,9 @@ static CLOSINGS: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
 impl Closing {
     fn of(id: Uuid) -> Option<Self> {
         let mut all = CLOSINGS.lock().unwrap_or_else(PoisonError::into_inner);
-        all.insert(id).then_some(Self(id))
+        // Not `then_some`: one that is made and dropped here would wait for
+        // this very lock.
+        all.insert(id).then(|| Self(id))
     }
 }
 
@@ -307,21 +309,33 @@ async fn take_files(
         branch: found.branch.clone().filter(|_| found.own_branch),
         base: found.base.clone(),
         rescue: rescue_branch(found.task.as_deref(), id),
-        saved: found.rescued.last().cloned(),
+        saved: found.saved.clone(),
         removing: found.removing,
     };
     let failed = |err: GitError| err.to_string();
+    let note = async |note: ClosingNote<'_>| -> Result<(), String> {
+        let noted = state.store.note_workspace_closing(id, generation, note);
+        if noted.await.map_err(not_noted(id))? {
+            return Ok(());
+        }
+        Err("Another closing of this workspace began meanwhile".to_owned())
+    };
     let saved = save_work(&plan).await.map_err(failed)?;
     said.extend(saved.rescued.iter().map(kept));
-    let noted = state
-        .store
-        .note_workspace_removal(id, generation, saved.rescued.as_deref())
+    said.extend(saved.warnings.iter().cloned());
+    note(ClosingNote {
+        rescued: saved.rescued.as_deref(),
+        saved: saved.commit.as_deref(),
+        removing: false,
+    })
+    .await?;
+    let begin = note(ClosingNote {
+        removing: true,
+        ..ClosingNote::default()
+    });
+    let removed = remove_worktree(&plan, &saved, begin)
         .await
-        .map_err(not_noted(id))?;
-    if !noted {
-        return Err("Another closing of this workspace began meanwhile".to_owned());
-    }
-    let removed = remove_worktree(&plan, &saved).await.map_err(failed)?;
+        .map_err(failed)?;
     said.extend(removed.warnings);
     Ok(())
 }

@@ -179,7 +179,7 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - C5 While it is closed it is saved as `cleanup_failed`, with the reason. A
   server that stops in the middle leaves that, and it can be closed again:
   what is left is then removed. One that fails before anything was removed is
-  in use again.
+  in use again. Nobody gets a worktree in that folder before that.
 - C8 Only the one worktree is taken from git, never all whose folder is
   missing (`git worktree prune`). One that somebody locked stays.
 - C6 Its branch is deleted when the server made it, the base has all of it,

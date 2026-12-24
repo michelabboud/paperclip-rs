@@ -80,6 +80,9 @@ pub enum GitError {
     StillUsed,
     #[error("Somebody locked the worktree with git. Unlock it first.")]
     Locked,
+    /// Whoever wants it removed could not go on.
+    #[error("{0}")]
+    Kept(String),
     /// As when the folder of the project got another name.
     #[error(
         "The folder this worktree was kept in is not there any more. Bring it back, or close the \

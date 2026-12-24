@@ -56,6 +56,8 @@ pub struct MadeWorktree {
 
 const COLUMNS: &str = "w.id, w.company_id, w.project_id, w.provider_ref, w.branch_name, \
      w.opened_at, w.source_issue_id, w.metadata_json";
+/// Its files can be there, also when it is being closed.
+const THERE: &str = "w.strategy_type = 'git_worktree' AND w.status <> 'archived'";
 const OPEN: &str =
     "w.strategy_type = 'git_worktree' AND w.status <> 'archived' AND w.closed_at IS NULL";
 
@@ -153,7 +155,8 @@ impl Store {
         let mut tx = self.begin_write().await?;
         let task = owner.issue_id.to_string();
         let sql = format!(
-            "SELECT {COLUMNS} FROM execution_workspaces w WHERE w.provider_ref = ? AND {OPEN} \
+            "SELECT {COLUMNS}, w.closed_at FROM execution_workspaces w \
+             WHERE w.provider_ref = ? AND {THERE} \
              ORDER BY w.created_at, w.id"
         );
         let known = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -181,6 +184,13 @@ impl Store {
             if !same || !holds(&task) {
                 return Err(taken());
             }
+            if opt_text(row, "closed_at")?.is_some() {
+                return Err(StoreError::Conflict(
+                    "Closing the last worktree of this task was not finished. Close that \
+                     workspace again, then try again."
+                        .to_owned(),
+                ));
+            }
             mine.get_or_insert((worktree(row)?, metadata));
         }
         let fresh = mine.is_none();
@@ -199,7 +209,7 @@ impl Store {
                 )
             };
             let sql = format!(
-                "SELECT COUNT(*) FROM execution_workspaces w WHERE {OPEN} \
+                "SELECT COUNT(*) FROM execution_workspaces w WHERE {THERE} \
                  AND (w.source_issue_id IS NULL OR w.source_issue_id <> ?) \
                  AND (w.branch_name = ? OR {} = ?) AND (w.project_workspace_id = ? OR {} = ?)",
                 part(LAST_BRANCH),

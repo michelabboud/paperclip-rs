@@ -33,6 +33,8 @@ pub struct WorkspaceToClose {
     pub own_branch: bool,
     /// The branches with what was not committed, the latest last.
     pub rescued: Vec<String>,
+    /// The commit that has all that was in it.
+    pub saved: Option<String>,
     /// Removing its files began.
     pub removing: bool,
     /// The task it was made for, as people name it.
@@ -41,6 +43,17 @@ pub struct WorkspaceToClose {
     pub tasks: Vec<ClosingTask>,
     /// One of them is worked on right now.
     pub running: bool,
+}
+
+/// How far a closing came. What is not said stays as it was.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClosingNote<'a> {
+    /// The new branch with what was not committed.
+    pub rescued: Option<&'a str>,
+    /// The commit that has all that was in it.
+    pub saved: Option<&'a str>,
+    /// Its files go from now on.
+    pub removing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +144,7 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
             .or(opt_text(&row, "project_cwd")?),
         own_branch: metadata["createdByRuntime"] == true,
         rescued: rescued.map(str::to_owned).collect(),
+        saved: metadata[CLOSING]["saved"].as_str().map(str::to_owned),
         removing: metadata[CLOSING]["removing"] == true,
         task: None,
         tasks: Vec::new(),
@@ -185,6 +199,20 @@ impl Store {
         if let Some(why) = found.blockers().into_iter().next() {
             return Err(StoreError::Conflict(why));
         }
+        // The folder is known by its path, and can be that of a newer one.
+        let others: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM execution_workspaces WHERE provider_ref = ? AND id <> ? \
+             AND provider_type = 'git_worktree' AND status <> 'archived'",
+        )
+        .bind(found.folder.clone())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if others > 0 && found.provider == "git_worktree" {
+            return Err(StoreError::Conflict(
+                "The folder of this workspace belongs to another one by now.".to_owned(),
+            ));
+        }
         let mut metadata = metadata_on(&mut tx, id).await?;
         let generation = metadata[GENERATION].as_i64().unwrap_or(0) + 1;
         metadata[GENERATION] = json!(generation);
@@ -207,13 +235,12 @@ impl Store {
         Ok((found, generation))
     }
 
-    /// Save where the work of a workspace that is being closed was put, and
-    /// that its files go from now on. `false` when another closing began.
-    pub async fn note_workspace_removal(
+    /// Save how far a closing came. `false` when another one began.
+    pub async fn note_workspace_closing(
         &self,
         id: Uuid,
         generation: i64,
-        rescued: Option<&str>,
+        note: ClosingNote<'_>,
     ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
         let mut metadata = metadata_on(&mut tx, id).await?;
@@ -221,8 +248,13 @@ impl Store {
             return Ok(false);
         }
         let closing = &mut metadata[CLOSING];
-        closing["removing"] = json!(true);
-        if let Some(rescued) = rescued {
+        if note.removing {
+            closing["removing"] = json!(true);
+        }
+        if let Some(saved) = note.saved {
+            closing["saved"] = json!(saved);
+        }
+        if let Some(rescued) = note.rescued {
             let known = closing["rescued"].take();
             let mut known = known.as_array().cloned().unwrap_or_default();
             known.push(json!(rescued));

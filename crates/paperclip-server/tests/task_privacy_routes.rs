@@ -6575,6 +6575,7 @@ async fn a_run_gets_the_worktree_of_its_task() {
 async fn a_worktree_is_closed_without_losing_work() {
     use paperclip_adapters::git_worktree::{WorktreePlan, make_worktree};
     use paperclip_db::StoreError;
+    use paperclip_db::execution_workspace_close::ClosingNote;
     use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
     use paperclip_db::task_worktrees::{MadeWorktree, NewWorktree, WorktreeOwner};
 
@@ -6788,9 +6789,12 @@ async fn a_worktree_is_closed_without_losing_work() {
     git(&["branch", "saved"]);
     let (_, second) = w.store.begin_workspace_close(two_id).await.unwrap();
     let noted = async |generation| {
-        let noted = w
-            .store
-            .note_workspace_removal(two_id, generation, Some("saved"));
+        let note = ClosingNote {
+            rescued: Some("saved"),
+            saved: Some("saved"),
+            removing: true,
+        };
+        let noted = w.store.note_workspace_closing(two_id, generation, note);
         noted.await.unwrap()
     };
     assert!(!noted(first).await && noted(second).await);
@@ -6798,12 +6802,40 @@ async fn a_worktree_is_closed_without_losing_work() {
     std::fs::write(folder.join("rest"), "rest").unwrap();
     let told = end(second).await;
     assert_eq!(told["status"], "cleanup_failed");
-    let (status, told) = w.send("PATCH", &two, STRANGER, archive()).await;
-    assert_eq!(
-        (status, &told["status"]),
-        (ok, &json!("archived")),
-        "{told}"
-    );
+    // Nobody gets that folder before it is closed, nor its own task.
+    let foreign = w.task("Foreign", Some(site)).await;
+    for task in [next, foreign] {
+        let owner = WorktreeOwner {
+            company_id: w.company,
+            issue_id: task,
+            project_id: site,
+            project_workspace_id: workspace,
+        };
+        let new = NewWorktree {
+            repository: repository.to_string_lossy().into_owned(),
+            folder: folder.to_string_lossy().into_owned(),
+            branch: "two".to_owned(),
+            taken: false,
+            base: None,
+            repo_url: None,
+        };
+        let refused = w.store.claim_worktree(&owner, &new).await;
+        assert!(matches!(refused, Err(StoreError::Conflict(_))));
+    }
+    // Sent twice, it is closed once, and neither waits for ever.
+    let both = async {
+        tokio::join!(
+            w.send("PATCH", &two, STRANGER, archive()),
+            w.send("PATCH", &two, STRANGER, archive()),
+        )
+    };
+    let limit = std::time::Duration::from_secs(120);
+    let (first, second) = tokio::time::timeout(limit, both).await.unwrap();
+    let ends = [first.0, second.0];
+    assert!(ends.contains(&ok), "{} {}", first.1, second.1);
+    assert!(ends.iter().all(|end| [ok, conflict].contains(end)));
+    let (_, told) = w.send("GET", &two, STRANGER, None).await;
+    assert_eq!(told["status"], "archived", "{told}");
     assert!(
         told["cleanupReason"]
             .as_str()
