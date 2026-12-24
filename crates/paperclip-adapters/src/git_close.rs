@@ -21,8 +21,10 @@ const NAMES_SHOWN: usize = 3;
 const NAMES_AT_ONCE: usize = 200;
 /// The files that say what git ignores.
 const RULES: &str = ":(glob)**/.gitignore";
-/// Where git notes the changes it put aside before a rebase or merge.
-const ASIDE: [&str; 3] = [
+/// Where git notes the changes it put aside before a rebase or merge, and
+/// what is being merged.
+const ASIDE: [&str; 4] = [
+    "MERGE_HEAD",
     "rebase-merge/autostash",
     "rebase-apply/autostash",
     "MERGE_AUTOSTASH",
@@ -483,12 +485,13 @@ async fn snapshot(
             }
             Err(_) => continue,
         };
-        let hash = hash.trim();
-        if !hash.is_empty()
-            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && let Some(hash) = hash_of(repository, hash).await?
-        {
-            aside.push(hash);
+        for hash in hash.split_whitespace() {
+            if hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && let Some(hash) = hash_of(repository, hash).await?
+                && !aside.contains(&hash)
+            {
+                aside.push(hash);
+            }
         }
     }
     let found = Snapshot {
@@ -720,7 +723,7 @@ async fn save_now(plan: &ClosePlan) -> Result<Saved, GitError> {
         let args = ["update-ref", "--create-reflog", &name, hash, ""];
         ask(&repository, &args).await
     };
-    let message = "Saved when the worktree was closed";
+    let message = "What was not committed in the worktree";
     if !gone && (known.is_none() || is_half_gone(plan).await?) {
         // What was there is saved; somebody can have put more there since.
         let mut saved = Saved {
@@ -776,7 +779,7 @@ async fn save_now(plan: &ClosePlan) -> Result<Saved, GitError> {
         if changed {
             let mut parents = vec![now.head.clone()];
             if staged {
-                let message = "Staged when the worktree was closed";
+                let message = "What was staged in the worktree";
                 parents.push(commit(&now.index, &[&now.head], message).await?);
             }
             parents.extend(now.aside.iter().cloned());
@@ -929,9 +932,74 @@ pub async fn branch_against(
     Ok((Some(hash), Some(holds)))
 }
 
+/// Something in the folder that is not in `work`, which has all that was
+/// saved, and that would go when git writes one of these trees there.
+async fn in_the_way(
+    repository: &Path,
+    folder: &Path,
+    work: &str,
+    trees: &[&str],
+) -> Result<Option<String>, GitError> {
+    let scratch = Scratch::new().await?;
+    let index = scratch.0.join("saved");
+    let index = index.to_string_lossy();
+    let with = [("GIT_INDEX_FILE", &*index)];
+    let run = async |args: &[&str]| git(folder, args, LOCAL_TIMEOUT, &with).await;
+    run(&["read-tree", work]).await?;
+    let names = |said: String| -> Vec<String> {
+        let names = said.split('\0').filter(|name| !name.is_empty());
+        names.map(str::to_owned).collect()
+    };
+    // As one that is to be added, but was not: git forgets it with the index.
+    let held: HashSet<String> = names(run(&["ls-files", "-z"]).await?).into_iter().collect();
+    for name in names(ask(folder, &["ls-files", "-z"]).await?) {
+        if !held.contains(&name) && !is_gone(&folder.join(&name)).await.unwrap_or(false) {
+            return Ok(Some(name));
+        }
+    }
+    // Where files come that are not there now: what is in that place, below
+    // it, or instead of a folder above it.
+    let mut places = std::collections::BTreeSet::new();
+    for tree in trees {
+        let args = [
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=D",
+            tree,
+            work,
+        ];
+        for name in names(ask(repository, &args).await?) {
+            if name.contains(char::REPLACEMENT_CHARACTER) {
+                // Not to be asked about by this name.
+                return Ok(Some(name));
+            }
+            let above = Path::new(&name).ancestors().skip(1);
+            for above in above.filter(|above| !above.as_os_str().is_empty()) {
+                let found = tokio::fs::symlink_metadata(folder.join(above)).await;
+                if found.is_ok_and(|found| !found.is_dir()) {
+                    places.insert(above.to_string_lossy().into_owned());
+                }
+            }
+            places.insert(name);
+        }
+    }
+    let places: Vec<&str> = places.iter().map(String::as_str).collect();
+    for some in places.chunks(NAMES_AT_ONCE) {
+        let args = ["--literal-pathspecs", "ls-files", "--others", "-z", "--"];
+        let found = names(run(&[&args[..], some].concat()).await?);
+        if let Some(first) = found.into_iter().next() {
+            return Ok(Some(first));
+        }
+    }
+    Ok(None)
+}
+
 /// Put the worktree on another branch after [`save_work`], without what was
-/// not committed. Nothing changes when it is not as it was saved. Files git
-/// ignores stay; when one is in the way, the branch is not changed.
+/// not committed. Nothing changes when it is not as it was saved, or when a
+/// file git ignores is in the way. Else those stay.
 pub async fn back_to_branch(plan: &ClosePlan, saved: &Saved, branch: &str) -> Result<(), GitError> {
     let folder = &plan.folder;
     let Some((repository, Some(known), false)) = found(plan).await? else {
@@ -975,6 +1043,10 @@ pub async fn back_to_branch(plan: &ClosePlan, saved: &Saved, branch: &str) -> Re
     let mut new = new.split('\0').filter(|name| !name.is_empty());
     if new.any(|name| !held.contains(name)) {
         return Err(GitError::StillUsed);
+    }
+    let trees = [now.head.as_str(), full.as_str()];
+    if let Some(first) = in_the_way(&repository, folder, &now.work, &trees).await? {
+        return Err(GitError::InTheWay(first));
     }
     ask(folder, &["clean", "--quiet", "--force", "-d"]).await?;
     ask(folder, &["reset", "--quiet", "--hard", "HEAD"]).await?;
@@ -1137,8 +1209,81 @@ mod tests {
             ..plan
         };
         let saved = save_work(&plan).await.unwrap();
-        assert!(back_to_branch(&plan, &saved, "tracks").await.is_err());
+        let refused = back_to_branch(&plan, &saved, "tracks").await;
+        assert!(matches!(&refused, Err(GitError::InTheWay(name)) if name == "secret"));
         assert_eq!(std::fs::read_to_string(here("secret")).unwrap(), "mine");
+        assert!(here("more").exists());
+    }
+
+    #[tokio::test]
+    async fn what_git_ignores_now_and_once_knew_is_not_written_over() {
+        // Each on a branch of its own that has `.env`, `data` and `a/b`.
+        type Change = fn(&Path);
+        let cases: [(&str, &str, Change); 4] = [
+            (".env", ".env", |at| {
+                std::fs::write(at.join(".env"), "real").unwrap();
+            }),
+            ("data", "data/x", |at| {
+                std::fs::remove_file(at.join("data")).unwrap();
+                std::fs::create_dir(at.join("data")).unwrap();
+                std::fs::write(at.join("data/x"), "real").unwrap();
+            }),
+            ("a/b", "a", |at| {
+                std::fs::remove_dir_all(at.join("a")).unwrap();
+                std::fs::write(at.join("a"), "real").unwrap();
+            }),
+            ("", "secret", |at| {
+                std::fs::write(at.join("secret"), "real").unwrap();
+            }),
+        ];
+        let home = Home::new();
+        for (turn, (untracked, in_the_way, change)) in cases.into_iter().enumerate() {
+            let one = made(&home, &format!("one-{turn}")).await;
+            let at = one.folder.to_string_lossy().into_owned();
+            for name in [".env", "data", "a/b"] {
+                let path = one.folder.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "committed").unwrap();
+            }
+            home.git(&at, &["add", "."]);
+            home.git(&at, &["commit", "-q", "-m", "all"]);
+            home.git(&at, &["checkout", "-q", "-b", &format!("other-{turn}")]);
+            if !untracked.is_empty() {
+                home.git(&at, &["rm", "-q", "--cached", untracked]);
+            }
+            std::fs::write(one.folder.join(".gitignore"), format!("/{in_the_way}\n")).unwrap();
+            change(&one.folder);
+            if untracked.is_empty() {
+                home.git(&at, &["add", "--force", "--intent-to-add", in_the_way]);
+            }
+            let plan = ClosePlan {
+                rescue: format!("rescue-{turn}"),
+                ..plan(&home, &one)
+            };
+            let saved = save_work(&plan).await.unwrap();
+            let refused = back_to_branch(&plan, &saved, &one.branch).await;
+            let named = matches!(&refused, Err(GitError::InTheWay(name)) if name == in_the_way);
+            assert!(named, "{in_the_way} {refused:?}");
+            let left = std::fs::read_to_string(one.folder.join(in_the_way)).unwrap();
+            assert_eq!(left, "real");
+            assert!(one.folder.join(".gitignore").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_being_merged_is_saved_as_well() {
+        let home = Home::new();
+        let one = made(&home, "one").await;
+        let at = one.folder.to_string_lossy().into_owned();
+        home.git(&at, &["checkout", "-q", "-b", "gone"]);
+        let theirs = home.commit(&at, "theirs");
+        home.git(&at, &["checkout", "-q", "one"]);
+        home.git(&at, &["merge", "-q", "--no-commit", "--no-ff", "gone"]);
+        home.git(&at, &["branch", "-q", "-D", "gone"]);
+        let saved = save_work(&plan(&home, &one)).await.unwrap();
+        let rescue = saved.rescued.unwrap();
+        let holds = ["merge-base", "--is-ancestor", &theirs, &rescue];
+        home.git(&at, &holds);
     }
 
     #[tokio::test]

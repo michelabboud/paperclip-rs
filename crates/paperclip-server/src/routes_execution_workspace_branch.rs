@@ -181,7 +181,7 @@ async fn correct(
                 "Execution workspace branch reconciliation requires a clean worktree".to_owned(),
             );
         }
-        let saved = state.store.end_branch_correction(id, Some(to), None).await;
+        let saved = state.store.end_branch_correction(id, Some(to)).await;
         return match saved.map_err(failed) {
             Ok(()) => Ok(Outcome {
                 inspection,
@@ -211,9 +211,19 @@ async fn correct(
         Err(err) => return refuse(format!("The work there could not be saved: {err}")),
     };
     let rescued = saved.rescued.as_deref();
+    // Should the server stop meanwhile, people still find it.
+    if let Some(rescued) = rescued
+        && let Err(why) = state
+            .store
+            .note_rescue_branch(id, rescued)
+            .await
+            .map_err(failed)
+    {
+        return refuse(why);
+    }
     let back = back_to_branch(&plan, &saved, from).await;
     let branch = back.is_ok().then_some(from);
-    let noted = state.store.end_branch_correction(id, branch, rescued).await;
+    let noted = state.store.end_branch_correction(id, branch).await;
     let kept = rescued.map_or_else(String::new, |rescued| {
         format!(" What was not committed is saved on the branch \"{rescued}\".")
     });
@@ -326,12 +336,12 @@ async fn reconcile(
             let Some(claim) = store.start_site_job(site, &new).await? else {
                 return Ok(None);
             };
-            let done = match store.begin_branch_correction(id, &from).await {
+            let done = match store.begin_branch_correction(id, &from, claim.id()).await {
                 Ok(()) => {
                     let done =
                         beating(store, &claim, correct(&state, id, &found, &from, mode)).await;
                     if done.is_err()
-                        && let Err(err) = store.end_branch_correction(id, None, None).await
+                        && let Err(err) = store.end_branch_correction(id, None).await
                     {
                         // Without the command it counts no more.
                         tracing::warn!(?err, %id, "a workspace is still marked");

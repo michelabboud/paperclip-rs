@@ -162,6 +162,19 @@ pub(super) async fn runs_on(
         .any(|(id, seen)| *seen >= since || Uuid::parse_str(id).is_ok_and(|id| live.contains(&id))))
 }
 
+/// Whether this command runs, and is not left behind.
+pub(super) async fn still_runs_on(conn: &mut AnyConnection, id: &str) -> StoreResult<bool> {
+    let seen: Option<String> = sqlx::query_scalar(
+        "SELECT updated_at FROM workspace_operations WHERE id = ? AND status = 'running'",
+    )
+    .bind(id.to_owned())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let since = fmt_time(now() - ABANDONED_AFTER);
+    let here = Uuid::parse_str(id).is_ok_and(|id| live().contains(&id));
+    Ok(seen.is_some_and(|seen| here || seen >= since))
+}
+
 /// Whether the workspace is free for a command. A server that stopped in the
 /// middle left its own as running; that is put right.
 async fn free_on(conn: &mut AnyConnection, of: Of, workspace_id: Uuid) -> StoreResult<bool> {

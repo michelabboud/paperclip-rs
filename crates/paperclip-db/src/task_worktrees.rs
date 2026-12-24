@@ -36,6 +36,8 @@ pub struct TaskWorktree {
     pub not_agreed: Option<String>,
     /// It was closed, and is opened again by the claim.
     pub closed: bool,
+    /// It was closed, and opening it again was not finished.
+    pub reopening: bool,
     /// The branches with what was not committed when it was closed.
     pub rescued: Vec<String>,
     /// Said for this one alone, over what its project and task say.
@@ -105,8 +107,10 @@ const NOT_AGREED: &str = "notAgreed";
 const REOPENING: &str = "reopening";
 /// What people said for this one alone.
 pub(super) const OWN: &str = "ownConfig";
-/// Its branch is being put right, for as long as a command runs in it.
+/// The command that puts its branch right. Without that it means nothing.
 const CORRECTING: &str = "correctingBranch";
+/// Why a run does not get a worktree yet.
+pub const BEING_CORRECTED: &str = "The branch of this worktree is being put right";
 /// The branches that closing it made before it was opened again.
 const RESCUED: &str = "rescued";
 /// Its folder is not there, or not whole yet.
@@ -130,6 +134,14 @@ fn strings(list: &Value) -> Vec<String> {
     list.filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
+/// Where the work is of when it was closed, also when opening it again was
+/// begun since.
+fn rescued_of(metadata: &Value) -> Vec<String> {
+    let mut all = strings(&metadata[REOPENING]["closing"]["rescued"]);
+    all.extend(strings(&metadata["closing"]["rescued"]));
+    all
+}
+
 fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
     let metadata = opt_json(row, "metadata_json")?.unwrap_or_default();
     let own = |key: &str| {
@@ -145,7 +157,8 @@ fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
         prepared: metadata[PREPARED] == true,
         not_agreed: mark_of(&metadata),
         closed: text(row, "status")? == "archived",
-        rescued: strings(&metadata["closing"]["rescued"]),
+        reopening: metadata[REOPENING].is_object(),
+        rescued: rescued_of(&metadata),
         own: WorktreeCommands {
             provision: own("provisionCommand"),
             runtime_provision: own("runtimeProvisionCommand"),
@@ -205,7 +218,7 @@ async fn reopen_on(
     new: &NewWorktree,
 ) -> StoreResult<Option<(TaskWorktree, Value)>> {
     let sql = format!(
-        "SELECT {COLUMNS}, w.closed_at, w.cleanup_reason FROM execution_workspaces w \
+        "SELECT {COLUMNS}, w.closed_at, w.cleanup_reason, w.cwd FROM execution_workspaces w \
          WHERE w.id = ? AND w.company_id = ? AND w.source_issue_id = ? \
          AND w.status = 'archived' AND w.strategy_type = 'git_worktree'"
     );
@@ -228,10 +241,20 @@ async fn reopen_on(
     // One that still ends a closing of before finds another number.
     let generation = metadata["lifecycleGeneration"].as_i64().unwrap_or(0) + 1;
     metadata["lifecycleGeneration"] = json!(generation);
+    let rescued = rescued_of(&metadata);
+    let mut closing = metadata["closing"].take();
+    if !rescued.is_empty() {
+        if !closing.is_object() {
+            closing = json!({});
+        }
+        closing["rescued"] = json!(rescued);
+    }
     metadata[REOPENING] = json!({
         "closedAt": opt_text(&row, "closed_at")?,
         "cleanupReason": opt_text(&row, "cleanup_reason")?,
-        "closing": metadata["closing"].take(),
+        "cwd": opt_text(&row, "cwd")?,
+        "providerRef": opt_text(&row, "provider_ref")?,
+        "closing": closing,
     });
     let stamp = fmt_time(now());
     sqlx::query(
@@ -263,14 +286,22 @@ async fn close_again_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<bool>
         return Ok(false);
     };
     metadata["closing"] = before["closing"].take();
+    if let Some(all) = metadata.as_object_mut() {
+        all.remove(MAKING);
+    }
+    let said = |key: &str| before[key].as_str().map(str::to_owned);
     let stamp = fmt_time(now());
     sqlx::query(
         "UPDATE execution_workspaces SET status = 'archived', closed_at = COALESCE(?, ?), \
-         cleanup_reason = ?, metadata_json = ?, updated_at = ? WHERE id = ?",
+         cleanup_reason = ?, cwd = COALESCE(?, cwd), \
+         provider_ref = COALESCE(?, provider_ref), metadata_json = ?, updated_at = ? \
+         WHERE id = ?",
     )
-    .bind(before["closedAt"].as_str().map(str::to_owned))
+    .bind(said("closedAt"))
     .bind(&stamp)
-    .bind(before["cleanupReason"].as_str().map(str::to_owned))
+    .bind(said("cleanupReason"))
+    .bind(said("cwd"))
+    .bind(said("providerRef"))
     .bind(metadata.to_string())
     .bind(&stamp)
     .bind(id.to_string())
@@ -339,9 +370,14 @@ impl Store {
     }
 
     /// Keep runs and services out while its branch is put right. The command
-    /// that does it has the workspace already. `from` is the branch that was
-    /// recorded when somebody looked.
-    pub async fn begin_branch_correction(&self, id: Uuid, from: &str) -> StoreResult<()> {
+    /// `command` that does it has the workspace already. `from` is the branch
+    /// that was recorded when somebody looked.
+    pub async fn begin_branch_correction(
+        &self,
+        id: Uuid,
+        from: &str,
+        command: Uuid,
+    ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         let refuse = |why: &str| Err(StoreError::Conflict(why.to_owned()));
         let row = sqlx::query(
@@ -373,7 +409,29 @@ impl Store {
         }
         let metadata = opt_json(&row, "metadata_json")?.filter(Value::is_object);
         let mut metadata = metadata.unwrap_or(json!({}));
-        metadata[CORRECTING] = json!(true);
+        metadata[CORRECTING] = json!(command);
+        sqlx::query("UPDATE execution_workspaces SET metadata_json = ? WHERE id = ?")
+            .bind(metadata.to_string())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx.commit().await?)
+    }
+
+    /// The branch that has what was not committed, before that goes from the
+    /// folder.
+    pub async fn note_rescue_branch(&self, id: Uuid, rescued: &str) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query("SELECT metadata_json FROM execution_workspaces WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("execution workspace {id}")))?;
+        let metadata = opt_json(&row, "metadata_json")?.filter(Value::is_object);
+        let mut metadata = metadata.unwrap_or(json!({}));
+        let mut all = strings(&metadata[RESCUED]);
+        all.push(rescued.to_owned());
+        metadata[RESCUED] = json!(all);
         sqlx::query("UPDATE execution_workspaces SET metadata_json = ? WHERE id = ?")
             .bind(metadata.to_string())
             .bind(id.to_string())
@@ -383,13 +441,8 @@ impl Store {
     }
 
     /// It is done, or was given up. `branch` is the one that is recorded and
-    /// checked out now; `rescued` has what was not committed.
-    pub async fn end_branch_correction(
-        &self,
-        id: Uuid,
-        branch: Option<&str>,
-        rescued: Option<&str>,
-    ) -> StoreResult<()> {
+    /// checked out now.
+    pub async fn end_branch_correction(&self, id: Uuid, branch: Option<&str>) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT name, branch_name, metadata_json FROM execution_workspaces WHERE id = ?",
@@ -407,11 +460,6 @@ impl Store {
             if branch.is_some() {
                 all.remove(LAST_BRANCH);
             }
-        }
-        if let Some(rescued) = rescued {
-            let mut all = strings(&metadata[RESCUED]);
-            all.push(rescued.to_owned());
-            metadata[RESCUED] = json!(all);
         }
         if let Some(branch) = branch.filter(|now| Some(*now) != before.as_deref()) {
             // Closing does not delete what was not made with it.
@@ -506,19 +554,11 @@ impl Store {
                 ));
             }
             let known = worktree(row)?;
-            let correcting = metadata.as_ref().map(|all| &all[CORRECTING]);
-            if correcting.is_some_and(|word| *word == true)
-                && super::workspace_operations::runs_on(
-                    &mut tx,
-                    super::workspace_operations::Of::Task,
-                    known.id,
-                )
-                .await?
+            let correcting = metadata.as_ref().and_then(|all| all[CORRECTING].as_str());
+            if let Some(command) = correcting
+                && super::workspace_operations::still_runs_on(&mut tx, command).await?
             {
-                return Err(StoreError::Conflict(
-                    "The branch of this worktree is being put right. Try again after that."
-                        .to_owned(),
-                ));
+                return Err(StoreError::Conflict(BEING_CORRECTED.to_owned()));
             }
             mine.get_or_insert((known, metadata));
         }
@@ -610,6 +650,7 @@ impl Store {
                     prepared: false,
                     not_agreed: before,
                     closed: false,
+                    reopening: false,
                     rescued: Vec::new(),
                     own: WorktreeCommands::default(),
                 };
@@ -689,13 +730,16 @@ impl Store {
                 all.insert(RESCUED.to_owned(), json!(rescued));
             }
         }
+        let recorded = opt_text(&row, "branch_name")?;
         if first {
-            metadata["createdByRuntime"] = json!(made.branch_created);
             metadata["baseRefSha"] = json!(made.base_hash);
+            // That is said of the one that is recorded, and closing deletes it.
+            if recorded.as_ref() == Some(&made.branch) {
+                metadata["createdByRuntime"] = json!(made.branch_created);
+            }
         }
         if made.branch != "HEAD" {
-            let first = opt_text(&row, "branch_name")?;
-            let other = Some(&made.branch).filter(|now| Some(*now) != first.as_ref());
+            let other = Some(&made.branch).filter(|now| Some(*now) != recorded.as_ref());
             metadata[LAST_BRANCH] = json!(other);
         }
         metadata[PREPARED] = json!(made.prepared);

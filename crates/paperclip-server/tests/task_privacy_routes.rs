@@ -6756,6 +6756,51 @@ async fn a_run_gets_the_worktree_of_its_task() {
     assert_eq!((status, &told["status"]), (ok, &json!("active")), "{told}");
     assert_eq!(told["closedAt"], Value::Null);
 
+    // Opening it again that broke off goes on, and says where the work is.
+    // When that fails, it is closed as before.
+    let folder: String = {
+        let sql = "SELECT provider_ref FROM execution_workspaces WHERE id = ?";
+        let folder = sqlx::query_scalar(sql).bind(&tree);
+        folder.fetch_one(w.store.pool()).await.unwrap()
+    };
+    let break_off = async || {
+        git(&["worktree", "remove", "--force", &folder]);
+        let begun = "UPDATE execution_workspaces SET metadata_json = json_set(metadata_json, \
+             '$.reopening', json('{\"closedAt\":\"2026-01-02T00:00:00Z\", \
+             \"closing\":{\"rescued\":[\"the-rescue\"]}}')) WHERE id = ?";
+        w.exec(begun, &[&tree]).await;
+    };
+    break_off().await;
+    work(fourth).await.unwrap();
+    let told: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM heartbeat_run_events WHERE level = 'warn' \
+         AND message LIKE '%is open again%the-rescue%'",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(told, 1);
+    break_off().await;
+    let on: String = {
+        let sql = "SELECT COALESCE(json_extract(metadata_json, '$.lastBranch'), branch_name) \
+             FROM execution_workspaces WHERE id = ?";
+        let on = sqlx::query_scalar(sql).bind(&tree);
+        on.fetch_one(w.store.pool()).await.unwrap()
+    };
+    let elsewhere = home.join("elsewhere");
+    let elsewhere = elsewhere.to_string_lossy();
+    git(&["worktree", "add", "-q", "--force", &elsewhere, &on]);
+    let said = work(fourth).await.unwrap_err();
+    assert!(said.contains("checked out elsewhere"), "{said}");
+    let sql = "SELECT status || ' ' || closed_at FROM execution_workspaces WHERE id = ?";
+    let state = sqlx::query_scalar(sql).bind(&tree);
+    let state: String = state.fetch_one(w.store.pool()).await.unwrap();
+    assert_eq!(state, "archived 2026-01-02T00:00:00Z");
+    // Another name in the settings gets the task a new one.
+    policy(json!({ "type": "git_worktree", "branchTemplate": "another-name" })).await;
+    work(fourth).await.unwrap();
+    assert_ne!(bound(fourth).await.unwrap(), tree);
+
     // The same for what the settings of the project say.
     let strategy = json!({ "type": "git_worktree", "provisionCommand": command,
         "baseRef": "main" });
@@ -7037,6 +7082,7 @@ async fn services_run_in_the_working_copy_of_a_task() {
     let invalid = StatusCode::UNPROCESSABLE_ENTITY;
     for (key, body, expected) in [
         (PLAIN, json!({ "config": own }), forbidden),
+        (AGENT, json!({ "config": own }), forbidden),
         (PLAIN, json!({ "name": "Mine", "config": {} }), ok),
         (
             STRANGER,
@@ -7189,7 +7235,27 @@ async fn services_run_in_the_working_copy_of_a_task() {
     git(&["commit", "-q", "--allow-empty", "-m", "two"]);
     git(&["checkout", "-q", "side"]);
     assert_eq!(correct(STRANGER, forward()).await.0, invalid);
+    // One that is gone, or that it has all of, needs no reason.
+    git(&["checkout", "-q", "-b", "next"]);
+    git(&["branch", "-q", "-D", "one"]);
+    let (status, told) = correct(STRANGER, forward()).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(told["inspection"]["fromBranchRefStatus"], "missing");
+    git(&["branch", "-q", "one", "HEAD"]);
+    git(&["checkout", "-q", "one"]);
+    let (status, told) = correct(STRANGER, forward()).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(told["inspection"]["ancestryVerdict"], "ancestor");
+    git(&["commit", "-q", "--allow-empty", "-m", "three"]);
+    git(&["checkout", "-q", "side"]);
+    // Not while a run works there.
+    let busy = w.run_on(task).await;
+    let set = "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?";
+    w.run(set, busy).await;
     let forced = json!({ "mode": "override", "reason": "We go on there" });
+    assert_eq!(correct(STRANGER, forced.clone()).await.0, conflict);
+    let set = "UPDATE heartbeat_runs SET status = 'failed' WHERE id = ?";
+    w.run(set, busy).await;
     let (status, told) = correct(STRANGER, forced).await;
     assert_eq!(status, ok, "{told}");
     assert_eq!(told["inspection"]["ancestryVerdict"], "diverged");
@@ -7201,8 +7267,8 @@ async fn services_run_in_the_working_copy_of_a_task() {
         .fetch_all(w.store.pool())
         .await
         .unwrap();
-    assert_eq!(said.len(), 2, "{said:?}");
-    assert!(said[0].contains("paperclip/rescue/") && said[1].contains("We go on there"));
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert!(said[0].contains("paperclip/rescue/") && said[3].contains("We go on there"));
     assert_eq!(act("start", STRANGER, json!({})).await.0, ok);
 
     // Closing it ends them first.
