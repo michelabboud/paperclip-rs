@@ -177,7 +177,10 @@ changes only status and folder.
   nameless operator of a local installation. Later runs on the task get them
   too, until its words or agent change, or anybody but that person and the
   task's agent working for them has commented, asked, answered or decided
-  something on it: from then on, runs fail. While a routine names any, only that person changes its
+  something on it: from then on, runs fail. What that agent
+  wrote with a plain key, outside a run, counts as somebody else's. Whom it
+  worked for is not recorded for approvals, and there it counts as theirs.
+  While a routine names any, only that person changes its
   words, variables, agent, place or environment; others may take the
   secrets out, or make the routine work for themselves, and it then uses
   theirs. What else an agent reads, such as documents,

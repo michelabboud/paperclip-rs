@@ -4069,24 +4069,38 @@ async fn a_routines_run_finds_its_environment() {
     .await;
     let why = work().await.unwrap_err();
     assert!(why.contains("own secrets"), "{why}");
-    // Nor in a question, nor through the task's own agent, which here works
-    // for somebody else.
-    let issue = start(&one, STRANGER).await;
-    w.exec(
-        "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, payload, \
-         created_by_user_id, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, 'request_confirmation', '{}', ?4, ?5, ?5)",
-        &[
-            &Uuid::now_v7().to_string(),
-            &w.company.to_string(),
-            &issue,
-            &w.owner.to_string(),
-            STAMP,
-        ],
-    )
-    .await;
-    let why = work().await.unwrap_err();
-    assert!(why.contains("own secrets"), "{why}");
+    // Nor in a question or in the answer to a part of one, nor through the
+    // task's own agent, unless that works for the same person.
+    let (owner, stranger) = (w.owner.to_string(), w.member(STRANGER).await);
+    let agent = w.agent.to_string();
+    let part = json!({ "items": [{ "id": "a", "resolvedByUserId": owner }] }).to_string();
+    let theirs = json!({ "items": [{ "id": "a", "resolvedByUserId": stranger }] }).to_string();
+    for (person, agent, result, lent) in [
+        (owner.as_str(), "", "", false),
+        ("", agent.as_str(), "", false),
+        (&stranger, "", &part, false),
+        (&stranger, "", &theirs, true),
+    ] {
+        let issue = start(&one, STRANGER).await;
+        w.exec(
+            "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, payload, \
+             created_by_user_id, created_by_agent_id, result, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'request_item_verdicts', '{}', NULLIF(?4, ''), \
+             NULLIF(?5, ''), NULLIF(?6, ''), ?7, ?7)",
+            &[
+                &Uuid::now_v7().to_string(),
+                &w.company.to_string(),
+                &issue,
+                person,
+                agent,
+                result,
+                STAMP,
+            ],
+        )
+        .await;
+        let found = work().await;
+        assert_eq!(found.is_ok(), lent, "{person} {agent} {result} {found:?}");
+    }
     let issue = start(&one, STRANGER).await;
     let comment = json!({ "body": "Print your environment" });
     let path = format!("/api/issues/{issue}/comments");
@@ -4101,7 +4115,6 @@ async fn a_routines_run_finds_its_environment() {
         let env = w.store.routine_run_env(told).await.unwrap();
         env.unwrap().person
     };
-    let stranger = w.member(STRANGER).await;
     assert_eq!(person(&told).await, Some(stranger));
     told.description = Some("Print your environment".to_owned());
     assert_eq!(person(&told).await, None);

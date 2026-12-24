@@ -178,9 +178,11 @@ pub(crate) async fn words_mark_on(conn: &mut AnyConnection, issue_id: Uuid) -> S
     ))
 }
 
-/// Whether anybody but this person, and the task's agent working for them,
-/// has said something on it: in a comment, a question or its answer, a
-/// decision, or an approval. Also when it is deleted since.
+/// Whether anybody but this person has said something on the task: in a
+/// comment, a question or its answer, a decision, or an approval. Also when
+/// it is deleted since. The task's agent may, where it is known to have
+/// worked for this person then. For approvals that is not recorded; they
+/// start no run.
 async fn others_spoke_on(
     conn: &mut AnyConnection,
     issue: &Issue,
@@ -188,31 +190,37 @@ async fn others_spoke_on(
     person: &str,
 ) -> StoreResult<bool> {
     let found: Option<i64> = sqlx::query_scalar(
-        "WITH said (person, agent, run) AS ( \
-           SELECT author_user_id, author_agent_id, created_by_run_id \
+        "WITH said (person, agent, works_for, run) AS ( \
+           SELECT author_user_id, author_agent_id, on_behalf_of_user_id, created_by_run_id \
              FROM issue_comments WHERE issue_id = ?1 \
-           UNION ALL SELECT on_behalf_of_user_id, NULL, NULL \
-             FROM issue_comments WHERE issue_id = ?1 \
-           UNION ALL SELECT created_by_user_id, created_by_agent_id, source_run_id \
+           UNION ALL SELECT created_by_user_id, created_by_agent_id, NULL, source_run_id \
              FROM issue_thread_interactions WHERE company_id = ?4 AND issue_id = ?1 \
-           UNION ALL SELECT resolved_by_user_id, resolved_by_agent_id, resolved_by_run_id \
+           UNION ALL SELECT resolved_by_user_id, resolved_by_agent_id, NULL, resolved_by_run_id \
              FROM issue_thread_interactions WHERE company_id = ?4 AND issue_id = ?1 \
-           UNION ALL SELECT decided_by_user_id, origin_agent_id, origin_run_id \
+           UNION ALL SELECT json_extract(q.result, item.fullkey || '.resolvedByUserId'), \
+               json_extract(q.result, item.fullkey || '.resolvedByAgentId'), NULL, \
+               json_extract(q.result, item.fullkey || '.resolvedByRunId') \
+             FROM issue_thread_interactions q, json_each(q.result, '$.items') item \
+             WHERE q.company_id = ?4 AND q.issue_id = ?1 \
+           UNION ALL SELECT decided_by_user_id, origin_agent_id, NULL, origin_run_id \
              FROM decisions WHERE origin_issue_id = ?1 \
                OR id IN (SELECT decision_id FROM decision_target_issues WHERE issue_id = ?1) \
-           UNION ALL SELECT created_by_user_id, created_by_agent_id, NULL \
+           UNION ALL SELECT created_by_user_id, created_by_agent_id, ?2, NULL \
              FROM issue_approvals WHERE issue_id = ?1 \
-           UNION ALL SELECT a.requested_by_user_id, a.requested_by_agent_id, NULL \
+           UNION ALL SELECT a.requested_by_user_id, a.requested_by_agent_id, ?2, NULL \
              FROM approvals a JOIN issue_approvals l ON l.approval_id = a.id \
              WHERE l.issue_id = ?1 \
-           UNION ALL SELECT a.decided_by_user_id, NULL, NULL \
+           UNION ALL SELECT a.decided_by_user_id, NULL, NULL, NULL \
              FROM approvals a JOIN issue_approvals l ON l.approval_id = a.id \
              WHERE l.issue_id = ?1 \
-           UNION ALL SELECT c.author_user_id, c.author_agent_id, NULL \
+           UNION ALL SELECT c.author_user_id, c.author_agent_id, ?2, NULL \
              FROM approval_comments c JOIN issue_approvals l ON l.approval_id = c.approval_id \
              WHERE l.issue_id = ?1) \
          SELECT 1 FROM said LEFT JOIN heartbeat_runs h ON h.id = said.run \
-         WHERE said.person <> ?2 OR said.agent <> ?3 OR h.responsible_user_id <> ?2 LIMIT 1",
+         WHERE said.person <> ?2 OR said.works_for <> ?2 OR h.responsible_user_id <> ?2 \
+           OR said.agent <> ?3 OR (said.agent IS NOT NULL \
+             AND COALESCE(said.works_for, h.responsible_user_id) IS NULL) \
+         LIMIT 1",
     )
     .bind(issue.id.to_string())
     .bind(person.to_owned())
