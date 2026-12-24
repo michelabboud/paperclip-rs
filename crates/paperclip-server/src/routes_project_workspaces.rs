@@ -20,6 +20,7 @@ use crate::routes_privacy::{note_change, readable_project};
 use crate::routes_routines::{Patched, patched};
 use crate::services::agent_config::{masked, unmasked};
 use crate::services::trust_preset::agent_has_standard_trust;
+use crate::services::workspace_policy::has_commands;
 use crate::services::workspace_services::carried;
 
 const MAX_TEXT: usize = 10_000;
@@ -345,6 +346,7 @@ impl WorkspaceBody {
             remote_workspace_ref: self.remote_workspace_ref,
             shared_workspace_key: self.shared_workspace_key,
             settle_services: None,
+            refs_confirmed: None,
             metadata: self.metadata,
             runtime_config: self.runtime_config,
             is_primary: self.is_primary,
@@ -378,6 +380,64 @@ async fn writable(
         // other companies.
         may_name_folder: actor.require_instance_admin().is_ok(),
     })
+}
+
+/// Whether whoever says what work starts from may name commands. Said again
+/// as it is, by somebody who may, it is agreed to.
+async fn judge_refs(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    said: bool,
+    change: &mut WorkspaceChange,
+) {
+    if !said {
+        return;
+    }
+    let may = assert_company_permission(state, actor, company_id, "agents:configure");
+    let changed = change.repo_ref.is_some() || change.default_ref.is_some();
+    if !matches!(actor, Actor::Agent { .. }) && may.await.is_ok() {
+        change.refs_confirmed = Some(true);
+    } else if changed {
+        change.refs_confirmed = Some(false);
+    }
+}
+
+/// The commands of a project run in what its workspaces hold. Who says which
+/// that is steers them, and needs the right to name one.
+async fn check_steering(
+    state: &AppState,
+    actor: &Actor,
+    place: WorkspacePlace,
+    saved: &Value,
+) -> Result<(), ApiError> {
+    let store = &state.store;
+    let policy = store
+        .get_project_execution_policy(place.project_id)
+        .await?
+        .unwrap_or_default();
+    if !has_commands(&policy) && saved["cleanupCommand"].is_null() {
+        return Ok(());
+    }
+    if matches!(actor, Actor::Agent { .. }) {
+        return Err(ApiError::forbidden(
+            "Agent keys cannot choose what host-executed workspace commands run on",
+        ));
+    }
+    assert_company_permission(state, actor, place.company_id, "agents:configure").await?;
+    Ok(())
+}
+
+/// Whether work would start from something else.
+fn moves(change: &WorkspaceChange, saved: &Value) -> bool {
+    let cwd = change.cwd.as_ref();
+    change.repo_url.is_some()
+        || change.repo_ref.is_some()
+        || change.default_ref.is_some()
+        || cwd.is_some_and(|cwd| cwd.as_deref() != saved["cwd"].as_str())
+        || change
+            .is_primary
+            .is_some_and(|primary| saved["isPrimary"] != primary)
 }
 
 /// A cleanup command that came with a package runs once somebody who may name
@@ -535,7 +595,11 @@ async fn create_workspace(
 ) -> Result<Response, ApiError> {
     let place = writable(&state, &actor, &id).await?;
     let mut new = body.restored(&Value::Null)?.checked(&actor)?;
+    let said = new.repo_ref.is_some() || new.default_ref.is_some();
     drop_unchanged(&mut new, &Value::Null);
+    judge_refs(&state, &actor, place.company_id, said, &mut new).await;
+    // One more is there to be chosen.
+    check_steering(&state, &actor, place, &Value::Null).await?;
     drop_known_cleanup(&state, &actor, place.company_id, &mut new, &Value::Null).await;
     check_commands(&state, &actor, place.company_id, &new, &Value::Null).await?;
     let folder = new.cwd.iter().flatten().next();
@@ -565,7 +629,12 @@ async fn patch_workspace(
     let body: WorkspaceBody =
         serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))?;
     let mut change = body.restored(saved)?.checked(&actor)?;
+    let said_refs = change.repo_ref.is_some() || change.default_ref.is_some();
     drop_unchanged(&mut change, saved);
+    judge_refs(&state, &actor, place.company_id, said_refs, &mut change).await;
+    if moves(&change, saved) {
+        check_steering(&state, &actor, place, saved).await?;
+    }
     drop_known_cleanup(&state, &actor, place.company_id, &mut change, saved).await;
     let config = change.runtime_config.iter_mut().flatten().next();
     let mut said = false;
@@ -605,6 +674,8 @@ async fn delete_workspace(
 ) -> Result<Json<Value>, ApiError> {
     let place = writable(&state, &actor, &id).await?;
     let workspace = Uuid::parse_str(&workspace).map_err(|_| missing())?;
+    // Another one takes its place.
+    check_steering(&state, &actor, place, &Value::Null).await?;
     let gone = state
         .store
         .delete_project_workspace(place, workspace)

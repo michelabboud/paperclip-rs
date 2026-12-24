@@ -9,6 +9,7 @@ use paperclip_db::project_workspaces::TaskFolder;
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -46,7 +47,10 @@ const SESSION_SETTINGS: [&str; 4] = [
 /// With what others of the same repository take before it. Well below what
 /// a run may take before it starts.
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-const TOO_LONG: &str = "The worktree of this task was not ready in time. Try again.";
+/// With the command that prepares it. A run that has not begun after an hour
+/// is taken for lost.
+const READY_TIMEOUT: Duration = Duration::from_secs(50 * 60);
+pub(super) const TOO_LONG: &str = "The worktree of this task was not ready in time. Try again.";
 
 impl RunFolder {
     /// What the run is told of it, in [`WORKSPACE_ENV`]; nothing for what
@@ -168,6 +172,7 @@ pub async fn folder_of_run(
     home: Option<&Path>,
     cancelled: &CancellationToken,
 ) -> Result<RunFolder, RunFolderError> {
+    let until = Instant::now() + READY_TIMEOUT;
     let set = configured(&agent.adapter_config).map(std::path::absolute);
     let set = set.transpose()?;
     if let Some(issue) = issue {
@@ -211,6 +216,7 @@ pub async fn folder_of_run(
                             issue,
                             of_project,
                             tree: &tree,
+                            until,
                         };
                         prepare(store, &place, command, cwd, cancelled).await?;
                     }

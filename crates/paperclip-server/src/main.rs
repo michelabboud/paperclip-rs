@@ -96,6 +96,9 @@ async fn main() -> Result<()> {
             {
                 tracing::error!(%err, "stuck-run reap failed");
             }
+            if let Err(err) = watchdog_store.settle_abandoned_operations().await {
+                tracing::error!(?err, "commands of a stopped server still count as running");
+            }
         }
     });
     let shutdown = CancellationToken::new();

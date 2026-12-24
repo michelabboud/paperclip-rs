@@ -21,6 +21,14 @@ const ABANDONED_AFTER: Duration = Duration::from_secs(60);
 /// Characters of the output that are kept with the row itself.
 const EXCERPT_CHARS: usize = 4096;
 
+/// All but the log, which can be long.
+const SHOWN: &str = "id, company_id, execution_workspace_id, heartbeat_run_id, issue_id, phase, \
+     command, cwd, status, exit_code, log_bytes, log_sha256, stdout_excerpt, stderr_excerpt, \
+     metadata, started_at, finished_at, created_at, updated_at";
+/// One is added by each run, so a long task has many.
+const LISTED: i64 = 200;
+const ABANDONED: &str = "The server stopped before this command ended.";
+
 /// A command that is about to run in the folder of a project.
 #[derive(Debug, Clone)]
 pub struct NewWorkspaceJob {
@@ -137,8 +145,7 @@ async fn free_on(conn: &mut AnyConnection, of: Of, workspace_id: Uuid) -> StoreR
     }
     let sql = format!(
         "UPDATE workspace_operations SET status = 'failed', finished_at = ?, updated_at = ?, \
-         stderr_excerpt = 'The server stopped before this command ended.' \
-         WHERE {} = ? AND status = 'running'",
+         stderr_excerpt = '{ABANDONED}' WHERE {} = ? AND status = 'running'",
         of.column()
     );
     let stamp = fmt_time(now());
@@ -271,13 +278,14 @@ impl Store {
 
     /// What was done in the working copy of a task, the latest first.
     pub async fn task_workspace_operations(&self, workspace_id: Uuid) -> StoreResult<Vec<Value>> {
-        let rows = sqlx::query(
-            "SELECT * FROM workspace_operations WHERE execution_workspace_id = ? \
-             ORDER BY started_at DESC, created_at DESC, id DESC",
-        )
-        .bind(workspace_id.to_string())
-        .fetch_all(self.pool())
-        .await?;
+        let sql = format!(
+            "SELECT {SHOWN} FROM workspace_operations WHERE execution_workspace_id = ? \
+             ORDER BY started_at DESC, created_at DESC, id DESC LIMIT {LISTED}"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(workspace_id.to_string())
+            .fetch_all(self.pool())
+            .await?;
         rows.iter().map(operation_value).collect()
     }
 
@@ -303,14 +311,44 @@ impl Store {
 
     /// What was done for a run, in its order.
     pub async fn run_workspace_operations(&self, run_id: Uuid) -> StoreResult<Vec<Value>> {
-        let rows = sqlx::query(
-            "SELECT * FROM workspace_operations WHERE heartbeat_run_id = ? \
-             ORDER BY started_at, created_at, id",
+        let sql = format!(
+            "SELECT {SHOWN} FROM workspace_operations WHERE heartbeat_run_id = ? \
+             ORDER BY started_at, created_at, id LIMIT {LISTED}"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(run_id.to_string())
+            .fetch_all(self.pool())
+            .await?;
+        rows.iter().map(operation_value).collect()
+    }
+
+    /// Say of commands whose server is gone that they ended.
+    pub async fn settle_abandoned_operations(&self) -> StoreResult<()> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM workspace_operations WHERE status = 'running' AND updated_at < ?",
         )
-        .bind(run_id.to_string())
+        .bind(fmt_time(now() - ABANDONED_AFTER))
         .fetch_all(self.pool())
         .await?;
-        rows.iter().map(operation_value).collect()
+        let stamp = fmt_time(now());
+        for id in rows {
+            if Uuid::parse_str(&id).is_ok_and(|id| live().contains(&id)) {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE workspace_operations SET status = 'failed', finished_at = ?, \
+                 updated_at = ?, stderr_excerpt = ? \
+                 WHERE id = ? AND status = 'running' AND updated_at < ?",
+            )
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(ABANDONED)
+            .bind(id)
+            .bind(fmt_time(now() - ABANDONED_AFTER))
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(())
     }
 
     /// The command still runs.

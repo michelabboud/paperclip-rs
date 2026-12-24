@@ -424,9 +424,14 @@ project was moved. Move it back, or close the workspace of the task.
 when the worktree is closed. `PAPERCLIP_WORKSPACE_CREATED` is `true` until the
 first one went well. What they wrote:
 `GET /api/execution-workspaces/<id>/workspace-operations`, and in full
-`GET /api/workspace-operations/<id>/log`. "Came with a package and does not
-run": save the cleanup command of the project's workspace once more, as
-somebody who may configure agents.
+`GET /api/workspace-operations/<id>/log`. That is kept as it was written, for
+all who may read the task: a command should print no secrets. "Came with a
+package, or from before it had an effect": save the cleanup command of the
+project's workspace once more, as somebody who may configure agents. "Nobody
+who may name commands agreed to the branch": save the workspace settings of
+the task, or the ref of the project's workspace, once more as such a person,
+also with nothing changed. A worktree that was made from another ref before
+that has to be closed; its commands do not run then.
 
 ## Services of workspaces
 

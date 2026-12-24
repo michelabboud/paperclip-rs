@@ -13,16 +13,15 @@ use paperclip_db::project_workspaces::TaskFolder;
 use paperclip_db::workspace_operations::{NewTaskWorkspaceJob, WorkspaceJobClaim};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::routes_project_workspaces::shown_address;
-use crate::services::run_folder::RunFolderError;
+use crate::services::run_folder::{RunFolderError, TOO_LONG};
 use crate::services::task_worktree::TaskTree;
 use crate::services::workspace_commands::{WorkspaceCommand, commands, run_filed_job, usual_env};
 
-/// Installing what a project needs takes a while; a run waits for it.
-const PREPARE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Somebody waits for a workspace to be closed.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How often to look whether another command in the same worktree is done.
@@ -35,6 +34,8 @@ pub struct Prepare<'a> {
     pub issue: &'a Issue,
     pub of_project: &'a TaskFolder,
     pub tree: &'a TaskTree,
+    /// When the run would be taken for lost.
+    pub until: Instant,
 }
 
 /// A path, as one word of a shell.
@@ -135,9 +136,24 @@ pub async fn prepare(
         issue,
         of_project,
         tree,
+        until,
     } = what;
     let made = &tree.made;
     let folder = made.folder.to_string_lossy();
+    let new = NewTaskWorkspaceJob {
+        company_id: issue.company_id,
+        workspace_id: tree.id,
+        run_id: Some(run.id),
+        issue_id: Some(issue.id),
+        phase: "workspace_provision",
+        command: command.to_owned(),
+        cwd: folder.clone().into_owned(),
+        metadata: json!({ "branchName": made.branch }),
+    };
+    let claim = tokio::time::timeout_at(*until, taken(store, &new, stop)).await;
+    let claim = claim.map_err(|_| RunFolderError::Refused(TOO_LONG.to_owned()))??;
+    // Another run can have prepared it meanwhile.
+    let first = tree.first && !store.is_worktree_prepared(tree.id).await?;
     let repository = made.repository.to_string_lossy();
     let id = |id: Option<Uuid>| id.map(|id| id.to_string()).unwrap_or_default();
     let url = of_project.repo_url.as_deref().map(shown_address);
@@ -151,10 +167,7 @@ pub async fn prepare(
         ("WORKSPACE_SOURCE", "project_primary"),
         ("WORKSPACE_REPO_REF", &made.base),
         ("WORKSPACE_REPO_URL", &url.unwrap_or_default()),
-        (
-            "WORKSPACE_CREATED",
-            if tree.first { "true" } else { "false" },
-        ),
+        ("WORKSPACE_CREATED", if first { "true" } else { "false" }),
         ("PROJECT_ID", &id(issue.project_id)),
         ("PROJECT_WORKSPACE_ID", &of_project.workspace_id.to_string()),
         ("AGENT_ID", &agent.id.to_string()),
@@ -167,22 +180,11 @@ pub async fn prepare(
         ),
         ("ISSUE_TITLE", &issue.title),
     ]);
-    let new = NewTaskWorkspaceJob {
-        company_id: issue.company_id,
-        workspace_id: tree.id,
-        run_id: Some(run.id),
-        issue_id: Some(issue.id),
-        phase: "workspace_provision",
-        command: command.to_owned(),
-        cwd: folder.clone().into_owned(),
-        metadata: json!({ "branchName": made.branch, "created": tree.first }),
-    };
-    let claim = taken(store, &new, stop).await?;
     let job = ShellJob {
         command: from_repository(command, &made.repository),
         cwd: made.folder.clone(),
         env,
-        timeout: PREPARE_TIMEOUT,
+        timeout: until.saturating_duration_since(Instant::now()),
         stop: stop.clone(),
     };
     let done = run_filed_job(store, &claim, &named("prepare", command), job).await?;
@@ -196,14 +198,38 @@ pub async fn prepare(
             exit_of(&done)
         )));
     }
-    if tree.first {
+    if first {
         store.mark_worktree_prepared(tree.id).await?;
     }
     Ok(())
 }
 
-/// The commands that tear a workspace down, in their order.
+/// Why a command that is set up does not run.
+pub fn held_back(found: &WorkspaceToClose) -> Option<&'static str> {
+    if found.is_shared() || (found.cleanup.is_none() && found.teardown.is_none()) {
+        None
+    } else if !found.agreed {
+        Some(
+            "The commands that tear the workspace down do not run: nobody who may name commands \
+             agreed to the branch it was made from.",
+        )
+    } else if found.cleanup.is_some() && !found.cleanup_confirmed {
+        Some(
+            "The cleanup command of the project's workspace came with a package, or from before \
+             it had an effect, and does not run. Somebody who may configure agents has to save \
+             it once more.",
+        )
+    } else {
+        None
+    }
+}
+
+/// The commands that tear a workspace down and did not run yet, in their
+/// order.
 pub fn teardown_commands(found: &WorkspaceToClose) -> Vec<&str> {
+    if !found.agreed || found.torn_down || found.is_shared() {
+        return Vec::new();
+    }
     let cleanup = found.cleanup.as_deref().filter(|_| found.cleanup_confirmed);
     cleanup
         .into_iter()

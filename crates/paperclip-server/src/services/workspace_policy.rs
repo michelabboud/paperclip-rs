@@ -241,7 +241,9 @@ async fn check_rights(
     let changed = |key: &str| strategy(new, key) != strategy(saved, key);
     let commands =
         COMMANDS.into_iter().any(changed) || new["workspaceRuntime"] != saved["workspaceRuntime"];
-    let steered = has_commands(new) && ["baseRef", "branchTemplate"].into_iter().any(changed);
+    let steered = ["baseRef", "branchTemplate"].into_iter().any(changed)
+        || new["defaultProjectWorkspaceId"] != saved["defaultProjectWorkspaceId"];
+    let steered = steered && has_commands(new);
     if commands || steered {
         if matches!(actor, Actor::Agent { .. }) {
             return Err(ApiError::forbidden(
@@ -256,7 +258,7 @@ async fn check_rights(
     Ok(())
 }
 
-fn has_commands(settings: &Value) -> bool {
+pub(crate) fn has_commands(settings: &Value) -> bool {
     let strategy = &settings["workspaceStrategy"];
     let services = settings["workspaceRuntime"].as_object();
     let mut commands = COMMANDS.into_iter();

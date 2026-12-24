@@ -180,7 +180,7 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - C5 While it is closed it is saved as `cleanup_failed`, with the reason. A
   server that stops in the middle leaves that, and it can be closed again:
   what is left is then removed. One that fails before anything was removed is
-  in use again.
+  in use again. Nobody gets a worktree in that folder before that.
 - C8 Only the one worktree is taken from git, never all whose folder is
   missing (`git worktree prune`). One that somebody locked stays.
 - C6 Its branch is deleted when the server made it, the base has all of it,
@@ -194,13 +194,16 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   `PAPERCLIP_WORKSPACE_CREATED=true` until it went well once. In TS that is
   so for the first time only, also when it failed.
 - K2 Where it fails, the run fails and says so. What it wrote is with the
-  operations of the workspace, not in the run. It ends after an hour, and
-  with the run.
-- K3 `./script` is taken from the folder of the project, not from the
-  worktree, as in TS. A `scripts/provision-worktree.sh` that nobody set up
+  operations of the workspace, not in the run. The worktree and its command
+  together take at most 50 minutes, waiting included, as a run that has not
+  begun after an hour is taken for lost. It ends with the run.
+- K3 `./script`, alone or after a shell, is taken from the folder of the
+  project when it is there, not from the worktree, as in TS. Otherwise, and
+  for all else a command starts (`npm ci`), what the task's branch has runs. A `scripts/provision-worktree.sh` that nobody set up
   does not run; TS runs it.
 - K4 A command gets the variables of TS and none of the server's own
-  environment but what a program needs.
+  environment but what a program needs. `PAPERCLIP_ISSUE_WORK_MODE` is not
+  among them yet.
 - K5 Closing saves the work first, then runs the cleanup command of the
   project's workspace and the `teardownCommand`, then saves again what they
   left. One that fails is told and does not keep it open, as in TS. In TS the
@@ -213,6 +216,17 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - K8 A task whose branch was named by somebody without that right gets no
   worktree with commands until somebody with it saves the settings of the
   task. Taking the name back does not change that, as work began there.
+- K10 The same goes for the ref of the project's workspace. One that is there
+  already counts as not agreed to until it is saved once more. In a project
+  with commands, changing a workspace's folder, address, refs or whether it is
+  the primary one, adding or deleting one, and choosing the usual one take the
+  right to name commands, and agents may not.
+- K11 A worktree remembers that it was made from what nobody agreed to. It
+  gets commands once the same is agreed to, and otherwise is closed without
+  any. Closing runs none either when its task is gone.
+- K12 The work is saved again after the commands of a closing. What was saved
+  before and no branch has any more goes on `<rescue branch>-before`. They run
+  again when the server stopped in between.
 - K9 Commands in the settings of an agent are refused at the run.
 
 ## Decisions for the worktree of a run (E2d)

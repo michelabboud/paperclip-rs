@@ -31,6 +31,9 @@ pub struct TaskWorktree {
     pub opened: bool,
     /// The command that prepares it went well since it was made.
     pub prepared: bool,
+    /// What was asked for when it was made, if nobody who may name commands
+    /// agreed to that.
+    pub not_agreed: Option<String>,
 }
 
 /// The commands that were set up for a worktree when a run last got it.
@@ -65,6 +68,8 @@ pub struct MadeWorktree {
 
 const COLUMNS: &str = "w.id, w.company_id, w.project_id, w.provider_ref, w.branch_name, \
      w.opened_at, w.source_issue_id, w.metadata_json";
+/// Its files can be there, also when it is being closed.
+const THERE: &str = "w.strategy_type = 'git_worktree' AND w.status <> 'archived'";
 const OPEN: &str =
     "w.strategy_type = 'git_worktree' AND w.status <> 'archived' AND w.closed_at IS NULL";
 
@@ -73,6 +78,7 @@ const OPEN: &str =
 const REPOSITORY: &str = "repositoryRoot";
 const LAST_BRANCH: &str = "lastBranch";
 pub(super) const PREPARED: &str = "prepared";
+pub(super) const NOT_AGREED: &str = "notAgreed";
 
 fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
     let metadata = opt_json(row, "metadata_json")?.unwrap_or_default();
@@ -83,6 +89,7 @@ fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
         branch: last.or(opt_text(row, "branch_name")?).unwrap_or_default(),
         opened: opt_text(row, "opened_at")?.is_some(),
         prepared: metadata[PREPARED] == true,
+        not_agreed: metadata[NOT_AGREED].as_str().map(str::to_owned),
     })
 }
 
@@ -164,7 +171,8 @@ impl Store {
         let mut tx = self.begin_write().await?;
         let task = owner.issue_id.to_string();
         let sql = format!(
-            "SELECT {COLUMNS} FROM execution_workspaces w WHERE w.provider_ref = ? AND {OPEN} \
+            "SELECT {COLUMNS}, w.closed_at FROM execution_workspaces w \
+             WHERE w.provider_ref = ? AND {THERE} \
              ORDER BY w.created_at, w.id"
         );
         let known = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -192,6 +200,13 @@ impl Store {
             if !same || !holds(&task) {
                 return Err(taken());
             }
+            if opt_text(row, "closed_at")?.is_some() {
+                return Err(StoreError::Conflict(
+                    "Closing the last worktree of this task was not finished. Close that \
+                     workspace again, then try again."
+                        .to_owned(),
+                ));
+            }
             mine.get_or_insert((worktree(row)?, metadata));
         }
         let fresh = mine.is_none();
@@ -210,7 +225,7 @@ impl Store {
                 )
             };
             let sql = format!(
-                "SELECT COUNT(*) FROM execution_workspaces w WHERE {OPEN} \
+                "SELECT COUNT(*) FROM execution_workspaces w WHERE {THERE} \
                  AND (w.source_issue_id IS NULL OR w.source_issue_id <> ?) \
                  AND (w.branch_name = ? OR {} = ?) AND (w.project_workspace_id = ? OR {} = ?)",
                 part(LAST_BRANCH),
@@ -237,6 +252,7 @@ impl Store {
                     branch: new.branch.clone(),
                     opened: false,
                     prepared: false,
+                    not_agreed: None,
                 };
                 let stamp = fmt_time(now());
                 sqlx::query(
@@ -322,16 +338,19 @@ impl Store {
     }
 
     /// Save the commands of a worktree, as closing it needs them, and
-    /// whether it is prepared.
+    /// whether it is prepared. `not_agreed` is what was asked for without
+    /// the right to name commands.
     pub async fn note_worktree_commands(
         &self,
         id: Uuid,
         commands: &WorktreeCommands,
         prepared: bool,
+        not_agreed: Option<&str>,
     ) -> StoreResult<()> {
         // What is null goes.
         let new = json!({
             PREPARED: prepared,
+            NOT_AGREED: not_agreed,
             "config": {
                 "provisionCommand": commands.provision,
                 "teardownCommand": commands.teardown,
@@ -348,6 +367,18 @@ impl Store {
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    /// Whether the command that prepares it went well since it was made.
+    pub async fn is_worktree_prepared(&self, id: Uuid) -> StoreResult<bool> {
+        let prepared: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM execution_workspaces WHERE id = ? \
+             AND json_extract(metadata_json, '$.prepared') = 1",
+        )
+        .bind(id.to_string())
+        .fetch_one(self.pool())
+        .await?;
+        Ok(prepared > 0)
     }
 
     pub async fn mark_worktree_prepared(&self, id: Uuid) -> StoreResult<()> {

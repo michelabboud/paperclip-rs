@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
-use super::task_worktrees::PREPARED;
+use super::task_worktrees::{NOT_AGREED, PREPARED};
+use super::workspace_operations::{Of, runs_on};
 use super::{Store, StoreError, StoreResult, fmt_time, now, opt_json, opt_text, text};
 
 const GENERATION: &str = "lifecycleGeneration";
@@ -34,6 +35,8 @@ pub struct WorkspaceToClose {
     pub own_branch: bool,
     /// The branches with what was not committed, the latest last.
     pub rescued: Vec<String>,
+    /// The commit that has all that was in it.
+    pub saved: Option<String>,
     /// The commands that tear it down ran.
     pub torn_down: bool,
     /// Removing its files began.
@@ -42,6 +45,8 @@ pub struct WorkspaceToClose {
     pub cleanup: Option<String>,
     /// Somebody here said it.
     pub cleanup_confirmed: bool,
+    /// Somebody who may name commands agreed to what it was made from.
+    pub agreed: bool,
     /// Said for worktrees.
     pub teardown: Option<String>,
     pub repo_url: Option<String>,
@@ -60,9 +65,13 @@ pub struct WorkspaceToClose {
 /// How far a closing came. What is not said stays as it was.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClosingNote<'a> {
-    /// The branch with what was not committed.
-    pub rescued: Option<&'a str>,
+    /// The new branches with what was not committed, or on none any more.
+    pub rescued: [Option<&'a str>; 2],
+    /// The commit that has all that was in it.
+    pub saved: Option<&'a str>,
     /// The commands that tear it down are about to run.
+    pub tearing_down: bool,
+    /// They ran.
     pub torn_down: bool,
     /// Its files go from now on.
     pub removing: bool,
@@ -118,7 +127,7 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
            w.project_workspace_id, p.cwd AS project_cwd, p.cleanup_command, \
            COALESCE(p.cleanup_command_confirmed, 0) AS cleanup_command_confirmed, \
            j.execution_workspace_policy AS policy, \
-           COALESCE(i.workspace_refs_unconfirmed, 0) AS refs_unconfirmed \
+           COALESCE(i.workspace_refs_unconfirmed, 1) AS refs_unconfirmed \
          FROM execution_workspaces w LEFT JOIN project_workspaces p \
            ON p.id = w.project_workspace_id AND p.company_id = w.company_id \
          LEFT JOIN projects j ON j.id = w.project_id AND j.company_id = w.company_id \
@@ -159,9 +168,12 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
     };
     // What a run was given counts; without that, what the project says now.
     let policy = opt_json(&row, "policy")?.unwrap_or_default();
-    let agreed = row.try_get::<i64, _>("refs_unconfirmed")? == 0;
+    // Not known who named it when its task is gone, or no run looked at that.
+    let agreed = row.try_get::<i64, _>("refs_unconfirmed")? == 0
+        && metadata[PREPARED].is_boolean()
+        && metadata[NOT_AGREED].is_null();
     let of_project = Some(&policy["workspaceStrategy"])
-        .filter(|_| policy["enabled"] == true && agreed)
+        .filter(|_| policy["enabled"] == true)
         .filter(|strategy| matches!(strategy["type"].as_str(), None | Some("git_worktree")));
     let teardown = filled(metadata["config"]["teardownCommand"].as_str())
         .or_else(|| filled(of_project?["teardownCommand"].as_str()));
@@ -180,10 +192,12 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
             .or(project_folder.clone()),
         own_branch: metadata["createdByRuntime"] == true,
         rescued: rescued.map(str::to_owned).collect(),
+        saved: metadata[CLOSING]["saved"].as_str().map(str::to_owned),
         torn_down: metadata[CLOSING]["tornDown"] == true,
         removing: metadata[CLOSING]["removing"] == true,
         cleanup: filled(opt_text(&row, "cleanup_command")?.as_deref()),
         cleanup_confirmed: row.try_get::<i64, _>("cleanup_command_confirmed")? != 0,
+        agreed,
         teardown,
         repo_url: opt_text(&row, "repo_url")?,
         project_id: uuid("project_id")?,
@@ -243,6 +257,25 @@ impl Store {
         if let Some(why) = found.blockers().into_iter().next() {
             return Err(StoreError::Conflict(why));
         }
+        if runs_on(&mut tx, Of::Task, id).await? {
+            return Err(StoreError::Conflict(
+                "A command still runs in this workspace. Try again when it ended.".to_owned(),
+            ));
+        }
+        // The folder is known by its path, and can be that of a newer one.
+        let others: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM execution_workspaces WHERE provider_ref = ? AND id <> ? \
+             AND provider_type = 'git_worktree' AND status <> 'archived'",
+        )
+        .bind(found.folder.clone())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if others > 0 && found.provider == "git_worktree" {
+            return Err(StoreError::Conflict(
+                "The folder of this workspace belongs to another one by now.".to_owned(),
+            ));
+        }
         let mut metadata = metadata_on(&mut tx, id).await?;
         let generation = metadata[GENERATION].as_i64().unwrap_or(0) + 1;
         metadata[GENERATION] = json!(generation);
@@ -277,7 +310,7 @@ impl Store {
         if metadata[GENERATION] != json!(generation) {
             return Ok(false);
         }
-        if note.torn_down {
+        if note.tearing_down {
             // Should it stay, a run has to prepare it anew.
             metadata[PREPARED] = json!(false);
         }
@@ -287,7 +320,10 @@ impl Store {
                 closing[key] = json!(true);
             }
         }
-        if let Some(rescued) = note.rescued {
+        if let Some(saved) = note.saved {
+            closing["saved"] = json!(saved);
+        }
+        for rescued in note.rescued.into_iter().flatten() {
             let known = closing["rescued"].take();
             let mut known = known.as_array().cloned().unwrap_or_default();
             known.push(json!(rescued));

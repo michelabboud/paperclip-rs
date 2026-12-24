@@ -2,10 +2,12 @@
 //! (W2-40 E3; TS `inspectGitCloseReadiness` and
 //! `cleanupExecutionWorkspaceArtifacts`).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::git_worktree::{
     GitError, Known, LOCAL_TIMEOUT, ask, git, has_index, hash_of, maybe, notes_of, repository_of,
@@ -64,7 +66,7 @@ pub struct ClosePlan {
     pub base: Option<String>,
     /// A new branch for what was not committed.
     pub rescue: String,
-    /// What was not committed was saved here before.
+    /// The commit that had everything when it was saved before.
     pub saved: Option<String>,
     /// Removing it began before, so that some of it can be gone.
     pub removing: bool,
@@ -86,6 +88,11 @@ struct Snapshot {
 pub struct Saved {
     /// The new branch that has what was not committed.
     pub rescued: Option<String>,
+    /// Another one, for what was saved before and that no branch had any more.
+    pub before: Option<String>,
+    /// The commit that has everything, on that branch or one that was there.
+    pub commit: Option<String>,
+    pub warnings: Vec<String>,
     snapshot: Option<Snapshot>,
 }
 
@@ -129,8 +136,10 @@ pub async fn look_at(
     if is_gone(folder).await? {
         return Ok(None);
     }
-    static LOOKING: Semaphore = Semaphore::const_new(LOOKING_AT_ONCE);
-    let _turn = LOOKING.acquire().await.map_err(std::io::Error::other)?;
+    static LOOKING: LazyLock<Arc<Semaphore>> =
+        LazyLock::new(|| Arc::new(Semaphore::new(LOOKING_AT_ONCE)));
+    let turn = LOOKING.clone().acquire_owned().await;
+    let turn = turn.map_err(std::io::Error::other)?;
     let (repository, known) = repository_for(project, folder).await?;
     if known.unfinished && !has_index(&repository, folder).await? {
         // Nobody worked in it yet.
@@ -153,7 +162,7 @@ pub async fn look_at(
     let mut state = WorktreeState {
         repository,
         head: hash_of(folder, "HEAD").await?.unwrap_or_default(),
-        nested: nested(folder).await?,
+        nested: nested(folder, Some(turn)).await?,
         locked: known.locked && !known.unfinished,
         ..WorktreeState::default()
     };
@@ -202,10 +211,15 @@ async fn is_gone(folder: &Path) -> Result<bool, GitError> {
 
 /// Git would only note that there is a repository, and nothing in it. Those
 /// it was told to ignore count too, as they go with the folder.
-async fn nested(folder: &Path) -> Result<Vec<String>, GitError> {
+async fn nested(
+    folder: &Path,
+    turn: Option<OwnedSemaphorePermit>,
+) -> Result<Vec<String>, GitError> {
     let folder = folder.to_owned();
     let until = Instant::now() + LOCAL_TIMEOUT;
     let found = tokio::task::spawn_blocking(move || {
+        // Given back when it is done, also when nobody waits any more.
+        let _turn = turn;
         let mut found = Vec::new();
         let mut left = vec![folder.clone()];
         while let Some(at) = left.pop() {
@@ -258,7 +272,7 @@ async fn snapshot(
     repository: &Path,
     known: &Known,
     gone: bool,
-) -> Result<(Snapshot, String), GitError> {
+) -> Result<(Snapshot, String, Vec<String>), GitError> {
     let folder = &known.folder;
     let at = if gone { repository } else { folder };
     let head = if gone {
@@ -270,9 +284,15 @@ async fn snapshot(
     let own = ask(repository, &["rev-parse", &format!("{head}^{{tree}}")]).await?;
     let notes = notes_of(repository, folder).await?;
     let scratch = Scratch::new().await?;
+    let mut warnings = Vec::new();
+    // An index can be in parts, which lie with the notes.
+    let notes_folder = notes.as_ref().filter(|_| gone);
+    let notes_folder = notes_folder.map(|notes| notes.to_string_lossy().into_owned());
     let run = async |index: &Path, args: &[&str]| {
         let index = index.to_string_lossy();
-        git(at, args, LOCAL_TIMEOUT, &[("GIT_INDEX_FILE", &*index)]).await
+        let mut with = vec![("GIT_INDEX_FILE", &*index)];
+        with.extend(notes_folder.as_deref().map(|notes| ("GIT_DIR", notes)));
+        git(at, args, LOCAL_TIMEOUT, &with).await
     };
 
     // From a copy, so that the index of the worktree stays as it is.
@@ -285,6 +305,13 @@ async fn snapshot(
         },
         None => false,
     };
+    // Which files a sparse checkout does not have; they are not deleted.
+    let mut absent = HashSet::new();
+    if copied && !gone {
+        let all = run(&staged, &["ls-files", "-t", "-z"]).await?;
+        let all = all.split('\0').filter_map(|one| one.strip_prefix("S "));
+        absent.extend(all.map(str::to_owned));
+    }
     let index = if copied {
         match run(&staged, &["write-tree"]).await {
             // In a conflict there is no one version; the files have it.
@@ -292,7 +319,12 @@ async fn snapshot(
                 run(&staged, &["add", "--update", "--", "."]).await?;
                 run(&staged, &["write-tree"]).await?
             }
-            Err(GitError::Failed(_)) => own.clone(),
+            Err(GitError::Failed(why)) => {
+                warnings.push(format!(
+                    "Its folder is gone, and what was staged could not be saved: {why}"
+                ));
+                own.clone()
+            }
             tree => tree?,
         }
     } else {
@@ -304,14 +336,33 @@ async fn snapshot(
     } else {
         // Read anew: an index can be told to look away from some files. New
         // and changed ones first, also where a sparse checkout has none;
-        // then what is gone, where it has all.
+        // then what is gone.
         let files = scratch.0.join("files");
         for args in [
             &["read-tree", &index][..],
             &["add", "--ignore-removal", "--sparse", "--", "."],
-            &["add", "--update", "--", "."],
         ] {
             run(&files, args).await?;
+        }
+        let deleted = run(&files, &["ls-files", "--deleted", "-z"]).await?;
+        let deleted = deleted.split('\0').filter(|one| !one.is_empty());
+        let deleted: Vec<&str> = deleted.filter(|one| !absent.contains(*one)).collect();
+        if !deleted.is_empty() {
+            let list = scratch.0.join("deleted");
+            tokio::fs::write(&list, deleted.join("\0")).await?;
+            let list = format!("--pathspec-from-file={}", list.to_string_lossy());
+            let args = [
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "--quiet",
+                "--sparse",
+                "--force",
+                "--ignore-unmatch",
+                &list,
+                "--pathspec-file-nul",
+            ];
+            run(&files, &args).await?;
         }
         run(&files, &["write-tree"]).await?
     };
@@ -321,11 +372,17 @@ async fn snapshot(
         let Some(notes) = &notes else {
             break;
         };
-        let Ok(hash) = tokio::fs::read_to_string(notes.join(name)).await else {
-            continue;
+        let hash = match tokio::fs::read_to_string(notes.join(name)).await {
+            Ok(hash) => hash,
+            // Not a file where git keeps such names in another way.
+            Err(_) if !gone && !name.contains('/') => {
+                hash_of(folder, name).await?.unwrap_or_default()
+            }
+            Err(_) => continue,
         };
         let hash = hash.trim();
-        if hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        if !hash.is_empty()
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
             && let Some(hash) = hash_of(repository, hash).await?
         {
             aside.push(hash);
@@ -337,7 +394,7 @@ async fn snapshot(
         work,
         aside,
     };
-    Ok((found, own))
+    Ok((found, own, warnings))
 }
 
 /// The worktree of a plan, if git still knows it, and whether its folder is
@@ -374,77 +431,206 @@ async fn is_held(repository: &Path, hash: &str) -> Result<bool, GitError> {
     Ok(!ask(repository, &held).await?.is_empty())
 }
 
-/// Whether what is there was saved before: on `saved`, or in the commit it
-/// is on. Files that are gone since do not count once removing it began.
-async fn is_saved(
+/// The commit that has all of this from before, if there is one. Files that
+/// are gone since do not count once removing it began.
+async fn saved_before(
     repository: &Path,
     plan: &ClosePlan,
     now: &Snapshot,
     own: &str,
-) -> Result<bool, GitError> {
-    let saved = match &plan.saved {
-        Some(saved) => hash_of(repository, &format!("refs/heads/{saved}")).await?,
+) -> Result<Option<String>, GitError> {
+    let Some(saved) = &plan.saved else {
+        return Ok(None);
+    };
+    let Some(saved) = hash_of(repository, saved).await? else {
+        return Ok(None);
+    };
+    if !is_held(repository, &saved).await? || !is_held(repository, &now.head).await? {
+        return Ok(None);
+    }
+    let named = async |what: &str| -> Result<Vec<String>, GitError> {
+        let args = ["show", "--no-patch", &format!("--format={what}"), &saved];
+        let said = ask(repository, &args).await?;
+        Ok(said.split_whitespace().map(str::to_owned).collect())
+    };
+    let tree = named("%T").await?.concat();
+    let parents = named("%P").await?;
+    let mut trees = vec![own.to_owned(), now.work.clone(), tree.clone()];
+    for parent in &parents {
+        trees.push(ask(repository, &["rev-parse", &format!("{parent}^{{tree}}")]).await?);
+    }
+    let files = if plan.removing {
+        added(repository, &saved, &now.work).await?.is_empty()
+    } else {
+        tree == now.work && (saved == now.head || parents.first() == Some(&now.head))
+    };
+    let all =
+        files && trees.contains(&now.index) && now.aside.iter().all(|one| parents.contains(one));
+    Ok(all.then_some(saved))
+}
+
+/// The files of a tree that a commit has not, or not like this.
+async fn added(repository: &Path, commit: &str, tree: &str) -> Result<Vec<String>, GitError> {
+    let args = [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "--diff-filter=d",
+        commit,
+        tree,
+    ];
+    let said = ask(repository, &args).await?;
+    let names = said.split('\0').filter(|name| !name.is_empty());
+    Ok(names.map(str::to_owned).collect())
+}
+
+/// What is left in a folder that git does not work in any more, as a tree,
+/// when some of it is not in `saved`.
+async fn new_in_rest(
+    repository: &Path,
+    folder: &Path,
+    saved: &str,
+) -> Result<Option<String>, GitError> {
+    let scratch = Scratch::new().await?;
+    let (index, store) = (scratch.0.join("rest"), store_of(repository).await?);
+    let (index, store) = (index.to_string_lossy(), store.to_string_lossy());
+    let place = folder.to_string_lossy();
+    let with = [
+        ("GIT_INDEX_FILE", &*index),
+        ("GIT_DIR", &*store),
+        ("GIT_WORK_TREE", &*place),
+    ];
+    for args in [
+        &["read-tree", saved][..],
+        &["add", "--ignore-removal", "--sparse", "--", "."],
+    ] {
+        git(folder, args, LOCAL_TIMEOUT, &with).await?;
+    }
+    let tree = git(folder, &["write-tree"], LOCAL_TIMEOUT, &with).await?;
+    let new = !added(repository, saved, &tree).await?.is_empty();
+    Ok(new.then_some(tree))
+}
+
+/// Whether the folder has a repository of its own, or belongs to another
+/// one: what git leaves of a worktree has no `.git`, or the file that names
+/// its notes.
+async fn is_another(repository: &Path, folder: &Path) -> Result<bool, GitError> {
+    let own = folder.join(".git");
+    match tokio::fs::symlink_metadata(&own).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+        Ok(found) if !found.is_file() => return Ok(true),
+        Ok(_) => {}
+    }
+    let said = tokio::fs::read_to_string(&own).await?;
+    let named = said.strip_prefix("gitdir:").map(str::trim);
+    let named = named.map(|named| folder.join(named));
+    let notes = store_of(repository).await?.join("worktrees");
+    let real = async |path: &Path| match path.parent() {
+        Some(parent) => tokio::fs::canonicalize(parent).await.ok(),
         None => None,
     };
-    if plan.removing {
-        let before = saved.as_deref().unwrap_or(own);
-        let args = [
-            "diff-tree",
-            "-r",
-            "--name-only",
-            "--diff-filter=d",
-            before,
-            &now.work,
-        ];
-        let nothing_new = ask(repository, &args).await?.is_empty();
-        return Ok(nothing_new && is_held(repository, &now.head).await?);
-    }
-    let Some(saved) = saved else {
-        return Ok(false);
-    };
-    let tree = ask(repository, &["rev-parse", &format!("{saved}^{{tree}}")]).await?;
-    let from = hash_of(repository, &format!("{saved}^1")).await?;
-    let from = from.as_ref() == Some(&now.head) || saved == now.head;
-    let plain = now.aside.is_empty() && (now.index == own || now.index == now.work);
-    Ok(tree == now.work && from && plain)
+    Ok(match named {
+        // Its own notes are gone, those of all worktrees may be as well.
+        Some(named) => named.parent() != Some(&notes) && real(&named).await != Some(notes),
+        None => true,
+    })
 }
 
 /// Put all that is on no branch on a new one. The worktree stays as it is.
 pub async fn save_work(plan: &ClosePlan) -> Result<Saved, GitError> {
-    let Some((repository, Some(known), gone)) = found(plan).await? else {
+    let before = keep_before(plan).await?;
+    let saved = save_now(plan).await?;
+    Ok(Saved { before, ..saved })
+}
+
+/// What was saved before was on a branch then. It can have been moved since,
+/// as by a command that tears the worktree down.
+async fn keep_before(plan: &ClosePlan) -> Result<Option<String>, GitError> {
+    let (Some(saved), Some((repository, ..))) = (&plan.saved, found(plan).await?) else {
+        return Ok(None);
+    };
+    let Some(saved) = hash_of(&repository, saved).await? else {
+        return Ok(None);
+    };
+    if is_held(&repository, &saved).await? {
+        return Ok(None);
+    }
+    let name = format!("{}-before", plan.rescue);
+    let full = format!("refs/heads/{name}");
+    let args = ["update-ref", "--create-reflog", &full, &saved, ""];
+    ask(&repository, &args).await?;
+    Ok(Some(name))
+}
+
+async fn save_now(plan: &ClosePlan) -> Result<Saved, GitError> {
+    let Some((repository, known, gone)) = found(plan).await? else {
         return Ok(Saved::default());
     };
-    if !gone {
-        if is_half_gone(plan).await? {
-            return Ok(Saved::default());
+    let commit = async |tree: &str, parents: &[&str], message: &str| {
+        let mut args = vec!["commit-tree", tree];
+        for parent in parents {
+            args.extend(["-p", parent]);
         }
+        args.extend(["-m", message]);
+        git(&repository, &args, LOCAL_TIMEOUT, &RESCUER).await
+    };
+    // Only a new branch: none of somebody else is moved.
+    let name = format!("refs/heads/{}", plan.rescue);
+    let keep = async |hash: &str| {
+        let args = ["update-ref", "--create-reflog", &name, hash, ""];
+        ask(&repository, &args).await
+    };
+    let message = "Saved when the worktree was closed";
+    if !gone && (known.is_none() || is_half_gone(plan).await?) {
+        // What was there is saved; somebody can have put more there since.
+        let mut saved = Saved {
+            commit: plan.saved.clone(),
+            ..Saved::default()
+        };
+        check_rest(&repository, &plan.folder).await?;
+        if let Some(before) = &plan.saved
+            && let Some(tree) = new_in_rest(&repository, &plan.folder, before).await?
+        {
+            let last = commit(&tree, &[before], message).await?;
+            keep(&last).await?;
+            saved.rescued = Some(plan.rescue.clone());
+            saved.commit = Some(last);
+        }
+        return Ok(saved);
+    }
+    let Some(known) = known else {
+        return Ok(Saved {
+            commit: plan.saved.clone(),
+            ..Saved::default()
+        });
+    };
+    if !gone {
         check_own(&repository, &plan.folder).await?;
         if known.unfinished && !has_index(&repository, &plan.folder).await? {
-            return Ok(Saved::default());
+            return Ok(Saved {
+                commit: known.head,
+                ..Saved::default()
+            });
         }
-        if let Some(first) = nested(&plan.folder).await?.first() {
+        if let Some(first) = nested(&plan.folder, None).await?.first() {
             return Err(GitError::Nested(first.clone()));
         }
     }
     if known.locked && !known.unfinished {
         return Err(GitError::Locked);
     }
-    let (now, own) = snapshot(&repository, &known, gone).await?;
+    let (now, own, warnings) = snapshot(&repository, &known, gone).await?;
     let staged = now.index != own && now.index != now.work;
     let changed = now.work != own || staged || !now.aside.is_empty();
-    // On no branch, its commits would be forgotten with it.
     let mut rescued = None;
-    if (changed || !is_held(&repository, &now.head).await?)
-        && !is_saved(&repository, plan, &now, &own).await?
-    {
-        let commit = async |tree: &str, parents: &[&str], message: &str| {
-            let mut args = vec!["commit-tree", tree];
-            for parent in parents {
-                args.extend(["-p", parent]);
-            }
-            args.extend(["-m", message]);
-            git(&repository, &args, LOCAL_TIMEOUT, &RESCUER).await
-        };
+    // On no branch, its commits would be forgotten with it.
+    let all = if !changed && is_held(&repository, &now.head).await? {
+        now.head.clone()
+    } else if let Some(before) = saved_before(&repository, plan, &now, &own).await? {
+        before
+    } else {
         let mut last = now.head.clone();
         if changed {
             let mut parents = vec![now.head.clone()];
@@ -454,40 +640,61 @@ pub async fn save_work(plan: &ClosePlan) -> Result<Saved, GitError> {
             }
             parents.extend(now.aside.iter().cloned());
             let parents: Vec<&str> = parents.iter().map(String::as_str).collect();
-            let message = "Saved when the worktree was closed";
             last = commit(&now.work, &parents, message).await?;
         }
-        let name = format!("refs/heads/{}", plan.rescue);
-        // Only a new one: no branch of somebody else is moved.
-        let args = ["update-ref", "--create-reflog", &name, &last, ""];
-        ask(&repository, &args).await?;
+        keep(&last).await?;
         rescued = Some(plan.rescue.clone());
-    }
+        last
+    };
     Ok(Saved {
         rescued,
+        commit: Some(all),
+        warnings,
         snapshot: Some(now),
     })
 }
 
-/// What git left of a folder it knows no more, or that it cannot remove.
-async fn delete_rest(folder: &Path) -> Result<(), GitError> {
-    if is_gone(folder).await? {
-        return Ok(());
-    }
-    // Not behind a link, whatever was put there.
+/// Refuse a folder that is a link, or that holds a repository.
+async fn check_rest(repository: &Path, folder: &Path) -> Result<(), GitError> {
     if tokio::fs::canonicalize(folder).await? != folder {
         return Err(GitError::RepositoryElsewhere);
     }
-    if let Some(first) = nested(folder).await?.first() {
+    if is_another(repository, folder).await? {
+        return Err(GitError::Nested(".".to_owned()));
+    }
+    if let Some(first) = nested(folder, None).await?.first() {
         return Err(GitError::Nested(first.clone()));
+    }
+    Ok(())
+}
+
+/// Remove what git left of a folder, when all of it is in `saved`.
+async fn delete_rest(
+    repository: &Path,
+    folder: &Path,
+    saved: Option<&str>,
+) -> Result<(), GitError> {
+    if is_gone(folder).await? {
+        return Ok(());
+    }
+    // Not known what belongs there, nothing goes.
+    let saved = saved.ok_or(GitError::RepositoryElsewhere)?;
+    check_rest(repository, folder).await?;
+    if new_in_rest(repository, folder, saved).await?.is_some() {
+        return Err(GitError::StillUsed);
     }
     tokio::fs::remove_dir_all(folder).await?;
     Ok(())
 }
 
 /// Remove the worktree after [`save_work`]. When it is not as it was saved,
-/// it stays.
-pub async fn remove_worktree(plan: &ClosePlan, saved: &Saved) -> Result<Removed, GitError> {
+/// it stays. `begin` is awaited right before anything goes, and can keep it
+/// from that.
+pub async fn remove_worktree(
+    plan: &ClosePlan,
+    saved: &Saved,
+    begin: impl Future<Output = Result<(), String>>,
+) -> Result<Removed, GitError> {
     let mut removed = Removed::default();
     let Some((repository, ..)) = found(plan).await? else {
         let why = "The repository of this workspace is not there any more.";
@@ -497,7 +704,7 @@ pub async fn remove_worktree(plan: &ClosePlan, saved: &Saved) -> Result<Removed,
     let turn = turn_of(&repository);
     let _turn = turn.lock().await;
     if let Some((_, known, gone)) = found(plan).await? {
-        take_away(&repository, plan, saved, known, gone).await?;
+        take_away(&repository, plan, saved, known, gone, begin).await?;
     }
     if let Some(branch) = &plan.branch {
         match delete_merged(&repository, branch, plan.base.as_deref()).await {
@@ -519,29 +726,33 @@ async fn take_away(
     saved: &Saved,
     known: Option<Known>,
     gone: bool,
+    begin: impl Future<Output = Result<(), String>>,
 ) -> Result<(), GitError> {
     let folder = &plan.folder;
+    let commit = saved.commit.as_deref();
     let Some(known) = known else {
-        return delete_rest(folder).await;
+        // It began before.
+        return delete_rest(repository, folder, commit).await;
     };
     if known.locked && !known.unfinished {
         return Err(GitError::Locked);
     }
     if !gone && is_half_gone(plan).await? {
-        delete_rest(folder).await?;
+        delete_rest(repository, folder, commit).await?;
     } else if gone || !known.unfinished || has_index(repository, folder).await? {
         // The same as was saved, a moment before it goes.
         if !gone {
             check_own(repository, folder).await?;
-            if let Some(first) = nested(folder).await?.first() {
+            if let Some(first) = nested(folder, None).await?.first() {
                 return Err(GitError::Nested(first.clone()));
             }
         }
-        let (now, _) = snapshot(repository, &known, gone).await?;
+        let (now, ..) = snapshot(repository, &known, gone).await?;
         if saved.snapshot.as_ref() != Some(&now) {
             return Err(GitError::StillUsed);
         }
     }
+    begin.await.map_err(GitError::Kept)?;
     let place = folder.to_string_lossy();
     // All there is to save is saved, and that is what it would ask about.
     let mut args = vec!["worktree", "remove", "--force"];
@@ -556,7 +767,7 @@ async fn take_away(
         if listed(repository, folder).await?.is_some() {
             return Err(err);
         }
-        delete_rest(folder).await?;
+        delete_rest(repository, folder, commit).await?;
     }
     Ok(())
 }
@@ -633,7 +844,7 @@ mod tests {
     /// The new branch, if one was needed, and how the removal went.
     async fn close(plan: &ClosePlan) -> Result<(Option<String>, Removed), GitError> {
         let saved = save_work(plan).await?;
-        let removed = remove_worktree(plan, &saved).await?;
+        let removed = remove_worktree(plan, &saved, async { Ok(()) }).await?;
         Ok((saved.rescued, removed))
     }
 
@@ -889,7 +1100,7 @@ mod tests {
         std::fs::write(one.folder.join("new"), "new").unwrap();
         let mut plan = plan(&home, &one);
         let saved = save_work(&plan).await.unwrap();
-        plan.saved.clone_from(&saved.rescued);
+        plan.saved.clone_from(&saved.commit);
         // Said again, it is not saved again.
         assert_eq!(save_work(&plan).await.unwrap().rescued, None);
         // Some is gone, then its `.git`, then git does not know it.
@@ -901,13 +1112,27 @@ mod tests {
         for forgotten in [false, true] {
             if forgotten {
                 std::fs::create_dir(&one.folder).unwrap();
-                std::fs::write(one.folder.join("rest"), "rest").unwrap();
+                std::fs::write(one.folder.join("new"), "new").unwrap();
             }
             assert_eq!(notes.exists(), !forgotten);
             let (rescued, _) = close(&plan).await.unwrap();
             assert_eq!(rescued, None);
             assert!(!one.folder.exists());
         }
+        // What somebody put there since is saved as well, and a repository
+        // stays.
+        std::fs::create_dir(&one.folder).unwrap();
+        std::fs::write(one.folder.join("later"), "later").unwrap();
+        plan.rescue = "paperclip/rescue/one/later".to_owned();
+        let (rescued, _) = close(&plan).await.unwrap();
+        let named = format!("{}:later", rescued.unwrap());
+        assert_eq!(home.git("near", &["show", &named]), "later");
+        assert!(!one.folder.exists());
+        home.git("near", &["init", "-q", one.folder.to_str().unwrap()]);
+        let why = close(&plan).await.unwrap_err();
+        assert!(matches!(why, GitError::Nested(_)), "{why}");
+        assert!(one.folder.exists());
+        std::fs::remove_dir_all(&one.folder).unwrap();
         // Only when it began.
         std::fs::create_dir(&one.folder).unwrap();
         plan.removing = false;
@@ -947,5 +1172,84 @@ mod tests {
         let (_, removed) = close(&plan(&home, &one)).await.unwrap();
         assert!(!removed.branch_deleted);
         assert!(!home.git("near", &["branch", "--list", "main"]).is_empty());
+    }
+
+    /// It is not saved as being removed before that is so.
+    #[tokio::test]
+    async fn what_changed_since_keeps_it() {
+        let home = Home::new();
+        let one = made(&home, "one").await;
+        let folder = one.folder.to_str().unwrap();
+        let mut plan = plan(&home, &one);
+        std::fs::write(one.folder.join("new"), "new").unwrap();
+        let saved = save_work(&plan).await.unwrap();
+        std::fs::write(one.folder.join("new"), "newer").unwrap();
+        // Not that something begins to go, either.
+        let begin = async { Err("asked".to_owned()) };
+        let why = remove_worktree(&plan, &saved, begin).await.unwrap_err();
+        assert!(matches!(why, GitError::StillUsed), "{why}");
+        // Nor when that cannot be noted.
+        let saved = Saved {
+            snapshot: save_work(&ClosePlan {
+                rescue: "paperclip/rescue/one/2".to_owned(),
+                ..plan.clone()
+            })
+            .await
+            .unwrap()
+            .snapshot,
+            ..saved
+        };
+        let begin = async { Err("no".to_owned()) };
+        let why = remove_worktree(&plan, &saved, begin).await.unwrap_err();
+        assert!(matches!(why, GitError::Kept(_)), "{why}");
+        assert!(one.folder.join("new").exists());
+
+        // What is staged counts also when removing it began.
+        plan.saved.clone_from(&saved.commit);
+        plan.removing = true;
+        plan.rescue = "paperclip/rescue/one/3".to_owned();
+        std::fs::write(one.folder.join("new"), "new").unwrap();
+        std::fs::write(one.folder.join("staged"), "staged").unwrap();
+        home.git(folder, &["add", "staged"]);
+        std::fs::remove_file(one.folder.join("staged")).unwrap();
+        let rescued = save_work(&plan).await.unwrap().rescued.unwrap();
+        let named = format!("{rescued}^2:staged");
+        assert_eq!(home.git("near", &["show", &named]), "staged");
+    }
+
+    #[tokio::test]
+    async fn commits_a_command_took_away_are_kept() {
+        let home = Home::new();
+        let one = made(&home, "one").await;
+        let folder = one.folder.to_str().unwrap();
+        let mine = home.commit(folder, "mine");
+        let mut plan = plan(&home, &one);
+        let saved = save_work(&plan).await.unwrap();
+        assert_eq!(
+            (&saved.rescued, &saved.commit),
+            (&None, &Some(mine.clone()))
+        );
+        home.git(folder, &["reset", "-q", "--hard", "main"]);
+        plan.saved = saved.commit;
+        let saved = save_work(&plan).await.unwrap();
+        let begin = async { Ok(()) };
+        let removed = remove_worktree(&plan, &saved, begin).await.unwrap();
+        assert!(removed.branch_deleted);
+        let kept = saved.before.unwrap();
+        assert_eq!(home.git("near", &["rev-parse", &kept]), mine);
+    }
+
+    #[tokio::test]
+    async fn an_index_in_parts_is_read_without_its_folder() {
+        let home = Home::new();
+        let one = made(&home, "one").await;
+        let folder = one.folder.to_str().unwrap();
+        home.git(folder, &["update-index", "--split-index"]);
+        std::fs::write(one.folder.join("new"), "staged").unwrap();
+        home.git(folder, &["add", "new"]);
+        std::fs::remove_dir_all(&one.folder).unwrap();
+        let (rescued, _) = close(&plan(&home, &one)).await.unwrap();
+        let named = format!("{}:new", rescued.unwrap());
+        assert_eq!(home.git("near", &["show", &named]), "staged");
     }
 }

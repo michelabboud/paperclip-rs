@@ -9,7 +9,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::routing::{get, patch};
 use paperclip_adapters::git_close::{
-    ClosePlan, WorktreeState, look_at, remove_worktree, save_work,
+    ClosePlan, Saved, WorktreeState, look_at, remove_worktree, save_work,
 };
 use paperclip_adapters::git_worktree::{GitError, branch_name};
 use paperclip_db::StoreError;
@@ -27,15 +27,13 @@ use crate::routes_execution_workspaces::{require_trust, shown};
 use crate::routes_mcp5::readable_workspace;
 use crate::routes_privacy::note_change;
 use crate::services::agent_config::masked;
-use crate::services::worktree_commands::{tear_down, teardown_commands};
+use crate::services::worktree_commands::{held_back, tear_down, teardown_commands};
 
 const ARCHIVED: &str = "archived";
 const OPEN: [&str; 3] = ["active", "idle", "in_review"];
 const LONGEST_NAME: usize = 500;
 const WORKTREE: &str = "git_worktree";
 const FOLDER: &str = "local_fs";
-const UNCONFIRMED: &str = "The cleanup command of the project's workspace came with a package and \
-     does not run. Somebody who may configure agents has to save it once more.";
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -130,10 +128,8 @@ fn assess(id: Uuid, found: &WorkspaceToClose, git: Result<Option<WorktreeState>,
         );
     }
     let is_worktree = found.provider == WORKTREE;
-    if is_worktree && !found.is_shared() && !found.torn_down {
-        if found.cleanup.is_some() && !found.cleanup_confirmed {
-            warnings.push(UNCONFIRMED.to_owned());
-        }
+    if is_worktree {
+        warnings.extend(held_back(found).map(str::to_owned));
         for command in teardown_commands(found) {
             actions.push(json!({
                 "kind": "teardown_command",
@@ -282,7 +278,9 @@ static CLOSINGS: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
 impl Closing {
     fn of(id: Uuid) -> Option<Self> {
         let mut all = CLOSINGS.lock().unwrap_or_else(PoisonError::into_inner);
-        all.insert(id).then_some(Self(id))
+        // Not `then_some`: one that is made and dropped here would wait for
+        // this very lock.
+        all.insert(id).then(|| Self(id))
     }
 }
 
@@ -297,6 +295,15 @@ fn not_noted(id: Uuid) -> impl Fn(StoreError) -> String {
     move |err| {
         tracing::error!(%id, ?err, "how closing a workspace went is not saved");
         "How it went could not be saved".to_owned()
+    }
+}
+
+/// What a closing saves of where the work is.
+fn noted(saved: &Saved) -> ClosingNote<'_> {
+    ClosingNote {
+        rescued: [saved.before.as_deref(), saved.rescued.as_deref()],
+        saved: saved.commit.as_deref(),
+        ..ClosingNote::default()
     }
 }
 
@@ -324,7 +331,7 @@ async fn take_files(
         branch: found.branch.clone().filter(|_| found.own_branch),
         base: found.base.clone(),
         rescue: rescue_branch(found.task.as_deref(), id),
-        saved: found.rescued.last().cloned(),
+        saved: found.saved.clone(),
         removing: found.removing,
     };
     let failed = |err: GitError| err.to_string();
@@ -336,42 +343,46 @@ async fn take_files(
         Err("Another closing of this workspace began meanwhile".to_owned())
     };
     let mut saved = save_work(&plan).await.map_err(failed)?;
-    said.extend(saved.rescued.iter().map(kept));
-    if found.cleanup.is_some() && !found.cleanup_confirmed {
-        said.push(UNCONFIRMED.to_owned());
-    }
-    if !found.torn_down && !teardown_commands(found).is_empty() {
-        if FilePath::new(folder).join(".git").exists() {
-            // Saved before, as a command can take away anything.
-            note(ClosingNote {
-                rescued: saved.rescued.as_deref(),
-                torn_down: true,
-                removing: false,
-            })
-            .await?;
-            said.extend(tear_down(&state.store, id, found, &state.shutdown).await);
-            if state.shutdown.is_cancelled() {
-                return Err("The server stopped before it was torn down".to_owned());
-            }
-            if let Some(rescued) = saved.rescued.take() {
-                plan.saved = Some(rescued);
-            }
-            plan.rescue = rescue_branch(found.task.as_deref(), id);
-            saved = save_work(&plan).await.map_err(failed)?;
-            said.extend(saved.rescued.iter().map(kept));
-        } else {
-            said.push(
-                "Its folder was gone, so the commands that tear it down did not run.".to_owned(),
-            );
+    let tell = |saved: &Saved, said: &mut Vec<String>| {
+        said.extend(saved.before.iter().chain(&saved.rescued).map(kept));
+        said.extend(saved.warnings.iter().cloned());
+    };
+    tell(&saved, said);
+    note(noted(&saved)).await?;
+    let commands = teardown_commands(found);
+    let there = FilePath::new(folder).join(".git").exists();
+    said.extend(held_back(found).map(str::to_owned));
+    if !commands.is_empty() && !there {
+        said.push("Its folder was gone, so the commands that tear it down did not run.".to_owned());
+    } else if !commands.is_empty() {
+        // Should the server stop meanwhile, they run again.
+        note(ClosingNote {
+            tearing_down: true,
+            ..ClosingNote::default()
+        })
+        .await?;
+        said.extend(tear_down(&state.store, id, found, &state.shutdown).await);
+        if state.shutdown.is_cancelled() {
+            return Err("The server stopped before it was torn down".to_owned());
         }
+        // A command can change or take away anything, commits as well.
+        plan.saved.clone_from(&saved.commit);
+        plan.rescue = rescue_branch(found.task.as_deref(), id);
+        saved = save_work(&plan).await.map_err(failed)?;
+        tell(&saved, said);
+        note(ClosingNote {
+            torn_down: true,
+            ..noted(&saved)
+        })
+        .await?;
     }
-    note(ClosingNote {
-        rescued: saved.rescued.as_deref(),
-        torn_down: false,
+    let begin = note(ClosingNote {
         removing: true,
-    })
-    .await?;
-    let removed = remove_worktree(&plan, &saved).await.map_err(failed)?;
+        ..ClosingNote::default()
+    });
+    let removed = remove_worktree(&plan, &saved, begin)
+        .await
+        .map_err(failed)?;
     said.extend(removed.warnings);
     Ok(())
 }

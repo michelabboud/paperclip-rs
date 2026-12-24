@@ -6613,6 +6613,78 @@ async fn a_run_gets_the_worktree_of_its_task() {
     assert_eq!(status, StatusCode::OK, "{told}");
     work(third).await.unwrap();
 
+    // The same for the ref of the project's workspace.
+    let refs = "UPDATE project_workspaces SET repo_ref = 'main', refs_unconfirmed = 1 WHERE id = ?";
+    w.exec(refs, &[&workspace]).await;
+    let said = work(third).await.unwrap_err();
+    assert!(said.contains("may configure agents"), "{said}");
+    w.plain_member().await;
+    w.exec(
+        "INSERT INTO principal_permission_grants (id, company_id, principal_type, principal_id, \
+         permission_key, created_at, updated_at) SELECT 'p', ?1, 'user', id, 'tasks:assign', \
+         ?2, ?2 FROM \"user\" WHERE email = 'plain@example.test'",
+        &[&w.company.to_string(), STAMP],
+    )
+    .await;
+    let all = format!("/api/projects/{site}/workspaces");
+    let one = format!("{all}/{workspace}");
+    let (ok, forbidden) = (StatusCode::OK, StatusCode::FORBIDDEN);
+    let repo = "https://host.test/other";
+    for (method, path, key, body, expected) in [
+        ("PATCH", &one, PLAIN, json!({ "name": "Site" }), ok),
+        (
+            "PATCH",
+            &one,
+            PLAIN,
+            json!({ "repoRef": "other" }),
+            forbidden,
+        ),
+        (
+            "PATCH",
+            &one,
+            PLAIN,
+            json!({ "defaultRef": "other" }),
+            forbidden,
+        ),
+        ("PATCH", &one, PLAIN, json!({ "repoUrl": repo }), forbidden),
+        (
+            "PATCH",
+            &one,
+            PLAIN,
+            json!({ "isPrimary": false }),
+            forbidden,
+        ),
+        ("POST", &all, PLAIN, json!({ "repoUrl": repo }), forbidden),
+        ("DELETE", &one, PLAIN, Value::Null, forbidden),
+        // Said again as it is: no change, and no word of one who may.
+        ("PATCH", &one, PLAIN, json!({ "repoRef": "main" }), ok),
+    ] {
+        let sent = Some(body.clone()).filter(|body| !body.is_null());
+        let (status, told) = w.send(method, path, key, sent).await;
+        assert_eq!(status, expected, "{method} {body} {told}");
+    }
+    assert!(work(third).await.is_err());
+    // A worktree that was made meanwhile, without commands, remembers it.
+    let command = format!("sh ./up.sh '{at}' '{how}'");
+    policy(json!({ "type": "git_worktree" })).await;
+    let fourth = w.task("Fourth", Some(site)).await;
+    work(fourth).await.unwrap();
+    policy(json!({ "type": "git_worktree", "provisionCommand": command })).await;
+    let same = Some(json!({ "repoRef": "main" }));
+    let (status, told) = w.send("PATCH", &one, STRANGER, same).await;
+    assert_eq!(
+        (status, &told["refsConfirmed"]),
+        (ok, &json!(true)),
+        "{told}"
+    );
+    work(third).await.unwrap();
+    let from = "UPDATE project_workspaces SET repo_ref = ? WHERE id = ?";
+    w.exec(from, &["HEAD", &workspace]).await;
+    let said = work(fourth).await.unwrap_err();
+    assert!(said.contains("close the workspace"), "{said}");
+    w.exec(from, &["main", &workspace]).await;
+    work(fourth).await.unwrap();
+
     // Who may not read the task reads nothing of what was done for it.
     let hide = "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?";
     w.exec(hide, &[&third.to_string()]).await;
@@ -6639,7 +6711,10 @@ async fn a_worktree_is_closed_without_losing_work() {
     use paperclip_db::StoreError;
     use paperclip_db::execution_workspace_close::ClosingNote;
     use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
-    use paperclip_db::task_worktrees::{MadeWorktree, NewWorktree, WorktreeOwner};
+    use paperclip_db::task_worktrees::{
+        MadeWorktree, NewWorktree, WorktreeCommands, WorktreeOwner,
+    };
+    use paperclip_db::workspace_operations::NewTaskWorkspaceJob;
 
     let w = World::new().await;
     let site = w.store.create_project(w.company, None, "Site", None).await;
@@ -6695,6 +6770,9 @@ async fn a_worktree_is_closed_without_losing_work() {
             branch_created: true,
         };
         w.store.open_worktree(known.id, &details).await.unwrap();
+        let none = WorktreeCommands::default();
+        let noted = w.store.note_worktree_commands(known.id, &none, true, None);
+        noted.await.unwrap();
         (
             format!("/api/execution-workspaces/{}", known.id),
             made.folder,
@@ -6852,7 +6930,8 @@ async fn a_worktree_is_closed_without_losing_work() {
     let (_, second) = w.store.begin_workspace_close(two_id).await.unwrap();
     let noted = async |generation| {
         let note = ClosingNote {
-            rescued: Some("saved"),
+            rescued: [Some("saved"), None],
+            saved: Some("saved"),
             removing: true,
             ..ClosingNote::default()
         };
@@ -6864,12 +6943,40 @@ async fn a_worktree_is_closed_without_losing_work() {
     std::fs::write(folder.join("rest"), "rest").unwrap();
     let told = end(second).await;
     assert_eq!(told["status"], "cleanup_failed");
-    let (status, told) = w.send("PATCH", &two, STRANGER, archive()).await;
-    assert_eq!(
-        (status, &told["status"]),
-        (ok, &json!("archived")),
-        "{told}"
-    );
+    // Nobody gets that folder before it is closed, nor its own task.
+    let foreign = w.task("Foreign", Some(site)).await;
+    for task in [next, foreign] {
+        let owner = WorktreeOwner {
+            company_id: w.company,
+            issue_id: task,
+            project_id: site,
+            project_workspace_id: workspace,
+        };
+        let new = NewWorktree {
+            repository: repository.to_string_lossy().into_owned(),
+            folder: folder.to_string_lossy().into_owned(),
+            branch: "two".to_owned(),
+            taken: false,
+            base: None,
+            repo_url: None,
+        };
+        let refused = w.store.claim_worktree(&owner, &new).await;
+        assert!(matches!(refused, Err(StoreError::Conflict(_))));
+    }
+    // Sent twice, it is closed once, and neither waits for ever.
+    let both = async {
+        tokio::join!(
+            w.send("PATCH", &two, STRANGER, archive()),
+            w.send("PATCH", &two, STRANGER, archive()),
+        )
+    };
+    let limit = std::time::Duration::from_secs(120);
+    let (first, second) = tokio::time::timeout(limit, both).await.unwrap();
+    let ends = [first.0, second.0];
+    assert!(ends.contains(&ok), "{} {}", first.1, second.1);
+    assert!(ends.iter().all(|end| [ok, conflict].contains(end)));
+    let (_, told) = w.send("GET", &two, STRANGER, None).await;
+    assert_eq!(told["status"], "archived", "{told}");
     assert!(
         told["cleanupReason"]
             .as_str()
@@ -6913,8 +7020,44 @@ async fn a_worktree_is_closed_without_losing_work() {
         let known = &known[0]["cleanupCommandConfirmed"];
         assert_eq!(*known, confirmed, "{key} {told}");
     }
+    // None on a branch that nobody agreed to who may name commands.
+    let named = "UPDATE issues SET workspace_refs_unconfirmed = 1 WHERE id = ?";
+    w.run(named, third).await;
+    let (_, told) = w.send("GET", &ready, STRANGER, None).await;
+    assert_eq!(count(&told), 0, "{told}");
+    assert!(told["warnings"].to_string().contains("nobody who may name"));
+    let agreed = "UPDATE issues SET workspace_refs_unconfirmed = 0 WHERE id = ?";
+    w.run(agreed, third).await;
     let (_, told) = w.send("GET", &ready, STRANGER, None).await;
     assert_eq!(count(&told), 2, "{told}");
+    // Not while a command runs there. One that a stopped server left does not.
+    let job = NewTaskWorkspaceJob {
+        company_id: w.company,
+        workspace_id: three.rsplit('/').next().unwrap().parse().unwrap(),
+        run_id: None,
+        issue_id: Some(third),
+        phase: "workspace_provision",
+        command: "make".to_owned(),
+        cwd: folder.to_string_lossy().into_owned(),
+        metadata: json!({}),
+    };
+    let claim = w.store.start_task_workspace_job(&job).await.unwrap();
+    let claim = claim.unwrap();
+    let left = claim.id();
+    let (status, told) = w.send("PATCH", &three, STRANGER, archive()).await;
+    assert_eq!(status, conflict, "{told}");
+    let old = "UPDATE workspace_operations SET updated_at = ? WHERE id = ?";
+    w.exec(old, &[STAMP, &left.to_string()]).await;
+    let state = async || -> String {
+        let sql = "SELECT status FROM workspace_operations WHERE id = ?";
+        let state = sqlx::query_scalar(sql).bind(left.to_string());
+        state.fetch_one(w.store.pool()).await.unwrap()
+    };
+    w.store.settle_abandoned_operations().await.unwrap();
+    assert_eq!(state().await, "running");
+    drop(claim);
+    w.store.settle_abandoned_operations().await.unwrap();
+    assert_eq!(state().await, "failed");
     let (status, told) = w.send("PATCH", &three, STRANGER, archive()).await;
     assert_eq!(status, ok, "{told}");
     let reason = told["cleanupReason"].as_str().unwrap();
@@ -6929,14 +7072,19 @@ async fn a_worktree_is_closed_without_losing_work() {
     // Who may not read the task learns nothing of it here.
     let feed = format!("/api/companies/{}/activity", w.company);
     let (_, told) = w.send("GET", &feed, STRANGER, None).await;
-    assert!(told.to_string().contains("execution_workspace.updated"));
+    let one_id = one.rsplit('/').next().unwrap();
+    let is_told = |told: &Value| {
+        let mut all = told.as_array().unwrap().iter();
+        all.any(|entry| entry["entityId"] == one_id)
+    };
+    assert!(is_told(&told), "{told}");
     w.run(
         "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
         task,
     )
     .await;
     let (_, told) = w.send("GET", &feed, STRANGER, None).await;
-    assert!(!told.to_string().contains("execution_workspace.updated"));
+    assert!(!is_told(&told), "{told}");
     for (method, path, body) in [("GET", &readiness, None), ("PATCH", &one, archive())] {
         let (status, _) = w.send(method, path, STRANGER, body).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
