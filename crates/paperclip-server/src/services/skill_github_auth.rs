@@ -363,6 +363,7 @@ struct BoardAccess {
     can_use_credentials: bool,
     acting_user: Option<String>,
     active_member: bool,
+    by_agent: bool,
 }
 
 /// Grant-arm access event (E43-6 audit pin): scope from
@@ -408,7 +409,8 @@ fn fits_policy(grant: &ConnectionGrantRow, row: &ToolConnectionRow) -> bool {
 fn may_use(grant: &ConnectionGrantRow, audience: &[String], board: &BoardAccess) -> bool {
     match grant.kind.as_str() {
         "user" => {
-            board.acting_user.is_some()
+            !board.by_agent
+                && board.acting_user.is_some()
                 && board.active_member
                 && grant.subject_user_id == board.acting_user
         }
@@ -870,6 +872,9 @@ pub(crate) struct Person {
     pub user: Option<String>,
     /// The board of a local installation, which needs no membership.
     pub trusted: bool,
+    /// It is an agent that asks for them. Nobody let it use what is theirs
+    /// alone.
+    pub by_agent: bool,
 }
 
 impl Person {
@@ -881,11 +886,13 @@ impl Person {
             return Self {
                 user: None,
                 trusted: false,
+                by_agent: false,
             };
         };
         Self {
             user: (!user_id.is_nil()).then(|| user_id.to_string()),
             trusted: matches!(source, crate::auth::BoardSource::LocalImplicit),
+            by_agent: false,
         }
     }
 
@@ -905,10 +912,16 @@ impl Person {
             actor.require_board()?;
             return Ok(Self::on_board(actor));
         };
+        // A run without a task works for the owner, whoever caused it.
+        let run = match run_id {
+            Some(id) => store.get_run_context(company_id, *id).await?,
+            None => None,
+        };
+        let on_task = run.is_some_and(|run| run.issue_id.is_some() && run.agent_id == *agent_id);
         let standard = agent_has_standard_trust(store, company_id, *agent_id, *run_id);
-        if run_id.is_none() || !standard.await? {
+        if !on_task || !standard.await? {
             return Err(ApiError::forbidden(
-                "Repositories are for agents with standard trust, during a run",
+                "Repositories are for agents with standard trust, while they work on a task",
             ));
         }
         let user = responsible_user_id.trim();
@@ -921,6 +934,7 @@ impl Person {
         Ok(Self {
             user: (!trusted).then(|| user.to_owned()),
             trusted,
+            by_agent: true,
         })
     }
 }
@@ -937,6 +951,7 @@ async fn access_of(
         can_use_credentials: person.trusted,
         acting_user: person.user.clone(),
         active_member: person.trusted,
+        by_agent: person.by_agent,
     };
     if let (false, Some(user)) = (person.trusted, &person.user) {
         let membership = store
@@ -1261,7 +1276,7 @@ pub struct SkillScanFallback<'a> {
 }
 
 impl SkillScanFallback<'_> {
-    /// One permit for everything that is read within it.
+    /// For everything that is read within it.
     pub(crate) fn admit(&self) -> Result<ActiveScanGuard, ScanError> {
         check_caller(self.caller, self.actor)?;
         ActiveScanGuard::acquire(

@@ -25583,6 +25583,10 @@ impl Store {
         let tenant_text = tenant.to_string();
 
         let grant_id = if let Some(grant) = &existing_grant {
+            if grant.status == "revoked" {
+                project_git_authorization::forget_consent_on(&mut tx, company_id, &grant.id)
+                    .await?;
+            }
             sqlx::query(
                 "UPDATE connection_grants SET status = 'active', revoked_at = NULL, \
                  revoked_by_agent_id = NULL, revoked_by_user_id = NULL, \

@@ -82,6 +82,25 @@ async fn own_sign_ins_on(
     Ok(found)
 }
 
+/// Somebody signs in anew after they had taken the sign-in back. What they let
+/// projects do before is over.
+pub(super) async fn forget_consent_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    grant_id: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE projects SET git_authorization_grant_id = NULL, \
+         git_authorized_by_user_id = NULL, git_authorized_account_id = NULL \
+         WHERE company_id = ? AND git_authorization_grant_id = ?",
+    )
+    .bind(company_id.to_string())
+    .bind(grant_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 impl Store {
     pub async fn own_github_sign_ins(
         &self,
@@ -92,37 +111,37 @@ impl Store {
         own_sign_ins_on(&mut conn, company_id, user_id).await
     }
 
-    /// What a project may use. `None` also when the sign-in is for another
-    /// account by now.
+    /// What a project may use, as long as that person could still let it: not
+    /// after they left or signed out, nor for another account.
     pub async fn project_git_authorization(
         &self,
         company_id: Uuid,
         project_id: Uuid,
     ) -> StoreResult<Option<GitAuthorization>> {
+        let mut conn = self.pool().acquire().await?;
         let row = sqlx::query(
-            "SELECT p.git_authorization_grant_id, p.git_authorized_by_user_id, \
-             p.git_authorized_account_id, g.provider_tenant \
-             FROM projects p JOIN connection_grants g \
-               ON g.id = p.git_authorization_grant_id AND g.company_id = p.company_id \
-               AND g.subject_user_id = p.git_authorized_by_user_id \
-             WHERE p.id = ? AND p.company_id = ?",
+            "SELECT git_authorization_grant_id, git_authorized_by_user_id, \
+             git_authorized_account_id FROM projects WHERE id = ? AND company_id = ?",
         )
         .bind(project_id.to_string())
         .bind(company_id.to_string())
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *conn)
         .await?;
         let Some(row) = row else {
             return Ok(None);
         };
-        let said_for = opt_text(&row, "git_authorized_account_id")?;
-        let now_for = account_in(&text(&row, "provider_tenant")?).map(|(id, _)| id);
-        if said_for.is_none() || said_for != now_for {
+        let (Some(grant_id), Some(user_id), Some(account_id)) = (
+            opt_text(&row, "git_authorization_grant_id")?,
+            opt_text(&row, "git_authorized_by_user_id")?,
+            opt_text(&row, "git_authorized_account_id")?,
+        ) else {
             return Ok(None);
-        }
-        Ok(Some(GitAuthorization {
-            grant_id: text(&row, "git_authorization_grant_id")?,
-            user_id: text(&row, "git_authorized_by_user_id")?,
-        }))
+        };
+        let own = own_sign_ins_on(&mut conn, company_id, &user_id).await?;
+        let holds = own
+            .iter()
+            .any(|own| own.grant_id == grant_id && own.account_id == account_id);
+        Ok(holds.then_some(GitAuthorization { grant_id, user_id }))
     }
 
     /// Let the project use one of this person's own sign-ins. An archived one
