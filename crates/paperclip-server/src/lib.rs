@@ -42,6 +42,7 @@ pub mod routes_connection_intents;
 pub mod routes_core;
 pub mod routes_decisions;
 pub mod routes_environments;
+pub mod routes_execution_workspaces;
 pub mod routes_external_objects;
 pub mod routes_feedback_reads;
 pub mod routes_folders;
@@ -396,6 +397,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_resource_memberships::routes())
         .merge(routes_privacy::routes())
         .merge(routes_project_workspaces::routes())
+        .merge(routes_execution_workspaces::routes())
         .merge(routes_workspace_commands::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
@@ -2050,6 +2052,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/execution-workspaces/{id}",
         &["get"],
         "Get an execution workspace with runtime services",
+    ),
+    (
+        "/api/companies/{cid}/execution-workspaces",
+        &["get"],
+        "List the execution workspaces of a company",
+    ),
+    (
+        "/api/companies/{cid}/workspace-overview",
+        &["get"],
+        "Page through execution workspaces with their tasks and services",
     ),
     (
         "/api/workspace-preferences/me",

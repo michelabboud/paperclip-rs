@@ -127,7 +127,7 @@ fn check_address(address: &str) -> Result<(), ApiError> {
 }
 
 /// An address without what may be a login; older ones can have one.
-fn shown_address(address: &str) -> String {
+pub(crate) fn shown_address(address: &str) -> String {
     let (scheme, rest) = address
         .split_once("://")
         .map_or(("", address), |(scheme, rest)| {
@@ -179,19 +179,22 @@ pub(crate) fn shown(mut workspace: Value) -> Value {
     } else {
         workspace["metadata"] = masked(&workspace["metadata"]);
     }
-    // A service repeats the command and address it was started with.
-    let services = workspace["runtimeServices"].as_array_mut();
-    for service in services.into_iter().flatten() {
-        for key in ["command", "url", "stopPolicy"] {
-            service[key] = masked(&service[key]);
-        }
-    }
+    mask_services(&mut workspace["runtimeServices"]);
     // Not the states: they go by the names of services.
     if !workspace["runtimeConfig"].is_null() {
         let runtime = masked(&workspace["runtimeConfig"]["workspaceRuntime"]);
         workspace["runtimeConfig"]["workspaceRuntime"] = runtime;
     }
     workspace
+}
+
+/// A service repeats the command and address it was started with.
+pub(crate) fn mask_services(services: &mut Value) {
+    for service in services.as_array_mut().into_iter().flatten() {
+        for key in ["command", "url", "stopPolicy"] {
+            service[key] = masked(&service[key]);
+        }
+    }
 }
 
 fn check_run_config(config: &Map<String, Value>) -> Result<(), ApiError> {

@@ -171,6 +171,23 @@ pub fn issue_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondi
     }
 }
 
+/// An execution workspace, as `w`: its project, and every task that works in
+/// it or that it was made for.
+pub fn workspace_read_condition(scope: &ReadScope) -> ReadCondition {
+    let project = project_read_condition("p", scope);
+    let issue = issue_read_condition("i", scope);
+    let sql = format!(
+        "(w.project_id IS NULL OR EXISTS (SELECT 1 FROM projects p \
+           WHERE p.id = w.project_id AND p.company_id = w.company_id AND {})) \
+         AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.company_id = w.company_id \
+           AND (i.execution_workspace_id = w.id OR i.id = w.source_issue_id) AND NOT {})",
+        project.sql, issue.sql
+    );
+    let mut binds = project.binds;
+    binds.extend(issue.binds);
+    ReadCondition { sql, binds }
+}
+
 /// Who may read a project (TS `projectPrivacyCondition`): anyone when
 /// it is open, else its access members; an agent and its person both.
 /// Reading a task never grants its project.
@@ -947,20 +964,15 @@ impl Store {
         scope: &ReadScope,
         workspace_id: Uuid,
     ) -> StoreResult<bool> {
-        let project = project_read_condition("p", scope);
-        let issue = issue_read_condition("i", scope);
+        let read = workspace_read_condition(scope);
         let sql = format!(
-            "SELECT w.id FROM execution_workspaces w WHERE w.id = ? AND w.company_id = ? \
-             AND (w.project_id IS NULL OR EXISTS (SELECT 1 FROM projects p \
-               WHERE p.id = w.project_id AND p.company_id = w.company_id AND {})) \
-             AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.company_id = w.company_id \
-               AND (i.execution_workspace_id = w.id OR i.id = w.source_issue_id) AND NOT {})",
-            project.sql, issue.sql
+            "SELECT w.id FROM execution_workspaces w WHERE w.id = ? AND w.company_id = ? AND {}",
+            read.sql
         );
         let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
             .bind(workspace_id.to_string())
             .bind(company_id.to_string());
-        for value in project.binds.into_iter().chain(issue.binds) {
+        for value in read.binds {
             query = query.bind(value);
         }
         Ok(query.fetch_optional(&self.pool).await?.is_some())

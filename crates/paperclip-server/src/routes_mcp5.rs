@@ -192,7 +192,7 @@ async fn get_heartbeat_context(
         Some(workspace)
             if workspace_readable(&state, &actor, issue.company_id, &workspace).await? =>
         {
-            workspace
+            crate::routes_execution_workspaces::shown(workspace)
         }
         _ => Value::Null,
     };
@@ -384,7 +384,7 @@ async fn get_execution_workspace(
         return Err(ApiError::resource_not_found());
     }
     actor.require_company(company_id)?;
-    ok(workspace)
+    ok(crate::routes_execution_workspaces::shown(workspace))
 }
 
 async fn workspace_readable(
