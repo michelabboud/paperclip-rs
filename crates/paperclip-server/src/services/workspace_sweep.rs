@@ -73,12 +73,12 @@ pub async fn sweep(state: &AppState, stayed: &mut Stayed) -> usize {
         if !stayed.is_due(id) {
             continue;
         }
-        if let Err(err) = finish_closing(state, id).await {
+        let first = !stayed.0.contains_key(&id);
+        if let Err(err) = finish_closing(state, id, first).await {
             tracing::warn!(%id, ?err, "a worktree is still half closed");
-            stayed.again(id, FAILED);
-        } else {
-            stayed.0.remove(&id);
         }
+        // Also when it is in use again, as the same can happen once more.
+        stayed.again(id, FAILED);
     }
     let mut closed = 0;
     for id in found {

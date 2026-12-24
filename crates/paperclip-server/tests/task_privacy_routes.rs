@@ -7793,6 +7793,12 @@ async fn a_worktree_is_closed_without_losing_work() {
         .await;
     let still = matches!(&recent, Err(StoreError::Conflict(why)) if why == STILL_USED);
     assert!(still, "{recent:?}");
+    // One that is in use is not half closed, whatever somebody saw before.
+    let ahead_id = id_of(&of("ahead").2);
+    let other = ClosedBy::Unfinished;
+    let refused = w.store.begin_workspace_close(ahead_id, other).await;
+    let still = matches!(&refused, Err(StoreError::Conflict(why)) if why == STILL_USED);
+    assert!(still, "{refused:?}");
     // The server stopped before anything went: it is in use again.
     let begun = w
         .store
