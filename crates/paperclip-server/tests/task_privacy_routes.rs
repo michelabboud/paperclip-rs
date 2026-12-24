@@ -6574,6 +6574,7 @@ async fn a_run_gets_the_worktree_of_its_task() {
 #[tokio::test]
 async fn a_worktree_is_closed_without_losing_work() {
     use paperclip_adapters::git_worktree::{WorktreePlan, make_worktree};
+    use paperclip_db::StoreError;
     use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
     use paperclip_db::task_worktrees::{MadeWorktree, NewWorktree, WorktreeOwner};
 
@@ -6638,6 +6639,38 @@ async fn a_worktree_is_closed_without_losing_work() {
     };
     let (ok, conflict) = (StatusCode::OK, StatusCode::CONFLICT);
     let task = w.task("Build it", Some(site)).await;
+
+    // A folder nobody here knows of is no task's, and does not become one's.
+    let owner = WorktreeOwner {
+        company_id: w.company,
+        issue_id: task,
+        project_id: site,
+        project_workspace_id: workspace,
+    };
+    let mut new = NewWorktree {
+        repository: repository.to_string_lossy().into_owned(),
+        folder: repository.join("found").to_string_lossy().into_owned(),
+        branch: "found".to_owned(),
+        taken: true,
+        base: None,
+        repo_url: None,
+    };
+    for _ in 0..2 {
+        let refused = w.store.claim_worktree(&owner, &new).await;
+        assert!(
+            matches!(refused, Err(StoreError::Conflict(_))),
+            "{refused:?}"
+        );
+    }
+    new.taken = false;
+    let (known, fresh) = w.store.claim_worktree(&owner, &new).await.unwrap();
+    assert!(fresh);
+    // Its own is found there again.
+    new.taken = true;
+    let (again, fresh) = w.store.claim_worktree(&owner, &new).await.unwrap();
+    assert!(!fresh && again.id == known.id);
+    w.store.forget_worktree(known.id).await.unwrap();
+
     let (one, folder) = open(task, "one").await;
     let readiness = format!("{one}/close-readiness");
     let look = async || {

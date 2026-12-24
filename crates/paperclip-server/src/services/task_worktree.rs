@@ -283,7 +283,10 @@ pub async fn worktree_of(
     };
     let claimed = store.claim_worktree(&owner, &new).await;
     let (claimed, fresh) = claimed.map_err(|err| match err {
-        StoreError::Conflict(why) => RunFolderError::Refused(why),
+        StoreError::Conflict(why) => {
+            tracing::warn!(folder = %place.folder.display(), why, "no worktree for a run");
+            RunFolderError::Refused(why)
+        }
         err => err.into(),
     })?;
     let id = claimed.id;
@@ -301,7 +304,7 @@ pub async fn worktree_of(
         Err(err) => {
             // One git was stopped in is known again the next time.
             if fresh
-                && !matches!(err, GitError::Timeout)
+                && !matches!(err, GitError::Timeout | GitError::Stopped)
                 && let Err(err) = store.forget_worktree(id).await
             {
                 tracing::error!(%id, ?err, "a worktree that was not made is still known");

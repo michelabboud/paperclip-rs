@@ -80,6 +80,9 @@ pub enum GitError {
     StillUsed,
     #[error("git took too long")]
     Timeout,
+    /// By somebody else; it could not clean up.
+    #[error("git was stopped before it was done")]
+    Stopped,
     #[error("git failed: {0}")]
     Failed(String),
     #[error("The folder for worktrees could not be made: {0}")]
@@ -260,6 +263,9 @@ pub(crate) async fn git(
         return Ok(said.trim_end_matches(['\n', '\r']).to_owned());
     }
     let said = without_logins(String::from_utf8_lossy(&why).trim());
+    if status.code().is_none() {
+        return Err(GitError::Stopped);
+    }
     let skip = said.chars().count().saturating_sub(SAID_CHARS);
     Err(GitError::Failed(said.chars().skip(skip).collect()))
 }
@@ -589,7 +595,16 @@ async fn has_index(repository: &Path, folder: &Path) -> Result<bool, GitError> {
     let mut all = tokio::fs::read_dir(all).await?;
     while let Some(one) = all.next_entry().await? {
         let named = tokio::fs::read_to_string(one.path().join("gitdir")).await;
-        if named.is_ok_and(|named| Path::new(named.trim_end()) == own) {
+        let Ok(named) = named else {
+            continue;
+        };
+        // Newer versions of git can write it relative to where it is.
+        let named = one.path().join(named.trim_end());
+        let real = match named.parent() {
+            Some(named) => tokio::fs::canonicalize(named).await.ok(),
+            None => None,
+        };
+        if named == own || real.as_deref() == Some(folder) {
             return Ok(tokio::fs::try_exists(one.path().join("index")).await?);
         }
     }
@@ -632,7 +647,9 @@ pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
         && (listed.on.as_ref() == Some(&full) || plan.same_work)
     {
         // Without its `.git`, or with another one, git would work elsewhere.
-        if top_of(&folder).await?.as_ref() != Some(&folder)
+        let on = maybe(&folder, &["symbolic-ref", "--quiet", "HEAD"]).await?;
+        if on != listed.on
+            || top_of(&folder).await?.as_ref() != Some(&folder)
             || store_of(&folder).await? != store_of(&repository).await?
         {
             return Err(GitError::FolderInUse { branch, folder });
@@ -916,6 +933,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// What it left behind is not somebody else's.
+    #[tokio::test]
+    async fn being_stopped_is_not_a_no() {
+        let home = Home::new();
+        let args = ["-c", "alias.stop=!kill -9 $PPID", "stop"];
+        let why = ask(&home.0.join("near"), &args).await.unwrap_err();
+        assert!(matches!(why, GitError::Stopped), "{why}");
+        let why = maybe(&home.0.join("near"), &args).await.unwrap_err();
+        assert!(matches!(why, GitError::Stopped), "{why}");
+    }
+
     /// The server can be stopped while git writes the files.
     #[tokio::test]
     async fn one_that_was_not_finished_is_made_again() {
@@ -935,6 +963,28 @@ pub(crate) mod tests {
         let again = home.made("one", None).await;
         assert!(again.created, "{again:?}");
         assert!(again.folder.join("file").exists());
+
+        // Newer versions of git can name the folder from where they note it.
+        let (near, folder) = (home.0.join("near"), &again.folder);
+        assert!(has_index(&near, folder).await.unwrap());
+        let inside = folder.strip_prefix(&near).unwrap().join(".git");
+        let named = format!("../../../{}\n", inside.display());
+        std::fs::write(notes.join("gitdir"), named).unwrap();
+        std::fs::remove_file(notes.join("index")).unwrap();
+        assert!(!has_index(&near, folder).await.unwrap());
+        home.git(folder.to_str().unwrap(), &["reset", "-q", "--hard"]);
+        let own = format!("{}\n", folder.join(".git").display());
+        std::fs::write(notes.join("gitdir"), own).unwrap();
+
+        // With the `.git` of another one it would work on that one's branch.
+        let other = home.made("two", None).await;
+        let own = std::fs::read(folder.join(".git")).unwrap();
+        std::fs::copy(other.folder.join(".git"), folder.join(".git")).unwrap();
+        let mut plan = home.plan("one", None);
+        plan.same_work = true;
+        let why = make_worktree(&plan).await.unwrap_err();
+        assert!(matches!(why, GitError::FolderInUse { .. }), "{why}");
+        std::fs::write(folder.join(".git"), own).unwrap();
 
         // Without its `.git` it would be the repository around it.
         std::fs::remove_file(again.folder.join(".git")).unwrap();
