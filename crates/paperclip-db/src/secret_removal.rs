@@ -190,6 +190,28 @@ async fn sign_in_on(
     .await?)
 }
 
+pub(super) async fn definition_sign_in_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    definition_id: Uuid,
+) -> StoreResult<Option<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM company_secrets WHERE company_id = ? \
+         AND user_secret_definition_id = ? AND deleted_at IS NULL ORDER BY id",
+    )
+    .bind(company_id.to_string())
+    .bind(definition_id.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in ids {
+        let found = sign_in_on(&mut *conn, company_id, parse_uuid("id", &id)?).await?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
 /// Change the settings of one target. Whether they held the reference.
 async fn clear_on(
     conn: &mut AnyConnection,
@@ -272,21 +294,31 @@ impl Store {
         definition_id: Uuid,
     ) -> StoreResult<Option<String>> {
         let mut conn = self.pool().acquire().await?;
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM company_secrets WHERE company_id = ? \
-             AND user_secret_definition_id = ? AND deleted_at IS NULL ORDER BY id",
-        )
-        .bind(company_id.to_string())
-        .bind(definition_id.to_string())
-        .fetch_all(&mut *conn)
-        .await?;
-        for id in ids {
-            let found = sign_in_on(&mut conn, company_id, parse_uuid("id", &id)?).await?;
-            if found.is_some() {
-                return Ok(found);
-            }
+        definition_sign_in_on(&mut conn, company_id, definition_id).await
+    }
+
+    /// Delete a secret that no setting refers to, unless something signs in
+    /// with it.
+    pub async fn remove_personal_secret(
+        &self,
+        company_id: Uuid,
+        secret_id: Uuid,
+    ) -> Result<(), SecretRemovalError> {
+        let mut tx = self.begin_write().await?;
+        if let Some(name) = sign_in_on(&mut tx, company_id, secret_id).await? {
+            return Err(SecretRemovalError::SignIn(name));
         }
-        Ok(None)
+        let gone = sqlx::query(
+            "DELETE FROM company_secrets WHERE id = ? AND company_id = ? AND scope <> 'company'",
+        )
+        .bind(secret_id.to_string())
+        .bind(company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if gone.rows_affected() == 0 {
+            return Err(StoreError::NotFound("secret not found".to_owned()).into());
+        }
+        Ok(tx.commit().await?)
     }
 
     /// Delete a secret of the company. `uses` are the ones the caller may

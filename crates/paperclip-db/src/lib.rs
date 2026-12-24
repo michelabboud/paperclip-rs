@@ -23757,7 +23757,11 @@ impl Store {
                     updated_by_user,
                     updated_by_agent,
                 )
-                .await;
+                .await
+                .map_err(|err| match err {
+                    secret_removal::SecretRemovalError::Store(err) => err,
+                    other => StoreError::Conflict(other.to_string()),
+                });
         }
         let Some(current) = self.get_user_secret_definition(company_id, id).await? else {
             return Ok(None);
@@ -23842,7 +23846,7 @@ impl Store {
         id: Uuid,
         updated_by_user_id: Option<&str>,
         updated_by_agent_id: Option<&str>,
-    ) -> StoreResult<Option<UserSecretDefinitionRow>> {
+    ) -> Result<Option<UserSecretDefinitionRow>, secret_removal::SecretRemovalError> {
         let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
         let Some(row) = sqlx::query(
@@ -23857,6 +23861,10 @@ impl Store {
             return Ok(None);
         };
         let current = user_secret_definition_from(&row)?;
+        let used = secret_removal::definition_sign_in_on(&mut *conn, company_id, id).await?;
+        if let Some(name) = used {
+            return Err(secret_removal::SecretRemovalError::SignIn(name));
+        }
         sqlx::query(
             "DELETE FROM company_secret_versions WHERE secret_id IN \
              (SELECT id FROM company_secrets \
