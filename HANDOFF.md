@@ -27,7 +27,7 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   (a8727da), T2 (sharing a worktree) and T3 (further repositories)
   landed (a54543a).
 - Renewal of GitHub sign-ins (ed51700, lane/w3-01-github-renewal):
-  review accepted, tests running.
+  done, landed.
 - P36 project repositories: step 1 on lane/w3-02-project-repositories
   is being corrected after its review, step 2 on lane/p36-checkouts is
   half written.

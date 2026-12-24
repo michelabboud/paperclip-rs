@@ -7,7 +7,7 @@ Written at Michel's word (usage at 98 %). Everything named here is pushed.
 | Branch | Commit | State |
 |---|---|---|
 | lane/w2-42-recovery-actions | a54543a + this handoff | main lane; W2-41 T2 and T3 landed; CI fails only on the 7 old 0074 pins |
-| lane/w3-01-github-renewal | ed51700 | sign-ins of GitHub are renewed; review ACCEPT, lint green, full tests were still running |
+| lane/w3-01-github-renewal | ed51700 | sign-ins of GitHub are renewed; done: review ACCEPT, only the 7 pins fail, landed at 11:10 |
 | lane/w3-02-project-repositories | wip on 08c2065 | P36 step 1; review REJECT on 8ca75a1, fixes half written, does not compile |
 | lane/p36-checkouts | wip | P36 step 2 on top of 08c2065; never compiled |
 
@@ -15,8 +15,8 @@ Nothing is uncommitted. `git stash@{0}` (E4b storage) is superseded and may be d
 
 ## Next steps, in order
 
-1. **Land the renewal.** When the CI of ed51700 fails only on the 7 pins (fresh_migrate_applies_0001_through_0074,
-   migration_0050, 0051, 0052, 0054, 0055, 0059, all in `store-2`), merge it into the main lane and push.
+1. **Land the renewal: done.** The 7 pins that CI is expected to fail on (fresh_migrate_applies_0001_through_0074,
+   migration_0050, 0051, 0052, 0054, 0055, 0059, all in `store-2`) are the only failures.
 2. **Finish P36 step 1.** The review's findings are in the private notes (memory file `open-security-gaps.md`),
    not here. In the wip: the db part, `skill_github_auth.rs`, `SharedGitHubDeps::apart`. Missing:
    - `services/repository_catalog.rs`: map each page to `Repository` at once and add to a list the caller holds, so
