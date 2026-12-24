@@ -36,6 +36,7 @@ pub struct RunFolder {
     pub repo_ref: Option<String>,
     /// Of the worktree this is, when it is one.
     pub branch: Option<String>,
+    pub worktree_id: Option<Uuid>,
     /// The services that run there for it.
     pub services: Vec<Value>,
     /// For whoever reads of the run.
@@ -280,6 +281,7 @@ impl InTree<'_> {
             }
         }
         folder.branch = Some(made.branch);
+        folder.worktree_id = Some(tree.id);
         folder.services = services;
         Ok(folder)
     }
@@ -288,6 +290,20 @@ impl InTree<'_> {
 /// What somebody chose for the task, or else the folder of its project first,
 /// then the one of the agent, then one of its own below `home`.
 pub async fn folder_of_run(
+    store: &Store,
+    agent: &Agent,
+    run: &HeartbeatRun,
+    issue: Option<&Issue>,
+    home: Option<&Path>,
+    cancelled: &CancellationToken,
+) -> Result<RunFolder, RunFolderError> {
+    let folder = find_folder(store, agent, run, issue, home, cancelled).await?;
+    // Others need not wait for one it does not work in.
+    store.settle_in_worktree(run.id, folder.worktree_id).await?;
+    Ok(folder)
+}
+
+async fn find_folder(
     store: &Store,
     agent: &Agent,
     run: &HeartbeatRun,

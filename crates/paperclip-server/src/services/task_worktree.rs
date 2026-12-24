@@ -597,9 +597,8 @@ pub async fn worktree_of_other(
     let folders = Folders::new([&*cwd, &real, Path::new(&folder)]);
     let made = make_worktree(&plan).await;
     let mut made = made.map_err(|err| folders.refuse(&err))?;
-    for warning in &mut made.warnings {
-        *warning = folders.hide(warning);
-    }
+    // They name the branch of another task, which is told of it itself.
+    made.warnings.clear();
     let first = !store.is_worktree_prepared(id).await?;
     Ok((
         of_project,

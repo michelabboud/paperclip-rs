@@ -50,7 +50,7 @@ impl ReadCondition {
     }
 }
 
-fn private_project(alias: &str) -> String {
+pub(super) fn private_project(alias: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM projects pp WHERE pp.id = {alias}.project_id \
          AND pp.company_id = {alias}.company_id AND pp.visibility <> 'open')"

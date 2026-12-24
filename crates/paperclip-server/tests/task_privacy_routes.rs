@@ -8074,6 +8074,15 @@ async fn a_task_joins_the_working_copy_of_another() {
     w.run(private, secret).await;
     let (status, told) = choose(secret, OWNER, join()).await;
     assert_eq!(status, wrong, "{told}");
+    // Nor one below it, once the host is open to more people.
+    let child = "UPDATE issues SET privacy_parent_issue_id = ? WHERE id = ?";
+    w.exec(child, &[&host.to_string(), &secret.to_string()])
+        .await;
+    for (sql, hides) in [(private, false), (open, true)] {
+        w.run(sql, host).await;
+        let found = w.store.shared_worktree(w.company, shared, secret).await;
+        assert_eq!(found.unwrap().unwrap().hides, hides);
+    }
     // Its own is not another one's.
     let (status, told) = choose(host, STRANGER, join()).await;
     assert_eq!(status, wrong, "{told}");
@@ -8160,6 +8169,13 @@ async fn a_task_joins_the_working_copy_of_another() {
     assert_eq!(status, StatusCode::CONFLICT, "{told}");
     w.run(over, claimed.id).await;
     assert_eq!(work(guest).await.unwrap(), repository.to_string_lossy());
+    // What was kept for a run that works elsewhere is free again.
+    let kept = w.store.settle_in_worktree(claimed.id, None).await;
+    kept.unwrap();
+    w.run(begun, claimed.id).await;
+    let found = w.store.enter_worktree(w.company, shared, second).await;
+    assert_eq!(found.unwrap(), Entered::Yes);
+    w.run(over, claimed.id).await;
     // One that was closed is not opened again by another task.
     let (status, told) = choose(guest, STRANGER, join()).await;
     assert_eq!(status, ok, "{told}");

@@ -108,3 +108,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · W2-40 S3b · open · Two services of a workspace with the same name take over each other's state when one is removed; equal names should be refused.
 - 2026-12-24 · W2-40 E2c · open · Bases are fetched while other tasks of the repository wait, up to 120 seconds each.
 - 2026-12-24 · W2-40 E2b · open · A task below another one does not take over its project when none is named (TS `issues.ts:10744`).
+- 2026-12-24 · W2-41 T2 · open · A task that joined a worktree, was made private and then deleted hides the worktree from everybody. Administrators should be able to close it.

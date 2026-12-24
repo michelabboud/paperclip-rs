@@ -97,7 +97,8 @@ repositories, which are put below that folder before a run begins.
   ended all of its processes. TS lets several work in it at once. The
   workspace knows the run that works in it, so it is not closed, its branch
   is not put right and its services stay, also when the task is taken out
-  of it meanwhile.
+  of it meanwhile. A second run of the same task waits in the queue too. A
+  task that has a worktree and works in the shared folder waits as well.
 - T-19 An agent that is CEO starts services and jobs without a task there, so
   no project is asked for trust, only the agent and its run.
 

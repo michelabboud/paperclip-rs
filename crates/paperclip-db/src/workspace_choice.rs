@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
-use super::resource_visibility::WORKSPACE_TASKS;
+use super::resource_visibility::{WORKSPACE_TASKS, private_project};
 use super::task_workspace::{TaskWorkspace, changed_meanwhile, read_on};
 use super::task_worktrees::{CORRECTING, MAKING, OWN};
 use super::workspace_operations::still_runs_on;
@@ -118,7 +118,8 @@ pub(super) async fn held_on(
         "SELECT COUNT(*) FROM execution_workspaces w JOIN heartbeat_runs h \
            ON h.id = w.working_run_id AND h.id <> ? AND {BUSY} \
          WHERE w.closed_at IS NULL AND w.id IN ( \
-           SELECT execution_workspace_id FROM issues WHERE id = ? \
+           SELECT CASE WHEN workspace_pending_selection IS NULL THEN execution_workspace_id END \
+             FROM issues WHERE id = ? \
            UNION SELECT id FROM execution_workspaces WHERE source_issue_id = ? \
            UNION SELECT CASE WHEN json_valid(workspace_pending_selection) THEN json_extract( \
              workspace_pending_selection, '$.intent.selection.workspaceId') END \
@@ -156,6 +157,23 @@ pub(super) async fn reserve_on(
     Ok(())
 }
 
+/// Let go of what was kept for a run that works elsewhere, or in `but` alone.
+pub(super) async fn let_go_on(
+    conn: &mut AnyConnection,
+    run_id: Uuid,
+    but: Option<Uuid>,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE execution_workspaces SET working_run_id = NULL \
+         WHERE working_run_id = ? AND id IS NOT ?",
+    )
+    .bind(run_id.to_string())
+    .bind(but.map(|id| id.to_string()))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Let go of a task that is deleted, where others work too: once it is gone,
 /// nobody can be asked whether they may read it. One that not all of them saw
 /// goes on hiding what it did there.
@@ -163,8 +181,8 @@ pub(super) async fn leave_on(conn: &mut AnyConnection, issue_id: Uuid) -> StoreR
     let sql = format!(
         "UPDATE execution_workspaces SET metadata_json = json_remove(metadata_json, \
            '$.{WORKSPACE_TASKS}.\"' || ?1 || '\"') \
-         WHERE source_issue_id <> ?1 AND json_valid(metadata_json) \
-           AND json_type(metadata_json, '$.{WORKSPACE_TASKS}.\"' || ?1 || '\"') IS NOT NULL \
+         WHERE source_issue_id <> ?1 AND CASE WHEN json_valid(metadata_json) THEN json_type( \
+             metadata_json, '$.{WORKSPACE_TASKS}.\"' || ?1 || '\"') END IS NOT NULL \
            AND EXISTS (SELECT 1 FROM issues i LEFT JOIN projects p ON p.id = i.project_id \
              WHERE i.id = ?1 AND i.company_id = execution_workspaces.company_id \
                AND i.visibility = 'open' AND i.privacy_parent_issue_id IS NULL \
@@ -416,11 +434,14 @@ impl Store {
         id: Uuid,
         issue_id: Uuid,
     ) -> StoreResult<Option<SharedWorktree>> {
+        // As far up as reading a task goes.
+        let private_above = private_project("b");
         let sql = format!(
             "SELECT w.project_id, w.project_workspace_id, w.source_issue_id, w.metadata_json, \
                (WITH RECURSIVE above (id) AS (SELECT ? UNION \
                   SELECT a.privacy_parent_issue_id FROM issues a JOIN above ON above.id = a.id \
-                  WHERE a.privacy_parent_issue_id IS NOT NULL) \
+                  JOIN issues b ON b.id = a.privacy_parent_issue_id \
+                    AND (b.visibility <> 'open' OR {private_above})) \
                 SELECT COUNT(*) FROM issues g LEFT JOIN projects p ON p.id = g.project_id \
                 WHERE g.id = ? AND (((g.visibility <> 'open' \
                     OR g.privacy_parent_issue_id IS NOT NULL) \
@@ -466,6 +487,12 @@ impl Store {
                 || services.is_some_and(|services| !services.is_empty()),
             hides: row.try_get::<i64, _>("hides")? != 0,
         }))
+    }
+
+    /// The run works in this worktree, or in none, whatever was kept for it.
+    pub async fn settle_in_worktree(&self, run_id: Uuid, id: Option<Uuid>) -> StoreResult<()> {
+        let mut conn = self.pool().acquire().await?;
+        let_go_on(&mut conn, run_id, id).await
     }
 
     /// Have this run be the one that works in a worktree, until it ends.
