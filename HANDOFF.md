@@ -13,19 +13,20 @@ lane/w2-42-recovery-actions. TS original, read-only:
   is left over is in BACKLOG.md.
 - P10 routine history and trigger edits: done, S1 to S5d landed (6d3c3dd).
 - Agent rights and masked agent settings: done, landed (7e0ea3a).
-- P12 project workspaces: S1 (managing them) on lane/p12-project-workspaces,
-  accepted; S2 (jobs) on lane/p12-workspace-jobs, in review.
-- W2-34 secrets at the original addresses: on lane/w2-34-secret-addresses,
-  accepted, with fixes to come.
+- P12 project workspaces: S1 (managing them) and S2 (jobs) landed.
+- W2-34 secrets: the original addresses, and deleting one with all that
+  uses it, landed (3136ac1).
+- W2-40 execution workspaces and services, plan
+  docs/plans/parity/w2-40-execution-workspaces.md: S3a (services) on
+  lane/p12-services, in review; E1 (lists) on lane/w2-40-reading, on top.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
 ## Next frontier
 
 Sources: docs/plans/parity/wave-{2,4,5}-split.md and the residuals in
-each plan's build record. Running: P12 project workspaces, plan
-docs/plans/parity/p12-project-workspaces.md. Then P16 (no plan file), W2-34
-and W2-40 partials, then the W4 cluster (w4-02/w4-03 plans exist;
+each plan's build record. Running: W2-40, next E2a (where a run
+works). Then P16 (no plan file), then the W4 cluster (w4-02/w4-03 plans exist;
 w4-30/35/36/37 need plans), deferred b/c slices, remaining wave 5
 (W5-01..19, W5-21, W5-22; W5-01, W5-07 and W5-19 have no
 prerequisites). FINAL PHASE (user-mandated): about 10 scenarios,
