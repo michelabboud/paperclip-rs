@@ -655,6 +655,12 @@ pub(crate) async fn has_index(repository: &Path, folder: &Path) -> Result<bool, 
     }
 }
 
+/// Whether the repository has a branch of this name.
+pub async fn has_branch(repository: &Path, branch: &str) -> Result<bool, GitError> {
+    let full = format!("refs/heads/{branch}");
+    Ok(hash_of(repository, &full).await?.is_some())
+}
+
 /// Make the worktree, or find it again.
 pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
     let WorktreePlace { repository, folder } = place_of(plan).await?;

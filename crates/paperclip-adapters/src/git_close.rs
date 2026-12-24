@@ -590,14 +590,22 @@ async fn keep_before(plan: &ClosePlan) -> Result<Option<String>, GitError> {
 /// [`let_go`].
 pub async fn hold_work(plan: &ClosePlan, saved: &Saved, name: &str) -> Result<(), GitError> {
     if let (Some(commit), Some((repository, ..))) = (&saved.commit, found(plan).await?) {
-        ask(&repository, &["update-ref", &held_as(name), commit]).await?;
+        ask(
+            &repository,
+            &["update-ref", "--no-deref", &held_as(name), commit],
+        )
+        .await?;
     }
     Ok(())
 }
 
 pub async fn let_go(plan: &ClosePlan, name: &str) -> Result<(), GitError> {
     if let Some((repository, ..)) = found(plan).await? {
-        ask(&repository, &["update-ref", "-d", &held_as(name)]).await?;
+        ask(
+            &repository,
+            &["update-ref", "--no-deref", "-d", &held_as(name)],
+        )
+        .await?;
     }
     Ok(())
 }

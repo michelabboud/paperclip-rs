@@ -56,6 +56,8 @@ pub struct NewWorktree {
     pub taken: bool,
     pub base: Option<String>,
     pub repo_url: Option<String>,
+    /// The branch is there in git.
+    pub branch_there: bool,
     /// What is asked for, when nobody who may name commands agreed to it.
     pub not_agreed: Option<String>,
 }
@@ -264,7 +266,7 @@ impl Store {
         }
         // A branch can be there from one that is closed by now.
         let mut before = None;
-        if fresh {
+        if fresh && new.branch_there {
             let part = |key: &str| {
                 format!(
                     "CASE WHEN json_valid(w.metadata_json) \
@@ -273,7 +275,7 @@ impl Store {
             };
             let sql = format!(
                 "SELECT w.metadata_json FROM execution_workspaces w \
-                 WHERE w.strategy_type = 'git_worktree' AND w.status = 'archived' \
+                 WHERE w.strategy_type = 'git_worktree' \
                  AND (w.branch_name = ? OR {} = ?) AND (w.project_workspace_id = ? OR {} = ?) \
                  ORDER BY w.created_at DESC, w.id DESC LIMIT 1",
                 part(LAST_BRANCH),
@@ -291,7 +293,7 @@ impl Store {
             Some(row) => mark_of(&opt_json(row, "metadata_json")?.unwrap_or_default()),
             None => new.not_agreed.clone(),
         };
-        let (found, metadata) = match mine {
+        let (mut found, metadata) = match mine {
             Some(mine) => mine,
             None => {
                 let found = TaskWorktree {
@@ -330,9 +332,11 @@ impl Store {
         };
         let mut metadata = metadata.filter(Value::is_object).unwrap_or(json!({}));
         metadata[PREPARED] = json!(found.prepared);
-        // Its branch can be made anew before a run says how that went.
-        let mark = found.not_agreed.as_ref().or(new.not_agreed.as_ref());
-        metadata[NOT_AGREED] = json!(mark);
+        if !new.taken && !new.branch_there {
+            // Both are made anew, so nothing of before gets in.
+            found.not_agreed.clone_from(&new.not_agreed);
+        }
+        metadata[NOT_AGREED] = json!(found.not_agreed);
         bind_on(&mut tx, owner, found.id, metadata).await?;
         // One that was never made, and is not wanted under that name now.
         sqlx::query(

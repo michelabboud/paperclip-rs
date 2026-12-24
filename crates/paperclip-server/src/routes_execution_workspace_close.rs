@@ -376,6 +376,7 @@ async fn take_files(
     tell(&saved, said);
     note(noted(&saved)).await?;
     let commands = teardown_commands(found);
+    let held = format!("closing/{id}");
     let there = FilePath::new(folder).join(".git").exists();
     said.extend(held_back(found).map(str::to_owned));
     if !commands.is_empty() && !there {
@@ -387,7 +388,6 @@ async fn take_files(
             ..ClosingNote::default()
         })
         .await?;
-        let held = format!("closing/{id}");
         hold_work(&plan, &saved, &held).await.map_err(failed)?;
         said.extend(tear_down(&state.store, id, found, &state.shutdown).await);
         // A command can change or take away anything, commits as well.
@@ -402,9 +402,6 @@ async fn take_files(
             ..noted(&saved)
         })
         .await?;
-        if let Err(err) = let_go(&plan, &held).await {
-            tracing::warn!(%id, %err, "what was saved is still held");
-        }
         if stopped {
             return Err("The server stopped before it was torn down".to_owned());
         }
@@ -417,6 +414,10 @@ async fn take_files(
         .await
         .map_err(failed)?;
     said.extend(removed.warnings);
+    // Also what an earlier closing held that was stopped.
+    if let Err(err) = let_go(&plan, &held).await {
+        tracing::warn!(%id, %err, "what was saved is still held");
+    }
     Ok(())
 }
 

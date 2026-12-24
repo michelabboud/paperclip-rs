@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use paperclip_adapters::git_worktree::{
-    GitError, Worktree, WorktreePlan, branch_name, make_worktree, place_of,
+    GitError, Worktree, WorktreePlan, branch_name, has_branch, make_worktree, place_of,
 };
 use paperclip_db::project_workspaces::TaskFolder;
 use paperclip_db::task_workspace::TaskWorkspace;
@@ -24,8 +24,8 @@ const ISOLATED: &str = "isolated_workspace";
 const NOT_AGREED: &str = "Nobody who may name commands agreed to the branch this task works on, and \
      its project has commands that would run there. Somebody who may configure agents has to save \
      the workspace settings of the task, or the ref of the project's workspace, once more. If \
-     that was changed since the work began, close the workspace of the task and delete its \
-     branch instead.";
+     that was changed since the work began, close the workspace of the task instead, \
+     and delete its branch or give it another name.";
 
 /// What is set up about a worktree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -155,7 +155,7 @@ pub fn folder_kind(
                 return Err(later("A folder for worktrees in the settings of an agent"));
             }
             let named = |name: &&str| of_agent.get(*name).and_then(filled).is_some();
-            if let Some(name) = COMMANDS.iter().find(named) {
+            if let Some(name) = COMMANDS.iter().find(|name| named(name)) {
                 return Err(later(format!("The {name} in the settings of an agent")));
             }
             of_agent
@@ -332,6 +332,9 @@ pub async fn worktree_of(
         branch: plan.branch.clone(),
         base: plan.base.clone(),
         repo_url: of_project.repo_url.clone(),
+        branch_there: has_branch(&place.repository, &plan.branch)
+            .await
+            .map_err(|err| folders.refuse(&err))?,
         not_agreed: (!agreed).then(|| asked.clone()),
     };
     let claimed = store.claim_worktree(&owner, &new).await;
