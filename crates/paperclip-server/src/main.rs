@@ -101,6 +101,12 @@ async fn main() -> Result<()> {
             }
         }
     });
+    // Before a run or anybody else can start or stop one.
+    let known = paperclip_server::services::workspace_services::find_again(&store).await;
+    let services_known = known.is_ok();
+    if let Err(err) = known {
+        tracing::error!(%err, "could not look for the services that were running");
+    }
     let shutdown = CancellationToken::new();
     let dispatch_shutdown = shutdown.clone();
     let dispatch_store = store.clone();
@@ -187,11 +193,7 @@ async fn main() -> Result<()> {
     state.decision_signing_secret = decision_signing_secret;
     state.shutdown = shutdown.clone();
     let workspace_jobs = state.workspace_jobs.clone();
-    // Before anybody can start or stop one.
-    if let Err(err) = paperclip_server::services::workspace_services::find_again(&state.store).await
-    {
-        tracing::error!(%err, "could not look for the services that were running");
-    } else {
+    if services_known {
         // Not waited for: a development server takes its time.
         let wanted = paperclip_server::services::workspace_services::start_wanted(state.clone());
         workspace_jobs.spawn(wanted);

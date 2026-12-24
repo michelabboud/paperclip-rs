@@ -638,7 +638,8 @@ async fn act(
             starter: Starter {
                 actor: runner,
                 run_id,
-                used_by: None,
+                // Without a working copy of their own runs have none.
+                used_by: run_id.filter(|_| matches!(site, ServiceSite::Task { .. })),
                 may_replace: !kept,
             },
             said: String::new(),

@@ -338,11 +338,15 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   `on_run_finish` ends it at once, `idle_timeout` after `idleSeconds` (1800),
   up to half a minute later. Without one it stays, as in TS. The database
   knows which run used it, so this also holds after a restart of the server;
-  in TS it does not. One that people start themselves is theirs.
+  in TS it does not. One that people start themselves is theirs, also while
+  a run works with it; in TS it ends with the run. One an agent starts in a
+  run counts as that run's.
 - B5 The run is told of them in `PAPERCLIP_RUNTIME_SERVICES_JSON` and
   `PAPERCLIP_RUNTIME_PRIMARY_URL`, the task in a comment when one is new, as
   in TS, but without folders of the host. TS also comments on a new worktree
-  without services.
+  without services, and marks the comment as a notice; here it counts as an
+  unread message. The address is told to the run as it is set up, so no
+  secret belongs in it.
 - B6 An agent whose work is not trusted does not get any, so its run is
   refused, as in TS. Nor does one start on a branch nobody agreed to (P7).
 - Open: services in a shared folder, and services a task names itself (P2),

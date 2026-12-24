@@ -59,9 +59,10 @@ fn for_a_run(workspace: &Value) -> Vec<(usize, WorkspaceCommand)> {
     let config = &workspace["runtimeConfig"];
     let all = commands(&config["workspaceRuntime"]);
     let usual = config["desiredState"].as_str().unwrap_or("running");
-    let found = services(&all).into_iter().enumerate().filter(|(at, _)| {
+    let found = services(&all).into_iter().enumerate();
+    let found = found.filter(|(at, command)| {
         let state = config["serviceStates"][at.to_string()].as_str();
-        state.unwrap_or(usual) == "running"
+        state.unwrap_or(usual) == "running" && command.disabled_reason.is_none()
     });
     found.map(|(at, command)| (at, command.clone())).collect()
 }
@@ -90,6 +91,14 @@ async fn start_all(host: &ServiceHost<'_>, site: ServiceSite, starter: &Starter)
             let mut live = known.iter().filter(|service| service.live);
             live.any(|service| service.command_id.as_deref() == id)
         };
+        // One that is not set up any more can hold a port they need.
+        let all = commands(&workspace["runtimeConfig"]["workspaceRuntime"]);
+        let known_id = |id: &str| services(&all).iter().any(|command| command.id == id);
+        for old in known.iter().filter(|old| old.live && old.used_by.is_some()) {
+            if !old.command_id.as_deref().is_some_and(known_id) {
+                stop(host.store, old).await?;
+            }
+        }
         if !for_a_run(&workspace)
             .iter()
             .all(|(_, command)| runs(command))
@@ -134,7 +143,7 @@ pub async fn services_of_run(
     // What people said for this one alone stays.
     let settle = |own: &mut Value, config: &mut Value, of_project: &Value| {
         if own["workspaceRuntime"] != true && config["workspaceRuntime"] != wanted {
-            set_runtime(config, of_project, &wanted);
+            set_runtime(config, of_project, &wanted, "running");
         }
     };
     store.change_worktree_settings(workspace_id, settle).await?;
@@ -300,11 +309,21 @@ fn is_over(unused: &UnusedService, now: OffsetDateTime) -> bool {
     }
 }
 
+/// End what the run of a task leaves behind, if no other one needs it.
+pub async fn release_after(store: &Store, issue_id: Uuid) {
+    match store.workspace_of_task(issue_id).await {
+        Ok(Some(workspace)) => release(store, Some(workspace)).await,
+        Ok(None) => {}
+        Err(err) => tracing::error!(?err, %issue_id, "could not look for services of a run"),
+    }
+}
+
 /// End the services that no run works with any more, when their stop policy
-/// says so. What cannot be done is told in the log and the operations.
-pub async fn release(store: &Store) {
+/// says so: in one workspace, or in all. What cannot be done is told in the
+/// log and the operations.
+pub async fn release(store: &Store, only: Option<Uuid>) {
     let now = OffsetDateTime::now_utc;
-    let found = match store.unused_services(None).await {
+    let found = match store.unused_services(only).await {
         Ok(found) => found,
         Err(err) => {
             tracing::error!(?err, "could not look for services nobody uses");
@@ -384,7 +403,7 @@ pub async fn watch_unused(store: Store, shutdown: CancellationToken) {
             () = tokio::time::sleep(LOOK_INTERVAL) => {}
             () = shutdown.cancelled() => return,
         }
-        release(&store).await;
+        release(&store, None).await;
     }
 }
 
@@ -414,6 +433,7 @@ mod tests {
                     port: None,
                     url: None,
                     identity: None,
+                    used_by: None,
                 },
                 ephemeral,
                 stop_policy: policy,
@@ -473,6 +493,11 @@ mod tests {
         assert_eq!(names(json!({ "serviceStates": { "1": "manual" } })), [0]);
         let stopped = json!({ "desiredState": "stopped", "serviceStates": { "1": "running" } });
         assert_eq!(names(stopped), [1]);
+        // Nor what somebody turned off.
+        let off = json!({ "runtimeConfig": { "workspaceRuntime": { "services": [
+            { "name": "web", "command": "a", "disabledReason": "broken" },
+        ] } } });
+        assert!(for_a_run(&off).is_empty());
     }
 
     #[test]

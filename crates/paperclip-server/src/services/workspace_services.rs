@@ -341,7 +341,7 @@ async fn until_ready(
         }
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
-            () = stop.cancelled() => return Err("the server is stopping".to_owned()),
+            () = stop.cancelled() => return Err("it was stopped before it was ready".to_owned()),
         }
     }
 }
@@ -487,10 +487,13 @@ pub async fn start(
         && let Some((identity, same)) = identity_of(before)
         && is_alive(&identity).await.map_err(refuse)?
     {
-        // One that is for a single run is not taken over by the next.
-        let next = plan.ephemeral && starter.used_by.is_some();
+        // One that was for a single run is not taken over by the next.
+        let next = plan.ephemeral && starter.used_by.is_some() && before.used_by.is_some();
         running = Some((before, same == settings && !next));
     }
+    // What people started stays theirs, also when a run works with it.
+    let of_people = running.is_some_and(|(before, _)| before.used_by.is_none());
+    let used_by = starter.used_by.filter(|_| !of_people);
     if let Some((before, true)) = running {
         let port = before
             .port
@@ -505,8 +508,8 @@ pub async fn start(
                 .service_runs(before.id, healthy)
                 .await
                 .map_err(database)?;
-            let used = store.service_used_by(before.id, starter.used_by);
-            used.await.map_err(database)?;
+            let kept = store.keep_service(before.id, used_by, &plan.stop_policy, plan.ephemeral);
+            kept.await.map_err(database)?;
             let (id, new) = (before.id, false);
             return Ok(Begun { id, new });
         }
@@ -574,7 +577,7 @@ pub async fn start(
         ephemeral: plan.ephemeral,
         owner_agent_id: starter.actor.agent_id,
         run_id: starter.run_id,
-        used_by: starter.used_by,
+        used_by,
         // Whatever happens from here on, it can be found again.
         identity: saved_identity(&identity, &settings, asked.as_deref()),
     };
@@ -714,8 +717,10 @@ pub async fn find_again(store: &Store) -> Result<(), StoreError> {
                 store.service_runs(id, None).await?;
                 watch(store.clone(), id, process, saved, None);
             }
-            (Ok(_), ..) => {
-                store.service_ended(id, None, ServiceEnd::Stopped).await?;
+            // Unless a run started it again since.
+            (Ok(_), _, saved) => {
+                let ended = store.service_ended(id, saved.as_ref(), ServiceEnd::Stopped);
+                ended.await?;
             }
             // Not known, so it stays as it is and can be stopped by hand.
             (Err(err), ..) => tracing::error!(%err, %id, "cannot see whether a service runs"),
@@ -951,7 +956,12 @@ pub fn wanted(
 /// The settings after services were set up anew. Which should run is saved by
 /// their place, so each takes its state along to its new one; one that is new
 /// waits until somebody starts it.
-pub fn carried(before: &Value, mut config: Value) -> Value {
+pub fn carried(before: &Value, config: Value) -> Value {
+    carried_with(before, config, "stopped")
+}
+
+/// The same, with the state of those that are new.
+fn carried_with(before: &Value, mut config: Value, new: &str) -> Value {
     if before["desiredState"].is_null() && before["serviceStates"].is_null() {
         return config;
     }
@@ -969,7 +979,7 @@ pub fn carried(before: &Value, mut config: Value) -> Value {
     let all = services(&all);
     let states = all.iter().enumerate().map(|(at, command)| {
         let state = known.get(command.id.as_str()).copied();
-        (at.to_string(), json!(state.unwrap_or("stopped")))
+        (at.to_string(), json!(state.unwrap_or(new)))
     });
     let states: Map<String, Value> = states.collect();
     let (word, states) = wanted(&json!({ "serviceStates": states }), all.len(), &[], false);
@@ -979,8 +989,9 @@ pub fn carried(before: &Value, mut config: Value) -> Value {
 }
 
 /// Set up other services in the settings of a working copy, or with null those
-/// of the project's workspace again. Each takes along whether it should run.
-pub fn set_runtime(config: &mut Value, of_project: &Value, runtime: &Value) {
+/// of the project's workspace again. Each takes along whether it should run;
+/// `new` is the state of the others.
+pub fn set_runtime(config: &mut Value, of_project: &Value, runtime: &Value, new: &str) {
     let counts = |runtime: &Value| {
         let own = Some(runtime).filter(|own| own.is_object());
         own.unwrap_or(of_project).clone()
@@ -988,7 +999,7 @@ pub fn set_runtime(config: &mut Value, of_project: &Value, runtime: &Value) {
     let mut before = config.clone();
     before["workspaceRuntime"] = counts(&config["workspaceRuntime"]);
     let after = json!({ "workspaceRuntime": counts(runtime) });
-    let after = carried(&before, after);
+    let after = carried_with(&before, after, new);
     for key in ["desiredState", "serviceStates"] {
         config[key] = after[key].clone();
     }

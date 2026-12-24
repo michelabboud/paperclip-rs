@@ -691,7 +691,7 @@ async fn change_config(
         };
         // Else the next run sets up what the project says.
         own["workspaceRuntime"] = json!(runtime.is_object());
-        workspace_services::set_runtime(config, of_project, runtime);
+        workspace_services::set_runtime(config, of_project, runtime, "stopped");
     };
     Ok(state.store.change_worktree_settings(id, next).await?)
 }
