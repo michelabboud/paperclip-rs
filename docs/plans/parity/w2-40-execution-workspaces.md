@@ -35,8 +35,8 @@ program that keeps running in a workspace, such as a development server.
 | S3a | Services of a project workspace: start, stop, restart, their logs and state, and finding them again after the server restarted | P12 S2 |
 | S3b | Services that should run are started with the server; health is looked at while they run | S3a |
 | E1 | Reading: list, short rows, pages, overview, privacy | - |
-| E2a | Where a run works: the folder of its project as in TS, where until now only the folder set for the agent counts; the policy of a project and the choice of a task, saved, checked and read as plain functions | E1 |
-| E2b | A run gets its worktree: made or used again, saved, bound to the task; the run fails when that fails | E2a |
+| E2a | Where a run works: the folder of its project as in TS, where until now only the folder set for the agent counts | E1 |
+| E2b | The policy of a project and the choice of a task, saved and checked. A run gets its worktree: made or used again, saved, bound to the task; the run fails when that fails | E2a |
 | E3 | Changing and closing: what stands in the way, the lock, removing the worktree | E2b |
 | E4 | Commands that prepare and tear down a workspace; services in it, with the control lease of agents | S3b, E3 |
 | E5 | Missing worktrees restored, reopening, branches put right | E3 |

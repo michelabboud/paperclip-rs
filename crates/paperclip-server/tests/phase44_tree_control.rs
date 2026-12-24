@@ -735,7 +735,7 @@ async fn start_waiting_adapter_with_shutdown(
     let store = f.store.clone();
     let agent_id = f.agent;
     let runner = tokio::spawn(async move {
-        heartbeat::run_once_with_shutdown(&store, &registry, agent_id, None, None, &shutdown)
+        heartbeat::run_once_with_shutdown(&store, &registry, agent_id, None, None, None, &shutdown)
             .await
             .unwrap()
             .unwrap()
@@ -1064,7 +1064,8 @@ async fn shutdown_before_the_first_adapter_poll_settles_the_run() {
     let store = f.store.clone();
     let agent = f.agent;
     let task = tokio::spawn(async move {
-        heartbeat::run_once_with_shutdown(&store, &registry, agent, None, None, &run_shutdown).await
+        heartbeat::run_once_with_shutdown(&store, &registry, agent, None, None, None, &run_shutdown)
+            .await
     });
     wait_for_unreadable_admission(&f, run).await;
     // Restore the fixture before settlement can access the only connection.

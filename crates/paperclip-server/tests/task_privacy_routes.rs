@@ -6026,3 +6026,126 @@ async fn working_copies_are_listed_for_who_may_read_them() {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }
+
+/// The project's folder first, then the one of the agent, then one of the
+/// server's own.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_works_in_the_folder_of_its_project() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    use paperclip_domain::HeartbeatRunStatus;
+    use paperclip_server::services::heartbeat;
+    use tokio_util::sync::CancellationToken;
+
+    let w = World::new().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let [first, second, home, of_agent] =
+        std::array::from_fn(|_| work_folder().canonicalize().unwrap());
+    let add = async |cwd: &std::path::Path| {
+        let new = WorkspaceChange {
+            cwd: Some(Some(cwd.to_string_lossy().into_owned())),
+            ..WorkspaceChange::default()
+        };
+        let made = w.store.create_project_workspace(place, &new).await.unwrap();
+        made["id"].as_str().unwrap().to_owned()
+    };
+    let primary = add(&first).await;
+    let other = add(&second).await;
+    // The settings of an agent cannot say where it works.
+    let script = "printf '%s|%s|%s|%s' \"$(pwd -P)\" \"$PAPERCLIP_WORKSPACE_CWD\" \
+                  \"$PAPERCLIP_WORKSPACE_SOURCE\" \"$PAPERCLIP_WORKSPACE_ID\" > \"$0\"";
+    let marker = home.join("found");
+    let configure = async |cwd: Option<&std::path::Path>| {
+        let mut config = json!({
+            "command": "sh",
+            "args": ["-c", script, marker.to_string_lossy()],
+            "env": { "PAPERCLIP_WORKSPACE_ID": "spoofed" },
+        });
+        if let Some(cwd) = cwd {
+            config["cwd"] = json!(cwd.to_string_lossy());
+        }
+        let set = "UPDATE agents SET adapter_config = ? WHERE id = ?";
+        w.exec(set, &[&config.to_string(), &w.agent.to_string()])
+            .await;
+    };
+    let registry = paperclip_adapters::Registry::new();
+    let work = async |task: Option<Uuid>| -> Result<String, String> {
+        let _ = std::fs::remove_file(&marker);
+        let payload = task.map_or(json!({}), |task| json!({ "issueId": task }));
+        w.store
+            .enqueue_wakeup(
+                w.company,
+                w.agent,
+                task,
+                "on_demand",
+                None,
+                &payload,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let never = CancellationToken::new();
+        let done = heartbeat::run_once_with_shutdown(
+            &w.store,
+            &registry,
+            w.agent,
+            None,
+            None,
+            Some(&home),
+            &never,
+        );
+        let run = done.await.unwrap().unwrap().run;
+        if run.status == HeartbeatRunStatus::Failed {
+            assert!(!marker.exists());
+            return Err(run.error.unwrap_or_default());
+        }
+        Ok(std::fs::read_to_string(&marker).unwrap())
+    };
+    let found = |folder: &std::path::Path, source: &str, id: &str| {
+        let folder = folder.display();
+        Ok(format!("{folder}|{folder}|{source}|{id}"))
+    };
+
+    configure(Some(&of_agent)).await;
+    let task = w.task("Build it", Some(site)).await;
+    let expected = found(&first, "project_primary", &primary);
+    assert_eq!(work(Some(task)).await, expected);
+    let named = "UPDATE issues SET project_workspace_id = ? WHERE id = ?";
+    w.exec(named, &[&other, &task.to_string()]).await;
+    let expected = found(&second, "project_primary", &other);
+    assert_eq!(work(Some(task)).await, expected);
+    // The next one counts when it is gone; without any, nothing runs, and
+    // the reason names no path.
+    std::fs::remove_dir_all(&second).unwrap();
+    let expected = found(&first, "project_primary", &primary);
+    assert_eq!(work(Some(task)).await, expected);
+    std::fs::remove_dir_all(&first).unwrap();
+    let why = work(Some(task)).await.unwrap_err();
+    assert!(why.contains("is not there"), "{why}");
+    assert!(!why.contains(&*first.to_string_lossy()), "{why}");
+
+    let loose = w.task("No project", None).await;
+    let expected = found(&of_agent, "task_session", "");
+    assert_eq!(work(Some(loose)).await, expected);
+    configure(None).await;
+    let own = home.join("run-folders/tasks").join(loose.to_string());
+    let expected = found(&own, "task_session", "");
+    assert_eq!(work(Some(loose)).await, expected);
+    let mode = std::fs::metadata(&own).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let own = home.join("run-folders/agents").join(w.agent.to_string());
+    assert_eq!(work(None).await, found(&own, "agent_home", ""));
+    for folder in [home, of_agent] {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}

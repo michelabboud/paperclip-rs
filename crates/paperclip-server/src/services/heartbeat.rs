@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
+use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
 
@@ -532,16 +533,6 @@ fn build_prompt(snapshot: Option<&Value>, issue: Option<&Issue>) -> String {
         }
     }
     parts.join("\n\n")
-}
-
-/// `adapter_config.cwd` (string) or `"."`.
-fn config_cwd(config: &Value) -> PathBuf {
-    config
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// `adapter_config.env` object, texts only, bare or as `{type: plain}`,
@@ -1237,17 +1228,21 @@ pub async fn run_once(
         agent_id,
         run_auth,
         provider,
+        None,
         &CancellationToken::new(),
     )
     .await
 }
 
+/// `home` holds the folders of runs that have no other; without it they
+/// work where the server was started.
 pub async fn run_once_with_shutdown(
     store: &Store,
     registry: &Registry,
     agent_id: Uuid,
     run_auth: Option<RunAuthContext>,
     provider: Option<Arc<dyn SecretProvider>>,
+    home: Option<&Path>,
     shutdown: &CancellationToken,
 ) -> Result<Option<RunOutcome>, ServiceError> {
     if shutdown.is_cancelled() {
@@ -1256,7 +1251,9 @@ pub async fn run_once_with_shutdown(
     let Some(run) = store.claim_next_run(agent_id).await? else {
         return Ok(None);
     };
-    match prepare_heartbeat_execution(store, registry, &run, run_auth, provider, shutdown).await {
+    match prepare_heartbeat_execution(store, registry, &run, run_auth, provider, home, shutdown)
+        .await
+    {
         Ok(ControlFlow::Continue(prepared)) => {
             execute_heartbeat_run(store, &run, prepared, shutdown)
                 .await
@@ -1307,10 +1304,11 @@ async fn prepare_heartbeat_execution(
     run: &HeartbeatRun,
     run_auth: Option<RunAuthContext>,
     provider: Option<Arc<dyn SecretProvider>>,
+    home: Option<&Path>,
     shutdown: &CancellationToken,
 ) -> Result<ControlFlow<RunOutcome, PreparedHeartbeatExecution>, ServiceError> {
     let agent_id = run.agent_id;
-    let agent = store.get_agent(agent_id).await?;
+    let mut agent = store.get_agent(agent_id).await?;
 
     // Runnable gate: paused/terminated/pending-approval agents never execute.
     if matches!(
@@ -1456,6 +1454,39 @@ async fn prepare_heartbeat_execution(
         }
     }
 
+    let folder = match folder_of_run(store, &agent, run, issue.as_ref(), home).await {
+        Ok(folder) => folder,
+        Err(err) => {
+            if !matches!(err, RunFolderError::Missing) {
+                tracing::error!(run_id = %run.id, %err, "no folder for a run");
+            }
+            let settled = store
+                .settle_run(
+                    run.id,
+                    HeartbeatRunStatus::Failed,
+                    None,
+                    None,
+                    Some(&err.to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            return Ok(ControlFlow::Break(RunOutcome {
+                run: settled,
+                budget_blocked: false,
+            }));
+        }
+    };
+    // Adapters go by the folder set for the agent before any other.
+    if folder.workspace_id.is_some()
+        && let Some(config) = agent.adapter_config.as_object_mut()
+    {
+        config.remove("cwd");
+    }
+
     // Build the adapter from the agent's stored config (registry falls
     // back to the process substrate for built-in vendor CLI types).
     let adapter =
@@ -1541,7 +1572,7 @@ async fn prepare_heartbeat_execution(
         agent_id,
         run.company_id,
         agent.adapter_config.clone(),
-        config_cwd(&agent.adapter_config),
+        folder.cwd.clone(),
     );
     ctx.env = config_env(&agent.adapter_config);
     // Phase 23 E2 declarations guard: resolve `user_secret_ref`
@@ -1605,6 +1636,23 @@ async fn prepare_heartbeat_execution(
         agent.adapter_type.as_str() == "grok_local",
         std::env::var("HOME").ok(),
     );
+    for (key, value) in [
+        (
+            "PAPERCLIP_WORKSPACE_CWD",
+            Some(folder.cwd.to_string_lossy().into_owned()),
+        ),
+        ("PAPERCLIP_WORKSPACE_SOURCE", Some(folder.source.to_owned())),
+        (
+            "PAPERCLIP_WORKSPACE_ID",
+            folder.workspace_id.map(|id| id.to_string()),
+        ),
+    ] {
+        // What the server says of it, whatever the settings say.
+        match value {
+            Some(value) => ctx.env.insert(key.to_owned(), value),
+            None => ctx.env.remove(key),
+        };
+    }
     if let Some(token) = &minted_token {
         // Inserted after config env so agent config cannot spoof them.
         ctx.env
@@ -1899,7 +1947,6 @@ async fn execute_heartbeat_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     use paperclip_db::NewIssue;
     use paperclip_domain::{AdapterType, AgentRole, IssuePriority};

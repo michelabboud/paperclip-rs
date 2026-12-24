@@ -120,6 +120,7 @@ async fn main() -> Result<()> {
             None
         }
     };
+    let dispatch_home = config.paperclip_home.clone();
     let dispatcher = tokio::spawn(async move {
         let registry = std::sync::Arc::new(paperclip_adapters::Registry::new());
         let mut runs = tokio::task::JoinSet::new();
@@ -147,6 +148,7 @@ async fn main() -> Result<()> {
                         let task_registry = registry.clone();
                         let task_run_auth = run_auth_ctx.clone();
                         let task_provider = secret_provider.clone();
+                        let task_home = dispatch_home.clone();
                         let task_shutdown = dispatch_shutdown.clone();
                         runs.spawn(async move {
                             if let Err(err) =
@@ -156,6 +158,7 @@ async fn main() -> Result<()> {
                                     agent_id,
                                     task_run_auth,
                                     task_provider,
+                                    Some(&task_home),
                                     &task_shutdown,
                                 )
                                 .await

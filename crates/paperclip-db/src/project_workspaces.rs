@@ -561,6 +561,33 @@ impl Store {
         Ok(Some(changed))
     }
 
+    /// The folders set for the project of a task: the one the task names,
+    /// the primary one, then the oldest.
+    pub async fn folders_of_task(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Vec<(Uuid, String)>> {
+        let rows = sqlx::query(
+            "SELECT w.id, w.cwd FROM project_workspaces w \
+             JOIN issues i ON i.project_id = w.project_id AND i.company_id = w.company_id \
+             WHERE i.id = ? AND i.company_id = ? AND w.cwd IS NOT NULL \
+             ORDER BY CASE WHEN w.id = i.project_workspace_id THEN 0 ELSE 1 END, \
+               w.is_primary DESC, w.created_at, w.id",
+        )
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        let mut folders = Vec::new();
+        for row in &rows {
+            if let Some(cwd) = folder(opt_text(row, "cwd")?) {
+                folders.push((super::parse_uuid("id", &text(row, "id")?)?, cwd));
+            }
+        }
+        Ok(folders)
+    }
+
     /// Take a workspace off the project. Its files stay where they are.
     pub async fn delete_project_workspace(
         &self,

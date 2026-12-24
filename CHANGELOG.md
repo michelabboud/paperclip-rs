@@ -14,6 +14,9 @@
 - The services set up for a workspace of a project can be started, stopped
   and started again. They run on when the server restarts, which then finds
   them.
+- A run works in the folder of its task's project, and fails when that is
+  missing. Without one it works in the folder set for the agent, or in one
+  of its own below the server's home, no longer where the server started.
 - Deleting a secret takes the right to change the settings that use it. It
   is taken out of them, and one that signs a connection in is kept.
 - Routines: history and restoring, editing triggers and all fields, firing
