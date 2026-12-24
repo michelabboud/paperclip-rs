@@ -1,26 +1,44 @@
 //! An agent's settings as people see them: what can be a secret is masked,
 //! and what comes back masked stands for what is saved (TS
 //! `redactAgentAdapterConfig`, `restoreAgentConfigurationRedactions`).
+//! Stricter than TS: every header is masked, and a secret in a list stays
+//! with its entry.
 
-use paperclip_domain::redaction::{REDACTED, redact_value};
+use paperclip_domain::redaction::{REDACTED, redact_text};
 use serde_json::{Map, Value, json};
 
 use crate::error::ApiError;
+use crate::routes_core::{
+    looks_like_credential_token, parse_plain_secret_binding, parse_user_secret_binding,
+};
+use crate::routes_portability::{
+    ArgvPending, bare_flag_pending, is_credential_header_value, is_credential_key, key_segments,
+};
+
+/// Last words of a name whose number is a secret, not a count.
+const SECRET_NOUNS: [&str; 8] = [
+    "password", "passwd", "passcode", "pwd", "pin", "secret", "token", "key",
+];
+
+/// Whether what goes by this name is a secret. The key of a skill is not.
+fn is_secret_name(name: &str) -> bool {
+    is_credential_key(name) && !matches!(name, "key" | "skillKey")
+}
+
+fn is_number_secret(name: &str) -> bool {
+    let words = key_segments(name);
+    let last = words.last().map(String::as_str);
+    name != "key" && last.is_some_and(|word| SECRET_NOUNS.contains(&word))
+}
 
 /// It names a secret, and holds none.
 fn is_reference(value: &Value) -> bool {
-    let kind = value["type"].as_str();
-    let named = match kind {
-        Some("secret_ref") => value["secretId"].as_str(),
-        Some("user_secret_ref") => value["key"].as_str(),
-        _ => None,
-    };
-    named.is_some()
+    parse_plain_secret_binding(value).is_some() || parse_user_secret_binding(value).is_some()
 }
 
 /// What a reference says, and nothing somebody put beside it.
 fn shown_reference(value: &Value) -> Value {
-    const SAYS: [&str; 7] = [
+    const SAYS: [&str; 8] = [
         "type",
         "secretId",
         "key",
@@ -28,6 +46,7 @@ fn shown_reference(value: &Value) -> Value {
         "required",
         "allowMissingOverride",
         "projectionClass",
+        "projectionAllowlistKey",
     ];
     let map = value.as_object().into_iter().flatten();
     map.map(|(key, value)| {
@@ -55,36 +74,119 @@ fn masked_variable(value: &Value) -> Value {
     }
 }
 
+/// Every text in it is a secret.
+fn hidden(value: &Value) -> Value {
+    match value {
+        Value::String(text) if text.trim().is_empty() => value.clone(),
+        Value::String(_) => json!(REDACTED),
+        reference if is_reference(reference) => shown_reference(reference),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| (key.clone(), hidden(value)))
+            .collect::<Map<_, _>>()
+            .into(),
+        Value::Array(items) => items.iter().map(hidden).collect(),
+        other => other.clone(),
+    }
+}
+
+/// Whether an address carries a login or a secret in its query.
+fn is_telling_address(text: &str) -> bool {
+    let Some((_, rest)) = text.split_once("://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let mut query = rest.split(['?', '&', '#', ';']).skip(1);
+    host.contains('@')
+        || query.any(|pair| {
+            pair.split_once('=').is_some_and(|(name, value)| {
+                !value.is_empty() && (is_credential_key(name) || looks_like_credential_token(value))
+            })
+        })
+}
+
+/// A text with nothing in it that tells a secret. A command line and an
+/// address that do are masked whole.
+fn masked_text(text: &str) -> Value {
+    let mut pending = ArgvPending::None;
+    let telling = text.split_whitespace().any(|word| {
+        let word = word.trim_matches(['"', '\'']);
+        let after_flag = match pending {
+            ArgvPending::CredentialValue => true,
+            ArgvPending::HeaderValue => is_credential_header_value(word),
+            ArgvPending::None => false,
+        };
+        pending = bare_flag_pending(word);
+        let bare = word.rsplit(['=', ':', ',']).next().unwrap_or(word);
+        after_flag
+            || is_flag_with_secret(word)
+            || looks_like_credential_token(word)
+            || looks_like_credential_token(bare)
+            || is_telling_address(word)
+    });
+    if telling {
+        return json!(REDACTED);
+    }
+    json!(redact_text(text))
+}
+
+fn is_flag_with_secret(text: &str) -> bool {
+    let flag = text.trim_start().strip_prefix("--");
+    flag.and_then(|rest| rest.split_once('='))
+        .is_some_and(|(flag, value)| !value.is_empty() && is_credential_key(flag))
+}
+
 /// Settings with everything masked that is, or may be, a secret. Of an
 /// environment that is every value: only its names and references show.
 pub(crate) fn masked(config: &Value) -> Value {
     match config {
+        reference if is_reference(reference) => shown_reference(reference),
         Value::Object(map) => {
-            let shown = map.iter().map(|(key, value)| {
-                let shown = match value {
-                    Value::Object(env) if key == "env" => {
-                        let env = env.iter();
-                        env.map(|(name, value)| (name.clone(), masked_variable(value)))
-                            .collect::<Map<_, _>>()
-                            .into()
-                    }
-                    reference if is_reference(reference) => shown_reference(reference),
-                    _ => {
-                        let mut alone = redact_value(&json!({ key: value }));
-                        let alone = alone[key].take();
-                        let whole = alone == REDACTED && !value.is_string();
-                        match value {
-                            Value::Object(_) | Value::Array(_) if !whole => masked(value),
-                            _ => alone,
-                        }
-                    }
-                };
-                (key.clone(), shown)
-            });
+            let shown = map
+                .iter()
+                .map(|(key, value)| (key.clone(), masked_field(key, value)));
             Value::Object(shown.collect())
         }
-        Value::Array(items) => items.iter().map(masked).collect(),
-        other => redact_value(other),
+        Value::Array(items) => {
+            let mut pending = ArgvPending::None;
+            let shown = items.iter().map(|item| {
+                let text = item.as_str();
+                let secret = match pending {
+                    ArgvPending::CredentialValue => true,
+                    ArgvPending::HeaderValue => text.is_some_and(is_credential_header_value),
+                    ArgvPending::None => false,
+                };
+                pending = text.map_or(ArgvPending::None, bare_flag_pending);
+                if secret { hidden(item) } else { masked(item) }
+            });
+            shown.collect()
+        }
+        Value::String(text) => masked_text(text),
+        other => other.clone(),
+    }
+}
+
+fn masked_field(key: &str, value: &Value) -> Value {
+    let name = key.to_ascii_lowercase();
+    match value {
+        Value::Object(env) if name == "env" => env
+            .iter()
+            .map(|(name, value)| (name.clone(), masked_variable(value)))
+            .collect::<Map<_, _>>()
+            .into(),
+        _ if name == "envvars" || name == "env_vars" || name.ends_with("headers") => hidden(value),
+        Value::Number(_) if is_number_secret(key) => json!(REDACTED),
+        _ if is_secret_name(key) => hidden(value),
+        _ => masked(value),
+    }
+}
+
+fn has_mask(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains(REDACTED),
+        Value::Array(items) => items.iter().any(has_mask),
+        Value::Object(map) => map.values().any(has_mask),
+        _ => false,
     }
 }
 
@@ -95,21 +197,22 @@ pub(crate) fn unmasked(sent: &Value, saved: &Value) -> Result<Value, ApiError> {
     restore(sent, saved, &masked(saved))
 }
 
+fn moved() -> ApiError {
+    ApiError::validation(
+        "A redacted value was changed or moved. Keep it unchanged, remove it, or replace the \
+         entire value.",
+    )
+}
+
 fn restore(sent: &Value, saved: &Value, shown: &Value) -> Result<Value, ApiError> {
     if sent == shown {
         return Ok(saved.clone());
     }
     match sent {
-        Value::String(text) if text.contains(REDACTED) => Err(ApiError::validation(
-            "A redacted value was changed or moved. Keep it unchanged, remove it, or replace the \
-             entire value.",
-        )),
-        Value::Array(items) => {
-            let items = items.iter().enumerate();
-            items
-                .map(|(at, item)| restore(item, &saved[at], &shown[at]))
-                .collect()
-        }
+        Value::String(text) if text.contains(REDACTED) => Err(moved()),
+        Value::Array(items) => (0..items.len())
+            .map(|at| restore_item(items, at, saved, shown))
+            .collect(),
         Value::Object(map) => {
             let mut whole = Map::new();
             for (key, value) in map {
@@ -121,9 +224,40 @@ fn restore(sent: &Value, saved: &Value, shown: &Value) -> Result<Value, ApiError
     }
 }
 
+/// An entry of a list has no name to find it by. One that holds a mask has
+/// to be as it was shown, and there must be no doubt which it was: a text
+/// is known by the one before it, as in `--token <secret>`.
+fn restore_item(
+    items: &[Value],
+    at: usize,
+    saved: &Value,
+    shown: &Value,
+) -> Result<Value, ApiError> {
+    let item = &items[at];
+    if !has_mask(item) {
+        return Ok(item.clone());
+    }
+    let empty = Vec::new();
+    let shown = shown.as_array().unwrap_or(&empty);
+    let before = |list: &[Value], at: usize| at.checked_sub(1).map(|at| list[at].clone());
+    let mut found = (0..shown.len()).filter(|&was| {
+        shown[was] == *item && (item.is_object() || before(shown, was) == before(items, at))
+    });
+    let was = match (found.next(), found.next()) {
+        (Some(only), None) => only,
+        // Two that look the same: each is still where it was, if nothing
+        // else in the list changed place.
+        (Some(_), Some(_)) if items == shown.as_slice() => at,
+        _ => return Err(moved()),
+    };
+    Ok(saved[was].clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SECRET: &str = "0193d2a0-0000-7000-8000-000000000001";
 
     fn saved() -> Value {
         json!({
@@ -132,11 +266,11 @@ mod tests {
             "apiKey": "key-1",
             "url": "https://example.test",
             "headers": { "Authorization": "Bearer abcdefghijkl", "Accept": "text/plain" },
-            "token": { "type": "secret_ref", "secretId": "a" },
+            "token": { "type": "secret_ref", "secretId": SECRET },
             "env": {
                 "REGION": "eu",
                 "PLAIN": { "type": "plain", "value": "words" },
-                "GH": { "type": "secret_ref", "secretId": "b", "version": "latest" },
+                "GH": { "type": "secret_ref", "secretId": SECRET, "version": "latest" },
                 "OWN": { "type": "user_secret_ref", "key": "gh" },
                 "ODD": ["words"],
                 "NONE": null,
@@ -156,12 +290,12 @@ mod tests {
                 "maxTokens": 5,
                 "apiKey": REDACTED,
                 "url": "https://example.test",
-                "headers": { "Authorization": REDACTED, "Accept": "text/plain" },
-                "token": { "type": "secret_ref", "secretId": "a" },
+                "headers": { "Authorization": REDACTED, "Accept": REDACTED },
+                "token": { "type": "secret_ref", "secretId": SECRET },
                 "env": {
                     "REGION": hidden,
                     "PLAIN": hidden,
-                    "GH": { "type": "secret_ref", "secretId": "b", "version": "latest" },
+                    "GH": { "type": "secret_ref", "secretId": SECRET, "version": "latest" },
                     "OWN": { "type": "user_secret_ref", "key": "gh" },
                     "ODD": REDACTED,
                     "NONE": null,
@@ -179,12 +313,12 @@ mod tests {
         sent["model"] = json!("sonnet");
         sent["env"]["REGION"] = json!("us");
         sent["env"].as_object_mut().unwrap().remove("PLAIN");
-        sent["servers"][0]["name"] = json!("two");
+        sent["servers"].as_array_mut().unwrap().remove(1);
         let mut wanted = saved.clone();
         wanted["model"] = json!("sonnet");
         wanted["env"]["REGION"] = json!("us");
         wanted["env"].as_object_mut().unwrap().remove("PLAIN");
-        wanted["servers"][0]["name"] = json!("two");
+        wanted["servers"].as_array_mut().unwrap().remove(1);
         assert_eq!(unmasked(&sent, &saved).unwrap(), wanted);
     }
 
@@ -196,12 +330,100 @@ mod tests {
             json!({ "model": REDACTED }),
             json!({ "url": format!("https://x/?k={REDACTED}") }),
             json!({ "env": { "OTHER": hidden } }),
-            json!({ "servers": ["plain", { "name": "one", "password": REDACTED }] }),
+            json!({ "servers": [{ "name": "two", "password": REDACTED }] }),
         ] {
             assert!(unmasked(&sent, &saved).is_err(), "{sent}");
         }
         assert!(unmasked(&json!({ "apiKey": REDACTED }), &Value::Null).is_err());
         assert_eq!(unmasked(&json!({}), &saved).unwrap(), json!({}));
         assert_eq!(unmasked(&Value::Null, &Value::Null).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn a_secret_in_a_list_stays_with_its_entry() {
+        let server = |name: &str, value: &str| json!({ "name": name, "headers": { "Authorization": value } });
+        let list = json!([server("a", "one"), server("b", "two")]);
+        let (first, second) = (server("a", REDACTED), server("b", REDACTED));
+        for (sent, wanted) in [
+            (json!([second]), json!([server("b", "two")])),
+            (
+                json!([second, first]),
+                json!([server("b", "two"), server("a", "one")]),
+            ),
+            (
+                json!([server("c", "new"), second]),
+                json!([server("c", "new"), server("b", "two")]),
+            ),
+        ] {
+            assert_eq!(unmasked(&sent, &list).unwrap(), wanted);
+        }
+        assert!(unmasked(&json!([server("c", REDACTED)]), &list).is_err());
+        // Two that look the same.
+        let twins = json!([server("a", "one"), server("a", "two")]);
+        assert_eq!(unmasked(&masked(&twins), &twins).unwrap(), twins);
+        assert!(unmasked(&json!([first]), &twins).is_err());
+
+        let args = json!(["run", "--token", "one", "--password", "two"]);
+        let shown = json!(["run", "--token", REDACTED, "--password", REDACTED]);
+        assert_eq!(masked(&args), shown);
+        let sent = json!(["--password", REDACTED, "run", "-v"]);
+        assert_eq!(
+            unmasked(&sent, &args).unwrap(),
+            json!(["--password", "two", "run", "-v"])
+        );
+        for sent in [
+            json!(["--print", REDACTED]),
+            json!([REDACTED]),
+            json!(["run", REDACTED, "--token", "one"]),
+        ] {
+            assert!(unmasked(&sent, &args).is_err(), "{sent}");
+        }
+    }
+
+    #[test]
+    fn every_secret_the_server_keeps_is_masked() {
+        for name in crate::routes_core::ADAPTER_CONFIG_CREDENTIAL_ALLOWLIST
+            .iter()
+            .chain(&[
+                "devicePrivateKeyPem",
+                "privateKey",
+                "connectionString",
+                "jwt",
+                "bearer",
+                "X-Auth",
+                "accessKey",
+                "masterKey",
+                "encryptionKey",
+                "signingKey",
+            ])
+        {
+            let shown = masked(&json!({ *name: "some words" }));
+            assert_eq!(shown[*name], REDACTED, "{name}");
+        }
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        for config in [
+            json!({ "envVars": { "DATABASE_URL": "words" } }),
+            json!({ "url": "https://host/run?token=words" }),
+            json!({ "url": "postgres://me:words@host/db" }),
+            json!({ "command": "tool --api-key words" }),
+            json!({ "command": "tool --api-key=words" }),
+            json!({ "args": ["-H", "Authorization: words"] }),
+            json!({ "note": format!("words {token}") }),
+            json!({ "password": { "current": "words" } }),
+        ] {
+            let shown = masked(&config).to_string();
+            assert!(!shown.contains("words"), "{shown}");
+        }
+        assert_eq!(masked(&json!({ "password": 12_345 }))["password"], REDACTED);
+        // These are none.
+        let plain = json!({
+            "maxTokens": 5,
+            "tokenLimit": 5,
+            "sessionCompaction": { "enabled": true, "maxRuns": 3 },
+            "url": "https://host/run?page=2",
+            "command": "tool --verbose",
+            "paperclipSkillSync": { "desiredSkills": [{ "key": "review", "versionId": null }] },
+        });
+        assert_eq!(masked(&plain), plain);
     }
 }

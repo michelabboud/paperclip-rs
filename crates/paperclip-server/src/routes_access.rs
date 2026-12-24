@@ -1140,7 +1140,7 @@ fn join_request_json(row: &Value) -> Value {
         "agentName": row.get("agentName").cloned().unwrap_or(Value::Null),
         "adapterType": row.get("adapterType").cloned().unwrap_or(Value::Null),
         "capabilities": row.get("capabilities").cloned().unwrap_or(Value::Null),
-        "agentDefaultsPayload": row.get("agentDefaultsPayload").cloned().unwrap_or(Value::Null),
+        "agentDefaultsPayload": crate::services::agent_config::masked(&row["agentDefaultsPayload"]),
         "claimSecretExpiresAt": row.get("claimSecretExpiresAt").cloned().unwrap_or(Value::Null),
         "claimSecretConsumedAt": row.get("claimSecretConsumedAt").cloned().unwrap_or(Value::Null),
         "createdAgentId": row.get("createdAgentId").cloned().unwrap_or(Value::Null),

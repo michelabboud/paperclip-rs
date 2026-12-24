@@ -401,7 +401,7 @@ async fn agent_get_other_agent_strips_adapter_and_runtime_config() {
     let (router, store) = router().await;
     use paperclip_domain::AgentRole;
     let company = store.create_company("Co", "STR").await.expect("company");
-    let secret = serde_json::json!({ "env": { "REGION": "s3cret" }, "headers": { "X": "y" } });
+    let secret = serde_json::json!({ "env": { "REGION": "s3cret" }, "model": "one" });
     let viewer_id = seed_agent_with_key(
         &store,
         company.id,
@@ -465,7 +465,7 @@ async fn agent_get_other_agent_strips_adapter_and_runtime_config() {
     // the agent is shown, and saving that keeps the secret.
     let one = format!("/api/agents/{target_id}");
     let hidden = serde_json::json!({ "type": "plain", "value": "***REDACTED***" });
-    let shown = serde_json::json!({ "env": { "REGION": hidden }, "headers": { "X": "y" } });
+    let shown = serde_json::json!({ "env": { "REGION": hidden }, "model": "one" });
     let (status, body) = send(router.clone(), board_request(Method::GET, &one, None)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["adapterConfig"], shown);
@@ -473,7 +473,7 @@ async fn agent_get_other_agent_strips_adapter_and_runtime_config() {
     let (_, body) = send(router.clone(), board_request(Method::GET, &list, None)).await;
     assert!(!body.to_string().contains("s3cret"), "{body}");
     let mut edited = shown.clone();
-    edited["headers"]["X"] = serde_json::json!("z");
+    edited["model"] = serde_json::json!("two");
     let edited = serde_json::json!({ "adapterConfig": edited });
     let (status, body) = send(
         router.clone(),
@@ -483,7 +483,7 @@ async fn agent_get_other_agent_strips_adapter_and_runtime_config() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!body.to_string().contains("s3cret"), "{body}");
     let mut wanted = secret.clone();
-    wanted["headers"]["X"] = serde_json::json!("z");
+    wanted["model"] = serde_json::json!("two");
     let kept = store.get_agent(target_id).await.expect("agent");
     assert_eq!(kept.adapter_config, wanted);
     // A mask in another place stands for nothing.

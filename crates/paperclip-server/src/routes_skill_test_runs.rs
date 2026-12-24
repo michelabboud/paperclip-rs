@@ -256,8 +256,8 @@ fn snapshot_agent_config(agent: &Agent) -> Value {
         "role": serde_json::to_value(agent.role).unwrap_or(Value::Null),
         "adapterType": serde_json::to_value(&agent.adapter_type).unwrap_or(Value::Null),
         "model": model,
-        "adapterConfig": agent.adapter_config,
-        "runtimeConfig": agent.runtime_config,
+        "adapterConfig": crate::services::agent_config::masked(&agent.adapter_config),
+        "runtimeConfig": crate::services::agent_config::masked(&agent.runtime_config),
         "assignedSkills": pick(&agent.adapter_config, "paperclipSkillSync").unwrap_or(Value::Null),
         "instructionsRef": pick(&agent.adapter_config, "instructionsFilePath").unwrap_or(Value::Null),
     })

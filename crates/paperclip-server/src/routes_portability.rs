@@ -224,7 +224,7 @@ const CREDENTIAL_KEY_SEGMENTS: &[&str] = &["auth", "bearer", "jwt"];
 /// boundaries and camelCase humps: `devicePrivateKeyPem` →
 /// `[device, private, key, pem]`, `x-openclaw-auth` →
 /// `[x, openclaw, auth]`, `API_TOKEN` → `[api, token]`.
-fn key_segments(key: &str) -> Vec<String> {
+pub(crate) fn key_segments(key: &str) -> Vec<String> {
     let mut segments: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut prev_is_lower_or_digit = false;
@@ -285,7 +285,7 @@ fn carries_material(value: &Value) -> bool {
         && !matches!(value, Value::String(text) if text.trim().is_empty())
 }
 
-fn is_credential_key(key: &str) -> bool {
+pub(crate) fn is_credential_key(key: &str) -> bool {
     let segments = key_segments(key);
     if segments.is_empty() {
         return false;
@@ -313,13 +313,13 @@ fn is_credential_key(key: &str) -> bool {
 /// a credential `--flag` without `=` takes the next entry as its
 /// value, and `-H`/`--header` takes a `Name: value` header line.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ArgvPending {
+pub(crate) enum ArgvPending {
     None,
     CredentialValue,
     HeaderValue,
 }
 
-fn bare_flag_pending(text: &str) -> ArgvPending {
+pub(crate) fn bare_flag_pending(text: &str) -> ArgvPending {
     let trimmed = text.trim();
     if trimmed == "-H" || trimmed == "--header" {
         return ArgvPending::HeaderValue;
@@ -335,7 +335,7 @@ fn bare_flag_pending(text: &str) -> ArgvPending {
 
 /// True when an argv entry after `-H`/`--header` is a credential
 /// header line (`Authorization: Bearer …`, `Cookie: …`).
-fn is_credential_header_value(text: &str) -> bool {
+pub(crate) fn is_credential_header_value(text: &str) -> bool {
     match text.split_once(':') {
         Some((name, _)) => is_credential_key(name.trim()),
         None => false,

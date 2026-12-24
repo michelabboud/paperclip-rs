@@ -544,7 +544,8 @@ fn config_cwd(config: &Value) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// `adapter_config.env` object, string values only; others are skipped.
+/// `adapter_config.env` object, texts only, bare or as `{type: plain}`,
+/// the form people are shown; others are skipped.
 /// Loader-injection keys (`LD_*` / `DYLD_*`) are never folded into the
 /// child environment: a poisoned agent config must not be able to
 /// hijack the dynamic linker of the executed process. The run-token
@@ -561,7 +562,8 @@ fn config_env(config: &Value) -> BTreeMap<String, String> {
             if k == "PAPERCLIP_RUN_TOKEN" || k == "PAPERCLIP_RUN_ID" {
                 continue;
             }
-            if let Some(s) = v.as_str() {
+            let plain = (v["type"] == "plain").then(|| v["value"].as_str());
+            if let Some(s) = v.as_str().or(plain.flatten()) {
                 out.insert(k.clone(), s.to_owned());
             }
         }
@@ -2315,8 +2317,11 @@ mod tests {
     #[test]
     fn config_env_skips_loader_injection_keys() {
         let env = config_env(&json!({
-            "env": { "LD_PRELOAD": "/tmp/evil.so", "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib", "KEEP": "1" }
+            "env": { "LD_PRELOAD": "/tmp/evil.so", "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib", "KEEP": "1",
+                "SHOWN": { "type": "plain", "value": "2" }, "ODD": { "value": "3" } }
         }));
+        assert_eq!(env.get("SHOWN").map(String::as_str), Some("2"));
+        assert!(!env.contains_key("ODD"));
         assert!(!env.contains_key("LD_PRELOAD"));
         assert!(!env.contains_key("DYLD_INSERT_LIBRARIES"));
         assert_eq!(env.get("KEEP").map(String::as_str), Some("1"));

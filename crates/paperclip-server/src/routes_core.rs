@@ -501,7 +501,7 @@ const ADAPTER_CONFIG_CREDENTIAL_KEY_PARTS: &[&str] = &[
 /// credential-shaped header names openclaw resolves from the
 /// `headers` map. Any other credential-shaped key is rejected at
 /// write; use company secrets for inline credentials instead.
-const ADAPTER_CONFIG_CREDENTIAL_ALLOWLIST: &[&str] = &[
+pub(crate) const ADAPTER_CONFIG_CREDENTIAL_ALLOWLIST: &[&str] = &[
     "apikey",
     "token",
     "authtoken",
