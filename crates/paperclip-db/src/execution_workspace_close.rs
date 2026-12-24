@@ -420,7 +420,8 @@ impl Store {
         .await?;
         if changed.rows_affected() == 0 {
             return Err(StoreError::Conflict(
-                "This workspace is closed, and cannot be opened again yet.".to_owned(),
+                "This workspace is closed. It opens again when its task is worked on again."
+                    .to_owned(),
             ));
         }
         Ok(())

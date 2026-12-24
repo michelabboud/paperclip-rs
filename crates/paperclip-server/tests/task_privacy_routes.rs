@@ -6701,6 +6701,14 @@ async fn a_run_gets_the_worktree_of_its_task() {
     mark(STAMP).await;
     let said = work(fourth).await.unwrap_err();
     assert!(said.contains("delete its branch"), "{said}");
+    // A run that is refused leaves it closed.
+    let sql = "SELECT status FROM execution_workspaces WHERE id = ?";
+    let state: String = sqlx::query_scalar(sql)
+        .bind(&tree)
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(state, "archived");
     mark("").await;
     w.exec(from, &["main", &workspace]).await;
     work(fourth).await.unwrap();
@@ -6721,7 +6729,18 @@ async fn a_run_gets_the_worktree_of_its_task() {
     assert!(work(fourth).await.is_err());
     git(&["branch", "-D", &named]);
     work(fourth).await.unwrap();
-    assert_ne!(bound(fourth).await.unwrap(), tree);
+    // It is the same workspace, open again.
+    assert_eq!(bound(fourth).await.unwrap(), tree);
+    let (status, told) = w
+        .send(
+            "GET",
+            &format!("/api/execution-workspaces/{tree}"),
+            STRANGER,
+            None,
+        )
+        .await;
+    assert_eq!((status, &told["status"]), (ok, &json!("active")), "{told}");
+    assert_eq!(told["closedAt"], Value::Null);
 
     // The same for what the settings of the project say.
     let strategy = json!({ "type": "git_worktree", "provisionCommand": command,
@@ -6828,6 +6847,7 @@ async fn services_run_in_the_working_copy_of_a_task() {
         taken: false,
         base: None,
         repo_url: None,
+        reopened: None,
         branch_there: false,
         not_agreed: None,
     };
@@ -7027,6 +7047,7 @@ async fn a_worktree_is_closed_without_losing_work() {
             taken: false,
             base: None,
             repo_url: None,
+            reopened: None,
             branch_there: false,
             not_agreed: None,
         };
@@ -7063,6 +7084,7 @@ async fn a_worktree_is_closed_without_losing_work() {
         taken: true,
         base: None,
         repo_url: None,
+        reopened: None,
         branch_there: false,
         not_agreed: None,
     };
@@ -7229,6 +7251,7 @@ async fn a_worktree_is_closed_without_losing_work() {
             taken: false,
             base: None,
             repo_url: None,
+            reopened: None,
             branch_there: false,
             not_agreed: None,
         };

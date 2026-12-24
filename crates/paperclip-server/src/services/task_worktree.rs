@@ -9,7 +9,9 @@ use paperclip_adapters::git_worktree::{
 };
 use paperclip_db::project_workspaces::TaskFolder;
 use paperclip_db::task_workspace::TaskWorkspace;
-use paperclip_db::task_worktrees::{MadeWorktree, NewWorktree, WorktreeCommands, WorktreeOwner};
+use paperclip_db::task_worktrees::{
+    MadeWorktree, NewWorktree, TaskWorktree, WorktreeCommands, WorktreeOwner,
+};
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, Issue};
 use serde_json::{Value, json};
@@ -267,6 +269,23 @@ impl Folders {
     }
 }
 
+/// What a run is told that goes on in one that was closed.
+fn reopened(closed: &TaskWorktree, new_branch: bool) -> String {
+    let mut said = "The workspace of this task was closed and is open again. ".to_owned();
+    said.push_str(if new_branch {
+        "Its branch was gone and was made anew from the base."
+    } else {
+        "It was made again from its branch."
+    });
+    if !closed.rescued.is_empty() {
+        let all = closed.rescued.join("\", \"");
+        said.push_str(&format!(
+            " What was not committed when it was closed is on \"{all}\"."
+        ));
+    }
+    said
+}
+
 /// The worktree of the task: the one it had, or a new one, which is saved
 /// before it is made.
 pub async fn worktree_of(
@@ -301,7 +320,9 @@ pub async fn worktree_of(
     if let Some(had) = &had {
         // Also when the title or the settings changed since.
         plan.branch.clone_from(&had.branch);
-        plan.place = Some(PathBuf::from(&had.folder));
+        if !had.closed {
+            plan.place = Some(PathBuf::from(&had.folder));
+        }
     }
     let agreed = wanted.is_agreed(of_project);
     let asked = format!("{:?} {:?}", plan.base, wanted.template);
@@ -311,7 +332,9 @@ pub async fn worktree_of(
         return Err(refused());
     }
     let place = place_of(&plan).await.map_err(|err| folders.refuse(&err))?;
-    let known = had.as_ref().map(|had| Path::new(&had.folder));
+    let closed = had.as_ref().filter(|had| had.closed);
+    let known = had.as_ref().filter(|had| !had.closed);
+    let known = known.map(|had| Path::new(&had.folder));
     if known.is_some_and(|known| known != place.folder) {
         return Err(RunFolderError::Refused(
             "The worktree of this task is not where it was made".to_owned(),
@@ -332,6 +355,7 @@ pub async fn worktree_of(
         branch: plan.branch.clone(),
         base: plan.base.clone(),
         repo_url: of_project.repo_url.clone(),
+        reopened: closed.map(|closed| closed.id),
         branch_there: has_branch(&place.repository, &plan.branch)
             .await
             .map_err(|err| folders.refuse(&err))?,
@@ -393,7 +417,9 @@ pub async fn worktree_of(
     store
         .note_worktree_commands(id, &wanted.commands, !first, not_agreed.as_deref())
         .await?;
-    if had.is_some() && made.created {
+    if let Some(closed) = closed {
+        made.warnings.push(reopened(closed, made.branch_created));
+    } else if had.is_some() && made.created {
         let lost = if made.branch_created {
             "The worktree of this task was gone, and so was its branch. Both were made anew from \
              the base, so the earlier commits of this task are not in it."

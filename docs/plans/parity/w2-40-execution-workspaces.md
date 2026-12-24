@@ -255,6 +255,17 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   closing that fails later leaves them stopped, and still wanted.
 - S7 Those that should run start again with the server, as for a project.
 
+## Decisions for opening again and putting right (E5)
+
+- O1 A closed workspace opens again with the next run of its task, as the
+  same one: its history, links and settings stay. In TS it is opened by the
+  comment or change that resumes the task. Nobody opens one by hand, as
+  nothing would be in it.
+- O2 It is made from its branch, or from the base when that is gone. The run
+  is told so, and on which branches closing it saved what was not committed.
+  That is not put back by itself.
+- O3 One that cannot be made again is closed as before.
+
 ## Decisions for the worktree of a run (E2d)
 
 - W1 A worktree is saved, and tied to its task, before it is made. So one a

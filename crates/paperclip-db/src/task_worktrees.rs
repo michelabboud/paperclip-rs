@@ -34,6 +34,10 @@ pub struct TaskWorktree {
     /// What was asked for when it was made, if nobody who may name commands
     /// agreed to that.
     pub not_agreed: Option<String>,
+    /// It was closed, and is opened again by the claim.
+    pub closed: bool,
+    /// The branches with what was not committed when it was closed.
+    pub rescued: Vec<String>,
 }
 
 /// The commands that were set up for a worktree when a run last got it.
@@ -56,6 +60,8 @@ pub struct NewWorktree {
     pub taken: bool,
     pub base: Option<String>,
     pub repo_url: Option<String>,
+    /// The one that was closed, to be opened again.
+    pub reopened: Option<Uuid>,
     /// The branch is there in git.
     pub branch_there: bool,
     /// What is asked for, when nobody who may name commands agreed to it.
@@ -76,7 +82,7 @@ pub struct MadeWorktree {
 const NOT_KNOWN: &str = "not known";
 
 const COLUMNS: &str = "w.id, w.company_id, w.project_id, w.provider_ref, w.branch_name, \
-     w.opened_at, w.source_issue_id, w.metadata_json";
+     w.opened_at, w.source_issue_id, w.status, w.metadata_json";
 /// Its files can be there, also when it is being closed.
 const THERE: &str = "w.strategy_type = 'git_worktree' AND w.status <> 'archived'";
 const OPEN: &str =
@@ -88,6 +94,10 @@ const REPOSITORY: &str = "repositoryRoot";
 const LAST_BRANCH: &str = "lastBranch";
 pub(super) const PREPARED: &str = "prepared";
 const NOT_AGREED: &str = "notAgreed";
+/// How it was closed, until it is there again.
+const REOPENING: &str = "reopening";
+/// The branches that closing it made before it was opened again.
+const RESCUED: &str = "rescued";
 
 /// Whether somebody who may name commands agreed to what the worktree was
 /// made from. Not known when its task is gone, or no run looked at that.
@@ -102,6 +112,11 @@ fn mark_of(metadata: &Value) -> Option<String> {
     known.or_else(unknown).map(str::to_owned)
 }
 
+fn strings(list: &Value) -> Vec<String> {
+    let list = list.as_array().into_iter().flatten();
+    list.filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
 fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
     let metadata = opt_json(row, "metadata_json")?.unwrap_or_default();
     let last = metadata[LAST_BRANCH].as_str().map(str::to_owned);
@@ -112,6 +127,8 @@ fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
         opened: opt_text(row, "opened_at")?.is_some(),
         prepared: metadata[PREPARED] == true,
         not_agreed: mark_of(&metadata),
+        closed: text(row, "status")? == "archived",
+        rescued: strings(&metadata["closing"]["rescued"]),
     })
 }
 
@@ -157,9 +174,92 @@ async fn bind_on(
     Ok(())
 }
 
+/// Open one again that was closed, in the place of `new`. `None` when it is
+/// not a closed one of this task any more.
+async fn reopen_on(
+    conn: &mut AnyConnection,
+    owner: &WorktreeOwner,
+    id: Uuid,
+    new: &NewWorktree,
+) -> StoreResult<Option<(TaskWorktree, Value)>> {
+    let sql = format!(
+        "SELECT {COLUMNS}, w.closed_at, w.cleanup_reason FROM execution_workspaces w \
+         WHERE w.id = ? AND w.company_id = ? AND w.source_issue_id = ? \
+         AND w.status = 'archived' AND w.strategy_type = 'git_worktree'"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id.to_string())
+        .bind(owner.company_id.to_string())
+        .bind(owner.issue_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let found = TaskWorktree {
+        folder: new.folder.clone(),
+        prepared: false,
+        ..worktree(&row)?
+    };
+    let metadata = opt_json(&row, "metadata_json")?.filter(Value::is_object);
+    let mut metadata = metadata.unwrap_or(json!({}));
+    // One that still ends a closing of before finds another number.
+    let generation = metadata["lifecycleGeneration"].as_i64().unwrap_or(0) + 1;
+    metadata["lifecycleGeneration"] = json!(generation);
+    metadata[REOPENING] = json!({
+        "closedAt": opt_text(&row, "closed_at")?,
+        "cleanupReason": opt_text(&row, "cleanup_reason")?,
+        "closing": metadata["closing"].take(),
+    });
+    let stamp = fmt_time(now());
+    sqlx::query(
+        "UPDATE execution_workspaces SET status = 'active', closed_at = NULL, \
+         cleanup_reason = NULL, cwd = ?, provider_ref = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(&new.folder)
+    .bind(&new.folder)
+    .bind(&stamp)
+    .bind(id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(Some((found, metadata)))
+}
+
+/// Put one back as it was closed that could not be made again. Whether it was
+/// one.
+async fn close_again_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<bool> {
+    let row = sqlx::query("SELECT metadata_json FROM execution_workspaces WHERE id = ?")
+        .bind(id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+    let metadata = row.map(|row| opt_json(&row, "metadata_json")).transpose()?;
+    let mut metadata = metadata.flatten().unwrap_or_default();
+    let Some(mut before) = metadata
+        .as_object_mut()
+        .and_then(|all| all.remove(REOPENING))
+    else {
+        return Ok(false);
+    };
+    metadata["closing"] = before["closing"].take();
+    let stamp = fmt_time(now());
+    sqlx::query(
+        "UPDATE execution_workspaces SET status = 'archived', closed_at = COALESCE(?, ?), \
+         cleanup_reason = ?, metadata_json = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(before["closedAt"].as_str().map(str::to_owned))
+    .bind(&stamp)
+    .bind(before["cleanupReason"].as_str().map(str::to_owned))
+    .bind(metadata.to_string())
+    .bind(&stamp)
+    .bind(id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(true)
+}
+
 impl Store {
     /// The one the task has in this workspace of its project, also when it
-    /// worked in another one since.
+    /// worked in another one since; else the last one that was closed.
     pub async fn worktree_of_task(
         &self,
         owner: &WorktreeOwner,
@@ -168,8 +268,9 @@ impl Store {
             "SELECT {COLUMNS} FROM execution_workspaces w \
              JOIN issues i ON i.id = w.source_issue_id AND i.company_id = w.company_id \
              WHERE i.id = ? AND w.company_id = ? AND w.project_id = ? \
-               AND w.project_workspace_id = ? AND w.opened_at IS NOT NULL AND {OPEN} \
-             ORDER BY CASE WHEN i.execution_workspace_id = w.id THEN 0 ELSE 1 END, \
+               AND w.project_workspace_id = ? AND w.opened_at IS NOT NULL \
+               AND (({OPEN}) OR (w.strategy_type = 'git_worktree' AND w.status = 'archived')) \
+             ORDER BY CASE WHEN w.status = 'archived' THEN 1 ELSE 0 END, CASE WHEN i.execution_workspace_id = w.id THEN 0 ELSE 1 END, \
                w.last_used_at DESC, w.id LIMIT 1"
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -293,9 +394,23 @@ impl Store {
             Some(row) => mark_of(&opt_json(row, "metadata_json")?.unwrap_or_default()),
             None => new.not_agreed.clone(),
         };
-        let (mut found, metadata) = match mine {
-            Some(mine) => mine,
-            None => {
+        let reopened = match new.reopened.filter(|_| fresh) {
+            Some(id) => reopen_on(&mut tx, owner, id, new).await?,
+            None => None,
+        };
+        let (mut found, metadata) = match (mine, reopened) {
+            (Some(mine), _) => mine,
+            (None, Some((found, metadata))) => {
+                let not_agreed = before;
+                (
+                    TaskWorktree {
+                        not_agreed,
+                        ..found
+                    },
+                    Some(metadata),
+                )
+            }
+            (None, None) => {
                 let found = TaskWorktree {
                     id: new_id(),
                     folder: new.folder.clone(),
@@ -303,6 +418,8 @@ impl Store {
                     opened: false,
                     prepared: false,
                     not_agreed: before,
+                    closed: false,
+                    rescued: Vec::new(),
                 };
                 let stamp = fmt_time(now());
                 sqlx::query(
@@ -364,9 +481,19 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("execution workspace {id}")))?;
-        let first = opt_text(&row, "opened_at")?.is_none();
+        // What it starts from is said anew with a new branch.
+        let first = opt_text(&row, "opened_at")?.is_none() || made.branch_created;
         let metadata = opt_json(&row, "metadata_json")?.filter(Value::is_object);
         let mut metadata = metadata.unwrap_or(json!({}));
+        if let Some(all) = metadata.as_object_mut()
+            && let Some(before) = all.remove(REOPENING)
+        {
+            let mut rescued = strings(&all.remove(RESCUED).unwrap_or_default());
+            rescued.extend(strings(&before["closing"]["rescued"]));
+            if !rescued.is_empty() {
+                all.insert(RESCUED.to_owned(), json!(rescued));
+            }
+        }
         if first {
             metadata["createdByRuntime"] = json!(made.branch_created);
             metadata["baseRefSha"] = json!(made.base_hash);
@@ -378,11 +505,12 @@ impl Store {
         }
         let stamp = fmt_time(now());
         sqlx::query(
-            "UPDATE execution_workspaces SET base_ref = CASE WHEN opened_at IS NULL THEN ? \
+            "UPDATE execution_workspaces SET base_ref = CASE WHEN ? = 1 THEN ? \
              ELSE base_ref END, opened_at = COALESCE(opened_at, ?), status = 'active', \
              cleanup_reason = NULL, \
              last_used_at = ?, updated_at = ?, metadata_json = ? WHERE id = ?",
         )
+        .bind(i64::from(first))
         .bind(&made.base)
         .bind(&stamp)
         .bind(&stamp)
@@ -453,6 +581,9 @@ impl Store {
     /// Forget one that could not be made.
     pub async fn forget_worktree(&self, id: Uuid) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
+        if close_again_on(&mut tx, id).await? {
+            return Ok(tx.commit().await?);
+        }
         let gone =
             sqlx::query("DELETE FROM execution_workspaces WHERE id = ? AND opened_at IS NULL")
                 .bind(id.to_string())
