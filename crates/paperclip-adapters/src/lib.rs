@@ -24,6 +24,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub mod git_close;
 pub mod git_worktree;
 mod local_child;
 pub mod service_process;

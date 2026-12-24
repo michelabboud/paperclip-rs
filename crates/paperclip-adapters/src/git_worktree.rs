@@ -17,7 +17,7 @@ use tokio::process::Command;
 
 /// For what only looks at the repository or adds a worktree of it. A big
 /// one takes its time to be written out.
-const LOCAL_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const LOCAL_TIMEOUT: Duration = Duration::from_secs(600);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Of what git says when it fails.
 const SAID_CHARS: usize = 2000;
@@ -48,7 +48,7 @@ const WITHOUT: [&str; 5] = [
     // Nothing that goes on after git is done.
     "maintenance.auto=false",
 ];
-const USUAL_SSH: &str = "ssh";
+const USUAL_SSH: &str = "ssh -o BatchMode=yes";
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -70,6 +70,12 @@ pub enum GitError {
     FolderInUse { branch: String, folder: PathBuf },
     #[error("The folder for worktrees leads out of the repository")]
     ParentOutside,
+    #[error(
+        "The worktree holds a repository of its own in \"{0}\", which cannot be saved. Move it away."
+    )]
+    Nested(String),
+    #[error("Files changed while the worktree was closed. Try again.")]
+    StillUsed,
     #[error("git took too long")]
     Timeout,
     #[error("git failed: {0}")]
@@ -190,12 +196,13 @@ impl Drop for Group {
     }
 }
 
-/// Run git in `folder`. What it writes, or why not.
-async fn git(
+/// Run git in `folder`, with `more` in its environment. What it writes, or
+/// why not.
+pub(crate) async fn git(
     folder: &Path,
     args: &[&str],
     timeout: Duration,
-    ssh: &str,
+    more: &[(&str, &str)],
 ) -> Result<String, GitError> {
     let mut command = Command::new("git");
     command.env_clear();
@@ -210,7 +217,8 @@ async fn git(
         // Empty, they go before what the repository names.
         .env("GIT_ASKPASS", "")
         .env("GIT_PROXY_COMMAND", "")
-        .env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"));
+        .env("GIT_SSH_COMMAND", USUAL_SSH)
+        .envs(more.iter().copied());
     for setting in WITHOUT {
         command.args(["-c", setting]);
     }
@@ -243,12 +251,12 @@ async fn git(
     Err(GitError::Failed(said.chars().skip(skip).collect()))
 }
 
-async fn ask(folder: &Path, args: &[&str]) -> Result<String, GitError> {
-    git(folder, args, LOCAL_TIMEOUT, USUAL_SSH).await
+pub(crate) async fn ask(folder: &Path, args: &[&str]) -> Result<String, GitError> {
+    git(folder, args, LOCAL_TIMEOUT, &[]).await
 }
 
 /// `None` when git says no, as for a ref that is not there.
-async fn maybe(folder: &Path, args: &[&str]) -> Result<Option<String>, GitError> {
+pub(crate) async fn maybe(folder: &Path, args: &[&str]) -> Result<Option<String>, GitError> {
     match ask(folder, args).await {
         Ok(said) => Ok(Some(said)),
         Err(GitError::Failed(_)) => Ok(None),
@@ -257,7 +265,7 @@ async fn maybe(folder: &Path, args: &[&str]) -> Result<Option<String>, GitError>
 }
 
 /// The hash of the commit a name stands for.
-async fn hash_of(repository: &Path, name: &str) -> Result<Option<String>, GitError> {
+pub(crate) async fn hash_of(repository: &Path, name: &str) -> Result<Option<String>, GitError> {
     let commit = format!("{name}^{{commit}}");
     let args = [
         "rev-parse",
@@ -270,7 +278,7 @@ async fn hash_of(repository: &Path, name: &str) -> Result<Option<String>, GitErr
 }
 
 /// The folder git works in, for one that is in a repository.
-async fn top_of(folder: &Path) -> Result<Option<PathBuf>, GitError> {
+pub(crate) async fn top_of(folder: &Path) -> Result<Option<PathBuf>, GitError> {
     let top = maybe(folder, &["rev-parse", "--show-toplevel"]).await?;
     match top.filter(|top| !top.is_empty()) {
         Some(top) => Ok(Some(tokio::fs::canonicalize(top).await?)),
@@ -279,14 +287,14 @@ async fn top_of(folder: &Path) -> Result<Option<PathBuf>, GitError> {
 }
 
 /// Where the commits and branches of a repository are.
-async fn store_of(top: &Path) -> Result<PathBuf, GitError> {
+pub(crate) async fn store_of(top: &Path) -> Result<PathBuf, GitError> {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     Ok(tokio::fs::canonicalize(ask(top, &args).await?).await?)
 }
 
 /// The repository a folder belongs to: for a worktree the one it is of. Its
 /// files and settings can name another one, so that has to know the folder.
-async fn repository_of(folder: &Path) -> Result<PathBuf, GitError> {
+pub(crate) async fn repository_of(folder: &Path) -> Result<PathBuf, GitError> {
     let folder = tokio::fs::canonicalize(folder).await?;
     let own = top_of(&folder).await?.ok_or(GitError::NoRepository)?;
     let known = worktrees(&own).await?;
@@ -306,7 +314,7 @@ async fn repository_of(folder: &Path) -> Result<PathBuf, GitError> {
 }
 
 /// One worktree at a time per repository, as they change the same files.
-fn turn_of(repository: &Path) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn turn_of(repository: &Path) -> Arc<tokio::sync::Mutex<()>> {
     type Turns = Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
     static TURNS: LazyLock<Turns> = LazyLock::new(Default::default);
     let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -331,8 +339,10 @@ async fn fetch(repository: &Path, remote: &str, branch: &str) -> Result<(), GitE
     let own = ["config", "--global", "--get", "core.sshCommand"];
     let own = maybe(repository, &own).await?;
     let ssh = own.filter(|own| !own.trim().is_empty());
+    let ssh = ssh.map(|own| format!("{own} -o BatchMode=yes"));
     let ssh = ssh.as_deref().unwrap_or(USUAL_SSH);
-    git(repository, &args, FETCH_TIMEOUT, ssh).await?;
+    let with = [("GIT_SSH_COMMAND", ssh)];
+    git(repository, &args, FETCH_TIMEOUT, &with).await?;
     Ok(())
 }
 
@@ -454,16 +464,16 @@ async fn is_branch(repository: &Path, name: &str) -> Result<bool, GitError> {
 }
 
 /// A worktree git knows of.
-struct Known {
-    folder: PathBuf,
+pub(crate) struct Known {
+    pub(crate) folder: PathBuf,
     /// The full name of its branch.
-    on: Option<String>,
+    pub(crate) on: Option<String>,
     /// Git was stopped while it wrote the files.
     unfinished: bool,
 }
 
 /// All of them, the repository's own folder first.
-async fn worktrees(repository: &Path) -> Result<Vec<Known>, GitError> {
+pub(crate) async fn worktrees(repository: &Path) -> Result<Vec<Known>, GitError> {
     let said = ask(repository, &["worktree", "list", "--porcelain"]).await?;
     let mut found: Vec<Known> = Vec::new();
     for line in said.lines() {
@@ -649,12 +659,12 @@ pub async fn make_worktree(plan: &WorktreePlan) -> Result<Worktree, GitError> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
 
-    struct Home(PathBuf);
+    pub(crate) struct Home(pub(crate) PathBuf);
 
     impl Drop for Home {
         fn drop(&mut self) {
@@ -664,7 +674,7 @@ mod tests {
 
     impl Home {
         /// `far` with a commit on `main`, and `near`, a clone of it.
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let home = std::env::temp_dir().join(format!("worktree-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&home).unwrap();
             let home = Self(home.canonicalize().unwrap());
@@ -674,7 +684,7 @@ mod tests {
             home
         }
 
-        fn git(&self, folder: &str, args: &[&str]) -> String {
+        pub(crate) fn git(&self, folder: &str, args: &[&str]) -> String {
             let done = std::process::Command::new("git")
                 .args(["-c", "user.name=T", "-c", "user.email=t@example.test"])
                 .args(args)
@@ -686,14 +696,14 @@ mod tests {
             String::from_utf8_lossy(&done.stdout).trim().to_owned()
         }
 
-        fn commit(&self, folder: &str, text: &str) -> String {
+        pub(crate) fn commit(&self, folder: &str, text: &str) -> String {
             std::fs::write(self.0.join(folder).join("file"), text).unwrap();
             self.git(folder, &["add", "file"]);
             self.git(folder, &["commit", "-qm", text]);
             self.git(folder, &["rev-parse", "HEAD"])
         }
 
-        fn plan(&self, branch: &str, base: Option<&str>) -> WorktreePlan {
+        pub(crate) fn plan(&self, branch: &str, base: Option<&str>) -> WorktreePlan {
             WorktreePlan {
                 folder: self.0.join("near"),
                 branch: branch.to_owned(),
