@@ -209,7 +209,7 @@ pub async fn folder_of_run(
                         () = cancelled.cancelled() => return Err(RunFolderError::Cancelled),
                     };
                     let tree = made.map_err(|_| RunFolderError::Refused(TOO_LONG.to_owned()))??;
-                    if let Some(command) = wanted.provision() {
+                    if let Some(command) = &tree.commands.provision {
                         let place = Prepare {
                             run,
                             agent,

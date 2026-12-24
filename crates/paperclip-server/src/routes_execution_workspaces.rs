@@ -105,7 +105,7 @@ fn choose_services(workspace: &mut Value) {
 
 /// The settings in their full form, or none (TS
 /// `readExecutionWorkspaceConfig`).
-fn config_of(metadata: &Value) -> Value {
+pub(crate) fn config_of(metadata: &Value) -> Value {
     let raw = &metadata["config"];
     let mut config = json!({});
     for key in CONFIG {
@@ -145,7 +145,9 @@ pub(crate) fn shown(mut workspace: Value) -> Value {
         }
     }
     if let Some(metadata) = workspace["metadata"].as_object_mut() {
-        metadata.remove("config");
+        for key in ["config", "ownConfig", "reopening"] {
+            metadata.remove(key);
+        }
         metadata.remove("workspaceProviderPreparationPlacement");
         metadata.remove(WORKSPACE_TASKS);
     }

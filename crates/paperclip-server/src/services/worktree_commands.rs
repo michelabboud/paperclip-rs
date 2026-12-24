@@ -271,7 +271,8 @@ pub async fn before_services(
 
 /// Why a command that is set up does not run.
 pub fn held_back(found: &WorkspaceToClose) -> Option<&'static str> {
-    if found.is_shared() || (found.cleanup.is_none() && found.teardown.is_none()) {
+    let all = [&found.own_cleanup, &found.cleanup, &found.teardown];
+    if found.is_shared() || all.into_iter().all(Option::is_none) {
         None
     } else if !found.agreed {
         Some(
@@ -296,8 +297,8 @@ pub fn teardown_commands(found: &WorkspaceToClose) -> Vec<&str> {
         return Vec::new();
     }
     let cleanup = found.cleanup.as_deref().filter(|_| found.cleanup_confirmed);
-    cleanup
-        .into_iter()
+    let own = found.own_cleanup.as_deref().into_iter();
+    own.chain(cleanup)
         .chain(found.teardown.as_deref())
         .collect()
 }

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
-use super::task_worktrees::{PREPARED, is_agreed};
+use super::task_worktrees::{OWN, PREPARED, is_agreed};
 use super::workspace_operations::{Of, runs_on};
 use super::{Store, StoreError, StoreResult, fmt_time, now, opt_json, opt_text, text};
 
@@ -41,6 +41,8 @@ pub struct WorkspaceToClose {
     pub torn_down: bool,
     /// Removing its files began.
     pub removing: bool,
+    /// Said for this workspace alone, by somebody who may name commands.
+    pub own_cleanup: Option<String>,
     /// Said for the workspace of the project; for what is made from it.
     pub cleanup: Option<String>,
     /// Somebody here said it.
@@ -192,6 +194,7 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
         saved: metadata[CLOSING]["saved"].as_str().map(str::to_owned),
         torn_down: metadata[CLOSING]["tornDown"] == true,
         removing: metadata[CLOSING]["removing"] == true,
+        own_cleanup: filled(metadata[OWN]["cleanupCommand"].as_str()),
         cleanup: filled(opt_text(&row, "cleanup_command")?.as_deref()),
         cleanup_confirmed: row.try_get::<i64, _>("cleanup_command_confirmed")? != 0,
         agreed,

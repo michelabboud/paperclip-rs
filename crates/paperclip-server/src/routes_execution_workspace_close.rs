@@ -24,16 +24,24 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
-use crate::routes_execution_workspaces::{require_trust, shown};
+use crate::routes_execution_workspaces::{config_of, require_trust, shown};
 use crate::routes_mcp5::readable_workspace;
 use crate::routes_privacy::note_change;
-use crate::services::agent_config::masked;
+use crate::routes_routines::{Patched, patched};
+use crate::services::agent_config::{masked, unmasked};
+use crate::services::workspace_policy::{check_size, filled, text};
 use crate::services::workspace_services;
 use crate::services::worktree_commands::{held_back, tear_down, teardown_commands};
 
 const ARCHIVED: &str = "archived";
 const OPEN: [&str; 3] = ["active", "idle", "in_review"];
 const LONGEST_NAME: usize = 500;
+const CONFIG_TEXTS: [&str; 4] = [
+    "provisionCommand",
+    "runtimeProvisionCommand",
+    "teardownCommand",
+    "cleanupCommand",
+];
 const WORKTREE: &str = "git_worktree";
 const FOLDER: &str = "local_fs";
 
@@ -51,6 +59,9 @@ pub fn routes() -> axum::Router<AppState> {
 struct ChangeBody {
     name: Option<String>,
     status: Option<String>,
+    /// `null` takes all of them back.
+    #[serde(default, deserialize_with = "patched")]
+    config: Patched<Value>,
     #[serde(flatten)]
     others: Map<String, Value>,
 }
@@ -490,6 +501,87 @@ async fn close(state: &AppState, id: Uuid) -> Result<Vec<String>, ApiError> {
     done.map_err(|why| ApiError::conflict(format!("The workspace could not be closed: {why}")))
 }
 
+/// The settings of one workspace, as somebody sent them. What is null is
+/// taken back, and what its project says counts again: a command with the
+/// next run, services at once.
+async fn change_config(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    id: Uuid,
+    workspace: &Value,
+    sent: Option<Value>,
+) -> Result<(), ApiError> {
+    if sent.as_ref().is_some_and(|sent| *sent == json!({})) {
+        return Ok(());
+    }
+    // They run as the server's own user.
+    if matches!(actor, Actor::Agent { .. }) {
+        return Err(ApiError::forbidden(
+            "Agent keys cannot modify host-executed workspace commands",
+        ));
+    }
+    assert_company_permission(state, actor, company_id, "agents:configure").await?;
+    let mut saved = config_of(&workspace["metadata"]);
+    if saved["workspaceRuntime"].is_null() {
+        // People begin with what the workspace of the project has.
+        let site = ServiceSite::Task {
+            company_id,
+            workspace_id: id,
+        };
+        let found = state.store.service_workspace(site).await?;
+        saved["workspaceRuntime"] =
+            found.unwrap_or_default()["runtimeConfig"]["workspaceRuntime"].take();
+    }
+    let sent = match sent {
+        None => json!({
+            "provisionCommand": null, "runtimeProvisionCommand": null, "teardownCommand": null,
+            "cleanupCommand": null, "workspaceRuntime": null,
+        }),
+        Some(sent) => unmasked(&sent, &saved)?,
+    };
+    let invalid = |why: String| ApiError::validation(format!("invalid config: {why}"));
+    let parts = sent.as_object();
+    let parts = parts.ok_or_else(|| invalid("it is not an object".to_owned()))?;
+    for (key, value) in parts {
+        match key.as_str() {
+            "workspaceRuntime" if value.is_null() || value.is_object() => {
+                check_size(value).map_err(invalid)?;
+            }
+            "workspaceRuntime" => return Err(invalid(format!("{key} is not an object"))),
+            key if CONFIG_TEXTS.contains(&key) => text(value, key).map_err(invalid)?,
+            // Which services should run is said by starting and stopping them.
+            _ => return Err(invalid(format!("{key} cannot be set here"))),
+        }
+    }
+    let next = |own: &mut Value, config: &mut Value, of_project: &Value| {
+        for key in CONFIG_TEXTS {
+            if let Some(value) = parts.get(key) {
+                let value = json!(filled(value));
+                own[key] = value.clone();
+                config[key] = value;
+            }
+        }
+        let Some(runtime) = parts.get("workspaceRuntime") else {
+            return;
+        };
+        let counts = |runtime: &Value| {
+            let own = Some(runtime).filter(|own| own.is_object());
+            own.unwrap_or(of_project).clone()
+        };
+        let mut before = config.clone();
+        before["workspaceRuntime"] = counts(&config["workspaceRuntime"]);
+        // Each service takes along whether it should run.
+        let after = json!({ "workspaceRuntime": counts(runtime) });
+        let after = workspace_services::carried(&before, after);
+        for key in ["desiredState", "serviceStates"] {
+            config[key] = after[key].clone();
+        }
+        config["workspaceRuntime"] = runtime.clone();
+    };
+    Ok(state.store.change_worktree_settings(id, next).await?)
+}
+
 async fn change(
     State(state): State<AppState>,
     actor: Actor,
@@ -497,7 +589,7 @@ async fn change(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let raw = id;
-    let (id, company_id, _) = readable_workspace(&state, &actor, &raw).await?;
+    let (id, company_id, workspace) = readable_workspace(&state, &actor, &raw).await?;
     may_change(&state, &actor, company_id).await?;
     let mut details = crate::routes_core::changed_keys(&body);
     let body: ChangeBody =
@@ -519,6 +611,14 @@ async fn change(
             "status must be one of {}, {ARCHIVED}",
             OPEN.join(", ")
         )));
+    }
+    if let Some(config) = body.config {
+        if closes {
+            return Err(ApiError::validation(
+                "Change the config of a workspace before it is closed",
+            ));
+        }
+        change_config(&state, &actor, company_id, id, &workspace, config).await?;
     }
     let store = &state.store;
     if name.is_some() || (status.is_some() && !closes) {

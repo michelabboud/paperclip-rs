@@ -239,8 +239,7 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 
 - S1 The services and jobs of the project's workspace can be started in the
   worktree of a task as well, each time in its own folder. Its own settings
-  (`config.workspaceRuntime`) win where an import brought some; people set
-  them with E5.
+  (`config.workspaceRuntime`) win; people set them with E5.
 - S2 Only in worktrees. Another kind of workspace has no folder of its own
   here. `repair`, HTTPS addresses and workspaces elsewhere are not here.
 - S3 `runtimeProvisionCommand` runs first when one of the services does not
@@ -265,6 +264,14 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   is told so, and on which branches closing it saved what was not committed.
   That is not put back by itself.
 - O3 One that cannot be made again is closed as before.
+- O4 A worktree that is in use can have commands and services of its own.
+  They take the right to name commands, and agents may not. They win over
+  what the project and the task say, also in later runs; in TS the next run
+  may write over them. Its own cleanup command runs before that of the
+  project's workspace. `null` takes one back.
+- O5 `environmentId`, `metadata`, the folder, address, base and branch of a
+  workspace are not changed by a caller (X1). Which services should run is
+  said by starting and stopping them.
 
 ## Decisions for the worktree of a run (E2d)
 

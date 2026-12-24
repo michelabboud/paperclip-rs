@@ -63,7 +63,7 @@ fn one_of(value: &Value, field: &str, known: &[&str]) -> Checked {
     Err(format!("{field} is not one of {}", known.join(", ")))
 }
 
-fn text(value: &Value, field: &str) -> Checked {
+pub(crate) fn text(value: &Value, field: &str) -> Checked {
     match value {
         Value::Null => Ok(()),
         Value::String(text) if text.len() <= MAX_TEXT && !text.contains('\0') => Ok(()),
@@ -179,7 +179,7 @@ fn is_id(value: &str) -> bool {
     Uuid::parse_str(value).is_ok()
 }
 
-fn check_size(value: &Value) -> Checked {
+pub(crate) fn check_size(value: &Value) -> Checked {
     if value.to_string().len() > MAX_SETTINGS {
         return Err("it is too long".to_owned());
     }

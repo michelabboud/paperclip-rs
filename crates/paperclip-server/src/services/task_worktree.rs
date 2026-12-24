@@ -48,6 +48,8 @@ pub struct WantedWorktree {
 pub struct TaskTree {
     pub id: Uuid,
     pub made: Worktree,
+    /// What runs in it.
+    pub commands: WorktreeCommands,
     /// Nothing prepared it yet.
     pub first: bool,
 }
@@ -60,11 +62,6 @@ impl WantedWorktree {
         !self.unconfirmed
             && (!of_workspace || of_project.refs_confirmed)
             && (!self.of_policy || of_project.policy_confirmed)
-    }
-
-    /// The command that prepares it for each run.
-    pub fn provision(&self) -> Option<&str> {
-        self.commands.provision.as_deref()
     }
 }
 
@@ -326,7 +323,9 @@ pub async fn worktree_of(
     }
     let agreed = wanted.is_agreed(of_project);
     let asked = format!("{:?} {:?}", plan.base, wanted.template);
-    let runs = wanted.commands != WorktreeCommands::default();
+    let own = had.as_ref().map(|had| had.own.clone()).unwrap_or_default();
+    let commands = own.or(&wanted.commands);
+    let runs = commands != WorktreeCommands::default();
     let refused = || RunFolderError::Refused(NOT_AGREED.to_owned());
     if runs && !agreed {
         return Err(refused());
@@ -415,7 +414,7 @@ pub async fn worktree_of(
     }
     let first = made.created || !claimed.prepared;
     store
-        .note_worktree_commands(id, &wanted.commands, !first, not_agreed.as_deref())
+        .note_worktree_commands(id, &commands, !first, not_agreed.as_deref())
         .await?;
     if let Some(closed) = closed {
         made.warnings.push(reopened(closed, made.branch_created));
@@ -432,7 +431,12 @@ pub async fn worktree_of(
     for warning in &mut made.warnings {
         *warning = folders.hide(warning);
     }
-    Ok(TaskTree { id, made, first })
+    Ok(TaskTree {
+        id,
+        made,
+        commands,
+        first,
+    })
 }
 
 #[cfg(test)]
@@ -514,7 +518,7 @@ mod tests {
         let Ok(FolderKind::Worktree(wanted)) = found else {
             panic!("{found:?}");
         };
-        assert_eq!(wanted.provision(), Some("make"));
+        assert_eq!(wanted.commands.provision.as_deref(), Some("make"));
         let mut of_project = TaskFolder {
             workspace_id: Uuid::nil(),
             cwd: None,

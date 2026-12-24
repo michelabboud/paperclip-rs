@@ -38,6 +38,8 @@ pub struct TaskWorktree {
     pub closed: bool,
     /// The branches with what was not committed when it was closed.
     pub rescued: Vec<String>,
+    /// Said for this one alone, over what its project and task say.
+    pub own: WorktreeCommands,
 }
 
 /// The commands that were set up for a worktree when a run last got it.
@@ -96,6 +98,8 @@ pub(super) const PREPARED: &str = "prepared";
 const NOT_AGREED: &str = "notAgreed";
 /// How it was closed, until it is there again.
 const REOPENING: &str = "reopening";
+/// What people said for this one alone.
+pub(super) const OWN: &str = "ownConfig";
 /// The branches that closing it made before it was opened again.
 const RESCUED: &str = "rescued";
 
@@ -119,6 +123,10 @@ fn strings(list: &Value) -> Vec<String> {
 
 fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
     let metadata = opt_json(row, "metadata_json")?.unwrap_or_default();
+    let own = |key: &str| {
+        let said = metadata[OWN][key].as_str().map(str::trim);
+        said.filter(|said| !said.is_empty()).map(str::to_owned)
+    };
     let last = metadata[LAST_BRANCH].as_str().map(str::to_owned);
     Ok(TaskWorktree {
         id: super::parse_uuid("id", &text(row, "id")?)?,
@@ -129,6 +137,11 @@ fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
         not_agreed: mark_of(&metadata),
         closed: text(row, "status")? == "archived",
         rescued: strings(&metadata["closing"]["rescued"]),
+        own: WorktreeCommands {
+            provision: own("provisionCommand"),
+            runtime_provision: own("runtimeProvisionCommand"),
+            teardown: own("teardownCommand"),
+        },
     })
 }
 
@@ -257,7 +270,65 @@ async fn close_again_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<bool>
     Ok(true)
 }
 
+impl WorktreeCommands {
+    /// These, and those of `others` for what they do not say.
+    pub fn or(&self, others: &Self) -> Self {
+        let either = |own: &Option<String>, other: &Option<String>| own.clone().or(other.clone());
+        Self {
+            provision: either(&self.provision, &others.provision),
+            runtime_provision: either(&self.runtime_provision, &others.runtime_provision),
+            teardown: either(&self.teardown, &others.teardown),
+        }
+    }
+}
+
 impl Store {
+    /// Change the settings of one workspace that is in use. `next` changes
+    /// its own ones and all that count, which are `config`; it is told the
+    /// services set up for the workspace of its project.
+    pub async fn change_worktree_settings(
+        &self,
+        id: Uuid,
+        next: impl FnOnce(&mut Value, &mut Value, &Value),
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT w.metadata_json, p.metadata AS project_metadata FROM execution_workspaces w \
+             LEFT JOIN project_workspaces p \
+               ON p.id = w.project_workspace_id AND p.company_id = w.company_id \
+             WHERE w.id = ? AND w.closed_at IS NULL AND w.status <> 'archived' \
+               AND w.provider_type = 'git_worktree'",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let row = row.ok_or_else(|| {
+            StoreError::Conflict(
+                "Only a workspace that is a git worktree and in use has settings of its own"
+                    .to_owned(),
+            )
+        })?;
+        let metadata = opt_json(&row, "metadata_json")?.filter(Value::is_object);
+        let mut metadata = metadata.unwrap_or(json!({}));
+        let object = |value: Value| Some(value).filter(Value::is_object).unwrap_or(json!({}));
+        let mut own = object(metadata[OWN].take());
+        let mut config = object(metadata["config"].take());
+        let of_project = opt_json(&row, "project_metadata")?.unwrap_or_default();
+        let runtime = &of_project["runtimeConfig"]["workspaceRuntime"];
+        next(&mut own, &mut config, runtime);
+        metadata[OWN] = own;
+        metadata["config"] = config;
+        sqlx::query(
+            "UPDATE execution_workspaces SET metadata_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(metadata.to_string())
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        Ok(tx.commit().await?)
+    }
+
     /// The one the task has in this workspace of its project, also when it
     /// worked in another one since; else the last one that was closed.
     pub async fn worktree_of_task(
@@ -420,6 +491,7 @@ impl Store {
                     not_agreed: before,
                     closed: false,
                     rescued: Vec::new(),
+                    own: WorktreeCommands::default(),
                 };
                 let stamp = fmt_time(now());
                 sqlx::query(

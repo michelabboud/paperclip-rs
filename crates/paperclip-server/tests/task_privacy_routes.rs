@@ -6918,6 +6918,68 @@ async fn services_run_in_the_working_copy_of_a_task() {
     let wanted: Vec<Uuid> = wanted.iter().map(|site| site.id()).collect();
     assert_eq!(wanted, [known.id]);
 
+    // What is said for this one alone wins, for who may name commands.
+    w.plain_member().await;
+    w.exec(
+        "INSERT INTO principal_permission_grants (id, company_id, principal_type, principal_id, \
+         permission_key, created_at, updated_at) SELECT 'p', ?1, 'user', id, 'tasks:assign', \
+         ?2, ?2 FROM \"user\" WHERE email = 'plain@example.test'",
+        &[&w.company.to_string(), STAMP],
+    )
+    .await;
+    let bye = repository.join("bye");
+    let idle = json!({ "name": "idle", "kind": "service", "command": "exec sleep 120" });
+    let own = json!({
+        "teardownCommand": format!("echo own > '{}'", bye.display()),
+        "workspaceRuntime": { "commands": [idle] },
+    });
+    let set = async |key: &str, body: Value| w.send("PATCH", &base, key, Some(body)).await;
+    let invalid = StatusCode::UNPROCESSABLE_ENTITY;
+    for (key, body, expected) in [
+        (PLAIN, json!({ "config": own }), forbidden),
+        (PLAIN, json!({ "name": "Mine", "config": {} }), ok),
+        (
+            STRANGER,
+            json!({ "config": { "environmentId": "x" } }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            json!({ "config": { "workspaceRuntime": "x" } }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            json!({ "config": own, "status": "archived" }),
+            invalid,
+        ),
+    ] {
+        let (status, told) = set(key, body.clone()).await;
+        assert_eq!(status, expected, "{key} {body} {told}");
+    }
+    let (status, told) = set(STRANGER, json!({ "config": own })).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(told["config"]["teardownCommand"], own["teardownCommand"]);
+    assert_eq!(told["config"]["serviceStates"], json!({ "0": "running" }));
+    assert!(told["metadata"]["ownConfig"].is_null(), "{told}");
+    let web = json!({ "workspaceCommandId": "service:web" });
+    assert_eq!(act("start", STRANGER, web).await.0, StatusCode::NOT_FOUND);
+    // A run does not write over it.
+    let of_project = WorktreeCommands::default();
+    let known = w.store.worktree_of_task(&owner).await.unwrap().unwrap();
+    assert_eq!(
+        known.own.or(&of_project).teardown,
+        own["teardownCommand"].as_str().map(str::to_owned)
+    );
+    let back = json!({ "config": { "workspaceRuntime": null } });
+    let (status, told) = set(STRANGER, back).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(
+        told["runtimeServices"].as_array().unwrap().len(),
+        2,
+        "{told}"
+    );
+
     // An agent only for its own work, and not while that of another one goes
     // on there.
     let one = || json!({ "workspaceCommandId": "service:idle" });
@@ -6974,6 +7036,7 @@ async fn services_run_in_the_working_copy_of_a_task() {
     let (status, told) = w.send("PATCH", &base, STRANGER, archive).await;
     assert_eq!(status, ok, "{told}");
     assert!(!folder.exists());
+    assert_eq!(std::fs::read_to_string(&bye).unwrap(), "own\n");
     assert!(w.store.live_workspace_services().await.unwrap().is_empty());
     let left = "SELECT COUNT(*) FROM execution_workspace_runtime_leases";
     let left: i64 = sqlx::query_scalar(left)
