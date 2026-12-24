@@ -4174,6 +4174,10 @@ async fn making_and_changing_agents_takes_the_right_to() {
                 StatusCode::FORBIDDEN,
                 "{key} {method} {path} {told}"
             );
+            if key == PLAIN {
+                // For this reason, and not for what is wrong with the body.
+                assert_eq!(told["error"], "Permission denied", "{path}");
+            }
         }
     }
     let (status, told) = w.send("POST", &agents, STRANGER, Some(new)).await;

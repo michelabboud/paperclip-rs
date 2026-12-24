@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Making an agent, importing one, installing a team, and pausing, resuming,
+  approving, ending or handing out keys for one need the right to make
+  agents; changing its settings needs the right to configure them.
+- People who were given a company by an administrator were saved without a
+  role. They become ordinary members, who may invite people, assign tasks
+  and manage tools.
+- An agent's settings are shown with their secrets masked.
+- Routines: history and restoring, editing triggers and all fields, firing
+  rules with time zones and activity checks, and environment variables.
+
 ## 0.1.54 — 2026-12-17
 
 - Cleared the clippy warnings that came in with the parity

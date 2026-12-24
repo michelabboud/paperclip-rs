@@ -630,7 +630,7 @@ pub(crate) fn drop_top_level_adapter_keys(
         }
         if matches!(key.as_str(), "command" | "acpCommand" | "hermesCommand")
             && let Some(command) = val.as_str()
-            && is_absolute_command(command)
+            && is_absolute_command(command.trim())
         {
             warnings.push(format!(
                 "Agent {slug} {key} was omitted from export because it is system-dependent."
@@ -3166,8 +3166,8 @@ async fn prepare_import(
 
 /// `POST /api/companies/{cid}/imports/apply` (Phase 11 S4.1 PIN):
 /// agent-safe only, existing-company inline source, board-only
-/// writes (CEO-agent apply answers 403: no `agents:create` decide
-/// substrate — recorded divergence; secret minting is therefore
+/// writes by people with `agents:create` (CEO-agent apply answers
+/// 403 — recorded divergence; secret minting is therefore
 /// board-only by construction). `replace` answers 422 here per
 /// the Phase 11 PIN (the preview route keeps upstream's 403).
 /// The full preview validation re-runs at apply time; any error

@@ -4021,20 +4021,19 @@ async fn create_interaction(
             ..
         } = &actor
         {
+            let status = row_text(&row, "status")?;
+            let started = !matches!(status.as_str(), "queued" | "scheduled_retry");
             let theirs = match row_opt_text(&row, "responsible_user_id")? {
                 Some(person) => {
                     let id = Uuid::parse_str(&person);
                     person == *responsible_user_id
                         || (id.is_ok() && id == Uuid::parse_str(responsible_user_id))
                 }
-                None => !matches!(
-                    row_text(&row, "status")?.as_str(),
-                    "queued" | "scheduled_retry"
-                ),
+                None => true,
             };
-            if !theirs {
+            if !started || !theirs {
                 return Err(validation(
-                    "sourceRunId worked for somebody else than this key does",
+                    "sourceRunId has not started, or worked for somebody else than this key does",
                 ));
             }
         }
@@ -7047,6 +7046,7 @@ mod tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (None, "queued", StatusCode::UNPROCESSABLE_ENTITY),
+            (Some("user-1"), "queued", StatusCode::UNPROCESSABLE_ENTITY),
             (None, "running", StatusCode::CREATED),
         ] {
             let sql = "UPDATE heartbeat_runs SET responsible_user_id = ?, status = ? WHERE id = ?";
