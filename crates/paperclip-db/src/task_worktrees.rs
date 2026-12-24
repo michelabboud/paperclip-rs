@@ -108,7 +108,7 @@ const REOPENING: &str = "reopening";
 /// What people said for this one alone.
 pub(super) const OWN: &str = "ownConfig";
 /// The command that puts its branch right. Without that it means nothing.
-const CORRECTING: &str = "correctingBranch";
+pub(super) const CORRECTING: &str = "correctingBranch";
 /// Why a run does not get a worktree yet.
 pub const BEING_CORRECTED: &str = "The branch of this worktree is being put right";
 /// The branches that closing it made before it was opened again.
@@ -545,14 +545,9 @@ impl Store {
         for row in &known {
             let metadata = opt_json(row, "metadata_json")?;
             let source = opt_text(row, "source_issue_id")?;
-            let holds = |id: &String| {
-                let tasks = metadata.as_ref().map(|all| &all[WORKSPACE_TASKS]);
-                let tasks = tasks.and_then(Value::as_object);
-                let others = tasks.is_some_and(|tasks| tasks.keys().any(|held| held != id));
-                source.as_ref() == Some(id) && !others
-            };
+            // Others can work in it as well, and it stays the task's.
             let same = text(row, "company_id")? == owner.company_id.to_string();
-            if !same || !holds(&task) {
+            if !same || source.as_ref() != Some(&task) {
                 return Err(taken());
             }
             if opt_text(row, "closed_at")?.is_some() {

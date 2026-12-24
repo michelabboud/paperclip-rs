@@ -12,13 +12,16 @@ use paperclip_db::task_workspace::TaskWorkspace;
 use paperclip_db::task_worktrees::{
     BEING_CORRECTED, MadeWorktree, NewWorktree, TaskWorktree, WorktreeCommands, WorktreeOwner,
 };
+use paperclip_db::workspace_services::ServiceSite;
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, Issue};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::services::run_folder::RunFolderError;
+use crate::services::workspace_choice::GONE;
 use crate::services::workspace_policy::{COMMANDS, filled};
+use crate::services::workspace_services::check_usable;
 use crate::services::worktree_commands::stop_in_lost_folder;
 
 /// How often to look whether the branch of a worktree is put right.
@@ -528,6 +531,85 @@ async fn one_worktree_of(
         commands,
         first,
     })
+}
+
+/// The worktree another task was given, for one that shares it, and the
+/// workspace it was made from. It is not made again here: that is for the
+/// task whose work it is.
+pub async fn worktree_of_other(
+    store: &Store,
+    company_id: Uuid,
+    id: Uuid,
+) -> Result<(TaskFolder, TaskTree), RunFolderError> {
+    let refused = |why: &str| RunFolderError::Refused(why.to_owned());
+    let site = ServiceSite::Task {
+        company_id,
+        workspace_id: id,
+    };
+    let found = store.service_workspace(site).await?;
+    let found = found.ok_or_else(|| refused(GONE))?;
+    let text = |key: &str| filled(&found[key]).map(str::to_owned);
+    let uuid = |key: &str| text(key).and_then(|id| Uuid::parse_str(&id).ok());
+    let commands = WorktreeCommands {
+        provision: text("provisionCommand"),
+        ..WorktreeCommands::default()
+    };
+    // Without a command it does not matter who agreed to its branch.
+    let lost = found["taskGone"] == true || found["making"] == true;
+    if lost || commands.provision.is_some() {
+        check_usable(&found).map_err(refused)?;
+    }
+    let (Some(cwd), Some(folder), Some(project_id), Some(workspace_id)) = (
+        text("projectFolder"),
+        text("cwd"),
+        uuid("projectId"),
+        uuid("projectWorkspaceId"),
+    ) else {
+        return Err(refused(GONE));
+    };
+    let there = tokio::fs::metadata(&folder).await;
+    if !there.is_ok_and(|there| there.is_dir()) {
+        return Err(refused(
+            "The folder of the workspace this task shares is gone. The next run of the task it \
+             was made for makes it again. Try again after that.",
+        ));
+    }
+    let of_project = TaskFolder {
+        workspace_id,
+        project_id,
+        cwd: Some(cwd.clone()),
+        repo_url: text("repoUrl"),
+        repo_ref: text("repoRef"),
+        refs_confirmed: false,
+        policy_confirmed: false,
+        named: true,
+    };
+    let cwd = std::path::absolute(cwd)?;
+    let real = tokio::fs::canonicalize(&cwd).await?;
+    let plan = WorktreePlan {
+        folder: cwd.clone(),
+        branch: text("defaultRef").unwrap_or_default(),
+        base: of_project.repo_ref.clone(),
+        parent: None,
+        place: Some(PathBuf::from(&folder)),
+        same_work: true,
+    };
+    let folders = Folders::new([&*cwd, &real, Path::new(&folder)]);
+    let made = make_worktree(&plan).await;
+    let mut made = made.map_err(|err| folders.refuse(&err))?;
+    for warning in &mut made.warnings {
+        *warning = folders.hide(warning);
+    }
+    let first = !store.is_worktree_prepared(id).await?;
+    Ok((
+        of_project,
+        TaskTree {
+            id,
+            made,
+            commands,
+            first,
+        },
+    ))
 }
 
 #[cfg(test)]

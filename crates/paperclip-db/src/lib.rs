@@ -585,6 +585,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0126_task_workspace_selection",
         include_str!("../migrations/0126_task_workspace_selection.sql"),
     ),
+    (
+        "0127_shared_worktrees",
+        include_str!("../migrations/0127_shared_worktrees.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

@@ -4,6 +4,7 @@ use serde_json::Value;
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
+use super::workspace_choice::Selection;
 use super::{Store, StoreError, StoreResult, fmt_time, now, opt_json, opt_text};
 
 /// What is saved with a task.
@@ -322,10 +323,13 @@ impl Store {
         if found != *saved || found_waits != waits(saved) {
             return Err(changed_meanwhile());
         }
+        // Without the choice it works in its own project, and not in the
+        // working copy of another task.
+        let chosen = saved.chosen().ok().flatten();
+        let unties = saved.elsewhere || matches!(chosen, Some(Selection::Existing { .. }));
         let mut change = change.clone();
         if !change.changed(saved).is_empty() {
             if saved.elsewhere && change.project_workspace_id.is_none() {
-                // Without the choice the task works in its own project.
                 change.project_workspace_id = Some(None);
             }
             sqlx::query(
@@ -334,7 +338,7 @@ impl Store {
                  execution_workspace_id = CASE WHEN ? = 1 THEN NULL \
                    ELSE execution_workspace_id END WHERE id = ?",
             )
-            .bind(i64::from(saved.elsewhere))
+            .bind(i64::from(unties))
             .bind(issue_id.to_string())
             .execute(&mut *tx)
             .await?;

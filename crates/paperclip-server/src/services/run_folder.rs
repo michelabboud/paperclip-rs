@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use paperclip_adapters::WORKSPACE_ENV;
 use paperclip_db::project_workspaces::TaskFolder;
-use paperclip_db::workspace_choice::{Selection, SourceMode};
+use paperclip_db::workspace_choice::{Entered, Selection, SourceMode};
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
 use serde_json::{Value, json};
@@ -16,9 +16,11 @@ use uuid::Uuid;
 
 use crate::routes_project_workspaces::shown_address;
 use crate::services::run_services::{ServicesOfRun, ready_comment, services_of_run};
-use crate::services::task_worktree::{FolderKind, folder_kind, worktree_of};
-use crate::services::workspace_choice::{NOT_APART, choice_for_run};
-use crate::services::worktree_commands::{Prepare, prepare};
+use crate::services::task_worktree::{
+    FolderKind, TaskTree, folder_kind, worktree_of, worktree_of_other,
+};
+use crate::services::workspace_choice::{GONE, NOT_APART, choice_for_run};
+use crate::services::worktree_commands::{LOOK_AGAIN, Prepare, prepare};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFolder {
@@ -129,6 +131,10 @@ pub enum RunFolderError {
     Store(#[from] StoreError),
 }
 
+fn refused(why: &str) -> RunFolderError {
+    RunFolderError::Refused(why.to_owned())
+}
+
 /// The folder set for an agent, if there is one.
 fn configured(config: &Value) -> Option<PathBuf> {
     let cwd = config["cwd"].as_str().map(str::trim);
@@ -173,6 +179,99 @@ async fn kind_for(
         .map_err(RunFolderError::Refused)
 }
 
+/// Have the run be the one that works in this worktree. Whether it waited for
+/// another one.
+async fn enter(
+    store: &Store,
+    run: &HeartbeatRun,
+    id: Uuid,
+    until: Instant,
+    cancelled: &CancellationToken,
+) -> Result<bool, RunFolderError> {
+    let mut waited = false;
+    loop {
+        match store.enter_worktree(run.company_id, id, run.id).await? {
+            Entered::Yes => return Ok(waited),
+            Entered::Closed => return Err(refused(GONE)),
+            Entered::NotYet if Instant::now() >= until => {
+                return Err(refused(
+                    "Another task still works in the workspace of this one. Try again.",
+                ));
+            }
+            Entered::NotYet => waited = true,
+        }
+        tokio::select! {
+            () = cancelled.cancelled() => return Err(RunFolderError::Cancelled),
+            () = tokio::time::sleep(LOOK_AGAIN) => {}
+        }
+    }
+}
+
+/// A run in a worktree that is there.
+struct InTree<'a> {
+    run: &'a HeartbeatRun,
+    agent: &'a Agent,
+    issue: &'a Issue,
+    of_project: &'a TaskFolder,
+    /// See [`ServicesOfRun::runtime`].
+    runtime: Option<Option<&'a Value>>,
+    home: Option<&'a Path>,
+    until: Instant,
+}
+
+impl InTree<'_> {
+    /// Prepare it and start its services. `folder` is that of the project.
+    async fn settle(
+        &self,
+        store: &Store,
+        tree: TaskTree,
+        mut folder: RunFolder,
+        cancelled: &CancellationToken,
+    ) -> Result<RunFolder, RunFolderError> {
+        let Self {
+            run, agent, issue, ..
+        } = *self;
+        if let Some(command) = &tree.commands.provision {
+            let place = Prepare {
+                run,
+                agent,
+                issue,
+                of_project: self.of_project,
+                tree: &tree,
+                until: self.until,
+            };
+            prepare(store, &place, command, &folder.cwd, cancelled).await?;
+        }
+        let place = ServicesOfRun {
+            run,
+            agent,
+            issue,
+            workspace_id: tree.id,
+            runtime: self.runtime,
+            home: self.home,
+            until: self.until,
+        };
+        let services = services_of_run(store, &place, cancelled).await?;
+        let made = tree.made;
+        folder.cwd = made.folder;
+        folder.repo_ref = Some(made.base);
+        folder.warnings = made.warnings;
+        if let Some(said) = ready_comment(&made.branch, &services) {
+            let (task, by, run) = (issue.id, Some(agent.id), Some(run.id));
+            let company = issue.company_id;
+            let told = store.create_comment(company, task, by, None, run, &said, None, None);
+            if let Err(err) = told.await {
+                tracing::error!(?err, "a task is not told of its services");
+                let why = "The task could not be told of its services.";
+                folder.warnings.push(why.to_owned());
+            }
+        }
+        folder.branch = Some(made.branch);
+        folder.services = services;
+        Ok(folder)
+    }
+}
+
 /// What somebody chose for the task, or else the folder of its project first,
 /// then the one of the agent, then one of its own below `home`.
 pub async fn folder_of_run(
@@ -190,6 +289,29 @@ pub async fn folder_of_run(
         Some(issue) => choice_for_run(store, agent, run, issue).await?,
         None => None,
     };
+    if let (Some(issue), Some(Selection::Existing { workspace_id: id })) = (issue, &choice) {
+        enter(store, run, *id, until, cancelled).await?;
+        let (of_project, tree) = worktree_of_other(store, run.company_id, *id).await?;
+        let place = InTree {
+            run,
+            agent,
+            issue,
+            of_project: &of_project,
+            runtime: None,
+            home,
+            until,
+        };
+        let folder = RunFolder {
+            cwd: std::path::absolute(of_project.cwd.as_deref().unwrap_or_default())?,
+            workspace_id: Some(of_project.workspace_id),
+            source: "project_primary",
+            repo_url: of_project.repo_url.clone(),
+            ..RunFolder::default()
+        };
+        let mut folder = place.settle(store, tree, folder, cancelled).await?;
+        folder.moved = set.as_ref() != Some(&folder.cwd);
+        return Ok(folder);
+    }
     let own = matches!(choice, Some(Selection::TaskDirectory {}));
     if let Some(issue) = issue.filter(|_| !own) {
         let mut folders = store.folders_of_task(run.company_id, issue.id).await?;
@@ -231,53 +353,30 @@ pub async fn folder_of_run(
                     ..RunFolder::default()
                 };
                 if let FolderKind::Worktree(wanted) = &kind {
-                    let cwd = &folder.cwd;
-                    let made = worktree_of(store, agent, issue, of_project, cwd, wanted);
-                    // What is left half made is known, and made again later.
-                    let made = tokio::select! {
-                        made = tokio::time::timeout(PREPARATION_TIMEOUT, made) => made,
-                        () = cancelled.cancelled() => return Err(RunFolderError::Cancelled),
-                    };
-                    let tree = made.map_err(|_| RunFolderError::Refused(TOO_LONG.to_owned()))??;
-                    if let Some(command) = &tree.commands.provision {
-                        let place = Prepare {
-                            run,
-                            agent,
-                            issue,
-                            of_project,
-                            tree: &tree,
-                            until,
+                    let cwd = folder.cwd.clone();
+                    let tree = loop {
+                        let made = worktree_of(store, agent, issue, of_project, &cwd, wanted);
+                        // What is left half made is known, and made again later.
+                        let made = tokio::select! {
+                            made = tokio::time::timeout(PREPARATION_TIMEOUT, made) => made,
+                            () = cancelled.cancelled() => return Err(RunFolderError::Cancelled),
                         };
-                        prepare(store, &place, command, cwd, cancelled).await?;
-                    }
-                    let place = ServicesOfRun {
+                        let tree = made.map_err(|_| refused(TOO_LONG))??;
+                        // Another task can have changed it meanwhile.
+                        if !enter(store, run, tree.id, until, cancelled).await? {
+                            break tree;
+                        }
+                    };
+                    let place = InTree {
                         run,
                         agent,
                         issue,
-                        workspace_id: tree.id,
-                        runtime: wanted.runtime.as_ref(),
+                        of_project,
+                        runtime: Some(wanted.runtime.as_ref()),
                         home,
                         until,
                     };
-                    let services = services_of_run(store, &place, cancelled).await?;
-                    let made = tree.made;
-                    folder.cwd = made.folder;
-                    folder.repo_ref = Some(made.base);
-                    folder.branch = Some(made.branch);
-                    folder.warnings = made.warnings;
-                    let branch = folder.branch.as_deref().unwrap_or_default();
-                    if let Some(said) = ready_comment(branch, &services) {
-                        let (task, by, run) = (issue.id, Some(agent.id), Some(run.id));
-                        let company = issue.company_id;
-                        let told =
-                            store.create_comment(company, task, by, None, run, &said, None, None);
-                        if let Err(err) = told.await {
-                            tracing::error!(?err, "a task is not told of its services");
-                            let why = "The task could not be told of its services.";
-                            folder.warnings.push(why.to_owned());
-                        }
-                    }
-                    folder.services = services;
+                    folder = place.settle(store, tree, folder, cancelled).await?;
                 }
                 folder.moved = set.as_ref() != Some(&folder.cwd);
                 return Ok(folder);

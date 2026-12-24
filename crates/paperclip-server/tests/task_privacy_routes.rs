@@ -7727,7 +7727,8 @@ async fn a_task_is_worked_on_where_somebody_chose() {
         (VIEWER, &there, forbidden),
         // An agent without a run of this task.
         (AGENT, &there, forbidden),
-        (STRANGER, &existing, wrong),
+        // It is no working copy of a task.
+        (STRANGER, &existing, missing),
         // The installation does not make any yet.
         (STRANGER, &apart, wrong),
         // One that is hidden is like one that is not there.
@@ -7913,7 +7914,10 @@ async fn a_task_is_worked_on_where_somebody_chose() {
             .store
             .set_project_execution_policy(w.company, other, &policy);
         set.await.unwrap();
-        assert_eq!(work().await.is_ok_and(|at| at == elsewhere), works);
+        let done = work().await;
+        let why = done.as_ref().err().map_or("", String::as_str);
+        assert_eq!(why.contains("may not work in it"), !works, "{done:?}");
+        assert_eq!(done.is_ok_and(|at| at == elsewhere), works);
     }
     // One that is gone is not replaced by another one.
     w.run("DELETE FROM project_workspaces WHERE id = ?", source)
@@ -7940,6 +7944,200 @@ async fn a_task_is_worked_on_where_somebody_chose() {
     let (_, told) = w.send("GET", &issue, STRANGER, None).await;
     assert_eq!(told["workspaceSelection"], Value::Null, "{told}");
     for folder in [own, elsewhere, secret, home] {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+/// Several tasks work in the working copy of one of them.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_task_joins_the_working_copy_of_another() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    use paperclip_db::workspace_choice::Entered;
+    use paperclip_domain::HeartbeatRunStatus;
+    use paperclip_server::services::heartbeat;
+    use tokio_util::sync::CancellationToken;
+
+    let w = World::new().await;
+    w.plain_member().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let [repository, home] = std::array::from_fn(|_| work_folder().canonicalize().unwrap());
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "one"],
+    ] {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.test"])
+            .args(args)
+            .current_dir(&repository)
+            .status();
+        assert!(done.unwrap().success());
+    }
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let new = WorkspaceChange {
+        cwd: Some(Some(repository.to_string_lossy().into_owned())),
+        ..WorkspaceChange::default()
+    };
+    w.store.create_project_workspace(place, &new).await.unwrap();
+    let settings = "/api/instance/settings/experimental";
+    let on = json!({ "enableIsolatedWorkspaces": true });
+    let (status, told) = w.send("PATCH", settings, ADMIN, Some(on)).await;
+    let (ok, wrong) = (StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY);
+    let (forbidden, missing) = (StatusCode::FORBIDDEN, StatusCode::NOT_FOUND);
+    assert_eq!(status, ok, "{told}");
+    let told_in = home.join("prepared");
+    let command = format!("echo $PAPERCLIP_ISSUE_TITLE >> '{}'", told_in.display());
+    let policy = async |command: Option<&str>| {
+        let policy = json!({ "enabled": true, "defaultMode": "isolated_workspace",
+            "workspaceStrategy": { "type": "git_worktree", "provisionCommand": command } });
+        let set = w
+            .store
+            .set_project_execution_policy(w.company, site, &policy);
+        set.await.unwrap();
+    };
+    policy(Some(&command)).await;
+
+    let marker = home.join("found");
+    let config = json!({
+        "command": "sh", "args": ["-c", "pwd -P > \"$0\"", marker.to_string_lossy()],
+    });
+    let agent = w.agent.to_string();
+    let set = "UPDATE agents SET adapter_config = ? WHERE id = ?";
+    w.exec(set, &[&config.to_string(), &agent]).await;
+    let registry = paperclip_adapters::Registry::new();
+    let assigned = "UPDATE issues SET assignee_agent_id = ? WHERE id = ?";
+    let work = async |task: Uuid| -> Result<String, String> {
+        let _ = std::fs::remove_file(&marker);
+        w.exec(assigned, &[&agent, &task.to_string()]).await;
+        let payload = json!({ "issueId": task });
+        let woken = w.store.enqueue_wakeup(
+            w.company,
+            w.agent,
+            Some(task),
+            "on_demand",
+            None,
+            &payload,
+            None,
+            None,
+            None,
+        );
+        woken.await.unwrap();
+        let never = CancellationToken::new();
+        let done = heartbeat::run_once_with_shutdown(
+            &w.store,
+            &registry,
+            w.agent,
+            None,
+            None,
+            Some(&*home),
+            &never,
+        );
+        let run = done.await.unwrap().unwrap().run;
+        if run.status == HeartbeatRunStatus::Failed {
+            assert!(!marker.exists());
+            return Err(run.error.unwrap_or_default());
+        }
+        let found = std::fs::read_to_string(&marker).unwrap();
+        Ok(found.trim_end().to_owned())
+    };
+    let tied = async |task: Uuid| w.store.task_workspace(task).await.unwrap().bound;
+    let host = w.task("Host", Some(site)).await;
+    let tree = work(host).await.unwrap();
+    let shared = tied(host).await.unwrap();
+    let choose = async |task: Uuid, key: &str, selection: Value| {
+        let revision = w.store.task_workspace(task).await.unwrap().revision;
+        let body = json!({ "selection": selection, "expectedBindingRevision": revision,
+            "requestKey": Uuid::now_v7() });
+        let path = format!("/api/issues/{task}/workspace");
+        w.send("PUT", &path, key, Some(body)).await
+    };
+    let join = || json!({ "kind": "existing", "workspaceId": shared });
+
+    // Who sees it all, and may name commands where some run.
+    let guest = w.task("Guest", Some(site)).await;
+    let (status, told) = choose(guest, PLAIN, join()).await;
+    assert_eq!(status, forbidden, "{told}");
+    let private =
+        "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?";
+    let open = "UPDATE issues SET visibility = 'open', privacy_root_issue_id = NULL WHERE id = ?";
+    w.run(private, host).await;
+    let (status, told) = choose(guest, STRANGER, join()).await;
+    assert_eq!(status, missing, "{told}");
+    w.run(open, host).await;
+    // Not one that would hide it from the others.
+    let secret = w.task("Secret", Some(site)).await;
+    w.run(private, secret).await;
+    let (status, told) = choose(secret, OWNER, join()).await;
+    assert_eq!(status, wrong, "{told}");
+
+    let (status, told) = choose(guest, STRANGER, join()).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(work(guest).await.unwrap(), tree);
+    assert_eq!(tied(guest).await, Some(shared));
+    // It is prepared for each, and stays that of the task it was made for.
+    assert_eq!(work(host).await.unwrap(), tree);
+    assert_eq!(tied(host).await, Some(shared));
+    assert_eq!(work(guest).await.unwrap(), tree);
+    let prepared = std::fs::read_to_string(&told_in).unwrap();
+    assert_eq!(prepared, "Host\nGuest\nHost\nGuest\n");
+    // By agents whose work is trusted.
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    let trust = "UPDATE agents SET permissions = ? WHERE id = ?";
+    w.exec(trust, &[&low.to_string(), &agent]).await;
+    let said = work(guest).await.unwrap_err();
+    assert!(said.contains("may not work in it"), "{said}");
+    w.exec(trust, &["{}", &agent]).await;
+
+    // One run at a time.
+    let [first, second] = [w.run_on(host).await, w.run_on(guest).await];
+    let begun = "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?";
+    let over = "UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?";
+    w.run(begun, first).await;
+    w.run(begun, second).await;
+    for (run, expected) in [
+        (first, Entered::Yes),
+        (second, Entered::NotYet),
+        (first, Entered::Yes),
+    ] {
+        let found = w.store.enter_worktree(w.company, shared, run).await;
+        assert_eq!(found.unwrap(), expected);
+    }
+    w.run(over, first).await;
+    let found = w.store.enter_worktree(w.company, shared, second).await;
+    assert_eq!(found.unwrap(), Entered::Yes);
+    w.run(over, second).await;
+
+    // It stays open until all of them are over.
+    let finished = "UPDATE issues SET status = 'done' WHERE id = ?";
+    w.run(finished, host).await;
+    let path = format!("/api/execution-workspaces/{shared}");
+    let archive = json!({ "status": "archived" });
+    let (status, told) = w
+        .send("PATCH", &path, STRANGER, Some(archive.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{told}");
+    // Other settings take the task out of it again.
+    let mode = json!({ "executionWorkspaceSettings": { "mode": "shared_workspace" } });
+    let issue = format!("/api/issues/{guest}");
+    let (status, told) = w.send("PATCH", &issue, STRANGER, Some(mode)).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(tied(guest).await, None);
+    assert_eq!(work(guest).await.unwrap(), repository.to_string_lossy());
+    // One that was closed is not opened again by another task.
+    let (status, told) = choose(guest, STRANGER, join()).await;
+    assert_eq!(status, ok, "{told}");
+    let (status, told) = w.send("PATCH", &path, STRANGER, Some(archive)).await;
+    assert_eq!(status, ok, "{told}");
+    let said = work(guest).await.unwrap_err();
+    assert!(said.contains("not there any more"), "{said}");
+    let (status, _) = choose(guest, STRANGER, join()).await;
+    assert_eq!(status, missing);
+    for folder in [repository, home] {
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

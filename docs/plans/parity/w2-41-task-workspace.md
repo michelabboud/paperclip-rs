@@ -80,6 +80,21 @@ repositories, which are put below that folder before a run begins.
   workspace, and the branch and the addresses of services in the comments of
   the task. That comes with T-4.
 
+- T-15 A task joins the working copy of another one when whoever chooses it
+  sees the workspace, which takes seeing every task that works there. The
+  right to name commands is needed when any are set up for it, as in T-10.
+- T-16 A task that is hidden from people who see the workspace now does not
+  join it: they could not see or close it any more. TS allows that. A task
+  that is hidden later, or deleted, still hides it, as in TS.
+- T-17 The working copy stays that of the task it was made for. Only a run of
+  that task makes it again, opens it again after it was closed, or changes
+  what is set up for it. Its services count for the runs of all.
+- T-18 A run waits while one of another task works there, for as long as a run
+  may take to begin, and says so when that is not enough. TS lets several
+  work in it at once.
+- T-19 An agent that is CEO starts services and jobs without a task there, so
+  no project is asked for trust, only the agent and its run.
+
 ## Evidence
 
 Tests for every route with each refusal, and an attack test per line of the

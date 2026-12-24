@@ -35,7 +35,9 @@
   which are told of them, and stop by their stop policy.
 - Somebody can choose where a task is worked on: in a folder of its own, or
   in a workspace of any project they may read, in its folder or in a working
-  copy for the task. The next run takes the choice over.
+  copy for the task, or in the working copy of another task. The next run
+  takes the choice over. Where several tasks share a working copy, one run
+  works in it at a time.
 - A run works in the folder of its task's project, and fails when that is
   missing. Without one it works in the folder set for the agent, or in one
   of its own below the server's home, no longer where the server started.

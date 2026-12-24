@@ -266,6 +266,7 @@ impl Store {
             "making": shown("opened_at")?.is_none() || metadata[MAKING] == true,
             "agreed": is_agreed(&metadata, row.try_get("refs_unconfirmed")?),
             "runtimeProvisionCommand": before,
+            "provisionCommand": filled(&config["provisionCommand"]),
             // Set up for the runs of its task, or for it alone.
             "forRuns": own.is_some(),
             "runtimeConfig": {

@@ -31,7 +31,7 @@ const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The same before its services start.
 const BEFORE_SERVICES_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How often to look whether another command in the same worktree is done.
-const LOOK_AGAIN: Duration = Duration::from_secs(1);
+pub(super) const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// Whose worktree is prepared, and for what.
 pub struct Prepare<'a> {

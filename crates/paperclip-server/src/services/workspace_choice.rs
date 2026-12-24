@@ -23,12 +23,13 @@ use crate::services::trust_preset::{
 use crate::services::workspace_policy::{check_place, has_commands};
 
 /// Not which of them it is, nor what it was.
-const GONE: &str = "The workspace chosen for this task is not there any more, or this agent may \
+pub(super) const GONE: &str = "The workspace chosen for this task is not there any more, or this agent may \
      not work in it. Choose another one for the task.";
 pub(super) const NOT_APART: &str = "This task is to be worked on in a working copy of its own, \
      and this installation or the project of that workspace does not make any. Choose another \
      workspace for the task.";
-const NOT_YET: &str = "Working in the workspace of another task is not supported yet";
+const HIDES: &str = "This task is hidden from people who work in that workspace, and they would \
+     not see it any more. Choose another one.";
 
 /// Whether somebody may have the task worked on there.
 pub async fn check_choice(
@@ -43,7 +44,36 @@ pub async fn check_choice(
     let mut steers = saved.settings.as_ref().is_some_and(has_commands);
     match selection {
         Selection::TaskDirectory {} => {}
-        Selection::Existing { .. } => return Err(ApiError::validation(NOT_YET)),
+        Selection::Existing { workspace_id } => {
+            let missing = || ApiError::not_found("Workspace is unavailable or inaccessible");
+            let scope = require_read_scope(actor)?;
+            let id = *workspace_id;
+            if !store
+                .execution_workspace_readable(company_id, &scope, id)
+                .await?
+            {
+                return Err(missing());
+            }
+            let found = store.shared_worktree(company_id, id, issue.id).await?;
+            let found = found.ok_or_else(missing)?;
+            if found.hides {
+                return Err(ApiError::validation(HIDES));
+            }
+            if found.source != issue.id {
+                let policy = match found.project_id {
+                    Some(project) => store.get_project_execution_policy(project).await?,
+                    None => None,
+                };
+                let source = match found.project_workspace_id {
+                    Some(source) => store.workspace_source(company_id, source).await?,
+                    None => None,
+                };
+                steers = steers
+                    || found.has_commands
+                    || source.is_some_and(|source| source.has_commands)
+                    || policy.as_ref().is_some_and(has_commands);
+            }
+        }
         Selection::ConfiguredSource {
             project_workspace_id,
             mode,
@@ -91,6 +121,15 @@ pub async fn check_choice(
     Ok(())
 }
 
+/// What the run may read: what its agent and the person behind it both may.
+fn scope_of(agent: &Agent, run: &HeartbeatRun) -> ReadScope {
+    let person = run.responsible_user_id.as_deref();
+    ReadScope::Agent {
+        agent_id: agent.id,
+        on_behalf_of: person.and_then(agent_person),
+    }
+}
+
 /// Whether this run may work in a workspace of this project. Of its own
 /// project when it may read it; of another one also only with trusted work.
 async fn may_use(
@@ -101,11 +140,7 @@ async fn may_use(
     project_id: Uuid,
 ) -> Result<bool, StoreError> {
     let company_id = run.company_id;
-    let person = run.responsible_user_id.as_deref();
-    let scope = ReadScope::Agent {
-        agent_id: agent.id,
-        on_behalf_of: person.and_then(agent_person),
-    };
+    let scope = scope_of(agent, run);
     if !store
         .project_readable(company_id, &scope, project_id)
         .await?
@@ -150,9 +185,8 @@ pub async fn choice_for_run(
     loop {
         let found = settled(store, agent, run, issue, &task).await;
         let now = store.task_workspace(issue.id).await?;
-        // Somebody chose something else while this was looked at.
-        let changed = now.selection != task.selection || now.pending != task.pending;
-        if found.is_ok() || !changed {
+        // Somebody can say something else while this is looked at.
+        if found.is_ok() || now == task {
             return found;
         }
         task = now;
@@ -174,7 +208,29 @@ async fn settled(
     };
     match &selection {
         Selection::TaskDirectory {} => {}
-        Selection::Existing { .. } => return Err(refused(NOT_YET)),
+        Selection::Existing { workspace_id } => {
+            let company_id = run.company_id;
+            let found = store.shared_worktree(company_id, *workspace_id, issue.id);
+            let found = found.await?.ok_or_else(|| refused(GONE))?;
+            if !waits && task.bound != Some(*workspace_id) {
+                return Err(refused(GONE));
+            }
+            let scope = scope_of(agent, run);
+            let readable = store.execution_workspace_readable(company_id, &scope, *workspace_id);
+            let mut may = readable.await?;
+            if may && found.source != issue.id {
+                may = agent_has_standard_trust(store, company_id, agent.id, Some(run.id)).await?;
+            }
+            if let Some(project) = found.project_id.filter(|_| may) {
+                may = may_use(store, agent, run, issue, project).await?;
+            }
+            if !may {
+                return Err(refused(GONE));
+            }
+            if waits && found.hides {
+                return Err(refused(HIDES));
+            }
+        }
         Selection::ConfiguredSource {
             project_workspace_id,
             ..

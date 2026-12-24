@@ -37,8 +37,9 @@ pub struct ServicesOfRun<'a> {
     pub agent: &'a Agent,
     pub issue: &'a Issue,
     pub workspace_id: Uuid,
-    /// What the project sets up for its runs.
-    pub runtime: Option<&'a Value>,
+    /// What the project sets up for its runs. `None` leaves what is set up
+    /// for the runs of the task it was made for.
+    pub runtime: Option<Option<&'a Value>>,
     /// Where the logs go.
     pub home: Option<&'a Path>,
     /// When the run would be taken for lost.
@@ -177,14 +178,16 @@ pub async fn services_of_run(
         company_id: run.company_id,
         workspace_id,
     };
-    let wanted = what.runtime.cloned().unwrap_or_default();
-    // What people said for this one alone stays.
-    let settle = |own: &mut Value, config: &mut Value, of_project: &Value| {
-        if own["workspaceRuntime"] != true && config["workspaceRuntime"] != wanted {
-            set_runtime(config, of_project, &wanted);
-        }
-    };
-    store.change_worktree_settings(workspace_id, settle).await?;
+    if let Some(wanted) = what.runtime {
+        let wanted = wanted.cloned().unwrap_or_default();
+        // What people said for this one alone stays.
+        let settle = |own: &mut Value, config: &mut Value, of_project: &Value| {
+            if own["workspaceRuntime"] != true && config["workspaceRuntime"] != wanted {
+                set_runtime(config, of_project, &wanted);
+            }
+        };
+        store.change_worktree_settings(workspace_id, settle).await?;
+    }
     let Some(workspace) = store.service_workspace(site).await? else {
         return Ok(Vec::new());
     };

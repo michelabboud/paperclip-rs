@@ -8,8 +8,11 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::resource_visibility::WORKSPACE_TASKS;
 use super::task_workspace::{TaskWorkspace, changed_meanwhile, read_on};
-use super::{Store, StoreError, StoreResult, fmt_time, now, opt_text};
+use super::task_worktrees::{CORRECTING, MAKING, OWN};
+use super::workspace_operations::still_runs_on;
+use super::{Store, StoreError, StoreResult, fmt_time, now, opt_json, opt_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +75,35 @@ pub struct WorkspaceSource {
     /// Commands, jobs or services are set up for it.
     pub has_commands: bool,
 }
+
+/// The working copy of a task, as another one needs to know it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedWorktree {
+    pub project_id: Option<Uuid>,
+    pub project_workspace_id: Option<Uuid>,
+    /// The task it was made for.
+    pub source: Uuid,
+    /// Commands or services are set up for it.
+    pub has_commands: bool,
+    /// People who see it now would not any more, as the task that joins is
+    /// hidden from them.
+    pub hides: bool,
+}
+
+/// Whether a run may begin in a worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entered {
+    /// It is the one that works there.
+    Yes,
+    /// Another run works there, or its branch is put right.
+    NotYet,
+    /// It is closed, or being closed.
+    Closed,
+}
+
+/// Not for the tasks of others while it is made, or closed.
+const SHARED: &str = "w.provider_type = 'git_worktree' AND w.status IN ('active', 'idle') \
+     AND w.closed_at IS NULL AND w.opened_at IS NOT NULL AND w.provider_ref IS NOT NULL";
 
 fn selection_in(intent: &Value) -> StoreResult<Selection> {
     let selection = intent["selection"].clone();
@@ -214,18 +246,6 @@ impl Store {
         let Some(waiting) = saved.waiting()? else {
             return Ok(());
         };
-        let (source, mode) = match waiting {
-            Selection::TaskDirectory {} => (None, SourceMode::Shared),
-            Selection::ConfiguredSource {
-                project_workspace_id,
-                mode,
-            } => (Some(project_workspace_id.to_string()), mode),
-            Selection::Existing { .. } => {
-                return Err(StoreError::Conflict(
-                    "Working in the workspace of another task is not supported yet".to_owned(),
-                ));
-            }
-        };
         let mut tx = self.begin_write().await?;
         if read_on(&mut tx, issue_id).await? != *saved {
             return Err(changed_meanwhile());
@@ -246,24 +266,167 @@ impl Store {
                     .to_owned(),
             ));
         }
+        let stamp = fmt_time(now());
+        let (source, mode, tied) = match waiting {
+            Selection::TaskDirectory {} => (None, SourceMode::Shared, None),
+            Selection::ConfiguredSource {
+                project_workspace_id,
+                mode,
+            } => (Some(project_workspace_id.to_string()), mode, None),
+            Selection::Existing { workspace_id } => {
+                // From here on it is not closed while the task is open.
+                let sql = format!(
+                    "SELECT w.project_workspace_id, w.metadata_json FROM execution_workspaces w \
+                     WHERE w.id = ? AND w.company_id = ? AND {SHARED}"
+                );
+                let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(workspace_id.to_string())
+                    .bind(company_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                let row = row.ok_or_else(|| {
+                    StoreError::Conflict(
+                        "The workspace chosen for this task was closed. Choose another one."
+                            .to_owned(),
+                    )
+                })?;
+                let metadata = opt_json(&row, "metadata_json")?.filter(Value::is_object);
+                let mut metadata = metadata.unwrap_or(json!({}));
+                if !metadata[WORKSPACE_TASKS].is_object() {
+                    metadata[WORKSPACE_TASKS] = json!({});
+                }
+                metadata[WORKSPACE_TASKS][issue_id.to_string()] = json!(true);
+                sqlx::query(
+                    "UPDATE execution_workspaces SET metadata_json = ?, updated_at = ? \
+                     WHERE id = ?",
+                )
+                .bind(metadata.to_string())
+                .bind(&stamp)
+                .bind(workspace_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+                let source = opt_text(&row, "project_workspace_id")?;
+                let tied = Some(workspace_id.to_string());
+                (source, SourceMode::ManagedIsolated, tied)
+            }
+        };
         let intent = saved.pending.as_ref().map(|all| all["intent"].to_string());
         // Whether its branch was agreed to stays: work may have begun there.
         sqlx::query(
             "UPDATE issues SET workspace_selection = ?, workspace_pending_selection = NULL, \
              workspace_binding_revision = workspace_binding_revision + 1, \
-             execution_workspace_id = NULL, project_workspace_id = ?, \
+             execution_workspace_id = ?, project_workspace_id = ?, \
              execution_workspace_preference = NULL, execution_workspace_settings = ?, \
              updated_at = ? WHERE id = ? AND company_id = ?",
         )
         .bind(intent)
+        .bind(tied)
         .bind(source)
         .bind(json!({ "mode": mode.setting() }).to_string())
-        .bind(fmt_time(now()))
+        .bind(stamp)
         .bind(issue_id.to_string())
         .bind(company_id.to_string())
         .execute(&mut *tx)
         .await?;
         Ok(tx.commit().await?)
+    }
+
+    /// One that can be shared with `issue_id`, while it is in use.
+    pub async fn shared_worktree(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        issue_id: Uuid,
+    ) -> StoreResult<Option<SharedWorktree>> {
+        let sql = format!(
+            "SELECT w.project_id, w.project_workspace_id, w.source_issue_id, w.metadata_json, \
+               (SELECT COUNT(*) FROM issues g LEFT JOIN projects p ON p.id = g.project_id \
+                WHERE g.id = ? AND ((g.visibility <> 'open' AND (h.visibility = 'open' \
+                    OR h.privacy_root_issue_id IS NOT g.privacy_root_issue_id)) \
+                  OR (p.visibility <> 'open' AND g.project_id IS NOT w.project_id \
+                    AND g.project_id IS NOT h.project_id))) AS hides \
+             FROM execution_workspaces w JOIN issues h \
+               ON h.id = w.source_issue_id AND h.company_id = w.company_id \
+             WHERE w.id = ? AND w.company_id = ? AND {SHARED}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(issue_id.to_string())
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(self.pool())
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let metadata = opt_json(&row, "metadata_json")?.unwrap_or_default();
+        if metadata[MAKING] == true {
+            return Ok(None);
+        }
+        let filled = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
+        let config = &metadata["config"];
+        let commands = [
+            "provisionCommand",
+            "runtimeProvisionCommand",
+            "teardownCommand",
+        ];
+        let services = config["workspaceRuntime"].as_object();
+        let uuid = |name: &'static str| -> StoreResult<Option<Uuid>> {
+            let id = opt_text(&row, name)?;
+            id.map(|id| super::parse_uuid(name, &id)).transpose()
+        };
+        let source = super::text(&row, "source_issue_id")?;
+        Ok(Some(SharedWorktree {
+            project_id: uuid("project_id")?,
+            project_workspace_id: uuid("project_workspace_id")?,
+            source: super::parse_uuid("source_issue_id", &source)?,
+            has_commands: commands.iter().any(|name| filled(&config[*name]))
+                || filled(&metadata[OWN]["cleanupCommand"])
+                || services.is_some_and(|services| !services.is_empty()),
+            hides: row.try_get::<i64, _>("hides")? != 0,
+        }))
+    }
+
+    /// Have this run be the one that works in a worktree, until it ends.
+    pub async fn enter_worktree(
+        &self,
+        company_id: Uuid,
+        id: Uuid,
+        run_id: Uuid,
+    ) -> StoreResult<Entered> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT w.metadata_json, (SELECT COUNT(*) FROM heartbeat_runs r \
+               WHERE r.id = w.working_run_id AND r.id <> ? AND r.status = 'running') AS others \
+             FROM execution_workspaces w WHERE w.id = ? AND w.company_id = ? \
+               AND w.closed_at IS NULL AND w.status <> 'archived'",
+        )
+        .bind(run_id.to_string())
+        .bind(id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(Entered::Closed);
+        };
+        if row.try_get::<i64, _>("others")? > 0 {
+            return Ok(Entered::NotYet);
+        }
+        let metadata = opt_json(&row, "metadata_json")?.unwrap_or_default();
+        if let Some(command) = metadata[CORRECTING].as_str()
+            && still_runs_on(&mut tx, command).await?
+        {
+            return Ok(Entered::NotYet);
+        }
+        sqlx::query(
+            "UPDATE execution_workspaces SET working_run_id = ?, last_used_at = ? WHERE id = ?",
+        )
+        .bind(run_id.to_string())
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Entered::Yes)
     }
 }
 
