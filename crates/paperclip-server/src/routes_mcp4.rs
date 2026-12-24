@@ -8537,11 +8537,17 @@ mod tests {
             .set_issue_execution_policy(company_a, seed.issue_a, &Value::Null)
             .await
             .expect("clear policy");
-        sqlx::query("DELETE FROM heartbeat_runs WHERE id = ?")
-            .bind(run_id.to_string())
-            .execute(store.pool())
-            .await
-            .expect("delete writer run");
+        // The feed names the run, too.
+        for sql in [
+            "UPDATE activity_log SET run_id = NULL WHERE run_id = ?",
+            "DELETE FROM heartbeat_runs WHERE id = ?",
+        ] {
+            sqlx::query(sql)
+                .bind(run_id.to_string())
+                .execute(store.pool())
+                .await
+                .expect("delete writer run");
+        }
         let (status, withheld) = send(
             router.clone(),
             agent_request(
