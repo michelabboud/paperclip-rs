@@ -5,8 +5,8 @@
 //! again, and nobody takes one that is not of their task.
 
 use serde_json::{Value, json};
-use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
+use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::resource_visibility::WORKSPACE_TASKS;
