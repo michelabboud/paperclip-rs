@@ -59,7 +59,9 @@
   somebody's own sign-ins reach. The same list is there for skills, where it
   never worked, and neither did the list of branches.
 - Somebody can let a project use their own GitHub sign-in, and take it back.
-  Fetching private repositories with it comes next.
+  A workspace that names a repository of GitHub and no folder is fetched by
+  the server for the first run that needs it, a private one with that
+  sign-in.
 
 ## 0.1.54 — 2026-12-17
 

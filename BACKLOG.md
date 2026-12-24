@@ -101,7 +101,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · P12 S2 · What jobs of workspaces said is kept (up to some 3 MB each) and nothing removes it; no route reads the whole of it yet. Comes with W2-40. Open.
 - 2026-12-24 · W2-40 · open · Fetching the base of a worktree through a connected GitHub account (TS `createGitRemoteAuthProvider`); until then the access of the host counts.
 - 2026-12-24 · W2-40 · open · HTTPS exposure of services, `repair` and the login handoff of execution workspaces.
-- 2026-12-24 · W2-40 E2a · open · A project workspace with only a repository is not cloned for runs (TS `resolveConfiguredOrManagedProjectCwd`).
+- 2026-12-24 · P36 · open · Checkouts of projects stay on disk when their workspace is deleted or has another address; nothing removes them. Jobs and services of a workspace that has only a repository still need a folder.
 - 2026-12-24 · W2-40 S3b · open · Deleting a project or a company archives it and leaves its running services on; they should be stopped first.
 - 2026-12-24 · W2-40 E2b · open · The environment and the workspace a project policy names are checked for their form only; whatever uses them has to look at the company. Policies of imported packages are not checked for their form either.
 - 2026-12-24 · W2-40 E2b · open · Changing a task saves its title, assignee and status before its workspace, so a conflict on the last leaves the first saved.

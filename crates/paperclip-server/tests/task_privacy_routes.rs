@@ -6341,6 +6341,22 @@ async fn a_run_works_in_the_folder_of_its_project() {
     let why = work(Some(task)).await.unwrap_err();
     assert!(why.contains("has no folder"), "{why}");
 
+    // One with a repository of GitHub works in the checkout of that, as it is.
+    let address = "https://github.com/acme/site";
+    let change = WorkspaceChange {
+        repo_url: Some(Some("https://github.com/Acme/site.git".to_owned())),
+        ..WorkspaceChange::default()
+    };
+    let id = Uuid::parse_str(&bare).unwrap();
+    let changed = w.store.update_project_workspace(place, id, &change).await;
+    changed.unwrap();
+    let hash = paperclip_server::auth::sha256_hex(address);
+    let checkout = home.join("project-repositories").join(&bare);
+    let checkout = checkout.join(&hash[..16]).join("repository");
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    let expected = found(&checkout, "project_primary", &bare);
+    assert_eq!(work(Some(task)).await, expected);
+
     let loose = w.task("No project", None).await;
     assign(loose).await;
     let expected = found(&of_agent, "task_session", "");

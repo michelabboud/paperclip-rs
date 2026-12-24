@@ -11,7 +11,7 @@ const HELPER: &str = "!f() { host=; safe=; while IFS= read -r line && [ -n \"$li
      if [ \"$1\" = get ] && [ -n \"$host\" ] && [ -n \"$safe\" ]; then \
      printf 'username=x-access-token\\npassword=%s\\n' \"$PAPERCLIP_GIT_TOKEN\"; fi; }; f";
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Login {
     address: String,
     token: String,

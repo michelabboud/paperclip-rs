@@ -93,7 +93,7 @@ impl RunHost {
 
     /// The address of a workspace that has no folder, when its repository can
     /// be fetched here.
-    pub(super) fn address_of(&self, workspace: &TaskFolder) -> Option<String> {
+    pub(crate) fn address_of(&self, workspace: &TaskFolder) -> Option<String> {
         if self.home.is_none() || workspace.cwd.is_some() {
             return None;
         }
@@ -102,7 +102,7 @@ impl RunHost {
 }
 
 /// A run that needs a checkout.
-pub(super) struct Checkouts<'a> {
+pub(crate) struct Checkouts<'a> {
     pub store: &'a Store,
     pub host: &'a RunHost,
     pub agent: &'a Agent,
@@ -190,7 +190,11 @@ impl Checkouts<'_> {
 
     /// The sign-in somebody gave the project, if all that it was given for
     /// still holds, and GitHub says that it reaches this very repository.
-    async fn login(&self, workspace: &TaskFolder, address: &str) -> Result<Login, RunFolderError> {
+    pub(crate) async fn login(
+        &self,
+        workspace: &TaskFolder,
+        address: &str,
+    ) -> Result<Login, RunFolderError> {
         let private = |why: &str| {
             refused(format!(
                 "The repository {address} of this task's project does not exist, or not everybody \

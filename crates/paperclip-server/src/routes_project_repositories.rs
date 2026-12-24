@@ -234,8 +234,13 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode, Uri, header};
     use axum::response::IntoResponse;
 
+    use paperclip_adapters::git_login::Login;
+    use paperclip_db::project_workspaces::TaskFolder;
+    use tokio_util::sync::CancellationToken;
+
     use super::*;
     use crate::auth::{BoardSource, sha256_hex};
+    use crate::services::project_checkout::{Checkouts, GitHubAccess, RunHost};
     use crate::services::secrets::global_provider;
 
     const AT: &str = "2026-01-01T00:00:00.000Z";
@@ -264,6 +269,7 @@ mod tests {
                 ]),
                 false,
             ),
+            ("ghu_ann", "/repos/acme/secret") => (repository(11, "acme/secret"), false),
             ("ghp_team", "/user/repos") => (json!([repository(12, "Acme/widgets")]), false),
             _ => return None,
         })
@@ -499,6 +505,55 @@ mod tests {
             id
         }
 
+        /// An agent that works for this person: a task of the project, a run
+        /// on it, and one without a task.
+        async fn runs_for(&self, person: &Actor) -> (Uuid, Vec<Actor>) {
+            let store = &self.state.store;
+            let kind = paperclip_domain::AdapterType::new("process").unwrap();
+            let role = paperclip_domain::AgentRole::Engineer;
+            let settings = json!({});
+            let agent =
+                store.create_agent(self.company, "Worker", role, &kind, &settings, None, false);
+            let agent = agent.await.unwrap().id;
+            let task = Uuid::new_v4();
+            let (company, project) = (self.company.to_string(), self.project.to_string());
+            run(
+                &self.state,
+                "INSERT INTO issues (id, company_id, project_id, title, status, priority, \
+                 created_at, updated_at) VALUES (?, ?, ?, 'T', 'todo', 'medium', ?, ?)",
+                &[&task.to_string(), &company, &project, AT, AT],
+            )
+            .await;
+            let person = person.browser_user_id().unwrap().to_string();
+            let mut actors = Vec::new();
+            for on_task in [true, false] {
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO heartbeat_runs (id, company_id, agent_id, status, issue_id, \
+                     responsible_user_id, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'running', ?, ?, ?, ?)",
+                )
+                .bind(id.to_string())
+                .bind(&company)
+                .bind(agent.to_string())
+                .bind(on_task.then(|| task.to_string()))
+                .bind(&person)
+                .bind(AT)
+                .bind(AT)
+                .execute(store.pool())
+                .await
+                .unwrap();
+                actors.push(Actor::Agent {
+                    agent_id: agent,
+                    company_id: self.company,
+                    responsible_user_id: person.clone(),
+                    run_id: Some(id),
+                    relayed_human_user_id: None,
+                });
+            }
+            (task, actors)
+        }
+
         async fn list(&self, actor: &Actor) -> Result<Value, ApiError> {
             let company = Path(self.company.to_string());
             let list = list_repositories(State(self.state.clone()), actor.clone(), company).await?;
@@ -591,62 +646,101 @@ mod tests {
     #[tokio::test]
     async fn an_agent_sees_what_the_organization_reaches() {
         let world = World::new("PRLD").await;
-        let store = &world.state.store;
-        let (kind, settings) = (
-            paperclip_domain::AdapterType::new("process").unwrap(),
-            json!({}),
-        );
-        let agent = store.create_agent(
-            world.company,
-            "Worker",
-            paperclip_domain::AgentRole::Engineer,
-            &kind,
-            &settings,
-            None,
-            false,
-        );
-        let agent = agent.await.unwrap().id;
-        let task = Uuid::new_v4().to_string();
-        run(
-            &world.state,
-            "INSERT INTO issues (id, company_id, title, status, priority, created_at, \
-             updated_at) VALUES (?, ?, 'T', 'todo', 'medium', ?, ?)",
-            &[&task, &world.company.to_string(), AT, AT],
-        )
-        .await;
-        let person = world.ben.browser_user_id().unwrap().to_string();
-        let mut actors = Vec::new();
-        for on_task in [true, false] {
-            let id = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO heartbeat_runs (id, company_id, agent_id, status, issue_id, \
-                 responsible_user_id, created_at, updated_at) \
-                 VALUES (?, ?, ?, 'running', ?, ?, ?, ?)",
-            )
-            .bind(id.to_string())
-            .bind(world.company.to_string())
-            .bind(agent.to_string())
-            .bind(on_task.then(|| task.clone()))
-            .bind(&person)
-            .bind(AT)
-            .bind(AT)
-            .execute(store.pool())
-            .await
-            .unwrap();
-            actors.push(Actor::Agent {
-                agent_id: agent,
-                company_id: world.company,
-                responsible_user_id: person.clone(),
-                run_id: Some(id),
-                relayed_human_user_id: None,
-            });
-        }
+        let (_, actors) = world.runs_for(&world.ben).await;
         let list = world.list(&actors[0]).await.unwrap();
         assert_eq!(names(&list), ["Acme/widgets"]);
         assert_eq!(list["connections"][0]["name"], "Team");
         assert_eq!(list["connectionCount"], 1);
         let refused = world.list(&actors[1]).await;
         assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+    }
+
+    /// What a private repository of a project is fetched with.
+    #[tokio::test]
+    async fn a_project_uses_the_sign_in_it_was_given() {
+        let world = World::new("PRLE").await;
+        let store = &world.state.store;
+        // The agent works for somebody else than who gave it.
+        let (task, actors) = world.runs_for(&world.ben).await;
+        let Actor::Agent {
+            agent_id, run_id, ..
+        } = &actors[0]
+        else {
+            panic!("no agent");
+        };
+        let agent = store.get_agent(*agent_id).await.unwrap();
+        let work = store.get_run(run_id.unwrap()).await.unwrap();
+        let task = store.get_issue(task).await.unwrap();
+        world.choose(&world.ann, &["11"]).await.unwrap();
+        let folders = store.folders_of_task(world.company, task.id).await.unwrap();
+        let mut secret = folders[0].clone();
+        assert_eq!(secret.repository_id.as_deref(), Some("11"));
+        // Sign-ins of another GitHub are not for this one.
+        assert!(GitHubAccess::of(&world.state).is_none());
+        let github = GitHubAccess {
+            shared: world.state.skill_scan_shared.clone(),
+            api_base: world.state.config.github_api_base_url.clone(),
+            provider: global_provider(&world.state.config).unwrap(),
+        };
+        let home = std::env::temp_dir();
+        let host = RunHost::at(&home).with_github(Some(github));
+        let address = "https://github.com/acme/secret";
+        assert_eq!(host.address_of(&secret).as_deref(), Some(address));
+        let never = CancellationToken::new();
+        let checkouts = Checkouts {
+            store,
+            host: &host,
+            agent: &agent,
+            run: &work,
+            issue: &task,
+            until: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            cancelled: &never,
+        };
+        let refused = async |of: &TaskFolder, address: &str| {
+            let found = checkouts.login(of, address).await;
+            found.unwrap_err().to_string()
+        };
+        let none = "Let the project use a GitHub sign-in";
+        assert!(refused(&secret, address).await.contains(none));
+        world
+            .authorize(&world.ann, Some(world.ann_grant))
+            .await
+            .unwrap();
+        let login = checkouts.login(&secret, address).await.unwrap();
+        assert!(login == Login::new(address, "ghu_ann"));
+        // Another one of that name is not what was chosen, and one it does
+        // not reach is not fetched with it.
+        secret.repository_id = Some("99".to_owned());
+        let why = refused(&secret, address).await;
+        assert!(why.contains("another repository"), "{why}");
+        secret.repository_id = None;
+        assert!(checkouts.login(&secret, address).await.is_ok());
+        let why = refused(&secret, "https://github.com/acme/other").await;
+        assert!(why.contains("does not reach it"), "{why}");
+        // Nothing of it is used once any of this is over.
+        for (over, back) in [
+            (
+                "UPDATE projects SET archived_at = '2026-01-01T00:00:00.000Z'",
+                "UPDATE projects SET archived_at = NULL",
+            ),
+            (
+                "UPDATE company_memberships SET membership_role = 'viewer'",
+                "UPDATE company_memberships SET membership_role = 'operator'",
+            ),
+            (
+                "UPDATE tool_connections SET enabled = 0",
+                "UPDATE tool_connections SET enabled = 1",
+            ),
+            (
+                "UPDATE connection_grants SET status = 'revoked'",
+                "UPDATE connection_grants SET status = 'active'",
+            ),
+        ] {
+            run(&world.state, over, &[]).await;
+            assert!(refused(&secret, address).await.contains(none), "{over}");
+            run(&world.state, back, &[]).await;
+            assert!(checkouts.login(&secret, address).await.is_ok(), "{back}");
+        }
     }
 
     #[tokio::test]

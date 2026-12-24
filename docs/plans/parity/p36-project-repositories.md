@@ -58,6 +58,10 @@ its giver did not mean; a checkout is made for work that is not trusted; what so
   git process. Redirects are not followed with it, and no address is rewritten, as no setting of the host or the
   repository is read. Agents never see it.
 - **C-6. A worktree starts from the newest base**, so bringing a private base up to date uses the login the same way.
+  When there is no login for that any more, work starts from what is there, and the run says so.
+- **C-8. Only for `github.com` itself.** A server whose people sign in at another GitHub sends none of that to this one.
+- **C-9. The order of the workspaces decides**, as in TS: the one the task or project names, the primary one, then the
+  oldest. One that cannot be fetched ends the run with the reason, and work does not go to the next one instead.
 - **C-7. A checkout is made once**, one server at a time, in a folder beside it that is renamed when it is complete.
 
 Then W2-41 T4: repositories from the list for a single task, with the sign-in of the person who asks. Agents cannot ask

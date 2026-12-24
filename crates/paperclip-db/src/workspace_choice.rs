@@ -68,10 +68,11 @@ pub enum AnsweredSelection {
 }
 
 /// A workspace of a project, as a choice needs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSource {
     pub project_id: Uuid,
     pub has_folder: bool,
+    pub repo_url: Option<String>,
     /// Commands, jobs or services are set up for it.
     pub has_commands: bool,
 }
@@ -259,7 +260,7 @@ impl Store {
         id: Uuid,
     ) -> StoreResult<Option<WorkspaceSource>> {
         let row = sqlx::query(
-            "SELECT project_id, cwd, setup_command, cleanup_command, metadata \
+            "SELECT project_id, cwd, repo_url, setup_command, cleanup_command, metadata \
              FROM project_workspaces WHERE id = ? AND company_id = ?",
         )
         .bind(id.to_string())
@@ -277,6 +278,7 @@ impl Store {
         Ok(Some(WorkspaceSource {
             project_id: super::parse_uuid("project_id", &super::text(&row, "project_id")?)?,
             has_folder: filled("cwd")?,
+            repo_url: opt_text(&row, "repo_url")?,
             has_commands: filled("setup_command")?
                 || filled("cleanup_command")?
                 || runtime.is_some_and(|runtime| !runtime.is_empty()),
