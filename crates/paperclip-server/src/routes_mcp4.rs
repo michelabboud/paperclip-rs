@@ -750,6 +750,11 @@ async fn flip_stale_targets(
     .await
     .map_err(db_err)?;
     let (actor_agent, actor_user) = authorship(actor)?;
+    // It tells whom the agent worked for.
+    let actor_run = match actor {
+        Actor::Agent { run_id, .. } => run_id.map(|id| id.to_string()),
+        _ => None,
+    };
     for row in &rows {
         let payload: Value = match serde_json::from_str(&row_text(row, "payload")?) {
             Ok(value) => value,
@@ -814,11 +819,12 @@ async fn flip_stale_targets(
         };
         sqlx::query(
             "UPDATE issue_thread_interactions SET status = 'expired', result = ?, \
-             resolved_by_agent_id = ?, resolved_by_user_id = ?, resolved_at = ?, \
-             updated_at = ? WHERE id = ? AND status = 'pending'",
+             resolved_by_agent_id = ?, resolved_by_run_id = ?, resolved_by_user_id = ?, \
+             resolved_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
         )
         .bind(result.to_string())
         .bind(actor_agent.map(|id| id.to_string()))
+        .bind(actor_run.clone())
         .bind(actor_user.clone())
         .bind(stamp)
         .bind(stamp)
@@ -7864,6 +7870,34 @@ mod tests {
             body["result"]["cancellationReason"],
             json!("no longer needed")
         );
+    }
+
+    /// A question that an agent's own change makes void tells which run.
+    #[tokio::test]
+    async fn a_question_voided_in_a_run_names_the_run() {
+        let (router, store, seed) = setup_with_secret().await;
+        let company = store.get_issue(seed.issue_a).await.unwrap().company_id;
+        let (token, run_id) = run_actor(&store, company, seed.agent_a, seed.issue_a).await;
+        let doc = doc_uri(seed.issue_a, "plan");
+        let put = |body: Value| run_request(Method::PUT, &doc, &token, run_id, Some(body));
+        let first = put(json!({ "format": "markdown", "body": "v1" }));
+        let (status, body) = send(router.clone(), first).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let revision = body["latestRevisionId"].clone();
+        let target = json!({ "type": "issue_document", "key": "plan", "revisionId": revision });
+        let question = json!({
+            "kind": "request_confirmation",
+            "payload": { "version": 1, "prompt": "Ship?", "target": target },
+        });
+        create_board_interaction(&router, seed.issue_a, question).await;
+        let next = json!({ "format": "markdown", "body": "v2", "baseRevisionId": revision });
+        let (status, body) = send(router.clone(), put(next)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list = board_request(Method::GET, &interactions_uri(seed.issue_a), None);
+        let (_, body) = send(router, list).await;
+        assert_eq!(body[0]["status"], "expired", "{body}");
+        assert_eq!(body[0]["resolvedByRunId"], json!(run_id));
+        assert_eq!(body[0]["resolvedByAgentId"], json!(seed.agent_a));
     }
 
     #[tokio::test]
