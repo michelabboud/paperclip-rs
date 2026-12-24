@@ -21,6 +21,9 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// A change can be saved a little after the time it carries.
+const SETTLE_OVERLAP: time::Duration = time::Duration::minutes(1);
+
 /// Errors returned by the routines service.
 #[derive(Debug, thiserror::Error)]
 pub enum RoutineError {
@@ -307,6 +310,7 @@ pub async fn fire_by_itself(
     source: RoutineSource,
     payload: Option<&Value>,
     delivery: Option<&WebhookDelivery>,
+    note: Option<&str>,
 ) -> Result<DispatchedRoutine, DispatchError> {
     let fired = store
         .dispatch_routine(&RoutineDispatch {
@@ -322,6 +326,8 @@ pub async fn fire_by_itself(
             idempotency_key: delivery.map(|delivery| delivery.idempotency_key.as_str()),
             reject_replay: delivery.is_some_and(|delivery| delivery.reject_replay),
             by: &IssueCreator::default(),
+            from_run: None,
+            note,
         })
         .await?;
     if fired.repeated {
@@ -379,9 +385,6 @@ pub async fn fire_by_itself(
 /// - If the CAS loses (another tick advanced the trigger first),
 ///   this tick does not fire.
 pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
-    if let Err(err) = store.settle_routine_runs().await {
-        tracing::error!(error = %err, "routine runs could not be brought in line");
-    }
     let current = now();
     let due = store.due_schedule_triggers(&fmt_utc(current)).await?;
     let mut fired = 0_usize;
@@ -521,7 +524,7 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
             }
         };
         let which = (company_id, routine_id, trigger_id);
-        match fire_by_itself(store, which, RoutineSource::Schedule, None, None).await {
+        match fire_by_itself(store, which, RoutineSource::Schedule, None, None, None).await {
             Ok(_) => fired += 1,
             Err(e) => {
                 tracing::error!(
@@ -550,8 +553,24 @@ pub fn spawn_ticker(store: Store, interval: Duration) -> tokio::task::JoinHandle
     let interval = interval.max(Duration::from_millis(1));
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
+        let (mut settled, mut settled_all) = (None, None);
         loop {
             ticker.tick().await;
+            // All of them at first and once an hour, else what changed.
+            let started = now();
+            let all = settled_all.is_none_or(|at| started - at >= time::Duration::hours(1));
+            let since = settled.filter(|_| !all).map(|at| at - SETTLE_OVERLAP);
+            match store.settle_routine_runs(since).await {
+                Ok(_) => {
+                    settled = Some(started);
+                    if all {
+                        settled_all = Some(started);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "routine runs could not be brought in line");
+                }
+            }
             if let Err(e) = tick_once(&store).await {
                 tracing::error!(error = %e, "routine ticker pass failed");
             }
@@ -724,6 +743,8 @@ mod tests {
                 idempotency_key: None,
                 reject_replay: false,
                 by: &IssueCreator::default(),
+                from_run: None,
+                note: None,
             })
             .await
     }
@@ -765,6 +786,7 @@ mod tests {
         let issue_id = Uuid::parse_str(runs[0]["linkedIssueId"].as_str().unwrap()).unwrap();
         let issue = store.get_issue(issue_id).await.unwrap();
         assert_eq!(issue.title, "Daily standup notes");
+        assert_eq!(issue.status, paperclip_domain::IssueStatus::Todo);
         assert_eq!(issue.assignee_agent_id, Some(agent_id));
 
         // Trigger advanced past now: nothing due any more, and exactly
@@ -1077,6 +1099,12 @@ mod tests {
             ("todo", "issue_created", None, 1),
             ("done", "completed", None, 1),
             ("done", "completed", None, 0),
+            (
+                "cancelled",
+                "failed",
+                Some("Execution issue moved to cancelled"),
+                1,
+            ),
         ] {
             sqlx::query("UPDATE issues SET status = ? WHERE id = ?")
                 .bind(task)
@@ -1085,7 +1113,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                store.settle_routine_runs().await.unwrap(),
+                store.settle_routine_runs(None).await.unwrap(),
                 settled,
                 "{task}"
             );
@@ -1125,7 +1153,7 @@ mod tests {
         let runs = store.list_routine_runs(id).await.unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0]["status"], "failed");
-        assert!(runs[0]["failureReason"].is_string());
+        assert_eq!(runs[0]["failureReason"], "The run could not be saved");
 
         // Turned off after it was decided on: nothing is saved.
         for (off, on) in [
@@ -1177,7 +1205,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert!(result.starts_with("Created execution issue "), "{result}");
+        assert_eq!(result, "Created execution issue");
         let filed: (String, String) = sqlx::query_as(
             "SELECT actor_type, actor_id FROM activity_log WHERE action = 'routine.run_triggered'",
         )
@@ -1185,5 +1213,92 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(filed, ("system".to_owned(), "routine-scheduler".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_made_for_an_agent_that_has_gone() {
+        let (store, company, agent) = seeded().await;
+        let words = ("Look", "always_enqueue", json!([]));
+        let routine = agent_routine(&store, company, agent, words).await;
+        let _ = due_trigger(&store, company, &routine, Some("0 9 * * *"), None).await;
+        sqlx::query("UPDATE agents SET status = 'terminated'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(tick_once(&store).await.unwrap(), 0);
+        for table in [
+            "SELECT COUNT(*) FROM issues",
+            "SELECT COUNT(*) FROM routine_runs",
+        ] {
+            let made: i64 = sqlx::query_scalar(table)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(made, 0, "{table}");
+        }
+        let result: String = sqlx::query_scalar("SELECT last_result FROM routine_triggers")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(result.contains("terminated agents"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn an_older_task_can_be_worked_on_beside_the_new_one() {
+        let (store, company, agent) = seeded().await;
+        let words = ("Look", "coalesce_if_active", json!([]));
+        let routine = agent_routine(&store, company, agent, words).await;
+        let mut made = Vec::new();
+        for _ in 0..2 {
+            let fired = fire(&store, company, &routine, RoutineSource::Manual, None)
+                .await
+                .unwrap();
+            assert_eq!(fired.status, "issue_created");
+            let run: String =
+                sqlx::query_scalar("SELECT id FROM heartbeat_runs WHERE issue_id = ?")
+                    .bind(fired.issue_id.to_string())
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+            let run = Uuid::parse_str(&run).unwrap();
+            // Monday's run ends with its task blocked; Tuesday's is working.
+            if made.is_empty() {
+                sqlx::query("UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?")
+                    .bind(run.to_string())
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE issues SET status = 'blocked' WHERE id = ?")
+                    .bind(fired.issue_id.to_string())
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .checkout_issue(fired.issue_id, agent, run)
+                    .await
+                    .unwrap();
+            }
+            made.push(fired.issue_id);
+        }
+        // Somebody answers on Monday's.
+        let answer = store
+            .enqueue_wakeup(
+                company,
+                agent,
+                Some(made[0]),
+                "test",
+                None,
+                &json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .checkout_issue(made[0], agent, answer.id)
+            .await
+            .unwrap();
     }
 }

@@ -559,7 +559,7 @@ pub(crate) async fn privacy_root_under(
 /// The task a run was started for (TS `loadRunBoundIssue`): the run's
 /// own issue, else the task its context names, by ID or identifier.
 /// Only a task of this company counts.
-async fn run_source_issue_on(
+pub(crate) async fn run_source_issue_on(
     conn: &mut AnyConnection,
     company_id: Uuid,
     run_id: Uuid,

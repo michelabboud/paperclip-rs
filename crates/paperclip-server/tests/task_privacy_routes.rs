@@ -1891,7 +1891,37 @@ async fn a_run_is_only_as_open_as_where_it_came_from() {
     for (key, shown) in [(ADMIN, true), (STRANGER, false)] {
         let (_, body) = w.send("GET", &runs, key, None).await;
         assert_eq!(body.to_string().contains("Private words"), shown, "{key}");
+        let (_, short) = w.send("GET", &format!("{runs}?limit=1"), key, None).await;
+        assert_eq!(short.as_array().unwrap().len(), 1);
     }
+    // Nor how that goes, and a trigger does not name it.
+    let hidden = hidden["issueId"].as_str().unwrap().to_owned();
+    w.exec(
+        "UPDATE issues SET status = 'blocked' WHERE id = ?",
+        &[&hidden],
+    )
+    .await;
+    assert_eq!(w.store.settle_routine_runs(None).await.unwrap(), 1);
+    for (key, status) in [(ADMIN, "failed"), (STRANGER, "issue_created")] {
+        let (_, body) = w.send("GET", &runs, key, None).await;
+        assert_eq!(body[0]["status"], status, "{key} {body}");
+        assert_eq!(body[0]["failureReason"].is_null(), key == STRANGER);
+    }
+    let hook = json!({ "kind": "webhook", "signingMode": "bearer" });
+    let (status, hook) = w
+        .send("POST", &format!("{one}/triggers"), ADMIN, Some(hook))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{hook}");
+    let words = json!({ "projectId": vault, "triggerId": hook["id"] });
+    let (status, by_hook) = send(ADMIN, words).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{by_hook}");
+    let (_, seen) = w.send("GET", &one, STRANGER, None).await;
+    assert_eq!(seen["triggers"][0]["lastResult"], "Created execution issue");
+    assert!(
+        !seen
+            .to_string()
+            .contains(by_hook["issueId"].as_str().unwrap())
+    );
 
     // An agent on a private task starts private work.
     let (secret, open) = (w.private_task().await, w.task("Open", None).await);
@@ -1900,7 +1930,18 @@ async fn a_run_is_only_as_open_as_where_it_came_from() {
         &[&w.agent.to_string(), &secret.to_string()],
     )
     .await;
-    for (task, private) in [(secret, true), (open, false)] {
+    let id = made["id"].as_str().unwrap().to_owned();
+    for (task, parent, private) in [
+        (secret, None, Some(true)),
+        (open, None, Some(false)),
+        // It cannot bring what it knows out under an open task, nor into a
+        // place it cannot see.
+        (secret, Some(open), None),
+        (secret, Some(w.private_task().await), None),
+    ] {
+        let parent = parent.map_or_else(String::new, |parent| parent.to_string());
+        let place = "UPDATE routines SET parent_issue_id = NULLIF(?, '') WHERE id = ?";
+        w.exec(place, &[&parent, &id]).await;
         let by = w.run_on(task).await;
         let (router, token) = w.run_token(by).await;
         let request = Request::builder()
@@ -1914,6 +1955,10 @@ async fn a_run_is_only_as_open_as_where_it_came_from() {
             ))
             .unwrap();
         let answer = router.oneshot(request).await.unwrap();
+        let Some(private) = private else {
+            assert_eq!(answer.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            continue;
+        };
         assert_eq!(answer.status(), StatusCode::ACCEPTED);
         let made: (String, Option<String>) = sqlx::query_as(
             "SELECT visibility, created_by_agent_id FROM issues \

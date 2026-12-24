@@ -1956,3 +1956,61 @@ fn watchdog_recovers_mismatched_process_identity(mismatch: &'static str) {
         assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
     });
 }
+
+#[test]
+fn a_routine_under_a_paused_task_starts_once_that_goes_on() {
+    use paperclip_db::IssueCreator;
+    use paperclip_db::resource_visibility::ReadScope;
+    use paperclip_db::routine_dispatch::{RoutineDispatch, RoutineSource};
+    run(async {
+        let f = Fixture::memory().await;
+        let root = f.issue(None, IssueStatus::Todo).await;
+        let routine = f
+            .store
+            .create_routine(
+                f.company,
+                "Look",
+                None,
+                None,
+                Some(f.agent),
+                IssuePriority::Medium,
+            )
+            .await
+            .unwrap();
+        let id: Uuid = routine["id"].as_str().unwrap().parse().unwrap();
+        sqlx::query("UPDATE routines SET parent_issue_id = ? WHERE id = ?")
+            .bind(root.to_string())
+            .bind(id.to_string())
+            .execute(f.store.pool())
+            .await
+            .unwrap();
+        let hold = f.hold(root, TreeMode::Pause).await;
+        let by = IssueCreator::default();
+        let request = RoutineDispatch {
+            company_id: f.company,
+            routine_id: id,
+            trigger_id: None,
+            source: RoutineSource::Manual,
+            payload: None,
+            variables: None,
+            assignee_agent_id: None,
+            project_id: None,
+            scope: &ReadScope::System,
+            idempotency_key: None,
+            reject_replay: false,
+            by: &by,
+            from_run: None,
+            note: None,
+        };
+        let first = f.store.dispatch_routine(&request).await.unwrap();
+        assert_eq!(first.status, "issue_created");
+        assert_eq!(f.queue_count(first.issue_id).await, 0);
+        // It still counts as the task that is being worked on.
+        let second = f.store.dispatch_routine(&request).await.unwrap();
+        assert_eq!(second.status, "coalesced");
+        assert_eq!(second.issue_id, first.issue_id);
+        f.release(root, hold.hold.id).await;
+        assert_eq!(f.queue_count(first.issue_id).await, 1);
+        assert_eq!(f.claim().await.unwrap().issue_id, Some(first.issue_id));
+    });
+}

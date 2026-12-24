@@ -3,7 +3,7 @@
 //! `packages/shared/src/routine-variables.ts` and the variable helpers of
 //! `services/routines.ts`. Errors are for whoever sent the value.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -12,6 +12,10 @@ const BUILTIN: [&str; 2] = ["date", "timestamp"];
 const TYPES: [&str; 6] = ["text", "textarea", "number", "boolean", "select", "date"];
 const MAX_OPTIONS: usize = 50;
 const MAX_TEXT: usize = 120;
+/// Most variables of one routine. TS has no limit.
+const MAX_VARIABLES: usize = 100;
+/// Longest title or description once filled in, in bytes. TS has no limit.
+const MAX_FILLED: usize = 1 << 20;
 
 /// Values by variable name.
 pub type Values = Map<String, Value>;
@@ -153,8 +157,15 @@ fn is_missing(value: &Value) -> bool {
     value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty())
 }
 
+fn too_many() -> String {
+    format!("A routine can have at most {MAX_VARIABLES} variables")
+}
+
 /// Check the variables someone sent, and fill in what they left out.
 pub fn parse_definitions(sent: &[Value]) -> Result<Vec<Value>, String> {
+    if sent.len() > MAX_VARIABLES {
+        return Err(too_many());
+    }
     let mut variables = Vec::with_capacity(sent.len());
     for variable in sent {
         let name = variable["name"].as_str().map(str::trim).unwrap_or_default();
@@ -225,19 +236,29 @@ pub fn parse_definitions(sent: &[Value]) -> Result<Vec<Value>, String> {
 /// The variables a routine has: one for each name its title and
 /// description use, as defined, else a plain required one (TS
 /// `syncRoutineVariablesWithTemplate`).
-pub fn in_step(title: &str, description: Option<&str>, defined: &[Value]) -> Vec<Value> {
+pub fn in_step(
+    title: &str,
+    description: Option<&str>,
+    defined: &[Value],
+) -> Result<Vec<Value>, String> {
     let mut names: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for template in [title, description.unwrap_or_default()] {
         walk(template, |_, found| {
             if let Some((name, _)) = found
                 && !BUILTIN.contains(&name)
-                && !names.iter().any(|known| known == name)
+                && names.len() <= MAX_VARIABLES
+                && !seen.contains(name)
             {
+                seen.insert(name.to_owned());
                 names.push(name.to_owned());
             }
         });
     }
-    names
+    if names.len() > MAX_VARIABLES {
+        return Err(too_many());
+    }
+    let variables = names
         .into_iter()
         .map(|name| {
             let known = defined
@@ -256,7 +277,8 @@ pub fn in_step(title: &str, description: Option<&str>, defined: &[Value]) -> Vec
                 })
             })
         })
-        .collect()
+        .collect();
+    Ok(variables)
 }
 
 /// A schedule has nobody to ask: every required variable needs a default.
@@ -320,21 +342,31 @@ pub fn resolve(variables: &[Value], given: &Values) -> Result<Values, String> {
 }
 
 /// Fill in a template. Values are put in as they are, not read as
-/// templates again.
-pub fn fill(template: &str, values: &Values, now: time::OffsetDateTime) -> String {
-    let builtin = builtin_values(now);
-    let mut filled = String::with_capacity(template.len());
+/// templates again. A few words can stand for very many, so the length is
+/// limited while it grows.
+pub fn fill(template: &str, values: &Values, now: time::OffsetDateTime) -> Result<String, String> {
+    let mut texts: BTreeMap<&str, String> = builtin_values(now);
+    for (name, value) in values {
+        texts.insert(name, as_text(value));
+    }
+    let mut filled = String::new();
+    let mut fits = true;
     walk(template, |plain, found| {
-        filled.push_str(plain);
-        if let Some((name, whole)) = found {
-            match (values.get(name), builtin.get(name)) {
-                (Some(value), _) => filled.push_str(&as_text(value)),
-                (None, Some(value)) => filled.push_str(value),
-                (None, None) => filled.push_str(whole),
-            }
+        let value = found.map_or("", |(name, whole)| {
+            texts.get(name).map_or(whole, String::as_str)
+        });
+        fits = fits && filled.len() + plain.len() + value.len() <= MAX_FILLED;
+        if fits {
+            filled.push_str(plain);
+            filled.push_str(value);
         }
     });
-    filled
+    if fits {
+        return Ok(filled);
+    }
+    Err(format!(
+        "With its variables filled in, the text is longer than {MAX_FILLED} bytes"
+    ))
 }
 
 /// `date` as 2026-04-28, `timestamp` as "April 28, 2026 at 12:17 PM UTC".
@@ -366,7 +398,7 @@ mod tests {
     fn a_template_names_its_variables_and_is_filled_in() {
         let defined = [json!({ "name": "pr_url", "type": "text", "required": false })];
         let words = "Look at {{pr\\_url}} from {{ startDate }}, {{date}}, {{}} {{1x}} {{ a b }}";
-        let variables = in_step("On {{startDate}}", Some(words), &defined);
+        let variables = in_step("On {{startDate}}", Some(words), &defined).unwrap();
         let names: Vec<_> = variables.iter().map(|row| row["name"].clone()).collect();
         assert_eq!(names, ["startDate", "pr_url"]);
         assert_eq!(variables[0]["type"], "date");
@@ -380,17 +412,35 @@ mod tests {
         let values = resolve(&variables, &given).unwrap();
         let now = datetime!(2026-04-28 12:07 UTC);
         assert_eq!(
-            fill(words, &values, now),
+            fill(words, &values, now).unwrap(),
             "Look at {{date}} from 2024-02-29, 2026-04-28, {{}} {{1x}} {{ a b }}"
         );
         assert_eq!(
-            fill("{{timestamp}} é {{", &values, now),
+            fill("{{timestamp}} é {{", &values, now).unwrap(),
             "April 28, 2026 at 12:07 PM UTC é {{"
         );
         assert_eq!(
-            fill("{{timestamp}}", &values, datetime!(2026-01-02 00:30 UTC)),
+            fill("{{timestamp}}", &values, datetime!(2026-01-02 00:30 UTC)).unwrap(),
             "January 2, 2026 at 12:30 AM UTC"
         );
+    }
+
+    #[test]
+    fn a_few_words_cannot_stand_for_too_many() {
+        let now = datetime!(2026-04-28 12:07 UTC);
+        let mut values = Values::new();
+        values.insert("x".to_owned(), json!("y".repeat(1 << 20)));
+        assert_eq!(fill("{{x}}", &values, now).unwrap().len(), 1 << 20);
+        // Two megabytes of gaps, each for one: a terabyte if it were made.
+        let gaps = "{{x}}".repeat(400_000);
+        assert!(fill(&gaps, &values, now).is_err());
+        assert_eq!(in_step(&gaps, None, &[]).unwrap().len(), 1);
+
+        let many: String = (0..100).map(|n| format!("{{{{v{n}}}}}")).collect();
+        assert_eq!(in_step(&many, None, &[]).unwrap().len(), 100);
+        assert!(in_step(&many, Some("{{more}}"), &[]).is_err());
+        let sent = vec![json!({ "name": "x" }); 101];
+        assert!(parse_definitions(&sent).is_err());
     }
 
     #[test]

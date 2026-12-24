@@ -3,16 +3,19 @@
 //! agent's wake-up in one transaction. Mirrors TS `dispatchRoutineRun` and
 //! `routine-run-status.ts`.
 
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use paperclip_domain::IssuePriority;
 use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::resource_visibility::ReadScope;
+use super::resource_visibility::{ReadScope, privacy_root_under, run_source_issue_on};
 use super::routine_revisions::{check_places_on, latest_on};
 use super::routine_variables::{self, Values};
+use super::tree_control::owe_run_on;
 use super::{
     IssueCreator, NewIssue, Store, StoreError, StoreResult, WakeAdmission, WakeupInput, fmt_time,
     identity_stampable, new_id, now, p10_canonical, p10_sha256_hex, parse_uuid,
@@ -62,9 +65,13 @@ pub struct RoutineDispatch<'a> {
     /// The same key again is an attack, not a retry.
     pub reject_replay: bool,
     /// Whoever starts it by hand. A person's run works for them, and its
-    /// task is theirs. What an agent starts is as private as the task it
-    /// is on.
+    /// task is theirs.
     pub by: &'a IssueCreator,
+    /// The run an agent starts it from. What that hands on stays under the
+    /// private task it is on, or is refused.
+    pub from_run: Option<Uuid>,
+    /// Words of the sender's to go under the description, as data.
+    pub note: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +87,7 @@ pub struct DispatchedRoutine {
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {
     #[error("{0}")]
-    NotActive(&'static str),
+    NotActive(String),
     #[error("Webhook replay detected")]
     Replay,
     #[error("previous delivery failed")]
@@ -155,12 +162,13 @@ async fn check_on(
     routine: &Value,
 ) -> Result<(), DispatchError> {
     if routine["status"] == "archived" {
-        return Err(DispatchError::NotActive("Routine is archived"));
+        return Err(DispatchError::NotActive("Routine is archived".to_owned()));
     }
     let automatic = request.source.automatic();
+    let off = || DispatchError::NotActive("routine trigger is not active".to_owned());
     let Some(trigger) = request.trigger_id else {
         return match automatic {
-            true => Err(DispatchError::NotActive("routine trigger is not active")),
+            true => Err(off()),
             false => Ok(()),
         };
     };
@@ -174,7 +182,7 @@ async fn check_on(
     match on {
         None => Err(StoreError::NotFound("Routine trigger not found".to_owned()).into()),
         Some(1) if !automatic || routine["status"] == "active" => Ok(()),
-        Some(_) => Err(DispatchError::NotActive("routine trigger is not active")),
+        Some(_) => Err(off()),
     }
 }
 
@@ -236,11 +244,20 @@ async fn prepare_on(
     let values = routine_variables::resolve(variables, &given).map_err(DispatchError::Invalid)?;
     let stamp = now();
     let fill = |field: &str| {
-        let template = routine[field].as_str()?;
-        Some(routine_variables::fill(template, &values, stamp))
+        let template = routine[field].as_str().unwrap_or_default();
+        routine_variables::fill(template, &values, stamp).map_err(DispatchError::Invalid)
     };
-    let title = fill("title").unwrap_or_default();
-    let description = fill("description").filter(|text| !text.trim().is_empty());
+    let title = fill("title")?;
+    let description = [
+        fill("description")?,
+        request.note.unwrap_or_default().into(),
+    ];
+    let description = description
+        .into_iter()
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let description = Some(description).filter(|text| !text.is_empty());
     // The values used are kept with what was sent.
     let mut payload = request.payload.cloned();
     if !values.is_empty() {
@@ -265,6 +282,10 @@ async fn prepare_on(
         Some(agent) => Some(agent),
         None => optional_uuid(&routine, "assigneeAgentId")?,
     };
+    // They may have gone since it was given to them.
+    if let Some(agent) = assignee {
+        check_agent_on(conn, request.company_id, agent).await?;
+    }
     let project = match request.project_id {
         Some(project) => Some(project),
         None => optional_uuid(&routine, "projectId")?,
@@ -277,7 +298,7 @@ async fn prepare_on(
         "routineRevisionId": revision,
         "title": title,
         "description": description,
-        "createdByRunId": request.by.run_id,
+        "createdByRunId": request.from_run,
     })));
     Ok(Firing {
         routine,
@@ -292,7 +313,8 @@ async fn prepare_on(
     })
 }
 
-/// The open task of the same work that an agent is on or is about to be.
+/// The open task of the same work that an agent is on, is about to be, or
+/// will be when a pause above it is lifted.
 async fn live_issue_on(
     conn: &mut AnyConnection,
     request: &RoutineDispatch<'_>,
@@ -306,7 +328,9 @@ async fn live_issue_on(
            AND i.hidden_at IS NULL \
            AND EXISTS (SELECT 1 FROM heartbeat_runs h WHERE h.issue_id = i.id \
              AND h.company_id = i.company_id \
-             AND h.status IN ('queued', 'running', 'scheduled_retry')) \
+             AND (h.status IN ('queued', 'running', 'scheduled_retry') \
+               OR (h.tree_pause_resumed_at IS NULL AND EXISTS (SELECT 1 FROM issue_tree_holds t \
+                 WHERE t.id = h.tree_pause_hold_id AND t.status = 'active')))) \
          ORDER BY i.updated_at DESC, i.created_at DESC LIMIT 1",
     )
     .bind(request.company_id.to_string())
@@ -321,14 +345,15 @@ async fn live_issue_on(
     Ok(Some((id, row.try_get("run_id")?)))
 }
 
-/// What a trigger says about its last firing (TS `nextResultText`).
-fn result_text(status: &str, issue: Option<Uuid>) -> String {
-    match (status, issue) {
-        ("issue_created", Some(issue)) => format!("Created execution issue {issue}"),
-        ("coalesced", _) => "Coalesced into an existing live execution issue".to_owned(),
-        ("skipped", _) => "Skipped because a live execution issue already exists".to_owned(),
-        ("failed", _) => "Execution failed".to_owned(),
-        (other, _) => other.to_owned(),
+/// What a trigger says about its last firing (TS `nextResultText`). Not
+/// which task it made: not everyone who sees the trigger may know.
+fn result_text(status: &str) -> &str {
+    match status {
+        "issue_created" => "Created execution issue",
+        "coalesced" => "Coalesced into an existing live execution issue",
+        "skipped" => "Skipped because a live execution issue already exists",
+        "failed" => "Execution failed",
+        other => other,
     }
 }
 
@@ -403,7 +428,7 @@ async fn record_on(
              WHERE id = ?",
         )
         .bind(&stamp)
-        .bind(result_text(outcome.status, outcome.issue))
+        .bind(result_text(outcome.status).to_owned())
         .bind(&stamp)
         .bind(trigger.to_string())
         .execute(&mut *conn)
@@ -432,20 +457,37 @@ impl Store {
                 tx.commit().await?;
                 return Ok(made);
             }
+            // Asked for something that cannot be: nothing went wrong.
+            Err(err @ DispatchError::Invalid(_)) => return Err(err),
             Err(err) => err,
         };
         drop(tx);
+        if let Err(err) = self.save_failed(request, &firing, &failure).await {
+            tracing::error!(
+                routine_id = %request.routine_id, error = %err,
+                "a failed routine run could not be saved"
+            );
+        }
+        Err(failure)
+    }
+
+    async fn save_failed(
+        &self,
+        request: &RoutineDispatch<'_>,
+        firing: &Firing,
+        failure: &DispatchError,
+    ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         let outcome = Outcome {
             run_id: new_id(),
             status: "failed",
             issue: None,
             joined: None,
-            failure: Some(failure.to_string()),
+            failure: Some(told(failure)),
         };
-        record_on(&mut tx, request, Some(&firing), &outcome).await?;
+        record_on(&mut tx, request, Some(firing), &outcome).await?;
         tx.commit().await?;
-        Err(failure)
+        Ok(())
     }
 
     async fn fire_on(
@@ -506,14 +548,13 @@ impl Store {
         let responsible = responsible.filter(|id| identity_stampable(id));
         let issue_id = new_id();
         Self::create_issue_in_tx(conn, request.company_id, issue_id, &new, &creator, None).await?;
-        // Only one open task per origin and fingerprint can be worked on at
-        // a time. Where each firing is work of its own, so is its mark.
-        let mark = match policy {
-            Some("always_enqueue") => format!("{}:{run_id}", firing.fingerprint),
-            _ => firing.fingerprint.clone(),
-        };
+        self.keep_private_on(conn, request, issue_id).await?;
+        // Only one open task per origin and mark can be worked on at a time.
+        // The lock above already keeps firings apart, so each has its own:
+        // an older task that somebody answers must not wait for this one.
+        let mark = format!("{}:{run_id}", firing.fingerprint);
         sqlx::query(
-            "UPDATE issues SET origin_kind = 'routine_execution', origin_id = ?, \
+            "UPDATE issues SET status = 'todo', origin_kind = 'routine_execution', origin_id = ?, \
              origin_run_id = ?, origin_fingerprint = ?, \
              responsible_user_id = CASE \
                WHEN ? = 1 AND visibility = 'open' AND parent_id IS NULL \
@@ -564,9 +605,11 @@ impl Store {
             .enqueue_wakeup_inner(conn, &wake, WakeAdmission::Normal)
             .await
         {
-            // Work under a paused task waits with it: the wake-up is saved
-            // and comes when that goes on.
-            Ok(_) | Err(StoreError::IssuePaused(_)) => {}
+            Ok(_) => {}
+            // Work under a paused task waits with it.
+            Err(StoreError::IssuePaused(gate)) => {
+                owe_run_on(conn, request.company_id, assignee, issue_id, &gate).await?;
+            }
             Err(err) => return Err(err.into()),
         }
         Ok(DispatchedRoutine {
@@ -577,50 +620,143 @@ impl Store {
         })
     }
 
-    /// Bring runs in line with their tasks (TS `syncRoutineRunStatusForIssue`):
-    /// done completes a run, blocked or cancelled fails it, and going on
-    /// after that opens it again.
-    pub async fn settle_routine_runs(&self) -> StoreResult<u64> {
+    /// Refuse a task that would show others what its maker knows from a
+    /// private one.
+    async fn keep_private_on(
+        &self,
+        conn: &mut AnyConnection,
+        request: &RoutineDispatch<'_>,
+        issue_id: Uuid,
+    ) -> Result<(), DispatchError> {
+        let Some(run) = request.from_run else {
+            return Ok(());
+        };
+        let Some(source) = run_source_issue_on(conn, request.company_id, run).await? else {
+            return Ok(());
+        };
+        let Some(root) = privacy_root_under(conn, request.company_id, source).await? else {
+            return Ok(());
+        };
+        let made: Option<String> =
+            sqlx::query_scalar("SELECT privacy_root_issue_id FROM issues WHERE id = ?")
+                .bind(issue_id.to_string())
+                .fetch_one(&mut *conn)
+                .await?;
+        if made == Some(root) {
+            return Ok(());
+        }
+        Err(DispatchError::Invalid(
+            "You are on a private task, and this routine works in a place that others can read"
+                .to_owned(),
+        ))
+    }
+
+    /// Bring runs in line with their tasks that changed since then, or with
+    /// all (TS `syncRoutineRunStatusForIssue`): done completes a run,
+    /// blocked or cancelled fails it, and going on after that opens it
+    /// again. Only reads when there is nothing to do.
+    pub async fn settle_routine_runs(&self, since: Option<OffsetDateTime>) -> StoreResult<u64> {
+        // A run that failed for a reason of its own has no task.
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT r.id, r.status, i.status FROM issues i CROSS JOIN routine_runs r \
+             WHERE i.origin_kind = 'routine_execution' AND i.updated_at >= ? \
+               AND r.id = i.origin_run_id AND r.company_id = i.company_id \
+               AND r.linked_issue_id = i.id AND CASE \
+                 WHEN i.status = 'done' THEN r.status IN ('issue_created', 'failed') \
+                 WHEN i.status IN ('blocked', 'cancelled') THEN \
+                   r.status IN ('issue_created', 'completed') OR (r.status = 'failed' \
+                     AND COALESCE(r.failure_reason, '') <> 'Execution issue moved to ' || i.status) \
+                 ELSE r.status = 'failed' END",
+        )
+        .bind(since.map_or_else(String::new, fmt_time))
+        .fetch_all(self.pool())
+        .await?;
         let stamp = fmt_time(now());
         let mut settled = 0;
-        for (status, reason, runs, tasks) in [
-            ("completed", "NULL", "'issue_created', 'failed'", "= 'done'"),
-            (
-                "failed",
-                "'Execution issue moved to ' || i.status",
-                "'issue_created', 'failed'",
-                "IN ('blocked', 'cancelled')",
-            ),
-            (
-                "issue_created",
-                "NULL",
-                "'failed'",
-                "IN ('backlog', 'todo', 'in_progress', 'in_review')",
-            ),
-        ] {
-            let task = format!(
-                "SELECT {reason} FROM issues i WHERE i.id = routine_runs.linked_issue_id \
-                 AND i.company_id = routine_runs.company_id AND i.origin_kind = 'routine_execution' \
-                 AND i.origin_run_id = routine_runs.id AND i.status {tasks}"
-            );
-            // A run that failed for a reason of its own has no task.
-            let sql = format!(
-                "UPDATE routine_runs SET status = ?, failure_reason = ({task}), \
-                 completed_at = CASE WHEN ? = 1 THEN ? END, updated_at = ? \
-                 WHERE status IN ('issue_created', 'failed') AND linked_issue_id IS NOT NULL \
-                   AND status IN ({runs}) AND EXISTS ({task}) \
-                   AND (status <> ? OR COALESCE(failure_reason, '') <> COALESCE(({task}), ''))"
-            );
-            settled += sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(status)
-                .bind(i64::from(status != "issue_created"))
-                .bind(&stamp)
-                .bind(&stamp)
-                .bind(status)
-                .execute(self.pool())
-                .await?
-                .rows_affected();
+        for (run, was, task) in rows {
+            let (status, reason) = match task.as_str() {
+                "done" => ("completed", None),
+                "blocked" | "cancelled" => {
+                    ("failed", Some(format!("Execution issue moved to {task}")))
+                }
+                _ => ("issue_created", None),
+            };
+            settled += sqlx::query(
+                "UPDATE routine_runs SET status = ?, failure_reason = ?, completed_at = ?, \
+                 updated_at = ? WHERE id = ? AND status = ?",
+            )
+            .bind(status)
+            .bind(reason)
+            .bind((status != "issue_created").then(|| stamp.clone()))
+            .bind(&stamp)
+            .bind(run)
+            .bind(was)
+            .execute(self.pool())
+            .await?
+            .rows_affected();
         }
         Ok(settled)
+    }
+
+    /// Whether a routine may be given to this agent (TS
+    /// `assertAssignableAgent`): one that takes work, under managers who
+    /// are all still there.
+    pub async fn check_routine_agent(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+    ) -> Result<(), DispatchError> {
+        let mut conn = self.pool().acquire().await?;
+        check_agent_on(&mut conn, company_id, agent_id).await
+    }
+}
+
+async fn check_agent_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    agent_id: Uuid,
+) -> Result<(), DispatchError> {
+    let refuse = |why: &str| {
+        let why = format!("Cannot assign routines to {why}");
+        Err(DispatchError::NotActive(why))
+    };
+    let rows: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT id, status, reports_to FROM agents WHERE company_id = ?")
+            .bind(company_id.to_string())
+            .fetch_all(&mut *conn)
+            .await?;
+    let agents: HashMap<&str, (&str, Option<&str>)> = rows
+        .iter()
+        .map(|(id, status, above)| (id.as_str(), (status.as_str(), above.as_deref())))
+        .collect();
+    let agent = agent_id.to_string();
+    let Some((status, mut above)) = agents.get(agent.as_str()).copied() else {
+        return Err(DispatchError::Invalid(
+            "Assignee agent not found".to_owned(),
+        ));
+    };
+    match status {
+        "pending_approval" => return refuse("pending approval agents"),
+        "terminated" => return refuse("terminated agents"),
+        "active" | "paused" | "idle" | "running" | "error" => {}
+        _ => return refuse("agents with an unsupported lifecycle status"),
+    }
+    let mut seen = HashSet::from([agent.as_str()]);
+    while let Some(id) = above {
+        match agents.get(id) {
+            Some((status, next)) if *status != "terminated" && seen.insert(id) => above = *next,
+            _ => return refuse("agents with an invalid org chain"),
+        }
+    }
+    Ok(())
+}
+
+/// What someone who started a run is told about why it failed. Trouble
+/// with the database is for the log.
+fn told(failure: &DispatchError) -> String {
+    match failure {
+        DispatchError::Store(StoreError::Conflict(why) | StoreError::NotFound(why)) => why.clone(),
+        DispatchError::Store(_) => "The run could not be saved".to_owned(),
+        other => other.to_string(),
     }
 }

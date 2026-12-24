@@ -554,6 +554,11 @@ pub enum StoreError {
     SkillInUse(Vec<String>),
 }
 
+/// Most runs of a routine in one answer, as in TS.
+const MAX_ROUTINE_RUNS: i64 = 200;
+/// Longest payload shown in a list of runs. TS shows them all whole.
+const MAX_LISTED_PAYLOAD: i64 = 65_536;
+
 /// One immutable run-identity attribution revision (run-identity
 /// step 2, D20). Mirrors TS `runIdentityContexts` /
 /// `$inferSelect`: company FK only, every other link bare TEXT so
@@ -15817,12 +15822,25 @@ impl Store {
     }
 
     pub async fn list_routine_runs(&self, routine_id: Uuid) -> StoreResult<Vec<Value>> {
+        self.latest_routine_runs(routine_id, MAX_ROUTINE_RUNS).await
+    }
+
+    /// The latest runs of a routine, newest first, without what was sent
+    /// with them ([`Self::add_routine_payloads`]).
+    pub async fn latest_routine_runs(
+        &self,
+        routine_id: Uuid,
+        limit: i64,
+    ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
             "SELECT id, source, status, triggered_at, linked_issue_id, failure_reason, \
-             trigger_payload, coalesced_into_run_id, completed_at FROM routine_runs \
-             WHERE routine_id = ? ORDER BY created_at DESC, id DESC",
+             coalesced_into_run_id, completed_at FROM routine_runs \
+             WHERE company_id = (SELECT company_id FROM routines WHERE id = ?) \
+               AND routine_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
         )
         .bind(routine_id.to_string())
+        .bind(routine_id.to_string())
+        .bind(limit.clamp(1, MAX_ROUTINE_RUNS))
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -15834,13 +15852,38 @@ impl Store {
                 "triggeredAt": text(row, "triggered_at")?,
                 "linkedIssueId": opt_text(row, "linked_issue_id")?,
                 "failureReason": opt_text(row, "failure_reason")?,
-                "triggerPayload": opt_text(row, "trigger_payload")?
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+                "triggerPayload": null,
                 "coalescedIntoRunId": opt_text(row, "coalesced_into_run_id")?,
                 "completedAt": opt_text(row, "completed_at")?,
             }));
         }
         Ok(out)
+    }
+
+    /// Add what was sent to the runs that still name their task, for those
+    /// who may read it. A very long one is only said to be there.
+    pub async fn add_routine_payloads(&self, runs: &mut [Value]) -> StoreResult<()> {
+        for run in runs
+            .iter_mut()
+            .filter(|run| run["linkedIssueId"].is_string())
+        {
+            let row = sqlx::query(
+                "SELECT CASE WHEN LENGTH(trigger_payload) <= ? THEN trigger_payload END AS sent, \
+                 LENGTH(trigger_payload) AS length FROM routine_runs WHERE id = ?",
+            )
+            .bind(MAX_LISTED_PAYLOAD)
+            .bind(run["id"].as_str().unwrap_or_default().to_owned())
+            .fetch_one(&self.pool)
+            .await?;
+            let sent = opt_text(&row, "sent")?;
+            let long = opt_int(&row, "length")?.is_some_and(|length| length > MAX_LISTED_PAYLOAD);
+            run["triggerPayload"] = match sent {
+                Some(sent) => serde_json::from_str(&sent).unwrap_or(Value::Null),
+                None => Value::Null,
+            };
+            run["triggerPayloadOmitted"] = Value::Bool(long);
+        }
+        Ok(())
     }
 
     // -- budget policies & incidents -----------------------------------------

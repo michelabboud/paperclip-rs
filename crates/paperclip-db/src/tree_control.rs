@@ -893,6 +893,36 @@ pub(super) async fn record_deferred_wake(
     }), &stamp).await
 }
 
+/// Work made under a pause: a run that never started, which lifting the
+/// pause makes up for as for one it interrupted.
+pub(super) async fn owe_run_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    agent_id: Uuid,
+    issue_id: Uuid,
+    gate: &TreePauseGate,
+) -> StoreResult<()> {
+    let stamp = fmt_time(now());
+    sqlx::query(
+        "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, \
+         error, error_code, tree_pause_hold_id, finished_at, created_at, updated_at) \
+         VALUES (?, ?, ?, 'issue', ?, 'cancelled', ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(new_id().to_string())
+    .bind(company_id.to_string())
+    .bind(agent_id.to_string())
+    .bind(issue_id.to_string())
+    .bind(PAUSE_CANCEL_REASON)
+    .bind(ISSUE_PAUSED)
+    .bind(gate.hold_id.to_string())
+    .bind(&stamp)
+    .bind(&stamp)
+    .bind(&stamp)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn suppress_run(
     conn: &mut AnyConnection,
     run: &HeartbeatRun,

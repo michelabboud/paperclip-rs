@@ -136,7 +136,8 @@ pub(crate) async fn insert_routine_on(
 ) -> StoreResult<Uuid> {
     let id = new_id();
     let stamp = fmt_time(now());
-    let variables = routine_variables::in_step(new.title, new.description, new.variables);
+    let variables = routine_variables::in_step(new.title, new.description, new.variables)
+        .map_err(StoreError::Conflict)?;
     let person = by.user_id.clone().filter(|id| identity_stampable(id));
     let agent = by.agent_id.map(|id| id.to_string());
     sqlx::query(
@@ -406,7 +407,8 @@ impl Store {
             routine["title"].as_str().unwrap_or_default(),
             routine["description"].as_str(),
             change.variables.as_ref().unwrap_or(&known),
-        );
+        )
+        .map_err(RoutineChangeError::Invalid)?;
         routine["variables"] = json!(variables);
 
         sqlx::query(

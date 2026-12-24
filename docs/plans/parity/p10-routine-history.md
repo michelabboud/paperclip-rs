@@ -105,19 +105,28 @@ changes only status and folder.
 - E17 A firing is one transaction. When it fails, nothing of it stays but a
   failed run that says why; one that is refused (turned off, a missing
   variable, a replay) saves no run.
-- E18 A run an agent starts follows the task that agent is on: from a
-  private task its work is private. TS looks at the project and parent
-  only.
+- E18 What an agent starts from a private task stays under that task; where
+  the routine works in another place it is refused. TS looks at the project
+  and parent only.
 - E19 Giving one run to another agent needs what changing the routine's
   agent does, also for the routine's own agent. TS does not ask.
-- E20 What was sent with a run is shown only to readers of its task.
-- E21 With `always_enqueue` each task has a mark of its own, so that two
-  can be worked on at once; in TS the second cannot start.
+- E20 What was sent with a run, how its task goes, and which task a trigger
+  made are shown only to readers of that task. A payload over 64 KiB is
+  only said to be there (`triggerPayloadOmitted`).
+- E21 Each task of a routine has a mark of its own, so that an older one
+  somebody answers can be worked on beside the new one. In TS it waits. The
+  tree lock already keeps two firings from making the same task twice.
 - E22 A run for one execution workspace is refused, as nothing here would
   follow it. Tasks an agent's routine makes keep their depth under the
   parent; TS flattens them. Both wait for execution workspaces.
 - E23 A run is brought in line with its task on the next scheduler tick,
   not at once.
+- E24 A routine has at most 100 variables, and a title or description at
+  most 1 MiB once they are filled in. TS has no limits.
+- E25 Under a parent task, scheduled work belongs to the parent's person
+  first, as other tasks here do; in TS to the routine's.
+- E26 Work under a paused task is made, counts as open, and starts when the
+  pause is lifted, as in TS. Nothing is made for an agent that has gone.
 
 ## Evidence
 
