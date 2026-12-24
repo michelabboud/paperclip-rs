@@ -37,6 +37,8 @@ pub struct TaskWorktree {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorktreeCommands {
     pub provision: Option<String>,
+    /// Before its services start.
+    pub runtime_provision: Option<String>,
     pub teardown: Option<String>,
 }
 
@@ -334,6 +336,7 @@ impl Store {
             PREPARED: prepared,
             "config": {
                 "provisionCommand": commands.provision,
+                "runtimeProvisionCommand": commands.runtime_provision,
                 "teardownCommand": commands.teardown,
             },
         });
