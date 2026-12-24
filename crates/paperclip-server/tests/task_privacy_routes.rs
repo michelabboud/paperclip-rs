@@ -1825,6 +1825,8 @@ async fn what_people_do_is_news_to_a_waiting_routine() {
     let comment = format!("{comments}/{comment}");
     happened("DELETE", &comment, None, "issue.comment_deleted").await;
 
+    let next = Some(json!({ "assigneeAgentId": w.agent, "status": "todo" }));
+    happened("PATCH", &one, next, "issue.updated").await;
     let mine = Some(json!({ "agentId": w.agent }));
     happened(
         "POST",

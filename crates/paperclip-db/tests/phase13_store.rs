@@ -1332,7 +1332,7 @@ fn comment_windows_input_facts_runs_and_context_usage() {
                 company.id,
                 "user",
                 "user-1",
-                "issue.commented",
+                "issue.comment_added",
                 "issue",
                 &issue.id.to_string(),
                 None,
@@ -1358,7 +1358,7 @@ fn comment_windows_input_facts_runs_and_context_usage() {
                 .as_array()
                 .expect("fact activity")
                 .iter()
-                .any(|row| row["action"] == "issue.commented")
+                .any(|row| row["action"] == "issue.comment_added")
         );
         // Runs: direct issue run + activity-only run union; selected filter.
         let direct_run = seed_run(
