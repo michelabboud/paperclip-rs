@@ -6704,8 +6704,8 @@ async fn a_run_gets_the_worktree_of_its_task() {
         }
     };
     let git = |args: &[&str]| {
-        let done = std::process::Command::new("git").args(args);
-        let done = done.current_dir(&repository).status();
+        let mut git = std::process::Command::new("git");
+        let done = git.args(args).current_dir(&repository).status();
         assert!(done.unwrap().success(), "{args:?}");
     };
     let sql = "SELECT provider_ref FROM execution_workspaces WHERE id = ?";
