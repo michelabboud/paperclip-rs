@@ -323,7 +323,10 @@ impl Store {
              created_at, updated_at) \
              SELECT ?, company_id, id, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ? \
              FROM execution_workspaces WHERE id = ? AND company_id = ? \
-               AND (closed_at IS NULL OR ? = 1)",
+               AND (? = 1 OR (closed_at IS NULL AND (? = 1 OR ( \
+                 source_issue_id IS NOT NULL AND opened_at IS NOT NULL \
+                 AND CASE WHEN json_valid(metadata_json) \
+                   THEN COALESCE(json_extract(metadata_json, '$.making'), 0) ELSE 0 END = 0))))",
         )
         .bind(claim.id().to_string())
         .bind(job.run_id.map(|id| id.to_string()))
@@ -338,11 +341,13 @@ impl Store {
         .bind(job.workspace_id.to_string())
         .bind(job.company_id.to_string())
         .bind(i64::from(job.closing))
+        // Something is ended there, not begun.
+        .bind(i64::from(job.phase == "workspace_teardown"))
         .execute(&mut *tx)
         .await?;
         if made.rows_affected() == 0 {
             return Err(StoreError::Conflict(
-                "This workspace is closed, or not there any more".to_owned(),
+                "This workspace is closed, not made yet, or not there any more".to_owned(),
             ));
         }
         tx.commit().await?;

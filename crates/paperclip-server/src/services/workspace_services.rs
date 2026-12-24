@@ -635,9 +635,19 @@ pub async fn stop_all(store: &Store, site: ServiceSite) -> Result<(), String> {
     Ok(())
 }
 
-/// Nothing runs on a branch that nobody agreed to who may name commands.
-/// Said of the working copies of tasks only.
-pub fn check_agreed(workspace: &Value) -> Result<(), &'static str> {
+/// Whether something may start there: not in what is not whole, nor on a
+/// branch that nobody agreed to who may name commands. Said of the working
+/// copies of tasks only.
+pub fn check_usable(workspace: &Value) -> Result<(), &'static str> {
+    if workspace["taskGone"] == true {
+        return Err("The task of this workspace is gone, so nothing starts there any more.");
+    }
+    if workspace["making"] == true {
+        return Err(
+            "This workspace is not made yet, or its folder was gone. The next run of its task \
+             makes it. Try again after that.",
+        );
+    }
     if workspace["agreed"] == false {
         return Err(
             "Nobody who may name commands agreed to the branch of this workspace. Somebody who \
@@ -738,7 +748,7 @@ async fn next_missing(
     let Some(workspace) = store.service_workspace(site).await? else {
         return Ok(None);
     };
-    if workspace["cwd"].is_null() || check_agreed(&workspace).is_err() {
+    if workspace["cwd"].is_null() || check_usable(&workspace).is_err() {
         return Ok(None);
     }
     let known = store.services_of(site).await?;
@@ -797,7 +807,17 @@ async fn start_wanted_in(state: &AppState, site: ServiceSite) -> Result<bool, Ap
     let work = async {
         let mut failed = Vec::new();
         let (company, stop) = (site.company_id(), &state.shutdown);
-        if let (_, Err(why)) = before_services(&first.workspace, None, company, stop).await {
+        // It was free to change until it was claimed.
+        let first = match next_missing(store, site, &tried).await {
+            Ok(Some(first)) => first,
+            Ok(None) => return failed,
+            Err(err) => {
+                tracing::error!(?err, %workspace_id, "workspace not read again");
+                return vec!["The workspace could not be read".to_owned()];
+            }
+        };
+        let ready = before_services(&first.workspace, &starter.actor, company, stop);
+        if let (_, Err(why)) = ready.await {
             return vec![why];
         }
         // Read again before each: one can take minutes, and people change

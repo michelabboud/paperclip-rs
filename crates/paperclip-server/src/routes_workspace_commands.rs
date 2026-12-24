@@ -32,7 +32,7 @@ use crate::services::trust_preset::{
 use crate::services::workspace_commands::{
     CommandKind, JobActor, WorkspaceCommand, beating, commands, file_end, run_filed_job, shell_job,
 };
-use crate::services::workspace_services::{self, ServiceToStart, Starter, check_agreed};
+use crate::services::workspace_services::{self, ServiceToStart, Starter, check_usable};
 use crate::services::worktree_commands::before_services;
 
 const NOT_ALLOWED: &str = "Missing permission to manage workspace runtime services";
@@ -66,8 +66,8 @@ struct ControlBody {
 }
 
 /// People who may assign work. An agent where it, or one that reports to
-/// it, has an open task, or as the CEO. Neither the run nor the task may be
-/// one whose work is not trusted. What is returned is for what work an agent
+/// it, has an open task whose work is trusted, or as the CEO. The run may not
+/// be one whose work is not trusted. What is returned is for what work an agent
 /// does it, where that counts.
 async fn may_run(
     state: &AppState,
@@ -272,6 +272,33 @@ struct ServiceAction {
     said: String,
 }
 
+/// The workspace as it is now, when nothing of what counts changed since it
+/// was looked up. `Err` says why nothing is done there.
+async fn unchanged(store: &Store, site: ServiceSite, before: &Value) -> Result<Value, String> {
+    let now = store.service_workspace(site).await.map_err(|err| {
+        tracing::error!(?err, id = %site.id(), "workspace not read again");
+        "The workspace could not be read".to_owned()
+    })?;
+    let now = now.ok_or("The workspace is closed, or not there any more")?;
+    let same = |key: &str| now[key] == before[key];
+    let runtime = |of: &Value| of["runtimeConfig"]["workspaceRuntime"].clone();
+    let texts = [
+        "cwd",
+        "repoUrl",
+        "repoRef",
+        "defaultRef",
+        "sharedWorkspaceKey",
+        "runtimeProvisionCommand",
+        "agreed",
+        "making",
+        "taskGone",
+    ];
+    if !texts.into_iter().all(same) || runtime(&now) != runtime(before) {
+        return Err("The settings of the workspace changed meanwhile. Try again.".to_owned());
+    }
+    Ok(now)
+}
+
 impl ServiceAction {
     /// What was looked up before the workspace was claimed may have changed
     /// since: by another action, or by somebody who sets it up.
@@ -281,22 +308,7 @@ impl ServiceAction {
             tracing::error!(?err, id = %self.site.id(), "workspace not read again");
             "The workspace could not be read".to_owned()
         };
-        let now = store.service_workspace(self.site).await.map_err(failed)?;
-        let now = now.ok_or("The workspace is closed, or not there any more")?;
-        let same = |key: &str| now[key] == self.workspace[key];
-        let runtime = |of: &Value| of["runtimeConfig"]["workspaceRuntime"].clone();
-        let texts = [
-            "cwd",
-            "repoUrl",
-            "repoRef",
-            "defaultRef",
-            "sharedWorkspaceKey",
-            "runtimeProvisionCommand",
-            "agreed",
-        ];
-        if !texts.into_iter().all(same) || runtime(&now) != runtime(&self.workspace) {
-            return Err("The settings of the workspace changed meanwhile. Try again.".to_owned());
-        }
+        let now = unchanged(store, self.site, &self.workspace).await?;
         let known = store.services_of(self.site).await.map_err(failed)?;
         let ids: Vec<Uuid> = self.chosen.stop.iter().map(|service| service.id).collect();
         let stop = known.into_iter();
@@ -323,11 +335,14 @@ impl ServiceAction {
         if self.chosen.start.iter().all(runs) {
             return Ok(());
         }
-        let (agent, company) = (self.starter.actor.agent_id, self.site.company_id());
+        let (actor, company) = (&self.starter.actor, self.site.company_id());
         let stop = &self.state.shutdown;
-        let (said, done) = before_services(&self.workspace, agent, company, stop).await;
+        let (said, done) = before_services(&self.workspace, actor, company, stop).await;
         self.said = said;
-        done
+        done?;
+        // That can take minutes, in which people change the settings.
+        self.workspace = unchanged(&self.state.store, self.site, &self.workspace).await?;
+        Ok(())
     }
 
     /// One after the other. What was done stays when the next one fails.
@@ -469,7 +484,7 @@ async fn control_task_workspace(
                  the project for others.",
             ));
         }
-        check_agreed(&workspace).map_err(ApiError::conflict)?;
+        check_usable(&workspace).map_err(ApiError::conflict)?;
     }
     let done = act(&state, &actor, site, workspace, action, body).await?;
     let (_, _, workspace) = readable_workspace(&state, &actor, &raw).await?;
@@ -577,12 +592,24 @@ async fn act(
         new.cwd = job.cwd.to_string_lossy().into_owned();
         new.metadata = facts.clone();
         let (state, actor, command) = (state.clone(), actor.clone(), command.clone());
+        let before = workspace.clone();
         let jobs = state.workspace_jobs.clone();
         jobs.spawn(async move {
             let Some(claim) = state.store.start_site_job(site, &new).await? else {
                 return Ok(None);
             };
-            let done = run_filed_job(&state.store, &claim, &command, job).await?;
+            let store = &state.store;
+            let done = match unchanged(store, site, &before).await {
+                Ok(_) => run_filed_job(store, &claim, &command, job).await?,
+                Err(why) => {
+                    let end = WorkspaceJobEnd {
+                        stderr: why,
+                        metadata: json!({ "failureReason": "runtime_control_error" }),
+                        ..WorkspaceJobEnd::default()
+                    };
+                    file_end(store, &claim, &end).await?
+                }
+            };
             note_action(&state, &actor, site, &done, facts).await;
             Ok::<_, ApiError>(Some(done))
         })

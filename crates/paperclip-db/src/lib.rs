@@ -16711,14 +16711,18 @@ impl Store {
     }
 
     pub async fn delete_issue(&self, id: Uuid) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        if let Some(why) = workspace_services::busy_with_task_on(&mut tx, id).await? {
+            return Err(StoreError::Conflict(why.to_owned()));
+        }
         let res = sqlx::query("DELETE FROM issues WHERE id = ?")
             .bind(id.to_string())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound(format!("issue {id}")));
         }
-        Ok(())
+        Ok(tx.commit().await?)
     }
 
     pub async fn soft_delete_comment(

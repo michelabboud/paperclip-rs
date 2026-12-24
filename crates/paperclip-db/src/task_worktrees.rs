@@ -78,6 +78,11 @@ pub struct MadeWorktree {
     pub base: String,
     pub base_hash: String,
     pub branch_created: bool,
+    /// Closing it and starting its services need them.
+    pub commands: WorktreeCommands,
+    pub prepared: bool,
+    /// What was asked for without the right to name commands.
+    pub not_agreed: Option<String>,
 }
 
 /// For one that no run looked at in this way.
@@ -102,6 +107,8 @@ const REOPENING: &str = "reopening";
 pub(super) const OWN: &str = "ownConfig";
 /// The branches that closing it made before it was opened again.
 const RESCUED: &str = "rescued";
+/// Its folder is not there, or not whole yet.
+pub(super) const MAKING: &str = "making";
 
 /// Whether somebody who may name commands agreed to what the worktree was
 /// made from. Not known when its task is gone, or no run looked at that.
@@ -526,6 +533,9 @@ impl Store {
             found.not_agreed.clone_from(&new.not_agreed);
         }
         metadata[NOT_AGREED] = json!(found.not_agreed);
+        if !new.taken {
+            metadata[MAKING] = json!(true);
+        }
         bind_on(&mut tx, owner, found.id, metadata).await?;
         // One that was never made, and is not wanted under that name now.
         sqlx::query(
@@ -541,8 +551,8 @@ impl Store {
         Ok((found, fresh))
     }
 
-    /// It is there, and a run begins in it. What it started from is said
-    /// once.
+    /// It is there, and a run begins in it, with these commands. What it
+    /// started from is said once.
     pub async fn open_worktree(&self, id: Uuid, made: &MadeWorktree) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
@@ -575,6 +585,24 @@ impl Store {
             let other = Some(&made.branch).filter(|now| Some(*now) != first.as_ref());
             metadata[LAST_BRANCH] = json!(other);
         }
+        metadata[PREPARED] = json!(made.prepared);
+        metadata[NOT_AGREED] = json!(made.not_agreed);
+        if let Some(metadata) = metadata.as_object_mut() {
+            metadata.remove(MAKING);
+        }
+        if !metadata["config"].is_object() {
+            metadata["config"] = json!({});
+        }
+        for (key, command) in [
+            ("provisionCommand", &made.commands.provision),
+            ("runtimeProvisionCommand", &made.commands.runtime_provision),
+            ("teardownCommand", &made.commands.teardown),
+        ] {
+            // People may have said one for it since the run looked.
+            let own = metadata[OWN][key].as_str().map(str::trim);
+            let own = own.filter(|own| !own.is_empty()).map(str::to_owned);
+            metadata["config"][key] = json!(own.as_ref().or(command.as_ref()));
+        }
         let stamp = fmt_time(now());
         sqlx::query(
             "UPDATE execution_workspaces SET base_ref = CASE WHEN ? = 1 THEN ? \
@@ -592,39 +620,6 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         Ok(tx.commit().await?)
-    }
-
-    /// Save the commands of a worktree, as closing it needs them, and
-    /// whether it is prepared. `not_agreed` is what was asked for without
-    /// the right to name commands.
-    pub async fn note_worktree_commands(
-        &self,
-        id: Uuid,
-        commands: &WorktreeCommands,
-        prepared: bool,
-        not_agreed: Option<&str>,
-    ) -> StoreResult<()> {
-        // What is null goes.
-        let new = json!({
-            PREPARED: prepared,
-            NOT_AGREED: not_agreed,
-            "config": {
-                "provisionCommand": commands.provision,
-                "runtimeProvisionCommand": commands.runtime_provision,
-                "teardownCommand": commands.teardown,
-            },
-        });
-        sqlx::query(
-            "UPDATE execution_workspaces SET metadata_json = json_patch( \
-               CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, ?), \
-             updated_at = ? WHERE id = ? AND closed_at IS NULL",
-        )
-        .bind(new.to_string())
-        .bind(fmt_time(now()))
-        .bind(id.to_string())
-        .execute(self.pool())
-        .await?;
-        Ok(())
     }
 
     /// Whether the command that prepares it went well since it was made.
