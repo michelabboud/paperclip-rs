@@ -820,7 +820,9 @@ mod tests {
         sqlx::query(
             "INSERT INTO routine_revisions \
                  (id, company_id, routine_id, revision_number, title, description, snapshot, created_at) \
-             VALUES (?, ?, ?, 1, ?, ?, '{}', ?)",
+             VALUES (?, ?, ?, 1, ?, ?, '{}', ?) \
+             ON CONFLICT (routine_id, revision_number) DO UPDATE SET \
+               id = excluded.id, description = excluded.description",
         )
         .bind(revision_id.to_string())
         .bind(company_id.to_string())

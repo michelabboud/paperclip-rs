@@ -1143,7 +1143,11 @@ async fn cases_and_routines_follow_what_they_were_made_from() {
         (OWNER, false, true),
         (STRANGER, false, false),
     ] {
-        for path in [routines.clone(), format!("/api/routines/{id}")] {
+        for path in [
+            routines.clone(),
+            format!("/api/routines/{id}"),
+            format!("/api/routines/{id}/revisions"),
+        ] {
             let (status, body) = w.send("GET", &path, key, None).await;
             assert_eq!(status, StatusCode::OK, "{key} {body}");
             assert!(body.to_string().contains("Weekly"), "{key} {body}");
@@ -1155,6 +1159,10 @@ async fn cases_and_routines_follow_what_they_were_made_from() {
         let linked = runs[0]["linkedIssueId"] == json!(secret);
         assert_eq!(linked, task, "{key} {runs}");
     }
+    // Its history is for whoever manages it: people, or its own agent.
+    let history = format!("/api/routines/{id}/revisions");
+    let (status, _) = w.send("GET", &history, AGENT, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

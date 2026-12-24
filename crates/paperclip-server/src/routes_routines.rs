@@ -46,8 +46,10 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::services::routines::{RoutineError, WebhookDelivery, fire_routine, next_fire_after};
+use paperclip_db::routine_revisions::NewRoutineTrigger;
 use paperclip_db::{NewSecretAccessEvent, SecretRow};
 
+use crate::services::authorization::issue_creator;
 use crate::services::secrets::{global_provider, record_secret_access_event};
 
 pub fn routes() -> Router<AppState> {
@@ -60,6 +62,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/routines/{id}/run", post(run_routine))
         .route("/api/routines/{id}/triggers", post(create_trigger))
         .route("/api/routines/{id}/runs", get(list_runs))
+        .route("/api/routines/{id}/revisions", get(list_revisions))
         // Public webhook fire (no Actor): HMAC-authenticated by the
         // handler itself (contract section 9). Unknown publicId
         // answers 404; every authentication failure answers 401.
@@ -277,8 +280,21 @@ async fn create_routine(
             assignee_agent_id,
             priority,
             folder_id,
+            &issue_creator(&actor),
         )
         .await?;
+    log_revision(
+        &state,
+        &actor,
+        &routine,
+        Some(&json!({
+            "id": routine["latestRevisionId"],
+            "revisionNumber": routine["latestRevisionNumber"],
+            "changeSummary": "Created routine",
+            "snapshot": { "triggers": [] },
+        })),
+    )
+    .await?;
     Ok((
         StatusCode::CREATED,
         shown_one(&state, &actor, routine).await?,
@@ -363,7 +379,10 @@ async fn patch_routine(
         result = state.store.set_routine_folder(id, folder_id).await?;
     }
     if let Some(status) = &status {
-        result = state.store.set_routine_status(id, status).await?;
+        let by = issue_creator(&actor);
+        let (updated, revision) = state.store.set_routine_status(id, status, &by).await?;
+        log_revision(&state, &actor, &updated, revision.as_ref()).await?;
+        result = updated;
     }
     shown_one(&state, &actor, result).await
 }
@@ -451,18 +470,18 @@ async fn create_trigger(
                 next_fire_after(expression, paperclip_domain::now()).ok_or_else(|| {
                     ApiError::validation("invalid cron expression or no upcoming fire time")
                 })?;
-            let trigger_id = state
+            let new = NewRoutineTrigger {
+                kind: "schedule",
+                cron_expression: Some(expression),
+                timezone: body.timezone.as_deref(),
+                next_run_at: Some(next_run_at),
+                ..Default::default()
+            };
+            let (trigger_id, revision) = state
                 .store
-                .create_routine_trigger(
-                    company_id,
-                    id,
-                    "schedule",
-                    Some(expression),
-                    body.timezone.as_deref(),
-                    Some(next_run_at),
-                    None,
-                )
+                .add_routine_trigger(company_id, id, &new, &issue_creator(&actor))
                 .await?;
+            log_revision(&state, &actor, &routine, Some(&revision)).await?;
             Ok((
                 StatusCode::CREATED,
                 Json(json!({
@@ -520,27 +539,19 @@ async fn create_trigger(
                 ));
             }
             let public_id = format!("rt_{}", Uuid::new_v4().simple());
-            let trigger_id = state
+            let new = NewRoutineTrigger {
+                kind: "webhook",
+                public_id: Some(&public_id),
+                secret_id: Some(secret_id),
+                replay_window_sec: body.replay_window_sec,
+                signing_mode: Some(signing_mode),
+                ..Default::default()
+            };
+            let (trigger_id, revision) = state
                 .store
-                .create_routine_trigger(
-                    company_id,
-                    id,
-                    "webhook",
-                    None,
-                    None,
-                    None,
-                    Some(&public_id),
-                )
+                .add_routine_trigger(company_id, id, &new, &issue_creator(&actor))
                 .await?;
-            state
-                .store
-                .set_routine_trigger_webhook_secret(
-                    trigger_id,
-                    Some(secret_id),
-                    body.replay_window_sec,
-                    Some(signing_mode),
-                )
-                .await?;
+            log_revision(&state, &actor, &routine, Some(&revision)).await?;
             let mut response = json!({
                 "id": trigger_id.to_string(),
                 "kind": "webhook",
@@ -568,6 +579,67 @@ async fn list_runs(
     let company_id = routine_company(&load_routine(&state, &actor, id).await?)?;
     let runs = state.store.list_routine_runs(id).await?;
     Ok(Json(json!(shown(&state, &actor, company_id, runs).await?)))
+}
+
+/// File a new revision in the company's feed (TS
+/// `logRoutineRevisionCreated`): that there is one, not what is in it.
+async fn log_revision(
+    state: &AppState,
+    actor: &Actor,
+    routine: &Value,
+    revision: Option<&Value>,
+) -> Result<(), ApiError> {
+    let Some(revision) = revision else {
+        return Ok(());
+    };
+    let id = routine["id"].as_str().unwrap_or_default();
+    let id = Uuid::parse_str(id).map_err(|_| ApiError::internal("routine row missing id"))?;
+    let details = json!({
+        "revisionId": revision["id"],
+        "revisionNumber": revision["revisionNumber"],
+        "changeSummary": revision["changeSummary"],
+        "triggerCount": revision["snapshot"]["triggers"].as_array().map(Vec::len),
+    });
+    crate::routes_privacy::log_change(
+        state,
+        actor,
+        routine_company(routine)?,
+        "routine.revision_created",
+        ("routine", id),
+        &details,
+    )
+    .await
+}
+
+/// The routine's history, for whoever manages it.
+async fn list_revisions(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = path_uuid(&id)?;
+    let routine = load_routine(&state, &actor, id).await?;
+    require_board_or_assignee(&actor, &routine)?;
+    let company_id = routine_company(&routine)?;
+    let mut revisions = state.store.list_routine_revisions(company_id, id).await?;
+    // Each one names the project and task the routine worked in then.
+    let routines: Vec<Value> = revisions
+        .iter_mut()
+        .map(|revision| revision["snapshot"]["routine"].take())
+        .collect();
+    let routines = shown(&state, &actor, company_id, routines).await?;
+    for (revision, routine) in revisions.iter_mut().zip(routines) {
+        revision["snapshot"]["routine"] = routine;
+    }
+    crate::services::authorization::blank_hidden_runs(
+        &state.store,
+        &actor,
+        company_id,
+        &mut revisions,
+        "createdByRunId",
+    )
+    .await?;
+    Ok(Json(json!(revisions)))
 }
 
 // -- public webhook fire (Phase 8 contract section 9, S7) -------------------
@@ -1229,6 +1301,106 @@ mod tests {
             now_ms,
             300
         ));
+    }
+
+    /// Every change is kept, newest first, and nothing is kept twice.
+    #[tokio::test]
+    async fn a_routine_keeps_its_history() {
+        let store = Store::connect_memory().await.expect("memory store");
+        let company = store.create_company("Acme", "HIS").await.expect("company");
+        let config = crate::config::Config::from_getter(|_| None).expect("local config");
+        let ciphertext = global_provider(&config)
+            .expect("provider")
+            .encrypt(&company.id.to_string(), WEBHOOK_SECRET)
+            .expect("encrypt");
+        let secret = store
+            .create_secret(company.id, "wh", "company", &ciphertext, None)
+            .await
+            .expect("secret");
+        let router = routes().with_state(AppState::new(store.clone(), config));
+        let call = async |method: &str, path: String, body: Value| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            send(router.clone(), peered(request)).await
+        };
+        let routines = format!("/api/companies/{}/routines", company.id);
+        let (status, made) = call("POST", routines, json!({ "title": "Daily" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        assert_eq!(made["latestRevisionNumber"], 1);
+        let one = format!("/api/routines/{}", made["id"].as_str().expect("id"));
+        for (method, tail, body) in [
+            ("PATCH", "", json!({ "status": "paused" })),
+            // Already so.
+            ("PATCH", "", json!({ "status": "paused" })),
+            (
+                "POST",
+                "/triggers",
+                json!({ "kind": "schedule", "cronExpression": "0 9 * * *" }),
+            ),
+            (
+                "POST",
+                "/triggers",
+                json!({ "kind": "webhook", "secretId": secret, "signingMode": "bearer" }),
+            ),
+            // Refused, so not part of the history.
+            ("PATCH", "", json!({ "status": "sleeping" })),
+        ] {
+            let (status, body) = call(method, format!("{one}{tail}"), body).await;
+            assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        }
+        let (status, history) = call("GET", format!("{one}/revisions"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{history}");
+        let history = history.as_array().expect("list").clone();
+        let told: Vec<_> = history
+            .iter()
+            .map(|row| {
+                (
+                    row["revisionNumber"].as_i64().expect("number"),
+                    row["changeSummary"].as_str().expect("summary"),
+                    row["snapshot"]["routine"]["status"]
+                        .as_str()
+                        .expect("status"),
+                    row["snapshot"]["triggers"]
+                        .as_array()
+                        .expect("triggers")
+                        .len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (4, "Created webhook trigger", "paused", 2),
+                (3, "Created schedule trigger", "paused", 1),
+                (2, "Updated routine", "paused", 0),
+                (1, "Created routine", "active", 0),
+            ]
+        );
+        assert_eq!(
+            history[0]["snapshot"]["triggers"][1]["signingMode"],
+            "bearer"
+        );
+        // Neither the secret nor which one it is.
+        let all = json!(history).to_string();
+        assert!(!all.contains(WEBHOOK_SECRET) && !all.contains(&secret.to_string()));
+        let (_, routine) = call("GET", one.clone(), Value::Null).await;
+        assert_eq!(routine["latestRevisionId"], history[0]["id"]);
+        assert_eq!(routine["latestRevisionNumber"], 4);
+        let filed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_log WHERE action = 'routine.revision_created'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .expect("feed");
+        assert_eq!(filed, 4);
+        let missing = format!("/api/routines/{}/revisions", Uuid::new_v4());
+        let (status, _) = call("GET", missing, Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

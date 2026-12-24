@@ -53,6 +53,6 @@ before the next slice builds on it.
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
   crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0110.
+  0111.
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.

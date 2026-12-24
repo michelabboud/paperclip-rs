@@ -839,7 +839,7 @@ async fn patch_issue(
         let details = json!({ "from": issue.visibility, "to": updated.visibility });
         let entity = ("issue", id);
         let action = "issue.visibility_changed";
-        crate::routes_privacy::log_privacy_change(
+        crate::routes_privacy::log_change(
             &state,
             &actor,
             issue.company_id,

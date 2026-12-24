@@ -139,9 +139,10 @@ pub(crate) async fn require_project_privacy_manager(
     Err(denied())
 }
 
-/// Filed under the task or project, so only its readers see it. TS files
+/// File a change in the feed. Changes of privacy go under the task or
+/// project itself, so only its readers see them. TS files
 /// grants under a type of their own, which every member can read.
-pub(crate) async fn log_privacy_change(
+pub(crate) async fn log_change(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -196,7 +197,7 @@ pub(crate) async fn change_project_privacy(
                     "subjectType": member.subject_type, "subjectId": member.subject_id,
                 });
                 let (action, on) = ("project.access_member_removed", ("project", id));
-                log_privacy_change(state, actor, company_id, action, on, &details).await?;
+                log_change(state, actor, company_id, action, on, &details).await?;
             }
         }
         let mut details = json!({ "from": project.visibility, "to": updated.visibility });
@@ -206,7 +207,7 @@ pub(crate) async fn change_project_privacy(
             details["privacyOwnerUserId"] = json!(now.privacy_owner_user_id);
         }
         let action = "project.visibility_changed";
-        log_privacy_change(state, actor, company_id, action, ("project", id), &details).await?;
+        log_change(state, actor, company_id, action, ("project", id), &details).await?;
     }
     Ok(())
 }
@@ -295,7 +296,7 @@ async fn create_grant(
             "grantId": grant.id, "subjectType": kind, "subjectId": subject, "source": grant.source,
         });
         let (action, on) = ("issue_access_grant.created", ("issue", issue.id));
-        log_privacy_change(&state, &actor, company_id, action, on, &details).await?;
+        log_change(&state, &actor, company_id, action, on, &details).await?;
     }
     let status = if created {
         StatusCode::CREATED
@@ -322,7 +323,7 @@ async fn revoke_grant(
         "grantId": grant.id, "subjectType": grant.subject_type, "subjectId": grant.subject_id,
     });
     let (action, on) = ("issue_access_grant.revoked", ("issue", issue.id));
-    log_privacy_change(&state, &actor, issue.company_id, action, on, &details).await?;
+    log_change(&state, &actor, issue.company_id, action, on, &details).await?;
     Ok(Json(grant).into_response())
 }
 
@@ -370,7 +371,7 @@ async fn add_member(
         .ok_or_else(|| ApiError::conflict("The member was removed meanwhile"))?;
     let details = json!({ "subjectType": kind, "subjectId": subject });
     let (action, on) = ("project.access_member_added", ("project", project.id));
-    log_privacy_change(&state, &actor, company_id, action, on, &details).await?;
+    log_change(&state, &actor, company_id, action, on, &details).await?;
     Ok((StatusCode::CREATED, Json(member)).into_response())
 }
 
@@ -410,6 +411,6 @@ async fn remove_member(
         "subjectType": member.subject_type, "subjectId": member.subject_id,
     });
     let (action, on) = ("project.access_member_removed", ("project", project.id));
-    log_privacy_change(&state, &actor, company_id, action, on, &details).await?;
+    log_change(&state, &actor, company_id, action, on, &details).await?;
     Ok(Json(member).into_response())
 }

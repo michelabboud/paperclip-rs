@@ -356,6 +356,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[107], "0108_ai_provider_defaults");
         assert_eq!(versions[108], "0109_task_privacy");
         assert_eq!(versions[109], "0110_chat_responsible_person");
+        assert_eq!(versions[110], "0111_routine_revision_runs");
     });
 }
 
@@ -3590,7 +3591,9 @@ async fn identity_revision(
     sqlx::query(
         "INSERT INTO routine_revisions \
          (id, company_id, routine_id, revision_number, title, description, snapshot, responsible_user_id, created_at) \
-         VALUES (?, ?, ?, ?, 't', 'd', '{}', ?, ?)",
+         VALUES (?, ?, ?, ?, 't', 'd', '{}', ?, ?) \
+         ON CONFLICT (routine_id, revision_number) DO UPDATE SET \
+           id = excluded.id, responsible_user_id = excluded.responsible_user_id",
     )
     .bind(id.to_string())
     .bind(company_id.to_string())
@@ -3641,6 +3644,13 @@ fn run_identity_routine_revision_pick_and_capture() {
         let rev2 = identity_revision(&store, company.id, routine_id, 2, Some(r_new)).await;
         // A revision under another routine/company must not leak.
         identity_revision(&store, other_company.id, routine_id, 9, Some(r_old)).await;
+
+        // A routine from before there was a history.
+        sqlx::query("DELETE FROM routine_revisions WHERE routine_id = ?")
+            .bind(bare_routine.to_string())
+            .execute(store.pool())
+            .await
+            .expect("no history");
 
         // D44: latest pick is company+routine scoped, max number.
         assert_eq!(

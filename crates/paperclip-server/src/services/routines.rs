@@ -622,7 +622,10 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
                 cron_expression = ?cron_expression,
                 "invalid cron expression; disabling trigger"
             );
-            if let Err(e) = store.set_trigger_enabled(trigger_id, false).await {
+            if let Err(e) = store
+                .turn_off_routine_trigger(trigger_id, &paperclip_db::IssueCreator::default())
+                .await
+            {
                 tracing::error!(
                     trigger_id = %trigger_id,
                     error = %e,
@@ -962,7 +965,11 @@ mod tests {
             .unwrap();
         let _ = due_trigger(&store, company_id, &routine, Some("0 9 * * *"), None).await;
         store
-            .set_routine_status(routine_id(&routine), "paused")
+            .set_routine_status(
+                routine_id(&routine),
+                "paused",
+                &paperclip_db::IssueCreator::default(),
+            )
             .await
             .unwrap();
 
@@ -1021,6 +1028,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(trigger["enabled"], false, "{trigger:?}");
+        let history = store
+            .list_routine_revisions(company_id, routine_id(&routine))
+            .await
+            .unwrap();
+        // Made, given its schedule, and that turned off.
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0]["snapshot"]["triggers"][0]["enabled"], false);
         assert!(
             store
                 .due_schedule_triggers(&fmt_utc(now()))

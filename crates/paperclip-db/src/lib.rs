@@ -19,6 +19,7 @@ pub mod external_objects;
 pub mod issue_privacy;
 pub mod queued_comments;
 pub mod resource_visibility;
+pub mod routine_revisions;
 pub mod tree_control;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -504,6 +505,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0110_chat_responsible_person",
         include_str!("../migrations/0110_chat_responsible_person.sql"),
+    ),
+    (
+        "0111_routine_revision_runs",
+        include_str!("../migrations/0111_routine_revision_runs.sql"),
     ),
 ];
 
@@ -15441,6 +15446,7 @@ impl Store {
             assignee_agent_id,
             priority,
             None,
+            &IssueCreator::default(),
         )
         .await
     }
@@ -15454,6 +15460,7 @@ impl Store {
         assignee_agent_id: Option<Uuid>,
         priority: IssuePriority,
         folder_id: Option<Uuid>,
+        by: &IssueCreator,
     ) -> StoreResult<Value> {
         self.validate_same_company_ref("projects", "project", project_id, company_id)
             .await?;
@@ -15463,6 +15470,7 @@ impl Store {
             .await?;
         let id = new_id();
         let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO routines (id, company_id, title, project_id, goal_id, assignee_agent_id, priority, folder_id, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -15477,13 +15485,15 @@ impl Store {
         .bind(folder_id.map(|u| u.to_string()))
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        routine_revisions::append_on(&mut tx, id, by, "Created routine").await?;
+        tx.commit().await?;
         self.get_routine(id).await
     }
 
     pub async fn get_routine(&self, id: Uuid) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT id,company_id,project_id,goal_id,parent_issue_id,title,description,assignee_agent_id,priority,status,concurrency_policy,catch_up_policy,activity_gate_policy,activity_gate_scope,origin_kind,origin_id,variables,env,latest_revision_number,created_by_agent_id,created_by_user_id,responsible_user_id,updated_by_agent_id,updated_by_user_id,last_triggered_at,last_enqueued_at,created_at,updated_at,folder_id FROM routines WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,project_id,goal_id,parent_issue_id,title,description,assignee_agent_id,priority,status,concurrency_policy,catch_up_policy,activity_gate_policy,activity_gate_scope,origin_kind,origin_id,variables,env,latest_revision_number,created_by_agent_id,created_by_user_id,responsible_user_id,updated_by_agent_id,updated_by_user_id,last_triggered_at,last_enqueued_at,created_at,updated_at,folder_id,(SELECT rev.id FROM routine_revisions rev WHERE rev.routine_id = routines.id AND rev.company_id = routines.company_id ORDER BY rev.revision_number DESC LIMIT 1) AS latest_revision_id FROM routines WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -15498,6 +15508,8 @@ impl Store {
             "goalId": opt_text(&row, "goal_id")?,
             "assigneeAgentId": opt_text(&row, "assignee_agent_id")?,
             "folderId": opt_text(&row, "folder_id")?,
+            "latestRevisionId": opt_text(&row, "latest_revision_id")?,
+            "latestRevisionNumber": int(&row, "latest_revision_number")?,
             "lastTriggeredAt": opt_text(&row, "last_triggered_at")?,
             "createdAt": text(&row, "created_at")?,
             "updatedAt": text(&row, "updated_at")?,
@@ -15518,16 +15530,6 @@ impl Store {
             );
         }
         Ok(out)
-    }
-
-    pub async fn set_routine_status(&self, id: Uuid, status: &str) -> StoreResult<Value> {
-        sqlx::query("UPDATE routines SET status = ?, updated_at = ? WHERE id = ?")
-            .bind(status)
-            .bind(fmt_time(now()))
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        self.get_routine(id).await
     }
 
     pub async fn set_routine_folder(
@@ -15554,30 +15556,18 @@ impl Store {
         next_run_at: Option<OffsetDateTime>,
         public_id: Option<&str>,
     ) -> StoreResult<Uuid> {
-        let id = new_id();
-        let stamp = fmt_time(now());
-        sqlx::query(
-            "INSERT INTO routine_triggers (id, company_id, routine_id, kind, cron_expression, timezone, next_run_at, public_id, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(routine_id.to_string())
-        .bind(kind)
-        .bind(cron_expression)
-        .bind(timezone)
-        .bind(next_run_at.map(fmt_time))
-        .bind(public_id)
-        .bind(&stamp)
-        .bind(&stamp)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| match e {
-            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
-                StoreError::Conflict("public_id already exists".to_owned())
-            }
-            other => StoreError::Database(other),
-        })?;
+        let new = routine_revisions::NewRoutineTrigger {
+            kind,
+            cron_expression,
+            timezone,
+            next_run_at,
+            public_id,
+            ..Default::default()
+        };
+        let by = IssueCreator::default();
+        let (id, _) = self
+            .add_routine_trigger(company_id, routine_id, &new, &by)
+            .await?;
         Ok(id)
     }
 
@@ -15647,16 +15637,6 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(result_row.rows_affected() == 1)
-    }
-
-    pub async fn set_trigger_enabled(&self, trigger_id: Uuid, enabled: bool) -> StoreResult<()> {
-        sqlx::query("UPDATE routine_triggers SET enabled = ?, updated_at = ? WHERE id = ?")
-            .bind(enabled as i64)
-            .bind(fmt_time(now()))
-            .bind(trigger_id.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 
     pub async fn trigger_by_public_id(&self, public_id: &str) -> StoreResult<Value> {
@@ -15746,8 +15726,8 @@ impl Store {
     /// Run-identity step 4 (D44): the routine revision a fire
     /// starts from — the highest-numbered revision row for this
     /// company+routine at fire time (TS caller-read latest;
-    /// fires create no revision), or None when no revision row
-    /// exists yet (the 0064 table has no Rust writers so far).
+    /// fires create no revision), or None for a routine that has not
+    /// changed since its history began (P10).
     pub async fn latest_routine_revision_id(
         &self,
         company_id: Uuid,
