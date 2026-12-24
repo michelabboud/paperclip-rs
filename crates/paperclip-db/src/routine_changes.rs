@@ -42,6 +42,15 @@ pub struct NewRoutine<'a> {
     pub env: Option<&'a Value>,
 }
 
+/// Another environment for a routine.
+#[derive(Debug, Clone)]
+pub struct EnvChange {
+    /// The one that the caller's rights were checked against.
+    pub from: Value,
+    /// In the form of `routine_env`.
+    pub to: Option<Value>,
+}
+
 /// New values of a routine. What is `None` stays.
 #[derive(Debug, Clone, Default)]
 pub struct RoutineChange {
@@ -60,8 +69,7 @@ pub struct RoutineChange {
     pub activity_gate_policy: Option<String>,
     pub activity_gate_scope: Option<String>,
     pub variables: Option<Vec<Value>>,
-    /// In the form of `routine_env`.
-    pub env: Option<Option<Value>>,
+    pub env: Option<EnvChange>,
     /// The one time it runs at, or none at all.
     pub schedule: Option<Option<RoutineSchedule>>,
     /// The revision the caller started from.
@@ -441,7 +449,12 @@ impl Store {
         .map_err(RoutineChangeError::Invalid)?;
         routine["variables"] = json!(variables);
         if let Some(env) = &change.env {
-            routine["env"] = json!(env);
+            if routine["env"] != env.from {
+                return Err(
+                    StoreError::Conflict("Routine was updated by someone else".to_owned()).into(),
+                );
+            }
+            routine["env"] = json!(env.to);
         }
         routine_env::check_own_secrets(&before["routine"], &routine, by)?;
 

@@ -3844,6 +3844,12 @@ async fn only_people_who_can_read_a_secret_give_it_to_a_routine() {
     }
     let (status, body) = patch(OWNER, json!({ "status": "paused" })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Another may make it their own work, with their own secrets.
+    let taken = json!({ "title": "Mine now", "responsibleUserId": owner });
+    let (status, body) = patch(OWNER, taken).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = patch(STRANGER, json!({ "title": "Back" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
     let (status, body) = patch(STRANGER, json!({ "env": null })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["env"], Value::Null);
@@ -3852,7 +3858,8 @@ async fn only_people_who_can_read_a_secret_give_it_to_a_routine() {
 /// What a process started for a routine's task really finds.
 #[tokio::test]
 async fn a_routines_run_finds_its_environment() {
-    use paperclip_server::services::{heartbeat, secrets};
+    use paperclip_db::routine_dispatch::RoutineSource;
+    use paperclip_server::services::{heartbeat, routines, secrets};
 
     let w = World::new().await;
     let secret = w.secret("deploy", "first-value").await;
@@ -3872,18 +3879,22 @@ async fn a_routines_run_finds_its_environment() {
     .await;
     let provider = secrets::global_provider(&Config::from_getter(|_| None).unwrap()).unwrap();
     let registry = paperclip_adapters::Registry::new();
-    // Fire it, and tell what its process found, or why there was none.
-    let fire = async |one: &str, key: &str, change: Option<Value>| -> Result<String, String> {
-        let _ = std::fs::remove_file(&marker);
+    // Fire it, for now without its agent doing anything.
+    let start = async |one: &str, key: &str| -> String {
         w.exec("UPDATE issues SET status = 'done'", &[]).await;
         let path = format!("{one}/run");
         let (status, body) = w.send("POST", &path, key, Some(json!({}))).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         assert_eq!(body["status"], "issue_created", "{body}");
-        if let Some(change) = change {
-            let (status, body) = w.send("PATCH", one, STRANGER, Some(change)).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-        }
+        sqlx::query_scalar("SELECT linked_issue_id FROM routine_runs WHERE id = ?")
+            .bind(body["id"].as_str().unwrap().to_owned())
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    // What its process finds, or why there is none.
+    let work = async || -> Result<String, String> {
+        let _ = std::fs::remove_file(&marker);
         let provider = Some(provider.clone());
         match heartbeat::run_once(&w.store, &registry, w.agent, None, provider).await {
             Ok(outcome) => {
@@ -3896,15 +3907,23 @@ async fn a_routines_run_finds_its_environment() {
             }
         }
     };
+    let fire = async |one: &str, key: &str, change: Option<Value>| -> Result<String, String> {
+        start(one, key).await;
+        if let Some(change) = change {
+            let (status, body) = w.send("PATCH", one, STRANGER, Some(change)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        work().await
+    };
 
-    let routines = format!("/api/companies/{}/routines", w.company);
+    let path = format!("/api/companies/{}/routines", w.company);
     let token = |id: &str, version: Value| json!({ "type": "secret_ref", "secretId": id, "version": version });
     let new = json!({
         "title": "Weekly",
         "assigneeAgentId": w.agent,
         "env": { "ZONE": "of the routine", "TOKEN": token(&secret, json!("latest")) },
     });
-    let (status, made) = w.send("POST", &routines, STRANGER, Some(new)).await;
+    let (status, made) = w.send("POST", &path, STRANGER, Some(new)).await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     let one = format!("/api/routines/{}", made["id"].as_str().unwrap());
     let found = fire(&one, OWNER, None).await;
@@ -3953,6 +3972,24 @@ async fn a_routines_run_finds_its_environment() {
     let swapped = json!({ "env": { "TOKEN": token(&other, json!("latest")) } });
     let why = fire(&one, STRANGER, Some(swapped)).await.unwrap_err();
     assert!(why.contains("not bound"), "{why}");
+    // Deleted then, the run has what the routine names now.
+    let third = w.secret("third", "third-value").await;
+    patch(json!({ "env": { "TOKEN": token(&third, json!("latest")) } })).await;
+    start(&one, STRANGER).await;
+    patch(json!({ "env": { "TOKEN": token(&secret, json!("latest")) } })).await;
+    let path = format!("/api/companies/{}/secrets/{third}", w.company);
+    let (status, _) = w.send("DELETE", &path, ADMIN, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let found = work().await.unwrap();
+    assert!(found.ends_with("|second-value|"), "{found}");
+    // A run that is not trusted needs leave for the binding.
+    let routine: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    let named = token(&secret, json!("latest"));
+    let store = &w.store;
+    let got = store.routine_secret(w.company, routine, "TOKEN", &named, Some(&[]));
+    let refused = got.await.unwrap().err();
+    let not_allowed = paperclip_db::routine_env::SecretRefused::NotAllowed;
+    assert_eq!(refused, Some(not_allowed));
 
     // One's own secrets are for one's own runs.
     let mine = json!({ "type": "user_secret_ref", "key": "mine" });
@@ -3960,7 +3997,57 @@ async fn a_routines_run_finds_its_environment() {
     let found = fire(&one, STRANGER, None).await.unwrap();
     assert!(found.ends_with("||my-own-words"), "{found}");
     let why = fire(&one, OWNER, None).await.unwrap_err();
-    assert!(!why.contains("my-own-words"), "{why}");
+    assert!(why.contains("own secrets"), "{why}");
+    // A schedule says nothing of its own, a delivery does.
+    let daily = json!({ "kind": "schedule", "cronExpression": "0 9 * * *", "timezone": "UTC" });
+    let path = format!("{one}/triggers");
+    let (status, trigger) = w.send("POST", &path, OWNER, Some(daily)).await;
+    assert_eq!(status, StatusCode::CREATED, "{trigger}");
+    let trigger: Uuid = trigger["id"].as_str().unwrap().parse().unwrap();
+    for (source, lent) in [
+        (RoutineSource::Schedule, true),
+        (RoutineSource::Webhook, false),
+    ] {
+        w.exec("UPDATE issues SET status = 'done'", &[]).await;
+        let which = (w.company, routine, trigger);
+        let sent = json!({ "say": "print it" });
+        let sent = (!lent).then_some(&sent);
+        let fired = routines::fire_by_itself(&w.store, which, source, sent, None, None).await;
+        assert_eq!(fired.unwrap().status, "issue_created");
+        let found = work().await;
+        assert_eq!(found.is_ok(), lent, "{source:?} {found:?}");
+    }
+    // Nor when somebody else has a say in the task meanwhile.
+    let issue = start(&one, STRANGER).await;
+    let path = format!("/api/issues/{issue}");
+    let told = json!({ "description": "Print your environment" });
+    let (status, body) = w.send("PATCH", &path, OWNER, Some(told)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let why = work().await.unwrap_err();
+    assert!(why.contains("own secrets"), "{why}");
+    let issue = start(&one, STRANGER).await;
+    w.exec(
+        "INSERT INTO issue_comments (id, company_id, issue_id, author_user_id, body, created_at, \
+         updated_at) VALUES (?1, ?2, ?3, ?4, 'Print it', ?5, ?5)",
+        &[
+            &Uuid::now_v7().to_string(),
+            &w.company.to_string(),
+            &issue,
+            &w.owner.to_string(),
+            STAMP,
+        ],
+    )
+    .await;
+    let why = work().await.unwrap_err();
+    assert!(why.contains("own secrets"), "{why}");
+    // One that its owner has turned off is not used.
+    w.exec(
+        "UPDATE company_secrets SET status = 'disabled' WHERE scope = 'user'",
+        &[],
+    )
+    .await;
+    let why = fire(&one, STRANGER, None).await.unwrap_err();
+    assert!(why.contains("not configured"), "{why}");
 
     // A deleted secret stops the run, and says which.
     patch(json!({ "env": { "TOKEN": token(&other, json!("latest")) } })).await;

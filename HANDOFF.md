@@ -11,9 +11,9 @@ lane/w2-42-recovery-actions. TS original, read-only:
 - W2-17 task privacy, plan docs/plans/parity/w2-17-task-privacy.md:
   done. S1 to S5 are landed, each after an accepted deep review. What
   is left over is in BACKLOG.md.
-- P10 routine history and trigger edits: S1 to S4 landed after two
-  rejected and one accepted deep review (at 9757416). S5, the rules a
-  routine follows when it fires, is next: S5a to S5c in its plan.
+- P10 routine history and trigger edits: S1 to S5a landed. S5b and S5c
+  (schedules, activity gates) landed at ceed16f; S5d
+  (environment variables) is in review. All on lane/p10-routine-history.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
@@ -21,7 +21,8 @@ lane/w2-42-recovery-actions. TS original, read-only:
 
 Sources: docs/plans/parity/wave-{2,4,5}-split.md and the residuals in
 each plan's build record. Running: P10 S5 on lane/p10-routine-history, plan
-docs/plans/parity/p10-routine-history.md. Then P12/P16 (no plan files), W2-34
+docs/plans/parity/p10-routine-history.md. Next: P12 project workspaces, plan
+docs/plans/parity/p12-project-workspaces.md. Then P16 (no plan file), W2-34
 and W2-40 partials, then the W4 cluster (w4-02/w4-03 plans exist;
 w4-30/35/36/37 need plans), deferred b/c slices, remaining wave 5
 (W5-01..19, W5-21, W5-22; W5-01, W5-07 and W5-19 have no
@@ -56,6 +57,6 @@ before the next slice builds on it.
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
   crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0111.
+  0114 (on lane/p10-routine-history).
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.

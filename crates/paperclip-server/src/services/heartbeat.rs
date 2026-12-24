@@ -1007,7 +1007,8 @@ pub(crate) async fn resolve_user_secret_env_for(
                 return Err(err.to_string());
             }
         };
-        let Some(secret) = secret else {
+        // One its owner has turned off is not to be used.
+        let Some(secret) = secret.filter(|secret| secret.status == "active") else {
             fail!(
                 "user_secret_missing",
                 "User secret value is not configured".to_owned()

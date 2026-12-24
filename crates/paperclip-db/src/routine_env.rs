@@ -5,12 +5,13 @@
 //! An environment is kept in one form, which the server checks before it is
 //! saved: each name has `plain`, `secret_ref` or `user_secret_ref`.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::{
-    IssueCreator, SecretRef, Store, StoreError, StoreResult, UserSecretDeclarationRef, parse_uuid,
+    IssueCreator, SecretRef, Store, StoreError, StoreResult, UserSecretDeclarationRef,
+    p10_canonical, p10_sha256_hex, parse_uuid,
 };
 
 /// What secrets are bound to.
@@ -21,7 +22,8 @@ pub const ROUTINE: &str = "routine";
 pub struct RoutineRunEnv {
     pub routine_id: Uuid,
     pub env: Value,
-    /// Whose own secrets it may name.
+    /// Whose own secrets this run may use. Nobody's when somebody else had
+    /// a say in what the run does.
     pub person: Option<String>,
 }
 
@@ -61,17 +63,21 @@ fn selector(binding: &Value) -> String {
 
 /// Whoever says what a routine does could have a person's own secrets
 /// handed out. So while its environment names those, only that person
-/// changes what it does (different from TS). The operator of a local
+/// changes what it does (different from TS). Others may take them out, or
+/// make it work for themselves: it then uses theirs. The operator of a local
 /// installation has no name, and may.
 pub(crate) fn check_own_secrets(
     before: &Value,
     after: &Value,
     by: &IssueCreator,
 ) -> StoreResult<()> {
-    const SAYS: [&str; 6] = [
+    const SAYS: [&str; 9] = [
         "title",
         "description",
         "assigneeAgentId",
+        "projectId",
+        "goalId",
+        "parentIssueId",
         "variables",
         "env",
         "responsibleUserId",
@@ -146,17 +152,56 @@ pub(crate) async fn bind_on(
     Ok(())
 }
 
+/// What a task tells its agent to do, and which agent.
+pub(crate) async fn words_mark_on(conn: &mut AnyConnection, issue_id: Uuid) -> StoreResult<String> {
+    let row = sqlx::query("SELECT title, description, assignee_agent_id FROM issues WHERE id = ?")
+        .bind(issue_id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+    let field = |name: &str| -> StoreResult<Option<String>> { Ok(row.try_get(name)?) };
+    Ok(p10_sha256_hex(&p10_canonical(&json!({
+        "title": field("title")?,
+        "description": field("description")?,
+        "assigneeAgentId": field("assignee_agent_id")?,
+    }))))
+}
+
+/// Whether the task still says what it was made with, and nobody but this
+/// person and its own agent has written under it.
+async fn says_the_same_on(
+    conn: &mut AnyConnection,
+    issue_id: Uuid,
+    mark: &str,
+    person: &str,
+) -> StoreResult<bool> {
+    if words_mark_on(conn, issue_id).await? != mark {
+        return Ok(false);
+    }
+    let other: Option<String> = sqlx::query_scalar(
+        "SELECT c.id FROM issue_comments c JOIN issues i ON i.id = c.issue_id \
+         WHERE c.issue_id = ? AND ((c.author_user_id IS NOT NULL AND c.author_user_id <> ?) \
+           OR (c.author_agent_id IS NOT NULL \
+             AND c.author_agent_id <> COALESCE(i.assignee_agent_id, ''))) \
+         LIMIT 1",
+    )
+    .bind(issue_id.to_string())
+    .bind(person.to_owned())
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(other.is_none())
+}
+
 impl Store {
     /// The environment for a run on this task, when a routine made it: as
-    /// it was when the routine fired. A secret that the routine has let go
-    /// of and that is deleted since is left out, as in TS.
+    /// it was when the routine fired. For a secret that is deleted since, it
+    /// has what the routine has under that name now, or nothing, as in TS.
     pub async fn routine_run_env(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
     ) -> StoreResult<Option<RoutineRunEnv>> {
         let row = sqlx::query(
-            "SELECT r.id, r.env, r.responsible_user_id, v.snapshot FROM issues i \
+            "SELECT r.id, r.env, r.responsible_user_id, f.own_words_mark, v.snapshot FROM issues i \
              JOIN routines r ON r.id = i.origin_id AND r.company_id = i.company_id \
              LEFT JOIN routine_runs f ON f.id = i.origin_run_id AND f.routine_id = r.id \
              LEFT JOIN routine_revisions v ON v.id = f.routine_revision_id \
@@ -179,11 +224,12 @@ impl Store {
         };
         let current = stored("env")?;
         let fired = stored("snapshot")?["routine"].take();
-        let (mut env, person) = if fired.is_object() {
+        let now_for: Option<String> = row.try_get("responsible_user_id")?;
+        let (mut env, mut person) = if fired.is_object() {
             let person = fired["responsibleUserId"].as_str().map(str::to_owned);
             (fired["env"].clone(), person)
         } else {
-            (current.clone(), row.try_get("responsible_user_id")?)
+            (current.clone(), now_for.clone())
         };
         let mut gone = Vec::new();
         for (name, binding) in entries(&env) {
@@ -202,11 +248,34 @@ impl Store {
                 gone.push(name.clone());
             }
         }
-        if let Some(env) = env.as_object_mut() {
-            env.retain(|name, _| !gone.contains(name));
+        for name in gone {
+            let now = current[&name].clone();
+            if now["type"] == "user_secret_ref" && now_for != person {
+                person = None;
+            }
+            if let Some(env) = env.as_object_mut() {
+                if now.is_null() {
+                    env.remove(&name);
+                } else {
+                    env.insert(name, now);
+                }
+            }
         }
         if entries(&env).next().is_none() {
             return Ok(None);
+        }
+        if names_own_secrets(&env)
+            && let Some(theirs) = &person
+        {
+            let mark: Option<String> = row.try_get("own_words_mark")?;
+            let mut conn = self.pool().acquire().await?;
+            let same = match mark {
+                Some(mark) => says_the_same_on(&mut conn, issue_id, &mark, theirs).await?,
+                None => false,
+            };
+            if !same {
+                person = None;
+            }
         }
         let routine_id = parse_uuid("id", &row.try_get::<String, _>("id")?)?;
         Ok(Some(RoutineRunEnv {
@@ -271,7 +340,12 @@ impl Store {
             let Some(material) = material else {
                 return Ok(Err(SecretRefused::NoSuchVersion));
             };
-            (found.version, found.ciphertext) = (wanted, material);
+            let material: Value = serde_json::from_str(&material)
+                .map_err(|err| StoreError::InvalidJson("material".to_owned(), err.to_string()))?;
+            let Some(ciphertext) = material["ciphertext"].as_str() else {
+                return Ok(Err(SecretRefused::NoSuchVersion));
+            };
+            (found.version, found.ciphertext) = (wanted, ciphertext.to_owned());
         }
         Ok(Ok(found))
     }

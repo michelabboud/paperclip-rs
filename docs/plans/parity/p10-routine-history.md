@@ -169,16 +169,23 @@ changes only status and folder.
 - E37 A plain value that looks like a secret is refused, as everyone who
   sees the routine sees it; TS does that in strict mode only. Names that
   only the server sets, and those that change how a shell starts, are
-  refused, and left out of a run. At most 100 names, 32 KiB each.
+  refused, and left out of a run. Numbers up to nine digits, `true` and
+  `false` are never taken for secrets. At most 100 names, 32 KiB each.
 - E38 A person's own secrets are used only in runs that work for the
-  person the routine works for. While its environment names any, only that
-  person changes its words, variables, agent, person or environment. TS
-  has neither rule.
+  person the routine works for, and that a schedule or that person started;
+  never for a webhook, a start by someone else or by an agent. The run
+  fails once somebody else has changed the task's words or agent, or
+  written under it. While a routine names any, only that person changes its
+  words, variables, agent, place or environment; others may take the
+  secrets out, or make the routine work for themselves, and it then uses
+  theirs. What else an agent reads, such as documents, is not looked at.
+  Only the latest version can be named, and one that its owner turned off
+  is not used. TS has only this last rule.
 - E39 A run has the environment of the revision that fired it. A company
   secret has to be bound to the routine still, and be there; otherwise the
-  run fails and says which name is the trouble. One that the routine let
-  go of and that is deleted since is left out, as in TS. Each use is noted
-  with the secret, for the routine.
+  run fails and says which name is the trouble. For one that is deleted
+  since, it has what the routine has under that name now, or nothing, as in
+  TS. Each use, and each refusal, is noted with the secret.
 - E40 Static leases (`class_3_static_lease`) are refused here; no list of
   approved ones exists in this port.
 

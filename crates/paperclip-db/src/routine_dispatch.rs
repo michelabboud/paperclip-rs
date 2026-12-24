@@ -13,6 +13,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, privacy_root_under, run_source_issue_on};
+use super::routine_env::words_mark_on;
 use super::routine_revisions::{check_places_on, latest_on};
 use super::routine_variables::{self, Values};
 use super::tree_control::owe_run_on;
@@ -120,6 +121,8 @@ struct Firing {
     project: Option<Uuid>,
     revision: Option<Uuid>,
     responsible: Option<String>,
+    /// Nobody but the routine's person had a say in what this run does.
+    own_words: bool,
     fingerprint: String,
 }
 
@@ -278,11 +281,12 @@ async fn prepare_on(
         .unwrap_or_default();
     let revision = optional_uuid(&latest, "id")?;
     let person = request.by.user_id.clone();
-    let responsible = person.filter(|id| identity_stampable(id)).or_else(|| {
-        let theirs = latest["responsibleUserId"].as_str();
-        let theirs = theirs.or_else(|| routine["responsibleUserId"].as_str());
-        theirs.map(str::to_owned)
-    });
+    let theirs = latest["responsibleUserId"].as_str();
+    let theirs = theirs.or_else(|| routine["responsibleUserId"].as_str());
+    let own_words = theirs.is_some()
+        && (request.source == RoutineSource::Schedule || person.as_deref() == theirs);
+    let responsible = person.filter(|id| identity_stampable(id));
+    let responsible = responsible.or_else(|| theirs.map(str::to_owned));
     let assignee = match request.assignee_agent_id {
         Some(agent) => Some(agent),
         None => optional_uuid(&routine, "assigneeAgentId")?,
@@ -314,6 +318,7 @@ async fn prepare_on(
         project,
         revision,
         responsible,
+        own_words,
         fingerprint,
     })
 }
@@ -369,6 +374,8 @@ struct Outcome<'a> {
     issue: Option<Uuid>,
     joined: Option<String>,
     failure: Option<String>,
+    /// See `routine_env::words_mark_on`.
+    own_words: Option<String>,
 }
 
 /// Save the run, and on the routine and its trigger that it fired.
@@ -388,8 +395,8 @@ async fn record_on(
         "INSERT INTO routine_runs (id, company_id, routine_id, trigger_id, source, status, \
          triggered_at, responsible_user_id, idempotency_key, trigger_payload, linked_issue_id, \
          failure_reason, routine_revision_id, dispatch_fingerprint, coalesced_into_run_id, \
-         completed_at, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         completed_at, own_words_mark, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(outcome.run_id.to_string())
     .bind(request.company_id.to_string())
@@ -415,6 +422,7 @@ async fn record_on(
     )
     .bind(outcome.joined.clone())
     .bind(done.then(|| stamp.clone()))
+    .bind(outcome.own_words.clone())
     .bind(&stamp)
     .bind(&stamp)
     .execute(&mut *conn)
@@ -508,6 +516,7 @@ impl Store {
             issue: None,
             joined: None,
             failure: Some(reason.to_owned()),
+            own_words: None,
         };
         record_on(&mut tx, request, Some(&firing), &outcome).await?;
         tx.commit().await?;
@@ -527,6 +536,7 @@ impl Store {
             issue: None,
             joined: None,
             failure: Some(failure.told()),
+            own_words: None,
         };
         record_on(&mut tx, request, Some(firing), &outcome).await?;
         tx.commit().await?;
@@ -557,6 +567,7 @@ impl Store {
                 issue: Some(issue),
                 joined: Some(joined),
                 failure: None,
+                own_words: None,
             };
             record_on(conn, request, Some(firing), &outcome).await?;
             return Ok(DispatchedRoutine {
@@ -616,12 +627,18 @@ impl Store {
         .bind(issue_id.to_string())
         .execute(&mut *conn)
         .await?;
+        let own_words = if firing.own_words {
+            Some(words_mark_on(conn, issue_id).await?)
+        } else {
+            None
+        };
         let outcome = Outcome {
             run_id,
             status: "issue_created",
             issue: Some(issue_id),
             joined: None,
             failure: None,
+            own_words,
         };
         record_on(conn, request, Some(firing), &outcome).await?;
 

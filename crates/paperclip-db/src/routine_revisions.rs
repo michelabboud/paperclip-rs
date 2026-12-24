@@ -102,6 +102,8 @@ pub struct RoutineRestore<'a> {
     pub revision_id: Uuid,
     /// Whoever restores must be able to read where the routine worked.
     pub scope: &'a ReadScope,
+    /// The environment that their rights were checked against.
+    pub env_from: &'a Value,
     /// One new secret for each webhook of the revision, by trigger ID.
     /// Only a webhook that was deleted since takes its one.
     pub secrets: &'a HashMap<Uuid, SealedSecret>,
@@ -773,9 +775,8 @@ impl Store {
 
     /// Put a routine and its triggers back as they were in a revision
     /// (TS `restoreRevision`), which makes a new one. The person it works
-    /// for stays, and so do its environment variables: nothing here edits
-    /// or reads those yet. The caller has checked who it goes to and how
-    /// its webhooks are signed.
+    /// for stays. The caller has checked who it goes to, how its webhooks are
+    /// signed, and who may bring its environment variables back.
     pub async fn restore_routine_revision(
         &self,
         restore: &RoutineRestore<'_>,
@@ -812,6 +813,11 @@ impl Store {
         check_places_on(&mut tx, company, restore.scope, &places).await?;
         // Whom it works for is not brought back.
         routine["responsibleUserId"] = now_in["responsibleUserId"].clone();
+        if now_in["env"] != *restore.env_from {
+            return Err(StoreError::Conflict(
+                "Routine was updated by someone else".to_owned(),
+            ));
+        }
         routine_env::check_own_secrets(&now_in, &routine, by)?;
         if routine["env"] != now_in["env"] {
             routine_env::bind_on(&mut tx, company, routine_id, &routine["env"]).await?;

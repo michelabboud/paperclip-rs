@@ -523,6 +523,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0113_routine_webhook_tests",
         include_str!("../migrations/0113_routine_webhook_tests.sql"),
     ),
+    (
+        "0114_routine_own_secrets",
+        include_str!("../migrations/0114_routine_own_secrets.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

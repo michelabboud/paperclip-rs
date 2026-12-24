@@ -1,0 +1,76 @@
+# P12 Project workspaces
+
+Status: written 2026-12-24, not started. Dev mode as the project. A
+workspace names folders on the host and commands to run there, so every
+slice is on the security floor (deep review per slice).
+Owner: the coordinating Claude session, on `lane/p12-project-workspaces`.
+TS original: `routes/projects.ts:684-1085`, `services/projects.ts:1188-1530`,
+`services/project-workspace-runtime-config.ts`,
+`routes/workspace-command-authz.ts`, `services/workspace-runtime.ts`.
+
+## Threat sketch
+
+- Someone points a workspace at a folder of the host that is not the
+  company's. In this port that also makes it a folder skills may be
+  imported from (`skill_access.rs`, `list_project_workspace_roots`), so
+  its files could be read.
+- An agent stores a command that the host runs later, outside its own
+  sandbox and rights.
+- Someone reads the folders, repositories or settings of a private project,
+  or finds out that it exists.
+- A repository address holds a name and password, which everyone who sees
+  the project then sees.
+- Settings (`metadata`) hold a secret, or carry a run configuration past
+  the check on commands.
+- Two callers change workspaces at once and the project ends with no
+  primary workspace, or two.
+
+## What is there
+
+`project_workspaces` (0001) without `remote_provider`,
+`remote_workspace_ref` and `shared_workspace_key`; rows come only from an
+import of a company. `workspace_runtime_services` and
+`execution_workspaces` (0015) are only read. Nothing here starts services.
+
+## Slices
+
+1. **S1 Managing them.** `GET` and `POST /projects/:id/workspaces`,
+   `PATCH` and `DELETE .../:workspaceId`, one migration for the three
+   columns. The first one is primary; there is always exactly one while
+   any is left. Each change is one transaction with its feed entry.
+2. **S2 Jobs.** `POST .../runtime-commands/run` and
+   `.../runtime-services/run`: one configured job, run in the workspace's
+   folder with a time limit and capped output, recorded as a workspace
+   operation.
+3. **S3 Services.** `start`, `stop` and `restart`: long-running programs,
+   their state after a restart of the server, and stopping only what this
+   server started. Shares its parts with W2-40 (execution workspaces),
+   which is planned together with it before it starts.
+
+## Order
+
+S1, S2, then the plan for W2-40, then S3 with it. S1 needs nothing else.
+
+## Decisions
+
+- W1 Changing workspaces needs `tasks:assign`, as in TS, for people. Read
+  access to the project comes first: a project the caller may not open
+  answers as a missing one.
+- W2 Agents may not store commands, as in TS. TS checks `cleanupCommand`
+  and the run configuration; here `setupCommand` counts too, and so does
+  a run configuration inside `metadata`, which TS lets through.
+- W3 Naming a folder of the host is for owners and administrators of the
+  company and of the installation. TS lets everyone who may assign tasks
+  do it, agents included. A folder is given as an absolute path without
+  `..`; whether it is there is not told.
+- W4 A repository address is `https`, `http`, `ssh` or `git`, and one with
+  a password in it is refused. TS takes any address.
+- W5 Metadata is limited to 64 KiB, and values that look like secrets are
+  refused, as everyone who opens the project sees them.
+- W6 Deleting one leaves its folder on the disk alone, as in TS.
+
+## Evidence
+
+Store and route tests for every arm above, each with its refusal, and an
+attack test per line of the threat sketch. CI runs them; new test files
+get their own line in `ci.yml`.

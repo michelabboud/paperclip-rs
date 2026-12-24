@@ -24,7 +24,14 @@ const MAX_NAMES: usize = 100;
 const MAX_VALUE: usize = 32 * 1024;
 
 /// Names that change how a run's shell or the server's own tools start.
-const RESERVED: [&str; 3] = ["BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR"];
+const RESERVED: [&str; 6] = [
+    "BASH_ENV",
+    "BASHOPTS",
+    "SHELLOPTS",
+    "PS4",
+    "ZDOTDIR",
+    "GH_CONFIG_DIR",
+];
 
 /// Whether only the server sets this name.
 fn reserved(name: &str) -> bool {
@@ -103,10 +110,15 @@ fn normal_binding(name: &str, binding: &Value) -> Result<Value, ApiError> {
         }
         (_, Some("user_secret_ref")) => {
             let named = parse_user_secret_binding(binding).ok_or_else(invalid)?;
+            if named.version_selector != "latest" {
+                return Err(ApiError::validation(format!(
+                    "{name} can only use the latest version of a person's own secret"
+                )));
+            }
             return Ok(json!({
                 "type": "user_secret_ref",
                 "key": named.key,
-                "version": version(&named.version_selector)?,
+                "version": "latest",
                 "required": named.required,
                 "allowMissingOverride": named.allow_missing_override,
             }));
@@ -124,8 +136,13 @@ fn normal_binding(name: &str, binding: &Value) -> Result<Value, ApiError> {
         )));
     }
     // Everyone who sees the routine sees this (TS refuses it in strict mode).
+    // A number or a switch is none, whatever its name (MAX_TOKENS).
     let shown = json!({ name: plain });
-    if !plain.trim().is_empty() && redact_value(&shown) != shown {
+    let text = plain.trim();
+    let harmless = text.is_empty()
+        || matches!(text, "true" | "false")
+        || (text.len() <= 9 && text.bytes().all(|byte| byte.is_ascii_digit()));
+    if !harmless && (looks_like_credential_token(text) || redact_value(&shown) != shown) {
         return Err(ApiError::validation(format!(
             "{name} looks like a secret. Save it as a company secret and choose that here."
         )));
@@ -183,6 +200,14 @@ pub(crate) async fn add_routine_env(
             _ => {}
         }
     }
+    let own: Map<String, Value> = env
+        .iter()
+        .filter(|(name, binding)| !reserved(name) && binding["type"] == "user_secret_ref")
+        .map(|(name, binding)| (name.clone(), binding.clone()))
+        .collect();
+    if own.is_empty() {
+        return Ok(());
+    }
     // Someone else's run does not lend the routine their secrets, nor get
     // those of the routine's person.
     let person = responsible.filter(|person| routine.person.as_deref() == Some(*person));
@@ -195,10 +220,17 @@ pub(crate) async fn add_routine_env(
         run.id,
         person,
         low_trust_allowed,
-        &routine.env,
+        &Value::Object(own),
         out,
     )
     .await
+    .map_err(|why| match person {
+        Some(_) => why,
+        None => "This routine uses its responsible person's own secrets. They are only for runs \
+                 that a schedule or that person started, while nobody else has changed the task \
+                 or written under it"
+            .to_owned(),
+    })
 }
 
 async fn company_secret(
@@ -266,6 +298,10 @@ async fn company_secret(
         ),
         Err(_) => ("provider_error", "could not be read"),
     };
+    if code != "secret_missing" && event.secret_id.is_none() {
+        let id = binding["secretId"].as_str();
+        event.secret_id = id.and_then(|id| Uuid::parse_str(id).ok());
+    }
     event.error_code = Some(code.to_owned());
     record_secret_access_event(store, event).await;
     Err(format!("The secret for {name} {why}"))
@@ -338,10 +374,15 @@ mod tests {
             json!({ "A": REDACTED }),
             json!({ "GH_TOKEN": "x" }),
             json!({ "HEADER": "Bearer abcdefghijkl" }),
+            json!({ "DEPLOY": "ghp_abcdefghijklmnopqrstuvwxyz0123456789" }),
+            json!({ "SHELLOPTS": "xtrace" }),
+            json!({ "A": { "type": "user_secret_ref", "key": "gh", "version": 2 } }),
         ] {
             assert!(normalize(&env).is_err(), "{env}");
         }
-        // Empty, it holds no secret.
-        assert!(normalize(&json!({ "GH_TOKEN": "" })).is_ok());
+        // These hold no secret.
+        for value in ["", "true", "32000"] {
+            assert!(normalize(&json!({ "MAX_OUTPUT_TOKENS": value })).is_ok());
+        }
     }
 }

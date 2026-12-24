@@ -45,7 +45,7 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::services::routines::{WebhookDelivery, fire_by_itself, is_time_zone, next_fire_after};
 use paperclip_db::routine_changes::{
-    NewRoutine, RoutineChange, RoutineChangeError, RoutineSchedule,
+    EnvChange, NewRoutine, RoutineChange, RoutineChangeError, RoutineSchedule,
 };
 use paperclip_db::routine_dispatch::{DispatchError, RoutineDispatch, RoutineSource};
 use paperclip_db::routine_revisions::{
@@ -646,7 +646,14 @@ async fn patch_routine(
         activity_gate_policy: body.rules.gate_policy()?,
         activity_gate_scope: body.rules.gate_scope()?,
         variables: body.rules.defined()?,
-        env: body.rules.environment()?,
+        env: body
+            .rules
+            .environment()?
+            .filter(|env| json!(env) != routine["env"])
+            .map(|to| EnvChange {
+                from: routine["env"].clone(),
+                to,
+            }),
     };
 
     // Who may change what, as in TS.
@@ -663,11 +670,9 @@ async fn patch_routine(
     if next_assignee != assignee {
         require_assigner_unless(&state, &actor, &routine, false).await?;
     }
-    if let Some(env) = &change.env
-        && json!(env) != routine["env"]
-    {
+    if let Some(env) = &change.env {
         require_assigner(&state, &actor, &routine).await?;
-        check_env_change(&state, &actor, company_id, &routine["env"], &json!(env)).await?;
+        check_env_change(&state, &actor, company_id, &env.from, &json!(env.to)).await?;
     }
     let turns_on = change.status.as_deref() == Some("active") && routine["status"] != "active";
     if turns_on || change.schedule.is_some() {
@@ -1602,6 +1607,7 @@ async fn restore_revision(
         routine_id: id,
         revision_id,
         scope: &scope,
+        env_from: &routine["env"],
         secrets: &secrets,
         next_run: next_fire_after,
     };
