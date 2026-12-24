@@ -8,6 +8,7 @@ pub mod content_deletion_worker;
 pub mod cron;
 pub mod decision_signing;
 pub mod external_object_refresh;
+pub mod github_renewal;
 pub mod heartbeat;
 pub mod mcp_app_views;
 pub mod mcp_skills;

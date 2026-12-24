@@ -41,6 +41,7 @@ use paperclip_db::{ConnectionGrantRow, NewSecretAccessEvent, SecretRow, Store, T
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::github_renewal::{Renewal, SignIn};
 use super::secrets::SecretProvider;
 use super::skill_github_http::{
     ActiveScanGuard, HttpGitHubRead, MSG_DENIED, MSG_PROVIDER_FAILED, SharedGitHubDeps,
@@ -297,6 +298,10 @@ fn select_binding(bindings: &[Value]) -> Option<SelectedBinding> {
             return true;
         }
         let lower = b.config_path.to_lowercase();
+        // These are for GitHub's sign-in alone.
+        if lower.contains("refresh_token") || lower.contains("client_secret") {
+            return false;
+        }
         lower.contains("authorization") || lower.contains("token") || lower.contains("api_key")
     })
 }
@@ -322,6 +327,7 @@ fn strip_credential_prefix(plaintext: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_reader(
     base_url: &str,
     token: Option<String>,
@@ -329,6 +335,7 @@ fn build_reader(
     caller: &SkillScanCaller,
     shared: &SharedGitHubDeps,
     grant_id: Option<String>,
+    refreshed_at: Option<String>,
 ) -> ResolvedReader {
     let reader = HttpGitHubRead::new_with_shared(
         base_url.to_string(),
@@ -338,7 +345,8 @@ fn build_reader(
         caller.company_id.to_string(),
         caller.caller_id.clone(),
         shared.clone(),
-    );
+    )
+    .renewed_at(refreshed_at);
     ResolvedReader {
         connection_id: reader.connection_id().map(str::to_string),
         grant_id,
@@ -388,14 +396,44 @@ fn grant_access_event(
     )
 }
 
+/// Whether they are among those a sign-in is for.
+fn may_use(grant: &ConnectionGrantRow, audience: &[String], board: &BoardAccess) -> bool {
+    match grant.kind.as_str() {
+        "user" => {
+            board.acting_user.is_some()
+                && board.active_member
+                && grant.subject_user_id == board.acting_user
+        }
+        "organization" => {
+            // A non-member rejects even with an empty
+            // audience (upstream `isConnectionGrantAudienceAllowed`
+            // non-null-user hard reject), and a nil
+            // NON-trusted board user (`acting_user` None with
+            // `active_member` false — a nil Session board)
+            // rejects too: upstream `gitHubReadGrantAccess`
+            // throws for `!localTrusted && userId == null`
+            // before audience evaluation. LocalImplicit nil
+            // boards carry `active_member == true` (trusted)
+            // and keep the empty-audience open.
+            board.active_member
+                && (audience.is_empty()
+                    || board
+                        .acting_user
+                        .as_ref()
+                        .is_some_and(|user| audience.contains(user)))
+        }
+        _ => false,
+    }
+}
+
 /// Per-grant header minting (Phase 43 E43-6): steps 1–6
 /// are candidate-local `Ok(None)` skips recording NOTHING
 /// (upstream swallows `grant_credential_invalid` as
 /// exclusion here because RS has no separate execution-
 /// resolve surface); step 7 records exactly one access
-/// event per attempt reaching the fence. No expiry gate
-/// (E43-8): a stale token resolves, GitHub 401s, and the
-/// fallback loop's denied-retry-once exhausts (E43-7).
+/// event per attempt reaching the fence. A token GitHub
+/// refuses is renewed when the fallback loop resolves it
+/// again (step 4b).
 #[allow(clippy::too_many_arguments)]
 async fn resolve_grant_reader(
     store: &Store,
@@ -434,35 +472,39 @@ async fn resolve_grant_reader(
     }
     // Step 4: audience (`canBrowseProjectRepositoryGrant`
     // + `isConnectionGrantAudienceAllowed`, E43-11).
-    let audience_ok = match grant.kind.as_str() {
-        "user" => {
-            board.acting_user.is_some()
-                && board.active_member
-                && grant.subject_user_id == board.acting_user
-        }
-        "organization" => {
-            // A non-member rejects even with an empty
-            // audience (upstream `isConnectionGrantAudienceAllowed`
-            // non-null-user hard reject), and a nil
-            // NON-trusted board user (`acting_user` None with
-            // `active_member` false — a nil Session board)
-            // rejects too: upstream `gitHubReadGrantAccess`
-            // throws for `!localTrusted && userId == null`
-            // before audience evaluation. LocalImplicit nil
-            // boards carry `active_member == true` (trusted)
-            // and keep the empty-audience open.
-            board.active_member
-                && (audience.is_empty()
-                    || board
-                        .acting_user
-                        .as_ref()
-                        .is_some_and(|user| audience.contains(user)))
-        }
-        _ => false,
-    };
-    if !audience_ok {
+    if !may_use(&grant, &audience, board) {
         return Ok(None);
     }
+    // Step 4b: a sign-in that ends soon, or that GitHub refused,
+    // is renewed first (sign-in contract, slice 3). What is
+    // saved for it then is read again.
+    let grant = if grant.access_token_expires_at.is_some() {
+        let renewal = Renewal {
+            store: store.clone(),
+            provider: Arc::clone(provider),
+            client: shared.client.clone(),
+            web_base: shared.web_base.clone(),
+            api_base: base_url.to_owned(),
+            refused: shared.refused.clone(),
+        };
+        let kept = renewal.keep_usable(caller.company_id, grant_id).await;
+        match kept.map_err(|_| provider_abort())? {
+            SignIn::Usable => {}
+            SignIn::Ended => return Ok(None),
+            SignIn::Later(why) => return Err(ScanError::Provider(why.to_owned())),
+        }
+        let again = store
+            .get_tool_connection_grant_with_audience(caller.company_id, connection_id, grant_id)
+            .await
+            .map_err(|_| provider_abort())?;
+        match again {
+            // It can be for others by now.
+            Some((again, audience)) if may_use(&again, &audience, board) => again,
+            _ => return Ok(None),
+        }
+    } else {
+        grant
+    };
     // Step 5: secret-ref selection — lenient JSON parse;
     // malformed/non-array/no-match/no-secretId all skip.
     let refs: Vec<Value> = match serde_json::from_str::<Value>(&grant.credential_secret_refs) {
@@ -609,6 +651,7 @@ async fn resolve_grant_reader(
         caller,
         shared,
         Some(grant_id.to_string()),
+        grant.refreshed_at.clone(),
     )))
 }
 
@@ -728,6 +771,7 @@ async fn resolve_connection_reader(
         Some(connection_id),
         caller,
         shared,
+        None,
         None,
     )))
 }
@@ -1054,6 +1098,7 @@ async fn resolve_permitted_descriptor(
             None,
             ctx.caller,
             ctx.shared,
+            None,
             None,
         ))),
     }

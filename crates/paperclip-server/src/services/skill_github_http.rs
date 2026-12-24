@@ -27,6 +27,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::github_renewal::Refused;
 use super::skill_git_snapshot::{GitSnapshotOpenOptions, open_git_skill_snapshot};
 use super::skill_scan::{
     GitHubRead, GitSkillSnapshot, OpenSnapshotInput, ScanError, ScannedSkillSource,
@@ -72,6 +73,9 @@ pub type LimiterClock = fn() -> u64;
 pub struct SharedGitHubDeps {
     pub client: reqwest::Client,
     pub limiter: Arc<SkillSourceScanLimiter<LimiterClock>>,
+    /// Where people sign in, for renewing that. `None` when it is not known.
+    pub web_base: Option<String>,
+    pub refused: Refused,
 }
 
 impl SharedGitHubDeps {
@@ -83,6 +87,8 @@ impl SharedGitHubDeps {
         SharedGitHubDeps {
             client: build_http_client(),
             limiter: Arc::new(create_skill_source_scan_limiter(unix_time_millis)),
+            web_base: None,
+            refused: Refused::default(),
         }
     }
 }
@@ -189,8 +195,12 @@ fn parse_safe_positive_decimal(text: &str) -> Option<i64> {
 
 fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        // The API of GitHub answers 403 without one.
+        .user_agent("Paperclip")
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        // Below the whole time, so that it shows when nothing was sent.
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .expect("failed to build GitHub HTTP client")
@@ -250,6 +260,9 @@ pub struct HttpGitHubRead {
     limiter_caller_id: String,
     connection_id: Option<String>,
     grant_id: Option<String>,
+    /// When its sign-in was last renewed.
+    refreshed_at: Option<String>,
+    refused: Refused,
 }
 
 impl std::fmt::Debug for HttpGitHubRead {
@@ -309,7 +322,16 @@ impl HttpGitHubRead {
             limiter_caller_id,
             connection_id,
             grant_id,
+            refreshed_at: None,
+            refused: shared.refused,
         }
+    }
+
+    /// With a sign-in as it was renewed then, which is noted when GitHub
+    /// refuses it.
+    pub(crate) fn renewed_at(mut self, refreshed_at: Option<String>) -> Self {
+        self.refreshed_at = refreshed_at;
+        self
     }
 
     fn acquire_stored(&self) -> Result<SharedScanPermit<LimiterClock>, ScanError> {
@@ -653,6 +675,11 @@ impl GitHubRead for HttpGitHubRead {
         };
         let status = response.status();
         if !status.is_success() {
+            if status == StatusCode::UNAUTHORIZED
+                && let Some(grant_id) = &self.grant_id
+            {
+                self.refused.note(grant_id, self.refreshed_at.as_deref());
+            }
             return Err(status_error(status, &encoded_path, response.headers()));
         }
         let mut body: Vec<u8> = Vec::new();

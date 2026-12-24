@@ -298,6 +298,7 @@ async fn main() -> Result<()> {
             "workspace jobs did not end in time"
         );
     }
+    paperclip_server::services::github_renewal::finish().await;
     watchdog.abort();
     signals.abort();
     drained.context("drain heartbeat dispatcher")?;

@@ -18,6 +18,7 @@ pub mod ai_connections;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
+pub mod grant_renewal;
 pub mod issue_privacy;
 pub mod project_workspaces;
 pub mod queued_comments;
@@ -25109,6 +25110,53 @@ impl Store {
         Ok(result.rows_affected())
     }
 
+    /// Put a new value into a secret.
+    async fn oauth_new_version_on(
+        conn: &mut sqlx::AnyConnection,
+        id: &str,
+        version: i64,
+        prepared: &CompleteGithubSigninSecret,
+        created_by: Option<&str>,
+        stamp: &str,
+    ) -> StoreResult<()> {
+        let material = serde_json::json!({ "ciphertext": prepared.ciphertext }).to_string();
+        sqlx::query(
+            "UPDATE company_secret_versions SET status = 'superseded' \
+                 WHERE secret_id = ? AND status = 'current'",
+        )
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO company_secret_versions (id, secret_id, version, material, value_sha256, \
+                 provider_version_ref, status, fingerprint_sha256, rotation_job_id, \
+                 created_by_agent_id, created_by_user_id, created_at, revoked_at) \
+                 VALUES (?, ?, ?, ?, ?, NULL, 'current', ?, NULL, NULL, ?, ?, NULL)",
+        )
+        .bind(new_id().to_string())
+        .bind(id)
+        .bind(version)
+        .bind(&material)
+        .bind(&prepared.value_sha256)
+        .bind(&prepared.fingerprint_sha256)
+        .bind(created_by)
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE company_secrets SET ciphertext = ?, version = ?, \
+                 last_rotated_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&prepared.ciphertext)
+        .bind(version)
+        .bind(stamp)
+        .bind(stamp)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
     /// Insert or rotate-in-transaction one token secret and
     /// return its id (W3-01 step 6 helper, mirrors
     /// `create_secret_wide`/`rotate_secret` row shapes).
@@ -25144,40 +25192,8 @@ impl Store {
         if let Some(row) = existing {
             let id = text(&row, "id")?;
             let new_version: i64 = row.try_get::<i64, _>("version")? + 1;
-            sqlx::query(
-                "UPDATE company_secret_versions SET status = 'superseded' \
-                 WHERE secret_id = ? AND status = 'current'",
-            )
-            .bind(&id)
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query(
-                "INSERT INTO company_secret_versions (id, secret_id, version, material, value_sha256, \
-                 provider_version_ref, status, fingerprint_sha256, rotation_job_id, \
-                 created_by_agent_id, created_by_user_id, created_at, revoked_at) \
-                 VALUES (?, ?, ?, ?, ?, NULL, 'current', ?, NULL, NULL, ?, ?, NULL)",
-            )
-            .bind(new_id().to_string())
-            .bind(&id)
-            .bind(new_version)
-            .bind(&material)
-            .bind(&prepared.value_sha256)
-            .bind(&prepared.fingerprint_sha256)
-            .bind(created_by)
-            .bind(stamp)
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query(
-                "UPDATE company_secrets SET ciphertext = ?, version = ?, \
-                 last_rotated_at = ?, updated_at = ? WHERE id = ?",
-            )
-            .bind(&prepared.ciphertext)
-            .bind(new_version)
-            .bind(stamp)
-            .bind(stamp)
-            .bind(&id)
-            .execute(&mut *conn)
-            .await?;
+            Self::oauth_new_version_on(conn, &id, new_version, prepared, Some(created_by), stamp)
+                .await?;
             return Ok(id);
         }
         let id = new_id().to_string();

@@ -37,7 +37,7 @@ repositories, which are put below that folder before a run begins.
 | T1 | `GET` and `PUT /issues/:id/workspace` for `task_directory` and `configured_source`: revision, request key, what waits, and taking it over when the next run begins | W2-40 E2d |
 | T2 | `existing`: the working copy of another task, and closing one that several tasks use | T1, W2-40 E6 |
 | T3 | `POST /issues/:id/workspace/repositories` for public addresses: saved, listed, and fetched before a run | T1 |
-| T4 | Repositories of a connected account, and the tools for agents | T3 |
+| T4 | Repositories of a connected account, and the tools for agents | T3, renewing GitHub sign-ins (slice 3 of the sign-in contract), and the list of project repositories (P36) |
 
 ## Decisions
 
