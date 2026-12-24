@@ -28,6 +28,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
+use crate::routes_access::assert_company_permission;
 use crate::routes_privacy::note_change;
 use crate::services::authorization::{
     issue_readable, read_scope, redact_issue_references, require_readable_approval,
@@ -1171,6 +1172,7 @@ async fn create_agent(
 ) -> JsonResult {
     let cid = path_uuid(&cid)?;
     require_company_board(&actor, cid)?;
+    assert_company_permission(&state, &actor, cid, "agents:create").await?;
     let company = fetch_company(&state.store, cid).await?;
     object(&body)?;
     let name = required_str(&body, "name")?;
@@ -1316,7 +1318,10 @@ async fn patch_agent(
     actor.require_company(agent.company_id)?;
     object(&body)?;
     match &actor {
-        Actor::Board { .. } => {}
+        // Whoever sets its command and environment has all its runs have.
+        Actor::Board { .. } => {
+            assert_company_permission(&state, &actor, agent.company_id, "agents:configure").await?;
+        }
         Actor::Agent { agent_id: own, .. } if *own == id => {
             const SELF_FIELDS: [&str; 3] = ["name", "title", "capabilities"];
             if object(&body)?
@@ -1757,6 +1762,8 @@ async fn create_agent_key(
     let id = path_uuid(&id)?;
     let agent = fetch_agent(&state.store, id).await?;
     actor.require_company(agent.company_id)?;
+    // Whoever holds one acts as the agent (TS asks only for a person).
+    assert_company_permission(&state, &actor, agent.company_id, "agents:configure").await?;
     object(&body)?;
     let name = required_str(&body, "name")?;
     let responsible = board_user_id(&actor);

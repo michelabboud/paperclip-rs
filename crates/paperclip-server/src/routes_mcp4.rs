@@ -3998,7 +3998,7 @@ async fn create_interaction(
         prepared.source_run_id = Some(*run);
     } else if let Some(run_id) = prepared.source_run_id {
         let row =
-            sqlx::query("SELECT agent_id FROM heartbeat_runs WHERE id = ? AND company_id = ?")
+            sqlx::query("SELECT agent_id, responsible_user_id FROM heartbeat_runs WHERE id = ? AND company_id = ?")
                 .bind(run_id.to_string())
                 .bind(issue.company_id.to_string())
                 .fetch_optional(state.store.pool())
@@ -4010,6 +4010,18 @@ async fn create_interaction(
         {
             return Err(validation(
                 "sourceRunId does not belong to the creating agent",
+            ));
+        }
+        // Nor may a key speak for a run that worked for somebody else.
+        if let Actor::Agent {
+            responsible_user_id,
+            ..
+        } = &actor
+            && row_opt_text(&row, "responsible_user_id")?
+                .is_some_and(|person| person != *responsible_user_id)
+        {
+            return Err(validation(
+                "sourceRunId worked for somebody else than this key does",
             ));
         }
     }
@@ -7009,6 +7021,25 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert_eq!(body["sourceRunId"], json!(seed.run_a2.to_string()));
+
+        // A key speaks only for runs that worked for its own person.
+        let own = json!({
+            "kind": "suggest_tasks", "sourceRunId": run_id, "payload": suggest_payload(),
+        });
+        for (person, answer) in [
+            (Some("somebody-else"), StatusCode::UNPROCESSABLE_ENTITY),
+            (None, StatusCode::CREATED),
+        ] {
+            sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = ? WHERE id = ?")
+                .bind(person)
+                .bind(run_id.to_string())
+                .execute(store.pool())
+                .await
+                .unwrap();
+            let request = agent_request(Method::POST, &uri, "key-a", Some(own.clone()));
+            let (status, body) = send(router.clone(), request).await;
+            assert_eq!(status, answer, "{person:?} {body}");
+        }
     }
 
     #[tokio::test]

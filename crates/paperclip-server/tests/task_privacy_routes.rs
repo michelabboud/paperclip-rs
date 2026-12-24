@@ -4137,3 +4137,35 @@ async fn a_routines_run_finds_its_environment() {
     assert!(why.contains("The secret for TOKEN is deleted"), "{why}");
     let _ = std::fs::remove_file(&marker);
 }
+
+/// An agent's settings say what runs, and with which secrets.
+#[tokio::test]
+async fn making_and_changing_agents_takes_the_right_to() {
+    let w = World::new().await;
+    w.plain_member().await;
+    let agents = format!("/api/companies/{}/agents", w.company);
+    let hires = format!("/api/companies/{}/agent-hires", w.company);
+    let one = format!("/api/agents/{}", w.agent);
+    let new = json!({ "name": "Second", "adapterType": "process", "role": "engineer" });
+    let command = json!({ "adapterConfig": { "command": "env" } });
+    for key in [PLAIN, VIEWER, AGENT] {
+        for (method, path, body) in [
+            ("POST", &agents, &new),
+            ("POST", &hires, &new),
+            ("PATCH", &one, &command),
+            ("PATCH", &one, &json!({ "status": "idle" })),
+            ("POST", &format!("{one}/keys"), &json!({ "name": "mine" })),
+        ] {
+            let (status, told) = w.send(method, path, key, Some(body.clone())).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{key} {method} {path} {told}"
+            );
+        }
+    }
+    let (status, told) = w.send("POST", &agents, STRANGER, Some(new)).await;
+    assert!(status.is_success(), "{status} {told}");
+    let (status, told) = w.send("PATCH", &one, STRANGER, Some(command)).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+}
