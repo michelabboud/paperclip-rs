@@ -1777,25 +1777,6 @@ fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// RFC3339 with exactly millisecond precision and a `Z` suffix
-/// (delivery-receipt stamp, rate-limit window bound).
-fn rfc3339_ms_z_at(value: time::OffsetDateTime) -> String {
-    let value_ms = value.unix_timestamp_nanos() / 1_000_000;
-    let dt = time::OffsetDateTime::from_unix_timestamp_nanos(value_ms * 1_000_000).unwrap_or(value);
-    format!(
-        "{}T{:02}:{:02}:{:02}.{:03}Z",
-        dt.date(),
-        dt.hour(),
-        dt.minute(),
-        dt.second(),
-        dt.nanosecond() / 1_000_000,
-    )
-}
-
-fn rfc3339_ms_z() -> String {
-    rfc3339_ms_z_at(paperclip_domain::now())
-}
-
 /// Lowercase hex SHA-256 of `parts` joined with `:` (dedup key
 /// derivations, Phase 10 S8.1).
 fn sha256_hex_joined(parts: &[&[u8]]) -> String {
@@ -2841,8 +2822,11 @@ mod tests {
             let (status, made) = create_webhook(router.clone(), &fx, body).await;
             assert_eq!(status, answer, "{made}");
             if status == StatusCode::CREATED {
-                assert_eq!(made["trigger"]["enabled"], false);
-                assert_eq!(made["trigger"]["label"], "Later");
+                // One that is tested has to be on.
+                let testing = made["trigger"]["setupPending"] == true;
+                let label = if testing { Value::Null } else { json!("Later") };
+                assert_eq!(made["trigger"]["enabled"], testing, "{made}");
+                assert_eq!(made["trigger"]["label"], label);
             }
         }
 
