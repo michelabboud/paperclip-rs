@@ -356,6 +356,22 @@ async fn one_on(
         .await?)
 }
 
+/// Rows of the same kind are the same program, started again.
+pub(super) fn kind_of(service: &Value) -> String {
+    let kind = match service["reuseKey"].as_str() {
+        Some(key) if !key.is_empty() => json!(key),
+        _ => json!([
+            service["scopeType"],
+            service["scopeId"],
+            service["executionWorkspaceId"],
+            service["serviceName"],
+            service["command"],
+            service["cwd"],
+        ]),
+    };
+    kind.to_string()
+}
+
 /// The programs of each workspace, the newest of each kind.
 async fn services_on(
     conn: &mut AnyConnection,
@@ -376,17 +392,7 @@ async fn services_on(
     for row in &rows {
         let mut service = workspace_runtime_service_value(row)?;
         let workspace = text(row, "project_workspace_id")?;
-        let kind = match service["reuseKey"].as_str() {
-            Some(key) if !key.is_empty() => json!(key),
-            _ => json!([
-                service["scopeId"],
-                service["executionWorkspaceId"],
-                service["serviceName"],
-                service["command"],
-                service["cwd"],
-            ]),
-        };
-        if !seen.insert((workspace.clone(), kind.to_string())) {
+        if !seen.insert((workspace.clone(), kind_of(&service))) {
             continue;
         }
         let policy = opt_json(row, "stop_policy_json")?;

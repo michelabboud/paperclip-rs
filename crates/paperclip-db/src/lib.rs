@@ -548,6 +548,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0118_workspace_services",
         include_str!("../migrations/0118_workspace_services.sql"),
     ),
+    (
+        "0119_workspace_tasks",
+        include_str!("../migrations/0119_workspace_tasks.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -37280,12 +37284,11 @@ impl Store {
             .await?;
         match row {
             Some(row) => {
-                let services = if include_runtime_services {
-                    Some(self.workspace_runtime_services(&row, id).await?)
+                if include_runtime_services {
+                    self.with_services(&row).await.map(Some)
                 } else {
-                    None
-                };
-                Ok(Some(execution_workspace_value(&row, services)?))
+                    execution_workspace_value(&row, None).map(Some)
+                }
             }
             None => Ok(None),
         }
@@ -37325,31 +37328,9 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         match row {
-            Some(row) => {
-                let workspace_id = parse_uuid("id", &text(&row, "id")?)?;
-                let services = self.workspace_runtime_services(&row, workspace_id).await?;
-                Ok(Some(execution_workspace_value(&row, Some(services))?))
-            }
+            Some(row) => self.with_services(&row).await.map(Some),
             None => Ok(None),
         }
-    }
-
-    async fn workspace_runtime_services(
-        &self,
-        workspace_row: &sqlx::any::AnyRow,
-        workspace_id: Uuid,
-    ) -> StoreResult<Vec<Value>> {
-        let company_id = text(workspace_row, "company_id")?;
-        let rows = sqlx::query(
-            "SELECT id,company_id,project_id,project_workspace_id,execution_workspace_id,issue_id,scope_type,scope_id,service_name,status,lifecycle,reuse_key,command,cwd,port,url,provider,provider_ref,owner_agent_id,started_by_run_id,last_used_at,started_at,stopped_at,stop_policy_json,exposure_json,exposure_handle,backend_url,health_status,config_index,created_at,updated_at FROM workspace_runtime_services \
-             WHERE execution_workspace_id = ? AND company_id = ? \
-             ORDER BY created_at ASC, id ASC",
-        )
-        .bind(workspace_id.to_string())
-        .bind(company_id)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(workspace_runtime_service_value).collect()
     }
 
     // -- issue interactions (Phase 8 contract section 4.4, S2) ----

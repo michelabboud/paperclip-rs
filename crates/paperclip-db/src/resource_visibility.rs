@@ -171,8 +171,14 @@ pub fn issue_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondi
     }
 }
 
+/// The tasks a workspace has held, by id, in its metadata. Whoever ties a
+/// task to one writes it there too, as the tie goes with the task.
+pub const WORKSPACE_TASKS: &str = "_issuePrivacySources";
+
 /// An execution workspace, as `w`: its project, and every task that works in
-/// it or that it was made for.
+/// it, that it was made for, or that it is known to have held. One of those
+/// that is gone can no longer be asked, so it hides the workspace (TS
+/// `executionWorkspaceReadSqlCondition`).
 pub fn workspace_read_condition(scope: &ReadScope) -> ReadCondition {
     let project = project_read_condition("p", scope);
     let issue = issue_read_condition("i", scope);
@@ -180,11 +186,20 @@ pub fn workspace_read_condition(scope: &ReadScope) -> ReadCondition {
         "(w.project_id IS NULL OR EXISTS (SELECT 1 FROM projects p \
            WHERE p.id = w.project_id AND p.company_id = w.company_id AND {})) \
          AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.company_id = w.company_id \
-           AND (i.execution_workspace_id = w.id OR i.id = w.source_issue_id) AND NOT {})",
-        project.sql, issue.sql
+           AND i.execution_workspace_id = w.id AND NOT {task}) \
+         AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.company_id = w.company_id \
+           AND i.id = w.source_issue_id AND NOT {task}) \
+         AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(w.metadata_json) \
+             THEN w.metadata_json ELSE '{{}}' END, '$.{WORKSPACE_TASKS}') held \
+           WHERE NOT EXISTS (SELECT 1 FROM issues i WHERE i.id = held.key \
+             AND i.company_id = w.company_id AND {task}))",
+        project.sql,
+        task = issue.sql,
     );
     let mut binds = project.binds;
-    binds.extend(issue.binds);
+    for _ in 0..3 {
+        binds.extend(issue.binds.iter().cloned());
+    }
     ReadCondition { sql, binds }
 }
 

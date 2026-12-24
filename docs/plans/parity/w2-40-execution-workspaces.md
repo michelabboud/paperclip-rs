@@ -126,6 +126,13 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - R5 A workspace that has only a repository is not checked out by the server
   yet, so it counts as having no folder. TS clones it; in the backlog.
 
+## Decision for reading (E1)
+
+- L1 A workspace keeps the ids of the tasks it held in its metadata, under
+  the key of TS. A task that is gone goes on hiding it, from everyone, as the
+  name and branch may tell of the task. Whatever ties a task to a workspace
+  (E2b on) writes that key in the same transaction.
+
 ## Evidence
 
 Tests for every route with each refusal, and an attack test per line of the
