@@ -1,9 +1,6 @@
 //! Routine routes: CRUD-lite, manual fire, trigger creation, run list.
 //!
-//! Phase 1 honesty notes:
-//! - The store has no routine field-update method, so PATCH supports
-//!   `status` only; a present `title` or `assigneeAgentId` answers 422
-//!   instead of silently ignoring the field.
+//! Notes:
 //! - Schedule triggers store their `timezone` but next-fire math is
 //!   UTC (see `services::routines`).
 //! - The public webhook fire endpoint (Phase 8 contract section 9)
@@ -22,8 +19,9 @@
 //!   (contract S8.2/12: unanswered ⇒ `none` stays 422), so the
 //!   gap-fix reverts it: `none` creation answers 422 for every
 //!   actor and stored `none` rows fail closed at fire.)
-//! - Mutations beyond reads require board or the routine's assigned
-//!   agent (self); cross-company access answers 404.
+//! - Changes are for people, the routine's own agent, and an agent
+//!   acting for the person it is for ([`require_manager`]); cross-company
+//!   access answers 404.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -47,6 +45,9 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::services::routines::{RoutineError, WebhookDelivery, fire_routine, next_fire_after};
+use paperclip_db::routine_changes::{
+    NewRoutine, RoutineChange, RoutineChangeError, RoutineSchedule,
+};
 use paperclip_db::routine_revisions::{
     NewRoutineTrigger, NewTriggerSecret, RoutineRestore, RoutineTrigger, RoutineTriggerUpdate,
     TriggerSecret,
@@ -90,6 +91,8 @@ pub fn routes() -> Router<AppState> {
 
 /// Longest label of a trigger, as in TS.
 const MAX_TRIGGER_LABEL: usize = 120;
+/// Longest title of a routine, as in TS.
+const MAX_ROUTINE_TITLE: usize = 200;
 
 fn map_routine_error(err: RoutineError) -> ApiError {
     match err {
@@ -155,6 +158,14 @@ fn routine_company(routine: &Value) -> Result<Uuid, ApiError> {
         .ok_or_else(|| ApiError::internal("routine row missing companyId"))
 }
 
+/// What the store names as missing is told by that name.
+fn named_missing(err: paperclip_db::StoreError) -> ApiError {
+    match err {
+        paperclip_db::StoreError::NotFound(what) => ApiError::not_found(what),
+        other => ApiError::from(other),
+    }
+}
+
 /// G: malformed path UUIDs answer 404, never axum's default 400.
 fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
@@ -167,29 +178,58 @@ fn routine_assignee(routine: &Value) -> Option<Uuid> {
         .and_then(|text| Uuid::parse_str(text).ok())
 }
 
-/// Board, or the routine's own assignee agent, may fire and add
-/// triggers. Call only after the company check has passed.
-fn require_board_or_assignee(actor: &Actor, routine: &Value) -> Result<(), ApiError> {
-    match actor {
-        Actor::Board { .. } => Ok(()),
-        Actor::Agent { agent_id, .. } if routine_assignee(routine) == Some(*agent_id) => Ok(()),
-        Actor::Agent { .. } => Err(ApiError::forbidden(
-            "only the board or the assigned agent may do this",
-        )),
-        Actor::None => Err(ApiError::unauthorized("authentication required")),
-    }
+/// The person an agent acts for on this routine: whoever directs it, when
+/// the routine is theirs (TS `agentActsForRoutinePerson`).
+async fn acts_for(
+    state: &AppState,
+    actor: &Actor,
+    routine: &Value,
+) -> Result<Option<String>, ApiError> {
+    let Actor::Agent {
+        responsible_user_id,
+        ..
+    } = actor
+    else {
+        return Ok(None);
+    };
+    let person = crate::services::authorization::agent_person(responsible_user_id);
+    let Some(person) = person.filter(|person| routine["responsibleUserId"] == person.as_str())
+    else {
+        return Ok(None);
+    };
+    let company_id = routine_company(routine)?;
+    let member = state
+        .store
+        .find_membership(company_id, "user", &person)
+        .await?;
+    Ok(member
+        .filter(|row| row["status"] == "active")
+        .map(|_| person))
 }
 
-/// Tri-state PATCH field deserializer (P07a): absent stays
-/// `None` (no change), explicit `null` becomes `Some(None)`
-/// (clear), a string becomes `Some(Some(text))`.
-fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    // Wrap in `Some`: explicit null deserializes to inner `None`
-    // and must stay distinct from the absent-field default.
-    Option::<String>::deserialize(deserializer).map(Some)
+/// People, the agent that runs the routine, and an agent acting for the
+/// person it is for may manage it. Call only after the company check has
+/// passed.
+pub(crate) async fn require_manager(
+    state: &AppState,
+    actor: &Actor,
+    routine: &Value,
+) -> Result<(), ApiError> {
+    match actor {
+        Actor::Board { .. } => Ok(()),
+        Actor::Agent { agent_id, .. } => {
+            if routine_assignee(routine) == Some(*agent_id)
+                || acts_for(state, actor, routine).await?.is_some()
+            {
+                return Ok(());
+            }
+            Err(ApiError::forbidden(
+                "Agents can only manage routines assigned to themselves, or routines the person \
+                 they work for is responsible for",
+            ))
+        }
+        Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
 }
 
 fn parse_optional_uuid(value: &Option<String>, field: &str) -> Result<Option<Uuid>, ApiError> {
@@ -201,20 +241,79 @@ fn parse_optional_uuid(value: &Option<String>, field: &str) -> Result<Option<Uui
     }
 }
 
+/// Settings the firing does not follow yet (P10 S5). A value other than
+/// the one in force is refused, so that nobody relies on it.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FiringRules {
+    concurrency_policy: Option<Value>,
+    catch_up_policy: Option<Value>,
+    activity_gate_policy: Option<Value>,
+    activity_gate_scope: Option<Value>,
+    variables: Option<Value>,
+    env: Option<Value>,
+}
+
+impl FiringRules {
+    fn check(&self, now: &Value) -> Result<(), ApiError> {
+        for (field, wanted) in [
+            ("concurrencyPolicy", &self.concurrency_policy),
+            ("catchUpPolicy", &self.catch_up_policy),
+            ("activityGatePolicy", &self.activity_gate_policy),
+            ("activityGateScope", &self.activity_gate_scope),
+            ("variables", &self.variables),
+            ("env", &self.env),
+        ] {
+            if wanted.as_ref().is_some_and(|wanted| *wanted != now[field]) {
+                return Err(ApiError::validation(format!(
+                    "{field} cannot be changed yet"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn routine_title(title: &str) -> Result<String, ApiError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(ApiError::validation("title must not be empty"));
+    }
+    if title.chars().count() > MAX_ROUTINE_TITLE {
+        return Err(ApiError::validation("title must be at most 200 characters"));
+    }
+    Ok(title.to_owned())
+}
+
+fn routine_priority(priority: &str) -> Result<IssuePriority, ApiError> {
+    IssuePriority::from_str(priority)
+        .map_err(|_| ApiError::validation(format!("invalid priority {priority:?}")))
+}
+
+fn routine_status(status: &str) -> Result<String, ApiError> {
+    let status = status.trim();
+    if matches!(status, "active" | "paused" | "archived") {
+        return Ok(status.to_owned());
+    }
+    Err(ApiError::validation(format!(
+        "invalid status {status:?}; expected active, paused, or archived"
+    )))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateRoutineBody {
     title: String,
-    #[serde(default)]
+    description: Option<String>,
     project_id: Option<String>,
-    #[serde(default)]
     goal_id: Option<String>,
-    #[serde(default)]
+    parent_issue_id: Option<String>,
     assignee_agent_id: Option<String>,
-    #[serde(default)]
     priority: Option<String>,
-    #[serde(default)]
+    status: Option<String>,
     folder_id: Option<String>,
+    #[serde(flatten)]
+    rules: FiringRules,
 }
 
 async fn list_routines(
@@ -255,53 +354,68 @@ async fn create_routine(
 ) -> Result<impl IntoResponse, ApiError> {
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
-    if body.title.trim().is_empty() {
-        return Err(ApiError::validation("title must not be empty"));
+    if matches!(actor, Actor::Board { .. }) {
+        crate::routes_access::assert_company_permission(&state, &actor, cid, "tasks:assign")
+            .await?;
     }
+    let title = routine_title(&body.title)?;
     let priority = match &body.priority {
         None => IssuePriority::Medium,
-        Some(text) => IssuePriority::from_str(text)
-            .map_err(|_| ApiError::validation(format!("invalid priority {text:?}")))?,
+        Some(priority) => routine_priority(priority)?,
     };
+    body.rules.check(&json!({
+        "concurrencyPolicy": "coalesce_if_active",
+        "catchUpPolicy": "skip_missed",
+        "activityGatePolicy": "always",
+        "activityGateScope": "company",
+        "variables": [],
+    }))?;
     let assignee_agent_id = parse_optional_uuid(&body.assignee_agent_id, "assigneeAgentId")?;
-    // M1: the assignee must belong to this company.
-    if let Some(target) = assignee_agent_id {
-        match state.store.get_agent(target).await {
-            Ok(found) if found.company_id == cid => {}
-            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
-                return Err(ApiError::validation("assigneeAgentId not found"));
-            }
-            Err(err) => return Err(ApiError::from(err)),
-        }
+    if let Actor::Agent { agent_id, .. } = &actor
+        && assignee_agent_id != Some(*agent_id)
+    {
+        return Err(ApiError::forbidden(
+            "Agents can only manage routines assigned to themselves",
+        ));
+    }
+    // Without an agent it waits: nobody would do its work.
+    let status = match body.status.as_deref().map(routine_status).transpose()? {
+        Some(status) if status != "active" => status,
+        _ if assignee_agent_id.is_none() => "paused".to_owned(),
+        _ => "active".to_owned(),
+    };
+    if let Some(agent) = assignee_agent_id {
+        check_assignee(&state, cid, agent).await?;
     }
     let folder_id = parse_optional_uuid(&body.folder_id, "folderId")?;
     assert_routine_folder(&state, cid, folder_id).await?;
-    let project_id = parse_optional_uuid(&body.project_id, "projectId")?;
-    if let Some(project_id) = project_id {
-        let scope = crate::services::authorization::read_scope(&actor)
-            .ok_or_else(|| ApiError::unauthorized("authentication required"))?;
-        // Work may only be placed where its author can look.
-        if !state
-            .store
-            .project_readable(cid, &scope, project_id)
-            .await?
-        {
-            return Err(ApiError::not_found("Project not found"));
-        }
-    }
+    let new = NewRoutine {
+        company_id: cid,
+        title: &title,
+        description: body.description.as_deref(),
+        project_id: parse_optional_uuid(&body.project_id, "projectId")?,
+        goal_id: parse_optional_uuid(&body.goal_id, "goalId")?,
+        parent_issue_id: parse_optional_uuid(&body.parent_issue_id, "parentIssueId")?,
+        assignee_agent_id,
+        priority,
+        status: &status,
+        folder_id,
+    };
+    // Work may only be placed where its author can look.
+    let scope = crate::services::authorization::require_read_scope(&actor)?;
     let routine = state
         .store
-        .create_routine_in_folder(
-            cid,
-            body.title.trim(),
-            project_id,
-            parse_optional_uuid(&body.goal_id, "goalId")?,
-            assignee_agent_id,
-            priority,
-            folder_id,
-            &issue_creator(&actor),
-        )
-        .await?;
+        .add_routine(&new, &scope, &issue_creator(&actor))
+        .await
+        .map_err(named_missing)?;
+    log_routine(
+        &state,
+        &actor,
+        &routine,
+        "routine.created",
+        json!({ "title": title, "assigneeAgentId": assignee_agent_id }),
+    )
+    .await?;
     log_revision(
         &state,
         &actor,
@@ -325,21 +439,78 @@ async fn get_routine(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = path_uuid(&id)?;
-    let routine = load_routine(&state, &actor, id).await?;
+    let mut routine = load_routine(&state, &actor, id).await?;
+    routine["triggers"] = json!(state.store.list_routine_triggers(id).await?);
     shown_one(&state, &actor, routine).await
+}
+
+/// A field that may be left out, cleared with null, or set.
+type Patched<T> = Option<Option<T>>;
+
+fn patched<'de, D, T>(deserializer: D) -> Result<Patched<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PatchRoutineBody {
-    #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "patched")]
+    description: Patched<String>,
+    #[serde(default, deserialize_with = "patched")]
+    project_id: Patched<String>,
+    #[serde(default, deserialize_with = "patched")]
+    goal_id: Patched<String>,
+    #[serde(default, deserialize_with = "patched")]
+    parent_issue_id: Patched<String>,
+    #[serde(default, deserialize_with = "patched")]
+    assignee_agent_id: Patched<String>,
+    #[serde(default, deserialize_with = "patched")]
+    folder_id: Patched<String>,
+    priority: Option<String>,
     status: Option<String>,
-    #[serde(default)]
-    assignee_agent_id: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    folder_id: Option<Option<String>>,
+    responsible_user_id: Option<String>,
+    #[serde(default, deserialize_with = "patched")]
+    schedule: Patched<ScheduleBody>,
+    base_revision_id: Option<String>,
+    #[serde(flatten)]
+    rules: FiringRules,
+}
+
+/// The one time a routine runs at.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ScheduleBody {
+    cron_expression: String,
+    timezone: Option<String>,
+}
+
+fn patched_uuid(value: &Patched<String>, field: &str) -> Result<Patched<Uuid>, ApiError> {
+    value
+        .as_ref()
+        .map(|value| parse_optional_uuid(value, field))
+        .transpose()
+}
+
+fn routine_schedule(body: ScheduleBody) -> Result<RoutineSchedule, ApiError> {
+    let cron_expression = body.cron_expression.trim().to_owned();
+    if next_fire_after(&cron_expression, paperclip_domain::now()).is_none() {
+        return Err(ApiError::validation(
+            "invalid cron expression or no upcoming fire time",
+        ));
+    }
+    let timezone = body.timezone.map(|zone| zone.trim().to_owned());
+    if timezone.as_deref() == Some("") {
+        return Err(ApiError::validation("timezone must not be empty"));
+    }
+    Ok(RoutineSchedule {
+        cron_expression,
+        timezone,
+    })
 }
 
 async fn patch_routine(
@@ -349,69 +520,86 @@ async fn patch_routine(
     Json(body): Json<PatchRoutineBody>,
 ) -> Result<Json<Value>, ApiError> {
     let id = path_uuid(&id)?;
-    // M1: board-or-assignee only (cross-company already 404 above).
     let routine = load_routine(&state, &actor, id).await?;
-    require_board_or_assignee(&actor, &routine)?;
-    // The Phase-1 store can only change status; refuse the rest
-    // loudly instead of pretending the update landed.
-    if body.title.is_some() {
-        return Err(ApiError::validation("title update not in Phase-1 store"));
-    }
-    if body.assignee_agent_id.is_some() {
-        return Err(ApiError::validation(
-            "assigneeAgentId update not in Phase-1 store",
-        ));
-    }
-    // Validate status and folderId before writing either (P07a).
-    let status = match &body.status {
-        Some(status) => {
-            let status = status.trim();
-            if status.is_empty() {
-                return Err(ApiError::validation("status must not be empty"));
-            }
-            if !matches!(status, "active" | "paused" | "archived") {
-                return Err(ApiError::validation(format!(
-                    "invalid status {status:?}; expected active, paused, or archived"
-                )));
-            }
-            Some(status.to_owned())
-        }
-        None => None,
+    require_manager(&state, &actor, &routine).await?;
+    body.rules.check(&routine)?;
+    let company_id = routine_company(&routine)?;
+    let responsible = body
+        .responsible_user_id
+        .map(|person| person.trim().to_owned());
+    let change = RoutineChange {
+        title: body.title.as_deref().map(routine_title).transpose()?,
+        description: body.description,
+        project_id: patched_uuid(&body.project_id, "projectId")?,
+        goal_id: patched_uuid(&body.goal_id, "goalId")?,
+        parent_issue_id: patched_uuid(&body.parent_issue_id, "parentIssueId")?,
+        assignee_agent_id: patched_uuid(&body.assignee_agent_id, "assigneeAgentId")?,
+        folder_id: patched_uuid(&body.folder_id, "folderId")?,
+        priority: body.priority.as_deref().map(routine_priority).transpose()?,
+        status: body.status.as_deref().map(routine_status).transpose()?,
+        responsible_user_id: responsible,
+        schedule: body
+            .schedule
+            .map(|schedule| schedule.map(routine_schedule).transpose())
+            .transpose()?,
+        base_revision_id: parse_optional_uuid(&body.base_revision_id, "baseRevisionId")?,
     };
-    let folder_change: Option<Option<Uuid>> = match &body.folder_id {
-        None => None,
-        Some(None) => Some(None),
-        Some(Some(text)) => {
-            let folder_ref = Some(text.clone());
-            let folder_id = parse_optional_uuid(&folder_ref, "folderId")?;
-            let company_id = routine
-                .get("companyId")
-                .and_then(Value::as_str)
-                .and_then(|text| Uuid::parse_str(text).ok())
-                .ok_or_else(|| ApiError::internal("routine row missing companyId"))?;
-            assert_routine_folder(&state, company_id, folder_id).await?;
-            Some(folder_id)
+
+    // Who may change what, as in TS.
+    let assignee = routine_assignee(&routine);
+    let next_assignee = change.assignee_agent_id.unwrap_or(assignee);
+    if change.responsible_user_id.is_some() {
+        if !matches!(actor, Actor::Board { .. }) {
+            return Err(ApiError::forbidden(
+                "Only people can change routine responsibility",
+            ));
         }
-    };
-    if status.as_deref() == Some("active") && routine["status"] != "active" {
         require_assigner(&state, &actor, &routine).await?;
     }
-    let mut result = routine;
-    if let Some(folder_id) = folder_change {
-        result = state.store.set_routine_folder(id, folder_id).await?;
+    if next_assignee != assignee {
+        require_assigner_unless(&state, &actor, &routine, false).await?;
     }
-    if let Some(status) = &status {
-        let by = issue_creator(&actor);
-        let (updated, revision) = state.store.set_routine_status(id, status, &by).await?;
-        log_revision(&state, &actor, &updated, revision.as_ref()).await?;
-        if let Some(revision) = &revision {
-            // Notes on the description follow to the new revision.
-            let text = revision["description"].as_str().unwrap_or_default();
-            move_notes(&state, &updated, revision, text).await?;
+    let turns_on = change.status.as_deref() == Some("active") && routine["status"] != "active";
+    if turns_on || change.schedule.is_some() {
+        require_assigner(&state, &actor, &routine).await?;
+    }
+    if change.assignee_agent_id.is_some() || change.status.as_deref() == Some("active") {
+        match next_assignee {
+            Some(agent) => check_assignee(&state, company_id, agent).await?,
+            None if change.status.as_deref() == Some("active") => {
+                return Err(ApiError::validation("Default agent required"));
+            }
+            None => {}
         }
-        result = updated;
     }
-    shown_one(&state, &actor, result).await
+    if let Some(folder) = change.folder_id {
+        assert_routine_folder(&state, company_id, folder).await?;
+    }
+
+    let scope = crate::services::authorization::require_read_scope(&actor)?;
+    let changed = state
+        .store
+        .update_routine(id, &change, next_fire_after, &scope, &issue_creator(&actor))
+        .await
+        .map_err(|err| match err {
+            RoutineChangeError::Invalid(why) => ApiError::validation(why),
+            RoutineChangeError::Store(err) => named_missing(err),
+        })?;
+    let updated = state.store.get_routine(id).await?;
+    let mut details = json!({ "title": updated["title"] });
+    if let Some(person) = acts_for(&state, &actor, &routine).await? {
+        details["onBehalfOfUserId"] = json!(person);
+    }
+    if change.responsible_user_id.is_some() {
+        details["previousResponsibleUserId"] = json!(changed.previous_responsible);
+        details["responsibleUserId"] = updated["responsibleUserId"].clone();
+    }
+    log_routine(&state, &actor, &updated, "routine.updated", details).await?;
+    if let Some(revision) = &changed.revision {
+        move_notes(&state, &updated, revision, &changed.previous_description).await?;
+        log_revision(&state, &actor, &updated, Some(revision)).await?;
+    }
+    shown_one(&state, &actor, updated).await
 }
 
 async fn run_routine(
@@ -421,10 +609,21 @@ async fn run_routine(
 ) -> Result<impl IntoResponse, ApiError> {
     let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
-    require_board_or_assignee(&actor, &routine)?;
+    require_manager(&state, &actor, &routine).await?;
+    // Starting it starts its agent's work, as assigning a task does.
+    require_assigner(&state, &actor, &routine).await?;
     let (issue_id, run_id) = fire_routine(&state.store, &routine, None, "manual", None)
         .await
         .map_err(map_routine_error)?;
+    crate::routes_privacy::log_change(
+        &state,
+        &actor,
+        routine_company(&routine)?,
+        "routine.run_triggered",
+        ("routine_run", run_id),
+        &json!({ "routineId": id, "source": "manual", "status": "issue_created" }),
+    )
+    .await?;
     // Whoever may run a routine need not be a reader of its task.
     let mut answer = [json!({
         "issueId": issue_id.to_string(),
@@ -473,7 +672,7 @@ async fn create_trigger(
 ) -> Result<impl IntoResponse, ApiError> {
     let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
-    require_board_or_assignee(&actor, &routine)?;
+    require_manager(&state, &actor, &routine).await?;
     require_assigner(&state, &actor, &routine).await?;
     let company_id = routine
         .get("companyId")
@@ -508,6 +707,7 @@ async fn create_trigger(
                 .store
                 .add_routine_trigger(company_id, id, &new, &issue_creator(&actor))
                 .await?;
+            log_new_trigger(&state, &actor, trigger_id).await?;
             log_revision(&state, &actor, &routine, Some(&revision)).await?;
             Ok((
                 StatusCode::CREATED,
@@ -563,6 +763,7 @@ async fn create_trigger(
                 .store
                 .add_routine_trigger(company_id, id, &new, &issue_creator(&actor))
                 .await?;
+            log_new_trigger(&state, &actor, trigger_id).await?;
             log_revision(&state, &actor, &routine, Some(&revision)).await?;
             let mut response = json!({
                 "id": trigger_id.to_string(),
@@ -624,19 +825,42 @@ fn check_replay_window(window: Option<i64>) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// When a routine runs, and whether it does, is for people who may assign
-/// tasks, and for the agent that runs it. Call after
-/// [`require_board_or_assignee`].
+/// Who runs a routine, when, and whether it runs, is for people who may
+/// assign tasks, for the agent that runs it, and for an agent acting for
+/// such a person on their routine. Call after [`require_manager`].
 async fn require_assigner(
     state: &AppState,
     actor: &Actor,
     routine: &Value,
 ) -> Result<(), ApiError> {
-    if !matches!(actor, Actor::Board { .. }) {
+    let runs_it = matches!(actor, Actor::Agent { agent_id, .. }
+        if routine_assignee(routine) == Some(*agent_id));
+    require_assigner_unless(state, actor, routine, runs_it).await
+}
+
+async fn require_assigner_unless(
+    state: &AppState,
+    actor: &Actor,
+    routine: &Value,
+    runs_it: bool,
+) -> Result<(), ApiError> {
+    use crate::routes_access::{assert_company_permission, person_may};
+    let company_id = routine_company(routine)?;
+    if matches!(actor, Actor::Board { .. }) {
+        return assert_company_permission(state, actor, company_id, "tasks:assign").await;
+    }
+    if runs_it {
         return Ok(());
     }
-    let company_id = routine_company(routine)?;
-    crate::routes_access::assert_company_permission(state, actor, company_id, "tasks:assign").await
+    if let Some(person) = acts_for(state, actor, routine).await?
+        && person_may(state, company_id, &person, "tasks:assign").await?
+    {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(
+        "Agents can change who runs a routine, turn it on or change its schedule only on \
+         routines they run, unless the person they act for may assign tasks",
+    ))
 }
 
 /// A random secret for one webhook: its value, and what is stored.
@@ -688,21 +912,21 @@ async fn managed_trigger(
         Err(ApiError::NotFound(_)) => return Err(missing()),
         Err(err) => return Err(err),
     };
-    require_board_or_assignee(actor, &routine)?;
+    require_manager(state, actor, &routine).await?;
     Ok((trigger, routine))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PatchTriggerBody {
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, deserialize_with = "patched")]
     label: Option<Option<String>>,
     enabled: Option<bool>,
     archived: Option<bool>,
     setup_pending: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, deserialize_with = "patched")]
     cron_expression: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, deserialize_with = "patched")]
     timezone: Option<Option<String>>,
     signing_mode: Option<String>,
     replay_window_sec: Option<i64>,
@@ -856,21 +1080,53 @@ async fn rotate_trigger_secret(
     })))
 }
 
+/// File something done to a trigger. Changing one is filed with its
+/// routine, making, deleting or rotating one with the trigger (as in TS).
 async fn log_trigger(
     state: &AppState,
     actor: &Actor,
     trigger: &RoutineTrigger,
     action: &str,
 ) -> Result<(), ApiError> {
-    crate::routes_privacy::log_change(
-        state,
-        actor,
-        trigger.company_id,
+    let of_routine = matches!(
         action,
-        ("routine_trigger", trigger.id),
-        &json!({ "routineId": trigger.routine_id, "kind": trigger.kind }),
-    )
-    .await
+        "routine.trigger_updated" | "routine.trigger_removed" | "routine.trigger_restored"
+    );
+    let (entity, details) = if of_routine {
+        (
+            ("routine", trigger.routine_id),
+            json!({ "triggerId": trigger.id, "kind": trigger.kind }),
+        )
+    } else {
+        (
+            ("routine_trigger", trigger.id),
+            json!({ "routineId": trigger.routine_id, "kind": trigger.kind }),
+        )
+    };
+    let company_id = trigger.company_id;
+    crate::routes_privacy::log_change(state, actor, company_id, action, entity, &details).await
+}
+
+async fn log_new_trigger(state: &AppState, actor: &Actor, id: Uuid) -> Result<(), ApiError> {
+    match state.store.get_routine_trigger(id).await? {
+        Some(trigger) => log_trigger(state, actor, &trigger, "routine.trigger_created").await,
+        // Deleted again already.
+        None => Ok(()),
+    }
+}
+
+async fn log_routine(
+    state: &AppState,
+    actor: &Actor,
+    routine: &Value,
+    action: &str,
+    details: Value,
+) -> Result<(), ApiError> {
+    let id = routine["id"].as_str().unwrap_or_default();
+    let id = Uuid::parse_str(id).map_err(|_| ApiError::internal("routine row missing id"))?;
+    let company_id = routine_company(routine)?;
+    let entity = ("routine", id);
+    crate::routes_privacy::log_change(state, actor, company_id, action, entity, &details).await
 }
 
 /// File a new revision in the company's feed (TS
@@ -941,7 +1197,7 @@ async fn check_assignee(
     let agents = state.store.list_agents(company_id).await?;
     let find = |id: Uuid| agents.iter().find(|agent| agent.id == id);
     let Some(agent) = find(agent_id) else {
-        return Err(ApiError::not_found("Assignee agent not found"));
+        return Err(ApiError::validation("Assignee agent not found"));
     };
     match agent.status.as_str() {
         "pending_approval" => return refuse("pending approval agents"),
@@ -972,7 +1228,7 @@ async fn restore_revision(
 ) -> Result<Json<Value>, ApiError> {
     let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
-    require_board_or_assignee(&actor, &routine)?;
+    require_manager(&state, &actor, &routine).await?;
     require_assigner(&state, &actor, &routine).await?;
     let company_id = routine_company(&routine)?;
     let missing = || ApiError::not_found("Routine revision not found");
@@ -1024,10 +1280,7 @@ async fn restore_revision(
         .store
         .restore_routine_revision(&restore, &issue_creator(&actor))
         .await
-        .map_err(|err| match err {
-            paperclip_db::StoreError::NotFound(what) => ApiError::not_found(what),
-            other => ApiError::from(other),
-        })?;
+        .map_err(named_missing)?;
     let mut revision = restored.revision;
     crate::routes_privacy::log_change(
         &state,
@@ -1080,7 +1333,7 @@ async fn list_revisions(
 ) -> Result<Json<Value>, ApiError> {
     let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
-    require_board_or_assignee(&actor, &routine)?;
+    require_manager(&state, &actor, &routine).await?;
     let company_id = routine_company(&routine)?;
     let mut revisions = state.store.list_routine_revisions(company_id, id).await?;
     // Each one names the project and task the routine worked in then.
@@ -1789,8 +2042,21 @@ mod tests {
                 .expect("request");
             send(router.clone(), peered(request)).await
         };
+        let agent = store
+            .create_agent(
+                company.id,
+                "Echo",
+                AgentRole::Engineer,
+                &AdapterType::new("process").expect("adapter type"),
+                &json!({}),
+                None,
+                false,
+            )
+            .await
+            .expect("agent");
         let routines = format!("/api/companies/{}/routines", company.id);
-        let (status, made) = call("POST", routines, json!({ "title": "Daily" })).await;
+        let daily = json!({ "title": "Daily", "assigneeAgentId": agent.id });
+        let (status, made) = call("POST", routines, daily).await;
         assert_eq!(status, StatusCode::CREATED, "{made}");
         assert_eq!(made["latestRevisionNumber"], 1);
         let one = format!("/api/routines/{}", made["id"].as_str().expect("id"));

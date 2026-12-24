@@ -144,7 +144,7 @@ fn revision_from(row: &AnyRow) -> StoreResult<Value> {
 
 /// The routine and its triggers as they are now (TS snapshot version 1).
 /// It never holds a webhook secret, nor which one is used.
-async fn snapshot_on(conn: &mut AnyConnection, routine_id: Uuid) -> StoreResult<Value> {
+pub(crate) async fn snapshot_on(conn: &mut AnyConnection, routine_id: Uuid) -> StoreResult<Value> {
     let row = sqlx::query(
         "SELECT id, company_id, project_id, goal_id, parent_issue_id, title, description, \
          assignee_agent_id, priority, status, concurrency_policy, catch_up_policy, \
@@ -319,7 +319,7 @@ async fn delete_trigger_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<()
 
 /// Refuse a restore into work its caller cannot open, or that is gone.
 /// Both answer the same.
-async fn check_places_on(
+pub(crate) async fn check_places_on(
     conn: &mut AnyConnection,
     company_id: Uuid,
     scope: &ReadScope,
@@ -464,7 +464,10 @@ async fn revision_on(
     row.as_ref().map(revision_from).transpose()
 }
 
-async fn latest_on(conn: &mut AnyConnection, routine_id: Uuid) -> StoreResult<Option<Value>> {
+pub(crate) async fn latest_on(
+    conn: &mut AnyConnection,
+    routine_id: Uuid,
+) -> StoreResult<Option<Value>> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM routine_revisions WHERE routine_id = ? \
          AND company_id = (SELECT company_id FROM routines WHERE id = ?) \
@@ -553,33 +556,6 @@ impl Store {
         .fetch_all(self.pool())
         .await?;
         rows.iter().map(revision_from).collect()
-    }
-
-    /// Change a routine's status. Returns the routine, and the revision
-    /// unless nothing changed.
-    pub async fn set_routine_status(
-        &self,
-        id: Uuid,
-        status: &str,
-        by: &IssueCreator,
-    ) -> StoreResult<(Value, Option<Value>)> {
-        let mut tx = self.begin_write().await?;
-        let changed = sqlx::query(
-            "UPDATE routines SET status = ?, updated_at = ? WHERE id = ? AND status <> ?",
-        )
-        .bind(status.to_owned())
-        .bind(fmt_time(now()))
-        .bind(id.to_string())
-        .bind(status.to_owned())
-        .execute(&mut *tx)
-        .await?;
-        let revision = if changed.rows_affected() > 0 {
-            Some(append_on(&mut tx, id, by, "Updated routine").await?)
-        } else {
-            None
-        };
-        tx.commit().await?;
-        Ok((self.get_routine(id).await?, revision))
     }
 
     /// Turn a trigger off, which the scheduler does when its schedule can

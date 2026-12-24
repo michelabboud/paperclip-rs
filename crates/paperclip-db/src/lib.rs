@@ -19,6 +19,7 @@ pub mod external_objects;
 pub mod issue_privacy;
 pub mod queued_comments;
 pub mod resource_visibility;
+pub mod routine_changes;
 pub mod routine_revisions;
 pub mod tree_control;
 
@@ -15438,56 +15439,27 @@ impl Store {
         assignee_agent_id: Option<Uuid>,
         priority: IssuePriority,
     ) -> StoreResult<Value> {
-        self.create_routine_in_folder(
-            company_id,
-            title,
-            project_id,
-            goal_id,
-            assignee_agent_id,
-            priority,
-            None,
-            &IssueCreator::default(),
-        )
-        .await
-    }
-
-    pub async fn create_routine_in_folder(
-        &self,
-        company_id: Uuid,
-        title: &str,
-        project_id: Option<Uuid>,
-        goal_id: Option<Uuid>,
-        assignee_agent_id: Option<Uuid>,
-        priority: IssuePriority,
-        folder_id: Option<Uuid>,
-        by: &IssueCreator,
-    ) -> StoreResult<Value> {
         self.validate_same_company_ref("projects", "project", project_id, company_id)
             .await?;
         self.validate_same_company_ref("goals", "goal", goal_id, company_id)
             .await?;
         self.validate_same_company_ref("agents", "agent", assignee_agent_id, company_id)
             .await?;
-        let id = new_id();
-        let stamp = fmt_time(now());
+        let new = routine_changes::NewRoutine {
+            company_id,
+            title,
+            description: None,
+            project_id,
+            goal_id,
+            parent_issue_id: None,
+            assignee_agent_id,
+            priority,
+            status: "active",
+            folder_id: None,
+        };
         let mut tx = self.begin_write().await?;
-        sqlx::query(
-            "INSERT INTO routines (id, company_id, title, project_id, goal_id, assignee_agent_id, priority, folder_id, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(title)
-        .bind(project_id.map(|u| u.to_string()))
-        .bind(goal_id.map(|u| u.to_string()))
-        .bind(assignee_agent_id.map(|u| u.to_string()))
-        .bind(priority.as_str())
-        .bind(folder_id.map(|u| u.to_string()))
-        .bind(&stamp)
-        .bind(&stamp)
-        .execute(&mut *tx)
-        .await?;
-        routine_revisions::append_on(&mut tx, id, by, "Created routine").await?;
+        let by = IssueCreator::default();
+        let id = routine_changes::insert_routine_on(&mut tx, &new, None, &by).await?;
         tx.commit().await?;
         self.get_routine(id).await
     }
@@ -15502,11 +15474,22 @@ impl Store {
             "id": text(&row, "id")?,
             "companyId": text(&row, "company_id")?,
             "title": text(&row, "title")?,
+            "description": opt_text(&row, "description")?,
             "status": text(&row, "status")?,
             "priority": text(&row, "priority")?,
             "projectId": opt_text(&row, "project_id")?,
             "goalId": opt_text(&row, "goal_id")?,
+            "parentIssueId": opt_text(&row, "parent_issue_id")?,
             "assigneeAgentId": opt_text(&row, "assignee_agent_id")?,
+            "concurrencyPolicy": text(&row, "concurrency_policy")?,
+            "catchUpPolicy": text(&row, "catch_up_policy")?,
+            "activityGatePolicy": text(&row, "activity_gate_policy")?,
+            "activityGateScope": text(&row, "activity_gate_scope")?,
+            "variables": serde_json::from_str::<Value>(&text(&row, "variables")?)
+                .map_err(|err| StoreError::InvalidJson("variables".to_owned(), err.to_string()))?,
+            "responsibleUserId": opt_text(&row, "responsible_user_id")?,
+            "createdByAgentId": opt_text(&row, "created_by_agent_id")?,
+            "createdByUserId": opt_text(&row, "created_by_user_id")?,
             "folderId": opt_text(&row, "folder_id")?,
             "latestRevisionId": opt_text(&row, "latest_revision_id")?,
             "latestRevisionNumber": int(&row, "latest_revision_number")?,
@@ -15530,20 +15513,6 @@ impl Store {
             );
         }
         Ok(out)
-    }
-
-    pub async fn set_routine_folder(
-        &self,
-        id: Uuid,
-        folder_id: Option<Uuid>,
-    ) -> StoreResult<Value> {
-        sqlx::query("UPDATE routines SET folder_id = ?, updated_at = ? WHERE id = ?")
-            .bind(folder_id.map(|u| u.to_string()))
-            .bind(fmt_time(now()))
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await?;
-        self.get_routine(id).await
     }
 
     pub async fn create_routine_trigger(

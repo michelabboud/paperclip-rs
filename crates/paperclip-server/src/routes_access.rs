@@ -627,6 +627,36 @@ pub(crate) async fn effective_grant_keys(
     Ok(keys)
 }
 
+/// Whether this person holds a permission in the company, by role or by a
+/// grant without a scope. For an agent acting for them (TS
+/// `access.canUser`).
+pub(crate) async fn person_may(
+    state: &AppState,
+    company_id: Uuid,
+    user_id: &str,
+    permission_key: &str,
+) -> Result<bool, ApiError> {
+    let member = state
+        .store
+        .find_membership(company_id, "user", user_id)
+        .await?;
+    let Some(member) = member.filter(|row| row["status"] == "active") else {
+        return Ok(false);
+    };
+    if let Some(role) = member["membershipRole"].as_str()
+        && grants_for_human_role(&normalize_human_role(role)).contains(&permission_key)
+    {
+        return Ok(true);
+    }
+    let grants = state
+        .store
+        .list_principal_grants(company_id, "user", user_id)
+        .await?;
+    Ok(grants
+        .iter()
+        .any(|row| row["permissionKey"] == permission_key && row["scope"].is_null()))
+}
+
 /// Bounded-core permission gate (contract S2): company access
 /// first (404 fence), then LocalImplicit | instance-admin |
 /// role-default grants | explicit null-scope grant row. A key

@@ -125,12 +125,12 @@ async fn routine_lifecycle_and_manual_fire() {
     assert_eq!(status, StatusCode::OK, "{fetched}");
     assert_eq!(fetched["id"], routine_id);
 
-    // PATCH title is unsupported in Phase 1 -> 422; status works.
+    // A title must say something; status works.
     let (status, body) = send_json(
         app_router.clone(),
         "PATCH",
         &format!("/api/routines/{routine_id}"),
-        json!({ "title": "New title" }),
+        json!({ "title": "  " }),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -170,8 +170,7 @@ async fn routine_lifecycle_and_manual_fire() {
     );
     assert!(body["nextRunAt"].as_str().is_some_and(|s| s.ends_with('Z')));
 
-    // Webhook create requires a secretId (Phase 9 contract 6.2 flip:
-    // secret-less create now 422s instead of 201).
+    // A webhook that uses a secret of the company.
     let ciphertext = paperclip_server::services::secrets::global_provider(&state.config)
         .expect("provider")
         .encrypt(&company_id.to_string(), "whsec_test")

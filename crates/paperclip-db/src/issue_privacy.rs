@@ -687,7 +687,7 @@ pub(crate) async fn set_project_privacy_on(
 /// Whether this person has an active membership of the company. Being an
 /// instance administrator does not count: it depends on the key used, and
 /// can be taken away, while a place in a project stays.
-async fn is_member_on(
+pub(crate) async fn is_member_on(
     conn: &mut AnyConnection,
     company_id: Uuid,
     person: &str,

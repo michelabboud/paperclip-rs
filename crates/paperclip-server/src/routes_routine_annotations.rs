@@ -92,9 +92,8 @@ async fn load_routine_target(
     if let Actor::Agent { agent_id, .. } = actor
         && assignee_agent_id != Some(*agent_id)
     {
-        return Err(ApiError::forbidden(
-            "only the board or the assigned agent may do this",
-        ));
+        let routine = state.store.get_routine(routine_id).await?;
+        crate::routes_routines::require_manager(state, actor, &routine).await?;
     }
     Ok(RoutineTarget {
         company_id,

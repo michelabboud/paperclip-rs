@@ -1281,31 +1281,31 @@ async fn a_restore_puts_work_only_where_its_caller_can_look() {
     // A revision in the private project, one under the private task, one
     // for the agent, and the last one in the open and for nobody.
     let mut revisions = Vec::new();
-    for (sql, value, status) in [
+    for (sql, value, title) in [
         (
             "UPDATE routines SET project_id = ? WHERE id = ?",
             vault.to_string(),
-            "paused",
+            "One",
         ),
         (
             "UPDATE routines SET project_id = NULL, parent_issue_id = ? WHERE id = ?",
             secret.to_string(),
-            "active",
+            "Two",
         ),
         (
             "UPDATE routines SET parent_issue_id = NULL, assignee_agent_id = ? WHERE id = ?",
             agent.clone(),
-            "paused",
+            "One",
         ),
         (
             "UPDATE routines SET assignee_agent_id = NULLIF(assignee_agent_id, ?) WHERE id = ?",
             agent.clone(),
-            "active",
+            "Two",
         ),
     ] {
         w.exec(sql, &[&value, &routine]).await;
         let (code, body) = w
-            .send("PATCH", &one, ADMIN, Some(json!({ "status": status })))
+            .send("PATCH", &one, ADMIN, Some(json!({ "title": title })))
             .await;
         assert_eq!(code, StatusCode::OK, "{body}");
         let (_, history) = w
@@ -1345,6 +1345,210 @@ async fn a_restore_puts_work_only_where_its_caller_can_look() {
     // The agent has the routine now, and may not hand it on.
     let (status, body) = w.send("POST", task, AGENT, Some(json!({}))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn a_routine_is_changed_by_those_who_may() {
+    let w = World::new().await;
+    let (secret, vault) = (w.private_task().await, w.private_project().await);
+    let second = w
+        .store
+        .create_agent(
+            w.company,
+            "Second",
+            AgentRole::Engineer,
+            &AdapterType::new("process").unwrap(),
+            &json!({}),
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .id;
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let mine = json!({ "title": "Weekly", "description": "Look", "assigneeAgentId": w.agent });
+    // An agent makes routines for itself only, a viewer none.
+    let others = json!({ "title": "Weekly", "assigneeAgentId": second });
+    for (key, body) in [(AGENT, &others), (VIEWER, &mine)] {
+        let (status, body) = w.send("POST", &routines, key, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{key} {body}");
+    }
+    let (status, made) = w.send("POST", &routines, ADMIN, Some(mine)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["description"], "Look");
+    let one = format!("/api/routines/{}", made["id"].as_str().unwrap());
+    let patch = async |key: &str, body: Value| w.send("PATCH", &one, key, Some(body)).await;
+    let refused = async |cases: Vec<(&str, Value, StatusCode)>| {
+        for (key, body, answer) in cases {
+            let (status, told) = patch(key, body.clone()).await;
+            assert_eq!(status, answer, "{key} {body} {told}");
+        }
+    };
+    let (forbidden, invalid) = (StatusCode::FORBIDDEN, StatusCode::UNPROCESSABLE_ENTITY);
+    let owner = w.owner.to_string();
+    let daily = json!({ "schedule": { "cronExpression": "0 9 * * *" } });
+
+    refused(vec![
+        (VIEWER, json!({ "assigneeAgentId": second }), forbidden),
+        (VIEWER, daily.clone(), forbidden),
+        (VIEWER, json!({ "responsibleUserId": owner }), forbidden),
+        // The agent's own routine, but it works for somebody else.
+        (AGENT, json!({ "responsibleUserId": owner }), forbidden),
+        (AGENT, json!({ "assigneeAgentId": second }), forbidden),
+        (STRANGER, json!({ "title": "x".repeat(201) }), invalid),
+        (STRANGER, json!({ "priority": "whenever" }), invalid),
+        (
+            STRANGER,
+            json!({ "assigneeAgentId": Uuid::now_v7() }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            json!({ "responsibleUserId": Uuid::now_v7() }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            json!({ "concurrencyPolicy": "always_enqueue" }),
+            invalid,
+        ),
+        // Nobody here has a time zone saved.
+        (STRANGER, daily.clone(), invalid),
+        (
+            STRANGER,
+            json!({ "projectId": vault }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            STRANGER,
+            json!({ "parentIssueId": secret }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            STRANGER,
+            json!({ "title": "Late", "baseRevisionId": Uuid::now_v7() }),
+            StatusCode::CONFLICT,
+        ),
+    ])
+    .await;
+    let (_, now) = w.send("GET", &one, ADMIN, None).await;
+    assert_eq!(now["latestRevisionNumber"], 1, "{now}");
+    assert_eq!(now["title"], "Weekly");
+
+    // The fields, with what did not change left out of the history.
+    let fields = json!({
+        "title": " Monthly ",
+        "description": "Look twice",
+        "priority": "high",
+        "concurrencyPolicy": "coalesce_if_active",
+        "baseRevisionId": now["latestRevisionId"],
+    });
+    let (status, body) = patch(VIEWER, fields).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["title"], "Monthly");
+    assert_eq!(body["priority"], "high");
+    assert_eq!(body["latestRevisionNumber"], 2);
+    let (_, body) = patch(VIEWER, json!({ "title": "Monthly" })).await;
+    assert_eq!(body["latestRevisionNumber"], 2);
+
+    // One schedule at a time, in the zone of the person it is for.
+    let zoned = json!({ "schedule": { "cronExpression": "0 9 * * *", "timezone": "UTC" } });
+    let (status, body) = patch(AGENT, zoned).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let extra = json!({ "kind": "schedule", "cronExpression": "0 12 * * *" });
+    let triggers = format!("{one}/triggers");
+    let (status, body) = w.send("POST", &triggers, STRANGER, Some(extra)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let later = json!({ "schedule": { "cronExpression": "0 17 * * *" } });
+    let (status, body) = patch(STRANGER, later).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let times = async || {
+        let (_, shown) = w.send("GET", &one, STRANGER, None).await;
+        let rows = shown["triggers"].as_array().unwrap().clone();
+        rows.iter()
+            .map(|row| (row["cronExpression"].clone(), row["enabled"].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        times().await,
+        [
+            (json!("0 17 * * *"), json!(true)),
+            (json!("0 12 * * *"), json!(false))
+        ]
+    );
+    let (status, _) = patch(STRANGER, json!({ "schedule": null })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(times().await.iter().all(|(_, on)| on == false));
+
+    // Whoever it is for has an agent that may do for them what they may.
+    let (status, body) = patch(STRANGER, json!({ "responsibleUserId": owner })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = patch(AGENT, json!({ "assigneeAgentId": second })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = patch(AGENT, json!({ "description": "For them" })).await;
+    assert_eq!(status, StatusCode::OK);
+    refused(vec![(LABELLED, json!({ "title": "Mine" }), forbidden)]).await;
+    w.exec(
+        "UPDATE company_memberships SET status = 'suspended' WHERE principal_id = ?",
+        &[&owner],
+    )
+    .await;
+    refused(vec![(AGENT, json!({ "title": "Mine" }), forbidden)]).await;
+    w.exec(
+        "UPDATE company_memberships SET status = 'active' WHERE principal_id = ?",
+        &[&owner],
+    )
+    .await;
+
+    // Nobody to do the work: it waits.
+    let (_, body) = patch(STRANGER, json!({ "assigneeAgentId": null })).await;
+    assert_eq!(body["status"], "paused", "{body}");
+    refused(vec![(STRANGER, json!({ "status": "active" }), invalid)]).await;
+    let on = json!({ "assigneeAgentId": w.agent, "status": "active" });
+    let (status, body) = patch(STRANGER, on).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A place that is hidden from whoever saves the routine stays.
+    let places = json!({ "projectId": vault, "parentIssueId": secret });
+    let (status, body) = patch(ADMIN, places).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let blind = json!({ "projectId": null, "parentIssueId": null, "title": "Yearly" });
+    let (status, body) = patch(STRANGER, blind).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["projectId"].is_null() && body["parentIssueId"].is_null());
+    let (_, body) = w.send("GET", &one, ADMIN, None).await;
+    assert_eq!(body["title"], "Yearly");
+    assert_eq!(body["projectId"], json!(vault));
+    assert_eq!(body["parentIssueId"], json!(secret));
+
+    // Its task carries what it says, where it says.
+    let run = format!("{one}/run");
+    let (status, _) = w.send("POST", &run, VIEWER, None).await;
+    assert_eq!(status, forbidden);
+    let (status, body) = w.send("POST", &run, ADMIN, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let made: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT parent_id, description FROM issues WHERE id = ?")
+            .bind(body["issueId"].as_str().unwrap().to_owned())
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        made,
+        (Some(secret.to_string()), Some("For them".to_owned()))
+    );
+    let filed: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT action, COUNT(*) FROM activity_log WHERE action IN ('routine.created', \
+         'routine.updated', 'routine.trigger_created', 'routine.run_triggered') \
+         GROUP BY action ORDER BY action",
+    )
+    .fetch_all(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(filed[0], ("routine.created".to_owned(), 1));
+    assert_eq!(filed[1], ("routine.run_triggered".to_owned(), 1));
+    assert_eq!(filed[2], ("routine.trigger_created".to_owned(), 1));
+    assert_eq!(filed[3].0, "routine.updated");
 }
 
 #[tokio::test]

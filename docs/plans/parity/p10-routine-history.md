@@ -38,9 +38,15 @@ changes only status and folder.
    with triggers rebuilt and new secrets for webhooks that were deleted.
 4. **S4 Routine fields.** The other fields of `PATCH /routines/:id`
    (title, description, assignee, project, goal, parent, priority,
-   policies, variables, schedule, `baseRevisionId`), since a history of
-   status changes alone is of little use. Not in the wave split; noted
-   here as found while planning.
+   schedule, responsible person, `baseRevisionId`), since a history of
+   status changes alone is of little use. Creating one takes them too,
+   and a run's task gets the description and the parent. An agent may act
+   for the person a routine is for. Not in the wave split; noted here as
+   found while planning. Security floor: deep review.
+5. **S5 Firing rules.** Concurrency and catch-up policies, activity gates,
+   variables, environment variables and real time zones: nothing here
+   follows them when a routine fires. Until then a value other than the
+   one in force is refused.
 
 ## Decisions
 
@@ -64,6 +70,10 @@ changes only status and folder.
 - E8 A restore leaves a routine's environment variables as they are.
   Nothing here edits or reads them yet, and their secret bindings have to
   move with them; whoever adds that adds it to the restore.
+- E9 A project or parent task that is hidden from the caller is shown to
+  them as empty. Sending the empty value back does not take the routine
+  out of it.
+- E10 A routine made without an agent starts paused, as in TS.
 
 ## Evidence
 

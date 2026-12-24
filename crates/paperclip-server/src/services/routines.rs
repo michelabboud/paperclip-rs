@@ -428,9 +428,13 @@ pub async fn fire_routine(
             NewIssue {
                 project_id: routine_opt_uuid(routine, "projectId"),
                 goal_id: routine_opt_uuid(routine, "goalId"),
-                parent_id: None,
+                parent_id: routine_opt_uuid(routine, "parentIssueId"),
                 title,
-                description: None,
+                description: routine
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned),
                 priority,
                 assignee_agent_id: Some(assignee),
                 assignee_user_id: None,
@@ -965,9 +969,14 @@ mod tests {
             .unwrap();
         let _ = due_trigger(&store, company_id, &routine, Some("0 9 * * *"), None).await;
         store
-            .set_routine_status(
+            .update_routine(
                 routine_id(&routine),
-                "paused",
+                &paperclip_db::routine_changes::RoutineChange {
+                    status: Some("paused".to_owned()),
+                    ..Default::default()
+                },
+                next_fire_after,
+                &paperclip_db::resource_visibility::ReadScope::System,
                 &paperclip_db::IssueCreator::default(),
             )
             .await

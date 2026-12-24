@@ -1,0 +1,452 @@
+//! Making routines and changing their fields (P10 S4, plan
+//! `docs/plans/parity/p10-routine-history.md`). Mirrors `create` and
+//! `update` of TS `routines.ts`. Every change is saved with its revision
+//! in one transaction (`routine_revisions`).
+
+use paperclip_domain::IssuePriority;
+use serde_json::{Value, json};
+use sqlx::{AnyConnection, Row};
+use uuid::Uuid;
+
+use super::issue_privacy::is_member_on;
+use super::resource_visibility::ReadScope;
+use super::routine_revisions::{append_on, check_places_on, latest_on, snapshot_on};
+use super::{
+    IssueCreator, Store, StoreError, StoreResult, fmt_time, identity_stampable, new_id, now,
+    parse_uuid,
+};
+
+/// The next time a schedule fires after another.
+pub type NextRun = fn(&str, time::OffsetDateTime) -> Option<time::OffsetDateTime>;
+
+pub struct NewRoutine<'a> {
+    pub company_id: Uuid,
+    pub title: &'a str,
+    pub description: Option<&'a str>,
+    pub project_id: Option<Uuid>,
+    pub goal_id: Option<Uuid>,
+    pub parent_issue_id: Option<Uuid>,
+    pub assignee_agent_id: Option<Uuid>,
+    pub priority: IssuePriority,
+    pub status: &'a str,
+    pub folder_id: Option<Uuid>,
+}
+
+/// New values of a routine. What is `None` stays.
+#[derive(Debug, Clone, Default)]
+pub struct RoutineChange {
+    pub title: Option<String>,
+    pub description: Option<Option<String>>,
+    pub project_id: Option<Option<Uuid>>,
+    pub goal_id: Option<Option<Uuid>>,
+    pub parent_issue_id: Option<Option<Uuid>>,
+    pub assignee_agent_id: Option<Option<Uuid>>,
+    pub folder_id: Option<Option<Uuid>>,
+    pub priority: Option<IssuePriority>,
+    pub status: Option<String>,
+    pub responsible_user_id: Option<String>,
+    /// The one time it runs at, or none at all.
+    pub schedule: Option<Option<RoutineSchedule>>,
+    /// The revision the caller started from.
+    pub base_revision_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoutineSchedule {
+    pub cron_expression: String,
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChangedRoutine {
+    /// None when nothing a revision holds changed.
+    pub revision: Option<Value>,
+    pub previous_description: String,
+    pub previous_responsible: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RoutineChangeError {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<sqlx::Error> for RoutineChangeError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Store(err.into())
+    }
+}
+
+/// Who a routine works for when nobody is named: whoever makes it, the
+/// person its agent acts for, whoever its parent task is for, or the
+/// company's default person, else its first owner (TS `resolveRoutineResponsibleUserId`).
+async fn default_person_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    parent: Option<&str>,
+    by: &IssueCreator,
+) -> StoreResult<Option<String>> {
+    for person in [&by.user_id, &by.responsible_user_id] {
+        if let Some(person) = person.clone().filter(|id| identity_stampable(id)) {
+            return Ok(Some(person));
+        }
+    }
+    let of_parent: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT COALESCE(responsible_user_id, created_by_user_id) FROM issues \
+         WHERE id = ? AND company_id = ?",
+    )
+    .bind(parent.unwrap_or_default().to_owned())
+    .bind(company_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(person) = of_parent.flatten() {
+        return Ok(Some(person));
+    }
+    let of_company: Option<Option<String>> =
+        sqlx::query_scalar("SELECT default_responsible_user_id FROM companies WHERE id = ?")
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(person) = of_company.flatten() {
+        return Ok(Some(person));
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT principal_id FROM company_memberships WHERE company_id = ? \
+         AND principal_type = 'user' AND status = 'active' AND membership_role = 'owner' \
+         ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(company_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+pub(crate) async fn insert_routine_on(
+    conn: &mut AnyConnection,
+    new: &NewRoutine<'_>,
+    responsible: Option<String>,
+    by: &IssueCreator,
+) -> StoreResult<Uuid> {
+    let id = new_id();
+    let stamp = fmt_time(now());
+    let person = by.user_id.clone().filter(|id| identity_stampable(id));
+    let agent = by.agent_id.map(|id| id.to_string());
+    sqlx::query(
+        "INSERT INTO routines (id, company_id, title, description, project_id, goal_id, \
+         parent_issue_id, assignee_agent_id, priority, status, folder_id, responsible_user_id, \
+         created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
+         created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(new.company_id.to_string())
+    .bind(new.title.to_owned())
+    .bind(new.description.map(str::to_owned))
+    .bind(new.project_id.map(|id| id.to_string()))
+    .bind(new.goal_id.map(|id| id.to_string()))
+    .bind(new.parent_issue_id.map(|id| id.to_string()))
+    .bind(new.assignee_agent_id.map(|id| id.to_string()))
+    .bind(new.priority.as_str())
+    .bind(new.status.to_owned())
+    .bind(new.folder_id.map(|id| id.to_string()))
+    .bind(responsible)
+    .bind(agent.clone())
+    .bind(person.clone())
+    .bind(agent)
+    .bind(person)
+    .bind(&stamp)
+    .bind(&stamp)
+    .execute(&mut *conn)
+    .await?;
+    append_on(conn, id, by, "Created routine").await?;
+    Ok(id)
+}
+
+/// Whether the caller may read the project or task a routine is in now.
+async fn sees_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    scope: &ReadScope,
+    field: &str,
+    value: &Value,
+) -> StoreResult<bool> {
+    let place = json!({ field: value });
+    match check_places_on(conn, company_id, scope, &place).await {
+        Ok(()) => Ok(true),
+        Err(StoreError::NotFound(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Give the routine one schedule, or none: every other one is turned off
+/// (TS `replaceSchedule`). A restore can turn them on again.
+async fn replace_schedule_on(
+    conn: &mut AnyConnection,
+    routine: &Value,
+    schedule: Option<&RoutineSchedule>,
+    next_run: NextRun,
+    by: &IssueCreator,
+) -> Result<(), RoutineChangeError> {
+    let id = routine["id"].as_str().unwrap_or_default().to_owned();
+    let stamp = fmt_time(now());
+    let person = by.user_id.clone().filter(|id| identity_stampable(id));
+    let agent = by.agent_id.map(|id| id.to_string());
+    let first = sqlx::query(
+        "SELECT id, timezone FROM routine_triggers WHERE routine_id = ? AND kind = 'schedule' \
+         AND archived = 0 ORDER BY enabled DESC, created_at, id LIMIT 1",
+    )
+    .bind(id.clone())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let mut keep = None;
+    if let Some(schedule) = schedule {
+        let mut zone = schedule.timezone.clone();
+        if let (None, Some(first)) = (&zone, &first) {
+            zone = first.try_get::<Option<String>, _>("timezone")?;
+        }
+        if zone.is_none() {
+            let saved: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT time_zone FROM user_workspace_preferences WHERE user_id = ?",
+            )
+            .bind(
+                routine["responsibleUserId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+            .fetch_optional(&mut *conn)
+            .await?;
+            zone = saved.flatten();
+        }
+        let zone = zone.ok_or(RoutineChangeError::Invalid(
+            "Name a time zone for this schedule: the routine has no schedule yet and its person \
+             has no time zone saved",
+        ))?;
+        let next = next_run(&schedule.cron_expression, now()).ok_or(
+            RoutineChangeError::Invalid("invalid cron expression or no upcoming fire time"),
+        )?;
+        let trigger = match &first {
+            Some(first) => first.try_get::<String, _>("id")?,
+            None => {
+                let trigger = new_id().to_string();
+                sqlx::query(
+                    "INSERT INTO routine_triggers (id, company_id, routine_id, kind, \
+                     created_by_agent_id, created_by_user_id, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'schedule', ?, ?, ?, ?)",
+                )
+                .bind(trigger.clone())
+                .bind(routine["companyId"].as_str().unwrap_or_default().to_owned())
+                .bind(id.clone())
+                .bind(agent.clone())
+                .bind(person.clone())
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *conn)
+                .await?;
+                trigger
+            }
+        };
+        sqlx::query(
+            "UPDATE routine_triggers SET enabled = 1, cron_expression = ?, timezone = ?, \
+             next_run_at = ?, updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(schedule.cron_expression.clone())
+        .bind(zone)
+        .bind(fmt_time(next))
+        .bind(agent.clone())
+        .bind(person.clone())
+        .bind(&stamp)
+        .bind(trigger.clone())
+        .execute(&mut *conn)
+        .await?;
+        keep = Some(trigger);
+    }
+    sqlx::query(
+        "UPDATE routine_triggers SET enabled = 0, updated_by_agent_id = ?, \
+         updated_by_user_id = ?, updated_at = ? \
+         WHERE routine_id = ? AND kind = 'schedule' AND archived = 0 AND enabled = 1 AND id <> ?",
+    )
+    .bind(agent)
+    .bind(person)
+    .bind(&stamp)
+    .bind(id)
+    .bind(keep.unwrap_or_default())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+impl Store {
+    /// Make a routine, in places its maker can open.
+    pub async fn add_routine(
+        &self,
+        new: &NewRoutine<'_>,
+        scope: &ReadScope,
+        by: &IssueCreator,
+    ) -> StoreResult<Value> {
+        let mut tx = self.begin_write().await?;
+        let places = json!({
+            "projectId": new.project_id,
+            "goalId": new.goal_id,
+            "parentIssueId": new.parent_issue_id,
+        });
+        check_places_on(&mut tx, new.company_id, scope, &places).await?;
+        let parent = new.parent_issue_id.map(|id| id.to_string());
+        let person = default_person_on(&mut tx, new.company_id, parent.as_deref(), by).await?;
+        let id = insert_routine_on(&mut tx, new, person, by).await?;
+        tx.commit().await?;
+        self.get_routine(id).await
+    }
+
+    /// Change a routine. The caller has checked its rights, the agent, the
+    /// folder and the schedule's form.
+    pub async fn update_routine(
+        &self,
+        id: Uuid,
+        change: &RoutineChange,
+        next_run: NextRun,
+        scope: &ReadScope,
+        by: &IssueCreator,
+    ) -> Result<ChangedRoutine, RoutineChangeError> {
+        let mut tx = self.begin_write().await?;
+        let before = snapshot_on(&mut tx, id).await?;
+        let latest = latest_on(&mut tx, id).await?;
+        if let Some(base) = change.base_revision_id
+            && latest.as_ref().map(|row| &row["id"]) != Some(&json!(base))
+        {
+            return Err(
+                StoreError::Conflict("Routine was updated by someone else".to_owned()).into(),
+            );
+        }
+        let mut routine = before["routine"].clone();
+        let text = |row: &Value, field: &str| row[field].as_str().map(str::to_owned);
+        let company_id = parse_uuid("company_id", routine["companyId"].as_str().unwrap_or(""))?;
+
+        let mut places = json!({});
+        for (field, value) in [
+            ("projectId", change.project_id),
+            ("goalId", change.goal_id),
+            ("parentIssueId", change.parent_issue_id),
+        ] {
+            let Some(value) = value else { continue };
+            // A place the caller cannot see was shown to them as empty, so
+            // sending that back does not take the routine out of it.
+            if value.is_none()
+                && !routine[field].is_null()
+                && !sees_on(&mut tx, company_id, scope, field, &routine[field]).await?
+            {
+                continue;
+            }
+            places[field] = json!(value);
+            routine[field] = json!(value);
+        }
+        check_places_on(&mut tx, company_id, scope, &places).await?;
+        if let Some(title) = &change.title {
+            routine["title"] = json!(title);
+        }
+        if let Some(description) = &change.description {
+            routine["description"] = json!(description);
+        }
+        if let Some(agent) = change.assignee_agent_id {
+            routine["assigneeAgentId"] = json!(agent);
+        }
+        if let Some(priority) = change.priority {
+            routine["priority"] = json!(priority.as_str());
+        }
+        if let Some(status) = &change.status {
+            routine["status"] = json!(status);
+        }
+        // Nobody would do its work.
+        if routine["assigneeAgentId"].is_null() && routine["status"] == "active" {
+            if change.status.is_some() {
+                return Err(RoutineChangeError::Invalid("Default agent required"));
+            }
+            if change.assignee_agent_id.is_some() {
+                routine["status"] = json!("paused");
+            }
+        }
+        if let Some(person) = &change.responsible_user_id {
+            if !is_member_on(&mut tx, company_id, person).await? {
+                return Err(RoutineChangeError::Invalid(
+                    "Responsible user must be an active company member",
+                ));
+            }
+            routine["responsibleUserId"] = json!(person);
+        } else if routine["responsibleUserId"].is_null() {
+            let parent = text(&routine, "parentIssueId");
+            let person = default_person_on(&mut tx, company_id, parent.as_deref(), by).await?;
+            routine["responsibleUserId"] = json!(person);
+        }
+
+        sqlx::query(
+            "UPDATE routines SET title = ?, description = ?, project_id = ?, goal_id = ?, \
+             parent_issue_id = ?, assignee_agent_id = ?, priority = ?, status = ?, \
+             responsible_user_id = ?, updated_by_agent_id = ?, updated_by_user_id = ?, \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(text(&routine, "title"))
+        .bind(text(&routine, "description"))
+        .bind(text(&routine, "projectId"))
+        .bind(text(&routine, "goalId"))
+        .bind(text(&routine, "parentIssueId"))
+        .bind(text(&routine, "assigneeAgentId"))
+        .bind(text(&routine, "priority"))
+        .bind(text(&routine, "status"))
+        .bind(text(&routine, "responsibleUserId"))
+        .bind(by.agent_id.map(|id| id.to_string()))
+        .bind(by.user_id.clone().filter(|id| identity_stampable(id)))
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let mut moved = 0;
+        if let Some(folder) = change.folder_id {
+            let folder = folder.map(|id| id.to_string());
+            moved = sqlx::query(
+                "UPDATE routines SET folder_id = ? \
+                 WHERE id = ? AND COALESCE(folder_id, '') <> COALESCE(?, '')",
+            )
+            .bind(folder.clone())
+            .bind(id.to_string())
+            .bind(folder)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        if let Some(schedule) = &change.schedule {
+            replace_schedule_on(&mut tx, &routine, schedule.as_ref(), next_run, by).await?;
+        }
+
+        let mut changed = ChangedRoutine {
+            revision: None,
+            previous_description: text(&before["routine"], "description").unwrap_or_default(),
+            previous_responsible: text(&before["routine"], "responsibleUserId"),
+        };
+        if latest.is_none() || snapshot_on(&mut tx, id).await? != before {
+            changed.revision = Some(append_on(&mut tx, id, by, "Updated routine").await?);
+        } else if moved == 0 {
+            // Nothing changed: not even the time it was changed at.
+            return Ok(changed);
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    /// The triggers a routine has now, oldest first.
+    pub async fn list_routine_triggers(&self, routine_id: Uuid) -> StoreResult<Vec<Value>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM routine_triggers WHERE routine_id = ? AND archived = 0 \
+             ORDER BY created_at, id",
+        )
+        .bind(routine_id.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        let mut triggers = Vec::with_capacity(ids.len());
+        for id in ids {
+            let trigger = self.get_routine_trigger(parse_uuid("id", &id)?).await?;
+            triggers.extend(trigger.map(|trigger| trigger.shown));
+        }
+        Ok(triggers)
+    }
+}
