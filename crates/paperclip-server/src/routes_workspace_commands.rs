@@ -378,8 +378,9 @@ impl ServiceAction {
         let store = &self.state.store;
         let run = !self.chosen.start.is_empty();
         let changed = if run { &started } else { &self.chosen.changed };
-        // What is there for a run is not what people want to run on.
-        let for_run = run && self.starter.used_by.is_some();
+        // What an agent does in its run holds for that run: it is not what
+        // people want, neither to run on nor to stay stopped.
+        let for_run = self.starter.used_by.is_some();
         if !changed.is_empty() && !for_run {
             let changed: Vec<String> = changed.iter().map(|at| services[*at].id.clone()).collect();
             let in_worktree = matches!(self.site, ServiceSite::Task { .. });

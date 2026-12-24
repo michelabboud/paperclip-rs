@@ -341,7 +341,8 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   knows which run used it, so this also holds after a restart of the server;
   in TS it does not. One that people start themselves is theirs, also while
   a run works with it; in TS it ends with the run. One an agent starts in a
-  run counts as that run's, and is not started again with the server. Who
+  run counts as that run's, and is not started again with the server. One an
+  agent stops is stopped for its own run only, and the next run gets it. Who
   started it last counts: when a crash ended it, the next run or agent.
 - B5 The run is told of them in `PAPERCLIP_RUNTIME_SERVICES_JSON` and
   `PAPERCLIP_RUNTIME_PRIMARY_URL`, the task in a comment when one is new, as

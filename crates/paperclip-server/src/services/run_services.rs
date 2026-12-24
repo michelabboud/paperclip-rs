@@ -89,21 +89,19 @@ async fn left_over(
     Ok(found)
 }
 
-/// The workspace as it is now, when something may start there.
-async fn usable(store: &Store, site: ServiceSite) -> Result<Value, String> {
+/// The workspace as it is now.
+async fn as_it_is(store: &Store, site: ServiceSite) -> Result<Value, String> {
     let found = store.service_workspace(site).await.map_err(|err| {
         tracing::error!(?err, id = %site.id(), "workspace not read again");
         "The workspace could not be read".to_owned()
     })?;
-    let found = found.ok_or("The workspace was closed meanwhile")?;
-    check_usable(&found)?;
-    Ok(found)
+    found.ok_or_else(|| "The workspace was closed meanwhile".to_owned())
 }
 
 async fn start_all(host: &ServiceHost<'_>, site: ServiceSite, starter: &Starter) -> Done {
     let mut done = Done::default();
     let work = async {
-        let mut workspace = usable(host.store, site).await?;
+        let mut workspace = as_it_is(host.store, site).await?;
         let unread = |err: StoreError| {
             tracing::error!(?err, id = %site.id(), "services not read");
             "The services could not be read".to_owned()
@@ -120,6 +118,10 @@ async fn start_all(host: &ServiceHost<'_>, site: ServiceSite, starter: &Starter)
         {
             stop(host.store, &old).await?;
         }
+        if for_a_run(&workspace).is_empty() {
+            return Ok(());
+        }
+        check_usable(&workspace)?;
         if !for_a_run(&workspace)
             .iter()
             .all(|(_, command)| runs(command))
@@ -130,7 +132,8 @@ async fn start_all(host: &ServiceHost<'_>, site: ServiceSite, starter: &Starter)
             done.said = said;
             ready?;
             // That can take minutes, in which people change the settings.
-            workspace = usable(host.store, site).await?;
+            workspace = as_it_is(host.store, site).await?;
+            check_usable(&workspace)?;
         }
         for (index, command) in for_a_run(&workspace) {
             let what = ServiceToStart {
@@ -180,10 +183,11 @@ pub async fn services_of_run(
                 .to_owned(),
         ));
     }
-    if for_a_run(&workspace).is_empty() && left_over(store, site, &workspace).await?.is_empty() {
+    if !for_a_run(&workspace).is_empty() {
+        check_usable(&workspace).map_err(|why| RunFolderError::Refused(why.to_owned()))?;
+    } else if left_over(store, site, &workspace).await?.is_empty() {
         return Ok(Vec::new());
     }
-    check_usable(&workspace).map_err(|why| RunFolderError::Refused(why.to_owned()))?;
     let home = what.home.ok_or_else(|| {
         RunFolderError::Refused("There is no folder for the logs of services".to_owned())
     })?;

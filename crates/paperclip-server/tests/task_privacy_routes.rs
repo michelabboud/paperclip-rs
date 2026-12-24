@@ -7495,6 +7495,24 @@ async fn a_run_gets_the_services_of_its_project() {
         let all = services.as_array().map_or(0, Vec::len);
         assert_eq!((all, url.is_empty()), (count, count == 0), "{services}");
     }
+    // What an agent stops is stopped for its own run only.
+    let run = w.run_on(task).await;
+    let (router, token) = w.run_token(run).await;
+    let by_run = World {
+        router,
+        store: w.store.clone(),
+        ..w
+    };
+    for (action, there) in [("start", true), ("stop", false)] {
+        let path = format!("{tree}/runtime-services/{action}");
+        let web = Some(json!({ "workspaceCommandId": "service:web" }));
+        let (status, told) = by_run.send("POST", &path, &token, web).await;
+        assert_eq!(status, StatusCode::OK, "{action} {told}");
+        assert_eq!(live().await.contains(&"web".to_owned()), there, "{action}");
+    }
+    w.run(over, run).await;
+    let (_, services) = work().await.unwrap();
+    assert_eq!(reused(&services), expected(false));
     // What people start is theirs: a run works with it and leaves it, also
     // with a stop policy that is new. What the project adds later runs too.
     w.exec(ended, &[STAMP]).await;

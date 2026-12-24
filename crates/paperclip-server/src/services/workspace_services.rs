@@ -981,7 +981,12 @@ fn carried_with(before: &Value, mut config: Value, new: &str) -> Value {
     if before["desiredState"].is_null() && before["serviceStates"].is_null() {
         return config;
     }
-    let usual = before["desiredState"].as_str().unwrap_or("stopped");
+    // One without a state, where others have theirs, was set up after them:
+    // nobody stopped it.
+    let usual = match before["desiredState"].as_str() {
+        Some("stopped") if before["serviceStates"].is_object() => new,
+        usual => usual.unwrap_or("stopped"),
+    };
     let all = commands(&before["workspaceRuntime"]);
     let known: HashMap<&str, &str> = services(&all)
         .into_iter()
@@ -1183,6 +1188,14 @@ mod tests {
             )
         );
         assert_eq!(to(&[]), (json!("stopped"), json!({})));
+        // One that came to the project after the states were saved.
+        let services = json!({ "services": [{ "name": "web" }, { "name": "late" }] });
+        for (states, late) in [(json!({ "0": "stopped" }), NEW), (Value::Null, "stopped")] {
+            let mut config = json!({ "desiredState": "stopped", "serviceStates": states });
+            set_runtime(&mut config, &services, &services);
+            let expected = json!({ "0": "stopped", "1": late });
+            assert_eq!(config["serviceStates"], expected);
+        }
         assert_eq!(carried(&json!({}), json!({ "a": 1 })), json!({ "a": 1 }));
 
         // An action that took long goes by the names, not by the old places.
