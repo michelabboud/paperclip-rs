@@ -28,5 +28,3 @@ CREATE UNIQUE INDEX execution_workspace_repositories_task_idx
   ON execution_workspace_repositories (task_id, repository_identity);
 CREATE INDEX execution_workspace_repositories_requested_by_idx
   ON execution_workspace_repositories (requested_by_issue_id);
-CREATE INDEX execution_workspace_repositories_company_idx
-  ON execution_workspace_repositories (company_id);
