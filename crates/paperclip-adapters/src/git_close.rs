@@ -19,6 +19,8 @@ const LOOKING_AT_ONCE: usize = 4;
 const NAMES_SHOWN: usize = 3;
 /// As many as fit on one command line.
 const NAMES_AT_ONCE: usize = 200;
+/// The files that say what git ignores.
+const RULES: &str = ":(glob)**/.gitignore";
 /// Where git notes the changes it put aside before a rebase or merge.
 const ASIDE: [&str; 3] = [
     "rebase-merge/autostash",
@@ -268,18 +270,91 @@ impl Drop for Scratch {
     }
 }
 
-/// Git removes a folder in the order of the names, so `.gitignore` goes
-/// before what it hides, which would count as new then. Have git read the
-/// missing ones from the index that `with` names.
-async fn heed_removed_rules(folder: &Path, with: &[(&str, &str)]) -> Result<(), GitError> {
-    let missing = ["ls-files", "--deleted", "-z", "--", ":(glob)**/.gitignore"];
+/// Have git read rules that are not on disk from the index that `with`
+/// names: all it has, or those of `only`. Else what they hide counts as new.
+async fn heed_missing_rules(
+    folder: &Path,
+    with: &[(&str, &str)],
+    only: Option<&HashSet<String>>,
+) -> Result<(), GitError> {
+    let missing = ["ls-files", "--deleted", "-z", "--", RULES];
     let missing = git(folder, &missing, LOCAL_TIMEOUT, with).await?;
-    let missing: Vec<&str> = missing.split('\0').filter(|one| !one.is_empty()).collect();
+    let missing = missing.split('\0').filter(|one| !one.is_empty());
+    let missing = missing.filter(|one| only.is_none_or(|only| only.contains(*one)));
+    let missing: Vec<&str> = missing.collect();
     for some in missing.chunks(NAMES_AT_ONCE) {
         let args = [&["update-index", "--skip-worktree", "--"][..], some].concat();
         git(folder, &args, LOCAL_TIMEOUT, with).await?;
     }
     Ok(())
+}
+
+/// A removal that stopped can have taken `.gitignore` before what it hides.
+/// Put those of `began` that are gone in the index that `with` names, as
+/// they were, and nothing else.
+async fn put_back_rules(
+    folder: &Path,
+    scratch: &Path,
+    with: &[(&str, &str)],
+    began: &str,
+) -> Result<(), GitError> {
+    let index = scratch.join("rules");
+    let index = index.to_string_lossy();
+    let of_rules = [("GIT_INDEX_FILE", &*index)];
+    git(folder, &["read-tree", began], LOCAL_TIMEOUT, &of_rules).await?;
+    let all = ["ls-files", "--stage", "-z", "--", RULES];
+    let all = git(folder, &all, LOCAL_TIMEOUT, &of_rules).await?;
+    let mut gone = Vec::new();
+    for entry in all.split('\0') {
+        let Some((what, name)) = entry.split_once('\t') else {
+            continue;
+        };
+        let place = folder.join(name);
+        // They hide nothing where their folder is gone, or is a link now.
+        let Some(parent) = place.parent() else {
+            continue;
+        };
+        let real = tokio::fs::canonicalize(parent).await;
+        if !real.is_ok_and(|real| real == parent && real.is_dir()) || !is_gone(&place).await? {
+            continue;
+        }
+        let mut what = what.split(' ');
+        if let (Some(mode), Some(hash)) = (what.next(), what.next()) {
+            gone.push((name, format!("{mode},{hash},{name}")));
+        }
+    }
+    for some in gone.chunks(NAMES_AT_ONCE) {
+        let mut args = vec!["update-index", "--add", "--replace"];
+        for (_, entry) in some {
+            args.extend(["--cacheinfo", entry]);
+        }
+        git(folder, &args, LOCAL_TIMEOUT, with).await?;
+        let mut args = vec!["update-index", "--skip-worktree", "--"];
+        args.extend(some.iter().map(|(name, _)| *name));
+        git(folder, &args, LOCAL_TIMEOUT, with).await?;
+    }
+    Ok(())
+}
+
+/// What git would call new, and is not saved because rules hid it that are
+/// gone by now. One made since cannot be told from one that was there.
+fn left_out(new: &str, saved: &str) -> Option<String> {
+    let saved: HashSet<&str> = saved.split('\0').collect();
+    let names = new.split('\0').filter(|name| !name.is_empty());
+    let names: Vec<&str> = names.filter(|name| !saved.contains(name)).collect();
+    let first = names.iter().take(NAMES_SHOWN).copied();
+    let first = first.collect::<Vec<_>>().join("\", \"");
+    let more = if names.len() > NAMES_SHOWN {
+        " and more"
+    } else {
+        ""
+    };
+    (!names.is_empty()).then(|| {
+        format!(
+            "Files that git was told to ignore before the removal began are not saved, also when \
+             they are newer: \"{first}\"{more}."
+        )
+    })
 }
 
 /// Everything there is to save. `gone` is for a folder somebody removed:
@@ -356,12 +431,22 @@ async fn snapshot(
         // and changed ones first, also where a sparse checkout has none;
         // then what is gone.
         let files = scratch.0.join("files");
-        run(&files, &["read-tree", began.unwrap_or(&index)]).await?;
-        if began.is_some() {
+        run(&files, &["read-tree", &index]).await?;
+        {
             let index = files.to_string_lossy();
-            heed_removed_rules(folder, &[("GIT_INDEX_FILE", &index)]).await?;
+            let with = [("GIT_INDEX_FILE", &*index)];
+            heed_missing_rules(folder, &with, Some(&absent)).await?;
+            if let Some(began) = began {
+                put_back_rules(folder, &scratch.0, &with, began).await?;
+            }
         }
         run(&files, &["add", "--ignore-removal", "--sparse", "--", "."]).await?;
+        if began.is_some() {
+            let new = ["ls-files", "--others", "--exclude-standard", "-z"];
+            let new = ask(folder, &new).await?;
+            let saved = run(&files, &["ls-files", "-z"]).await?;
+            warnings.extend(left_out(&new, &saved));
+        }
         let deleted = run(&files, &["ls-files", "--deleted", "-z"]).await?;
         let deleted = deleted.split('\0').filter(|one| !one.is_empty());
         let deleted: Vec<&str> = deleted.filter(|one| !absent.contains(*one)).collect();
@@ -509,12 +594,12 @@ async fn added(repository: &Path, commit: &str, tree: &str) -> Result<Vec<String
 }
 
 /// What is left in a folder that git does not work in any more, as a tree,
-/// when some of it is not in `saved`.
+/// when some of it is not in `saved`; and what people should know of it.
 async fn new_in_rest(
     repository: &Path,
     folder: &Path,
     saved: &str,
-) -> Result<Option<String>, GitError> {
+) -> Result<(Option<String>, Option<String>), GitError> {
     let scratch = Scratch::new().await?;
     let (index, store) = (scratch.0.join("rest"), store_of(repository).await?);
     let (index, store) = (index.to_string_lossy(), store.to_string_lossy());
@@ -526,11 +611,13 @@ async fn new_in_rest(
     ];
     let run = async |args: &[&str]| git(folder, args, LOCAL_TIMEOUT, &with).await;
     run(&["read-tree", saved]).await?;
-    heed_removed_rules(folder, &with).await?;
+    let new = run(&["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    heed_missing_rules(folder, &with, None).await?;
     run(&["add", "--ignore-removal", "--sparse", "--", "."]).await?;
+    let left_out = left_out(&new, &run(&["ls-files", "-z"]).await?);
     let tree = run(&["write-tree"]).await?;
     let new = !added(repository, saved, &tree).await?.is_empty();
-    Ok(new.then_some(tree))
+    Ok((new.then_some(tree), left_out))
 }
 
 /// Whether the folder has a repository of its own, or belongs to another
@@ -641,13 +728,15 @@ async fn save_now(plan: &ClosePlan) -> Result<Saved, GitError> {
             ..Saved::default()
         };
         check_rest(&repository, &plan.folder).await?;
-        if let Some(before) = &plan.saved
-            && let Some(tree) = new_in_rest(&repository, &plan.folder, before).await?
-        {
-            let last = commit(&tree, &[before], message).await?;
-            keep(&last).await?;
-            saved.rescued = Some(plan.rescue.clone());
-            saved.commit = Some(last);
+        if let Some(before) = &plan.saved {
+            let (new, left_out) = new_in_rest(&repository, &plan.folder, before).await?;
+            saved.warnings.extend(left_out);
+            if let Some(tree) = new {
+                let last = commit(&tree, &[before], message).await?;
+                keep(&last).await?;
+                saved.rescued = Some(plan.rescue.clone());
+                saved.commit = Some(last);
+            }
         }
         return Ok(saved);
     }
@@ -733,7 +822,7 @@ async fn delete_rest(
     // Not known what belongs there, nothing goes.
     let saved = saved.ok_or(GitError::RepositoryElsewhere)?;
     check_rest(repository, folder).await?;
-    if new_in_rest(repository, folder, saved).await?.is_some() {
+    if new_in_rest(repository, folder, saved).await?.0.is_some() {
         return Err(GitError::StillUsed);
     }
     tokio::fs::remove_dir_all(folder).await?;
@@ -1065,18 +1154,24 @@ mod tests {
         for name in ["in/file", "out/file", "out/other"] {
             std::fs::write(home.0.join("near").join(name), "one").unwrap();
         }
+        std::fs::write(home.0.join("near/out/.gitignore"), "secret\n").unwrap();
         home.git("near", &["add", "."]);
         home.git("near", &["commit", "-qm", "folders"]);
         let mut wanted = home.plan("one", None);
-        wanted.base = Some("main".to_owned());
+        // Not `main`: that is the one of the remote, without the folders.
+        wanted.base = Some(home.git("near", &["rev-parse", "HEAD"]));
         let one = make_worktree(&wanted).await.unwrap();
         let folder = one.folder.to_str().unwrap();
         home.git(folder, &["sparse-checkout", "set", "--cone", "in"]);
         assert!(!one.folder.join("out").exists());
         std::fs::create_dir(one.folder.join("out")).unwrap();
         std::fs::write(one.folder.join("out/file"), "changed").unwrap();
+        // Hidden by rules that are not there either.
+        std::fs::write(one.folder.join("out/secret"), "hidden").unwrap();
         let (rescued, _) = close(&plan(&home, &one)).await.unwrap();
         let rescue = rescued.unwrap();
+        let names = home.git("near", &["ls-tree", "-r", "--name-only", &rescue]);
+        assert!(!names.contains("secret"), "{names}");
         // The rest is not there, and is not taken for deleted.
         for (file, text) in [
             ("out/file", "changed"),
@@ -1211,8 +1306,6 @@ mod tests {
         for name in [".env", "in/built"] {
             std::fs::write(one.folder.join(name), "hidden").unwrap();
         }
-        // As a person can have set it.
-        home.git("near", &["config", "log.showSignature", "true"]);
         let mut plan = plan(&home, &one);
         let saved = save_work(&plan).await.unwrap();
         plan.saved = saved.commit;
@@ -1221,7 +1314,24 @@ mod tests {
         for name in [".gitignore", "in/.gitignore"] {
             std::fs::remove_file(one.folder.join(name)).unwrap();
         }
-        assert_eq!(save_work(&plan).await.unwrap().rescued, None);
+        let saved = save_work(&plan).await.unwrap();
+        assert_eq!(saved.rescued, None);
+        let told = saved.warnings.concat();
+        assert!(told.contains(".env") && told.contains("in/built"), "{told}");
+        // Somebody works on: what git tracks by now is saved, whatever the
+        // rules said.
+        std::fs::write(one.folder.join("in/built"), "tracked").unwrap();
+        home.git(folder, &["add", "-f", "in/built"]);
+        home.git(folder, &["commit", "-qm", "built"]);
+        std::fs::write(one.folder.join("in/built"), "changed").unwrap();
+        let saved = save_work(&plan).await.unwrap();
+        let rescue = saved.rescued.unwrap();
+        let named = format!("{rescue}:in/built");
+        assert_eq!(home.git("near", &["show", &named]), "changed");
+        let names = home.git("near", &["ls-tree", "-r", "--name-only", &rescue]);
+        assert!(!names.contains(".env"), "{names}");
+        plan.saved = saved.commit;
+        plan.rescue = "paperclip/rescue/one/last".to_owned();
         // Also when git does not work in it any more. What is new is saved.
         std::fs::remove_file(one.folder.join(".git")).unwrap();
         assert_eq!(save_work(&plan).await.unwrap().rescued, None);
@@ -1230,10 +1340,7 @@ mod tests {
         let rescue = rescued.unwrap();
         let names = home.git("near", &["ls-tree", "-r", "--name-only", &rescue]);
         assert!(names.contains("later"), "{names}");
-        assert!(
-            !names.contains(".env") && !names.contains("built"),
-            "{names}"
-        );
+        assert!(!names.contains(".env"), "{names}");
         assert!(!one.folder.exists());
     }
 

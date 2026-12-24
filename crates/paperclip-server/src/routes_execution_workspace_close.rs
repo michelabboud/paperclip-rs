@@ -162,6 +162,10 @@ fn assess(id: Uuid, found: &WorkspaceToClose, git: Result<Option<WorktreeState>,
             "modified tracked files",
         ));
         warnings.extend(counted(git.unknown, "untracked file", "untracked files"));
+        if found.removing && git.unknown > 0 {
+            let some = "Those that git was told to ignore before the removal began are not saved.";
+            warnings.push(some.to_owned());
+        }
         let base = found.base.as_deref().unwrap_or("the base ref");
         match git.ahead {
             None | Some(0) => {}
