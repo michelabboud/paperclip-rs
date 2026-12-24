@@ -17,6 +17,8 @@ use crate::git_worktree::{
 /// Whoever may read a workspace can have it looked at.
 const LOOKING_AT_ONCE: usize = 4;
 const NAMES_SHOWN: usize = 3;
+/// As many as fit on one command line.
+const NAMES_AT_ONCE: usize = 200;
 /// Where git notes the changes it put aside before a rebase or merge.
 const ASIDE: [&str; 3] = [
     "rebase-merge/autostash",
@@ -266,12 +268,28 @@ impl Drop for Scratch {
     }
 }
 
+/// Git removes a folder in the order of the names, so `.gitignore` goes
+/// before what it hides, which would count as new then. Have git read the
+/// missing ones from the index that `with` names.
+async fn heed_removed_rules(folder: &Path, with: &[(&str, &str)]) -> Result<(), GitError> {
+    let missing = ["ls-files", "--deleted", "-z", "--", ":(glob)**/.gitignore"];
+    let missing = git(folder, &missing, LOCAL_TIMEOUT, with).await?;
+    let missing: Vec<&str> = missing.split('\0').filter(|one| !one.is_empty()).collect();
+    for some in missing.chunks(NAMES_AT_ONCE) {
+        let args = [&["update-index", "--skip-worktree", "--"][..], some].concat();
+        git(folder, &args, LOCAL_TIMEOUT, with).await?;
+    }
+    Ok(())
+}
+
 /// Everything there is to save. `gone` is for a folder somebody removed:
-/// the repository still knows what was committed and staged in it.
+/// the repository still knows what was committed and staged in it. `began`
+/// is the commit with all of it when removing it began.
 async fn snapshot(
     repository: &Path,
     known: &Known,
     gone: bool,
+    began: Option<&str>,
 ) -> Result<(Snapshot, String, Vec<String>), GitError> {
     let folder = &known.folder;
     let at = if gone { repository } else { folder };
@@ -338,12 +356,12 @@ async fn snapshot(
         // and changed ones first, also where a sparse checkout has none;
         // then what is gone.
         let files = scratch.0.join("files");
-        for args in [
-            &["read-tree", &index][..],
-            &["add", "--ignore-removal", "--sparse", "--", "."],
-        ] {
-            run(&files, args).await?;
+        run(&files, &["read-tree", began.unwrap_or(&index)]).await?;
+        if began.is_some() {
+            let index = files.to_string_lossy();
+            heed_removed_rules(folder, &[("GIT_INDEX_FILE", &index)]).await?;
         }
+        run(&files, &["add", "--ignore-removal", "--sparse", "--", "."]).await?;
         let deleted = run(&files, &["ls-files", "--deleted", "-z"]).await?;
         let deleted = deleted.split('\0').filter(|one| !one.is_empty());
         let deleted: Vec<&str> = deleted.filter(|one| !absent.contains(*one)).collect();
@@ -412,6 +430,14 @@ async fn found(plan: &ClosePlan) -> Result<Option<(PathBuf, Option<Known>, bool)
     Ok(Some((repository, known, gone)))
 }
 
+/// The commit that had everything when removing it began, if it did.
+async fn began_with(repository: &Path, plan: &ClosePlan) -> Result<Option<String>, GitError> {
+    match &plan.saved {
+        Some(saved) if plan.removing => hash_of(repository, saved).await,
+        _ => Ok(None),
+    }
+}
+
 /// Whether removing it went so far that git does not work in it any more.
 async fn is_half_gone(plan: &ClosePlan) -> Result<bool, GitError> {
     Ok(plan.removing && is_gone(&plan.folder.join(".git")).await?)
@@ -448,13 +474,10 @@ async fn saved_before(
     if !is_held(repository, &saved).await? || !is_held(repository, &now.head).await? {
         return Ok(None);
     }
-    let named = async |what: &str| -> Result<Vec<String>, GitError> {
-        let args = ["show", "--no-patch", &format!("--format={what}"), &saved];
-        let said = ask(repository, &args).await?;
-        Ok(said.split_whitespace().map(str::to_owned).collect())
-    };
-    let tree = named("%T").await?.concat();
-    let parents = named("%P").await?;
+    // Not `show`: what that writes, the settings of a person can change.
+    let tree = ask(repository, &["rev-parse", &format!("{saved}^{{tree}}")]).await?;
+    let parents = ask(repository, &["rev-parse", &format!("{saved}^@")]).await?;
+    let parents: Vec<String> = parents.split_whitespace().map(str::to_owned).collect();
     let mut trees = vec![own.to_owned(), now.work.clone(), tree.clone()];
     for parent in &parents {
         trees.push(ask(repository, &["rev-parse", &format!("{parent}^{{tree}}")]).await?);
@@ -501,13 +524,11 @@ async fn new_in_rest(
         ("GIT_DIR", &*store),
         ("GIT_WORK_TREE", &*place),
     ];
-    for args in [
-        &["read-tree", saved][..],
-        &["add", "--ignore-removal", "--sparse", "--", "."],
-    ] {
-        git(folder, args, LOCAL_TIMEOUT, &with).await?;
-    }
-    let tree = git(folder, &["write-tree"], LOCAL_TIMEOUT, &with).await?;
+    let run = async |args: &[&str]| git(folder, args, LOCAL_TIMEOUT, &with).await;
+    run(&["read-tree", saved]).await?;
+    heed_removed_rules(folder, &with).await?;
+    run(&["add", "--ignore-removal", "--sparse", "--", "."]).await?;
+    let tree = run(&["write-tree"]).await?;
     let new = !added(repository, saved, &tree).await?.is_empty();
     Ok(new.then_some(tree))
 }
@@ -621,7 +642,8 @@ async fn save_now(plan: &ClosePlan) -> Result<Saved, GitError> {
     if known.locked && !known.unfinished {
         return Err(GitError::Locked);
     }
-    let (now, own, warnings) = snapshot(&repository, &known, gone).await?;
+    let began = began_with(&repository, plan).await?;
+    let (now, own, warnings) = snapshot(&repository, &known, gone, began.as_deref()).await?;
     let staged = now.index != own && now.index != now.work;
     let changed = now.work != own || staged || !now.aside.is_empty();
     let mut rescued = None;
@@ -747,7 +769,8 @@ async fn take_away(
                 return Err(GitError::Nested(first.clone()));
             }
         }
-        let (now, ..) = snapshot(repository, &known, gone).await?;
+        let began = began_with(repository, plan).await?;
+        let (now, ..) = snapshot(repository, &known, gone, began.as_deref()).await?;
         if saved.snapshot.as_ref() != Some(&now) {
             return Err(GitError::StillUsed);
         }
@@ -1138,6 +1161,49 @@ mod tests {
         plan.removing = false;
         let why = close(&plan).await.unwrap_err();
         assert!(matches!(why, GitError::RepositoryElsewhere), "{why}");
+    }
+
+    /// What people were told is not saved does not get on a branch because
+    /// the file that says so went first.
+    #[tokio::test]
+    async fn ignored_files_stay_ignored_when_a_removal_stopped() {
+        let home = Home::new();
+        let one = made(&home, "one").await;
+        let folder = one.folder.to_str().unwrap();
+        std::fs::create_dir(one.folder.join("in")).unwrap();
+        std::fs::write(one.folder.join("in/.gitignore"), "built\n").unwrap();
+        std::fs::write(one.folder.join(".gitignore"), "none\n").unwrap();
+        home.git(folder, &["add", "."]);
+        home.git(folder, &["commit", "-qm", "rules"]);
+        // This one is not committed.
+        std::fs::write(one.folder.join(".gitignore"), ".env\n").unwrap();
+        for name in [".env", "in/built"] {
+            std::fs::write(one.folder.join(name), "hidden").unwrap();
+        }
+        // As a person can have set it.
+        home.git("near", &["config", "log.showSignature", "true"]);
+        let mut plan = plan(&home, &one);
+        let saved = save_work(&plan).await.unwrap();
+        plan.saved = saved.commit;
+        plan.removing = true;
+        plan.rescue = "paperclip/rescue/one/later".to_owned();
+        for name in [".gitignore", "in/.gitignore"] {
+            std::fs::remove_file(one.folder.join(name)).unwrap();
+        }
+        assert_eq!(save_work(&plan).await.unwrap().rescued, None);
+        // Also when git does not work in it any more. What is new is saved.
+        std::fs::remove_file(one.folder.join(".git")).unwrap();
+        assert_eq!(save_work(&plan).await.unwrap().rescued, None);
+        std::fs::write(one.folder.join("later"), "later").unwrap();
+        let (rescued, _) = close(&plan).await.unwrap();
+        let rescue = rescued.unwrap();
+        let names = home.git("near", &["ls-tree", "-r", "--name-only", &rescue]);
+        assert!(names.contains("later"), "{names}");
+        assert!(
+            !names.contains(".env") && !names.contains("built"),
+            "{names}"
+        );
+        assert!(!one.folder.exists());
     }
 
     #[tokio::test]

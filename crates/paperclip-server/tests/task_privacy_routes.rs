@@ -6705,7 +6705,8 @@ async fn a_run_gets_the_worktree_of_its_task() {
 /// Closing the working copy of a task: who may, when, and what becomes of
 /// what is in it.
 #[cfg(unix)]
-#[tokio::test]
+// Two threads, so that one that waits for ever does not stop the clock too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worktree_is_closed_without_losing_work() {
     use paperclip_adapters::git_worktree::{WorktreePlan, make_worktree};
     use paperclip_db::StoreError;
