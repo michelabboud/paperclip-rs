@@ -17,6 +17,7 @@
 pub mod ai_connections;
 pub mod external_objects;
 pub mod issue_privacy;
+pub mod project_workspaces;
 pub mod queued_comments;
 pub mod resource_visibility;
 pub mod routine_changes;
@@ -27,6 +28,7 @@ pub mod routine_revisions;
 pub mod routine_variables;
 pub mod secret_removal;
 pub mod tree_control;
+pub mod workspace_operations;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
@@ -531,6 +533,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0115_member_roles",
         include_str!("../migrations/0115_member_roles.sql"),
+    ),
+    (
+        "0116_project_workspaces",
+        include_str!("../migrations/0116_project_workspaces.sql"),
+    ),
+    (
+        "0117_workspace_operations",
+        include_str!("../migrations/0117_workspace_operations.sql"),
     ),
 ];
 
@@ -3041,6 +3051,7 @@ impl Store {
                         .await?;
                     }
                 }
+                project_workspaces::settle_primary_on(&mut tx, &project_id).await?;
                 if !workspace_keys.is_empty() {
                     imported_workspaces_by_project
                         .insert(project_id.clone(), workspace_keys.clone());

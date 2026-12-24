@@ -69,6 +69,7 @@ pub mod routes_portability;
 pub mod routes_primary_agent;
 pub mod routes_privacy;
 pub mod routes_project_side_panels;
+pub mod routes_project_workspaces;
 pub mod routes_prompt_injection_prevention;
 pub mod routes_public_mcp;
 pub mod routes_queued_comments;
@@ -113,6 +114,7 @@ pub mod routes_tool_stdio_templates;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
 pub mod routes_work_products;
+pub mod routes_workspace_commands;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
 pub mod services;
@@ -190,6 +192,10 @@ pub struct AppState {
     /// chain: PAPERCLIP_AGENT_JWT_SECRET → BETTER_AUTH_SECRET →
     /// config signing secret); None disables mint/verify.
     pub runtime_tools_secret: Option<String>,
+    /// Cancelled when the server stops.
+    pub shutdown: tokio_util::sync::CancellationToken,
+    /// Jobs of workspaces, which outlive the requests that start them.
+    pub workspace_jobs: tokio_util::task::TaskTracker,
     ready: watch::Sender<bool>,
 }
 
@@ -280,6 +286,8 @@ impl AppState {
                 })
                 .unwrap_or_else(|| "local-host".to_owned()),
             trusted_runtime_host,
+            shutdown: Default::default(),
+            workspace_jobs: Default::default(),
             runtime_tools_secret,
             ready: tx,
         }
@@ -387,6 +395,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_recent_tasks::routes())
         .merge(routes_resource_memberships::routes())
         .merge(routes_privacy::routes())
+        .merge(routes_project_workspaces::routes())
+        .merge(routes_workspace_commands::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
         .merge(routes_plugin_registry::routes())
@@ -1193,6 +1203,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/projects/{id}/access-members/{memberId}",
         &["delete"],
         "Remove a member of a private project",
+    ),
+    (
+        "/api/projects/{id}/workspaces",
+        &["get", "post"],
+        "List and add workspaces of a project",
+    ),
+    (
+        "/api/projects/{id}/workspaces/{workspaceId}",
+        &["patch", "delete"],
+        "Change or remove a workspace of a project",
+    ),
+    (
+        "/api/projects/{id}/workspaces/{workspaceId}/runtime-commands/{action}",
+        &["post"],
+        "Run a job set up for a workspace of a project",
+    ),
+    (
+        "/api/projects/{id}/workspaces/{workspaceId}/runtime-services/{action}",
+        &["post"],
+        "Run a job set up for a workspace of a project",
     ),
     (
         "/api/issues/{id}/privacy-constraints",

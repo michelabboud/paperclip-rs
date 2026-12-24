@@ -1864,7 +1864,7 @@ async fn list_goals(
 }
 
 /// The names of the fields a request sets, for the feed.
-fn changed_keys(body: &Value) -> Value {
+pub(crate) fn changed_keys(body: &Value) -> Value {
     const LONGEST: usize = 64;
     let mut keys: Vec<&str> = body
         .as_object()

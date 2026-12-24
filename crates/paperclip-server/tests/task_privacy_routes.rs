@@ -3001,6 +3001,29 @@ async fn tools_and_skills_do_not_carry_hidden_work_along() {
     let slugs = body["imported"].as_array().unwrap().iter();
     let slugs: Vec<_> = slugs.map(|skill| &skill["slug"]).collect();
     assert_eq!(slugs, ["tool"], "{body}");
+    // Looked through, the folder does not name the private one in it.
+    let main: String = sqlx::query_scalar(
+        "SELECT id FROM project_workspaces WHERE project_id = ? AND name = 'Main'",
+    )
+    .bind(shared.to_string())
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    let browse = format!("/api/companies/{company}/skills/browse-project");
+    for (key, named, into) in [
+        (ADMIN, &["nested", "tool"][..], StatusCode::OK),
+        (STRANGER, &["tool"][..], StatusCode::NOT_FOUND),
+    ] {
+        let mut body = json!({ "projectId": shared, "workspaceId": main });
+        let (status, told) = w.send("POST", &browse, key, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{key} {told}");
+        let entries = told["entries"].as_array().unwrap().iter();
+        let names: Vec<_> = entries.map(|entry| &entry["name"]).collect();
+        assert_eq!(names, named, "{key}");
+        body["path"] = json!("nested");
+        let (status, told) = w.send("POST", &browse, key, Some(body)).await;
+        assert_eq!(status, into, "{key} {told}");
+    }
     // An audit names the files of the folder only to its readers.
     let (status, body) = source(ADMIN, kit.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -4468,10 +4491,478 @@ async fn a_deleted_secret_leaves_the_settings_that_used_it() {
     bind(&one, "agent", &agent, "env.OLD").await;
     let revisions = async || -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM routine_revisions")
+}
+
+/// Where a project's work happens, and who says so.
+#[tokio::test]
+async fn a_projects_workspaces_are_managed_by_those_who_may() {
+    let w = World::new().await;
+    w.plain_member().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let list = format!("/api/projects/{}/workspaces", site.unwrap().id);
+    let (forbidden, invalid) = (StatusCode::FORBIDDEN, StatusCode::UNPROCESSABLE_ENTITY);
+    let repo = json!({ "repoUrl": "https://host.test/team/app.git", "repoRef": "main" });
+    let here = json!({ "cwd": "/srv/site" });
+    let with = |more: Value| {
+        let mut body = repo.clone();
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        body
+    };
+    for (key, body, answer) in [
+        (VIEWER, repo.clone(), forbidden),
+        (PLAIN, repo.clone(), forbidden),
+        (AGENT, repo.clone(), forbidden),
+        // A folder of the machine is for administrators.
+        (STRANGER, here.clone(), forbidden),
+        (STRANGER, json!({}), invalid),
+        (STRANGER, json!({ "name": "Nothing" }), invalid),
+        (STRANGER, json!({ "sourceType": "remote_managed" }), invalid),
+        (STRANGER, with(json!({ "sourceType": "other" })), invalid),
+        (STRANGER, with(json!({ "visibility": "other" })), invalid),
+        (STRANGER, json!({ "repoUrl": "team/app" }), invalid),
+        (STRANGER, json!({ "repoUrl": "file:///etc" }), invalid),
+        (
+            STRANGER,
+            json!({ "repoUrl": "https://me:word@host.test/a" }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            json!({ "repoUrl": "https://word@host.test/a" }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            with(json!({ "metadata": { "a": "x".repeat(70_000) } })),
+            invalid,
+        ),
+        (
+            STRANGER,
+            with(json!({ "runtimeConfig": { "other": 1 } })),
+            invalid,
+        ),
+        (
+            STRANGER,
+            with(json!({ "runtimeConfig": { "desiredState": "off" } })),
+            invalid,
+        ),
+        (ADMIN, json!({ "cwd": "srv/site" }), invalid),
+        (ADMIN, json!({ "cwd": "/srv/../etc" }), invalid),
+    ] {
+        let (status, told) = w.send("POST", &list, key, Some(body.clone())).await;
+        assert_eq!(status, answer, "{key} {body} {told}");
+    }
+    let get = async |key: &str| w.send("GET", &list, key, None).await;
+    assert_eq!(get(VIEWER).await, (StatusCode::OK, json!([])));
+
+    // The first is the primary one.
+    let (status, first) = w.send("POST", &list, STRANGER, Some(repo.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    assert_eq!(first["name"], "app");
+    assert_eq!(first["sourceType"], "git_repo");
+    assert_eq!(first["defaultRef"], "main");
+    assert_eq!(first["isPrimary"], true);
+    assert_eq!(first["runtimeServices"], json!([]));
+    let (status, second) = w.send("POST", &list, ADMIN, Some(here)).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    assert_eq!(second["name"], "site");
+    assert_eq!(second["isPrimary"], false);
+    let path = |row: &Value| format!("{list}/{}", row["id"].as_str().unwrap());
+    let (one, two) = (path(&first), path(&second));
+    let patch =
+        async |path: &str, key: &str, body: Value| w.send("PATCH", path, key, Some(body)).await;
+    let primary = async || -> Vec<Value> {
+        let (_, rows) = get(STRANGER).await;
+        let rows = rows.as_array().unwrap().iter();
+        rows.filter(|row| row["isPrimary"] == true)
+            .map(|row| row["id"].clone())
+            .collect()
+    };
+    let (status, _) = patch(&two, STRANGER, json!({ "isPrimary": true })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(primary().await, [second["id"].clone()]);
+    let (_, body) = patch(&two, STRANGER, json!({ "isPrimary": false })).await;
+    assert_eq!(body["isPrimary"], false);
+    assert_eq!(primary().await, [first["id"].clone()]);
+
+    // Sent back as it is, the folder is no choice; another one is.
+    let (status, body) = patch(&two, STRANGER, json!({ "cwd": "/srv/site", "name": "S" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "S");
+    for cwd in ["/srv", "/srv/site/below"] {
+        let (status, body) = patch(&two, STRANGER, json!({ "cwd": cwd })).await;
+        assert_eq!(status, forbidden, "{body}");
+    }
+    let (status, body) = patch(&two, STRANGER, json!({ "cwd": null })).await;
+    assert_eq!(status, invalid, "nothing would be left: {body}");
+
+    // An agent that may assign work changes the repository, no command.
+    w.exec(
+        "INSERT INTO principal_permission_grants (id, company_id, principal_type, principal_id, \
+         permission_key, created_at, updated_at) VALUES ('g', ?1, 'agent', ?2, 'tasks:assign', \
+         ?3, ?3)",
+        &[&w.company.to_string(), &w.agent.to_string(), STAMP],
+    )
+    .await;
+    let (status, body) = patch(&one, AGENT, json!({ "repoRef": "next" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["repoRef"], "next");
+    let run = json!({ "workspaceRuntime": { "jobs": [{ "command": "id" }] } });
+    for body in [
+        json!({ "setupCommand": "id" }),
+        json!({ "cleanupCommand": null }),
+        json!({ "runtimeConfig": run }),
+        json!({ "cwd": "/srv" }),
+    ] {
+        let (status, told) = patch(&one, AGENT, body.clone()).await;
+        assert_eq!(status, forbidden, "{body} {told}");
+    }
+    let hidden = json!({ "metadata": { "note": "x", "runtimeConfig": run } });
+    let (status, body) = patch(&one, AGENT, hidden).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["runtimeConfig"], Value::Null);
+    assert_eq!(body["metadata"], json!({ "note": "x" }));
+    let (status, body) = patch(&one, STRANGER, json!({ "runtimeConfig": run })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["runtimeConfig"]["workspaceRuntime"],
+        run["workspaceRuntime"]
+    );
+
+    // Taken off, another one becomes the primary.
+    for key in [VIEWER, PLAIN] {
+        let (status, body) = w.send("DELETE", &one, key, None).await;
+        assert_eq!(status, forbidden, "{body}");
+    }
+    let (status, gone) = w.send("DELETE", &one, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["id"], first["id"]);
+    assert_eq!(primary().await, [second["id"].clone()]);
+    let (status, _) = w.send("DELETE", &one, STRANGER, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let filed: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT action FROM activity_log WHERE action LIKE 'project.workspace%' \
+         ORDER BY action",
+    )
+    .fetch_all(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        filed,
+        [
+            "project.workspace_created",
+            "project.workspace_deleted",
+            "project.workspace_updated"
+        ]
+    );
+}
+
+/// Of a private project nobody outside learns or changes anything.
+#[tokio::test]
+async fn a_private_projects_workspaces_are_not_told() {
+    let w = World::new().await;
+    let vault = w.private_project().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let open = format!("/api/projects/{}/workspaces", site.unwrap().id);
+    let list = format!("/api/projects/{vault}/workspaces");
+    let repo = json!({ "repoUrl": "https://host.test/team/app" });
+    let place = paperclip_db::project_workspaces::WorkspacePlace {
+        company_id: w.company,
+        project_id: vault,
+        may_name_folder: true,
+    };
+    let new = paperclip_db::project_workspaces::WorkspaceChange {
+        cwd: Some(Some("/srv/vault".to_owned())),
+        ..Default::default()
+    };
+    let made = w.store.create_project_workspace(place, &new).await.unwrap();
+    let id = made["id"].as_str().unwrap();
+    let missing = format!("/api/projects/{}/workspaces", Uuid::now_v7());
+    for key in [STRANGER, AGENT] {
+        for (method, below) in [
+            ("GET", String::new()),
+            ("POST", String::new()),
+            ("PATCH", format!("/{id}")),
+            ("DELETE", format!("/{id}")),
+        ] {
+            let body = (method != "GET").then(|| repo.clone());
+            let told = w
+                .send(method, &format!("{list}{below}"), key, body.clone())
+                .await;
+            assert_eq!(told.0, StatusCode::NOT_FOUND, "{key} {method} {told:?}");
+            let never = w
+                .send(method, &format!("{missing}{below}"), key, body)
+                .await;
+            assert_eq!(told, never, "{key} {method}");
+        }
+    }
+    // Nor through another project, nor by naming its folder.
+    let (status, _) = w
+        .send("DELETE", &format!("{open}/{id}"), STRANGER, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let folder = json!({ "cwd": "/srv/vault" });
+    let (status, _) = w.send("POST", &open, STRANGER, Some(folder)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// An empty folder for a workspace.
+#[cfg(unix)]
+fn work_folder() -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("workspace-{}", Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    folder
+}
+
+/// Jobs of a workspace: who runs them, what they see, how they end.
+#[cfg(unix)]
+#[tokio::test]
+async fn jobs_run_in_the_folder_of_their_workspace() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    let w = World::new().await;
+    w.plain_member().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let folder = work_folder();
+    let cwd = folder.canonicalize().unwrap();
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let config = json!({ "workspaceRuntime": {
+        "services": [{ "name": "web", "command": "true" }],
+        "jobs": [
+            { "name": "where", "command": "pwd; echo \"$WHO\"; env | grep -c CARGO || true",
+              "env": { "WHO": "{{agent.name}}" } },
+            { "name": "bad", "command": "echo no >&2; exit 7" },
+            { "name": "slow", "command": "touch began; while [ ! -e go ]; do sleep 0.1; done" },
+            { "name": "empty" },
+            { "name": "away", "command": "true", "cwd": "nowhere" },
+        ],
+    } });
+    let new = WorkspaceChange {
+        cwd: Some(Some(cwd.to_string_lossy().into_owned())),
+        runtime_config: Some(config.as_object().cloned()),
+        ..Default::default()
+    };
+    let made = w.store.create_project_workspace(place, &new).await.unwrap();
+    let id = made["id"].as_str().unwrap().to_owned();
+    let base = format!("/api/projects/{site}/workspaces/{id}");
+    let ask = async |key: &str, action: &str, command: &str| {
+        let body = json!({ "workspaceCommandId": command });
+        let path = format!("{base}/runtime-commands/{action}");
+        w.send("POST", &path, key, Some(body)).await
+    };
+
+    let (forbidden, invalid) = (StatusCode::FORBIDDEN, StatusCode::UNPROCESSABLE_ENTITY);
+    for key in [VIEWER, PLAIN, AGENT] {
+        let (status, body) = ask(key, "run", "job:where").await;
+        assert_eq!(status, forbidden, "{key} {body}");
+    }
+    for (action, command, answer) in [
+        ("run", "job:none", StatusCode::NOT_FOUND),
+        ("run", "", invalid),
+        ("run", "service:web", invalid),
+        ("run", "job:empty", invalid),
+        ("run", "job:away", invalid),
+        ("start", "job:where", invalid),
+        ("start", "service:web", invalid),
+        ("explode", "job:where", StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = ask(STRANGER, action, command).await;
+        assert_eq!(status, answer, "{action} {command} {body}");
+    }
+
+    // It runs there, and sees nothing of the server's own.
+    let (status, body) = ask(STRANGER, "run", "job:bad").await;
+    assert_eq!(status, invalid, "{body}");
+    assert_eq!(body["code"], "workspace_job_failed");
+    assert_eq!(body["details"]["exitCode"], 7);
+    assert!(body["error"].as_str().unwrap().ends_with("failed: no"));
+    let said = |who: &str| format!("{}\n{who}\n0\n", cwd.display());
+    let (status, body) = ask(STRANGER, "run", "job:where").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let done = &body["operation"];
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["exitCode"], 0);
+    assert_eq!(done["stdoutExcerpt"], said("Board"));
+    assert_eq!(done["metadata"]["workspaceCommandId"], "job:where");
+    assert_eq!(body["workspace"]["id"], json!(id));
+
+    // An agent does once it has an open task there, which is where the work
+    // of a task without a workspace of its own happens.
+    let task = w.task("Here", None).await;
+    w.exec(
+        "UPDATE issues SET project_id = ?1, assignee_agent_id = ?2, status = 'todo' \
+         WHERE id = ?3",
+        &[&site.to_string(), &w.agent.to_string(), &task.to_string()],
+    )
+    .await;
+    let (status, body) = ask(AGENT, "run", "job:where").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["operation"]["stdoutExcerpt"], said("Agent"));
+    w.exec(
+        "UPDATE issues SET status = 'done' WHERE id = ?1",
+        &[&task.to_string()],
+    )
+    .await;
+    assert_eq!(ask(AGENT, "run", "job:where").await.0, forbidden);
+
+    // One at a time.
+    let slow = ask(STRANGER, "run", "job:slow");
+    let other = async {
+        while !cwd.join("began").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Late to say that it still runs, it is not taken for left behind.
+        w.exec(
+            "UPDATE workspace_operations SET updated_at = ?1 WHERE status = 'running'",
+            &[STAMP],
+        )
+        .await;
+        let answer = ask(STRANGER, "run", "job:where").await;
+        // Nor is it taken away meanwhile.
+        let gone = w.send("DELETE", &base, STRANGER, None).await;
+        assert_eq!(gone.0, StatusCode::CONFLICT, "{}", gone.1);
+        std::fs::write(cwd.join("go"), "").unwrap();
+        answer
+    };
+    let both = async { tokio::join!(slow, other) };
+    let limit = std::time::Duration::from_secs(30);
+    let ((slow, _), (busy, told)) = tokio::time::timeout(limit, both).await.unwrap();
+    assert_eq!(slow, StatusCode::OK);
+    assert_eq!(busy, StatusCode::CONFLICT, "{told}");
+
+    // One that a stopped server left behind does not block the next.
+    w.exec(
+        "UPDATE workspace_operations SET status = 'running', finished_at = NULL, \
+         updated_at = ?1 WHERE id = (SELECT id FROM workspace_operations LIMIT 1)",
+        &[STAMP],
+    )
+    .await;
+    assert_eq!(ask(STRANGER, "run", "job:where").await.0, StatusCode::OK);
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workspace_operations WHERE status = 'running' OR finished_at IS NULL",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    let filed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activity_log WHERE action = 'project.workspace_runtime_run'",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(filed, 5);
+}
+
+/// A job goes on, and is filed, when the one who asked goes away.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_job_outlives_its_caller() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    let w = World::new().await;
+    let vault = w.private_project().await;
+    let folder = work_folder();
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: vault,
+        may_name_folder: true,
+    };
+    let command = "touch began; while [ ! -e go ]; do sleep 0.1; done; touch ended";
+    let config = json!({ "workspaceRuntime": { "jobs": [{ "id": "j", "command": command }] } });
+    let new = WorkspaceChange {
+        cwd: Some(Some(folder.to_string_lossy().into_owned())),
+        runtime_config: Some(config.as_object().cloned()),
+        ..Default::default()
+    };
+    let made = w.store.create_project_workspace(place, &new).await.unwrap();
+    let id = made["id"].as_str().unwrap();
+    let path = format!("/api/projects/{vault}/workspaces/{id}/runtime-commands/run");
+    let body = json!({ "workspaceCommandId": "j" });
+    for key in [STRANGER, AGENT] {
+        let (status, _) = w.send("POST", &path, key, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let opened = "UPDATE projects SET visibility = 'open' WHERE id = ?";
+    w.run(opened, vault).await;
+    let began = async {
+        while !folder.join("began").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        answer = w.send("POST", &path, STRANGER, Some(body)) => panic!("{answer:?}"),
+        () = began => {}
+    }
+    std::fs::write(folder.join("go"), "").unwrap();
+    let filed = async {
+        loop {
+            let status: String = sqlx::query_scalar("SELECT status FROM workspace_operations")
+                .fetch_one(w.store.pool())
+                .await
+                .unwrap();
+            if status != "running" {
+                return status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(20);
+    let status = tokio::time::timeout(limit, filed).await.unwrap();
+    assert_eq!(status, "succeeded");
+    assert!(folder.join("ended").exists());
+}
+
+/// Settings show without what may be secret in them, and come back so.
+#[tokio::test]
+async fn secrets_in_a_workspace_are_masked_and_kept() {
+    let w = World::new().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let list = format!("/api/projects/{}/workspaces", site.unwrap().id);
+    let runtime = json!({ "jobs": [
+        { "name": "a", "command": "pnpm run session:start", "env": { "REGION": "eu-words" } },
+        { "name": "b", "command": "deploy --token very-hidden" },
+    ] });
+    let states = json!({ "token-service": "running" });
+    let body = json!({
+        "repoUrl": "https://host.test/ééa",
+        "setupCommand": "DB_PASSWORD=$DB_PASSWORD npm start",
+        "metadata": { "apiToken": "words-one", "note": "Uses basic authentication" },
+        "runtimeConfig": { "workspaceRuntime": runtime, "serviceStates": states },
+    });
+    let (status, made) = w.send("POST", &list, STRANGER, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let path = format!("{list}/{}", made["id"].as_str().unwrap());
+    // One that an older import or the original saved.
+    w.exec(
+        "UPDATE project_workspaces SET repo_url = 'https://me:pass-two@host.test/ééa#t=pass-two'",
+        &[],
+    )
+    .await;
+    let (_, rows) = w.send("GET", &list, VIEWER, None).await;
+    let shown = &rows[0];
+    for text in [shown.to_string(), made.to_string()] {
+        for secret in ["words-one", "eu-words", "very-hidden", "pass-two"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+    assert_eq!(shown["repoUrl"], "https://host.test/ééa");
+    assert_eq!(shown["metadata"]["note"], made["metadata"]["note"]);
+    assert_eq!(shown["runtimeConfig"]["serviceStates"], states);
+
+    // All of it sent back as shown changes nothing but the name.
+    let saved = async || -> (String, String, String) {
+        sqlx::query_as("SELECT repo_url, setup_command, metadata FROM project_workspaces")
             .fetch_one(w.store.pool())
             .await
             .unwrap()
     };
+<<<<<<< HEAD
     let before = revisions().await;
     // It takes the right to change the agent.
     let (status, body) = delete(PLAIN, &one).await;
@@ -4551,5 +5042,3 @@ async fn a_deleted_secret_leaves_the_settings_that_used_it() {
     let (status, _) = w
         .send("POST", &format!("{path}/rotate"), ADMIN, Some(body))
         .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-}

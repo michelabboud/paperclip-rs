@@ -308,6 +308,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Shell job tests
+        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib shell_job
       - name: Remaining server unit tests
         run: |
           cargo test --no-fail-fast -j 8 -p paperclip-server --lib -- \

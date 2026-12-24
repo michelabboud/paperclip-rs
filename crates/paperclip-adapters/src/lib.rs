@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod local_child;
+pub mod shell_job;
 pub mod vendor;
 
 pub use local_child::{LocalChild, kill_local_groups_for_exit};

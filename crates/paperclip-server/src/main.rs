@@ -179,6 +179,8 @@ async fn main() -> Result<()> {
 
     let mut state = AppState::new(store, config);
     state.decision_signing_secret = decision_signing_secret;
+    state.shutdown = shutdown.clone();
+    let workspace_jobs = state.workspace_jobs.clone();
 
     // Skill-source worker ticker (Phase 42 E42-9): spawned
     // AFTER AppState::new so the worker shares the once-built
@@ -261,11 +263,25 @@ async fn main() -> Result<()> {
     content_deletion_ticker.abort();
     plugin_job_ticker.abort();
     let drained = dispatcher.await;
+    // Each was told to stop, and files how it ended.
+    workspace_jobs.close();
+    if tokio::time::timeout(WORKSPACE_JOB_DRAIN_TIMEOUT, workspace_jobs.wait())
+        .await
+        .is_err()
+    {
+        tracing::error!(
+            remaining = workspace_jobs.len(),
+            "workspace jobs did not end in time"
+        );
+    }
     watchdog.abort();
     signals.abort();
     drained.context("drain heartbeat dispatcher")?;
     served.context("serve http")
 }
+
+/// The grace a stopped job has, and time to file its end.
+const WORKSPACE_JOB_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn drain_heartbeat_runs(runs: &mut JoinSet<()>, timeout: Duration) -> bool {
     tokio::time::timeout(timeout, async { while runs.join_next().await.is_some() {} })

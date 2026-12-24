@@ -239,7 +239,11 @@ async fn managed_issue(state: &AppState, actor: &Actor, raw: &str) -> Result<Iss
     Ok(issue)
 }
 
-async fn readable_project(state: &AppState, actor: &Actor, raw: &str) -> Result<Project, ApiError> {
+pub(crate) async fn readable_project(
+    state: &AppState,
+    actor: &Actor,
+    raw: &str,
+) -> Result<Project, ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
