@@ -204,6 +204,14 @@ pub(super) fn values_of(workspace: &Value, actor: &JobActor) -> BTreeMap<&'stati
     ])
 }
 
+/// What any command gets to see.
+pub(super) fn usual_env() -> BTreeMap<String, String> {
+    PASSED_ON
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), std::env::var(key).ok()?)))
+        .collect()
+}
+
 /// The folder a command runs in and its environment.
 pub(super) fn surroundings(
     command: &WorkspaceCommand,
@@ -219,10 +227,7 @@ pub(super) fn surroundings(
         None if below == "." => PathBuf::from(folder),
         None => Path::new(folder).join(&below),
     };
-    let mut env: BTreeMap<String, String> = PASSED_ON
-        .into_iter()
-        .filter_map(|key| Some((key.to_owned(), std::env::var(key).ok()?)))
-        .collect();
+    let mut env = usual_env();
     let own = command.raw.get("env").and_then(Value::as_object);
     for (key, value) in own.into_iter().flatten() {
         // A name with one of these cannot be handed to a program.
@@ -316,7 +321,7 @@ pub async fn run_filed_job(
                 stderr.push_str("\nThe job took too long and was stopped.");
             } else if done.stopped {
                 metadata["failureReason"] = json!("runtime_control_error");
-                stderr.push_str("\nThe server stopped, and the job with it.");
+                stderr.push_str("\nThe job was stopped before it ended.");
             }
             let name = &command.name;
             let system = succeeded.then(|| format!("Completed workspace job \"{name}\"\n"));

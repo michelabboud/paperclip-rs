@@ -20,6 +20,9 @@
   own, when its project or the task says so. An administrator of the
   installation turns this on (`enableIsolatedWorkspaces`, and
   `enableIsolatedWorkspacesByDefault` for projects that say nothing).
+- A project can name a command that prepares the worktree of a task for each
+  run, and one that tears it down when it is closed. What they did and wrote
+  can be read.
 - The worktree of a finished task can be closed. What was not committed in
   it is first saved on a branch of its own.
 - A run works in the folder of its task's project, and fails when that is

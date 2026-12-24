@@ -1,7 +1,7 @@
 //! Where somebody wants a task to be worked on (W2-40 E2b).
 
 use serde_json::Value;
-use sqlx::AnyConnection;
+use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::{Store, StoreError, StoreResult, fmt_time, now, opt_json, opt_text};
@@ -12,6 +12,17 @@ pub struct TaskWorkspace {
     pub project_workspace_id: Option<Uuid>,
     pub preference: Option<String>,
     pub settings: Option<Value>,
+    /// Somebody without the right to name commands said what branch it is,
+    /// and nobody with that right agreed since.
+    pub refs_unconfirmed: bool,
+}
+
+/// What the settings of a task say about its branch.
+pub fn named_refs(settings: Option<&Value>) -> [Option<&Value>; 2] {
+    ["baseRef", "branchTemplate"].map(|key| {
+        let named = settings.map(|settings| &settings["workspaceStrategy"][key]);
+        named.filter(|named| !named.is_null())
+    })
 }
 
 /// New values. What is `None` stays; `Some(None)` clears.
@@ -20,6 +31,7 @@ pub struct TaskWorkspaceChange {
     pub project_workspace_id: Option<Option<Uuid>>,
     pub preference: Option<Option<String>>,
     pub settings: Option<Option<Value>>,
+    pub refs_unconfirmed: Option<bool>,
 }
 
 /// What a package brings along about a project. It names no command that runs
@@ -83,6 +95,13 @@ pub(super) async fn save_on(
         sets.push("execution_workspace_settings = ?");
         binds.push(settings.as_ref().map(Value::to_string));
     }
+    if let Some(unconfirmed) = change.refs_unconfirmed {
+        sets.push(if unconfirmed {
+            "workspace_refs_unconfirmed = 1"
+        } else {
+            "workspace_refs_unconfirmed = 0"
+        });
+    }
     let sql = format!(
         "UPDATE issues SET {} WHERE id = ? AND company_id = ?",
         sets.join(", ")
@@ -119,10 +138,13 @@ pub fn inherited(parent: &TaskWorkspace) -> TaskWorkspace {
         settings.retain(|_, value| !value.is_null());
     }
     let some = settings.as_object().is_some_and(|parts| !parts.is_empty());
+    let settings = some.then_some(settings);
+    let named = named_refs(settings.as_ref()).iter().any(Option::is_some);
     TaskWorkspace {
         project_workspace_id: parent.project_workspace_id,
         preference: None,
-        settings: some.then_some(settings),
+        refs_unconfirmed: parent.refs_unconfirmed && named,
+        settings,
     }
 }
 
@@ -156,7 +178,7 @@ impl TaskWorkspaceChange {
 async fn read_on(conn: &mut AnyConnection, issue_id: Uuid) -> StoreResult<TaskWorkspace> {
     let row = sqlx::query(
         "SELECT project_workspace_id, execution_workspace_preference, \
-         execution_workspace_settings FROM issues WHERE id = ?",
+         execution_workspace_settings, workspace_refs_unconfirmed FROM issues WHERE id = ?",
     )
     .bind(issue_id.to_string())
     .fetch_optional(&mut *conn)
@@ -168,6 +190,7 @@ async fn read_on(conn: &mut AnyConnection, issue_id: Uuid) -> StoreResult<TaskWo
         project_workspace_id: workspace.transpose()?,
         preference: opt_text(&row, "execution_workspace_preference")?,
         settings: opt_json(&row, "execution_workspace_settings")?,
+        refs_unconfirmed: row.try_get::<i64, _>("workspace_refs_unconfirmed")? != 0,
     })
 }
 
@@ -196,6 +219,7 @@ pub(super) async fn taken_over_on(
     Ok(TaskWorkspaceChange {
         project_workspace_id: taken.project_workspace_id.map(Some),
         preference: None,
+        refs_unconfirmed: taken.refs_unconfirmed.then_some(true),
         settings: taken.settings.map(Some),
     })
 }

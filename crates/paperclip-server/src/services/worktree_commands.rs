@@ -1,0 +1,321 @@
+//! The commands that prepare the worktree of a task and tear it down (W2-40
+//! E4; TS `provisionExecutionWorktree` and `cleanupExecutionWorkspaceArtifacts`
+//! in `services/workspace-runtime.ts`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use paperclip_adapters::shell_job::ShellJob;
+use paperclip_db::Store;
+use paperclip_db::execution_workspace_close::WorkspaceToClose;
+use paperclip_db::project_workspaces::TaskFolder;
+use paperclip_db::workspace_operations::{NewTaskWorkspaceJob, WorkspaceJobClaim};
+use paperclip_domain::{Agent, HeartbeatRun, Issue};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::routes_project_workspaces::shown_address;
+use crate::services::run_folder::RunFolderError;
+use crate::services::task_worktree::TaskTree;
+use crate::services::workspace_commands::{WorkspaceCommand, commands, run_filed_job, usual_env};
+
+/// Installing what a project needs takes a while; a run waits for it.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// Somebody waits for a workspace to be closed.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How often to look whether another command in the same worktree is done.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+/// Whose worktree is prepared, and for what.
+pub struct Prepare<'a> {
+    pub run: &'a HeartbeatRun,
+    pub agent: &'a Agent,
+    pub issue: &'a Issue,
+    pub of_project: &'a TaskFolder,
+    pub tree: &'a TaskTree,
+}
+
+/// A path, as one word of a shell.
+fn quoted(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+/// A script of the project (`./x`, `bash ./x`) is taken from the project's
+/// own folder: the one in the worktree is what the task makes of it (TS
+/// `resolveRepoManagedWorkspaceCommand`).
+fn from_repository(command: &str, repository: &Path) -> String {
+    let command = command.trim();
+    let shell = ["bash", "sh", "zsh"].into_iter().find_map(|shell| {
+        let rest = command.strip_prefix(shell)?;
+        rest.starts_with(char::is_whitespace)
+            .then(|| (shell, rest.trim_start()))
+    });
+    let (shell, rest) = shell.unwrap_or(("", command));
+    let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let inner = quote.map_or(rest, |quote| &rest[quote.len_utf8()..]);
+    let end = inner
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+        .unwrap_or(inner.len());
+    let (script, after) = inner.split_at(end);
+    let after = match quote {
+        Some(quote) => after.strip_prefix(quote),
+        None => Some(after),
+    };
+    let after = after.filter(|after| after.is_empty() || after.starts_with(char::is_whitespace));
+    let found = script
+        .strip_prefix("./")
+        .map(|script| repository.join(script))
+        .filter(|script| script.is_file());
+    match (found.as_ref().and_then(|found| found.to_str()), after) {
+        (Some(found), Some(after)) => {
+            let space = if shell.is_empty() { "" } else { " " };
+            format!("{shell}{space}{}{after}", quoted(found))
+        }
+        _ => command.to_owned(),
+    }
+}
+
+/// What a command gets to see. None of it is part of the command itself.
+fn environment(values: &[(&str, &str)]) -> BTreeMap<String, String> {
+    let mut env = usual_env();
+    for (name, value) in values {
+        env.insert(format!("PAPERCLIP_{name}"), value.replace('\0', ""));
+    }
+    env
+}
+
+/// The name it is filed under.
+fn named(name: &str, command: &str) -> WorkspaceCommand {
+    let job = json!({ "jobs": [{ "name": name, "command": command }] });
+    commands(&job).remove(0)
+}
+
+/// Take the worktree, when the command that runs in it is done.
+async fn taken(
+    store: &Store,
+    job: &NewTaskWorkspaceJob,
+    stop: &CancellationToken,
+) -> Result<WorkspaceJobClaim, RunFolderError> {
+    loop {
+        if stop.is_cancelled() {
+            return Err(RunFolderError::Cancelled);
+        }
+        if let Some(claim) = store.start_task_workspace_job(job).await? {
+            return Ok(claim);
+        }
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = tokio::time::sleep(LOOK_AGAIN) => {}
+        }
+    }
+}
+
+fn exit_of(done: &Value) -> String {
+    match (&done["exitCode"], &done["metadata"]["failureReason"]) {
+        (Value::Number(code), _) => format!("it ended with the exit code {code}"),
+        (_, reason) if reason == "runtime_control_timeout" => "it took too long".to_owned(),
+        _ => "it was stopped, or could not be started".to_owned(),
+    }
+}
+
+/// Run what the project set up for its worktrees. A run does not begin in
+/// one where that failed. `cwd` is the folder of the project.
+pub async fn prepare(
+    store: &Store,
+    what: &Prepare<'_>,
+    command: &str,
+    cwd: &Path,
+    stop: &CancellationToken,
+) -> Result<(), RunFolderError> {
+    let Prepare {
+        run,
+        agent,
+        issue,
+        of_project,
+        tree,
+    } = what;
+    let made = &tree.made;
+    let folder = made.folder.to_string_lossy();
+    let repository = made.repository.to_string_lossy();
+    let id = |id: Option<Uuid>| id.map(|id| id.to_string()).unwrap_or_default();
+    let url = of_project.repo_url.as_deref().map(shown_address);
+    let env = environment(&[
+        ("WORKSPACE_CWD", &folder),
+        ("WORKSPACE_PATH", &folder),
+        ("WORKSPACE_WORKTREE_PATH", &folder),
+        ("WORKSPACE_BRANCH", &made.branch),
+        ("WORKSPACE_BASE_CWD", &cwd.to_string_lossy()),
+        ("WORKSPACE_REPO_ROOT", &repository),
+        ("WORKSPACE_SOURCE", "project_primary"),
+        ("WORKSPACE_REPO_REF", &made.base),
+        ("WORKSPACE_REPO_URL", &url.unwrap_or_default()),
+        (
+            "WORKSPACE_CREATED",
+            if tree.first { "true" } else { "false" },
+        ),
+        ("PROJECT_ID", &id(issue.project_id)),
+        ("PROJECT_WORKSPACE_ID", &of_project.workspace_id.to_string()),
+        ("AGENT_ID", &agent.id.to_string()),
+        ("AGENT_NAME", &agent.name),
+        ("COMPANY_ID", &issue.company_id.to_string()),
+        ("ISSUE_ID", &issue.id.to_string()),
+        (
+            "ISSUE_IDENTIFIER",
+            issue.identifier.as_deref().unwrap_or_default(),
+        ),
+        ("ISSUE_TITLE", &issue.title),
+    ]);
+    let new = NewTaskWorkspaceJob {
+        company_id: issue.company_id,
+        workspace_id: tree.id,
+        run_id: Some(run.id),
+        issue_id: Some(issue.id),
+        phase: "workspace_provision",
+        command: command.to_owned(),
+        cwd: folder.clone().into_owned(),
+        metadata: json!({ "branchName": made.branch, "created": tree.first }),
+    };
+    let claim = taken(store, &new, stop).await?;
+    let job = ShellJob {
+        command: from_repository(command, &made.repository),
+        cwd: made.folder.clone(),
+        env,
+        timeout: PREPARE_TIMEOUT,
+        stop: stop.clone(),
+    };
+    let done = run_filed_job(store, &claim, &named("prepare", command), job).await?;
+    if stop.is_cancelled() {
+        return Err(RunFolderError::Cancelled);
+    }
+    if done["status"] != "succeeded" {
+        return Err(RunFolderError::Refused(format!(
+            "The command that prepares the worktree of this task failed: {}. What it wrote is \
+             with the operations of the workspace.",
+            exit_of(&done)
+        )));
+    }
+    if tree.first {
+        store.mark_worktree_prepared(tree.id).await?;
+    }
+    Ok(())
+}
+
+/// The commands that tear a workspace down, in their order.
+pub fn teardown_commands(found: &WorkspaceToClose) -> Vec<&str> {
+    let cleanup = found.cleanup.as_deref().filter(|_| found.cleanup_confirmed);
+    cleanup
+        .into_iter()
+        .chain(found.teardown.as_deref())
+        .collect()
+}
+
+/// Run them. One that fails does not keep the workspace from being closed,
+/// as in TS; what is returned says so.
+pub async fn tear_down(
+    store: &Store,
+    id: Uuid,
+    found: &WorkspaceToClose,
+    stop: &CancellationToken,
+) -> Vec<String> {
+    let mut said = Vec::new();
+    let (Some(folder), Some(repository)) = (&found.folder, &found.repository) else {
+        return said;
+    };
+    let text = |text: &Option<String>| text.clone().unwrap_or_default();
+    let of = |id: Option<Uuid>| id.map(|id| id.to_string()).unwrap_or_default();
+    let env = environment(&[
+        ("WORKSPACE_CWD", folder),
+        ("WORKSPACE_PATH", folder),
+        ("WORKSPACE_WORKTREE_PATH", folder),
+        ("WORKSPACE_BRANCH", &text(&found.branch)),
+        ("WORKSPACE_BASE_CWD", &text(&found.project_folder)),
+        ("WORKSPACE_REPO_ROOT", repository),
+        ("WORKSPACE_REPO_REF", &text(&found.base)),
+        (
+            "WORKSPACE_REPO_URL",
+            &found
+                .repo_url
+                .as_deref()
+                .map(shown_address)
+                .unwrap_or_default(),
+        ),
+        ("PROJECT_ID", &of(found.project_id)),
+        ("PROJECT_WORKSPACE_ID", &of(found.project_workspace_id)),
+        ("COMPANY_ID", &found.company_id.to_string()),
+        ("ISSUE_ID", &of(found.source)),
+        ("ISSUE_IDENTIFIER", &text(&found.task)),
+    ]);
+    for command in teardown_commands(found) {
+        let new = NewTaskWorkspaceJob {
+            company_id: found.company_id,
+            workspace_id: id,
+            run_id: None,
+            issue_id: found.source,
+            phase: "workspace_teardown",
+            command: command.to_owned(),
+            cwd: folder.clone(),
+            metadata: json!({ "branchName": found.branch }),
+        };
+        let job = ShellJob {
+            command: from_repository(command, Path::new(repository)),
+            cwd: folder.into(),
+            env: env.clone(),
+            timeout: TEARDOWN_TIMEOUT,
+            stop: stop.clone(),
+        };
+        let done = async {
+            let claim = taken(store, &new, stop).await?;
+            let filed = run_filed_job(store, &claim, &named("tear down", command), job);
+            Ok::<_, RunFolderError>(filed.await?)
+        };
+        let why = match done.await {
+            Ok(done) if done["status"] == "succeeded" => continue,
+            Ok(done) => exit_of(&done),
+            Err(err) => {
+                tracing::error!(%id, %err, "a workspace is not torn down");
+                "it could not be started".to_owned()
+            }
+        };
+        said.push(format!(
+            "A command that tears down the workspace failed: {why}. What it wrote is with the \
+             operations of the workspace."
+        ));
+    }
+    said
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_script_is_taken_from_the_folder_of_the_project() {
+        let home = std::env::temp_dir().join(format!("it's {}", Uuid::new_v4()));
+        std::fs::create_dir_all(home.join("scripts")).unwrap();
+        std::fs::write(home.join("scripts/up.sh"), "").unwrap();
+        let there = quoted(home.join("scripts/up.sh").to_str().unwrap());
+        for (command, expected) in [
+            ("./scripts/up.sh", there.clone()),
+            (
+                " bash  ./scripts/up.sh --fast 'a b'",
+                format!("bash {there} --fast 'a b'"),
+            ),
+            ("sh \"./scripts/up.sh\" x", format!("sh {there} x")),
+            // Not there, not alone, or something else.
+            ("./scripts/down.sh", "./scripts/down.sh".to_owned()),
+            ("bash './scripts/up.sh", "bash './scripts/up.sh".to_owned()),
+            ("./scripts/up.sh;ls", "./scripts/up.sh;ls".to_owned()),
+            (
+                "bashful ./scripts/up.sh",
+                "bashful ./scripts/up.sh".to_owned(),
+            ),
+            ("npm ci", "npm ci".to_owned()),
+            ("bash", "bash".to_owned()),
+        ] {
+            assert_eq!(from_repository(command, &home), expected, "{command}");
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}

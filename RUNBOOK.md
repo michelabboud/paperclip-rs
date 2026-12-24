@@ -419,6 +419,15 @@ server may not delete (made by a container as root) are such a reason: change
 their owner, then close it again. "Is not there any more": the folder of the
 project was moved. Move it back, or close the workspace of the task.
 
+**Commands of worktrees.** `provisionCommand` and `teardownCommand` in the
+`workspaceStrategy` of a project run as the server's user, before each run and
+when the worktree is closed. `PAPERCLIP_WORKSPACE_CREATED` is `true` until the
+first one went well. What they wrote:
+`GET /api/execution-workspaces/<id>/workspace-operations`, and in full
+`GET /api/workspace-operations/<id>/log`. "Came with a package and does not
+run": save the cleanup command of the project's workspace once more, as
+somebody who may configure agents.
+
 ## Services of workspaces
 
 A service that somebody started for a workspace (a development server, for

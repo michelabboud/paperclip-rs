@@ -380,12 +380,34 @@ async fn writable(
     })
 }
 
+/// A cleanup command that came with a package runs once somebody who may name
+/// commands has said it as well. Said by others, it stays as it is.
+async fn drop_known_cleanup(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    change: &mut WorkspaceChange,
+    saved: &Value,
+) {
+    let same = change.cleanup_command.as_ref().is_some_and(|new| {
+        let new = new.as_deref().map(str::trim);
+        new.filter(|new| !new.is_empty()) == saved["cleanupCommand"].as_str()
+    });
+    if !same {
+        return;
+    }
+    let known = saved["cleanupCommand"].is_null() || saved["cleanupCommandConfirmed"] == true;
+    let may = assert_company_permission(state, actor, company_id, "agents:configure");
+    if known || may.await.is_err() {
+        change.cleanup_command = None;
+    }
+}
+
 /// Leave out what is said again as it is saved, so that it does not undo
 /// what somebody else changes at the same time.
 fn drop_unchanged(change: &mut WorkspaceChange, saved: &Value) {
     for (key, field) in [
         ("setupCommand", &mut change.setup_command),
-        ("cleanupCommand", &mut change.cleanup_command),
         ("repoUrl", &mut change.repo_url),
         ("repoRef", &mut change.repo_ref),
         ("defaultRef", &mut change.default_ref),
@@ -514,6 +536,7 @@ async fn create_workspace(
     let place = writable(&state, &actor, &id).await?;
     let mut new = body.restored(&Value::Null)?.checked(&actor)?;
     drop_unchanged(&mut new, &Value::Null);
+    drop_known_cleanup(&state, &actor, place.company_id, &mut new, &Value::Null).await;
     check_commands(&state, &actor, place.company_id, &new, &Value::Null).await?;
     let folder = new.cwd.iter().flatten().next();
     check_folders_allowed(&state, folder.map(String::as_str)).await?;
@@ -543,6 +566,7 @@ async fn patch_workspace(
         serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))?;
     let mut change = body.restored(saved)?.checked(&actor)?;
     drop_unchanged(&mut change, saved);
+    drop_known_cleanup(&state, &actor, place.company_id, &mut change, saved).await;
     let config = change.runtime_config.iter_mut().flatten().next();
     let mut said = false;
     if let Some(config) = config {

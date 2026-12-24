@@ -6555,9 +6555,71 @@ async fn a_run_gets_the_worktree_of_its_task() {
         assert_eq!(bound(other).await, None);
     }
     // What cannot be done yet is not left out in silence.
-    policy(json!({ "type": "git_worktree", "provisionCommand": "make" })).await;
+    policy(json!({ "type": "git_worktree", "runtimeProvisionCommand": "make" })).await;
     let said = work(other).await.unwrap_err();
-    assert!(said.contains("provisionCommand"), "{said}");
+    assert!(said.contains("runtimeProvisionCommand"), "{said}");
+
+    // What the project set up runs first, from the folder of the project
+    // and in the worktree. The run does not begin where that fails.
+    let script = "echo \"$PAPERCLIP_WORKSPACE_CREATED $PAPERCLIP_ISSUE_TITLE\" >> \"$1\"\n\
+                  pwd -P >> \"$1\"\necho hidden-word\nexit \"$(cat \"$2\")\"\n";
+    std::fs::write(repository.join("up.sh"), script).unwrap();
+    let (told_in, ends) = (home.join("prepared"), home.join("ends"));
+    std::fs::write(&ends, "3").unwrap();
+    let (at, how) = (told_in.to_string_lossy(), ends.to_string_lossy());
+    let command = format!("sh ./up.sh '{at}' '{how}'");
+    policy(json!({ "type": "git_worktree", "provisionCommand": command })).await;
+    let third = w.task("Third $(id)", Some(site)).await;
+    let said = work(third).await.unwrap_err();
+    assert!(
+        said.contains("exit code 3") && !said.contains("hidden-word"),
+        "{said}"
+    );
+    std::fs::write(&ends, "0").unwrap();
+    let place = work(third).await.unwrap().remove(0);
+    work(third).await.unwrap();
+    let expected: String = ["true", "true", "false"]
+        .iter()
+        .map(|first| format!("{first} Third $(id)\n{place}\n"))
+        .collect();
+    assert_eq!(std::fs::read_to_string(&told_in).unwrap(), expected);
+    let workspace = bound(third).await.unwrap();
+    let operations = format!("/api/execution-workspaces/{workspace}/workspace-operations");
+    let (status, told) = w.send("GET", &operations, STRANGER, None).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+    let ended = told.as_array().unwrap().iter();
+    let ended: Vec<&str> = ended.map(|one| one["status"].as_str().unwrap()).collect();
+    assert_eq!(ended, ["succeeded", "succeeded", "failed"]);
+    let last = &told[0];
+    assert_eq!(last["phase"], "workspace_provision");
+    let of_run = last["heartbeatRunId"].as_str().unwrap();
+    let of_run = format!("/api/heartbeat-runs/{of_run}/workspace-operations");
+    let log = last["id"].as_str().unwrap();
+    let log = format!("/api/workspace-operations/{log}/log");
+    let (_, of_this) = w.send("GET", &of_run, STRANGER, None).await;
+    assert_eq!(of_this.as_array().unwrap().len(), 1, "{of_this}");
+    let (_, wrote) = w.send("GET", &log, STRANGER, None).await;
+    assert!(wrote["content"].as_str().unwrap().contains("hidden-word"));
+
+    // Not on a branch that somebody named who may not name commands, until
+    // somebody who may says it as well.
+    let named = "UPDATE issues SET workspace_refs_unconfirmed = 1 WHERE id = ?";
+    w.exec(named, &[&third.to_string()]).await;
+    let said = work(third).await.unwrap_err();
+    assert!(said.contains("may configure agents"), "{said}");
+    let settings = json!({ "executionWorkspaceSettings": { "mode": "isolated_workspace" } });
+    let path = format!("/api/issues/{third}");
+    let (status, told) = w.send("PATCH", &path, STRANGER, Some(settings)).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+    work(third).await.unwrap();
+
+    // Who may not read the task reads nothing of what was done for it.
+    let hide = "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?";
+    w.exec(hide, &[&third.to_string()]).await;
+    for path in [&operations, &of_run, &log] {
+        let (status, _) = w.send("GET", path, STRANGER, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
     // The task has the last word.
     let shares = "UPDATE issues SET execution_workspace_settings = ? WHERE id = ?";
     let mode = json!({ "mode": "shared_workspace" }).to_string();
@@ -6575,6 +6637,7 @@ async fn a_run_gets_the_worktree_of_its_task() {
 async fn a_worktree_is_closed_without_losing_work() {
     use paperclip_adapters::git_worktree::{WorktreePlan, make_worktree};
     use paperclip_db::StoreError;
+    use paperclip_db::execution_workspace_close::ClosingNote;
     use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
     use paperclip_db::task_worktrees::{MadeWorktree, NewWorktree, WorktreeOwner};
 
@@ -6788,9 +6851,12 @@ async fn a_worktree_is_closed_without_losing_work() {
     git(&["branch", "saved"]);
     let (_, second) = w.store.begin_workspace_close(two_id).await.unwrap();
     let noted = async |generation| {
-        let noted = w
-            .store
-            .note_workspace_removal(two_id, generation, Some("saved"));
+        let note = ClosingNote {
+            rescued: Some("saved"),
+            removing: true,
+            ..ClosingNote::default()
+        };
+        let noted = w.store.note_workspace_closing(two_id, generation, note);
         noted.await.unwrap()
     };
     assert!(!noted(first).await && noted(second).await);
@@ -6810,6 +6876,54 @@ async fn a_worktree_is_closed_without_losing_work() {
             .unwrap()
             .contains("\"saved\"")
     );
+    assert!(!folder.exists());
+
+    // What the project set up runs in it first: a cleanup command only when
+    // somebody here said it. What it takes away was saved before.
+    w.plain_member().await;
+    let third = w.task("Third", Some(site)).await;
+    let (three, folder) = open(third, "three").await;
+    w.run("UPDATE issues SET status = 'done' WHERE id = ?", third)
+        .await;
+    std::fs::write(folder.join("new"), "work").unwrap();
+    let ran = repository.join("ran");
+    let cleanup = format!("echo cleanup >> '{}'; rm new", ran.display());
+    let teardown = format!("pwd -P >> '{}'; exit 4", ran.display());
+    let policy = json!({ "enabled": true, "workspaceStrategy": { "teardownCommand": teardown } });
+    let store = &w.store;
+    let set = store.set_project_execution_policy(w.company, site, &policy);
+    set.await.unwrap();
+    let set = "UPDATE project_workspaces SET cleanup_command = ? WHERE id = ?";
+    w.exec(set, &[&cleanup, &workspace.to_string()]).await;
+    let ready = format!("{three}/close-readiness");
+    let count = |told: &Value| {
+        let all = told["plannedActions"].as_array().unwrap().iter();
+        all.filter(|one| one["kind"] == "teardown_command").count()
+    };
+    let (_, told) = w.send("GET", &ready, STRANGER, None).await;
+    assert_eq!(count(&told), 1, "{told}");
+    assert!(told["warnings"].to_string().contains("came with a package"));
+    // Said again as it is, by somebody who may.
+    let all = format!("/api/projects/{site}/workspaces");
+    let path = format!("{all}/{workspace}");
+    for (key, confirmed) in [(PLAIN, false), (STRANGER, true)] {
+        let same = Some(json!({ "cleanupCommand": cleanup }));
+        let (_, told) = w.send("PATCH", &path, key, same).await;
+        let (_, known) = w.send("GET", &all, ADMIN, None).await;
+        let known = &known[0]["cleanupCommandConfirmed"];
+        assert_eq!(*known, confirmed, "{key} {told}");
+    }
+    let (_, told) = w.send("GET", &ready, STRANGER, None).await;
+    assert_eq!(count(&told), 2, "{told}");
+    let (status, told) = w.send("PATCH", &three, STRANGER, archive()).await;
+    assert_eq!(status, ok, "{told}");
+    let reason = told["cleanupReason"].as_str().unwrap();
+    assert!(reason.contains("exit code 4"), "{reason}");
+    let expected = format!("cleanup\n{}\n", folder.display());
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), expected);
+    let (_, rest) = reason.split_once("on the branch \"").unwrap();
+    let (branch, _) = rest.split_once('"').unwrap();
+    assert_eq!(git(&["show", &format!("{branch}:new")]), "work");
     assert!(!folder.exists());
 
     // Who may not read the task learns nothing of it here.

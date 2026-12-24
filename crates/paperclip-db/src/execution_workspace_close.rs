@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
+use super::task_worktrees::PREPARED;
 use super::{Store, StoreError, StoreResult, fmt_time, now, opt_json, opt_text, text};
 
 const GENERATION: &str = "lifecycleGeneration";
@@ -33,14 +34,38 @@ pub struct WorkspaceToClose {
     pub own_branch: bool,
     /// The branches with what was not committed, the latest last.
     pub rescued: Vec<String>,
+    /// The commands that tear it down ran.
+    pub torn_down: bool,
     /// Removing its files began.
     pub removing: bool,
+    /// Said for the workspace of the project; for what is made from it.
+    pub cleanup: Option<String>,
+    /// Somebody here said it.
+    pub cleanup_confirmed: bool,
+    /// Said for worktrees.
+    pub teardown: Option<String>,
+    pub repo_url: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub project_workspace_id: Option<Uuid>,
+    pub project_folder: Option<String>,
     /// The task it was made for, as people name it.
     pub task: Option<String>,
+    pub source: Option<Uuid>,
     /// Those it is tied to, and the one it was made for.
     pub tasks: Vec<ClosingTask>,
     /// One of them is worked on right now.
     pub running: bool,
+}
+
+/// How far a closing came. What is not said stays as it was.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClosingNote<'a> {
+    /// The branch with what was not committed.
+    pub rescued: Option<&'a str>,
+    /// The commands that tear it down are about to run.
+    pub torn_down: bool,
+    /// Its files go from now on.
+    pub removing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -89,9 +114,16 @@ impl WorkspaceToClose {
 async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToClose> {
     let row = sqlx::query(
         "SELECT w.company_id, w.mode, w.provider_type, w.status, w.provider_ref, w.branch_name, \
-           w.base_ref, w.source_issue_id, w.metadata_json, p.cwd AS project_cwd \
+           w.base_ref, w.source_issue_id, w.metadata_json, w.repo_url, w.project_id, \
+           w.project_workspace_id, p.cwd AS project_cwd, p.cleanup_command, \
+           COALESCE(p.cleanup_command_confirmed, 0) AS cleanup_command_confirmed, \
+           j.execution_workspace_policy AS policy, \
+           COALESCE(i.workspace_refs_unconfirmed, 0) AS refs_unconfirmed \
          FROM execution_workspaces w LEFT JOIN project_workspaces p \
-           ON p.id = w.project_workspace_id AND p.company_id = w.company_id WHERE w.id = ?",
+           ON p.id = w.project_workspace_id AND p.company_id = w.company_id \
+         LEFT JOIN projects j ON j.id = w.project_id AND j.company_id = w.company_id \
+         LEFT JOIN issues i ON i.id = w.source_issue_id AND i.company_id = w.company_id \
+         WHERE w.id = ?",
     )
     .bind(id.to_string())
     .fetch_optional(&mut *conn)
@@ -117,6 +149,23 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
         .into_iter()
         .flatten();
     let rescued = rescued.filter_map(Value::as_str);
+    let filled = |text: Option<&str>| {
+        let text = text.map(str::trim).filter(|text| !text.is_empty());
+        text.map(str::to_owned)
+    };
+    let uuid = |name: &'static str| -> StoreResult<Option<Uuid>> {
+        let id = opt_text(&row, name)?;
+        id.map(|id| super::parse_uuid(name, &id)).transpose()
+    };
+    // What a run was given counts; without that, what the project says now.
+    let policy = opt_json(&row, "policy")?.unwrap_or_default();
+    let agreed = row.try_get::<i64, _>("refs_unconfirmed")? == 0;
+    let of_project = Some(&policy["workspaceStrategy"])
+        .filter(|_| policy["enabled"] == true && agreed)
+        .filter(|strategy| matches!(strategy["type"].as_str(), None | Some("git_worktree")));
+    let teardown = filled(metadata["config"]["teardownCommand"].as_str())
+        .or_else(|| filled(of_project?["teardownCommand"].as_str()));
+    let project_folder = opt_text(&row, "project_cwd")?;
     let mut found = WorkspaceToClose {
         company_id: super::parse_uuid("company_id", &company)?,
         mode: text(&row, "mode")?,
@@ -128,11 +177,20 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
         repository: metadata["repositoryRoot"]
             .as_str()
             .map(str::to_owned)
-            .or(opt_text(&row, "project_cwd")?),
+            .or(project_folder.clone()),
         own_branch: metadata["createdByRuntime"] == true,
         rescued: rescued.map(str::to_owned).collect(),
+        torn_down: metadata[CLOSING]["tornDown"] == true,
         removing: metadata[CLOSING]["removing"] == true,
+        cleanup: filled(opt_text(&row, "cleanup_command")?.as_deref()),
+        cleanup_confirmed: row.try_get::<i64, _>("cleanup_command_confirmed")? != 0,
+        teardown,
+        repo_url: opt_text(&row, "repo_url")?,
+        project_id: uuid("project_id")?,
+        project_workspace_id: uuid("project_workspace_id")?,
+        project_folder,
         task: None,
+        source: uuid("source_issue_id")?,
         tasks: Vec::new(),
         running: false,
     };
@@ -207,22 +265,29 @@ impl Store {
         Ok((found, generation))
     }
 
-    /// Save where the work of a workspace that is being closed was put, and
-    /// that its files go from now on. `false` when another closing began.
-    pub async fn note_workspace_removal(
+    /// Save how far a closing came. `false` when another one began.
+    pub async fn note_workspace_closing(
         &self,
         id: Uuid,
         generation: i64,
-        rescued: Option<&str>,
+        note: ClosingNote<'_>,
     ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
         let mut metadata = metadata_on(&mut tx, id).await?;
         if metadata[GENERATION] != json!(generation) {
             return Ok(false);
         }
+        if note.torn_down {
+            // Should it stay, a run has to prepare it anew.
+            metadata[PREPARED] = json!(false);
+        }
         let closing = &mut metadata[CLOSING];
-        closing["removing"] = json!(true);
-        if let Some(rescued) = rescued {
+        for (key, said) in [("tornDown", note.torn_down), ("removing", note.removing)] {
+            if said {
+                closing[key] = json!(true);
+            }
+        }
+        if let Some(rescued) = note.rescued {
             let known = closing["rescued"].take();
             let mut known = known.as_array().cloned().unwrap_or_default();
             known.push(json!(rescued));
@@ -253,26 +318,32 @@ impl Store {
     ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
         let found = read_on(&mut tx, id).await?;
-        let metadata = metadata_on(&mut tx, id).await?;
+        let mut metadata = metadata_on(&mut tx, id).await?;
         if metadata[GENERATION] != json!(generation) || found.status != FAILED {
             return Ok(false);
         }
         let before = metadata[CLOSING]["from"].as_str().unwrap_or("active");
+        let before = before.to_owned();
         let stays_open = !gone && !found.removing;
+        if stays_open {
+            metadata[CLOSING]["tornDown"] = json!(false);
+        }
         let status = match (gone, stays_open) {
             (true, _) => ARCHIVED,
-            (false, true) => before,
+            (false, true) => &before,
             (false, false) => FAILED,
         };
         let stamp = fmt_time(now());
         sqlx::query(
             "UPDATE execution_workspaces SET status = ?, cleanup_reason = ?, \
-             closed_at = CASE WHEN ? = 1 THEN NULL ELSE closed_at END, updated_at = ? \
+             closed_at = CASE WHEN ? = 1 THEN NULL ELSE closed_at END, metadata_json = ?, \
+             updated_at = ? \
              WHERE id = ?",
         )
         .bind(status)
         .bind(reason)
         .bind(i64::from(stays_open))
+        .bind(metadata.to_string())
         .bind(&stamp)
         .bind(id.to_string())
         .execute(&mut *tx)

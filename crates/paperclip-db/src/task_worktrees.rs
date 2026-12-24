@@ -29,6 +29,15 @@ pub struct TaskWorktree {
     pub branch: String,
     /// It was made, and can hold work.
     pub opened: bool,
+    /// The command that prepares it went well since it was made.
+    pub prepared: bool,
+}
+
+/// The commands that were set up for a worktree when a run last got it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeCommands {
+    pub provision: Option<String>,
+    pub teardown: Option<String>,
 }
 
 /// What is known of a worktree before it is made.
@@ -63,6 +72,7 @@ const OPEN: &str =
 /// when that is another one than the worktree was made with.
 const REPOSITORY: &str = "repositoryRoot";
 const LAST_BRANCH: &str = "lastBranch";
+pub(super) const PREPARED: &str = "prepared";
 
 fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
     let metadata = opt_json(row, "metadata_json")?.unwrap_or_default();
@@ -72,6 +82,7 @@ fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
         folder: opt_text(row, "provider_ref")?.unwrap_or_default(),
         branch: last.or(opt_text(row, "branch_name")?).unwrap_or_default(),
         opened: opt_text(row, "opened_at")?.is_some(),
+        prepared: metadata[PREPARED] == true,
     })
 }
 
@@ -225,6 +236,7 @@ impl Store {
                     folder: new.folder.clone(),
                     branch: new.branch.clone(),
                     opened: false,
+                    prepared: false,
                 };
                 let stamp = fmt_time(now());
                 sqlx::query(
@@ -307,6 +319,46 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         Ok(tx.commit().await?)
+    }
+
+    /// Save the commands of a worktree, as closing it needs them, and
+    /// whether it is prepared.
+    pub async fn note_worktree_commands(
+        &self,
+        id: Uuid,
+        commands: &WorktreeCommands,
+        prepared: bool,
+    ) -> StoreResult<()> {
+        // What is null goes.
+        let new = json!({
+            PREPARED: prepared,
+            "config": {
+                "provisionCommand": commands.provision,
+                "teardownCommand": commands.teardown,
+            },
+        });
+        sqlx::query(
+            "UPDATE execution_workspaces SET metadata_json = json_patch( \
+               CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, ?), \
+             updated_at = ? WHERE id = ? AND closed_at IS NULL",
+        )
+        .bind(new.to_string())
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_worktree_prepared(&self, id: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE execution_workspaces SET metadata_json = json_set(metadata_json, \
+             '$.prepared', json('true')) WHERE id = ? AND closed_at IS NULL",
+        )
+        .bind(id.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(())
     }
 
     /// Forget one that could not be made.

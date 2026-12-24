@@ -34,6 +34,20 @@ pub struct NewWorkspaceJob {
     pub metadata: Value,
 }
 
+/// A command that is about to run in the working copy of a task.
+#[derive(Debug, Clone)]
+pub struct NewTaskWorkspaceJob {
+    pub company_id: Uuid,
+    pub workspace_id: Uuid,
+    /// The run it is for, if there is one.
+    pub run_id: Option<Uuid>,
+    pub issue_id: Option<Uuid>,
+    pub phase: &'static str,
+    pub command: String,
+    pub cwd: String,
+    pub metadata: Value,
+}
+
 /// How a command ended.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceJobEnd {
@@ -78,20 +92,63 @@ impl Drop for WorkspaceJobClaim {
     }
 }
 
+/// Which of the two kinds of workspaces a command runs in.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Of {
+    Project,
+    Task,
+}
+
+impl Of {
+    fn column(self) -> &'static str {
+        match self {
+            Self::Project => "project_workspace_id",
+            Self::Task => "execution_workspace_id",
+        }
+    }
+}
+
 /// Whether a command runs in the workspace, and is not left behind.
-pub(super) async fn runs_on(conn: &mut AnyConnection, workspace_id: Uuid) -> StoreResult<bool> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, updated_at FROM workspace_operations \
-         WHERE project_workspace_id = ? AND status = 'running'",
-    )
-    .bind(workspace_id.to_string())
-    .fetch_all(&mut *conn)
-    .await?;
+pub(super) async fn runs_on(
+    conn: &mut AnyConnection,
+    of: Of,
+    workspace_id: Uuid,
+) -> StoreResult<bool> {
+    let sql = format!(
+        "SELECT id, updated_at FROM workspace_operations WHERE {} = ? AND status = 'running'",
+        of.column()
+    );
+    let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(workspace_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
     let since = fmt_time(now() - ABANDONED_AFTER);
     let live = live();
     Ok(rows
         .iter()
         .any(|(id, seen)| *seen >= since || Uuid::parse_str(id).is_ok_and(|id| live.contains(&id))))
+}
+
+/// Whether the workspace is free for a command. A server that stopped in the
+/// middle left its own as running; that is put right.
+async fn free_on(conn: &mut AnyConnection, of: Of, workspace_id: Uuid) -> StoreResult<bool> {
+    if runs_on(conn, of, workspace_id).await? {
+        return Ok(false);
+    }
+    let sql = format!(
+        "UPDATE workspace_operations SET status = 'failed', finished_at = ?, updated_at = ?, \
+         stderr_excerpt = 'The server stopped before this command ended.' \
+         WHERE {} = ? AND status = 'running'",
+        of.column()
+    );
+    let stamp = fmt_time(now());
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(workspace_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(true)
 }
 
 fn excerpt(value: &str) -> Option<String> {
@@ -136,21 +193,10 @@ impl Store {
         job: &NewWorkspaceJob,
     ) -> StoreResult<Option<WorkspaceJobClaim>> {
         let mut tx = self.begin_write().await?;
-        if runs_on(&mut tx, job.workspace_id).await? {
+        if !free_on(&mut tx, Of::Project, job.workspace_id).await? {
             return Ok(None);
         }
         let stamp = fmt_time(now());
-        // A server that stopped in the middle left its command as running.
-        sqlx::query(
-            "UPDATE workspace_operations SET status = 'failed', finished_at = ?, updated_at = ?, \
-             stderr_excerpt = 'The server stopped before this command ended.' \
-             WHERE project_workspace_id = ? AND status = 'running'",
-        )
-        .bind(&stamp)
-        .bind(&stamp)
-        .bind(job.workspace_id.to_string())
-        .execute(&mut *tx)
-        .await?;
         let claim = WorkspaceJobClaim::default();
         let id = claim.id();
         let made = sqlx::query(
@@ -179,6 +225,92 @@ impl Store {
         }
         tx.commit().await?;
         Ok(Some(claim))
+    }
+
+    /// Take the working copy of a task for this command. `None` while
+    /// another one runs there.
+    pub async fn start_task_workspace_job(
+        &self,
+        job: &NewTaskWorkspaceJob,
+    ) -> StoreResult<Option<WorkspaceJobClaim>> {
+        let mut tx = self.begin_write().await?;
+        if !free_on(&mut tx, Of::Task, job.workspace_id).await? {
+            return Ok(None);
+        }
+        let stamp = fmt_time(now());
+        let claim = WorkspaceJobClaim::default();
+        let made = sqlx::query(
+            "INSERT INTO workspace_operations (id, company_id, execution_workspace_id, \
+             heartbeat_run_id, issue_id, phase, command, cwd, status, metadata, started_at, \
+             created_at, updated_at) \
+             SELECT ?, company_id, id, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ? \
+             FROM execution_workspaces WHERE id = ? AND company_id = ?",
+        )
+        .bind(claim.id().to_string())
+        .bind(job.run_id.map(|id| id.to_string()))
+        .bind(job.issue_id.map(|id| id.to_string()))
+        .bind(job.phase)
+        .bind(job.command.clone())
+        .bind(job.cwd.clone())
+        .bind(job.metadata.to_string())
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(job.workspace_id.to_string())
+        .bind(job.company_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if made.rows_affected() == 0 {
+            return Err(StoreError::NotFound(
+                "Execution workspace not found".to_owned(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(Some(claim))
+    }
+
+    /// What was done in the working copy of a task, the latest first.
+    pub async fn task_workspace_operations(&self, workspace_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM workspace_operations WHERE execution_workspace_id = ? \
+             ORDER BY started_at DESC, created_at DESC, id DESC",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(operation_value).collect()
+    }
+
+    /// The working copy a command ran in, and what it wrote, once it ended.
+    pub async fn workspace_operation_log(
+        &self,
+        id: Uuid,
+    ) -> StoreResult<Option<(Uuid, Option<String>)>> {
+        let row = sqlx::query(
+            "SELECT execution_workspace_id, log_text FROM workspace_operations \
+             WHERE id = ? AND execution_workspace_id IS NOT NULL",
+        )
+        .bind(id.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let workspace = text(&row, "execution_workspace_id")?;
+        let workspace = super::parse_uuid("execution_workspace_id", &workspace)?;
+        Ok(Some((workspace, opt_text(&row, "log_text")?)))
+    }
+
+    /// What was done for a run, in its order.
+    pub async fn run_workspace_operations(&self, run_id: Uuid) -> StoreResult<Vec<Value>> {
+        let rows = sqlx::query(
+            "SELECT * FROM workspace_operations WHERE heartbeat_run_id = ? \
+             ORDER BY started_at, created_at, id",
+        )
+        .bind(run_id.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(operation_value).collect()
     }
 
     /// The command still runs.

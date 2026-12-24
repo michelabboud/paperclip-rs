@@ -117,6 +117,7 @@ pub mod routes_tree_control;
 pub mod routes_user_profiles;
 pub mod routes_work_products;
 pub mod routes_workspace_commands;
+pub mod routes_workspace_operations;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
 pub mod services;
@@ -400,6 +401,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_project_workspaces::routes())
         .merge(routes_execution_workspaces::routes())
         .merge(routes_execution_workspace_close::routes())
+        .merge(routes_workspace_operations::routes())
         .merge(routes_workspace_commands::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
@@ -2054,6 +2056,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/execution-workspaces/{id}",
         &["get"],
         "Get an execution workspace with runtime services",
+    ),
+    (
+        "/api/execution-workspaces/{id}/workspace-operations",
+        &["get"],
+        "List what the commands of an execution workspace did",
+    ),
+    (
+        "/api/heartbeat-runs/{run_id}/workspace-operations",
+        &["get"],
+        "List what the commands of a workspace did for a run",
+    ),
+    (
+        "/api/workspace-operations/{id}/log",
+        &["get"],
+        "Read what a command of a workspace wrote",
     ),
     (
         "/api/companies/{cid}/execution-workspaces",

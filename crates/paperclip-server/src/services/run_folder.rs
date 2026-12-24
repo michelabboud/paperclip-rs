@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::routes_project_workspaces::shown_address;
 use crate::services::task_worktree::{FolderKind, folder_kind, worktree_of};
+use crate::services::worktree_commands::{Prepare, prepare};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFolder {
@@ -202,7 +203,18 @@ pub async fn folder_of_run(
                         made = tokio::time::timeout(PREPARATION_TIMEOUT, made) => made,
                         () = cancelled.cancelled() => return Err(RunFolderError::Cancelled),
                     };
-                    let made = made.map_err(|_| RunFolderError::Refused(TOO_LONG.to_owned()))??;
+                    let tree = made.map_err(|_| RunFolderError::Refused(TOO_LONG.to_owned()))??;
+                    if let Some(command) = wanted.provision() {
+                        let place = Prepare {
+                            run,
+                            agent,
+                            issue,
+                            of_project,
+                            tree: &tree,
+                        };
+                        prepare(store, &place, command, cwd, cancelled).await?;
+                    }
+                    let made = tree.made;
                     folder.cwd = made.folder;
                     folder.repo_ref = Some(made.base);
                     folder.branch = Some(made.branch);

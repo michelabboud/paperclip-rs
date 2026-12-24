@@ -567,6 +567,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0122_worktree_folders",
         include_str!("../migrations/0122_worktree_folders.sql"),
     ),
+    (
+        "0123_workspace_commands",
+        include_str!("../migrations/0123_workspace_commands.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

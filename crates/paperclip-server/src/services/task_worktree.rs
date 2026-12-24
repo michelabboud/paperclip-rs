@@ -9,10 +9,11 @@ use paperclip_adapters::git_worktree::{
 };
 use paperclip_db::project_workspaces::TaskFolder;
 use paperclip_db::task_workspace::TaskWorkspace;
-use paperclip_db::task_worktrees::{MadeWorktree, NewWorktree, WorktreeOwner};
+use paperclip_db::task_worktrees::{MadeWorktree, NewWorktree, WorktreeCommands, WorktreeOwner};
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, Issue};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::services::run_folder::RunFolderError;
 use crate::services::workspace_policy::{COMMANDS, filled};
@@ -20,6 +21,11 @@ use crate::services::workspace_policy::{COMMANDS, filled};
 const USUAL_BRANCH: &str = "{{issue.identifier}}-{{slug}}";
 const SHARED: &str = "shared_workspace";
 const ISOLATED: &str = "isolated_workspace";
+/// Runs before the services of a workspace, which are not here yet.
+const BEFORE_SERVICES: &str = "runtimeProvisionCommand";
+const NOT_AGREED: &str = "Somebody who may not name commands said which branch this task works on, \
+     and its project has commands that would run there. Somebody who may configure agents has to \
+     save the workspace settings of the task once more.";
 
 /// What is set up about a worktree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,6 +33,23 @@ pub struct WantedWorktree {
     base: Option<String>,
     template: Option<String>,
     parent: Option<PathBuf>,
+    commands: WorktreeCommands,
+}
+
+/// The worktree of a task, there for its run.
+#[derive(Debug)]
+pub struct TaskTree {
+    pub id: Uuid,
+    pub made: Worktree,
+    /// Nothing prepared it yet.
+    pub first: bool,
+}
+
+impl WantedWorktree {
+    /// The command that prepares it for each run.
+    pub fn provision(&self) -> Option<&str> {
+        self.commands.provision.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +140,10 @@ pub fn folder_kind(
             if of_agent.get("worktreeParentDir").and_then(filled).is_some() {
                 return Err(later("A folder for worktrees in the settings of an agent"));
             }
+            let named = |name: &&str| of_agent.get(*name).and_then(filled).is_some();
+            if let Some(name) = COMMANDS.iter().find(named) {
+                return Err(later(format!("The {name} in the settings of an agent")));
+            }
             of_agent
         }
     };
@@ -126,11 +153,16 @@ pub fn folder_kind(
         Some(other) => return Err(later(format!("The workspace strategy \"{other}\""))),
     }
     let strategy = Value::Object(strategy);
-    if let Some(name) = COMMANDS
-        .iter()
-        .find(|name| filled(&strategy[**name]).is_some())
-    {
-        return Err(later(format!("The {name} of a workspace")));
+    let text = |key: &str| filled(&strategy[key]).map(str::to_owned);
+    if text(BEFORE_SERVICES).is_some() {
+        return Err(later(format!("The {BEFORE_SERVICES} of a workspace")));
+    }
+    let commands = WorktreeCommands {
+        provision: text("provisionCommand"),
+        teardown: text("teardownCommand"),
+    };
+    if commands != WorktreeCommands::default() && task.refs_unconfirmed {
+        return Err(NOT_AGREED.to_owned());
     }
     if !has_folder {
         return Err(
@@ -139,11 +171,11 @@ pub fn folder_kind(
                 .to_owned(),
         );
     }
-    let text = |key: &str| filled(&strategy[key]).map(str::to_owned);
     Ok(FolderKind::Worktree(WantedWorktree {
         base: text("baseRef"),
         template: text("branchTemplate"),
         parent: text("worktreeParentDir").map(PathBuf::from),
+        commands,
     }))
 }
 
@@ -231,7 +263,7 @@ pub async fn worktree_of(
     of_project: &TaskFolder,
     cwd: &Path,
     wanted: &WantedWorktree,
-) -> Result<Worktree, RunFolderError> {
+) -> Result<TaskTree, RunFolderError> {
     let Some(project_id) = issue.project_id else {
         return Err(RunFolderError::NoFolder);
     };
@@ -319,6 +351,10 @@ pub async fn worktree_of(
         branch_created: made.branch_created,
     };
     store.open_worktree(id, &details).await?;
+    let first = made.created || !claimed.prepared;
+    store
+        .note_worktree_commands(id, &wanted.commands, !first)
+        .await?;
     if had.is_some() && made.created {
         let lost = if made.branch_created {
             "The worktree of this task was gone, and so was its branch. Both were made anew from \
@@ -332,7 +368,7 @@ pub async fn worktree_of(
     for warning in &mut made.warnings {
         *warning = folders.hide(warning);
     }
-    Ok(made)
+    Ok(TaskTree { id, made, first })
 }
 
 #[cfg(test)]
@@ -398,9 +434,32 @@ mod tests {
         let expected = WantedWorktree {
             base: Some("c".to_owned()),
             template: Some("b".to_owned()),
-            parent: None,
+            ..WantedWorktree::default()
         };
         assert_eq!(kind(project, task), Ok(FolderKind::Worktree(expected)));
+    }
+
+    #[test]
+    fn a_command_runs_only_where_somebody_agreed() {
+        let on = json!({ "enableIsolatedWorkspaces": true });
+        let policy = json!({ "enabled": true, "defaultMode": "isolated_workspace",
+            "workspaceStrategy": { "provisionCommand": " make " } });
+        let mut task = TaskWorkspace::default();
+        let found = folder_kind(&on, Some(&policy), &task, &Value::Null, true);
+        let Ok(FolderKind::Worktree(wanted)) = found else {
+            panic!("{found:?}");
+        };
+        assert_eq!(wanted.provision(), Some("make"));
+        task.refs_unconfirmed = true;
+        let said = folder_kind(&on, Some(&policy), &task, &Value::Null, true).unwrap_err();
+        assert!(said.contains("save the workspace settings"), "{said}");
+        // Without a command it does not matter.
+        let policy = json!({ "enabled": true, "defaultMode": "isolated_workspace" });
+        assert!(folder_kind(&on, Some(&policy), &task, &Value::Null, true).is_ok());
+        // Not from the settings of an agent, which others may change.
+        let agent = json!({ "workspaceStrategy": { "teardownCommand": "x" } });
+        let said = folder_kind(&on, Some(&policy), &task, &agent, true).unwrap_err();
+        assert!(said.contains("teardownCommand"), "{said}");
     }
 
     #[test]
@@ -413,8 +472,8 @@ mod tests {
         };
         for (policy, why) in [
             (
-                isolated(json!({ "workspaceStrategy": { "provisionCommand": "x" } })),
-                "provisionCommand",
+                isolated(json!({ "workspaceStrategy": { "runtimeProvisionCommand": "x" } })),
+                "runtimeProvisionCommand",
             ),
             (
                 isolated(json!({ "workspaceStrategy": { "type": "cloud_sandbox" } })),

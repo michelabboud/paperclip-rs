@@ -2,7 +2,7 @@
 //! `services/execution-workspace-policy.ts`, `validators/project.ts` and
 //! `routes/workspace-command-authz.ts`).
 
-use paperclip_db::task_workspace::{TaskWorkspace, TaskWorkspaceChange, inherited};
+use paperclip_db::task_workspace::{TaskWorkspace, TaskWorkspaceChange, inherited, named_refs};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -359,6 +359,7 @@ pub async fn new_task_workspace(
     if elsewhere {
         taken = TaskWorkspace::default();
     }
+    let said = own.settings.clone().flatten();
     let settings = match own.settings {
         None => taken.settings,
         // Nothing, and not what the parent has.
@@ -373,7 +374,11 @@ pub async fn new_task_workspace(
             settings
         }
     };
+    // What the parent has, whoever says the rest did not agree to.
+    let from_parent = named_refs(settings.as_ref()) != named_refs(said.as_ref());
+    let unconfirmed = own.refs_unconfirmed == Some(true) || (taken.refs_unconfirmed && from_parent);
     Ok(TaskWorkspaceChange {
+        refs_unconfirmed: unconfirmed.then_some(true),
         project_workspace_id: Some(
             own.project_workspace_id
                 .unwrap_or(taken.project_workspace_id),
@@ -435,6 +440,13 @@ pub async fn task_workspace_change(
         }
         let new = settings.clone().unwrap_or_default();
         check_rights(state, actor, company_id, &new, &before).await?;
+        let may = assert_company_permission(state, actor, company_id, "agents:configure");
+        if !matches!(actor, Actor::Agent { .. }) && may.await.is_ok() {
+            change.refs_unconfirmed = Some(false);
+        } else if named_refs(settings.as_ref()) != named_refs(saved.settings.as_ref()) {
+            // Also when it is taken back: the work began there.
+            change.refs_unconfirmed = Some(true);
+        }
         change.settings = Some(settings);
     }
     let settings = change.settings.clone().unwrap_or(saved.settings.clone());
@@ -449,10 +461,8 @@ pub async fn task_workspace_change(
             Some(id) => state.store.get_project_execution_policy(id).await?,
             None => None,
         };
-        let named = |settings: &Option<Value>| {
-            let settings = settings.clone().unwrap_or_default();
-            ["baseRef", "branchTemplate"].map(|key| settings["workspaceStrategy"][key].clone())
-        };
+        let named =
+            |settings: &Option<Value>| named_refs(settings.as_ref()).map(|named| named.cloned());
         of_project.is_some_and(|policy| has_commands(&policy))
             && (moved || named(&settings) != named(&saved.settings))
     };
@@ -588,11 +598,15 @@ mod tests {
             project_workspace_id: Some(id),
             preference: Some("operator_branch".to_owned()),
             settings: Some(settings),
+            refs_unconfirmed: true,
         };
         let parent = of(json!({ "mode": "operator_branch",
             "workspaceStrategy": { "type": "git_worktree", "baseRef": "main" } }));
         let taken = inherited(&parent);
         assert_eq!(taken.project_workspace_id, Some(id));
+        // The branch goes along, and so does that nobody agreed to it.
+        assert!(taken.refs_unconfirmed);
+        assert!(!inherited(&of(json!({ "mode": "isolated_workspace" }))).refs_unconfirmed);
         assert_eq!(taken.preference, None);
         assert_eq!(
             taken.settings,

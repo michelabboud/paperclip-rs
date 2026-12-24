@@ -40,7 +40,8 @@ program that keeps running in a workspace, such as a development server.
 | E2c | Git worktrees: a runner without hooks or keys, making one, finding it again | - |
 | E2d | A run gets its worktree: made or used again, saved, bound to the task; the run fails when that fails | E2b, E2c |
 | E3 | Changing and closing: what stands in the way, the lock, removing the worktree | E2d |
-| E4 | Commands that prepare and tear down a workspace; services in it, with the control lease of agents | S3b, E3 |
+| E4a | Commands that prepare and tear down a workspace, and reading what they did | E3 |
+| E4b | Services in a workspace, with the control lease of agents, and `runtimeProvisionCommand` | S3b, E4a |
 | E5 | Missing worktrees restored, reopening, branches put right | E3 |
 | E6 | Closing by itself after the work is done; services of a run and stopping idle ones | E4, E5 |
 | W2-41 | Choosing the workspace of a task, further repositories | E5 |
@@ -186,6 +187,33 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   and another branch or tag holds its commits.
 - C7 Cleaning up by itself (`cleanupEligibleAt`), commands and settings of a
   workspace are refused here until E4 and E6.
+
+## Decisions for commands (E4a)
+
+- K1 `provisionCommand` runs in the worktree before each run, as in TS, with
+  `PAPERCLIP_WORKSPACE_CREATED=true` until it went well once. In TS that is
+  so for the first time only, also when it failed.
+- K2 Where it fails, the run fails and says so. What it wrote is with the
+  operations of the workspace, not in the run. It ends after an hour, and
+  with the run.
+- K3 `./script` is taken from the folder of the project, not from the
+  worktree, as in TS. A `scripts/provision-worktree.sh` that nobody set up
+  does not run; TS runs it.
+- K4 A command gets the variables of TS and none of the server's own
+  environment but what a program needs.
+- K5 Closing saves the work first, then runs the cleanup command of the
+  project's workspace and the `teardownCommand`, then saves again what they
+  left. One that fails is told and does not keep it open, as in TS. In TS the
+  work is not saved before. They do not run where the folder is gone, nor for
+  a shared one.
+- K6 The `teardownCommand` a run last got counts, then that of the project.
+- K7 A cleanup command runs once somebody here with the right to name
+  commands has said it, not when a package brought it along or it was there
+  before.
+- K8 A task whose branch was named by somebody without that right gets no
+  worktree with commands until somebody with it saves the settings of the
+  task. Taking the name back does not change that, as work began there.
+- K9 Commands in the settings of an agent are refused at the run.
 
 ## Decisions for the worktree of a run (E2d)
 

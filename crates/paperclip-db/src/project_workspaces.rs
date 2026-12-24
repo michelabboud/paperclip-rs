@@ -108,6 +108,8 @@ struct Saved {
     visibility: String,
     setup_command: Option<String>,
     cleanup_command: Option<String>,
+    /// Somebody here said it, and it did not come with a package.
+    cleanup_confirmed: bool,
     remote_provider: Option<String>,
     remote_workspace_ref: Option<String>,
     shared_workspace_key: Option<String>,
@@ -115,8 +117,8 @@ struct Saved {
 }
 
 const COLUMNS: &str = "id, company_id, project_id, name, source_type, cwd, repo_url, repo_ref, \
-     default_ref, visibility, setup_command, cleanup_command, remote_provider, \
-     remote_workspace_ref, shared_workspace_key, metadata, is_primary, created_at, updated_at";
+     default_ref, visibility, setup_command, cleanup_command, cleanup_command_confirmed, \
+     remote_provider, remote_workspace_ref, shared_workspace_key, metadata, is_primary, created_at, updated_at";
 
 fn filled(value: Option<String>) -> Option<String> {
     let value = value.map(|value| value.trim().to_owned());
@@ -138,6 +140,7 @@ fn saved_from(row: &sqlx::any::AnyRow) -> StoreResult<Saved> {
         visibility: text(row, "visibility")?,
         setup_command: opt_text(row, "setup_command")?,
         cleanup_command: opt_text(row, "cleanup_command")?,
+        cleanup_confirmed: row.try_get::<i64, _>("cleanup_command_confirmed")? != 0,
         remote_provider: opt_text(row, "remote_provider")?,
         remote_workspace_ref: opt_text(row, "remote_workspace_ref")?,
         shared_workspace_key: opt_text(row, "shared_workspace_key")?,
@@ -187,6 +190,7 @@ fn shown(row: &sqlx::any::AnyRow, services: Vec<Value>) -> StoreResult<Value> {
         "defaultRef": saved.default_ref.or(saved.repo_ref),
         "visibility": saved.visibility,
         "setupCommand": saved.setup_command,
+        "cleanupCommandConfirmed": saved.cleanup_command.is_some() && saved.cleanup_confirmed,
         "cleanupCommand": saved.cleanup_command,
         "remoteProvider": saved.remote_provider,
         "remoteWorkspaceRef": saved.remote_workspace_ref,
@@ -248,6 +252,7 @@ impl Saved {
         set(&mut self.default_ref, &change.default_ref);
         set(&mut self.setup_command, &change.setup_command);
         set(&mut self.cleanup_command, &change.cleanup_command);
+        self.cleanup_confirmed |= change.cleanup_command.is_some();
         set(&mut self.remote_provider, &change.remote_provider);
         set(&mut self.remote_workspace_ref, &change.remote_workspace_ref);
         set(&mut self.shared_workspace_key, &change.shared_workspace_key);
@@ -508,9 +513,9 @@ impl Store {
         let made = sqlx::query(
             "INSERT INTO project_workspaces (id, company_id, project_id, name, source_type, cwd, \
              repo_url, repo_ref, default_ref, visibility, setup_command, cleanup_command, \
-             remote_provider, remote_workspace_ref, shared_workspace_key, metadata, is_primary, \
-             created_at, updated_at) \
-             SELECT ?, company_id, id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ? \
+             cleanup_command_confirmed, remote_provider, remote_workspace_ref, \
+             shared_workspace_key, metadata, is_primary, created_at, updated_at) \
+             SELECT ?, company_id, id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ? \
              FROM projects WHERE id = ? AND company_id = ?",
         )
         .bind(id.to_string())
@@ -523,6 +528,7 @@ impl Store {
         .bind(saved.visibility.clone())
         .bind(saved.setup_command.clone())
         .bind(saved.cleanup_command.clone())
+        .bind(i64::from(saved.cleanup_confirmed))
         .bind(saved.remote_provider.clone())
         .bind(saved.remote_workspace_ref.clone())
         .bind(saved.shared_workspace_key.clone())
@@ -562,7 +568,7 @@ impl Store {
         sqlx::query(
             "UPDATE project_workspaces SET name = ?, source_type = ?, cwd = ?, repo_url = ?, \
              repo_ref = ?, default_ref = ?, visibility = ?, setup_command = ?, \
-             cleanup_command = ?, remote_provider = ?, remote_workspace_ref = ?, \
+             cleanup_command = ?, cleanup_command_confirmed = ?, remote_provider = ?, remote_workspace_ref = ?, \
              shared_workspace_key = ?, metadata = ?, updated_at = ? WHERE id = ?",
         )
         .bind(saved.name.clone())
@@ -574,6 +580,7 @@ impl Store {
         .bind(saved.visibility.clone())
         .bind(saved.setup_command.clone())
         .bind(saved.cleanup_command.clone())
+        .bind(i64::from(saved.cleanup_confirmed))
         .bind(saved.remote_provider.clone())
         .bind(saved.remote_workspace_ref.clone())
         .bind(saved.shared_workspace_key.clone())
@@ -653,7 +660,7 @@ impl Store {
         if one_on(&mut tx, place, id).await?.is_none() {
             return Ok(None);
         }
-        if super::workspace_operations::runs_on(&mut tx, id).await? {
+        if super::workspace_operations::runs_on(&mut tx, Of::Project, id).await? {
             return Err(StoreError::Conflict(
                 "A job is still running in this workspace.".to_owned(),
             ));
