@@ -4671,7 +4671,7 @@ async fn log_catalog_activity(
             "company_skill",
             skill_field(skill, "id").unwrap_or_default(),
             None,
-            None,
+            actor.run_id(),
             &json!({
                 "action": action,
                 "catalogId": catalog_skill.get("id").cloned().unwrap_or(Value::Null),
@@ -5816,7 +5816,7 @@ async fn scan_projects_route(
             "company",
             &company_id.to_string(),
             None,
-            None,
+            actor.run_id(),
             &json!({
                 "mode": mode,
                 "scannedProjects": result["scannedProjects"],
@@ -6045,7 +6045,7 @@ async fn audit_skill_route(
             "company_skill",
             &skill_raw,
             None,
-            None,
+            actor.run_id(),
             &json!({
                 "verdict": audit.get("verdict").cloned().unwrap_or(Value::Null),
                 "codes": audit.get("codes").cloned().unwrap_or(json!([])),
@@ -6359,7 +6359,7 @@ async fn reset_skill_route(
             "company_skill",
             &skill_raw,
             None,
-            None,
+            actor.run_id(),
             &json!({
                 "slug": skill_field(&skill, "slug").unwrap_or_default(),
                 "previousOriginHash": metadata.get("originHash").cloned().unwrap_or(Value::Null),

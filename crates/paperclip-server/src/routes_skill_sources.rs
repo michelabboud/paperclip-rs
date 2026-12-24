@@ -3072,7 +3072,7 @@ async fn delete_skill_source_disconnect(
             "company_skill_source",
             &row.id.to_string(),
             None,
-            None,
+            actor.run_id(),
             &json!({
                 "skills": mode,
                 "skillIds": skill_ids,

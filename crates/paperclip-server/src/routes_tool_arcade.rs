@@ -1260,7 +1260,7 @@ async fn put_discovery(
             "tool_connection",
             &ctx.row.id.to_string(),
             None,
-            None,
+            actor.run_id(),
             &json!({ "provider": "arcade" }),
         )
         .await;

@@ -1752,6 +1752,173 @@ async fn a_routine_is_changed_by_those_who_may() {
     assert_eq!(filed[3].0, "routine.updated");
 }
 
+/// A routine that waits for something to happen: what people and other work
+/// do counts, what its own agent does on its task does not.
+#[tokio::test]
+async fn what_people_do_is_news_to_a_waiting_routine() {
+    let w = World::new().await;
+    let company = format!("/api/companies/{}", w.company);
+    let waiting = json!({
+        "title": "Look",
+        "assigneeAgentId": w.agent,
+        "activityGatePolicy": "require_external_activity",
+    });
+    let (status, made) = w
+        .send("POST", &format!("{company}/routines"), ADMIN, Some(waiting))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let routine: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    let (status, run) = w
+        .send("POST", &format!("/api/routines/{routine}/run"), ADMIN, None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    let own: Uuid = run["issueId"].as_str().unwrap().parse().unwrap();
+    // Whether something was new, which is then old.
+    let news = async || -> Vec<(String, Option<String>)> {
+        let until = paperclip_domain::now() + time::Duration::seconds(1);
+        let quiet = w.store.routine_quiet_since(w.company, routine, until);
+        let quiet = quiet.await.unwrap().is_some();
+        let filed: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT action, run_id FROM activity_log WHERE created_at > ? ORDER BY created_at, id",
+        )
+        .bind(STAMP)
+        .fetch_all(w.store.pool())
+        .await
+        .unwrap();
+        w.exec("UPDATE activity_log SET created_at = ?", &[STAMP])
+            .await;
+        assert!(quiet || !filed.is_empty());
+        if quiet { Vec::new() } else { filed }
+    };
+    news().await;
+    assert!(news().await.is_empty());
+
+    let named = |body: &Value| body["id"].as_str().unwrap_or_default().to_owned();
+    let happened = async |method: &str, path: &str, body: Option<Value>, action: &str| {
+        let (status, answer) = w.send(method, path, ADMIN, body).await;
+        assert!(status.is_success(), "{method} {path} {status} {answer}");
+        let filed = news().await;
+        let found = filed.iter().any(|(filed, _)| filed == action);
+        assert!(found, "{method} {path} {action} {filed:?}");
+        named(&answer)
+    };
+    for (kind, name) in [("goal", "title"), ("project", "name")] {
+        let (all, first) = (format!("{company}/{kind}s"), Some(json!({ name: "First" })));
+        let id = happened("POST", &all, first, &format!("{kind}.created")).await;
+        let (one, next) = (format!("/api/{kind}s/{id}"), Some(json!({ name: "Next" })));
+        happened("PATCH", &one, next, &format!("{kind}.updated")).await;
+        happened("DELETE", &one, None, &format!("{kind}.deleted")).await;
+    }
+    let title = || Some(json!({ "title": "Fix it" }));
+    let tasks = format!("{company}/issues");
+    let task = happened("POST", &tasks, title(), "issue.created").await;
+    let one = format!("/api/issues/{task}");
+    let below = format!("{one}/children");
+    happened("POST", &below, title(), "issue.child_created").await;
+    let next = Some(json!({ "status": "in_review", "description": "Words" }));
+    happened("PATCH", &one, next, "issue.updated").await;
+    let next = Some(json!({ "title": "Fixed" }));
+    happened("PUT", &format!("{one}/title"), next, "issue.updated").await;
+    let words = Some(json!({ "body": "Secret words" }));
+    let comments = format!("{one}/comments");
+    let comment = happened("POST", &comments, words, "issue.comment_added").await;
+    let comment = format!("{comments}/{comment}");
+    happened("DELETE", &comment, None, "issue.comment_deleted").await;
+
+    // What changed is told, and the words are not.
+    let told: Vec<(String, String)> =
+        sqlx::query_as("SELECT action, details FROM activity_log WHERE entity_id = ? ORDER BY id")
+            .bind(&task)
+            .fetch_all(w.store.pool())
+            .await
+            .unwrap();
+    assert!(told.iter().all(|(_, details)| {
+        !details.contains("Fix") && !details.contains("ords\"") && !details.contains("Secret")
+    }));
+    let change = told.iter().find(|(action, _)| action == "issue.updated");
+    let change: Value = serde_json::from_str(&change.unwrap().1).unwrap();
+    assert_eq!(change["changes"]["status"]["to"], "in_review", "{change}");
+    assert_eq!(
+        change["_previous"]["status"],
+        change["changes"]["status"]["from"]
+    );
+    assert_eq!(change["changedTexts"], json!(["description"]));
+
+    // The agent on the routine's own task, and on another.
+    let other = w.task("Other", None).await;
+    w.exec(
+        "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+        &[&w.agent.to_string(), &other.to_string()],
+    )
+    .await;
+    for (task, counts) in [(own, false), (other, true)] {
+        let run = w.run_on(task).await;
+        let (router, token) = w.run_token(run).await;
+        let below = json!({ "title": "Below" });
+        let document = json!({ "body": "Text", "format": "markdown" });
+        for (method, tail, body) in [
+            ("POST", "comments", json!({ "body": "Done" })),
+            ("POST", "children", below),
+            ("PUT", "documents/plan", document),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/issues/{task}/{tail}"))
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let answer = router.clone().oneshot(request).await.unwrap();
+            assert!(answer.status().is_success(), "{tail} {}", answer.status());
+            let run = run.to_string();
+            let filed: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM activity_log WHERE run_id = ? AND created_at > ?",
+            )
+            .bind(&run)
+            .bind(STAMP)
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap();
+            assert!(filed > 0, "{tail}");
+            assert_eq!(!news().await.is_empty(), counts, "{tail}");
+        }
+    }
+}
+
+/// Saved before zones were looked at: it comes back, but turned off.
+#[tokio::test]
+async fn a_schedule_in_an_unknown_zone_is_restored_turned_off() {
+    let w = World::new().await;
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let new = json!({ "title": "Weekly", "assigneeAgentId": w.agent });
+    let (_, made) = w.send("POST", &routines, ADMIN, Some(new)).await;
+    let one = format!("/api/routines/{}", made["id"].as_str().unwrap());
+    let daily = json!({ "kind": "schedule", "cronExpression": "0 9 * * *", "timezone": "UTC" });
+    let (status, body) = w
+        .send("POST", &format!("{one}/triggers"), ADMIN, Some(daily))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut revisions = Vec::new();
+    for (zone, title) in [("Mars/Olympus", "One"), ("UTC", "Two")] {
+        w.exec("UPDATE routine_triggers SET timezone = ?", &[zone])
+            .await;
+        let title = json!({ "title": title });
+        let (status, body) = w.send("PATCH", &one, ADMIN, Some(title)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        revisions.push(body["latestRevisionId"].as_str().unwrap().to_owned());
+    }
+    for (revision, on) in revisions.iter().zip([false, true]) {
+        let path = format!("{one}/revisions/{revision}/restore");
+        let (status, body) = w.send("POST", &path, ADMIN, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, now) = w.send("GET", &one, ADMIN, None).await;
+        let trigger = &now["triggers"][0];
+        assert_eq!(trigger["enabled"], on, "{now}");
+        assert_eq!(trigger["nextRunAt"].is_string(), on, "{now}");
+    }
+}
+
 /// A routine says what to do in words with gaps, which a run fills in.
 #[tokio::test]
 async fn a_run_fills_in_the_variables_of_its_routine() {

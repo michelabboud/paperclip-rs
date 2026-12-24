@@ -28,6 +28,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
+use crate::routes_privacy::note_change;
 use crate::services::authorization::{
     issue_readable, read_scope, redact_issue_references, require_readable_approval,
     require_readable_project, require_readable_run,
@@ -1759,6 +1760,20 @@ async fn list_goals(
     ok(to_json(&goals)?)
 }
 
+/// The names of the fields a request sets, for the feed.
+fn changed_keys(body: &Value) -> Value {
+    const LONGEST: usize = 64;
+    let mut keys: Vec<&str> = body
+        .as_object()
+        .into_iter()
+        .flat_map(|fields| fields.keys().map(String::as_str))
+        .filter(|key| key.len() <= LONGEST)
+        .take(LONGEST)
+        .collect();
+    keys.sort_unstable();
+    json!({ "changedKeys": keys })
+}
+
 async fn create_goal(
     State(state): State<AppState>,
     actor: Actor,
@@ -1793,6 +1808,9 @@ async fn create_goal(
         }
         None => goal,
     };
+    let details = json!({ "parentId": goal.parent_id });
+    let entity = ("goal", goal.id);
+    note_change(&state, &actor, cid, "goal.created", entity, &details).await;
     created(to_json(&goal)?)
 }
 
@@ -1831,6 +1849,17 @@ async fn patch_goal(
             level,
         )
         .await?;
+    let details = changed_keys(&body);
+    let entity = ("goal", id);
+    note_change(
+        &state,
+        &actor,
+        goal.company_id,
+        "goal.updated",
+        entity,
+        &details,
+    )
+    .await;
     ok(to_json(&updated)?)
 }
 
@@ -1843,6 +1872,16 @@ async fn delete_goal(
     let goal = state.store.get_goal(id).await?;
     actor.require_company(goal.company_id)?;
     let cancelled = state.store.delete_goal(id).await?;
+    let entity = ("goal", id);
+    note_change(
+        &state,
+        &actor,
+        goal.company_id,
+        "goal.deleted",
+        entity,
+        &json!({}),
+    )
+    .await;
     ok(to_json(&cancelled)?)
 }
 
@@ -1910,6 +1949,9 @@ async fn create_project(
         }
         None => project,
     };
+    let details = json!({ "goalId": project.goal_id });
+    let entity = ("project", project.id);
+    note_change(&state, &actor, cid, "project.created", entity, &details).await;
     created(to_json(&project)?)
 }
 
@@ -1991,6 +2033,18 @@ async fn patch_project(
             .set_project_execution_policy(project.company_id, id, policy)
             .await?;
     }
+    let details = changed_keys(&body);
+    let entity = ("project", id);
+    let company_id = project.company_id;
+    note_change(
+        &state,
+        &actor,
+        company_id,
+        "project.updated",
+        entity,
+        &details,
+    )
+    .await;
     let mut value = to_json(&updated)?;
     if policy_value.is_some()
         && let Some(map) = value.as_object_mut()
@@ -2012,8 +2066,19 @@ async fn delete_project(
 ) -> JsonResult {
     let id = path_uuid(&id)?;
     let project = state.store.get_project(id).await?;
-    require_readable_project(&state.store, &actor, project).await?;
+    let project = require_readable_project(&state.store, &actor, project).await?;
     let archived = state.store.delete_project(id).await?;
+    let entity = ("project", id);
+    let company_id = project.company_id;
+    note_change(
+        &state,
+        &actor,
+        company_id,
+        "project.deleted",
+        entity,
+        &json!({}),
+    )
+    .await;
     ok(to_json(&archived)?)
 }
 

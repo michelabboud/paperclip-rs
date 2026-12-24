@@ -173,6 +173,22 @@ pub(crate) async fn log_change(
     Ok(())
 }
 
+/// File an ordinary change that is already saved. A failure to file it is
+/// logged and does not undo the answer. Titles and text stay out of the
+/// feed; whoever may read the entry can open what it is about.
+pub(crate) async fn note_change(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    action: &str,
+    entity: (&str, Uuid),
+    details: &Value,
+) {
+    if let Err(err) = log_change(state, actor, company_id, action, entity, details).await {
+        tracing::error!(?err, action, id = %entity.1, "change not filed in the activity feed");
+    }
+}
+
 pub(crate) async fn change_project_privacy(
     state: &AppState,
     actor: &Actor,

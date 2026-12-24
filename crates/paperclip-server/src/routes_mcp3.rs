@@ -116,7 +116,7 @@ async fn log_activity_best_effort(
             entity_type,
             &entity_id.to_string(),
             agent_id,
-            None,
+            actor.run_id(),
             &details,
         )
         .await

@@ -127,6 +127,15 @@ impl Actor {
         matches!(self, Self::Board { .. })
     }
 
+    /// The run an agent calls from, when its token names one. What is filed
+    /// in the feed carries it, so that readers can tell whose work it was.
+    pub fn run_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Agent { run_id, .. } => *run_id,
+            _ => None,
+        }
+    }
+
     pub fn company_id(&self) -> Option<Uuid> {
         match self {
             Self::Agent { company_id, .. } => Some(*company_id),

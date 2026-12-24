@@ -1330,7 +1330,14 @@ async fn patch_trigger(
     let action = match change.archived {
         Some(true) => "routine.trigger_removed",
         Some(false) => "routine.trigger_restored",
-        None => "routine.trigger_updated",
+        None => match change
+            .setup_pending
+            .filter(|testing| trigger.shown["setupPending"] != *testing)
+        {
+            Some(true) => "routine.trigger_test_started",
+            Some(false) => "routine.trigger_setup_finished",
+            None => "routine.trigger_updated",
+        },
     };
     log_trigger(&state, &actor, &trigger, action).await?;
     log_revision(&state, &actor, &routine, Some(&revision)).await?;
@@ -1403,7 +1410,11 @@ async fn log_trigger(
 ) -> Result<(), ApiError> {
     let of_routine = matches!(
         action,
-        "routine.trigger_updated" | "routine.trigger_removed" | "routine.trigger_restored"
+        "routine.trigger_updated"
+            | "routine.trigger_removed"
+            | "routine.trigger_restored"
+            | "routine.trigger_test_started"
+            | "routine.trigger_setup_finished"
     );
     let (entity, details) = if of_routine {
         (
@@ -2285,6 +2296,28 @@ mod tests {
     use tower::ServiceExt as _;
 
     const WEBHOOK_SECRET: &str = "whsec-test-value";
+
+    #[test]
+    fn a_long_payload_is_written_only_as_far_as_it_is_shown() {
+        use std::io::Write as _;
+        let mut start = Start(Vec::new());
+        let piece = vec![b'x'; MAX_NOTED_PAYLOAD - 1];
+        assert_eq!(start.write(&piece).unwrap(), piece.len());
+        assert!(start.write(b"yz").is_err());
+        assert!(start.write(b"z").is_err());
+        assert_eq!(start.0.len(), MAX_NOTED_PAYLOAD);
+        assert_eq!(start.0.last(), Some(&b'y'));
+
+        let short = payload_note(&json!({ "a": 1 }));
+        assert!(!short.contains("truncated"), "{short}");
+        // Cut within a letter of several bytes, which is left out.
+        for shift in 0..4 {
+            let text = "x".repeat(shift) + &"\u{1F600}".repeat(MAX_NOTED_PAYLOAD);
+            let note = payload_note(&json!(text));
+            assert!(note.contains("Payload truncated"));
+            assert!(note.len() < MAX_NOTED_PAYLOAD + 400, "{}", note.len());
+        }
+    }
 
     fn peer() -> SocketAddr {
         SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 49152)

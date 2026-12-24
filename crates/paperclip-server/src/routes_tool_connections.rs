@@ -793,7 +793,7 @@ async fn log_connection_activity(
             "tool_connection",
             &row.id.to_string(),
             None,
-            None,
+            actor.run_id(),
             &details,
         )
         .await;

@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::routes_privacy::note_change;
 use crate::services::authorization::{
     blank_hidden_references, blank_hidden_runs, issue_readable, read_scope,
     redact_issue_references, require_read_scope, require_readable_issue, require_readable_run,
@@ -652,9 +653,58 @@ async fn create_issue_inner(
         )
         .await
         .map_err(ApiError::from)?;
+    let action = match parent_override {
+        Some(_) => "issue.child_created",
+        None => "issue.created",
+    };
+    let details = json!({
+        "identifier": issue.identifier,
+        "status": issue.status,
+        "projectId": issue.project_id,
+        "parentId": issue.parent_id,
+        "assigneeAgentId": issue.assignee_agent_id,
+        "assigneeUserId": issue.assignee_user_id,
+        "createdByRequest": true,
+    });
+    let entity = ("issue", issue.id);
+    note_change(state, actor, company_id, action, entity, &details).await;
     // RS1: sync title + description references for the new issue.
     sync_issue_title_description(state, &issue).await?;
     Ok(issue)
+}
+
+/// What of a task is different, for the feed: from what to what, and only
+/// the names of the texts.
+fn issue_change(before: &Issue, after: &Issue) -> Value {
+    let values = |issue: &Issue| {
+        json!({
+            "status": issue.status,
+            "priority": issue.priority,
+            "assigneeAgentId": issue.assignee_agent_id,
+            "assigneeUserId": issue.assignee_user_id,
+        })
+    };
+    let (old, new) = (values(before), values(after));
+    let mut details = json!({ "identifier": after.identifier });
+    let (mut changes, mut previous) = (json!({}), json!({}));
+    for key in ["status", "priority", "assigneeAgentId", "assigneeUserId"] {
+        if old[key] != new[key] {
+            changes[key] = json!({ "from": old[key], "to": new[key] });
+            previous[key] = old[key].clone();
+            details[key] = new[key].clone();
+        }
+    }
+    let mut texts = Vec::new();
+    if before.title != after.title {
+        texts.push("title");
+    }
+    if before.description != after.description {
+        texts.push("description");
+    }
+    details["changes"] = changes;
+    details["_previous"] = previous;
+    details["changedTexts"] = json!(texts);
+    details
 }
 
 async fn create_issue(
@@ -849,6 +899,18 @@ async fn patch_issue(
         )
         .await?;
     }
+    let details = issue_change(&issue, &updated);
+    let entity = ("issue", id);
+    let company_id = issue.company_id;
+    note_change(
+        &state,
+        &actor,
+        company_id,
+        "issue.updated",
+        entity,
+        &details,
+    )
+    .await;
     // RS1: re-sync title + description references after update.
     sync_issue_title_description(&state, &updated).await?;
     if body.execution_policy.is_some() {
@@ -899,6 +961,18 @@ async fn put_issue_title(
         )
         .await
         .map_err(ApiError::from)?;
+    let details = issue_change(&issue, &updated);
+    let entity = ("issue", id);
+    let company_id = issue.company_id;
+    note_change(
+        &state,
+        &actor,
+        company_id,
+        "issue.updated",
+        entity,
+        &details,
+    )
+    .await;
     // RS1: title changed via PUT — re-sync its references.
     sync_issue_references(
         &state,
@@ -929,6 +1003,18 @@ async fn delete_issue(
         .delete_issue(issue.id)
         .await
         .map_err(ApiError::from)?;
+    let details = json!({ "parentId": issue.parent_id, "projectId": issue.project_id });
+    let entity = ("issue", issue.id);
+    let company_id = issue.company_id;
+    note_change(
+        &state,
+        &actor,
+        company_id,
+        "issue.deleted",
+        entity,
+        &details,
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1423,6 +1509,10 @@ async fn create_comment(
         )
         .await
         .map_err(ApiError::from)?;
+    let details = json!({ "commentId": comment_id, "identifier": issue.identifier });
+    let entity = ("issue", issue.id);
+    let (company_id, action) = (issue.company_id, "issue.comment_added");
+    note_change(&state, &actor, company_id, action, entity, &details).await;
     // RS1: sync this comment's references.
     sync_issue_references(
         &state,
@@ -1545,6 +1635,10 @@ async fn delete_comment(
         .soft_delete_comment(comment_id, deleted_by_agent, deleted_by_user.as_deref())
         .await
         .map_err(ApiError::from)?;
+    let details = json!({ "commentId": comment_id, "identifier": issue.identifier });
+    let entity = ("issue", issue.id);
+    let (company_id, action) = (issue.company_id, "issue.comment_deleted");
+    note_change(&state, &actor, company_id, action, entity, &details).await;
     // RS1: comment deleted — clear its reference rows (empty text).
     sync_issue_references(
         &state,
@@ -2818,7 +2912,7 @@ async fn create_activity(
             &entity_type,
             &entity_id,
             agent_id,
-            None,
+            actor.run_id(),
             &body.details.clone().unwrap_or_else(|| json!({})),
         )
         .await

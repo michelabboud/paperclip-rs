@@ -547,7 +547,7 @@ async fn create_chat_endpoint(
             "chat_endpoint",
             &endpoint.id.to_string(),
             Some(assigned_agent_id),
-            None,
+            actor.run_id(),
             &json!({
                 "endpointId": endpoint.id.to_string(),
                 "provider": provider,

@@ -8,8 +8,10 @@
 //!   firing itself is `Store::dispatch_routine`.
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use jiff::tz::TimeZoneDatabase;
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::routine_dispatch::{
     DispatchError, DispatchedRoutine, NO_ACTIVITY, RoutineDispatch, RoutineSource,
@@ -183,7 +185,13 @@ fn parse_field(text: &str, min: u32, max: u32, is_dow: bool) -> Option<ParsedFie
     Some(ParsedField { values, restricted })
 }
 
+/// Far above any real expression; each one is read on every tick.
+const MAX_CRON_LENGTH: usize = 200;
+
 fn parse_cron(expression: &str) -> Option<ParsedCron> {
+    if expression.len() > MAX_CRON_LENGTH {
+        return None;
+    }
     let fields: Vec<&str> = expression.split_whitespace().collect();
     if fields.len() != 5 {
         return None;
@@ -217,7 +225,18 @@ fn day_matches(cron: &ParsedCron, candidate: OffsetDateTime) -> bool {
 
 /// The data of an IANA time zone: the system's own, else the copy built in.
 fn time_zone(name: &str) -> Option<jiff::tz::TimeZone> {
-    jiff::tz::TimeZone::get(name).ok()
+    static BUILT_IN: LazyLock<TimeZoneDatabase> = LazyLock::new(TimeZoneDatabase::bundled);
+    // Placeholders for a clock that was never set, not places.
+    if ["Etc/Unknown", "Factory"]
+        .iter()
+        .any(|none| name.eq_ignore_ascii_case(none))
+    {
+        return None;
+    }
+    // Some systems leave out older names that browsers still send, such as
+    // `Asia/Calcutta`.
+    let found = jiff::tz::TimeZone::get(name).or_else(|_| BUILT_IN.get(name));
+    found.ok()
 }
 
 pub fn is_time_zone(name: &str) -> bool {
@@ -558,11 +577,13 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
             .as_deref()
             .and_then(|expr| due_times(expr, timezone, due_at, current, catch_up));
         let next = plan.map(|(_, next)| next);
-        let invalid_cron = next.is_none() && routine.is_some() && is_active;
-        let initial_result = if inactive {
-            "skipped_inactive"
-        } else if invalid_cron {
+        // Also while the routine is paused: without a next time it would
+        // never come due again, and still say it is on.
+        let invalid_cron = next.is_none() && routine.is_some();
+        let initial_result = if invalid_cron {
             "invalid_cron_disabled"
+        } else if inactive {
+            "skipped_inactive"
         } else {
             "firing"
         };
@@ -595,10 +616,6 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
             continue;
         }
 
-        if inactive {
-            continue;
-        }
-
         if invalid_cron {
             tracing::error!(
                 trigger_id = %trigger_id,
@@ -616,6 +633,10 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
                     "failed to disable trigger with invalid cron"
                 );
             }
+            continue;
+        }
+
+        if inactive {
             continue;
         }
 
@@ -1095,6 +1116,43 @@ mod tests {
         );
     }
 
+    /// Saved before zones were looked at. Also while the routine is paused.
+    #[tokio::test]
+    async fn a_schedule_in_an_unknown_zone_is_turned_off() {
+        let (store, company, agent) = seeded().await;
+        for status in ["active", "paused"] {
+            let words = ("Look", "always_enqueue", json!([]));
+            let routine = agent_routine(&store, company, agent, words).await;
+            let id = routine_id(&routine);
+            let trigger = due_trigger(&store, company, &routine, Some("0 9 * * *"), None).await;
+            for (sql, value, row) in [
+                (
+                    "UPDATE routine_triggers SET timezone = ? WHERE id = ?",
+                    "Mars/Olympus",
+                    trigger,
+                ),
+                ("UPDATE routines SET status = ? WHERE id = ?", status, id),
+            ] {
+                sqlx::query(sql)
+                    .bind(value)
+                    .bind(row.to_string())
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(tick_once(&store).await.unwrap(), 0, "{status}");
+            let on: i64 = sqlx::query_scalar("SELECT enabled FROM routine_triggers WHERE id = ?")
+                .bind(trigger.to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(on, 0, "{status}");
+            let history = store.list_routine_revisions(company, id).await.unwrap();
+            assert_eq!(history[0]["snapshot"]["triggers"][0]["enabled"], false);
+            assert!(store.list_routine_runs(id).await.unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn tick_fire_error_still_advances_trigger_once() {
         let (store, company_id, _) = seeded().await;
@@ -1504,6 +1562,21 @@ mod tests {
                 Some("2026-10-04T15:15:00Z"),
             ),
             ("0 9 * * *", "Mars/Olympus", "2026-01-15T00:00:00Z", None),
+            // Older names, as browsers send them.
+            (
+                "0 9 * * *",
+                "Asia/Calcutta",
+                "2026-01-15T00:00:00Z",
+                Some("2026-01-15T03:30:00Z"),
+            ),
+            (
+                "0 9 * * *",
+                "Europe/Kiev",
+                "2026-01-15T00:00:00Z",
+                Some("2026-01-15T07:00:00Z"),
+            ),
+            ("0 9 * * *", "Etc/Unknown", "2026-01-15T00:00:00Z", None),
+            ("0 9 * * *", "factory", "2026-01-15T00:00:00Z", None),
             (
                 "0 9 * * *",
                 "../../etc/passwd",
@@ -1518,6 +1591,13 @@ mod tests {
                 "{cron} {zone} {after}"
             );
         }
+    }
+
+    #[test]
+    fn a_schedule_has_a_longest_length() {
+        let list = |times: usize| format!("{} 9 * * *", vec!["0"; times].join(","));
+        assert!(parse_cron(&list(90)).is_some());
+        assert!(parse_cron(&list(200)).is_none());
     }
 
     #[test]
@@ -1668,6 +1748,14 @@ mod tests {
                 "agent",
                 agent.to_string(),
                 json!({ "sourceIssueId": own }),
+            ),
+            // Two that wait for each other would never rest.
+            (
+                "routine-scheduler",
+                "routine.run_skipped",
+                "routine_run",
+                Uuid::now_v7().to_string(),
+                json!({ "routineId": Uuid::now_v7() }),
             ),
         ];
         assert_eq!(tick(&quiet).await, 0);

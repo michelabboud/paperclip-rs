@@ -120,7 +120,7 @@ async fn log_catalog_activity(
             "tool_connection",
             &connection_id.to_string(),
             None,
-            None,
+            actor.run_id(),
             &details,
         )
         .await;

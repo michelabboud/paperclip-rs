@@ -2012,5 +2012,17 @@ fn a_routine_under_a_paused_task_starts_once_that_goes_on() {
         f.release(root, hold.hold.id).await;
         assert_eq!(f.queue_count(first.issue_id).await, 1);
         assert_eq!(f.claim().await.unwrap().issue_id, Some(first.issue_id));
+        // For the routine, as if it had never waited.
+        let named: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_wakeup_requests w JOIN issues i \
+             ON i.id = json_extract(w.payload, '$.issueId') WHERE i.id = ? \
+             AND json_extract(w.payload, '$.routineId') = i.origin_id \
+             AND json_extract(w.payload, '$.routineRunId') = i.origin_run_id",
+        )
+        .bind(first.issue_id.to_string())
+        .fetch_one(f.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(named, 1);
     });
 }

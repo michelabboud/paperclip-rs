@@ -89,7 +89,7 @@ impl Store {
     /// Since when a routine that waits for something to happen has seen
     /// nothing. `None` when something has, or when it never ran. What the
     /// routine does itself, or its own tasks, does not count; nor does
-    /// reading.
+    /// reading, or that another routine found nothing to do.
     pub async fn routine_quiet_since(
         &self,
         company_id: Uuid,
@@ -117,7 +117,7 @@ impl Store {
                FROM activity_log a WHERE a.company_id = ? AND a.created_at > ? \
                  AND a.created_at <= ? AND a.action NOT IN ('issue.read_marked', \
                  'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived', \
-                 'issue.inbox_touched')) \
+                 'issue.inbox_touched', 'routine.run_skipped')) \
              SELECT a.id FROM seen a CROSS JOIN rt \
              WHERE NOT (a.actor_id = 'routine-scheduler' AND (\
                  COALESCE(json_extract(a.details, '$.routineId'), '') = rt.id \

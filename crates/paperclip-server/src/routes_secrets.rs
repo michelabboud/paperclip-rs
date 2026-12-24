@@ -413,7 +413,7 @@ async fn audit(
             "secret",
             &secret.id.to_string(),
             agent_id,
-            None,
+            actor.run_id(),
             &details,
         )
         .await
@@ -1820,7 +1820,7 @@ async fn entity_audit(
             entity_type,
             entity_id,
             agent_id,
-            None,
+            actor.run_id(),
             &details,
         )
         .await

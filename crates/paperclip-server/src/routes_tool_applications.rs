@@ -247,7 +247,7 @@ async fn log_application_activity(
             "tool_application",
             &row.id.to_string(),
             None,
-            None,
+            actor.run_id(),
             &details,
         )
         .await;

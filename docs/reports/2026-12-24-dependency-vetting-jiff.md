@@ -18,7 +18,9 @@ The crates.io API answered 429, so download counts were not looked at.
 Features: `default-features = false` with `std`, `tzdb-zoneinfo` and
 `tzdb-bundle-always`. The system's data is used first, so that it follows
 system updates; the copy built in serves machines without any, such as small
-containers. That copy (`jiff-tzdb` 1.0.0, no dependencies) is the one new
+containers. jiff itself uses only one of the two, so we ask the copy for
+names the system does not have (some leave out older ones, such as
+`Asia/Calcutta`). That copy (`jiff-tzdb` 1.0.0, no dependencies) is the one new
 entry in the lock file. Names are looked up in the list of zones, never
 opened as a path.
 
