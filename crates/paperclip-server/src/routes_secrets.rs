@@ -260,6 +260,7 @@ fn metadata(secret: &SecretRow) -> Value {
         "lastResolvedAt": secret.last_resolved_at.map(fmt_time),
         "lastRotatedAt": secret.last_rotated_at.map(fmt_time),
         "version": secret.version,
+        "latestVersion": secret.version,
         "createdAt": fmt_time(secret.created_at),
         "updatedAt": fmt_time(secret.updated_at),
     })
@@ -789,25 +790,50 @@ pub(crate) async fn rotate_secret_value(
     let id = path_uuid(&id)?;
     require_company_board(&actor, cid)?;
     object(&body)?;
-    reject_unknown_keys(&body, &["value"])?;
+    reject_unknown_keys(
+        &body,
+        &[
+            "value",
+            "providerConfigId",
+            "externalRef",
+            "providerVersionRef",
+        ],
+    )?;
+    for field in ["externalRef", "providerVersionRef"] {
+        if body.get(field).is_some_and(|value| !value.is_null()) {
+            return Err(ApiError::validation(format!(
+                "field {field} is not supported: only values kept here can be replaced"
+            )));
+        }
+    }
     let value = required_str(&body, "value")?;
     validate_value(value)?;
     let secret = fetch_secret_in_company(&state, cid, id).await?;
     if secret.scope != "company" {
         return Err(ApiError::not_found("secret not found"));
     }
+    // Named, even as null, it is where the secret belongs from now on.
+    let vault = match opt_str(&body, "providerConfigId")? {
+        Some(raw) => {
+            let vault =
+                assert_selectable_provider_config(&state, cid, &secret.provider, raw).await?;
+            Some(Some(vault.id.to_string()))
+        }
+        None => body.get("providerConfigId").map(|_| None),
+    };
     let ciphertext = provider(&state)?
         .encrypt(&cid.to_string(), value)
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let rotated = state
         .store
-        .rotate_secret(
+        .rotate_secret_into(
             secret.id,
             &ciphertext,
             &sha256_hex(value),
             &sha256_hex(&ciphertext),
             Some(&board_user_id(&actor)),
             None,
+            vault.as_ref().map(Option::as_deref),
         )
         .await
         .map_err(store_validation)?;
@@ -844,10 +870,62 @@ pub(crate) async fn secret_usage(
         .list_secret_bindings(cid, secret.id)
         .await
         .map_err(ApiError::from)?;
+    let bindings = with_targets(&state, &actor, cid, bindings).await?;
     json_response(
         StatusCode::OK,
         json!({ "secretId": secret.id.to_string(), "bindings": bindings }),
     )
+}
+
+/// Each binding with what it is on, as people read it (TS
+/// `listBindingReferences`). What has no name here, or belongs to a project
+/// the caller may not open, goes by its id.
+async fn with_targets(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    mut bindings: Vec<Value>,
+) -> Result<Vec<Value>, ApiError> {
+    let store = &state.store;
+    let readable =
+        crate::services::authorization::readable_projects(store, actor, company_id).await?;
+    for binding in &mut bindings {
+        let (kind, raw) = (binding["targetType"].clone(), binding["targetId"].clone());
+        let id = raw.as_str().and_then(|raw| Uuid::parse_str(raw).ok());
+        let named = match (kind.as_str(), id) {
+            (Some("agent"), Some(id)) => found(store.get_agent(id).await)?
+                .filter(|agent| agent.company_id == company_id)
+                .map(|agent| {
+                    let label = match &agent.title {
+                        Some(title) if !title.is_empty() => format!("{} ({title})", agent.name),
+                        _ => agent.name.clone(),
+                    };
+                    (label, format!("/agents/{id}"), json!(agent.status))
+                }),
+            (Some("project"), Some(id)) if readable.contains(&id) => {
+                found(store.get_project(id).await)?.map(|project| {
+                    let href = format!("/projects/{id}");
+                    (project.name, href, json!(project.status))
+                })
+            }
+            _ => None,
+        };
+        binding["target"] = match named {
+            Some((label, href, status)) => {
+                json!({ "type": kind, "id": raw, "label": label, "href": href, "status": status })
+            }
+            None => json!({ "type": kind, "id": raw, "label": raw, "href": null, "status": null }),
+        };
+    }
+    Ok(bindings)
+}
+
+fn found<T>(row: paperclip_db::StoreResult<T>) -> Result<Option<T>, ApiError> {
+    match row {
+        Ok(row) => Ok(Some(row)),
+        Err(paperclip_db::StoreError::NotFound(_)) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Agent-readable catalog (Phase 12 S3): board or agent with

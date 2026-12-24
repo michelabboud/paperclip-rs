@@ -23016,6 +23016,31 @@ impl Store {
         created_by_user_id: Option<&str>,
         created_by_agent_id: Option<&str>,
     ) -> StoreResult<SecretRow> {
+        self.rotate_secret_into(
+            id,
+            ciphertext,
+            value_sha256,
+            fingerprint_sha256,
+            created_by_user_id,
+            created_by_agent_id,
+            None,
+        )
+        .await
+    }
+
+    /// `rotate_secret` that also moves the secret to another provider
+    /// vault, or to none, when `vault` says so.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_secret_into(
+        &self,
+        id: Uuid,
+        ciphertext: &str,
+        value_sha256: &str,
+        fingerprint_sha256: &str,
+        created_by_user_id: Option<&str>,
+        created_by_agent_id: Option<&str>,
+        vault: Option<Option<&str>>,
+    ) -> StoreResult<SecretRow> {
         let mut tx = self.begin_write().await?;
         Self::rotate_secret_on(
             &mut tx,
@@ -23027,6 +23052,13 @@ impl Store {
             created_by_agent_id,
         )
         .await?;
+        if let Some(vault) = vault {
+            sqlx::query("UPDATE company_secrets SET provider_config_id = ? WHERE id = ?")
+                .bind(vault)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         self.get_secret(id)
             .await?

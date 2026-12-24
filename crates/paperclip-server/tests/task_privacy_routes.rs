@@ -4282,7 +4282,7 @@ async fn secrets_are_reached_without_naming_their_company() {
             (
                 "POST",
                 format!("{secret}/rotate"),
-                Some(json!({ "value": "two" })),
+                Some(json!({ "value": "two", "providerConfigId": null })),
             ),
             ("DELETE", secret.to_owned(), None),
             ("DELETE", vault.to_owned(), None),
@@ -4306,6 +4306,76 @@ async fn secrets_are_reached_without_naming_their_company() {
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
         }
     }
+    for (method, path, body) in calls("/api/secrets/no", "/api/secret-provider-configs/no") {
+        let (status, _) = w.send(method, &path, ADMIN, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    // A personal one is not known here, not even to its owner.
+    let own = json!({ "name": "MINE", "value": "own", "scope": "user" });
+    let (status, own) = w
+        .send("POST", &format!("{base}/secrets"), STRANGER, Some(own))
+        .await;
+    assert!(status.is_success(), "{own}");
+    let row = async || -> (String, String, i64) {
+        sqlx::query_as("SELECT ciphertext, updated_at, version FROM company_secrets WHERE id = ?")
+            .bind(own["id"].as_str().unwrap().to_owned())
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    let before = row().await;
+    let mine = format!("/api/secrets/{}", own["id"].as_str().unwrap());
+    for (method, path, body) in calls(&mine, "/none") {
+        if path.starts_with(&mine) {
+            let (status, _) = w.send(method, &path, STRANGER, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+    assert_eq!(row().await, before);
+    // Where it is used, by name for those who may know it.
+    let hidden = w.private_project().await;
+    for (kind, id) in [
+        ("agent", w.agent.to_string()),
+        ("project", hidden.to_string()),
+        ("plugin", "tool".to_owned()),
+    ] {
+        w.exec(
+            "INSERT INTO company_secret_bindings (id, company_id, secret_id, target_type, \
+             target_id, config_path, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'env.PLACE', ?6, ?6)",
+            &[
+                &Uuid::now_v7().to_string(),
+                &w.company.to_string(),
+                secret.rsplit('/').next().unwrap(),
+                kind,
+                &id,
+                STAMP,
+            ],
+        )
+        .await;
+    }
+    for (key, project) in [(ADMIN, "Vault".to_owned()), (STRANGER, hidden.to_string())] {
+        let (status, body) = w.send("GET", &format!("{secret}/usage"), key, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let label = |kind: &str| {
+            let mut all = body["bindings"].as_array().unwrap().iter();
+            let found = all.find(|row| row["targetType"] == kind).unwrap();
+            found["target"]["label"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(label("agent"), "Worker");
+        assert_eq!(label("project"), project);
+        assert_eq!(label("plugin"), "tool");
+    }
+    // The vault goes with the new value, and has to be one of the company.
+    let rotate = format!("{secret}/rotate");
+    let body = json!({ "value": "next", "providerConfigId": never });
+    let (status, _) = w.send("POST", &rotate, ADMIN, Some(body)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let body = json!({ "value": "next", "providerConfigId": vault.rsplit('/').next() });
+    let (status, told) = w.send("POST", &rotate, ADMIN, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+    assert_eq!(told["latestVersion"], 2);
+    assert_eq!(told["providerConfigId"], json!(vault.rsplit('/').next()));
     let mut said = Vec::new();
     for (method, path, body) in calls(&secret, &vault) {
         let (status, body) = w.send(method, &path, ADMIN, body).await;
@@ -4314,7 +4384,7 @@ async fn secrets_are_reached_without_naming_their_company() {
     }
     assert_eq!(said[1]["displayName"], "New");
     assert_eq!(said[2]["isDefault"], true);
-    assert_eq!(said[4]["bindings"], json!([]));
+    assert_eq!(said[6]["providerConfigId"], Value::Null);
     assert_eq!(said[5]["description"], "Where");
     assert_eq!(said[7], json!({ "ok": true }));
     let (status, _) = w.send("DELETE", &secret, ADMIN, None).await;
