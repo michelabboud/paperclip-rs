@@ -4999,7 +4999,13 @@ async fn naming_a_command_takes_more_than_starting_it() {
     let both = async { tokio::join!(slow, stopped) };
     let ((status, told), ()) = tokio::time::timeout(limit, both).await.unwrap();
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{told}");
-    assert!(told["error"].as_str().unwrap().contains("server stopped"));
+    assert!(
+        told["error"]
+            .as_str()
+            .unwrap()
+            .contains("stopped before it ended"),
+        "{told}"
+    );
     jobs.close();
     tokio::time::timeout(limit, jobs.wait()).await.unwrap();
 
@@ -6583,8 +6589,8 @@ async fn a_run_gets_the_worktree_of_its_task() {
         .map(|first| format!("{first} Third $(id)\n{place}\n"))
         .collect();
     assert_eq!(std::fs::read_to_string(&told_in).unwrap(), expected);
-    let workspace = bound(third).await.unwrap();
-    let operations = format!("/api/execution-workspaces/{workspace}/workspace-operations");
+    let tree = bound(third).await.unwrap();
+    let operations = format!("/api/execution-workspaces/{tree}/workspace-operations");
     let (status, told) = w.send("GET", &operations, STRANGER, None).await;
     assert_eq!(status, StatusCode::OK, "{told}");
     let ended = told.as_array().unwrap().iter();
