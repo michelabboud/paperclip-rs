@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 128);
+        assert_eq!(versions.len(), 129);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -374,6 +374,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[125], "0126_task_workspace_selection");
         assert_eq!(versions[126], "0127_shared_worktrees");
         assert_eq!(versions[127], "0128_workspace_repositories");
+        assert_eq!(versions[128], "0129_project_git_authorization");
     });
 }
 

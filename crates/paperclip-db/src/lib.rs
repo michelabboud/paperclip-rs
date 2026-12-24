@@ -20,6 +20,8 @@ pub mod execution_workspaces;
 pub mod external_objects;
 pub mod grant_renewal;
 pub mod issue_privacy;
+pub mod project_git_authorization;
+pub mod project_repositories;
 pub mod project_workspaces;
 pub mod queued_comments;
 pub mod resource_visibility;
@@ -594,6 +596,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0128_workspace_repositories",
         include_str!("../migrations/0128_workspace_repositories.sql"),
+    ),
+    (
+        "0129_project_git_authorization",
+        include_str!("../migrations/0129_project_git_authorization.sql"),
     ),
 ];
 

@@ -355,7 +355,7 @@ impl WorkspaceBody {
 }
 
 /// The project, for someone who may change where its work happens.
-async fn writable(
+pub(crate) async fn writable(
     state: &AppState,
     actor: &Actor,
     project: &str,
@@ -544,9 +544,9 @@ pub(crate) async fn check_folders_allowed(
     Ok(())
 }
 
-fn told(err: WorkspaceError) -> ApiError {
+pub(crate) fn told(err: WorkspaceError) -> ApiError {
     match err {
-        WorkspaceError::Folder => ApiError::forbidden(err.to_string()),
+        WorkspaceError::Folder | WorkspaceError::Steers => ApiError::forbidden(err.to_string()),
         WorkspaceError::Invalid(why) => ApiError::validation(why),
         WorkspaceError::Store(err) => err.into(),
     }
@@ -556,7 +556,7 @@ pub(crate) fn missing() -> ApiError {
     ApiError::not_found("Project workspace not found")
 }
 
-async fn note(
+pub(crate) async fn note(
     state: &AppState,
     actor: &Actor,
     place: WorkspacePlace,

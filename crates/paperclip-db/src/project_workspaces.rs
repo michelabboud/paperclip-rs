@@ -100,6 +100,10 @@ pub struct WorkspacePlace {
 pub enum WorkspaceError {
     #[error("Only an administrator of this installation can choose a folder of it for a workspace")]
     Folder,
+    #[error(
+        "Only somebody who may set up agents can change what the commands of this project run on"
+    )]
+    Steers,
     #[error("{0}")]
     Invalid(&'static str),
     #[error(transparent)]
@@ -498,26 +502,195 @@ async fn shown_on(conn: &mut AnyConnection, place: WorkspacePlace, id: Uuid) -> 
     shown(&row, services.remove(&id.to_string()).unwrap_or_default())
 }
 
+pub(super) async fn create_on(
+    conn: &mut AnyConnection,
+    place: WorkspacePlace,
+    new: &WorkspaceChange,
+) -> Result<Value, WorkspaceError> {
+    let mut new = new.clone();
+    if new.source_type.is_none() {
+        let there = |value: &Option<Option<String>>| filled(value.clone().flatten()).is_some();
+        let kind = if there(&new.repo_url) {
+            "git_repo"
+        } else if there(&new.cwd) {
+            "local_path"
+        } else {
+            "remote_managed"
+        };
+        new.source_type = Some(kind.to_owned());
+    }
+    let mut saved = Saved {
+        visibility: "default".to_owned(),
+        refs_unconfirmed: true,
+        ..Saved::default()
+    };
+    saved.apply(&new, place.may_name_folder)?;
+    if saved.name.is_empty() {
+        saved.name = derived_name(None, None);
+    }
+    if saved.default_ref.is_none() {
+        saved.default_ref.clone_from(&saved.repo_ref);
+    }
+    let id = new_id();
+    let stamp = fmt_time(now());
+    // Of a project that is there, and of this company.
+    let made = sqlx::query(
+        "INSERT INTO project_workspaces (id, company_id, project_id, name, source_type, cwd, \
+         repo_url, repo_ref, default_ref, visibility, setup_command, cleanup_command, \
+         cleanup_command_confirmed, refs_unconfirmed, remote_provider, remote_workspace_ref, \
+         shared_workspace_key, metadata, is_primary, created_at, updated_at) \
+         SELECT ?, company_id, id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ? \
+         FROM projects WHERE id = ? AND company_id = ?",
+    )
+    .bind(id.to_string())
+    .bind(saved.name.clone())
+    .bind(saved.source_type.clone())
+    .bind(saved.cwd.clone())
+    .bind(saved.repo_url.clone())
+    .bind(saved.repo_ref.clone())
+    .bind(saved.default_ref.clone())
+    .bind(saved.visibility.clone())
+    .bind(saved.setup_command.clone())
+    .bind(saved.cleanup_command.clone())
+    .bind(i64::from(saved.cleanup_confirmed))
+    .bind(i64::from(saved.refs_unconfirmed))
+    .bind(saved.remote_provider.clone())
+    .bind(saved.remote_workspace_ref.clone())
+    .bind(saved.shared_workspace_key.clone())
+    .bind(saved.metadata.as_ref().map(Value::to_string))
+    .bind(&stamp)
+    .bind(&stamp)
+    .bind(place.project_id.to_string())
+    .bind(place.company_id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    if made.rows_affected() == 0 {
+        return Err(StoreError::NotFound("Project not found".to_owned()).into());
+    }
+    if new.is_primary == Some(true) {
+        make_primary_on(conn, place.project_id, &id.to_string()).await?;
+    }
+    settle_primary_on(conn, &place.project_id.to_string()).await?;
+    let made = shown_on(conn, place, id).await?;
+    Ok(made)
+}
+
+pub(super) async fn update_on(
+    conn: &mut AnyConnection,
+    place: WorkspacePlace,
+    id: Uuid,
+    change: &WorkspaceChange,
+) -> Result<Option<Value>, WorkspaceError> {
+    let Some(row) = one_on(conn, place, id).await? else {
+        return Ok(None);
+    };
+    let before = saved_from(&row)?;
+    let mut saved = before.clone();
+    saved.apply(change, place.may_name_folder)?;
+    sqlx::query(
+        "UPDATE project_workspaces SET name = ?, source_type = ?, cwd = ?, repo_url = ?, \
+         repo_ref = ?, default_ref = ?, visibility = ?, setup_command = ?, \
+         cleanup_command = ?, cleanup_command_confirmed = ?, refs_unconfirmed = ?, remote_provider = ?, remote_workspace_ref = ?, \
+         shared_workspace_key = ?, metadata = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(saved.name.clone())
+    .bind(saved.source_type.clone())
+    .bind(saved.cwd.clone())
+    .bind(saved.repo_url.clone())
+    .bind(saved.repo_ref.clone())
+    .bind(saved.default_ref.clone())
+    .bind(saved.visibility.clone())
+    .bind(saved.setup_command.clone())
+    .bind(saved.cleanup_command.clone())
+    .bind(i64::from(saved.cleanup_confirmed))
+    .bind(i64::from(saved.refs_unconfirmed))
+    .bind(saved.remote_provider.clone())
+    .bind(saved.remote_workspace_ref.clone())
+    .bind(saved.shared_workspace_key.clone())
+    .bind(saved.metadata.as_ref().map(Value::to_string))
+    .bind(fmt_time(now()))
+    .bind(id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    if saved.repository() != before.repository() {
+        drop_skill_sources_on(conn, place, id, saved.repository()).await?;
+    }
+    let was_primary = row
+        .try_get::<i64, _>("is_primary")
+        .map_err(StoreError::from)?
+        != 0;
+    match change.is_primary {
+        Some(true) => make_primary_on(conn, place.project_id, &id.to_string()).await?,
+        // Another takes over, if there is one.
+        Some(false) if was_primary => {
+            if let Some(next) = oldest_on(conn, place, id).await? {
+                make_primary_on(conn, place.project_id, &next).await?;
+            }
+        }
+        _ => {}
+    }
+    settle_primary_on(conn, &place.project_id.to_string()).await?;
+    let changed = shown_on(conn, place, id).await?;
+    Ok(Some(changed))
+}
+
+pub(super) async fn delete_on(
+    conn: &mut AnyConnection,
+    place: WorkspacePlace,
+    id: Uuid,
+) -> StoreResult<Option<Value>> {
+    if one_on(conn, place, id).await?.is_none() {
+        return Ok(None);
+    }
+    let of_project = super::workspace_operations::Of::Project;
+    if super::workspace_operations::runs_on(conn, of_project, id).await? {
+        return Err(StoreError::Conflict(
+            "A job is still running in this workspace.".to_owned(),
+        ));
+    }
+    if super::workspace_services::any_live_on(conn, id).await? {
+        return Err(StoreError::Conflict(
+            "Stop the services of this workspace first.".to_owned(),
+        ));
+    }
+    let gone = shown_on(conn, place, id).await?;
+    drop_skill_sources_on(conn, place, id, None).await?;
+    sqlx::query("DELETE FROM project_workspaces WHERE id = ?")
+        .bind(id.to_string())
+        .execute(&mut *conn)
+        .await?;
+    settle_primary_on(conn, &place.project_id.to_string()).await?;
+    Ok(Some(gone))
+}
+
+/// The primary one first, then the oldest.
+pub(super) async fn all_on(
+    conn: &mut AnyConnection,
+    place: WorkspacePlace,
+) -> StoreResult<Vec<Value>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM project_workspaces WHERE project_id = ? AND company_id = ? \
+         ORDER BY is_primary DESC, created_at, id"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(place.project_id.to_string())
+        .bind(place.company_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut services = services_on(conn, place).await?;
+    rows.iter()
+        .map(|row| {
+            let id = text(row, "id")?;
+            shown(row, services.remove(&id).unwrap_or_default())
+        })
+        .collect()
+}
+
 impl Store {
     /// The primary one first, then the oldest.
     pub async fn project_workspaces(&self, place: WorkspacePlace) -> StoreResult<Vec<Value>> {
         let mut conn = self.pool().acquire().await?;
-        let sql = format!(
-            "SELECT {COLUMNS} FROM project_workspaces WHERE project_id = ? AND company_id = ? \
-             ORDER BY is_primary DESC, created_at, id"
-        );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(place.project_id.to_string())
-            .bind(place.company_id.to_string())
-            .fetch_all(&mut *conn)
-            .await?;
-        let mut services = services_on(&mut conn, place).await?;
-        rows.iter()
-            .map(|row| {
-                let id = text(row, "id")?;
-                shown(row, services.remove(&id).unwrap_or_default())
-            })
-            .collect()
+        all_on(&mut conn, place).await
     }
 
     pub async fn create_project_workspace(
@@ -525,72 +698,8 @@ impl Store {
         place: WorkspacePlace,
         new: &WorkspaceChange,
     ) -> Result<Value, WorkspaceError> {
-        let mut new = new.clone();
-        if new.source_type.is_none() {
-            let there = |value: &Option<Option<String>>| filled(value.clone().flatten()).is_some();
-            let kind = if there(&new.repo_url) {
-                "git_repo"
-            } else if there(&new.cwd) {
-                "local_path"
-            } else {
-                "remote_managed"
-            };
-            new.source_type = Some(kind.to_owned());
-        }
-        let mut saved = Saved {
-            visibility: "default".to_owned(),
-            refs_unconfirmed: true,
-            ..Saved::default()
-        };
-        saved.apply(&new, place.may_name_folder)?;
-        if saved.name.is_empty() {
-            saved.name = derived_name(None, None);
-        }
-        if saved.default_ref.is_none() {
-            saved.default_ref.clone_from(&saved.repo_ref);
-        }
-        let id = new_id();
-        let stamp = fmt_time(now());
         let mut tx = self.begin_write().await?;
-        // Of a project that is there, and of this company.
-        let made = sqlx::query(
-            "INSERT INTO project_workspaces (id, company_id, project_id, name, source_type, cwd, \
-             repo_url, repo_ref, default_ref, visibility, setup_command, cleanup_command, \
-             cleanup_command_confirmed, refs_unconfirmed, remote_provider, remote_workspace_ref, \
-             shared_workspace_key, metadata, is_primary, created_at, updated_at) \
-             SELECT ?, company_id, id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ? \
-             FROM projects WHERE id = ? AND company_id = ?",
-        )
-        .bind(id.to_string())
-        .bind(saved.name.clone())
-        .bind(saved.source_type.clone())
-        .bind(saved.cwd.clone())
-        .bind(saved.repo_url.clone())
-        .bind(saved.repo_ref.clone())
-        .bind(saved.default_ref.clone())
-        .bind(saved.visibility.clone())
-        .bind(saved.setup_command.clone())
-        .bind(saved.cleanup_command.clone())
-        .bind(i64::from(saved.cleanup_confirmed))
-        .bind(i64::from(saved.refs_unconfirmed))
-        .bind(saved.remote_provider.clone())
-        .bind(saved.remote_workspace_ref.clone())
-        .bind(saved.shared_workspace_key.clone())
-        .bind(saved.metadata.as_ref().map(Value::to_string))
-        .bind(&stamp)
-        .bind(&stamp)
-        .bind(place.project_id.to_string())
-        .bind(place.company_id.to_string())
-        .execute(&mut *tx)
-        .await?;
-        if made.rows_affected() == 0 {
-            return Err(StoreError::NotFound("Project not found".to_owned()).into());
-        }
-        if new.is_primary == Some(true) {
-            make_primary_on(&mut tx, place.project_id, &id.to_string()).await?;
-        }
-        settle_primary_on(&mut tx, &place.project_id.to_string()).await?;
-        let made = shown_on(&mut tx, place, id).await?;
+        let made = create_on(&mut tx, place, new).await?;
         tx.commit().await?;
         Ok(made)
     }
@@ -603,58 +712,9 @@ impl Store {
         change: &WorkspaceChange,
     ) -> Result<Option<Value>, WorkspaceError> {
         let mut tx = self.begin_write().await?;
-        let Some(row) = one_on(&mut tx, place, id).await? else {
-            return Ok(None);
-        };
-        let before = saved_from(&row)?;
-        let mut saved = before.clone();
-        saved.apply(change, place.may_name_folder)?;
-        sqlx::query(
-            "UPDATE project_workspaces SET name = ?, source_type = ?, cwd = ?, repo_url = ?, \
-             repo_ref = ?, default_ref = ?, visibility = ?, setup_command = ?, \
-             cleanup_command = ?, cleanup_command_confirmed = ?, refs_unconfirmed = ?, remote_provider = ?, remote_workspace_ref = ?, \
-             shared_workspace_key = ?, metadata = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(saved.name.clone())
-        .bind(saved.source_type.clone())
-        .bind(saved.cwd.clone())
-        .bind(saved.repo_url.clone())
-        .bind(saved.repo_ref.clone())
-        .bind(saved.default_ref.clone())
-        .bind(saved.visibility.clone())
-        .bind(saved.setup_command.clone())
-        .bind(saved.cleanup_command.clone())
-        .bind(i64::from(saved.cleanup_confirmed))
-        .bind(i64::from(saved.refs_unconfirmed))
-        .bind(saved.remote_provider.clone())
-        .bind(saved.remote_workspace_ref.clone())
-        .bind(saved.shared_workspace_key.clone())
-        .bind(saved.metadata.as_ref().map(Value::to_string))
-        .bind(fmt_time(now()))
-        .bind(id.to_string())
-        .execute(&mut *tx)
-        .await?;
-        if saved.repository() != before.repository() {
-            drop_skill_sources_on(&mut tx, place, id, saved.repository()).await?;
-        }
-        let was_primary = row
-            .try_get::<i64, _>("is_primary")
-            .map_err(StoreError::from)?
-            != 0;
-        match change.is_primary {
-            Some(true) => make_primary_on(&mut tx, place.project_id, &id.to_string()).await?,
-            // Another takes over, if there is one.
-            Some(false) if was_primary => {
-                if let Some(next) = oldest_on(&mut tx, place, id).await? {
-                    make_primary_on(&mut tx, place.project_id, &next).await?;
-                }
-            }
-            _ => {}
-        }
-        settle_primary_on(&mut tx, &place.project_id.to_string()).await?;
-        let changed = shown_on(&mut tx, place, id).await?;
+        let changed = update_on(&mut tx, place, id, change).await?;
         tx.commit().await?;
-        Ok(Some(changed))
+        Ok(changed)
     }
 
     /// The folders set for the project of a task, or for the one whose
@@ -711,29 +771,9 @@ impl Store {
         id: Uuid,
     ) -> StoreResult<Option<Value>> {
         let mut tx = self.begin_write().await?;
-        if one_on(&mut tx, place, id).await?.is_none() {
-            return Ok(None);
-        }
-        let of_project = super::workspace_operations::Of::Project;
-        if super::workspace_operations::runs_on(&mut tx, of_project, id).await? {
-            return Err(StoreError::Conflict(
-                "A job is still running in this workspace.".to_owned(),
-            ));
-        }
-        if super::workspace_services::any_live_on(&mut tx, id).await? {
-            return Err(StoreError::Conflict(
-                "Stop the services of this workspace first.".to_owned(),
-            ));
-        }
-        let gone = shown_on(&mut tx, place, id).await?;
-        drop_skill_sources_on(&mut tx, place, id, None).await?;
-        sqlx::query("DELETE FROM project_workspaces WHERE id = ?")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        settle_primary_on(&mut tx, &place.project_id.to_string()).await?;
+        let gone = delete_on(&mut tx, place, id).await?;
         tx.commit().await?;
-        Ok(Some(gone))
+        Ok(gone)
     }
 }
 

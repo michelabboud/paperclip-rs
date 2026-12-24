@@ -382,13 +382,13 @@ async fn repositories_legacy_shared_connection_lists_repos() {
     assert_eq!(body["failedConnectionCount"], json!(0), "body: {body}");
     let repos = body["repositories"].as_array().expect("repositories");
     assert_eq!(repos.len(), 2, "body: {body}");
-    // Sorted by fullName byte order: "Owner/Repo" < "acme/widgets".
-    assert_eq!(repos[0]["fullName"], json!("Owner/Repo"));
-    assert_eq!(repos[0]["url"], json!("https://github.com/Owner/Repo"));
-    assert_eq!(repos[0]["ownerType"], json!("personal"));
-    assert_eq!(repos[0]["connections"], json!(["GitHub Main"]));
-    assert_eq!(repos[1]["ownerType"], json!("organization"));
-    assert_eq!(repos[1]["private"], json!(true));
+    // By name, as people read it.
+    assert_eq!(repos[0]["ownerType"], json!("organization"));
+    assert_eq!(repos[0]["private"], json!(true));
+    assert_eq!(repos[1]["fullName"], json!("Owner/Repo"));
+    assert_eq!(repos[1]["url"], json!("https://github.com/Owner/Repo"));
+    assert_eq!(repos[1]["ownerType"], json!("personal"));
+    assert_eq!(repos[1]["connections"], json!(["GitHub Main"]));
 }
 
 async fn create_one_source(router: &Router, company_id: Uuid) -> (String, i64) {

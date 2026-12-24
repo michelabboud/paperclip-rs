@@ -30,7 +30,7 @@ use uuid::Uuid;
 use super::github_renewal::Refused;
 use super::skill_git_snapshot::{GitSnapshotOpenOptions, open_git_skill_snapshot};
 use super::skill_scan::{
-    GitHubRead, GitSkillSnapshot, OpenSnapshotInput, ScanError, ScannedSkillSource,
+    AccountList, GitHubRead, GitSkillSnapshot, OpenSnapshotInput, ScanError, ScannedSkillSource,
     SharedScanPermit, SkillScanReaders, SkillSourceScanLimiter, SnapshotOptions, TreeEntry,
     create_skill_source_scan_limiter, decode_uri_component, encode_uri_component,
     throw_if_cancelled,
@@ -347,6 +347,101 @@ impl HttpGitHubRead {
             .ok()
             .flatten()
     }
+
+    /// Read one address, encoded already, and say whether a page follows.
+    async fn get(
+        &self,
+        encoded_path: &str,
+        query: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(Value, bool), ScanError> {
+        throw_if_cancelled(cancel)?;
+        let _probe_permit = match self.scoped_permit() {
+            Some(permit) => permit,
+            None => self.acquire_stored()?,
+        };
+        let mut url = self.base_url.clone().ok_or_else(provider_error)?;
+        let base_path = url.path().strip_suffix('/').unwrap_or(url.path());
+        url.set_path(&format!("{base_path}{encoded_path}"));
+        url.set_query(query);
+        let mut request = self
+            .client
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(token) = &self.token {
+            let mut authorization =
+                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| provider_error())?;
+            authorization.set_sensitive(true);
+            request = request.header(AUTHORIZATION, authorization);
+        }
+        // The send races cancellation (E40-3); the 30s client
+        // timeout bounds the whole exchange. Transport error
+        // text is never surfaced (it can embed the URL).
+        let mut response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ScanError::Cancelled),
+            r = request.send() => match r {
+                Ok(r) => r,
+                Err(_) => return Err(provider_error()),
+            },
+        };
+        let status = response.status();
+        if !status.is_success() {
+            if status == StatusCode::UNAUTHORIZED
+                && let Some(grant_id) = &self.grant_id
+            {
+                self.refused.note(grant_id, self.refreshed_at.as_deref());
+            }
+            return Err(status_error(status, encoded_path, response.headers()));
+        }
+        let next = has_next(response.headers());
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ScanError::Cancelled),
+                c = response.chunk() => c,
+            };
+            match chunk {
+                Ok(Some(bytes)) => {
+                    if bytes.len() > GITHUB_API_BODY_CAP - body.len() {
+                        return Err(provider_error());
+                    }
+                    body.extend_from_slice(&bytes);
+                }
+                Ok(None) => break,
+                Err(_) => return Err(provider_error()),
+            }
+        }
+        let value = serde_json::from_slice(&body).map_err(|_| provider_error())?;
+        Ok((value, next))
+    }
+}
+
+/// Take the page of a list off an address: `per_page=100&page=1`. Any other
+/// question mark belongs to a name, and is encoded with it.
+fn split_page(api_path: &str) -> (&str, Option<&str>) {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let is_page = |query: &str| {
+        let parts = query
+            .strip_prefix("per_page=")
+            .and_then(|rest| rest.split_once("&page="));
+        parts.is_some_and(|(size, page)| number(size) && number(page))
+    };
+    match api_path.split_once('?') {
+        Some((path, query)) if is_page(query) => (path, Some(query)),
+        _ => (api_path, None),
+    }
+}
+
+/// Whether GitHub says that another page follows.
+fn has_next(headers: &HeaderMap) -> bool {
+    let links = header_str(headers, "link").unwrap_or_default();
+    links.split(',').any(|link| {
+        let mut parts = link.split(';').skip(1);
+        parts.any(|part| part.trim() == "rel=\"next\"")
+    })
 }
 
 /// E40-2 path guard + per-segment decode-then-encode. Raw
@@ -642,65 +737,20 @@ impl GitHubRead for HttpGitHubRead {
         api_path: &str,
         cancel: &CancellationToken,
     ) -> Result<Value, ScanError> {
-        let encoded_path = encode_api_path(api_path)?;
-        throw_if_cancelled(cancel)?;
-        let _probe_permit = match self.scoped_permit() {
-            Some(permit) => permit,
-            None => self.acquire_stored()?,
-        };
-        let mut url = self.base_url.clone().ok_or_else(provider_error)?;
-        let base_path = url.path().strip_suffix('/').unwrap_or(url.path());
-        url.set_path(&format!("{base_path}{encoded_path}"));
-        let mut request = self
-            .client
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(token) = &self.token {
-            let mut authorization =
-                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| provider_error())?;
-            authorization.set_sensitive(true);
-            request = request.header(AUTHORIZATION, authorization);
-        }
-        // The send races cancellation (E40-3); the 30s client
-        // timeout bounds the whole exchange. Transport error
-        // text is never surfaced (it can embed the URL).
-        let mut response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(ScanError::Cancelled),
-            r = request.send() => match r {
-                Ok(r) => r,
-                Err(_) => return Err(provider_error()),
-            },
-        };
-        let status = response.status();
-        if !status.is_success() {
-            if status == StatusCode::UNAUTHORIZED
-                && let Some(grant_id) = &self.grant_id
-            {
-                self.refused.note(grant_id, self.refreshed_at.as_deref());
-            }
-            return Err(status_error(status, &encoded_path, response.headers()));
-        }
-        let mut body: Vec<u8> = Vec::new();
-        loop {
-            let chunk = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(ScanError::Cancelled),
-                c = response.chunk() => c,
-            };
-            match chunk {
-                Ok(Some(bytes)) => {
-                    if bytes.len() > GITHUB_API_BODY_CAP - body.len() {
-                        return Err(provider_error());
-                    }
-                    body.extend_from_slice(&bytes);
-                }
-                Ok(None) => break,
-                Err(_) => return Err(provider_error()),
-            }
-        }
-        serde_json::from_slice(&body).map_err(|_| provider_error())
+        let (path, query) = split_page(api_path);
+        let encoded_path = encode_api_path(path)?;
+        let (value, _) = self.get(&encoded_path, query, cancel).await?;
+        Ok(value)
+    }
+
+    async fn account_page(
+        &self,
+        list: AccountList,
+        page: u32,
+        cancel: &CancellationToken,
+    ) -> Result<(Value, bool), ScanError> {
+        let query = format!("per_page=100&page={page}");
+        self.get(&list.path(), Some(&query), cancel).await
     }
 
     async fn open_snapshot(
