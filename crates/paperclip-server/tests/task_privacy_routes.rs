@@ -1587,6 +1587,20 @@ async fn a_routine_is_changed_by_those_who_may() {
         query.execute(w.store.pool()).await.unwrap();
     }
     assert_eq!(by_run(1, words.clone()).await, StatusCode::OK);
+    // A run an agent asked for is not directed by whoever made its task.
+    let asked = Uuid::now_v7().to_string();
+    w.exec(
+        "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, status, \
+         requested_by_actor_type, requested_at, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'test', 'claimed', 'agent', ?4, ?4, ?4)",
+        &[&asked, &w.company.to_string(), &w.agent.to_string(), STAMP],
+    )
+    .await;
+    let bind = "UPDATE heartbeat_runs SET wakeup_request_id = NULLIF(?, '') WHERE id = ?";
+    w.exec(bind, &[&asked, &runs[0].0.to_string()]).await;
+    assert_eq!(by_run(0, words.clone()).await, forbidden);
+    w.exec(bind, &["", &runs[0].0.to_string()]).await;
+    assert_eq!(by_run(0, words.clone()).await, StatusCode::OK);
     w.exec(
         "UPDATE company_memberships SET status = 'suspended' WHERE principal_id = ?",
         &[&owner],
@@ -1646,7 +1660,8 @@ async fn a_routine_is_changed_by_those_who_may() {
     };
     let latest = async || -> (Option<String>, Option<String>) {
         sqlx::query_as(
-            "SELECT r.responsible_user_id, i.created_by_user_id FROM routine_runs r \
+            "SELECT r.responsible_user_id, CASE WHEN i.created_by_user_id = \
+             i.responsible_user_id THEN i.created_by_user_id END FROM routine_runs r \
              JOIN issues i ON i.id = r.linked_issue_id ORDER BY r.created_at DESC, r.id DESC LIMIT 1",
         )
         .fetch_one(w.store.pool())

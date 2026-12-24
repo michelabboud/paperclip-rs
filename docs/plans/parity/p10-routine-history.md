@@ -86,8 +86,9 @@ changes only status and folder.
 - E14 Whoever may assign tasks may name any member as the person a routine
   is for, as in TS, and its scheduled runs then work for that member.
 - E15 An agent acts for a person only in a run that person directed: on a
-  task they made, or woken by their message. As in TS, except that a task
-  only named in the run's context does not count.
+  task they made, or woken by their message. As in TS, except that these
+  do not count: a task only named in the run's context, a run an agent
+  asked for, and a mention or a comment that reopens a task.
 - E16 Smaller differences: a routine in a company without owners has no
   responsible person; without a public address `webhookUrl` is only the
   path; a trigger answer does not name its secret or its editors.

@@ -436,8 +436,9 @@ impl Store {
     }
 
     /// Whether this person directed a run of this agent: they wrote a
-    /// message that woke it, or its own task is one they made (TS
-    /// `agentRunDirectedByPerson`). A run also works for people nobody
+    /// message that woke it, or its own task is one they made and no agent
+    /// asked for the run (TS `agentRunDirectedByPerson`, which does not
+    /// look at who asked). A run also works for people nobody
     /// asked, such as a routine's person or the company's default; it does
     /// not borrow their rights. Only the task the run is bound to counts,
     /// not one its context names.
@@ -452,8 +453,10 @@ impl Store {
             "SELECT r.id FROM heartbeat_runs r \
              WHERE r.id = ? AND r.company_id = ? AND r.agent_id = ? \
                AND r.status = 'running' AND ( \
-               EXISTS (SELECT 1 FROM issues i WHERE i.id = r.issue_id \
+               (EXISTS (SELECT 1 FROM issues i WHERE i.id = r.issue_id \
                  AND i.company_id = r.company_id AND i.created_by_user_id = ?) \
+               AND NOT EXISTS (SELECT 1 FROM agent_wakeup_requests w \
+                 WHERE w.id = r.wakeup_request_id AND w.requested_by_actor_type = 'agent')) \
                OR EXISTS (SELECT 1 FROM queued_comments q JOIN issue_comments c \
                  ON c.id = q.comment_id AND c.company_id = q.company_id \
                  WHERE q.company_id = r.company_id AND q.queue_id = r.wakeup_request_id \

@@ -448,6 +448,8 @@ pub async fn fire_routine(
             },
             &IssueCreator {
                 user_id: runner.map(str::to_owned),
+                // Before the parent task's person.
+                responsible_user_id: runner.map(str::to_owned),
                 ..IssueCreator::default()
             },
         )

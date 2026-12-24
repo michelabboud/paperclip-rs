@@ -2340,6 +2340,19 @@ mod tests {
         assert!(shared["secretMaterial"].is_null(), "{shared}");
         let shared_public = field(&shared, "publicId");
         let other = format!("/api/routine-triggers/{}", field(&shared, "id"));
+        // Switched off, it opens nothing.
+        for (status, answer) in [
+            ("disabled", StatusCode::UNAUTHORIZED),
+            ("active", StatusCode::ACCEPTED),
+        ] {
+            sqlx::query("UPDATE company_secrets SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(fx.secret_id.to_string())
+                .execute(fx.store.pool())
+                .await
+                .expect("status");
+            assert_eq!(fire(&shared_public, WEBHOOK_SECRET).await, answer);
+        }
         let (status, turned) = call("POST", format!("{other}/rotate-secret"), json!({})).await;
         assert_eq!(status, StatusCode::OK, "{turned}");
         let third = field(&turned["secretMaterial"], "webhookSecret");
