@@ -37,7 +37,8 @@ import of a company. `workspace_runtime_services` and
 1. **S1 Managing them.** `GET` and `POST /projects/:id/workspaces`,
    `PATCH` and `DELETE .../:workspaceId`, one migration for the three
    columns. The first one is primary; there is always exactly one while
-   any is left. Each change is one transaction with its feed entry.
+   any is left. Each change is one transaction; its feed entry follows it,
+   as for other changes of projects.
 2. **S2 Jobs.** `POST .../runtime-commands/run` and
    `.../runtime-services/run`: one configured job, run in the workspace's
    folder with a time limit and capped output, recorded as a workspace
@@ -53,26 +54,35 @@ S1, S2, then the plan for W2-40, then S3 with it. S1 needs nothing else.
 
 ## Decisions
 
-- W1 Changing workspaces needs `tasks:assign`, as in TS, for people. Read
-  access to the project comes first: a project the caller may not open
-  answers as a missing one.
+- W1 Changing workspaces needs `tasks:assign`, for people and agents, and
+  an agent whose work is not trusted never may. TS lets every member who is
+  no viewer do it, and every ordinary agent. Read access to the project
+  comes first: a project the caller may not open answers as a missing one.
 - W2 Agents may not store commands, as in TS. TS checks `cleanupCommand`
   and the run configuration; here `setupCommand` counts too, and so does
   a run configuration inside `metadata`, which TS lets through.
-- W3 Naming a folder of the host is for owners and administrators of the
-  company and of the installation. TS lets everyone who may assign tasks
-  do it, agents included. A folder is given as an absolute path without
-  `..`; whether it is there is not told.
-- W4 A repository address is `https`, `http`, `ssh` or `git`, and one with
-  a password in it is refused. TS takes any address.
-- W5 Metadata is limited to 64 KiB, and values that look like secrets are
-  refused, as everyone who opens the project sees them.
+- W3 Naming a folder of the host is for administrators of the
+  installation. TS lets everyone who may assign tasks do it, agents
+  included. The administrators of a company may not open all its private
+  projects, nor other companies, and a folder could hold those. A folder is
+  given as an absolute path without `..`; whether it is there is not told.
+- W4 A repository address is `https`, `http`, `ssh` or `git`, without a
+  user name, password, query or fragment; `ssh` may name a user. TS takes
+  any address. Refs do not start with a dash.
+- W5 What can be a secret in commands, metadata and the run configuration
+  is shown masked, like the settings of an agent, and restored when it
+  comes back as shown. An older address shows without its login, which goes
+  when the address is cleared or another one is given. TS shows
+  all of it. Metadata and run configuration are limited to 64 KiB each.
 - W6 Deleting one leaves its folder on the disk alone, as in TS.
 - W7 A repository that is taken off a workspace no longer brings its skills
   up to date, as in TS. One that is added is not looked through for skills
   by itself; people adopt it on the skills page, as until now. TS queues it.
 - W8 The run configuration is changed through `runtimeConfig` only. What
-  `metadata` says of it is ignored; TS takes it from both.
+  `metadata` says of it is ignored and it is not shown there; TS takes it
+  from both.
+- W9 A change that leaves no primary workspace, or finds several, makes the
+  oldest the primary one. An import does the same.
 
 For S2:
 

@@ -2807,7 +2807,8 @@ fn sanitize_friendly_path_segment(value: Option<&str>, fallback: &str) -> String
         }
     }
     let stripped = out.trim_matches('-');
-    if stripped.is_empty() {
+    // `.` and `..` are other folders, not names of one.
+    if matches!(stripped, "" | "." | "..") {
         fallback.to_owned()
     } else {
         stripped.to_owned()
@@ -2872,11 +2873,10 @@ pub(crate) fn derive_repo_name_from_repo_url(repo_url: Option<&str>) -> Option<S
     let end = path_part.find(['?', '#']).unwrap_or(path_part.len());
     let cleaned = path_part[..end].trim_end_matches('/');
     let last = cleaned.split('/').rfind(|s| !s.is_empty())?;
-    let name = if last.len() >= 4 && last[last.len() - 4..].eq_ignore_ascii_case(".git") {
-        &last[..last.len() - 4]
-    } else {
-        last
-    };
+    let bare = last
+        .rsplit_once('.')
+        .filter(|(_, end)| end.eq_ignore_ascii_case("git"));
+    let name = bare.map_or(last, |(name, _)| name);
     if name.is_empty() {
         None
     } else {
@@ -4823,6 +4823,15 @@ async fn browse_project_workspace_route(
             "Project workspace path must be a folder.",
         )));
     }
+    // The folder of a project the caller may not read may lie in this one.
+    let folders = ProjectFolders::load(&state.store, &state.config, &actor, company_id)
+        .await
+        .map_err(SourceEdgeError::Api)?;
+    if folders.hides(&target) {
+        return Err(SourceEdgeError::Api(ApiError::not_found(
+            "Project workspace folder not found",
+        )));
+    }
     let read_dir = std::fs::read_dir(&target).map_err(|e| {
         SourceEdgeError::Api(ApiError::internal(format!(
             "could not read workspace folder: {e}"
@@ -4846,6 +4855,9 @@ async fn browse_project_workspace_route(
     let truncated = visible.len() > 250;
     let mut entries: Vec<Value> = Vec::new();
     for (name, is_dir) in visible.into_iter().take(250) {
+        if is_dir && folders.hides(&target.join(&name)) {
+            continue;
+        }
         let entry_path = if normalized == "." {
             name.clone()
         } else {

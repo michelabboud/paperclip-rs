@@ -9,7 +9,7 @@ use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::{
-    Store, StoreError, StoreResult, fmt_time, new_id, now, opt_json, opt_text,
+    Store, StoreError, StoreResult, fmt_time, new_id, now, opt_json, opt_json_value, opt_text,
     project_skill_repository, text, workspace_runtime_service_value,
 };
 
@@ -50,7 +50,7 @@ pub struct WorkspacePlace {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceError {
-    #[error("Only an administrator can choose a folder of this machine for a workspace")]
+    #[error("Only an administrator of this installation can choose a folder of it for a workspace")]
     Folder,
     #[error("{0}")]
     Invalid(&'static str),
@@ -109,7 +109,8 @@ fn saved_from(row: &sqlx::any::AnyRow) -> StoreResult<Saved> {
         remote_provider: opt_text(row, "remote_provider")?,
         remote_workspace_ref: opt_text(row, "remote_workspace_ref")?,
         shared_workspace_key: opt_text(row, "shared_workspace_key")?,
-        metadata: opt_json(row, "metadata")?,
+        // An import may have saved a text that is no JSON.
+        metadata: opt_json_value(row, "metadata")?,
     })
 }
 
@@ -183,8 +184,12 @@ fn derived_name(cwd: Option<&str>, repo_url: Option<&str>) -> String {
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let name = path.split_once('/').and_then(|(_, path)| last(path));
     let name = name.map(|name| name.strip_suffix(".git").unwrap_or(&name).to_owned());
+    // The host alone, as an old address may hold a login.
+    let host = path.split('/').next().unwrap_or(path);
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = if host.is_empty() { "Workspace" } else { host };
     name.filter(|name| !name.is_empty())
-        .unwrap_or_else(|| url.to_owned())
+        .unwrap_or_else(|| host.to_owned())
 }
 
 impl Saved {
@@ -286,6 +291,26 @@ async fn make_primary_on(
     .bind(fmt_time(now()))
     .bind(project_id.to_string())
     .bind(workspace_id.to_owned())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Put a project right that has no primary workspace, or several.
+pub(super) async fn settle_primary_on(
+    conn: &mut AnyConnection,
+    project_id: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE project_workspaces SET is_primary = CASE WHEN id = \
+           (SELECT id FROM project_workspaces WHERE project_id = ? \
+            ORDER BY is_primary DESC, created_at, id LIMIT 1) THEN 1 ELSE 0 END \
+         WHERE project_id = ? AND (SELECT COUNT(*) FROM project_workspaces \
+           WHERE project_id = ? AND is_primary <> 0) <> 1",
+    )
+    .bind(project_id.to_owned())
+    .bind(project_id.to_owned())
+    .bind(project_id.to_owned())
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -435,11 +460,6 @@ impl Store {
         let id = new_id();
         let stamp = fmt_time(now());
         let mut tx = self.begin_write().await?;
-        let others: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM project_workspaces WHERE project_id = ?")
-                .bind(place.project_id.to_string())
-                .fetch_one(&mut *tx)
-                .await?;
         // Of a project that is there, and of this company.
         let made = sqlx::query(
             "INSERT INTO project_workspaces (id, company_id, project_id, name, source_type, cwd, \
@@ -472,9 +492,10 @@ impl Store {
         if made.rows_affected() == 0 {
             return Err(StoreError::NotFound("Project not found".to_owned()).into());
         }
-        if new.is_primary == Some(true) || others == 0 {
+        if new.is_primary == Some(true) {
             make_primary_on(&mut tx, place.project_id, &id.to_string()).await?;
         }
+        settle_primary_on(&mut tx, &place.project_id.to_string()).await?;
         let made = shown_on(&mut tx, place, id).await?;
         tx.commit().await?;
         Ok(made)
@@ -534,6 +555,7 @@ impl Store {
             }
             _ => {}
         }
+        settle_primary_on(&mut tx, &place.project_id.to_string()).await?;
         let changed = shown_on(&mut tx, place, id).await?;
         tx.commit().await?;
         Ok(Some(changed))
@@ -555,11 +577,7 @@ impl Store {
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;
-        if gone["isPrimary"] == true
-            && let Some(next) = oldest_on(&mut tx, place, id).await?
-        {
-            make_primary_on(&mut tx, place.project_id, &next).await?;
-        }
+        settle_primary_on(&mut tx, &place.project_id.to_string()).await?;
         tx.commit().await?;
         Ok(Some(gone))
     }
@@ -592,7 +610,7 @@ mod tests {
             (Some("/"), None, "Local folder"),
             (None, Some("https://host.test/team/app.git"), "app"),
             (None, Some("https://host.test/team/app/?x=1"), "app"),
-            (None, Some("https://host.test"), "https://host.test"),
+            (None, Some("https://me:word@host.test"), "host.test"),
             (None, None, "Workspace"),
         ] {
             assert_eq!(derived_name(cwd, url), name);

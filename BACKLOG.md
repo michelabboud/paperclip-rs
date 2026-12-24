@@ -96,3 +96,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · P10 S5d · When a routine uses a person's own secrets and its agent asks leave for a tool, a yes from anybody else ends the use of those secrets, so the work cannot go on. Let a plain yes without words pass. Source: P10 S5d review. Status: open.
 - 2026-12-24 · People · An owner can still clear a member's role (`PATCH /members/{id}` with null). That person has no rights then; TS gives them an ordinary member's at its next start. Decide which is meant. Source: agent rights review. Status: open.
 - 2026-12-24 · Agents · Saving an agent's settings does not ask which version the form was opened on (TS `expectedConfigurationRevision`), so an older form undoes newer changes. Source: agent settings review. Status: open.
+- 2026-12-24 · P12 S1 · `GET /projects/:id` does not list the workspaces of the project yet; TS pages read them there. Open.
+- 2026-12-24 · P12 S1 · TS refuses to change where a workspace comes from while execution workspaces of a plugin use it. Comes with W2-40. Open.

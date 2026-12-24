@@ -238,7 +238,25 @@ fn has_mask(value: &Value) -> bool {
 /// somewhere else than it was shown is refused, so that it neither
 /// overwrites a secret nor carries one to another place.
 pub(crate) fn unmasked(sent: &Value, saved: &Value) -> Result<Value, ApiError> {
-    restore(sent, saved, &masked(saved))
+    let whole = restore(sent, saved, &masked(saved))?;
+    // Whether something is masked can hang on what stands beside it, such as
+    // the name of a pair. Changed, it must not uncover what was hidden.
+    if uncovers(sent, &masked(&whole)) {
+        return Err(moved());
+    }
+    Ok(whole)
+}
+
+/// Whether a mask in `sent` is none any more in `shown`.
+fn uncovers(sent: &Value, shown: &Value) -> bool {
+    match sent {
+        Value::String(text) => text.contains(REDACTED) && !has_mask(shown),
+        Value::Array(items) => {
+            (items.iter().enumerate()).any(|(at, item)| uncovers(item, &shown[at]))
+        }
+        Value::Object(map) => map.iter().any(|(key, item)| uncovers(item, &shown[key])),
+        _ => false,
+    }
 }
 
 fn moved() -> ApiError {
@@ -271,7 +289,8 @@ fn restore(sent: &Value, saved: &Value, shown: &Value) -> Result<Value, ApiError
 /// An entry of a list has no name to find it by. One that holds a mask has
 /// to be as it was shown, and there must be no doubt which it was: a text
 /// is known by the one before it, as in `--token <secret>`. Those that look
-/// the same are taken in their order, while there are as many as before.
+/// the same are taken in their order, while there are as many as before. An
+/// entry with a `name` no other one has is known by that, and may change.
 fn restore_item(
     items: &[Value],
     at: usize,
@@ -296,6 +315,16 @@ fn restore_item(
         && fits(was[nth])
     {
         return Ok(saved[was[nth]].clone());
+    }
+    let named = |list: &[Value]| -> Option<usize> {
+        let name = item.get("name")?.as_str()?;
+        let mut same = (0..list.len()).filter(|&at| list[at]["name"] == name);
+        same.next().filter(|_| same.next().is_none())
+    };
+    if named(items).is_some()
+        && let Some(was) = named(shown)
+    {
+        return restore(item, &saved[was], &shown[was]);
     }
     let told_by = item.is_object() || flag.as_ref().is_some_and(|flag| !has_mask(flag));
     let mut found = was.into_iter().filter(|&was| told_by && fits(was));
@@ -503,5 +532,45 @@ mod tests {
             "paperclipSkillSync": { "desiredSkills": [{ "key": "review", "versionId": null }] },
         });
         assert_eq!(masked(&plain), plain);
+    }
+
+    #[test]
+    fn a_named_entry_can_change_around_its_masks() {
+        let saved = json!([
+            { "name": "web", "port": 1, "env": { "REGION": "eu" } },
+            { "name": "db", "env": { "REGION": "us" } },
+        ]);
+        let mut sent = masked(&saved);
+        sent[0]["port"] = json!(2);
+        sent.as_array_mut().unwrap().swap(0, 1);
+        let mut whole = saved.clone();
+        whole[0]["port"] = json!(2);
+        whole.as_array_mut().unwrap().swap(0, 1);
+        assert_eq!(unmasked(&sent, &saved).unwrap(), whole);
+        // Two of one name are not told apart once they change.
+        let twice = json!([saved[0], { "name": "web", "env": { "REGION": "us" } }]);
+        let mut sent = masked(&twice);
+        sent[0]["port"] = json!(2);
+        assert!(unmasked(&sent, &twice).is_err());
+    }
+
+    #[test]
+    fn a_new_name_does_not_uncover_a_value() {
+        let saved = json!({ "name": "NPM_TOKEN", "value": "words" });
+        let shown = masked(&saved);
+        assert_eq!(shown["value"], REDACTED);
+        assert_eq!(unmasked(&shown, &saved).unwrap(), saved);
+        for (saved, mut sent) in [
+            (saved.clone(), shown.clone()),
+            (json!([saved]), json!([shown])),
+        ] {
+            let pair = if sent.is_array() {
+                &mut sent[0]
+            } else {
+                &mut sent
+            };
+            pair["name"] = json!("note");
+            assert!(unmasked(&sent, &saved).is_err());
+        }
     }
 }

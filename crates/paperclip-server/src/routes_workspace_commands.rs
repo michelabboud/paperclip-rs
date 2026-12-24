@@ -17,7 +17,7 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_privacy::{note_change, readable_project};
-use crate::routes_project_workspaces::{check_folders_allowed, missing};
+use crate::routes_project_workspaces::{check_folders_allowed, missing, shown};
 use crate::services::trust_preset::{
     ActorSourceTrustState, IssueTrustContext, SourceTrustActor, agent_has_standard_trust,
     resolve_actor_source_trust_state,
@@ -155,14 +155,14 @@ async fn control(
         may_name_folder: false,
     };
     let workspace_id = Uuid::parse_str(&workspace).map_err(|_| missing())?;
-    let shown = async || -> Result<Value, ApiError> {
+    let saved = async || -> Result<Value, ApiError> {
         let all = state.store.project_workspaces(place).await?;
         let own = json!(workspace_id);
         all.into_iter()
             .find(|row| row["id"] == own)
             .ok_or_else(missing)
     };
-    let workspace = shown().await?;
+    let workspace = saved().await?;
     may_run(&state, &actor, place, workspace_id).await?;
     let Some(folder) = workspace["cwd"].as_str() else {
         return Err(ApiError::validation(
@@ -272,6 +272,6 @@ async fn control(
         ));
     }
     Ok(Json(
-        json!({ "workspace": shown().await?, "operation": done }),
+        json!({ "workspace": shown(saved().await?), "operation": done }),
     ))
 }

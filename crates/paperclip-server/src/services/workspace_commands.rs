@@ -189,6 +189,9 @@ pub fn shell_job(
     for (key, value) in own.into_iter().flatten() {
         // A name with one of these cannot be handed to a program.
         let fine = !key.is_empty() && !key.contains(['=', '\0']);
+        // Said as a text, or as agents have it.
+        let plain = Some(&value["value"]).filter(|_| value["type"] == "plain");
+        let value = plain.unwrap_or(value);
         if let Some(value) = value.as_str().filter(|value| fine && !value.contains('\0')) {
             env.insert(key.clone(), render(value, &values));
         }
@@ -320,7 +323,7 @@ mod tests {
     fn a_job_gets_its_own_values_and_none_of_the_servers() {
         let runtime = json!({ "jobs": [{
             "name": "a", "command": "x", "cwd": "web",
-            "env": { "ROOT": "{{workspace.cwd}}", "N": 1, "A=B": "x" },
+            "env": { "ROOT": "{{workspace.cwd}}", "N": 1, "A=B": "x", "P": { "type": "plain", "value": "y" } },
         }] });
         let found = commands(&runtime).remove(0);
         let actor = JobActor {
@@ -330,7 +333,8 @@ mod tests {
         let job = shell_job(&found, "x", &json!({ "cwd": "/srv/site" }), &actor);
         assert_eq!(job.cwd, Path::new("/srv/site/web"));
         assert_eq!(job.env["ROOT"], "/srv/site");
-        let passed = |key: &str| key == "ROOT" || PASSED_ON.contains(&key);
+        assert_eq!(job.env["P"], "y");
+        let passed = |key: &str| ["ROOT", "P"].contains(&key) || PASSED_ON.contains(&key);
         assert!(
             job.env.keys().all(|key| passed(key)),
             "{:?}",
