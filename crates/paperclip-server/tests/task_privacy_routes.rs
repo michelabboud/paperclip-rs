@@ -6807,9 +6807,10 @@ async fn a_run_gets_the_worktree_of_its_task() {
     work(fourth).await.unwrap();
     assert_ne!(bound(fourth).await.unwrap(), tree);
 
-    // The same for what the settings of the project say.
+    // The same for what the settings of the project say. The name stays: what
+    // was made from something else has to be closed first.
     let strategy = json!({ "type": "git_worktree", "provisionCommand": command,
-        "baseRef": "main" });
+        "baseRef": "main", "branchTemplate": "another-name" });
     policy(strategy.clone()).await;
     let set = json!({ "executionWorkspacePolicy": {
         "enabled": true, "defaultMode": "isolated_workspace", "workspaceStrategy": strategy } });
@@ -6818,7 +6819,8 @@ async fn a_run_gets_the_worktree_of_its_task() {
         assert!(work(fourth).await.is_err(), "{key}");
         let (status, told) = w.send("PATCH", &project, key, Some(set.clone())).await;
         assert_eq!(status, ok, "{told}");
-        assert_eq!(work(fourth).await.is_ok(), agreed, "{key}");
+        let done = work(fourth).await;
+        assert_eq!(done.is_ok(), agreed, "{key} {done:?}");
     }
 
     // Who may not read the task reads nothing of what was done for it.
