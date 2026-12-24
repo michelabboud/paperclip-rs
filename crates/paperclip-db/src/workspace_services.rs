@@ -7,6 +7,9 @@ use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::project_workspaces::WorkspacePlace;
+use super::resource_visibility::WORKSPACE_TASKS;
+use super::task_worktrees::{MAKING, is_agreed};
+use super::workspace_operations::{Of, runs_on};
 use super::{Store, StoreError, StoreResult, fmt_time, new_id, now, opt_json, opt_text, text};
 
 /// In one of these a process may be there.
@@ -127,6 +130,42 @@ pub(super) async fn any_live_on(conn: &mut AnyConnection, workspace_id: Uuid) ->
     Ok(count > 0)
 }
 
+/// Why the task cannot be deleted yet. Nobody can reach a workspace any more
+/// that held a task which is gone, so nothing may run there then.
+pub(super) async fn busy_with_task_on(
+    conn: &mut AnyConnection,
+    issue_id: Uuid,
+) -> StoreResult<Option<&'static str>> {
+    let sql = format!(
+        "SELECT w.id, EXISTS (SELECT 1 FROM workspace_runtime_services s \
+           WHERE s.execution_workspace_id = w.id AND s.status IN {LIVE}) AS live \
+         FROM issues i JOIN execution_workspaces w ON w.company_id = i.company_id \
+           AND (w.source_issue_id = i.id OR w.id = i.execution_workspace_id \
+             OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(w.metadata_json) \
+               THEN w.metadata_json ELSE '{{}}' END, '$.{WORKSPACE_TASKS}') held \
+               WHERE held.key = i.id)) \
+         WHERE i.id = ?"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(issue_id.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+    for row in &rows {
+        if row.try_get::<i64, _>("live")? != 0 {
+            return Ok(Some(
+                "Services still run in the workspace of this task. Stop them first.",
+            ));
+        }
+        let id = super::parse_uuid("id", &text(row, "id")?)?;
+        if runs_on(conn, Of::Task, id).await? {
+            return Ok(Some(
+                "A command still runs in the workspace of this task. Try again when it is done.",
+            ));
+        }
+    }
+    Ok(None)
+}
+
 impl Store {
     /// Where services run and what is set up for them, in the shape of a
     /// workspace of a project. The working copy of a task takes over the
@@ -147,10 +186,12 @@ impl Store {
         let row = sqlx::query(
             "SELECT w.provider_type, w.provider_ref, w.repo_url, w.base_ref, w.branch_name, \
                w.project_id, w.project_workspace_id, w.source_issue_id, w.metadata_json, \
-               p.cwd AS project_cwd, p.metadata AS project_metadata, \
+               w.opened_at, p.cwd AS project_cwd, p.metadata AS project_metadata, \
+               j.execution_workspace_policy AS policy, i.id AS task, i.identifier, i.title, \
                COALESCE(i.workspace_refs_unconfirmed, 1) AS refs_unconfirmed \
              FROM execution_workspaces w LEFT JOIN project_workspaces p \
                ON p.id = w.project_workspace_id AND p.company_id = w.company_id \
+             LEFT JOIN projects j ON j.id = w.project_id AND j.company_id = w.company_id \
              LEFT JOIN issues i ON i.id = w.source_issue_id AND i.company_id = w.company_id \
              WHERE w.id = ? AND w.company_id = ? AND w.closed_at IS NULL \
                AND w.status <> 'archived'",
@@ -167,6 +208,22 @@ impl Store {
         let of_project = opt_json(&row, "project_metadata")?.unwrap_or_default();
         let own = Some(&config["workspaceRuntime"]).filter(|own| own.is_object());
         let runtime = own.unwrap_or(&of_project["runtimeConfig"]["workspaceRuntime"]);
+        // What a run was given counts; without that, what the project says now.
+        let policy = opt_json(&row, "policy")?.unwrap_or_default();
+        let strategy = &policy["workspaceStrategy"];
+        let applies = policy["enabled"] == true
+            && matches!(strategy["type"].as_str(), None | Some("git_worktree"));
+        let filled = |value: &Value| {
+            let text = value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            text.map(str::to_owned)
+        };
+        let before = filled(&config["runtimeProvisionCommand"]).or_else(|| {
+            let of_project = applies.then_some(&strategy["runtimeProvisionCommand"]);
+            of_project.and_then(filled)
+        });
         let shown = |key: &str| opt_text(&row, key);
         Ok(Some(json!({
             "id": workspace_id,
@@ -181,9 +238,13 @@ impl Store {
             "projectWorkspaceId": shown("project_workspace_id")?,
             "projectFolder": shown("project_cwd")?,
             "repositoryRoot": metadata["repositoryRoot"],
-            "sourceIssueId": shown("source_issue_id")?,
-            "agreed": super::task_worktrees::is_agreed(&metadata, row.try_get("refs_unconfirmed")?),
-            "runtimeProvisionCommand": config["runtimeProvisionCommand"],
+            "sourceIssueId": shown("task")?,
+            "sourceIssueIdentifier": shown("identifier")?,
+            "sourceIssueTitle": shown("title")?,
+            "taskGone": shown("task")?.is_none(),
+            "making": shown("opened_at")?.is_none() || metadata[MAKING] == true,
+            "agreed": is_agreed(&metadata, row.try_get("refs_unconfirmed")?),
+            "runtimeProvisionCommand": before,
             "runtimeConfig": {
                 "workspaceRuntime": runtime,
                 "desiredState": config["desiredState"],
@@ -407,6 +468,7 @@ impl Store {
             "SELECT w.id, w.company_id FROM execution_workspaces w \
              JOIN projects p ON p.id = w.project_id AND p.archived_at IS NULL \
              JOIN companies c ON c.id = w.company_id AND c.status <> 'archived' \
+             JOIN issues i ON i.id = w.source_issue_id AND i.company_id = w.company_id \
              WHERE w.closed_at IS NULL AND w.status <> 'archived' \
                AND w.provider_type = 'git_worktree' AND w.provider_ref IS NOT NULL \
                AND json_valid(w.metadata_json) \

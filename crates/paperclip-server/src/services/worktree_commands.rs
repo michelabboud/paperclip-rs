@@ -10,7 +10,8 @@ use paperclip_adapters::shell_job::{ShellJob, run_shell_job};
 use paperclip_db::Store;
 use paperclip_db::execution_workspace_close::WorkspaceToClose;
 use paperclip_db::project_workspaces::TaskFolder;
-use paperclip_db::workspace_operations::{NewTaskWorkspaceJob, WorkspaceJobClaim};
+use paperclip_db::workspace_operations::{NewTaskWorkspaceJob, WorkspaceJobClaim, WorkspaceJobEnd};
+use paperclip_db::workspace_services::ServiceSite;
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -20,7 +21,10 @@ use uuid::Uuid;
 use crate::routes_project_workspaces::shown_address;
 use crate::services::run_folder::{RunFolderError, TOO_LONG};
 use crate::services::task_worktree::TaskTree;
-use crate::services::workspace_commands::{WorkspaceCommand, commands, run_filed_job, usual_env};
+use crate::services::workspace_commands::{
+    JobActor, WorkspaceCommand, commands, file_end, run_filed_job, usual_env,
+};
+use crate::services::workspace_services::stop_all;
 
 /// Somebody waits for a workspace to be closed.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -213,7 +217,7 @@ pub async fn prepare(
 /// went well. `workspace` is as the store gives it for services.
 pub async fn before_services(
     workspace: &Value,
-    agent_id: Option<Uuid>,
+    actor: &JobActor,
     company_id: Uuid,
     stop: &CancellationToken,
 ) -> (String, Result<(), String>) {
@@ -230,6 +234,7 @@ pub async fn before_services(
         ("WORKSPACE_BRANCH", of("defaultRef")),
         ("WORKSPACE_BASE_CWD", of("projectFolder")),
         ("WORKSPACE_REPO_ROOT", repository),
+        ("WORKSPACE_SOURCE", "project_primary"),
         ("WORKSPACE_REPO_REF", of("repoRef")),
         ("WORKSPACE_REPO_URL", &shown_address(of("repoUrl"))),
         ("WORKSPACE_CREATED", "false"),
@@ -237,10 +242,13 @@ pub async fn before_services(
         ("PROJECT_WORKSPACE_ID", of("projectWorkspaceId")),
         (
             "AGENT_ID",
-            &agent_id.map(|id| id.to_string()).unwrap_or_default(),
+            &actor.agent_id.map(|id| id.to_string()).unwrap_or_default(),
         ),
+        ("AGENT_NAME", actor.name),
         ("COMPANY_ID", &company_id.to_string()),
         ("ISSUE_ID", of("sourceIssueId")),
+        ("ISSUE_IDENTIFIER", of("sourceIssueIdentifier")),
+        ("ISSUE_TITLE", of("sourceIssueTitle")),
     ]);
     let job = ShellJob {
         command: from_repository(command, Path::new(repository)),
@@ -267,6 +275,54 @@ pub async fn before_services(
         done.stderr.text
     );
     (done.stdout.text, Err(why))
+}
+
+/// End what still runs in the folder of a worktree that is gone, before it is
+/// made again: it would go on in the folder that is not there any more.
+/// Whether something did.
+pub async fn stop_in_lost_folder(
+    store: &Store,
+    issue: &Issue,
+    workspace_id: Uuid,
+    folder: &str,
+) -> Result<bool, RunFolderError> {
+    let site = ServiceSite::Task {
+        company_id: issue.company_id,
+        workspace_id,
+    };
+    let known = store.services_of(site).await?;
+    if !known.iter().any(|service| service.live) {
+        return Ok(false);
+    }
+    let new = NewTaskWorkspaceJob {
+        company_id: issue.company_id,
+        workspace_id,
+        run_id: None,
+        issue_id: Some(issue.id),
+        phase: "workspace_teardown",
+        command: "workspace command stop".to_owned(),
+        cwd: folder.to_owned(),
+        metadata: json!({ "action": "stop", "reason": "folder_gone" }),
+        closing: false,
+        control: None,
+    };
+    let claim = taken(store, &new, &CancellationToken::new()).await?;
+    let done = stop_all(store, site).await;
+    let end = match &done {
+        Ok(()) => WorkspaceJobEnd {
+            succeeded: true,
+            exit_code: Some(0),
+            system: "Stopped the services, as their folder was gone.\n".to_owned(),
+            ..WorkspaceJobEnd::default()
+        },
+        Err(why) => WorkspaceJobEnd {
+            stderr: why.clone(),
+            metadata: json!({ "failureReason": "runtime_control_error" }),
+            ..WorkspaceJobEnd::default()
+        },
+    };
+    file_end(store, &claim, &end).await?;
+    done.map(|()| true).map_err(RunFolderError::Refused)
 }
 
 /// Why a command that is set up does not run.

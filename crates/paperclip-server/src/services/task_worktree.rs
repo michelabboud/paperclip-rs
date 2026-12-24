@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::services::run_folder::RunFolderError;
 use crate::services::workspace_policy::{COMMANDS, filled};
+use crate::services::worktree_commands::stop_in_lost_folder;
 
 const USUAL_BRANCH: &str = "{{issue.identifier}}-{{slug}}";
 const SHARED: &str = "shared_workspace";
@@ -356,6 +357,7 @@ pub async fn worktree_of(
         }
         return Err(refused());
     }
+    let ended = !fresh && !new.taken && stop_in_lost_folder(store, issue, id, &new.folder).await?;
     plan.same_work = !fresh;
     let made = make_worktree(&plan).await.and_then(|made| {
         if fresh && !made.created {
@@ -378,21 +380,26 @@ pub async fn worktree_of(
             return Err(folders.refuse(&err));
         }
     };
-    let details = MadeWorktree {
-        branch: made.branch.clone(),
-        base: made.base.clone(),
-        base_hash: made.base_hash.clone(),
-        branch_created: made.branch_created,
-    };
-    store.open_worktree(id, &details).await?;
     if made.branch_created {
         // Nothing of an earlier one is in it.
         not_agreed = (!agreed).then_some(asked);
     }
     let first = made.created || !claimed.prepared;
-    store
-        .note_worktree_commands(id, &wanted.commands, !first, not_agreed.as_deref())
-        .await?;
+    let details = MadeWorktree {
+        branch: made.branch.clone(),
+        base: made.base.clone(),
+        base_hash: made.base_hash.clone(),
+        branch_created: made.branch_created,
+        commands: wanted.commands.clone(),
+        prepared: !first,
+        not_agreed,
+    };
+    store.open_worktree(id, &details).await?;
+    if ended {
+        let ended = "Services still ran in the folder of this worktree that was gone. They were \
+             stopped, and can be started again.";
+        made.warnings.push(ended.to_owned());
+    }
     if had.is_some() && made.created {
         let lost = if made.branch_created {
             "The worktree of this task was gone, and so was its branch. Both were made anew from \

@@ -242,18 +242,29 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   (`config.workspaceRuntime`) win where an import brought some; people set
   them with E5.
 - S2 Only in worktrees. Another kind of workspace has no folder of its own
-  here. `repair`, HTTPS addresses and workspaces elsewhere are not here.
+  here. `repair`, HTTPS addresses and workspaces elsewhere are not here. A
+  fixed port serves one worktree at a time; TS takes another one. Use "auto".
 - S3 `runtimeProvisionCommand` runs first when one of the services does not
   run yet, in the same operation, for at most 20 minutes. Nothing starts when
-  it fails.
+  it fails. What the last run was given counts, else what the project says now.
 - S4 Nothing starts or runs on a branch that nobody agreed to (K8, K10, K11).
-  What runs can be stopped.
+  What runs can be stopped, also in one that is not whole; after a closing
+  that broke off, by closing it again.
 - S5 An agent that starts or stops them holds the control for its task until
   that is over, or for 30 minutes after its last action. The work on another
-  task is refused meanwhile. People are not bound by it.
+  task is refused meanwhile, that of its manager too. People are not bound by
+  it.
 - S6 Closing stops them first, and fails when one cannot be stopped. A
   closing that fails later leaves them stopped, and still wanted.
 - S7 Those that should run start again with the server, as for a project.
+  Those of worktrees come after all projects, one worktree after the other.
+- S8 A task is not deleted while services or a command run in its workspace:
+  nobody could reach them any more. Nothing starts where the task is gone.
+- S9 Nothing starts in a worktree that git is making, or that is gone; TS
+  makes it again then, here the next run does. It ends services first that
+  still run in the lost folder.
+- Open: `paperclipControlIssueWorkspaceServices`, the tool for agents, still
+  refuses. It needs a client that waits longer than 30 seconds (E6).
 
 ## Decisions for the worktree of a run (E2d)
 

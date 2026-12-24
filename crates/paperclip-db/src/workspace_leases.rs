@@ -13,7 +13,8 @@ use super::{StoreError, StoreResult, fmt_time, new_id, now};
 /// work of the one before goes on.
 const LEASE: Duration = Duration::from_secs(30 * 60);
 const HELD: &str = "The work on another task controls the services of this workspace at the \
-     moment. Try again when that task is done, or half an hour after its last action.";
+     moment. Do not try again at once: wait until that task is done, or half an hour after its \
+     last action.";
 
 /// Whether the task or run that holds it is over. An agent alone is never.
 async fn is_over(conn: &mut AnyConnection, company_id: Uuid, owner: &str) -> StoreResult<bool> {
@@ -44,8 +45,19 @@ pub(super) async fn claim_on(
     workspace_id: Uuid,
     control: &WorkspaceControl,
 ) -> StoreResult<()> {
+    // The work the agent does it for, also when it is on another task than
+    // the one the workspace is of.
+    let of_run: Option<String> = sqlx::query_scalar(
+        "SELECT issue_id FROM heartbeat_runs WHERE id = ? AND company_id = ? \
+         AND issue_id IS NOT NULL",
+    )
+    .bind(control.run_id.map(|id| id.to_string()))
+    .bind(company_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let issue_id = of_run.or(control.issue_id.map(|id| id.to_string()));
     // The task lasts longer than one run of it.
-    let owner = match (control.issue_id, control.run_id) {
+    let owner = match (&issue_id, control.run_id) {
         (Some(id), _) => format!("issue:{id}"),
         (None, Some(id)) => format!("run:{id}"),
         (None, None) => format!("agent:{}", control.agent_id),
@@ -83,7 +95,7 @@ pub(super) async fn claim_on(
     .bind(company_id.to_string())
     .bind(workspace_id.to_string())
     .bind(&owner)
-    .bind(control.issue_id.map(|id| id.to_string()))
+    .bind(issue_id)
     .bind(control.run_id.map(|id| id.to_string()))
     .bind(control.agent_id.to_string())
     .bind(control.action.clone())
