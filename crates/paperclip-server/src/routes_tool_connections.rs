@@ -1091,32 +1091,14 @@ pub(crate) async fn delete_tool_connection(
             "Remove this connection pool through its revision-checked pool settings.",
         ));
     }
-    // The transaction deletes the tokens that GitHub is told to end.
-    let of = std::slice::from_ref(&existing);
-    let leaving =
-        crate::routes_github_oauth::Leaving::of(&state, existing.company_id, of, |_| true).await?;
-    let row = state
-        .store
-        .archive_tool_connection(existing.company_id, existing.id)
-        .await;
-    let row = match row {
-        Ok(Some(row)) => row,
-        other => {
-            leaving.let_go(&state).await;
-            return Err(match other {
-                Err(error) => error.into(),
-                _ => ApiError::not_found(NOT_FOUND),
-            });
-        }
-    };
-    leaving.end(&state).await;
-    log_connection_activity(
-        &state,
-        &actor,
-        existing.company_id,
-        "tool_connection.archived",
-        &row,
-    )
-    .await;
+    let (company_id, id) = (existing.company_id, existing.id);
+    let store = state.store.clone();
+    let removal = async move { store.archive_tool_connection(company_id, id).await };
+    let of = vec![existing];
+    let removed =
+        crate::routes_github_oauth::remove_with_sign_ins(&state, company_id, of, |_| true, removal);
+    let (row, _) = removed.await?;
+    let row = row.ok_or_else(|| ApiError::not_found(NOT_FOUND))?;
+    log_connection_activity(&state, &actor, company_id, "tool_connection.archived", &row).await;
     ok(connection_json(&row))
 }

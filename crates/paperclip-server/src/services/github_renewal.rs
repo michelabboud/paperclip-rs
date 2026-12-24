@@ -38,6 +38,13 @@ const DRAIN: Duration = Duration::from_secs(35);
 /// Those that go on, whoever waits for them.
 static RENEWING: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
 
+/// Do this also when nobody waits for it any more. The server ends after it.
+pub(crate) fn on_its_own<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    RENEWING.spawn(work)
+}
+
 /// Sign-ins GitHub refused, by grant, with when they were last renewed. They
 /// are renewed before their time.
 #[derive(Debug, Clone, Default)]

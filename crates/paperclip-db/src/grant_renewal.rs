@@ -150,26 +150,41 @@ impl Store {
 
     /// Take the lease of a grant that is about to be removed, also from whoever
     /// renews it: they save nothing then, and end the token they got. So the
-    /// token that is saved stays the last one.
+    /// token that is saved stays the last one. `Some(true)` when somebody had
+    /// it, and may have spent the refresh token; `None` when it is not in use.
     pub async fn hold_grant_for_removal(
         &self,
         company_id: Uuid,
         grant_id: &str,
         lease_id: &str,
         until: &str,
-    ) -> StoreResult<bool> {
-        let done = sqlx::query(
+    ) -> StoreResult<Option<bool>> {
+        let mut tx = self.begin_write().await?;
+        let before = sqlx::query(
+            "SELECT refresh_lease_id FROM connection_grants \
+             WHERE id = ? AND company_id = ? AND status = 'active'",
+        )
+        .bind(grant_id)
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(before) = before else {
+            return Ok(None);
+        };
+        let taken = opt_text(&before, "refresh_lease_id")?.is_some();
+        sqlx::query(
             "UPDATE connection_grants SET refresh_lease_id = ?, refresh_lease_expires_at = ?, \
-             updated_at = ? WHERE id = ? AND company_id = ? AND status = 'active'",
+             updated_at = ? WHERE id = ? AND company_id = ?",
         )
         .bind(lease_id)
         .bind(until)
         .bind(fmt_time(now()))
         .bind(grant_id)
         .bind(company_id.to_string())
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
-        Ok(done.rows_affected() > 0)
+        tx.commit().await?;
+        Ok(Some(taken))
     }
 
     /// The refresh token was not used, so that somebody can try again.
