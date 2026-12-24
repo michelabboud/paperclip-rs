@@ -7569,9 +7569,8 @@ async fn a_worktree_is_closed_without_losing_work() {
     set.await.unwrap();
     assert_eq!(sweep(&state, &mut stayed).await, 2);
     assert!(!never.exists());
-    let set = w
-        .store
-        .set_project_execution_policy(w.company, site, &json!({}));
+    let none = json!({});
+    let set = w.store.set_project_execution_policy(w.company, site, &none);
     set.await.unwrap();
     for (name, _, path, folder) in &all {
         let gone = ["merged", "cancelled"].contains(name);
