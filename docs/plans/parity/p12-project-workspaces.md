@@ -86,20 +86,32 @@ S1, S2, then the plan for W2-40, then S3 with it. S1 needs nothing else.
 
 For S2:
 
-- J1 A job runs with the rights of the server's own user, as in TS. People
-  who may assign work start one. An agent does where it, or one that
-  reports to it, has an open task in that workspace, or as the CEO; an
-  agent whose work is not trusted never does.
-- J2 A job sees `PATH`, `HOME` and the like, and the values set for it. TS
-  hands on everything the server has but its own settings, and so also the
-  keys of AI providers.
+- J1 A job runs with the rights of the server's own user, as in TS, and can
+  read what that user can. So naming a command takes `agents:configure`,
+  like the command of an agent; TS asks for no right of its own. Whoever
+  may assign work can start a job that is there; in TS every member who is
+  no viewer. An agent does where it, or one that reports to it, has an open
+  task in that workspace, or as the CEO. A task that names no workspace
+  counts for the primary one of its project. Neither the run nor that task
+  may be one whose work is not trusted; TS refuses when any open task there
+  is of that kind.
+- J2 A job sees `PATH`, `HOME`, certificates and the like, and the values
+  set for it. TS hands on everything the server has but its own settings,
+  and so also the keys of AI providers. Settings of a proxy have to be set
+  for the job. Values under the name of a secret are taken out of what the
+  job says.
 - J3 One job at a time per workspace; the database makes sure of it. TS
   only does so for execution workspaces. A job left as running by a server
-  that stopped is filed as failed when the next one starts.
-- J4 A job ends after four hours, and is stopped with all it started. The
-  last 256 KiB of each output are kept, in the database and not in a file.
+  that stopped is filed as failed when the next one starts, after a minute.
+  Two workspaces with one folder are two. While a job runs its workspace is
+  not deleted.
+- J4 A job ends after four hours, or when the server stops, and is stopped
+  with all it started, but for what left its session. There is no way yet
+  to stop one by hand (S3). The last 256 KiB of each output are kept, in
+  the database and not in a file.
 - J5 A job goes on when the caller goes away. It is filed once, where TS
-  files the request and the job, and the feed tells of failed ones too.
+  files the request and the job, and the feed tells of failed ones too. A
+  job with a `disabledReason` is refused.
 - J6 `start`, `stop` and `restart` answer that this server cannot do it
   yet, until S3.
 

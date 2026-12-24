@@ -206,7 +206,8 @@ seconds. A second Ctrl-C or SIGTERM sent more than two seconds after
 the first kills the running agents and exits at once. Exit codes: 0
 after a clean stop, 1 when the 135 seconds ran out, 130 or 143 after
 a second signal. Interrupted runs are marked cancelled and are not
-started again; wake the agent to continue. Work cut off without a
+started again; wake the agent to continue. Jobs of workspaces are
+stopped as well and filed as failed. Work cut off without a
 clean stop is recovered about a minute later by a running server. Do not reach
 for SIGKILL first — a killed process can leave the SQLite WAL
 uncheckpointed (recoverable, but avoidable).

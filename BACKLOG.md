@@ -98,3 +98,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · Agents · Saving an agent's settings does not ask which version the form was opened on (TS `expectedConfigurationRevision`), so an older form undoes newer changes. Source: agent settings review. Status: open.
 - 2026-12-24 · P12 S1 · `GET /projects/:id` does not list the workspaces of the project yet; TS pages read them there. Open.
 - 2026-12-24 · P12 S1 · TS refuses to change where a workspace comes from while execution workspaces of a plugin use it. Comes with W2-40. Open.
+- 2026-12-24 · P12 S2 · What jobs of workspaces said is kept (up to some 3 MB each) and nothing removes it; no route reads the whole of it yet. Comes with W2-40. Open.

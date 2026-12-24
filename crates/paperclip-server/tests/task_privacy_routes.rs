@@ -4539,17 +4539,13 @@ async fn jobs_run_in_the_folder_of_their_workspace() {
     assert_eq!(done["metadata"]["workspaceCommandId"], "job:where");
     assert_eq!(body["workspace"]["id"], json!(id));
 
-    // An agent does once it has an open task there.
+    // An agent does once it has an open task there, which is where the work
+    // of a task without a workspace of its own happens.
     let task = w.task("Here", None).await;
     w.exec(
-        "UPDATE issues SET project_id = ?1, project_workspace_id = ?2, assignee_agent_id = ?3, \
-         status = 'todo' WHERE id = ?4",
-        &[
-            &site.to_string(),
-            &id,
-            &w.agent.to_string(),
-            &task.to_string(),
-        ],
+        "UPDATE issues SET project_id = ?1, assignee_agent_id = ?2, status = 'todo' \
+         WHERE id = ?3",
+        &[&site.to_string(), &w.agent.to_string(), &task.to_string()],
     )
     .await;
     let (status, body) = ask(AGENT, "run", "job:where").await;
@@ -4569,6 +4565,9 @@ async fn jobs_run_in_the_folder_of_their_workspace() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let answer = ask(STRANGER, "run", "job:where").await;
+        // Nor is it taken away meanwhile.
+        let gone = w.send("DELETE", &base, STRANGER, None).await;
+        assert_eq!(gone.0, StatusCode::CONFLICT, "{}", gone.1);
         std::fs::write(cwd.join("go"), "").unwrap();
         answer
     };
@@ -4615,7 +4614,7 @@ async fn a_job_outlives_its_caller() {
         project_id: vault,
         may_name_folder: true,
     };
-    let command = "touch began; sleep 1; touch ended";
+    let command = "touch began; while [ ! -e go ]; do sleep 0.1; done; touch ended";
     let config = json!({ "workspaceRuntime": { "jobs": [{ "id": "j", "command": command }] } });
     let new = WorkspaceChange {
         cwd: Some(Some(folder.to_string_lossy().into_owned())),
@@ -4641,6 +4640,7 @@ async fn a_job_outlives_its_caller() {
         answer = w.send("POST", &path, STRANGER, Some(body)) => panic!("{answer:?}"),
         () = began => {}
     }
+    std::fs::write(folder.join("go"), "").unwrap();
     let filed = async {
         loop {
             let status: String = sqlx::query_scalar("SELECT status FROM workspace_operations")
@@ -4829,5 +4829,147 @@ async fn folders_are_for_the_installations_administrators_and_agents_need_trust(
     )
     .await;
     let (status, _) = w.send("POST", &list, ADMIN, Some(here)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// Who may say what runs, and who may only start it.
+#[cfg(unix)]
+#[tokio::test]
+async fn naming_a_command_takes_more_than_starting_it() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    let w = World::new().await;
+    w.plain_member().await;
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let runtime = json!({ "jobs": [
+        { "name": "a", "command": "echo $API_TOKEN $REGION", "env": {
+            "API_TOKEN": "very-hidden", "REGION": "eu" } },
+        { "name": "slow", "command": "touch began; sleep 60" },
+    ] });
+    let config = json!({ "workspaceRuntime": runtime });
+    let folder = work_folder();
+    let new = WorkspaceChange {
+        cwd: Some(Some(folder.to_string_lossy().into_owned())),
+        setup_command: Some(Some("make".to_owned())),
+        runtime_config: Some(config.as_object().cloned()),
+        ..Default::default()
+    };
+    let made = w.store.create_project_workspace(place, &new).await.unwrap();
+    let list = format!("/api/projects/{site}/workspaces");
+    let base = format!("{list}/{}", made["id"].as_str().unwrap());
+    let run = format!("{base}/runtime-commands/run");
+    let first = json!({ "workspaceCommandId": "job:a" });
+    let start = async |key: &str| w.send("POST", &run, key, Some(first.clone())).await;
+    let (ok, forbidden) = (StatusCode::OK, StatusCode::FORBIDDEN);
+
+    // Someone who may assign work, and nothing else.
+    w.exec(
+        "INSERT INTO principal_permission_grants (id, company_id, principal_type, principal_id, \
+         permission_key, created_at, updated_at) SELECT 'p', ?1, 'user', id, 'tasks:assign', \
+         ?2, ?2 FROM \"user\" WHERE email = 'plain@example.test'",
+        &[&w.company.to_string(), STAMP],
+    )
+    .await;
+    let other = json!({ "workspaceRuntime": { "jobs": [{ "name": "a", "command": "id" }] } });
+    for body in [
+        json!({ "runtimeConfig": other }),
+        json!({ "runtimeConfig": null }),
+        json!({ "setupCommand": "id" }),
+        json!({ "cleanupCommand": "id" }),
+    ] {
+        let (status, told) = w.send("PATCH", &base, PLAIN, Some(body.clone())).await;
+        assert_eq!(status, forbidden, "{body} {told}");
+        let mut new = body.clone();
+        new["repoUrl"] = json!("https://host.test/a");
+        if body["runtimeConfig"] != Value::Null || body.get("runtimeConfig").is_none() {
+            let (status, told) = w.send("POST", &list, PLAIN, Some(new)).await;
+            assert_eq!(status, forbidden, "{body} {told}");
+        }
+    }
+    // The page sends all of it back; only the name is new.
+    let (_, rows) = w.send("GET", &list, PLAIN, None).await;
+    let mut body = rows[0].clone();
+    body["name"] = json!("Other");
+    let (status, told) = w.send("PATCH", &base, PLAIN, Some(body)).await;
+    assert_eq!(status, ok, "{told}");
+    let (status, told) = start(PLAIN).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(told["operation"]["stdoutExcerpt"], "*** eu\n");
+    assert!(!told.to_string().contains("very-hidden"), "{told}");
+
+    // An agent through the one that reports to it, or as the CEO.
+    assert_eq!(start(AGENT).await.0, forbidden);
+    let (kind, empty) = (AdapterType::new("process").unwrap(), json!({}));
+    let report = w.store.create_agent(
+        w.company,
+        "Report",
+        AgentRole::Engineer,
+        &kind,
+        &empty,
+        None,
+        false,
+    );
+    let report = report.await.unwrap().id;
+    w.exec(
+        "UPDATE agents SET reports_to = ?1 WHERE id = ?2",
+        &[&w.agent.to_string(), &report.to_string()],
+    )
+    .await;
+    let task = w.task("Here", Some(site)).await;
+    w.exec(
+        "UPDATE issues SET assignee_agent_id = ?1, status = 'todo' WHERE id = ?2",
+        &[&report.to_string(), &task.to_string()],
+    )
+    .await;
+    assert_eq!(start(AGENT).await.0, ok);
+    w.run("DELETE FROM issues WHERE id = ?", task).await;
+    assert_eq!(start(AGENT).await.0, forbidden);
+    w.run("UPDATE agents SET role = 'ceo' WHERE id = ?", w.agent)
+        .await;
+    assert_eq!(start(AGENT).await.0, ok);
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    w.exec(
+        "UPDATE agents SET permissions = ?1 WHERE id = ?2",
+        &[&low.to_string(), &w.agent.to_string()],
+    )
+    .await;
+    assert_eq!(start(AGENT).await.0, forbidden);
+
+    // When the server stops, so does the job, and says so.
+    let config = Config::from_getter(|_| None).unwrap();
+    let state = AppState::new(w.store.clone(), config);
+    let (stop, jobs) = (state.shutdown.clone(), state.workspace_jobs.clone());
+    let w = World {
+        router: app(state),
+        ..w
+    };
+    let body = json!({ "workspaceCommandId": "job:slow" });
+    let slow = w.send("POST", &run, STRANGER, Some(body));
+    let stopped = async {
+        while !folder.join("began").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+    };
+    let limit = std::time::Duration::from_secs(30);
+    let both = async { tokio::join!(slow, stopped) };
+    let ((status, told), ()) = tokio::time::timeout(limit, both).await.unwrap();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{told}");
+    assert!(told["error"].as_str().unwrap().contains("server stopped"));
+    jobs.close();
+    tokio::time::timeout(limit, jobs.wait()).await.unwrap();
+
+    // An installation that only runs agents elsewhere runs no jobs.
+    let experimental = json!({ "enableManagedSandboxOnly": true });
+    w.store
+        .set_instance_experimental(&experimental)
+        .await
+        .unwrap();
+    let (status, _) = w.send("POST", &run, STRANGER, Some(first)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }

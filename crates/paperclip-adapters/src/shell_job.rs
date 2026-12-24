@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::{LocalChild, PIPE_DRAIN_TIMEOUT, drain_reader, terminate_group};
 
@@ -23,6 +24,8 @@ pub struct ShellJob {
     /// All it gets to see; nothing of the server's own is added.
     pub env: BTreeMap<String, String>,
     pub timeout: Duration,
+    /// Cancelled when the server stops.
+    pub stop: CancellationToken,
 }
 
 /// The last part of what a command wrote.
@@ -39,6 +42,8 @@ pub struct ShellOutcome {
     /// `None` when a signal ended it.
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    /// The server stopped it before it ended.
+    pub stopped: bool,
     pub stdout: ShellOutput,
     pub stderr: ShellOutput,
 }
@@ -126,11 +131,15 @@ pub async fn run_shell_job(job: ShellJob) -> std::io::Result<ShellOutcome> {
     if let Some(stream) = child.take_stderr() {
         readers.push(read_into(stream, Arc::clone(&stderr)));
     }
-    let mut timed_out = false;
+    let (mut timed_out, mut stopped) = (false, false);
     let status = tokio::select! {
         status = child.wait() => status,
         () = tokio::time::sleep(job.timeout) => {
             timed_out = true;
+            terminate_group(&mut child, STOP_GRACE).await
+        }
+        () = job.stop.cancelled() => {
+            stopped = true;
             terminate_group(&mut child, STOP_GRACE).await
         }
     };
@@ -141,7 +150,7 @@ pub async fn run_shell_job(job: ShellJob) -> std::io::Result<ShellOutcome> {
     }
     let exit_code = match status {
         Ok(status) => status.code(),
-        Err(_) if timed_out => None,
+        Err(_) if timed_out || stopped => None,
         Err(err) => return Err(err),
     };
     let output = |tail: &Mutex<Tail>| {
@@ -149,8 +158,9 @@ pub async fn run_shell_job(job: ShellJob) -> std::io::Result<ShellOutcome> {
         tail.finish()
     };
     Ok(ShellOutcome {
-        exit_code: exit_code.filter(|_| !timed_out),
+        exit_code: exit_code.filter(|_| !timed_out && !stopped),
         timed_out,
+        stopped,
         stdout: output(&stdout),
         stderr: output(&stderr),
     })
@@ -161,6 +171,10 @@ mod tests {
     use super::*;
 
     async fn run(command: &str, timeout: Duration) -> ShellOutcome {
+        run_until(command, timeout, CancellationToken::new()).await
+    }
+
+    async fn run_until(command: &str, timeout: Duration, stop: CancellationToken) -> ShellOutcome {
         let env = [("PATH", "/usr/bin:/bin"), ("GIVEN", "yes")];
         run_shell_job(ShellJob {
             command: command.to_owned(),
@@ -169,6 +183,7 @@ mod tests {
                 .map(|(key, value)| (key.to_owned(), value.to_owned()))
                 .into(),
             timeout,
+            stop,
         })
         .await
         .unwrap()
@@ -216,6 +231,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_command_ends_with_the_server() {
+        let stop = CancellationToken::new();
+        let later = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            later.cancel();
+        });
+        let done = run_until("trap 'echo bye; exit 0' TERM; sleep 60 & wait", LONG, stop).await;
+        assert!(done.stopped && !done.timed_out);
+        assert_eq!(done.exit_code, None);
+        assert_eq!(done.stdout.text, "bye\n");
+    }
+
+    #[tokio::test]
     async fn a_command_out_of_time_is_stopped_with_its_helpers() {
         let started = std::time::Instant::now();
         let done = run("sleep 60 & echo $!; wait", Duration::from_millis(500)).await;
@@ -224,7 +253,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
         #[cfg(target_os = "linux")]
         {
-            let helper = done.stdout.text.trim();
+            let helper: u32 = done.stdout.text.trim().parse().unwrap();
             let stat = std::fs::read_to_string(format!("/proc/{helper}/stat"));
             let alive = stat.is_ok_and(|stat| {
                 let state = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start());

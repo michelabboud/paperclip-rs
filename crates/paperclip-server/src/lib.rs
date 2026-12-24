@@ -191,6 +191,10 @@ pub struct AppState {
     /// chain: PAPERCLIP_AGENT_JWT_SECRET → BETTER_AUTH_SECRET →
     /// config signing secret); None disables mint/verify.
     pub runtime_tools_secret: Option<String>,
+    /// Cancelled when the server stops.
+    pub shutdown: tokio_util::sync::CancellationToken,
+    /// Jobs of workspaces, which outlive the requests that start them.
+    pub workspace_jobs: tokio_util::task::TaskTracker,
     ready: watch::Sender<bool>,
 }
 
@@ -281,6 +285,8 @@ impl AppState {
                 })
                 .unwrap_or_else(|| "local-host".to_owned()),
             trusted_runtime_host,
+            shutdown: Default::default(),
+            workspace_jobs: Default::default(),
             runtime_tools_secret,
             ready: tx,
         }

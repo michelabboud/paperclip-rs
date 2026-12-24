@@ -21,7 +21,7 @@ const SECRET_NOUNS: [&str; 8] = [
 ];
 
 /// Whether what goes by this name is a secret. The key of a skill is not.
-fn is_secret_name(name: &str) -> bool {
+pub(crate) fn is_secret_name(name: &str) -> bool {
     is_credential_key(name) && !matches!(name, "key" | "skillKey")
 }
 

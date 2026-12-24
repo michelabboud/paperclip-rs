@@ -7,16 +7,21 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use paperclip_adapters::shell_job::{ShellJob, ShellOutput, run_shell_job};
-use paperclip_db::Store;
-use paperclip_db::workspace_operations::{OPERATION_BEAT, WorkspaceJobEnd};
+use paperclip_db::workspace_operations::{OPERATION_BEAT, WorkspaceJobClaim, WorkspaceJobEnd};
+use paperclip_db::{Store, StoreError, StoreResult};
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+use crate::services::agent_config::is_secret_name;
 
 /// Builds and test suites take long; a job that hangs ends some time.
 const JOB_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
+/// How often to try again to file how a job ended, waiting longer each time.
+const FILING_RETRIES: u32 = 6;
 /// What a program needs of the server's surroundings. Its keys and
 /// settings are not among them.
-const PASSED_ON: [&str; 10] = [
+const PASSED_ON: [&str; 13] = [
     "PATH",
     "HOME",
     "USER",
@@ -27,6 +32,9 @@ const PASSED_ON: [&str; 10] = [
     "TZ",
     "TMPDIR",
     "SystemRoot",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +168,7 @@ pub fn shell_job(
     text: &str,
     workspace: &Value,
     actor: &JobActor,
+    stop: CancellationToken,
 ) -> ShellJob {
     let of = |key: &str| workspace[key].as_str().unwrap_or_default().to_owned();
     let folder = of("cwd");
@@ -178,6 +187,7 @@ pub fn shell_job(
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let cwd = match below.strip_prefix("~/") {
         Some(below) => home().map_or_else(|| Path::new(&folder).join(below), |h| h.join(below)),
+        None if below == "~" => home().unwrap_or_else(|| PathBuf::from(&folder)),
         None if below == "." => PathBuf::from(&folder),
         None => Path::new(&folder).join(&below),
     };
@@ -201,6 +211,7 @@ pub fn shell_job(
         cwd,
         env,
         timeout: JOB_TIMEOUT,
+        stop,
     }
 }
 
@@ -214,13 +225,33 @@ fn output_facts(stdout: &ShellOutput, stderr: &ShellOutput) -> Value {
     })
 }
 
-/// Run a job whose operation is filed as running, and file its end.
+/// Values set for the job under the name of a secret.
+fn own_secrets(command: &WorkspaceCommand) -> Vec<String> {
+    let env = command.raw.get("env").and_then(Value::as_object);
+    let mut found: Vec<String> = env
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| is_secret_name(name))
+        .filter_map(|(_, value)| value.as_str().or_else(|| value["value"].as_str()))
+        .filter(|value| value.len() >= 4)
+        .map(str::to_owned)
+        .collect();
+    found.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    found
+}
+
+/// Run a job that is filed as running, and file its end.
 pub async fn run_filed_job(
-    store: Store,
-    operation: Uuid,
-    name: String,
+    store: &Store,
+    claim: &WorkspaceJobClaim,
+    command: &WorkspaceCommand,
     job: ShellJob,
-) -> paperclip_db::StoreResult<Value> {
+) -> StoreResult<Value> {
+    let secrets = own_secrets(command);
+    let without = |text: String| {
+        let hide = |text: String, secret: &String| text.replace(secret.as_str(), "***");
+        secrets.iter().fold(text, hide)
+    };
     let run = run_shell_job(job);
     tokio::pin!(run);
     let mut beat = tokio::time::interval(OPERATION_BEAT);
@@ -228,8 +259,8 @@ pub async fn run_filed_job(
         tokio::select! {
             outcome = &mut run => break outcome,
             _ = beat.tick() => {
-                if let Err(err) = store.beat_workspace_job(operation).await {
-                    tracing::warn!(?err, %operation, "could not say that a job still runs");
+                if let Err(err) = store.beat_workspace_job(claim.id()).await {
+                    tracing::warn!(?err, id = %claim.id(), "could not say that a job still runs");
                 }
             }
         }
@@ -238,16 +269,20 @@ pub async fn run_filed_job(
         Ok(done) => {
             let succeeded = done.exit_code == Some(0);
             let mut metadata = output_facts(&done.stdout, &done.stderr);
-            let mut stderr = done.stderr.text;
+            let mut stderr = without(done.stderr.text);
             if done.timed_out {
                 metadata["failureReason"] = json!("runtime_control_timeout");
                 stderr.push_str("\nThe job took too long and was stopped.");
+            } else if done.stopped {
+                metadata["failureReason"] = json!("runtime_control_error");
+                stderr.push_str("\nThe server stopped, and the job with it.");
             }
+            let name = &command.name;
             let system = succeeded.then(|| format!("Completed workspace job \"{name}\"\n"));
             WorkspaceJobEnd {
                 succeeded,
                 exit_code: done.exit_code,
-                stdout: done.stdout.text,
+                stdout: without(done.stdout.text),
                 stderr,
                 system: system.unwrap_or_default(),
                 metadata,
@@ -259,7 +294,19 @@ pub async fn run_filed_job(
             ..WorkspaceJobEnd::default()
         },
     };
-    store.finish_workspace_job(operation, &end).await
+    // A busy database must not cost the result of a long job.
+    let mut wait = Duration::from_millis(500);
+    for _ in 0..FILING_RETRIES {
+        match store.finish_workspace_job(claim.id(), &end).await {
+            Err(StoreError::Database(err)) => {
+                tracing::warn!(?err, id = %claim.id(), "filing the end of a job again");
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+            }
+            filed => return filed,
+        }
+    }
+    store.finish_workspace_job(claim.id(), &end).await
 }
 
 #[cfg(test)]
@@ -330,7 +377,13 @@ mod tests {
             agent_id: None,
             name: "Board",
         };
-        let job = shell_job(&found, "x", &json!({ "cwd": "/srv/site" }), &actor);
+        let job = shell_job(
+            &found,
+            "x",
+            &json!({ "cwd": "/srv/site" }),
+            &actor,
+            Default::default(),
+        );
         assert_eq!(job.cwd, Path::new("/srv/site/web"));
         assert_eq!(job.env["ROOT"], "/srv/site");
         assert_eq!(job.env["P"], "y");

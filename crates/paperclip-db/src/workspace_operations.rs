@@ -2,10 +2,12 @@
 //! `services/workspace-operations.ts`): one row per command, from its start
 //! to its end.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::{
@@ -40,6 +42,52 @@ pub struct WorkspaceJobEnd {
     pub system: String,
     /// Added to what is known of the command.
     pub metadata: Value,
+}
+
+/// The commands this process runs. One of them is never taken for left
+/// behind, however late it says that it still runs.
+static LIVE: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
+
+fn live() -> MutexGuard<'static, BTreeSet<Uuid>> {
+    LIVE.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// A command filed as running, for as long as this process sees to it.
+#[derive(Debug)]
+pub struct WorkspaceJobClaim(Uuid);
+
+impl WorkspaceJobClaim {
+    fn new() -> Self {
+        let id = new_id();
+        live().insert(id);
+        Self(id)
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.0
+    }
+}
+
+impl Drop for WorkspaceJobClaim {
+    fn drop(&mut self) {
+        live().remove(&self.0);
+    }
+}
+
+/// Whether a command runs in the workspace, and is not left behind.
+pub(super) async fn runs_on(conn: &mut AnyConnection, workspace_id: Uuid) -> StoreResult<bool> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, updated_at FROM workspace_operations \
+         WHERE project_workspace_id = ? AND status = 'running'",
+    )
+    .bind(workspace_id.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    let since = fmt_time(now() - ABANDONED_AFTER);
+    let live = live();
+    Ok(rows
+        .iter()
+        .any(|(id, seen)| *seen >= since || Uuid::parse_str(id).is_ok_and(|id| live.contains(&id))))
 }
 
 fn excerpt(value: &str) -> Option<String> {
@@ -79,33 +127,28 @@ fn operation_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
 impl Store {
     /// Take the workspace for this command. `None` while another one runs
     /// there.
-    pub async fn start_workspace_job(&self, job: &NewWorkspaceJob) -> StoreResult<Option<Uuid>> {
+    pub async fn start_workspace_job(
+        &self,
+        job: &NewWorkspaceJob,
+    ) -> StoreResult<Option<WorkspaceJobClaim>> {
         let mut tx = self.begin_write().await?;
-        let at = now();
-        let stamp = fmt_time(at);
+        if runs_on(&mut tx, job.workspace_id).await? {
+            return Ok(None);
+        }
+        let stamp = fmt_time(now());
         // A server that stopped in the middle left its command as running.
         sqlx::query(
             "UPDATE workspace_operations SET status = 'failed', finished_at = ?, updated_at = ?, \
              stderr_excerpt = 'The server stopped before this command ended.' \
-             WHERE project_workspace_id = ? AND status = 'running' AND updated_at < ?",
-        )
-        .bind(&stamp)
-        .bind(&stamp)
-        .bind(job.workspace_id.to_string())
-        .bind(fmt_time(at - ABANDONED_AFTER))
-        .execute(&mut *tx)
-        .await?;
-        let running: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM workspace_operations \
              WHERE project_workspace_id = ? AND status = 'running'",
         )
+        .bind(&stamp)
+        .bind(&stamp)
         .bind(job.workspace_id.to_string())
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await?;
-        if running > 0 {
-            return Ok(None);
-        }
-        let id = new_id();
+        let claim = WorkspaceJobClaim::new();
+        let id = claim.id();
         let made = sqlx::query(
             "INSERT INTO workspace_operations (id, company_id, project_workspace_id, phase, \
              command, cwd, status, metadata, started_at, created_at, updated_at) \
@@ -130,7 +173,7 @@ impl Store {
             ));
         }
         tx.commit().await?;
-        Ok(Some(id))
+        Ok(Some(claim))
     }
 
     /// The command still runs.
@@ -207,38 +250,36 @@ impl Store {
         Ok(shown)
     }
 
-    /// The open tasks whose work happens in this workspace, each with
-    /// whether it is on this agent or on one that reports to it.
+    /// The open tasks this agent, or one that reports to it, has in the
+    /// workspace. One that names no workspace is worked on in the primary one
+    /// of its project.
     pub async fn open_workspace_tasks(
         &self,
         company_id: Uuid,
         workspace_id: Uuid,
         agent_id: Uuid,
-    ) -> StoreResult<Vec<(Uuid, bool)>> {
+    ) -> StoreResult<Vec<Uuid>> {
         // UNION stops at agents that report to each other in a circle.
-        let rows = sqlx::query(
+        let ids: Vec<String> = sqlx::query_scalar(
             "WITH RECURSIVE team (id) AS ( \
                SELECT id FROM agents WHERE id = ? AND company_id = ? \
                UNION SELECT a.id FROM agents a JOIN team t ON a.reports_to = t.id \
                  WHERE a.company_id = ? AND a.status <> 'terminated') \
-             SELECT i.id, CASE WHEN i.assignee_agent_id IN (SELECT id FROM team) \
-               THEN 1 ELSE 0 END AS own \
-             FROM issues i WHERE i.company_id = ? AND i.project_workspace_id = ? \
+             SELECT i.id FROM issues i JOIN project_workspaces w ON w.id = ? \
+               AND (i.project_workspace_id = w.id OR (i.project_workspace_id IS NULL \
+                 AND i.project_id = w.project_id AND w.is_primary <> 0)) \
+             WHERE i.company_id = ? AND i.assignee_agent_id IN (SELECT id FROM team) \
                AND i.hidden_at IS NULL \
-               AND i.status IN ('backlog', 'todo', 'in_progress', 'in_review', 'blocked')",
+               AND i.status IN ('backlog', 'todo', 'in_progress', 'in_review', 'blocked') \
+             ORDER BY i.updated_at DESC, i.id",
         )
         .bind(agent_id.to_string())
         .bind(company_id.to_string())
         .bind(company_id.to_string())
-        .bind(company_id.to_string())
         .bind(workspace_id.to_string())
+        .bind(company_id.to_string())
         .fetch_all(self.pool())
         .await?;
-        rows.iter()
-            .map(|row| {
-                let id = super::parse_uuid("id", &text(row, "id")?)?;
-                Ok((id, row.try_get::<i64, _>("own")? != 0))
-            })
-            .collect()
+        ids.iter().map(|id| super::parse_uuid("id", id)).collect()
     }
 }

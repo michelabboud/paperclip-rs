@@ -18,6 +18,7 @@ use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_privacy::{note_change, readable_project};
 use crate::routes_project_workspaces::{check_folders_allowed, missing, shown};
+use crate::services::agent_config::masked;
 use crate::services::trust_preset::{
     ActorSourceTrustState, IssueTrustContext, SourceTrustActor, agent_has_standard_trust,
     resolve_actor_source_trust_state,
@@ -49,8 +50,9 @@ struct ControlBody {
     _service_index: Option<u32>,
 }
 
-/// People who may assign work. Agents only where they or those who report
-/// to them have an open task, and never one whose work is not trusted.
+/// People who may assign work. An agent where it, or one that reports to
+/// it, has an open task, or as the CEO. Neither the run nor the task may be
+/// one whose work is not trusted.
 async fn may_run(
     state: &AppState,
     actor: &Actor,
@@ -70,13 +72,15 @@ async fn may_run(
             "Low-trust runs cannot manage workspace runtime services",
         ));
     }
-    let agent = store.get_agent(agent_id).await?;
+    if store.get_agent(agent_id).await?.role == AgentRole::Ceo {
+        return Ok(());
+    }
     let tasks = store
         .open_workspace_tasks(company_id, workspace, agent_id)
         .await?;
-    for (issue_id, _) in &tasks {
+    for issue_id in tasks {
         let context = IssueTrustContext {
-            issue_id: *issue_id,
+            issue_id,
             company_id,
             project_id: Some(place.project_id),
         };
@@ -85,14 +89,9 @@ async fn may_run(
             run_id,
         };
         let trust = resolve_actor_source_trust_state(store, &context, &source).await;
-        if !matches!(trust, Ok(ActorSourceTrustState::Standard)) {
-            return Err(ApiError::forbidden(
-                "Low-trust runs cannot manage workspace runtime services",
-            ));
+        if matches!(trust, Ok(ActorSourceTrustState::Standard)) {
+            return Ok(());
         }
-    }
-    if agent.role == AgentRole::Ceo || tasks.iter().any(|(_, own)| *own) {
-        return Ok(());
     }
     Err(ApiError::forbidden(NOT_ALLOWED))
 }
@@ -194,7 +193,7 @@ async fn control(
             name: "Board",
         },
     };
-    let job = shell_job(command, text, &workspace, &runner);
+    let job = shell_job(command, text, &workspace, &runner, state.shutdown.clone());
     if !tokio::fs::metadata(&job.cwd)
         .await
         .is_ok_and(|found| found.is_dir())
@@ -219,7 +218,34 @@ async fn control(
         cwd: job.cwd.to_string_lossy().into_owned(),
         metadata: facts.clone(),
     };
-    let Some(operation) = state.store.start_workspace_job(&new).await? else {
+    // A task of its own from the start on: it ends properly when the caller
+    // goes away, and when the server stops.
+    let task = {
+        let (state, actor, command) = (state.clone(), actor.clone(), command.clone());
+        let jobs = state.workspace_jobs.clone();
+        jobs.spawn(async move {
+            let Some(claim) = state.store.start_workspace_job(&new).await? else {
+                return Ok(None);
+            };
+            let done = run_filed_job(&state.store, &claim, &command, job).await?;
+            let mut details = facts;
+            for (key, value) in [
+                ("operationId", "id"),
+                ("status", "status"),
+                ("exitCode", "exitCode"),
+            ] {
+                details[key] = done[value].clone();
+            }
+            let action = "project.workspace_runtime_run";
+            let on = ("project", place.project_id);
+            note_change(&state, &actor, place.company_id, action, on, &details).await;
+            Ok::<_, ApiError>(Some(done))
+        })
+    };
+    let done = task
+        .await
+        .map_err(|err| ApiError::Internal(format!("workspace job: {err}")))??;
+    let Some(mut done) = done else {
         return Err(ApiError::detailed(
             StatusCode::CONFLICT,
             "Another job is still running in this workspace.",
@@ -227,27 +253,7 @@ async fn control(
             json!({ "projectWorkspaceId": workspace_id }),
         ));
     };
-    // A task of its own: it ends properly when the caller goes away.
-    let task = {
-        let (state, actor, name) = (state.clone(), actor.clone(), command.name.clone());
-        tokio::spawn(async move {
-            let store = state.store.clone();
-            let done = run_filed_job(store, operation, name, job).await?;
-            let mut details = facts;
-            details["operationId"] = json!(operation);
-            details["status"] = done["status"].clone();
-            details["exitCode"] = done["exitCode"].clone();
-            let (action, on) = (
-                "project.workspace_runtime_run",
-                ("project", place.project_id),
-            );
-            note_change(&state, &actor, place.company_id, action, on, &details).await;
-            Ok::<_, ApiError>(done)
-        })
-    };
-    let done = task
-        .await
-        .map_err(|err| ApiError::Internal(format!("workspace job: {err}")))??;
+    done["command"] = masked(&done["command"]);
     if done["status"] != "succeeded" {
         let said = ["stderrExcerpt", "stdoutExcerpt"]
             .iter()
@@ -268,7 +274,7 @@ async fn control(
             StatusCode::UNPROCESSABLE_ENTITY,
             message,
             "workspace_job_failed",
-            json!({ "exitCode": done["exitCode"], "operationId": operation }),
+            json!({ "exitCode": done["exitCode"], "operationId": done["id"] }),
         ));
     }
     Ok(Json(

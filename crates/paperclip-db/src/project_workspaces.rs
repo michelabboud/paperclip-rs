@@ -571,6 +571,11 @@ impl Store {
         if one_on(&mut tx, place, id).await?.is_none() {
             return Ok(None);
         }
+        if super::workspace_operations::runs_on(&mut tx, id).await? {
+            return Err(StoreError::Conflict(
+                "A job is still running in this workspace.".to_owned(),
+            ));
+        }
         let gone = shown_on(&mut tx, place, id).await?;
         drop_skill_sources_on(&mut tx, place, id, None).await?;
         sqlx::query("DELETE FROM project_workspaces WHERE id = ?")

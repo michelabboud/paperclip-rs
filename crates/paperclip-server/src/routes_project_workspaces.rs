@@ -366,6 +366,36 @@ async fn writable(
     })
 }
 
+/// Commands run as the server's own user, so whoever names one needs the
+/// right that it takes to name the command of an agent.
+async fn check_commands(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    change: &WorkspaceChange,
+    saved: &Value,
+) -> Result<(), ApiError> {
+    let set = |new: &Patched<String>, key: &str| {
+        let new = new.as_ref().map(|new| new.as_deref().map(str::trim));
+        new.is_some_and(|new| new.filter(|new| !new.is_empty()) != saved[key].as_str())
+    };
+    let known = &saved["runtimeConfig"]["workspaceRuntime"];
+    let runtime = match &change.runtime_config {
+        None => false,
+        Some(None) => !known.is_null(),
+        Some(Some(config)) => config
+            .get("workspaceRuntime")
+            .is_some_and(|new| new != known),
+    };
+    if runtime
+        || set(&change.setup_command, "setupCommand")
+        || set(&change.cleanup_command, "cleanupCommand")
+    {
+        assert_company_permission(state, actor, company_id, "agents:configure").await?;
+    }
+    Ok(())
+}
+
 /// An installation that only runs agents elsewhere has no folders.
 pub(crate) async fn check_folders_allowed(
     state: &AppState,
@@ -430,6 +460,7 @@ async fn create_workspace(
 ) -> Result<Response, ApiError> {
     let place = writable(&state, &actor, &id).await?;
     let new = body.restored(&Value::Null)?.checked(&actor)?;
+    check_commands(&state, &actor, place.company_id, &new, &Value::Null).await?;
     let folder = new.cwd.iter().flatten().next();
     check_folders_allowed(&state, folder.map(String::as_str)).await?;
     let made = state.store.create_project_workspace(place, &new).await;
@@ -457,6 +488,7 @@ async fn patch_workspace(
     let body: WorkspaceBody =
         serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))?;
     let change = body.restored(saved)?.checked(&actor)?;
+    check_commands(&state, &actor, place.company_id, &change, saved).await?;
     let folder = change.cwd.iter().flatten().next();
     check_folders_allowed(&state, folder.map(String::as_str)).await?;
     let changed = state
