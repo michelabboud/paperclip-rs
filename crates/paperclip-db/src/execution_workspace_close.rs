@@ -388,8 +388,14 @@ impl Store {
         {
             return Err(StoreError::Conflict(STILL_USED.to_owned()));
         }
+        let mut metadata = metadata_on(&mut tx, id).await?;
+        let itself = metadata[CLOSING][BY_ITSELF] == true;
+        // It can be in use again since somebody looked.
+        if by == ClosedBy::Unfinished && !(found.status == FAILED && found.removing && itself) {
+            return Err(StoreError::Conflict(STILL_USED.to_owned()));
+        }
         // Half gone, it goes to the end: that is what its task waits for.
-        let goes_on = by == ClosedBy::Unfinished && found.removing && !found.running;
+        let goes_on = by == ClosedBy::Unfinished && !found.running;
         if let Some(why) = found.blockers().into_iter().next().filter(|_| !goes_on) {
             return Err(StoreError::Conflict(why));
         }
@@ -412,13 +418,14 @@ impl Store {
                 "The folder of this workspace belongs to another one by now.".to_owned(),
             ));
         }
-        let mut metadata = metadata_on(&mut tx, id).await?;
         let generation = metadata[GENERATION].as_i64().unwrap_or(0) + 1;
         metadata[GENERATION] = json!(generation);
         if found.status != FAILED {
             metadata[CLOSING]["from"] = json!(found.status);
         }
-        metadata[CLOSING][BY_ITSELF] = json!(by != ClosedBy::People);
+        // Also when people try to bring that to its end and cannot.
+        let goes_on = itself && found.status == FAILED && found.removing;
+        metadata[CLOSING][BY_ITSELF] = json!(by != ClosedBy::People || goes_on);
         let stamp = fmt_time(now());
         sqlx::query(
             "UPDATE execution_workspaces SET status = 'cleanup_failed', closed_at = ?, \

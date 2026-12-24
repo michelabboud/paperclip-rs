@@ -508,8 +508,13 @@ pub(crate) async fn close_finished(state: &AppState, id: Uuid) -> Result<bool, A
 }
 
 /// Go on with a closing that nobody asked for and that was not finished: back
-/// into use when all is there still, else to the end.
-pub(crate) async fn finish_closing(state: &AppState, id: Uuid) -> Result<(), ApiError> {
+/// into use when all is there still, else to the end. When that fails, the
+/// feed says so the `first` time.
+pub(crate) async fn finish_closing(
+    state: &AppState,
+    id: Uuid,
+    first: bool,
+) -> Result<(), ApiError> {
     {
         let turn = Closing::of(id);
         let _turn = turn.ok_or_else(being_closed)?;
@@ -517,7 +522,14 @@ pub(crate) async fn finish_closing(state: &AppState, id: Uuid) -> Result<(), Api
             return Ok(());
         }
     }
-    close(state, id, ClosedBy::Unfinished).await.map(|_| ())
+    let done = close(state, id, ClosedBy::Unfinished).await;
+    if done.is_err() && first {
+        let now = state.store.workspace_to_close(id).await?;
+        if now.is_half_closed() {
+            note_by_itself(state, now.company_id, id, false).await;
+        }
+    }
+    done.map(|_| ())
 }
 
 fn being_closed() -> ApiError {
