@@ -247,10 +247,7 @@ async fn until_ready(
         let why = match ready {
             None if begun.elapsed() >= SETTLE => None,
             None => Some(String::new()),
-            Some((url, _)) => match answers(url).await {
-                Ok(()) => None,
-                Err(why) => Some(why),
-            },
+            Some((url, _)) => answers(url).await.err(),
         };
         // Asked last, so that it is there when it is called ready.
         if let Some(status) = child.try_wait().map_err(|err| err.to_string())?
