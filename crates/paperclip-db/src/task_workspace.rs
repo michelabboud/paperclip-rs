@@ -22,6 +22,26 @@ pub struct TaskWorkspaceChange {
     pub settings: Option<Option<Value>>,
 }
 
+/// What a package brings along about a project. It names no command that runs
+/// here and no folder of this host.
+pub(super) fn settle_imported_policy(policy: &mut Value) {
+    let Some(parts) = policy.as_object_mut() else {
+        return;
+    };
+    parts.remove("workspaceRuntime");
+    let strategy = parts.get_mut("workspaceStrategy");
+    if let Some(strategy) = strategy.and_then(Value::as_object_mut) {
+        for key in [
+            "provisionCommand",
+            "runtimeProvisionCommand",
+            "teardownCommand",
+            "worktreeParentDir",
+        ] {
+            strategy.remove(key);
+        }
+    }
+}
+
 /// The workspace has to be one of the project of the task.
 pub(super) async fn save_on(
     conn: &mut AnyConnection,
@@ -127,5 +147,33 @@ impl Store {
         .fetch_optional(self.pool())
         .await?;
         Ok(found.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_package_names_no_command() {
+        let mut policy = json!({
+            "enabled": true,
+            "workspaceRuntime": { "services": [{ "command": "x" }] },
+            "workspaceStrategy": {
+                "type": "git_worktree", "baseRef": "main", "worktreeParentDir": "/x",
+                "provisionCommand": "x", "runtimeProvisionCommand": "x", "teardownCommand": "x",
+            },
+        });
+        settle_imported_policy(&mut policy);
+        let left = json!({
+            "enabled": true,
+            "workspaceStrategy": { "type": "git_worktree", "baseRef": "main" },
+        });
+        assert_eq!(policy, left);
+        let mut odd = json!("x");
+        settle_imported_policy(&mut odd);
+        assert_eq!(odd, json!("x"));
     }
 }

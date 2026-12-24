@@ -20,6 +20,7 @@ use crate::routes_privacy::{note_change, readable_project};
 use crate::routes_routines::{Patched, patched};
 use crate::services::agent_config::{masked, unmasked};
 use crate::services::trust_preset::agent_has_standard_trust;
+use crate::services::workspace_services::carried;
 
 const MAX_TEXT: usize = 10_000;
 const MAX_METADATA: usize = 64 * 1024;
@@ -534,6 +535,14 @@ async fn patch_workspace(
         serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))?;
     let mut change = body.restored(saved)?.checked(&actor)?;
     drop_unchanged(&mut change, saved);
+    if let Some(Some(config)) = &mut change.runtime_config
+        && let Some(runtime) = config.get("workspaceRuntime")
+        && !config.contains_key("serviceStates")
+        && let Some((word, states)) = carried(&saved["runtimeConfig"], runtime)
+    {
+        config.insert("serviceStates".to_owned(), json!(states));
+        config.entry("desiredState").or_insert(json!(word));
+    }
     let moved = change.cwd.as_ref();
     let moved = moved.is_some_and(|cwd| cwd.as_deref() != saved["cwd"].as_str());
     if moved && matches!(actor, Actor::Agent { .. }) && !saved["sharedWorkspaceKey"].is_null() {

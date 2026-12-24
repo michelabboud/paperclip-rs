@@ -87,8 +87,11 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - V11 A workspace with a running service is not deleted. TS lets the
   service run on without it.
 - V12 What should run is started with the server, one workspace after the
-  other, and never in place of one that runs. A failure is filed as an
-  operation of the workspace. While it runs, a service that says when it is
+  other, and never in place of one that runs. That is what somebody here left
+  running: a package that is imported does not say it, and a service that is
+  set up anew waits for its first start. Not for a deleted project; a paused
+  company keeps its services, as in TS. A failure is filed as an operation of
+  the workspace. While it runs, a service that says when it is
   ready is asked every 30 seconds whether it still answers.
 - V9 A failed start says so with the end of its log (422). TS answers 500.
 
@@ -147,6 +150,8 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   refuses what it does not know (X8).
 - P3 A task does not copy the mode of its project when it is made, as it does
   in TS. A changed policy counts for all tasks that say nothing themselves.
+- P5 A package that is imported brings no command and no folder of the host
+  into the policy of a project. TS keeps them.
 - P4 A task below another one in the same project takes over the workspace of
   the project and how work is set up, not a branch somebody named, nor the
   working copy.

@@ -6431,6 +6431,16 @@ async fn services_that_should_run_are_started_with_the_server() {
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].identity, first[0].identity);
     stop(&w.store, &again[0]).await.unwrap();
+
+    // Nothing starts for a project that was deleted, nor when the server is
+    // about to stop.
+    let stopping = AppState::new(w.store.clone(), state.config.clone());
+    stopping.shutdown.cancel();
+    start_wanted(stopping).await;
+    assert!(live(one).await.is_empty());
+    w.store.delete_project(place.project_id).await.unwrap();
+    start_wanted(state).await;
+    assert!(live(one).await.is_empty());
     let _ = std::fs::remove_dir_all(&folder);
 }
 

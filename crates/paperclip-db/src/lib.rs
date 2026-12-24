@@ -554,8 +554,12 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0119_workspace_tasks.sql"),
     ),
     (
-        "0120_task_workspace_choice",
-        include_str!("../migrations/0120_task_workspace_choice.sql"),
+        "0120_wanted_services",
+        include_str!("../migrations/0120_wanted_services.sql"),
+    ),
+    (
+        "0121_task_workspace_choice",
+        include_str!("../migrations/0121_task_workspace_choice.sql"),
     ),
 ];
 
@@ -3026,11 +3030,8 @@ impl Store {
                         if let Some(key) = workspace.get("key").and_then(Value::as_str) {
                             workspace_keys.insert(key.to_owned(), workspace_id.clone());
                         }
-                        let metadata = match workspace.get("metadata") {
-                            Some(Value::String(text)) => Some(text.clone()),
-                            Some(other) => Some(other.to_string()),
-                            None => None,
-                        };
+                        let metadata =
+                            project_workspaces::imported_metadata(workspace.get("metadata"));
                         sqlx::query(
                             "INSERT INTO project_workspaces (id, company_id, project_id, name, \
                              source_type, cwd, repo_url, repo_ref, default_ref, visibility, \
@@ -3086,6 +3087,7 @@ impl Store {
                     .filter(|value| !value.is_null());
                 if let Some(policy_value) = policy.as_mut() {
                     hydrate_workspace_keys(policy_value, &workspace_keys);
+                    task_workspace::settle_imported_policy(policy_value);
                 }
                 if let Some(policy_value) = &policy {
                     sqlx::query("UPDATE projects SET execution_workspace_policy = ? WHERE id = ?")
