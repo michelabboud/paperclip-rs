@@ -1971,6 +1971,47 @@ async fn a_run_is_only_as_open_as_where_it_came_from() {
         assert_eq!(made.1, Some(w.agent.to_string()));
     }
 
+    // Nor into a private project with members of its own.
+    let team = w.private_project().await;
+    w.exec(
+        "UPDATE routines SET parent_issue_id = NULL, project_id = ? WHERE id = ?",
+        &[&team.to_string(), &id],
+    )
+    .await;
+    let by = IssueCreator {
+        agent_id: Some(w.agent),
+        run_id: Some(w.run_on(secret).await),
+        ..IssueCreator::default()
+    };
+    let request = |project| paperclip_db::routine_dispatch::RoutineDispatch {
+        company_id: w.company,
+        routine_id: id.parse().unwrap(),
+        trigger_id: None,
+        source: paperclip_db::routine_dispatch::RoutineSource::Manual,
+        payload: None,
+        variables: None,
+        assignee_agent_id: None,
+        project_id: project,
+        scope: &paperclip_db::resource_visibility::ReadScope::System,
+        idempotency_key: None,
+        reject_replay: false,
+        by: &by,
+        from_run: by.run_id,
+        note: None,
+    };
+    let fired = w.store.dispatch_routine(&request(None)).await;
+    assert!(fired.is_err(), "{fired:?}");
+    // Its own project it may.
+    w.exec(
+        "UPDATE issues SET project_id = ? WHERE id = ?",
+        &[&team.to_string(), &secret.to_string()],
+    )
+    .await;
+    let fired = w.store.dispatch_routine(&request(None)).await;
+    assert!(fired.is_ok(), "{fired:?}");
+    let fired = w.store.dispatch_routine(&request(Some(vault))).await;
+    assert!(fired.is_err(), "{fired:?}");
+
     // A page of another site cannot send one as text.
     let request = Request::builder()
         .method("POST")

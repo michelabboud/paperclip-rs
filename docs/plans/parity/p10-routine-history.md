@@ -106,7 +106,8 @@ changes only status and folder.
   failed run that says why; one that is refused (turned off, a missing
   variable, a replay) saves no run.
 - E18 What an agent starts from a private task stays under that task; where
-  the routine works in another place it is refused. TS looks at the project
+  the routine works in another place, or in a private project the task is
+  not in, it is refused. TS looks at the project
   and parent only.
 - E19 Giving one run to another agent needs what changing the routine's
   agent does, also for the routine's own agent. TS does not ask.
@@ -124,7 +125,8 @@ changes only status and folder.
 - E24 A routine has at most 100 variables, and a title or description at
   most 1 MiB once they are filled in. TS has no limits.
 - E25 Under a parent task, scheduled work belongs to the parent's person
-  first, as other tasks here do; in TS to the routine's.
+  first, as other tasks here do; in TS to the routine's. What an agent
+  starts in the open belongs to the routine's person.
 - E26 Work under a paused task is made, counts as open, and starts when the
   pause is lifted, as in TS. Nothing is made for an agent that has gone.
 

@@ -434,7 +434,10 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
                     error = %e,
                     "routine load failed"
                 );
-                (None, Some(format!("error: {e}")))
+                (
+                    None,
+                    Some("error: the routine could not be read".to_owned()),
+                )
             }
         };
         let is_active = routine
@@ -533,7 +536,7 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
                     error = %e,
                     "routine fire failed"
                 );
-                let result = format!("error: {e}");
+                let result = format!("error: {}", e.told());
                 if let Err(e) = store.set_trigger_result(trigger_id, &result).await {
                     tracing::error!(
                         trigger_id = %trigger_id,

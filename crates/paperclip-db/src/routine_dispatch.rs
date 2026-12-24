@@ -483,7 +483,7 @@ impl Store {
             status: "failed",
             issue: None,
             joined: None,
-            failure: Some(told(failure)),
+            failure: Some(failure.told()),
         };
         record_on(&mut tx, request, Some(firing), &outcome).await?;
         tx.commit().await?;
@@ -557,7 +557,7 @@ impl Store {
             "UPDATE issues SET status = 'todo', origin_kind = 'routine_execution', origin_id = ?, \
              origin_run_id = ?, origin_fingerprint = ?, \
              responsible_user_id = CASE \
-               WHEN ? = 1 AND visibility = 'open' AND parent_id IS NULL \
+               WHEN ? = 1 AND visibility = 'open' \
                  THEN COALESCE(?, responsible_user_id) \
                ELSE COALESCE(responsible_user_id, ?) END \
              WHERE id = ?",
@@ -637,12 +637,20 @@ impl Store {
         let Some(root) = privacy_root_under(conn, request.company_id, source).await? else {
             return Ok(());
         };
-        let made: Option<String> =
-            sqlx::query_scalar("SELECT privacy_root_issue_id FROM issues WHERE id = ?")
-                .bind(issue_id.to_string())
-                .fetch_one(&mut *conn)
-                .await?;
-        if made == Some(root) {
+        // Under the same task, and not in a private project of its own:
+        // the members of that can read what is in it.
+        let kept: Option<String> = sqlx::query_scalar(
+            "SELECT i.id FROM issues i WHERE i.id = ? AND i.privacy_root_issue_id = ? \
+             AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = i.project_id \
+               AND p.visibility <> 'open' AND p.id <> COALESCE( \
+                 (SELECT s.project_id FROM issues s WHERE s.id = ?), ''))",
+        )
+        .bind(issue_id.to_string())
+        .bind(root)
+        .bind(source.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if kept.is_some() {
             return Ok(());
         }
         Err(DispatchError::Invalid(
@@ -751,12 +759,14 @@ async fn check_agent_on(
     Ok(())
 }
 
-/// What someone who started a run is told about why it failed. Trouble
-/// with the database is for the log.
-fn told(failure: &DispatchError) -> String {
-    match failure {
-        DispatchError::Store(StoreError::Conflict(why) | StoreError::NotFound(why)) => why.clone(),
-        DispatchError::Store(_) => "The run could not be saved".to_owned(),
-        other => other.to_string(),
+impl DispatchError {
+    /// What someone who sees the routine is told about it. Trouble with the
+    /// database is for the log.
+    pub fn told(&self) -> String {
+        match self {
+            Self::Store(StoreError::Conflict(why) | StoreError::NotFound(why)) => why.clone(),
+            Self::Store(_) => "The run could not be saved".to_owned(),
+            other => other.to_string(),
+        }
     }
 }

@@ -2728,6 +2728,19 @@ impl Store {
             payload[if restoring { "restoreHoldId" } else { "holdId" }] = json!(hold_id);
             if let Some(owed) = &owed {
                 payload["interruptedRunId"] = json!(owed.id);
+                // A routine's work goes on for the routine.
+                let origin: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                    "SELECT origin_id, origin_run_id FROM issues WHERE id = ? AND company_id = ? \
+                     AND origin_kind = 'routine_execution'",
+                )
+                .bind(issue_id.to_string())
+                .bind(work.company_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some((Some(routine), Some(run))) = origin {
+                    payload["routineId"] = json!(routine);
+                    payload["routineRunId"] = json!(run);
+                }
             }
             let run = self
                 .enqueue_wakeup_inner(
