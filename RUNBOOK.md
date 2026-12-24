@@ -441,6 +441,11 @@ example) runs on when Paperclip stops. The next start finds it by the
 process that was written down and shows it as running, or as stopped when it
 is gone.
 
+- One of the worktree of a task is started and stopped with
+  `POST /api/execution-workspaces/<id>/runtime-services/<start|stop|restart>`.
+  With a fixed port only one of all worktrees and the project can run it; set
+  `"port": { "type": "auto" }`. "The work on another task controls the
+  services": an agent of that task used them last; people can go on.
 - What it writes is in `<PAPERCLIP_HOME>/runtime-service-logs/<service id>.log`,
   readable by the server's user alone. A log over 10 MiB is moved to `.log.1`
   at the next start of the service, in place of the one before.
