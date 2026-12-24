@@ -233,6 +233,7 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - K13 A branch that is there and that no workspace here was on is used as it
   is, also with commands. Who can make branches in the repository of the
   project, as each agent that works in it, can also change what is on others.
+  So can who pushes there, when the project's folder is what they push to.
 
 ## Decisions for the worktree of a run (E2d)
 

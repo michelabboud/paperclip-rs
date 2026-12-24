@@ -293,8 +293,8 @@ pub async fn tear_down(
         };
         let done = async {
             let claim = taken(store, &new, stop).await?;
-            let filed = run_filed_job(store, &claim, &named("tear down", command), job);
-            Ok::<_, RunFolderError>(filed.await?)
+            let command = named("tear down", command);
+            Ok::<_, RunFolderError>(run_filed_job(store, &claim, &command, job).await?)
         };
         let why = match done.await {
             Ok(done) if done["status"] == "succeeded" => continue,

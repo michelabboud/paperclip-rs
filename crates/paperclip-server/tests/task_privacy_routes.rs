@@ -6708,6 +6708,24 @@ async fn a_run_gets_the_worktree_of_its_task() {
     mark("").await;
     w.exec(from, &["main", &workspace]).await;
     work(fourth).await.unwrap();
+    // What was asked for is not to be had any more. Closed, and without its
+    // branch, the task begins anew.
+    let remember = "UPDATE execution_workspaces SET metadata_json = json_set(metadata_json, \
+         '$.notAgreed', 'theirs') WHERE id = ?";
+    w.exec(remember, &[&tree]).await;
+    assert!(work(fourth).await.is_err());
+    let sql = "SELECT branch_name FROM execution_workspaces WHERE id = ?";
+    let named: String = sqlx::query_scalar(sql)
+        .bind(&tree)
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap();
+    git(&["worktree", "remove", "--force", &folder]);
+    mark(STAMP).await;
+    assert!(work(fourth).await.is_err());
+    git(&["branch", "-D", &named]);
+    work(fourth).await.unwrap();
+    assert_ne!(bound(fourth).await.unwrap(), tree);
 
     // The same for what the settings of the project say.
     let strategy = json!({ "type": "git_worktree", "provisionCommand": command,
@@ -6800,6 +6818,7 @@ async fn a_worktree_is_closed_without_losing_work() {
             taken: false,
             base: None,
             repo_url: None,
+            branch_there: false,
             not_agreed: None,
         };
         let (known, _) = w.store.claim_worktree(&owner, &new).await.unwrap();
@@ -6835,6 +6854,7 @@ async fn a_worktree_is_closed_without_losing_work() {
         taken: true,
         base: None,
         repo_url: None,
+        branch_there: false,
         not_agreed: None,
     };
     for _ in 0..2 {
@@ -7000,6 +7020,7 @@ async fn a_worktree_is_closed_without_losing_work() {
             taken: false,
             base: None,
             repo_url: None,
+            branch_there: false,
             not_agreed: None,
         };
         let refused = w.store.claim_worktree(&owner, &new).await;
