@@ -154,7 +154,12 @@ async fn github_request_json(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| GitHubHttpError::Malformed)?;
+    let parsed: Value = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        // Too many at once, however it says so: nothing was done.
+        Err(_) if status == reqwest::StatusCode::TOO_MANY_REQUESTS => json!({}),
+        Err(_) => return Err(GitHubHttpError::Malformed),
+    };
     if let Some(code) = parsed.get("error").and_then(Value::as_str) {
         return Err(GitHubHttpError::Provider {
             status: status.as_u16(),
@@ -170,12 +175,21 @@ async fn github_request_json(
     Ok(parsed)
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct GithubTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub access_expires_at: Option<String>,
     pub refresh_expires_at: Option<String>,
+}
+
+impl std::fmt::Debug for GithubTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubTokens")
+            .field("access_expires_at", &self.access_expires_at)
+            .field("refresh_expires_at", &self.refresh_expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 fn rfc3339_plus_seconds(seconds: i64) -> String {
@@ -436,6 +450,8 @@ pub(crate) fn sign_in_base(config: &crate::config::Config) -> Option<String> {
     let known = config.github_web_base_url_set
         || api_base == "https://api.github.com"
         || host_of_base(api_base).as_deref() == Some("github.com");
+    // The client secret goes to both of them.
+    validate_github_base(api_base)?;
     validate_github_base(&config.github_web_base_url).filter(|_| known)
 }
 
@@ -1161,11 +1177,9 @@ async fn oauth_callback_handler(
     let Some(web_base) = validate_github_base(&state.config.github_web_base_url) else {
         return failed(Some(connection_id));
     };
-    let api_base = state
-        .config
-        .github_api_base_url
-        .trim_end_matches('/')
-        .to_owned();
+    let Some(api_base) = validate_github_base(&state.config.github_api_base_url) else {
+        return failed(Some(connection_id));
+    };
     let client = &state.skill_scan_shared.client;
     let provider = match global_provider(&state.config) {
         Ok(provider) => provider,
@@ -1987,6 +2001,115 @@ pub(crate) async fn decrypt_grant_access_token(
         .ok()
 }
 
+/// Sign-ins that are about to be removed here, to be ended at GitHub after
+/// that. Until then nobody renews them.
+pub(crate) struct Leaving {
+    company_id: Uuid,
+    lease: String,
+    grants: Vec<String>,
+    /// The id and secret of the app, and the tokens it gave.
+    apps: Vec<(String, String, Vec<String>)>,
+}
+
+impl Leaving {
+    /// Those of these connections that `which` says.
+    pub(crate) async fn of(
+        state: &AppState,
+        company_id: Uuid,
+        connections: &[paperclip_db::ToolConnectionRow],
+        which: impl Fn(&paperclip_db::ConnectionGrantRow) -> bool,
+    ) -> Result<Self, ApiError> {
+        let mut all = Self {
+            company_id,
+            lease: Uuid::new_v4().to_string(),
+            grants: Vec::new(),
+            apps: Vec::new(),
+        };
+        for row in connections {
+            if let Err(err) = all.add(state, row, &which).await {
+                all.let_go(state).await;
+                return Err(err);
+            }
+        }
+        Ok(all)
+    }
+
+    async fn add(
+        &mut self,
+        state: &AppState,
+        row: &paperclip_db::ToolConnectionRow,
+        which: impl Fn(&paperclip_db::ConnectionGrantRow) -> bool,
+    ) -> Result<(), ApiError> {
+        if row.company_id != self.company_id || !is_github_connection_row(state, row).await {
+            return Ok(());
+        }
+        let store = &state.store;
+        let until = rfc3339_plus_minutes(2);
+        let mut held: Vec<String> = Vec::new();
+        for grant in store
+            .list_tool_connection_grants(row.company_id, row.id)
+            .await?
+        {
+            if grant.status == "active" && which(&grant) {
+                let hold =
+                    store.hold_grant_for_removal(row.company_id, &grant.id, &self.lease, &until);
+                if hold.await? {
+                    self.grants.push(grant.id.clone());
+                    held.push(grant.id);
+                }
+            }
+        }
+        let secret = decrypt_client_secret(state, row.company_id, row.id).await;
+        let (Some(id), Ok(Some(secret))) = (oauth_client_id(row), secret) else {
+            return Ok(());
+        };
+        let mut tokens = Vec::new();
+        // As they are now that nobody renews them.
+        for grant in store
+            .list_tool_connection_grants(row.company_id, row.id)
+            .await?
+        {
+            if held.contains(&grant.id) {
+                tokens.extend(decrypt_grant_access_token(state, row.company_id, &grant).await);
+            }
+        }
+        self.apps.push((id, secret, tokens));
+        Ok(())
+    }
+
+    /// They stay after all.
+    pub(crate) async fn let_go(self, state: &AppState) {
+        for grant in &self.grants {
+            let store = &state.store;
+            let done = store.drop_renewal_lease(self.company_id, grant, &self.lease);
+            if let Err(err) = done.await {
+                tracing::error!(
+                    ?err,
+                    grant,
+                    "a GitHub sign-in is still held for its removal"
+                );
+            }
+        }
+    }
+
+    /// They are gone here. Whether GitHub ended them all, and there was one.
+    pub(crate) async fn end(self, state: &AppState) -> bool {
+        let Some(api_base) = validate_github_base(&state.config.github_api_base_url) else {
+            return false;
+        };
+        let client = &state.skill_scan_shared.client;
+        let mut ended = 0;
+        for (id, secret, tokens) in &self.apps {
+            for token in tokens {
+                if revoke_github_token(client, &api_base, id, secret, token).await {
+                    ended += 1;
+                }
+            }
+        }
+        ended > 0 && ended == self.grants.len()
+    }
+}
+
 /// Route F: `DELETE /api/tool-connections/{id}/grants/{grantId}`.
 async fn delete_grant_handler(
     State(state): State<AppState>,
@@ -2011,36 +2134,26 @@ async fn delete_grant_handler(
     if !own && !creator && !admin {
         return Err(ApiError::forbidden("Company administrator access required"));
     }
-    // Pre-commit reads: GitHub revocation needs the plaintexts
-    // the transaction is about to delete.
-    let access_token = decrypt_grant_access_token(&state, company_id, &grant).await;
-    let client_secret = decrypt_client_secret(&state, company_id, row.id)
-        .await
-        .unwrap_or_default();
-    let client_id = oauth_client_id(&row);
+    // The transaction deletes the token that GitHub is told to end.
+    let of = std::slice::from_ref(&row);
+    let leaving = Leaving::of(&state, company_id, of, |one| one.id == grant_id).await?;
     let updated = state
         .store
         .revoke_github_connection_grant(company_id, &grant_id, &viewer_text, &rfc3339_now())
-        .await
-        .map_err(|error| match error {
-            paperclip_db::StoreError::NotFound(_) => {
-                ApiError::not_found("Connection grant not found")
-            }
-            other => ApiError::from(other),
-        })?;
-    let mut github_revoked = false;
-    if let (Some(token), Some(secret), Some(cid)) = (access_token, client_secret, client_id)
-        && let Some(api_base) = validate_github_base(&state.config.github_api_base_url)
-    {
-        github_revoked = revoke_github_token(
-            &state.skill_scan_shared.client,
-            &api_base,
-            &cid,
-            &secret,
-            &token,
-        )
         .await;
-    }
+    let updated = match updated {
+        Ok(updated) => updated,
+        Err(error) => {
+            leaving.let_go(&state).await;
+            return Err(match error {
+                paperclip_db::StoreError::NotFound(_) => {
+                    ApiError::not_found("Connection grant not found")
+                }
+                other => ApiError::from(other),
+            });
+        }
+    };
+    let github_revoked = leaving.end(&state).await;
     Ok(Json(json!({
         "grant": grant_projection(&updated, &viewer_text, admin),
         "githubRevoked": github_revoked,
@@ -3077,6 +3190,19 @@ mod tests {
     async fn serve_scripted(
         responses: Vec<String>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        serve_gated(responses, None).await
+    }
+
+    /// Says when the first request is there, and answers it when it is told.
+    type Gate = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+
+    async fn serve_gated(
+        responses: Vec<String>,
+        mut gate: Option<Gate>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fake github");
@@ -3119,6 +3245,10 @@ mod tests {
                             break;
                         }
                     }
+                }
+                if let Some((there, go)) = gate.take() {
+                    let _ = there.send(());
+                    let _ = go.await;
                 }
                 socket
                     .write_all(response.as_bytes())
@@ -3983,6 +4113,14 @@ mod tests {
         ends_in: Option<i64>,
     ) -> (AppState, Uuid, Uuid, String) {
         let state = github_config_state(web_base, web_base).await;
+        signed_in_on(state, name, ends_in).await
+    }
+
+    async fn signed_in_on(
+        state: AppState,
+        name: &str,
+        ends_in: Option<i64>,
+    ) -> (AppState, Uuid, Uuid, String) {
         let cid = seed_company(&state, name).await;
         let admin = member_with_role(&state, cid, "owner", "Admin").await;
         let conn = seed_github_connection(&state, cid, Some("github"), "oauth", "{}").await;
@@ -4108,6 +4246,12 @@ mod tests {
                 "needs_reauthorization",
                 2,
             ),
+            // Not so many at once.
+            (
+                Some(http_response("429 Too Many Requests", "slow down")),
+                "active",
+                2,
+            ),
             // Nobody is there.
             (None, "active", 2),
         ]
@@ -4187,6 +4331,293 @@ mod tests {
         let saved = store.save_renewed_grant(cid, &grant, "one", &renewed).await;
         assert!(!saved.expect("saved"));
         assert!(!take("three").await);
+    }
+
+    #[tokio::test]
+    async fn a_new_sign_in_is_not_ended_for_the_one_before() {
+        use paperclip_db::grant_renewal::Ending;
+        let (state, cid, conn, grant) = signed_in("http://127.0.0.1:9", "W301V", Some(-60)).await;
+        let end = async |at: Option<&'static str>| {
+            let store = &state.store;
+            let ended = store.end_grant_sign_in(cid, &grant, Ending::AsRead(at), false);
+            ended.await.expect("ended")
+        };
+        assert!(!end(Some("before")).await);
+        assert_eq!(grant_now(&state, cid, conn).await.status, "active");
+        assert!(end(Some(AT)).await);
+    }
+
+    /// Packets that nobody answers: the connection never opens, and nothing
+    /// was sent.
+    #[tokio::test]
+    async fn a_sign_in_outlasts_that_github_cannot_be_reached() {
+        use crate::services::github_renewal::SignIn;
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket
+            .bind("127.0.0.1:0".parse().expect("address"))
+            .expect("bind");
+        let listener = socket.listen(1).expect("listen");
+        let addr = listener.local_addr().expect("addr");
+        // Fill what waits to be accepted. From then on it is silent.
+        let mut waiting = Vec::new();
+        let short = std::time::Duration::from_millis(500);
+        while let Ok(one) = tokio::time::timeout(short, tokio::net::TcpStream::connect(addr)).await
+        {
+            waiting.push(one.expect("connected"));
+            assert!(waiting.len() < 50, "it never fills up");
+        }
+        let (state, cid, conn, grant) =
+            signed_in(&format!("http://{addr}"), "W301X", Some(-60)).await;
+        let kept = renewal(&state).keep_usable(cid, &grant).await;
+        assert!(matches!(kept, Ok(SignIn::Later(_))), "{kept:?}");
+        let now = grant_now(&state, cid, conn).await;
+        assert_eq!(
+            (now.status.as_str(), now.refresh_lease_id),
+            ("active", None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renewal_goes_on_when_nobody_waits_for_it() {
+        let (there, is_there) = tokio::sync::oneshot::channel();
+        let (go, may_go) = tokio::sync::oneshot::channel();
+        let (base, _server) = serve_gated(vec![exchange_ok_body()], Some((there, may_go))).await;
+        let (state, cid, conn, grant) = signed_in(&base, "W301Y", Some(-60)).await;
+        let renewal = renewal(&state);
+        let waits = tokio::spawn(async move { renewal.keep_usable(cid, &grant).await });
+        is_there.await.expect("request");
+        waits.abort();
+        let _ = waits.await;
+        go.send(()).expect("answer");
+        for _ in 0..100 {
+            let now = grant_now(&state, cid, conn).await;
+            if now.refreshed_at.as_deref() != Some(AT) {
+                let token = decrypt_grant_access_token(&state, cid, &now).await;
+                assert_eq!(token.as_deref(), Some("ghu_new"));
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("it was not saved");
+    }
+
+    #[tokio::test]
+    async fn a_token_that_comes_after_the_removal_is_ended() {
+        use crate::services::github_renewal::SignIn;
+        let (there, is_there) = tokio::sync::oneshot::channel();
+        let (go, may_go) = tokio::sync::oneshot::channel();
+        let ended = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let answers = vec![exchange_ok_body(), ended.to_owned()];
+        let (base, server) = serve_gated(answers, Some((there, may_go))).await;
+        let (state, cid, conn, grant) = signed_in(&base, "W301Z", Some(-60)).await;
+        let (renewal, id) = (renewal(&state), grant.clone());
+        let waits = tokio::spawn(async move { renewal.keep_usable(cid, &id).await });
+        is_there.await.expect("request");
+        let until = rfc3339_plus_seconds(120);
+        let store = &state.store;
+        let held = store.hold_grant_for_removal(cid, &grant, "removal", &until);
+        assert!(held.await.expect("held"));
+        go.send(()).expect("answer");
+        let kept = waits.await.expect("task").expect("kept");
+        assert_eq!(kept, SignIn::Ended);
+        let requests = server.await.expect("server task");
+        assert!(requests[1].starts_with("DELETE /applications/cid-123/token"));
+        assert!(requests[1].contains("\"access_token\":\"ghu_new\""));
+        // What is saved is still what the removal ends.
+        let now = grant_now(&state, cid, conn).await;
+        assert_eq!(now.refresh_lease_id.as_deref(), Some("removal"));
+        let token = decrypt_grant_access_token(&state, cid, &now).await;
+        assert_eq!(token.as_deref(), Some("ghu_old"));
+    }
+
+    #[tokio::test]
+    async fn a_spent_refresh_token_is_not_kept() {
+        use crate::services::github_renewal::SignIn;
+        let answer = r#"{"access_token":"ghu_new","expires_in":28800}"#;
+        let (base, _server) = serve_scripted(vec![http_response("200 OK", answer)]).await;
+        let (state, cid, conn, grant) = signed_in(&base, "W301AA", Some(-60)).await;
+        let kept = renewal(&state).keep_usable(cid, &grant).await;
+        assert_eq!(kept.expect("kept"), SignIn::Usable);
+        let now = grant_now(&state, cid, conn).await;
+        assert!(now.credential_secret_refs.contains("oauth.access_token"));
+        assert!(!now.credential_secret_refs.contains("oauth.refresh_token"));
+    }
+
+    #[tokio::test]
+    async fn two_servers_renew_a_sign_in_once() {
+        use crate::services::github_renewal::SignIn;
+        let (base, server) = serve_scripted(vec![exchange_ok_body()]).await;
+        let folder = std::env::temp_dir().join(format!("paperclip-renewal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let url = format!("sqlite://{}/one.db?mode=rwc", folder.display());
+        let mut state = github_config_state(&base, &base).await;
+        state.store = Store::connect(&url).await.expect("first");
+        let (state, cid, conn, grant) = signed_in_on(state, "W301AB", Some(-60)).await;
+        let one = renewal(&state);
+        let two = crate::services::github_renewal::Renewal {
+            store: Store::connect(&url).await.expect("second"),
+            refused: Default::default(),
+            ..one.clone()
+        };
+        let both = tokio::join!(one.keep_usable(cid, &grant), two.keep_usable(cid, &grant));
+        assert_eq!(both.0.expect("one"), SignIn::Usable);
+        assert_eq!(both.1.expect("two"), SignIn::Usable);
+        assert_eq!(server.await.expect("server task").len(), 1);
+        assert_eq!(grant_now(&state, cid, conn).await.status, "active");
+        std::fs::remove_dir_all(&folder).expect("cleared");
+    }
+
+    /// Somebody who signed in through the callback.
+    #[tokio::test]
+    async fn a_personal_sign_in_github_does_not_renew_takes_its_secrets_along() {
+        use crate::services::github_renewal::SignIn;
+        let refusal = http_response("200 OK", r#"{"error":"bad_refresh_token"}"#);
+        let answers = vec![exchange_ok_body(), user_ok_body(42), refusal];
+        let (base, _server) = serve_scripted(answers).await;
+        let state = github_config_state(&base, &base).await;
+        let cid = seed_company(&state, "W301AC").await;
+        let admin = member_with_role(&state, cid, "owner", "Admin").await;
+        let person = member_with_role(&state, cid, "member", "Person").await;
+        let conn = seed_github_connection(&state, cid, Some("github"), "oauth", "{}").await;
+        let (raw, _) = open_attempt(&state, cid, admin, person, conn, "tok-ac").await;
+        let params = [("state", raw), ("code", "code-1".to_owned())];
+        let params = params.map(|(key, value)| (key.to_owned(), value)).into();
+        call_callback(&state, session_headers("tok-ac"), params).await;
+        let own = async || -> i64 {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM company_secrets \
+                 WHERE owner_user_id = ? AND deleted_at IS NULL",
+            )
+            .bind(person.to_string())
+            .fetch_one(state.store.pool())
+            .await
+            .expect("count")
+        };
+        assert_eq!(own().await, 2);
+        sqlx::query("UPDATE connection_grants SET access_token_expires_at = ?")
+            .bind(AT)
+            .execute(state.store.pool())
+            .await
+            .expect("ends");
+        let grant = grant_now(&state, cid, conn).await.id;
+        let kept = renewal(&state).keep_usable(cid, &grant).await;
+        assert_eq!(kept.expect("kept"), SignIn::Ended);
+        assert_eq!(own().await, 0);
+    }
+
+    /// What reads a repository uses the token as it was renewed, never the
+    /// refresh token, whichever is named first.
+    #[tokio::test]
+    async fn a_reader_has_the_renewed_token() {
+        use crate::services::skill_github_auth::{resolve_github_readers, scan_caller};
+        let fine = || http_response("200 OK", r#"{"id":1}"#);
+        let refused = http_response("401 Unauthorized", "{}");
+        for (at, (ends_in, answers)) in [
+            (-60, vec![exchange_ok_body(), fine()]),
+            (3600, vec![refused, exchange_ok_body(), fine()]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (base, server) = serve_scripted(answers).await;
+            let (state, cid, conn, grant) =
+                signed_in(&base, &format!("W301AD{at}"), Some(ends_in)).await;
+            sqlx::query(
+                "UPDATE tool_connections SET credential_policy = 'shared', \
+                 config = json_set(config, '$.sourceTemplateKey', 'github') WHERE id = ?",
+            )
+            .bind(conn.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("shared");
+            let person = member_with_role(&state, cid, "member", "Person").await;
+            let actor = session_board(person, vec![cid]);
+            let provider = global_provider(&state.config).expect("provider");
+            let read = async || {
+                let readers = resolve_github_readers(
+                    &state.store,
+                    &provider,
+                    &state.skill_scan_shared,
+                    &state.config.github_api_base_url,
+                    &scan_caller(&actor, cid),
+                    &actor,
+                    Some(conn),
+                    Some(&grant),
+                )
+                .await
+                .expect("readers");
+                let cancel = tokio_util::sync::CancellationToken::new();
+                readers[0].reader.api_path("/repos/a/b", &cancel).await
+            };
+            if ends_in > 0 {
+                read().await.expect_err("refused");
+            }
+            read().await.expect("read");
+            let requests = server.await.expect("server task");
+            let api: Vec<String> = requests
+                .iter()
+                .filter(|request| request.starts_with("GET /repos/a/b"))
+                .map(|request| request.to_ascii_lowercase())
+                .collect();
+            assert!(api.last().expect("last").contains("bearer ghu_new"));
+            assert!(api.len() == 1 || api[0].contains("bearer ghu_old"));
+            assert!(api.iter().all(|request| !request.contains("ghr_")));
+        }
+    }
+
+    /// Whoever removes a connection or a member has the tokens ended at
+    /// GitHub: by the API, as the web address has no such route.
+    #[tokio::test]
+    async fn removing_a_connection_or_a_member_ends_the_tokens() {
+        use axum::response::IntoResponse as _;
+        for (at, member) in [false, true].into_iter().enumerate() {
+            let ended = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let (base, server) = serve_scripted(vec![ended.to_owned()]).await;
+            let state = github_config_state("https://web.example.test", &base).await;
+            let (state, cid, conn, grant) =
+                signed_in_on(state, &format!("W301AE{at}"), Some(3600)).await;
+            let admin = member_with_role(&state, cid, "owner", "Boss").await;
+            let person = member_with_role(&state, cid, "member", "Person").await;
+            let actor = session_board(admin, vec![cid]);
+            let status = if member {
+                sqlx::query(
+                    "UPDATE connection_grants SET kind = 'user', is_default = 0, \
+                     subject_user_id = ? WHERE id = ?",
+                )
+                .bind(person.to_string())
+                .bind(&grant)
+                .execute(state.store.pool())
+                .await
+                .expect("personal");
+                let id: String = sqlx::query_scalar(
+                    "SELECT id FROM company_memberships WHERE company_id = ? AND principal_id = ?",
+                )
+                .bind(cid.to_string())
+                .bind(person.to_string())
+                .fetch_one(state.store.pool())
+                .await
+                .expect("membership");
+                let gone = crate::routes_access::archive_member(
+                    State(state.clone()),
+                    actor,
+                    Path((cid.to_string(), id)),
+                    Json(json!({})),
+                );
+                gone.await.into_response().status()
+            } else {
+                let gone = crate::routes_tool_connections::delete_tool_connection(
+                    State(state.clone()),
+                    actor,
+                    Path(conn.to_string()),
+                );
+                gone.await.into_response().status()
+            };
+            assert_eq!(status, axum::http::StatusCode::OK, "{member}");
+            assert_eq!(grant_now(&state, cid, conn).await.status, "revoked");
+            let requests = server.await.expect("server task");
+            assert!(requests[0].starts_with("DELETE /applications/cid-123/token"));
+            assert!(requests[0].contains("\"access_token\":\"ghu_old\""));
+        }
     }
 
     #[tokio::test]

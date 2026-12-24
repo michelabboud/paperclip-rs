@@ -199,6 +199,8 @@ fn build_http_client() -> reqwest::Client {
         .user_agent("Paperclip")
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        // Below the whole time, so that it shows when nothing was sent.
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .expect("failed to build GitHub HTTP client")

@@ -13,6 +13,15 @@ use super::{
 const ACCESS: &str = "oauth.access_token";
 const REFRESH: &str = "oauth.refresh_token";
 
+/// By whom a sign-in is ended.
+#[derive(Debug, Clone, Copy)]
+pub enum Ending<'a> {
+    /// Whoever has this lease.
+    Holder(&'a str),
+    /// Nobody renews it, and it is still the one that was read, renewed then.
+    AsRead(Option<&'a str>),
+}
+
 /// A grant as its renewal needs it. Secrets are encrypted.
 #[derive(Clone)]
 pub struct GrantToRenew {
@@ -139,6 +148,30 @@ impl Store {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Take the lease of a grant that is about to be removed, also from whoever
+    /// renews it: they save nothing then, and end the token they got. So the
+    /// token that is saved stays the last one.
+    pub async fn hold_grant_for_removal(
+        &self,
+        company_id: Uuid,
+        grant_id: &str,
+        lease_id: &str,
+        until: &str,
+    ) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "UPDATE connection_grants SET refresh_lease_id = ?, refresh_lease_expires_at = ?, \
+             updated_at = ? WHERE id = ? AND company_id = ? AND status = 'active'",
+        )
+        .bind(lease_id)
+        .bind(until)
+        .bind(fmt_time(now()))
+        .bind(grant_id)
+        .bind(company_id.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// The refresh token was not used, so that somebody can try again.
     pub async fn drop_renewal_lease(
         &self,
@@ -236,25 +269,36 @@ impl Store {
         Ok(true)
     }
 
-    /// Whoever it belongs to has to sign in again. `lease_id` is the one it
-    /// has now, if any. `refused` is that GitHub said so, and its tokens go.
+    /// Whoever it belongs to has to sign in again. `refused` is that GitHub
+    /// said so, and its tokens go.
     pub async fn end_grant_sign_in(
         &self,
         company_id: Uuid,
         grant_id: &str,
-        lease_id: Option<&str>,
+        by: Ending<'_>,
         refused: bool,
     ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
-        let row = sqlx::query(
-            "SELECT connection_id, credential_secret_refs FROM connection_grants \
-             WHERE id = ? AND company_id = ? AND status = 'active' AND refresh_lease_id IS ?",
-        )
-        .bind(grant_id)
-        .bind(company_id.to_string())
-        .bind(lease_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        // A new sign-in has the same row, and another time.
+        let (sql, value) = match by {
+            Ending::Holder(lease) => (
+                "SELECT connection_id, credential_secret_refs FROM connection_grants \
+                 WHERE id = ? AND company_id = ? AND status = 'active' AND refresh_lease_id = ?",
+                Some(lease),
+            ),
+            Ending::AsRead(refreshed_at) => (
+                "SELECT connection_id, credential_secret_refs FROM connection_grants \
+                 WHERE id = ? AND company_id = ? AND status = 'active' \
+                 AND refresh_lease_id IS NULL AND refreshed_at IS ?",
+                refreshed_at,
+            ),
+        };
+        let row = sqlx::query(sql)
+            .bind(grant_id)
+            .bind(company_id.to_string())
+            .bind(value)
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(row) = row else {
             return Ok(false);
         };

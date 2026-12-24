@@ -49,8 +49,9 @@
   into its worktree, or the folder it has for itself, before its next run
   begins. A request that could not be met can be put right or taken back.
 - Connecting a GitHub account and reading skills from GitHub were refused by
-  GitHub, as the server did not name itself. Disconnecting an account now
-  also ends its token at GitHub.
+  GitHub, as the server did not name itself. Disconnecting an account, or
+  removing its connection or the member it belongs to, now also ends its
+  token at GitHub.
 - A connected GitHub account stays connected: its sign-in is renewed before
   it ends, or when GitHub refuses it. When GitHub does not renew it, the
   connection says that somebody has to sign in again.

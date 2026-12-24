@@ -1079,7 +1079,7 @@ pub(crate) async fn update_tool_connection(
 /// `?deleteStoredContent=true` is accepted and IGNORED
 /// (no stored-content substrate, no `contentDeletion`
 /// key — E36-10 loud divergence).
-async fn delete_tool_connection(
+pub(crate) async fn delete_tool_connection(
     State(state): State<AppState>,
     actor: Actor,
     Path(connection_id): Path<String>,
@@ -1091,68 +1091,25 @@ async fn delete_tool_connection(
             "Remove this connection pool through its revision-checked pool settings.",
         ));
     }
-    // W3-01 removal hook (post-commit half): collect the
-    // GitHub tokens this archive is about to delete so each
-    // can be revoked at GitHub after the transaction commits.
-    let github_revokes: Vec<String> = {
-        let mut tokens = Vec::new();
-        if crate::routes_github_oauth::is_github_connection_row(&state, &existing).await
-            && let Ok(grants) = state
-                .store
-                .list_tool_connection_grants(existing.company_id, existing.id)
-                .await
-        {
-            for grant in &grants {
-                if grant.status == "active"
-                    && let Some(token) = crate::routes_github_oauth::decrypt_grant_access_token(
-                        &state,
-                        existing.company_id,
-                        grant,
-                    )
-                    .await
-                {
-                    tokens.push(token);
-                }
-            }
-        }
-        tokens
-    };
-    // Client credentials must be read before the archive
-    // transaction deletes them.
-    let github_client: Option<(String, String, String)> = if github_revokes.is_empty() {
-        None
-    } else {
-        match (
-            crate::routes_github_oauth::oauth_client_id(&existing),
-            crate::routes_github_oauth::decrypt_client_secret(
-                &state,
-                existing.company_id,
-                existing.id,
-            )
-            .await,
-            crate::routes_github_oauth::validate_github_base(&state.config.github_web_base_url),
-        ) {
-            (Some(cid), Ok(Some(secret)), Some(web_base)) => Some((cid, secret, web_base)),
-            _ => None,
-        }
-    };
+    // The transaction deletes the tokens that GitHub is told to end.
+    let of = std::slice::from_ref(&existing);
+    let leaving =
+        crate::routes_github_oauth::Leaving::of(&state, existing.company_id, of, |_| true).await?;
     let row = state
         .store
         .archive_tool_connection(existing.company_id, existing.id)
-        .await?
-        .ok_or_else(|| ApiError::not_found(NOT_FOUND))?;
-    if let Some((cid, secret, web_base)) = &github_client {
-        for token in &github_revokes {
-            crate::routes_github_oauth::revoke_github_token(
-                &state.skill_scan_shared.client,
-                web_base,
-                cid,
-                secret,
-                token,
-            )
-            .await;
+        .await;
+    let row = match row {
+        Ok(Some(row)) => row,
+        other => {
+            leaving.let_go(&state).await;
+            return Err(match other {
+                Err(error) => error.into(),
+                _ => ApiError::not_found(NOT_FOUND),
+            });
         }
-    }
+    };
+    leaving.end(&state).await;
     log_connection_activity(
         &state,
         &actor,

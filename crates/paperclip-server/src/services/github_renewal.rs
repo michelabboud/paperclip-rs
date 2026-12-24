@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use paperclip_db::grant_renewal::{GrantToRenew, RenewedTokens};
+use paperclip_db::grant_renewal::{Ending, GrantToRenew, RenewedTokens};
 use paperclip_db::{CompleteGithubSigninSecret, Store, StoreError};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::auth::sha256_hex;
 use crate::routes_github_oauth::{
     GitHubHttpError, GithubTokens, client_secret_name, renew_github_tokens, revoke_github_token,
+    validate_github_base,
 };
 use crate::services::secrets::SecretProvider;
 
@@ -26,6 +27,8 @@ use crate::services::secrets::SecretProvider;
 const EARLY: time::Duration = time::Duration::minutes(5);
 /// Well above what one request to GitHub takes.
 const LEASE: time::Duration = time::Duration::seconds(120);
+/// One that GitHub refuses right after it was renewed is not renewed again.
+const SETTLED: time::Duration = time::Duration::minutes(1);
 /// How long somebody waits for whoever renews.
 const WAIT: Duration = Duration::from_secs(30);
 const LOOK_AGAIN: Duration = Duration::from_millis(500);
@@ -116,7 +119,8 @@ impl Renewal {
             let Some(ends) = time_of(found.access_expires_at.as_ref()) else {
                 return Ok(SignIn::Usable);
             };
-            let refused = self.refused.is_noted(&found);
+            let fresh = time_of(found.refreshed_at.as_ref()).is_some_and(|at| now - at < SETTLED);
+            let refused = !fresh && self.refused.is_noted(&found);
             if ends - now > EARLY && !refused {
                 return Ok(SignIn::Usable);
             }
@@ -140,7 +144,7 @@ impl Renewal {
                 // Whoever renewed it is gone, and may have sent the token.
                 let store = &self.store;
                 store
-                    .end_grant_sign_in(company_id, grant_id, Some(lease), false)
+                    .end_grant_sign_in(company_id, grant_id, Ending::Holder(lease), false)
                     .await?;
                 continue;
             }
@@ -150,8 +154,9 @@ impl Renewal {
                     return Ok(SignIn::Usable);
                 }
                 let store = &self.store;
+                let read = Ending::AsRead(found.refreshed_at.as_deref());
                 store
-                    .end_grant_sign_in(company_id, grant_id, None, false)
+                    .end_grant_sign_in(company_id, grant_id, read, false)
                     .await?;
                 continue;
             };
@@ -167,20 +172,26 @@ impl Renewal {
             };
             let lease = Uuid::new_v4().to_string();
             let lease_ends = (now + LEASE).format(&Rfc3339).unwrap_or_default();
-            let store = &self.store;
-            let taken = store.take_renewal_lease(company_id, &found, &lease, &lease_ends);
-            if !taken.await? {
-                continue;
-            }
-            let (this, grant) = (self.clone(), found.id.clone());
-            // On its own, so that it is saved also when nobody waits any more.
+            let this = self.clone();
+            // On its own from the lease on, so that it ends also when nobody
+            // waits any more.
             let done = RENEWING.spawn(async move {
-                this.renew(company_id, &grant, &lease, &web_base, &app, &refresh)
+                let taken = this
+                    .store
+                    .take_renewal_lease(company_id, &found, &lease, &lease_ends)
+                    .await?;
+                if !taken {
+                    return Ok(None);
+                }
+                this.renew(company_id, &found.id, &lease, &web_base, &app, &refresh)
                     .await
+                    .map(Some)
             });
             return Ok(match done.await {
-                Ok(Ok(SignIn::Later(why))) => later(why),
-                Ok(done) => done?,
+                Ok(Ok(None)) => continue,
+                Ok(Ok(Some(SignIn::Later(why)))) => later(why),
+                Ok(Ok(Some(done))) => done,
+                Ok(Err(err)) => return Err(err),
                 Err(err) => {
                     tracing::error!(?err, grant_id, "renewing a GitHub sign-in broke off");
                     later(REFUSED)
@@ -230,13 +241,13 @@ impl Renewal {
             (Err(GitHubHttpError::NotOpened), _) => NOT_REACHED,
             (_, Some("bad_refresh_token")) => {
                 store
-                    .end_grant_sign_in(company_id, grant_id, Some(lease), true)
+                    .end_grant_sign_in(company_id, grant_id, Ending::Holder(lease), true)
                     .await?;
                 return Ok(SignIn::Ended);
             }
             (_, Some("incorrect_client_credentials")) => WRONG_APP,
-            // GitHub said that it did not do it.
-            (_, Some(_)) => REFUSED,
+            // GitHub said that it did not do it, or not so many at once.
+            (_, Some(_)) | (Err(GitHubHttpError::Provider { status: 429, .. }), _) => REFUSED,
             (Err(err), None) => {
                 tracing::warn!(
                     ?err,
@@ -244,7 +255,7 @@ impl Renewal {
                     "no answer to the renewal of a GitHub sign-in"
                 );
                 store
-                    .end_grant_sign_in(company_id, grant_id, Some(lease), false)
+                    .end_grant_sign_in(company_id, grant_id, Ending::Holder(lease), false)
                     .await?;
                 return Ok(SignIn::Ended);
             }
@@ -297,18 +308,13 @@ impl Renewal {
         if let Err(err) = &saved {
             tracing::error!(?err, grant_id, "a renewed GitHub sign-in was not saved");
         }
-        let base = self.api_base.trim_end_matches('/');
-        revoke_github_token(
-            &self.client,
-            base,
-            &app.id,
-            &app.secret,
-            &tokens.access_token,
-        )
-        .await;
+        if let Some(base) = validate_github_base(&self.api_base) {
+            let (id, secret) = (&app.id, &app.secret);
+            revoke_github_token(&self.client, &base, id, secret, &tokens.access_token).await;
+        }
         // When this fails too, the lease ends and says the same.
         self.store
-            .end_grant_sign_in(company_id, grant_id, Some(lease), false)
+            .end_grant_sign_in(company_id, grant_id, Ending::Holder(lease), false)
             .await?;
         Ok(SignIn::Ended)
     }

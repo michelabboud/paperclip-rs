@@ -2929,7 +2929,7 @@ async fn patch_member_permissions(
     ))
 }
 
-async fn archive_member(
+pub(crate) async fn archive_member(
     State(state): State<AppState>,
     actor: Actor,
     Path((cid, member_id)): Path<(String, String)>,
@@ -3032,14 +3032,25 @@ async fn archive_member(
             }
         }
     }
-    let archived = state
-        .store
-        .archive_member_tx(company_id, member_uuid)
-        .await
-        .map_err(|err| match err {
-            paperclip_db::StoreError::NotFound(_) => ApiError::not_found("Member not found"),
-            other => ApiError::from(other),
-        })?;
+    // Their own GitHub sign-ins end with it, there as well.
+    let connections = state.store.list_tool_connections(company_id).await?;
+    let own = |grant: &paperclip_db::ConnectionGrantRow| {
+        grant.subject_user_id.as_deref() == Some(principal_id.as_str())
+    };
+    let leaving = crate::routes_github_oauth::Leaving::of(&state, company_id, &connections, own);
+    let leaving = leaving.await?;
+    let archived = state.store.archive_member_tx(company_id, member_uuid).await;
+    let archived = match archived {
+        Ok(archived) => archived,
+        Err(err) => {
+            leaving.let_go(&state).await;
+            return Err(match err {
+                paperclip_db::StoreError::NotFound(_) => ApiError::not_found("Member not found"),
+                other => ApiError::from(other),
+            });
+        }
+    };
+    leaving.end(&state).await;
     log_activity_best_effort(
         &state,
         company_id,

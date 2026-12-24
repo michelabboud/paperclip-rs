@@ -298,6 +298,10 @@ fn select_binding(bindings: &[Value]) -> Option<SelectedBinding> {
             return true;
         }
         let lower = b.config_path.to_lowercase();
+        // These are for GitHub's sign-in alone.
+        if lower.contains("refresh_token") || lower.contains("client_secret") {
+            return false;
+        }
         lower.contains("authorization") || lower.contains("token") || lower.contains("api_key")
     })
 }
@@ -392,14 +396,44 @@ fn grant_access_event(
     )
 }
 
+/// Whether they are among those a sign-in is for.
+fn may_use(grant: &ConnectionGrantRow, audience: &[String], board: &BoardAccess) -> bool {
+    match grant.kind.as_str() {
+        "user" => {
+            board.acting_user.is_some()
+                && board.active_member
+                && grant.subject_user_id == board.acting_user
+        }
+        "organization" => {
+            // A non-member rejects even with an empty
+            // audience (upstream `isConnectionGrantAudienceAllowed`
+            // non-null-user hard reject), and a nil
+            // NON-trusted board user (`acting_user` None with
+            // `active_member` false — a nil Session board)
+            // rejects too: upstream `gitHubReadGrantAccess`
+            // throws for `!localTrusted && userId == null`
+            // before audience evaluation. LocalImplicit nil
+            // boards carry `active_member == true` (trusted)
+            // and keep the empty-audience open.
+            board.active_member
+                && (audience.is_empty()
+                    || board
+                        .acting_user
+                        .as_ref()
+                        .is_some_and(|user| audience.contains(user)))
+        }
+        _ => false,
+    }
+}
+
 /// Per-grant header minting (Phase 43 E43-6): steps 1–6
 /// are candidate-local `Ok(None)` skips recording NOTHING
 /// (upstream swallows `grant_credential_invalid` as
 /// exclusion here because RS has no separate execution-
 /// resolve surface); step 7 records exactly one access
-/// event per attempt reaching the fence. No expiry gate
-/// (E43-8): a stale token resolves, GitHub 401s, and the
-/// fallback loop's denied-retry-once exhausts (E43-7).
+/// event per attempt reaching the fence. A token GitHub
+/// refuses is renewed when the fallback loop resolves it
+/// again (step 4b).
 #[allow(clippy::too_many_arguments)]
 async fn resolve_grant_reader(
     store: &Store,
@@ -438,33 +472,7 @@ async fn resolve_grant_reader(
     }
     // Step 4: audience (`canBrowseProjectRepositoryGrant`
     // + `isConnectionGrantAudienceAllowed`, E43-11).
-    let audience_ok = match grant.kind.as_str() {
-        "user" => {
-            board.acting_user.is_some()
-                && board.active_member
-                && grant.subject_user_id == board.acting_user
-        }
-        "organization" => {
-            // A non-member rejects even with an empty
-            // audience (upstream `isConnectionGrantAudienceAllowed`
-            // non-null-user hard reject), and a nil
-            // NON-trusted board user (`acting_user` None with
-            // `active_member` false — a nil Session board)
-            // rejects too: upstream `gitHubReadGrantAccess`
-            // throws for `!localTrusted && userId == null`
-            // before audience evaluation. LocalImplicit nil
-            // boards carry `active_member == true` (trusted)
-            // and keep the empty-audience open.
-            board.active_member
-                && (audience.is_empty()
-                    || board
-                        .acting_user
-                        .as_ref()
-                        .is_some_and(|user| audience.contains(user)))
-        }
-        _ => false,
-    };
-    if !audience_ok {
+    if !may_use(&grant, &audience, board) {
         return Ok(None);
     }
     // Step 4b: a sign-in that ends soon, or that GitHub refused,
@@ -490,8 +498,9 @@ async fn resolve_grant_reader(
             .await
             .map_err(|_| provider_abort())?;
         match again {
-            Some((again, _)) => again,
-            None => return Ok(None),
+            // It can be for others by now.
+            Some((again, audience)) if may_use(&again, &audience, board) => again,
+            _ => return Ok(None),
         }
     } else {
         grant
