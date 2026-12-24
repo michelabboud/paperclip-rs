@@ -579,8 +579,7 @@ fn credential_adapter_config_key(value: &Value) -> Option<String> {
 /// S7 secret-shaped `adapter_config` (contract section 9): reject
 /// credential-keyed values at the agent write sites instead of
 /// persisting inline secrets on the agent row. Read paths are
-/// unchanged (agents already blanked on read; board plaintext
-/// read remains for allowed fields).
+/// unchanged, and are masked on read.
 fn reject_credential_adapter_config(value: &Value) -> Result<(), ApiError> {
     match credential_adapter_config_key(value) {
         Some(key) => Err(ApiError::validation(format!(

@@ -401,7 +401,7 @@ async fn agent_get_other_agent_strips_adapter_and_runtime_config() {
     let (router, store) = router().await;
     use paperclip_domain::AgentRole;
     let company = store.create_company("Co", "STR").await.expect("company");
-    let secret = serde_json::json!({ "env": { "API_KEY": "s3cret" }, "headers": { "X": "y" } });
+    let secret = serde_json::json!({ "env": { "REGION": "s3cret" }, "headers": { "X": "y" } });
     let viewer_id = seed_agent_with_key(
         &store,
         company.id,
@@ -465,7 +465,7 @@ async fn agent_get_other_agent_strips_adapter_and_runtime_config() {
     // the agent is shown, and saving that keeps the secret.
     let one = format!("/api/agents/{target_id}");
     let hidden = serde_json::json!({ "type": "plain", "value": "***REDACTED***" });
-    let shown = serde_json::json!({ "env": { "API_KEY": hidden }, "headers": { "X": "y" } });
+    let shown = serde_json::json!({ "env": { "REGION": hidden }, "headers": { "X": "y" } });
     let (status, body) = send(router.clone(), board_request(Method::GET, &one, None)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["adapterConfig"], shown);
