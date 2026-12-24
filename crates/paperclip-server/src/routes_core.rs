@@ -146,6 +146,17 @@ fn require_company_board(actor: &Actor, company_id: Uuid) -> Result<(), ApiError
     actor.require_board()
 }
 
+/// Who may start, stop, remove and hand out keys for a company's agents
+/// (TS `assertBoardCanManageAgentsForCompany`).
+async fn require_agent_manager(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<(), ApiError> {
+    require_company_board(actor, company_id)?;
+    assert_company_permission(state, actor, company_id, "agents:create").await
+}
+
 fn require_agent_self(actor: &Actor, agent_id: Uuid) -> Result<(), ApiError> {
     match actor {
         Actor::Board { .. } => Ok(()),
@@ -1171,8 +1182,7 @@ async fn create_agent(
     Json(body): Json<Value>,
 ) -> JsonResult {
     let cid = path_uuid(&cid)?;
-    require_company_board(&actor, cid)?;
-    assert_company_permission(&state, &actor, cid, "agents:create").await?;
+    require_agent_manager(&state, &actor, cid).await?;
     let company = fetch_company(&state.store, cid).await?;
     object(&body)?;
     let name = required_str(&body, "name")?;
@@ -1487,7 +1497,7 @@ async fn delete_agent(
 ) -> JsonResult {
     let id = path_uuid(&id)?;
     let agent = fetch_agent(&state.store, id).await?;
-    require_company_board(&actor, agent.company_id)?;
+    require_agent_manager(&state, &actor, agent.company_id).await?;
     let terminated = state.store.terminate_agent(id).await?;
     let entity = ("agent", id);
     note_change(
@@ -1512,7 +1522,7 @@ async fn transition_agent(
 ) -> JsonResult {
     let id = path_uuid(raw_id)?;
     let agent = fetch_agent(&state.store, id).await?;
-    require_company_board(actor, agent.company_id)?;
+    require_agent_manager(state, actor, agent.company_id).await?;
     if !allowed_from.is_empty() && !allowed_from.contains(&agent.status) {
         return Err(ApiError::conflict(format!(
             "agent {id} in status {} cannot transition to {}",
@@ -1544,7 +1554,7 @@ async fn agent_pause(
     // the empty-allowed-from path below via an explicit check.
     let uuid = path_uuid(&id)?;
     let agent = fetch_agent(&state.store, uuid).await?;
-    require_company_board(&actor, agent.company_id)?;
+    require_agent_manager(&state, &actor, agent.company_id).await?;
     if agent.status == AgentStatus::Terminated {
         return Err(ApiError::conflict("agent is terminated"));
     }
@@ -1614,7 +1624,7 @@ async fn agent_terminate(
 ) -> JsonResult {
     let id = path_uuid(&id)?;
     let agent = fetch_agent(&state.store, id).await?;
-    require_company_board(&actor, agent.company_id)?;
+    require_agent_manager(&state, &actor, agent.company_id).await?;
     let terminated = state.store.terminate_agent(id).await?;
     let entity = ("agent", id);
     note_change(
@@ -1748,6 +1758,7 @@ async fn list_agent_keys(
     let id = path_uuid(&id)?;
     let agent = fetch_agent(&state.store, id).await?;
     actor.require_company(agent.company_id)?;
+    require_agent_manager(&state, &actor, agent.company_id).await?;
     let keys = state.store.list_agent_keys(id).await?;
     ok(Value::Array(keys))
 }
@@ -1762,8 +1773,7 @@ async fn create_agent_key(
     let id = path_uuid(&id)?;
     let agent = fetch_agent(&state.store, id).await?;
     actor.require_company(agent.company_id)?;
-    // Whoever holds one acts as the agent (TS asks only for a person).
-    assert_company_permission(&state, &actor, agent.company_id, "agents:configure").await?;
+    require_agent_manager(&state, &actor, agent.company_id).await?;
     object(&body)?;
     let name = required_str(&body, "name")?;
     let responsible = board_user_id(&actor);
@@ -1801,6 +1811,7 @@ async fn revoke_agent_key(
     let key_id = path_uuid(&key_id)?;
     let agent = fetch_agent(&state.store, id).await?;
     actor.require_company(agent.company_id)?;
+    require_agent_manager(&state, &actor, agent.company_id).await?;
     let keys = state.store.list_agent_keys(id).await?;
     let owned = keys
         .iter()

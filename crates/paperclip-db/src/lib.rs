@@ -527,6 +527,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0114_routine_own_secrets",
         include_str!("../migrations/0114_routine_own_secrets.sql"),
     ),
+    (
+        "0115_member_roles",
+        include_str!("../migrations/0115_member_roles.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -22474,7 +22478,8 @@ impl Store {
     }
 
     /// Instance-admin company-access switch: active ensures an
-    /// active user membership (role untouched), inactive
+    /// active user membership (an ordinary member's, unless they
+    /// have a role), inactive
     /// archives it. Returns the resulting active state.
     pub async fn set_user_company_access_tx(
         &self,
@@ -22488,9 +22493,10 @@ impl Store {
             sqlx::query(
                 "INSERT INTO company_memberships (id, company_id, principal_type, principal_id, \
                  status, membership_role, created_at, updated_at) \
-                 VALUES (?, ?, 'user', ?, 'active', NULL, ?, ?) \
+                 VALUES (?, ?, 'user', ?, 'active', 'operator', ?, ?) \
                  ON CONFLICT (company_id, principal_type, principal_id) \
-                 DO UPDATE SET status = 'active', updated_at = excluded.updated_at",
+                 DO UPDATE SET status = 'active', updated_at = excluded.updated_at, \
+                 membership_role = COALESCE(company_memberships.membership_role, 'operator')",
             )
             .bind(new_id().to_string())
             .bind(company_id.to_string())

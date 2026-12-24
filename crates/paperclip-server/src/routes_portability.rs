@@ -628,12 +628,12 @@ pub(crate) fn drop_top_level_adapter_keys(
         if dropped {
             continue;
         }
-        if key == "command"
+        if matches!(key.as_str(), "command" | "acpCommand" | "hermesCommand")
             && let Some(command) = val.as_str()
             && is_absolute_command(command)
         {
             warnings.push(format!(
-                "Agent {slug} command was omitted from export because it is system-dependent."
+                "Agent {slug} {key} was omitted from export because it is system-dependent."
             ));
             continue;
         }
@@ -3181,6 +3181,9 @@ async fn post_import_apply(
     let company_id = path_uuid(&cid)?;
     actor.require_company(company_id)?;
     actor.require_board()?;
+    // It makes agents. Different from TS, which does not ask people.
+    crate::routes_access::assert_company_permission(&state, &actor, company_id, "agents:create")
+        .await?;
     let created_by = match &actor {
         Actor::Board { user_id, .. } => user_id.to_string(),
         _ => return Err(ApiError::forbidden("board access required")),

@@ -3997,14 +3997,16 @@ async fn create_interaction(
         }
         prepared.source_run_id = Some(*run);
     } else if let Some(run_id) = prepared.source_run_id {
-        let row =
-            sqlx::query("SELECT agent_id, responsible_user_id FROM heartbeat_runs WHERE id = ? AND company_id = ?")
-                .bind(run_id.to_string())
-                .bind(issue.company_id.to_string())
-                .fetch_optional(state.store.pool())
-                .await
-                .map_err(db_err)?
-                .ok_or_else(|| validation("sourceRunId was not found"))?;
+        let row = sqlx::query(
+            "SELECT agent_id, responsible_user_id, status FROM heartbeat_runs \
+ WHERE id = ? AND company_id = ?",
+        )
+        .bind(run_id.to_string())
+        .bind(issue.company_id.to_string())
+        .fetch_optional(state.store.pool())
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| validation("sourceRunId was not found"))?;
         if let Actor::Agent { agent_id, .. } = &actor
             && row_uuid(&row, "agent_id")? != *agent_id
         {
@@ -4012,17 +4014,29 @@ async fn create_interaction(
                 "sourceRunId does not belong to the creating agent",
             ));
         }
-        // Nor may a key speak for a run that worked for somebody else.
+        // Nor may a key speak for a run that worked for somebody else, or
+        // that has yet to start, which is when it is settled for whom.
         if let Actor::Agent {
             responsible_user_id,
             ..
         } = &actor
-            && row_opt_text(&row, "responsible_user_id")?
-                .is_some_and(|person| person != *responsible_user_id)
         {
-            return Err(validation(
-                "sourceRunId worked for somebody else than this key does",
-            ));
+            let theirs = match row_opt_text(&row, "responsible_user_id")? {
+                Some(person) => {
+                    let id = Uuid::parse_str(&person);
+                    person == *responsible_user_id
+                        || (id.is_ok() && id == Uuid::parse_str(responsible_user_id))
+                }
+                None => !matches!(
+                    row_text(&row, "status")?.as_str(),
+                    "queued" | "scheduled_retry"
+                ),
+            };
+            if !theirs {
+                return Err(validation(
+                    "sourceRunId worked for somebody else than this key does",
+                ));
+            }
         }
     }
     let stamp = fmt_time(now());
@@ -7026,12 +7040,19 @@ mod tests {
         let own = json!({
             "kind": "suggest_tasks", "sourceRunId": run_id, "payload": suggest_payload(),
         });
-        for (person, answer) in [
-            (Some("somebody-else"), StatusCode::UNPROCESSABLE_ENTITY),
-            (None, StatusCode::CREATED),
+        for (person, status, answer) in [
+            (
+                Some("somebody-else"),
+                "running",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (None, "queued", StatusCode::UNPROCESSABLE_ENTITY),
+            (None, "running", StatusCode::CREATED),
         ] {
-            sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = ? WHERE id = ?")
+            let sql = "UPDATE heartbeat_runs SET responsible_user_id = ?, status = ? WHERE id = ?";
+            sqlx::query(sql)
                 .bind(person)
+                .bind(status)
                 .bind(run_id.to_string())
                 .execute(store.pool())
                 .await

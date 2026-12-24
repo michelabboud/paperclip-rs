@@ -4148,6 +4148,9 @@ async fn making_and_changing_agents_takes_the_right_to() {
     let one = format!("/api/agents/{}", w.agent);
     let new = json!({ "name": "Second", "adapterType": "process", "role": "engineer" });
     let command = json!({ "adapterConfig": { "command": "env" } });
+    let import = format!("/api/companies/{}/imports/apply", w.company);
+    let install = format!("/api/companies/{}/teams/catalog/any/install", w.company);
+    let nothing = json!({});
     for key in [PLAIN, VIEWER, AGENT] {
         for (method, path, body) in [
             ("POST", &agents, &new),
@@ -4155,6 +4158,15 @@ async fn making_and_changing_agents_takes_the_right_to() {
             ("PATCH", &one, &command),
             ("PATCH", &one, &json!({ "status": "idle" })),
             ("POST", &format!("{one}/keys"), &json!({ "name": "mine" })),
+            ("GET", &format!("{one}/keys"), &nothing),
+            ("POST", &format!("{one}/pause"), &nothing),
+            ("POST", &format!("{one}/resume"), &nothing),
+            ("POST", &format!("{one}/clear-error"), &nothing),
+            ("POST", &format!("{one}/approve"), &nothing),
+            ("POST", &format!("{one}/terminate"), &nothing),
+            ("DELETE", &one, &nothing),
+            ("POST", &import, &nothing),
+            ("POST", &install, &nothing),
         ] {
             let (status, told) = w.send(method, path, key, Some(body.clone())).await;
             assert_eq!(
@@ -4168,4 +4180,35 @@ async fn making_and_changing_agents_takes_the_right_to() {
     assert!(status.is_success(), "{status} {told}");
     let (status, told) = w.send("PATCH", &one, STRANGER, Some(command)).await;
     assert_eq!(status, StatusCode::OK, "{told}");
+    let key = json!({ "name": "mine" });
+    let (status, told) = w
+        .send("POST", &format!("{one}/keys"), STRANGER, Some(key))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{told}");
+
+    // Given the company by an administrator, one is an ordinary member.
+    let new = w.store.create_user("New", "new@example.test", None).await;
+    let user = new.unwrap().id.to_string();
+    let id: Uuid = user.parse().unwrap();
+    let role = async || -> Option<String> {
+        sqlx::query_scalar("SELECT membership_role FROM company_memberships WHERE principal_id = ?")
+            .bind(user.clone())
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    let give = async || {
+        w.store
+            .set_user_company_access_tx(id, w.company, true)
+            .await
+    };
+    give().await.unwrap();
+    assert_eq!(role().await.as_deref(), Some("operator"));
+    w.exec(
+        "UPDATE company_memberships SET membership_role = 'viewer' WHERE principal_id = ?",
+        &[&user],
+    )
+    .await;
+    give().await.unwrap();
+    assert_eq!(role().await.as_deref(), Some("viewer"));
 }

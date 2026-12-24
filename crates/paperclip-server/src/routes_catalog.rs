@@ -1588,8 +1588,8 @@ async fn get_skills_catalog_file(
 }
 
 /// `POST /api/companies/{cid}/teams/catalog/{catalogId}/install`
-/// (Phase 11 S5.2 PIN): board-only (upstream `agents:create`
-/// decide has no Rust substrate — recorded). Body fields pinned
+/// (Phase 11 S5.2 PIN): people with `agents:create`, as
+/// upstream. Body fields pinned
 /// from upstream `catalogTeamInstallSchema`
 /// (`validators/teams-catalog.ts:136-151`); fields needing absent
 /// substrate join the defer list (targetManager reparenting,
@@ -1623,6 +1623,8 @@ async fn install_team_catalog_inner(
 ) -> JsonResult {
     actor.require_company(company_id)?;
     actor.require_board()?;
+    crate::routes_access::assert_company_permission(state, actor, company_id, "agents:create")
+        .await?;
     let created_by = match actor {
         Actor::Board { user_id, .. } => user_id.to_string(),
         _ => return Err(ApiError::forbidden("board access required")),
