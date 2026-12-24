@@ -3324,11 +3324,15 @@ async fn put_user_company_access(
         }
     }
     for cid in &to_archive {
-        let (store, company) = (state.store.clone(), *cid);
+        let (filing, by, company) = (state.clone(), actor.clone(), *cid);
         let removal = async move {
-            store
-                .set_user_company_access_tx(target, company, false)
-                .await
+            let store = &filing.store;
+            let done = store.set_user_company_access_tx(target, company, false);
+            let done = done.await?;
+            let (action, id) = ("company_member.access_removed", target.to_string());
+            let details = json!({ "principalId": id });
+            log_activity_best_effort(&filing, company, &by, action, "user", &id, details).await;
+            Ok(done)
         };
         leave_company(&state, company, &target.to_string(), removal).await?;
     }
