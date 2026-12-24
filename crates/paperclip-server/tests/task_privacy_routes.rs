@@ -5953,7 +5953,8 @@ async fn working_copies_are_listed_for_who_may_read_them() {
     // One private task hides the working copy it is in from others.
     let secret = w.task("Mine", Some(site)).await;
     w.exec(
-        "UPDATE issues SET execution_workspace_id = ?1, visibility = 'private' WHERE id = ?2",
+        "UPDATE issues SET execution_workspace_id = ?1, visibility = 'private', \
+         privacy_root_issue_id = id WHERE id = ?2",
         &[&old, &secret.to_string()],
     )
     .await;
