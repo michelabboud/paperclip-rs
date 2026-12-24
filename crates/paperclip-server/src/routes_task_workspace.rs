@@ -1,30 +1,63 @@
-//! Choosing where a task is worked on (W2-41 T1; TS
-//! `routes/task-workspaces.ts`).
+//! Choosing where a task is worked on, and further repositories there (W2-41
+//! T1 and T3; TS `routes/task-workspaces.ts`).
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::get;
+use axum::routing::{delete, get, post};
+use paperclip_db::task_workspace::TaskWorkspace;
 use paperclip_db::workspace_choice::{AnsweredSelection, AskedSelection, Selection};
+use paperclip_db::workspace_repositories::{AnsweredRepository, AskedRepository, RepositoryPlace};
 use paperclip_domain::Issue;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_execution_workspaces::shown;
+use crate::routes_execution_workspaces::{require_trust, shown};
 use crate::routes_issues::{load_issue_by_ref, require_assignee_actor};
 use crate::routes_mcp5::readable_workspace;
 use crate::routes_privacy::note_change;
 use crate::services::authorization::require_read_scope;
-use crate::services::workspace_choice::check_choice;
+use crate::services::run_folder::{configured, own_folder};
+use crate::services::workspace_choice::{check_choice, is_trusted_with};
+use crate::services::workspace_policy::check_place;
+use crate::services::workspace_repositories::{
+    NOT_TRUSTED, checked_address, checked_ref, is_absent, path_of, place_of_task,
+};
 
 const MAX_KEY: usize = 200;
+const MAX_REPOSITORY_KEY: usize = 240;
 /// When a choice takes effect.
 const NEXT_RUN: &str = "next_normal_admission";
 
 pub fn routes() -> axum::Router<AppState> {
-    axum::Router::new().route("/api/issues/{id}/workspace", get(inspect).put(select))
+    axum::Router::new()
+        .route("/api/issues/{id}/workspace", get(inspect).put(select))
+        .route(
+            "/api/issues/{id}/workspace/repositories",
+            post(ask_for_repository),
+        )
+        .route(
+            "/api/issues/{id}/workspace/repositories/{repository_id}",
+            delete(withdraw_repository),
+        )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RepositorySource {
+    Url { url: String },
+    Catalog { id: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RepositoryBody {
+    repository: RepositorySource,
+    r#ref: Option<String>,
+    request_key: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +95,22 @@ async fn inspect(
         }
         None => true,
     };
+    let place = match repository_place(&state, &issue, &task).await {
+        Ok(place) => Some(place),
+        // There is none yet.
+        Err(ApiError::Conflict(_)) => None,
+        Err(err) => return Err(err),
+    };
+    // Those of a workspace only for who sees that.
+    let place = place.filter(|place| match place {
+        RepositoryPlace::Worktree(_) => !workspace.is_null(),
+        RepositoryPlace::Task(_) => true,
+    });
+    let repositories = match place {
+        Some(place) => state.store.repositories_in(issue.company_id, place).await?,
+        None => Vec::new(),
+    };
+    let prepare = place.map_or("unsupported", |_| NEXT_RUN);
     let told = |choice: Option<Value>| choice.filter(|_| seen);
     Ok(Json(json!({
         "issueId": issue.id,
@@ -69,14 +118,30 @@ async fn inspect(
         "selection": told(task.selection),
         "pendingSelection": told(task.pending),
         "workspace": workspace,
-        "repositories": [],
-        "capabilities": { "prepareRepository": "unsupported", "selectWorkspace": NEXT_RUN },
+        "repositories": repositories,
+        "capabilities": { "prepareRepository": prepare, "selectWorkspace": NEXT_RUN },
         "fileLocations": {
             "taskFiles": "workspace",
             "personalInstructionsAndMemory": "AGENT_HOME",
             "providerHome": "runtime_managed",
         },
     })))
+}
+
+/// Where further repositories of this task go.
+async fn repository_place(
+    state: &AppState,
+    issue: &Issue,
+    task: &TaskWorkspace,
+) -> Result<RepositoryPlace, ApiError> {
+    let settled = match issue.assignee_agent_id {
+        Some(agent) => {
+            let agent = state.store.get_agent(agent).await?;
+            configured(&agent.adapter_config).is_some()
+        }
+        None => false,
+    };
+    place_of_task(issue, task, settled)
 }
 
 /// An agent chooses only for the task its run works on.
@@ -143,4 +208,142 @@ async fn select(
             json!({ "kind": "applied", "bindingRevision": revision })
         }
     }))
+}
+
+/// The place for a repository of this task, for somebody who may put one
+/// there, and its folder.
+async fn place_for(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+) -> Result<(RepositoryPlace, Option<std::path::PathBuf>), ApiError> {
+    check_run(state, actor, issue).await?;
+    check_place(state, actor, issue.company_id, issue.project_id).await?;
+    require_trust(state, actor, issue.company_id).await?;
+    let store = &state.store;
+    if matches!(actor, Actor::Agent { .. }) {
+        let mode = store.task_work_mode(issue.id).await?;
+        if !matches!(mode.as_deref(), Some("standard" | "skill_test")) {
+            return Err(ApiError::forbidden(
+                "Repositories are not asked for while a task is only planned or asked about",
+            ));
+        }
+    }
+    let task = store.task_workspace(issue.id).await?;
+    let place = repository_place(state, issue, &task).await?;
+    let folder = match place {
+        RepositoryPlace::Task(id) => Some(own_folder(&state.config.paperclip_home, id)),
+        RepositoryPlace::Worktree(id) => {
+            let found = readable_workspace(state, actor, &id.to_string()).await;
+            let (_, _, workspace) = found.map_err(|err| match err {
+                ApiError::NotFound(_) => ApiError::conflict(
+                    "The workspace of this task is not one you can work in. Choose another one.",
+                ),
+                err => err,
+            })?;
+            workspace["cwd"].as_str().map(std::path::PathBuf::from)
+        }
+    };
+    Ok((place, folder))
+}
+
+/// What it is about in the activity feed.
+fn entity(place: RepositoryPlace) -> (&'static str, Uuid) {
+    match place {
+        RepositoryPlace::Worktree(id) => ("execution_workspace", id),
+        RepositoryPlace::Task(id) => ("issue", id),
+    }
+}
+
+async fn ask_for_repository(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(reference): Path<String>,
+    Json(body): Json<RepositoryBody>,
+) -> Result<Json<Value>, ApiError> {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    let (place, folder) = place_for(&state, &actor, &issue).await?;
+    let url = match &body.repository {
+        RepositorySource::Url { url } => checked_address(url)?,
+        RepositorySource::Catalog { id } => {
+            let long = id.is_empty() || id.chars().count() > MAX_REPOSITORY_KEY;
+            return Err(if long {
+                ApiError::validation("repository.id is not one of a catalog")
+            } else {
+                ApiError::forbidden(
+                    "Repositories of connected accounts are not supported yet. Give the address \
+                     of a public one.",
+                )
+            });
+        }
+    };
+    let git_ref = checked_ref(body.r#ref.as_deref())?;
+    let key = body.request_key;
+    if key.is_empty() || key.chars().count() > MAX_REPOSITORY_KEY {
+        return Err(ApiError::validation(format!(
+            "requestKey must have 1 to {MAX_REPOSITORY_KEY} characters"
+        )));
+    }
+    let (store, company_id) = (&state.store, issue.company_id);
+    if let Some(agent) = issue.assignee_agent_id
+        && !is_trusted_with(store, &issue, agent).await?
+    {
+        return Err(ApiError::forbidden(NOT_TRUSTED));
+    }
+    let identity = url.to_lowercase();
+    let relative_path = path_of(&identity);
+    let asked = AskedRepository {
+        company_id,
+        issue_id: issue.id,
+        place,
+        absent: is_absent(folder.as_deref(), &relative_path).await,
+        relative_path,
+        identity,
+        url,
+        reference: git_ref,
+        key,
+    };
+    let answer = store.ask_for_repository(&asked).await?;
+    let repository = answer.repository();
+    let mut details = json!({ "repositoryId": repository.id, "issueId": issue.id,
+        "projectId": issue.project_id, "applies": NEXT_RUN });
+    let action = match &answer {
+        AnsweredRepository::Known(_) => None,
+        AnsweredRepository::New(_) => Some("workspace.repository.requested"),
+        AnsweredRepository::Corrected { repository, before } => {
+            details["previousRef"] = json!(before);
+            details["requestedRef"] = json!(repository.requested_ref);
+            Some("workspace.repository.ref_corrected")
+        }
+    };
+    if let Some(action) = action {
+        note_change(&state, &actor, company_id, action, entity(place), &details).await;
+    }
+    Ok(Json(json!({
+        "kind": "requires_next_admission",
+        "applies": NEXT_RUN,
+        "operationId": repository.id,
+        "repository": repository,
+        "reason": "immutable_admitted_workspace",
+    })))
+}
+
+/// Take back the request for one that could not be fetched, which every run
+/// of the task would be refused for.
+async fn withdraw_repository(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((reference, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    let missing = || ApiError::not_found("Repository not found");
+    let id = Uuid::parse_str(&id).map_err(|_| missing())?;
+    let (place, _) = place_for(&state, &actor, &issue).await?;
+    let company_id = issue.company_id;
+    let gone = state.store.withdraw_repository(company_id, place, id);
+    let gone = gone.await?.ok_or_else(missing)?;
+    let details = json!({ "repositoryId": id, "issueId": issue.id, "projectId": issue.project_id });
+    let action = "workspace.repository.withdrawn";
+    note_change(&state, &actor, company_id, action, entity(place), &details).await;
+    Ok(Json(json!({ "repository": gone })))
 }

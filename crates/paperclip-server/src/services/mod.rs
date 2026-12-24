@@ -34,6 +34,7 @@ pub mod trust_preset;
 pub mod workspace_choice;
 pub mod workspace_commands;
 pub mod workspace_policy;
+pub mod workspace_repositories;
 pub mod workspace_services;
 pub mod workspace_sweep;
 pub mod worktree_commands;

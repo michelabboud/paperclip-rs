@@ -20,6 +20,7 @@ use crate::services::task_worktree::{
     FolderKind, TaskTree, folder_kind, worktree_of, worktree_of_other,
 };
 use crate::services::workspace_choice::{GONE, NOT_APART, choice_for_run};
+use crate::services::workspace_repositories::Fetching;
 use crate::services::worktree_commands::{LOOK_AGAIN, Prepare, prepare};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,6 +38,8 @@ pub struct RunFolder {
     /// Of the worktree this is, when it is one.
     pub branch: Option<String>,
     pub worktree_id: Option<Uuid>,
+    /// It is the one the task has for itself.
+    pub own: bool,
     /// The services that run there for it.
     pub services: Vec<Value>,
     /// For whoever reads of the run.
@@ -52,6 +55,8 @@ const SESSION_SETTINGS: [&str; 4] = [
     "forkSession",
 ];
 
+/// Below the folder of this server.
+const RUN_FOLDERS: &str = "run-folders";
 /// With what others of the same repository take before it. Well below what
 /// a run may take before it starts.
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -138,13 +143,13 @@ fn refused(why: &str) -> RunFolderError {
     RunFolderError::Refused(why.to_owned())
 }
 
-/// When a worktree has to be there.
-fn limit(until: Instant) -> Instant {
+/// When a worktree or repository has to be there.
+pub(super) fn limit(until: Instant) -> Instant {
     until.min(Instant::now() + PREPARATION_TIMEOUT)
 }
 
 /// The folder set for an agent, if there is one.
-fn configured(config: &Value) -> Option<PathBuf> {
+pub(crate) fn configured(config: &Value) -> Option<PathBuf> {
     let cwd = config["cwd"].as_str().map(str::trim);
     cwd.filter(|cwd| !cwd.is_empty()).map(PathBuf::from)
 }
@@ -297,9 +302,21 @@ pub async fn folder_of_run(
     home: Option<&Path>,
     cancelled: &CancellationToken,
 ) -> Result<RunFolder, RunFolderError> {
-    let folder = find_folder(store, agent, run, issue, home, cancelled).await?;
+    let until = Instant::now() + READY_TIMEOUT;
+    let mut folder = find_folder(store, agent, run, issue, home, until, cancelled).await?;
     // Others need not wait for one it does not work in.
     store.settle_in_worktree(run.id, folder.worktree_id).await?;
+    if let Some(issue) = issue {
+        let fetching = Fetching {
+            store,
+            agent,
+            run,
+            issue,
+            until,
+            cancelled,
+        };
+        folder.warnings.extend(fetching.fetch_all(&folder).await?);
+    }
     Ok(folder)
 }
 
@@ -309,9 +326,9 @@ async fn find_folder(
     run: &HeartbeatRun,
     issue: Option<&Issue>,
     home: Option<&Path>,
+    until: Instant,
     cancelled: &CancellationToken,
 ) -> Result<RunFolder, RunFolderError> {
-    let until = Instant::now() + READY_TIMEOUT;
     let set = configured(&agent.adapter_config).map(std::path::absolute);
     let set = set.transpose()?;
     let choice = match issue {
@@ -430,12 +447,14 @@ async fn find_folder(
     } else {
         "agent_home"
     };
+    let mut of_task = false;
     let (cwd, moved) = match (set.filter(|_| !own), home) {
         (Some(cwd), _) => (cwd, false),
         (None, Some(home)) => {
-            let all = std::path::absolute(home.join("run-folders"))?;
+            let all = std::path::absolute(home.join(RUN_FOLDERS))?;
+            of_task = issue.is_some();
             let own = match issue {
-                Some(issue) => all.join("tasks").join(issue.id.to_string()),
+                Some(issue) => std::path::absolute(own_folder(home, issue.id))?,
                 None => all.join("agents").join(agent.id.to_string()),
             };
             make_private(&all, &own).await?;
@@ -453,8 +472,15 @@ async fn find_folder(
         workspace_id: None,
         source,
         moved,
+        own: of_task,
         ..RunFolder::default()
     })
+}
+
+/// The folder a task has for itself, whether it is made yet or not.
+pub(crate) fn own_folder(home: &Path, issue_id: Uuid) -> PathBuf {
+    let all = home.join(RUN_FOLDERS).join("tasks");
+    all.join(issue_id.to_string())
 }
 
 #[cfg(test)]

@@ -101,6 +101,24 @@ repositories, which are put below that folder before a run begins.
   task that has a worktree and works in the shared folder waits as well.
 - T-19 An agent that is CEO starts services and jobs without a task there, so
   no project is asked for trust, only the agent and its run.
+- T-20 Further repositories go into the worktree of a task, or the folder it
+  has for itself, and not into the shared folder of a project, where other
+  tasks work at the same time. TS puts them there too. For a folder of its
+  own the task need not have been started before.
+- T-21 Only `https://github.com/<owner>/<repository>` is an address, as in TS,
+  so no request leads into the network of the host. Git gets an empty home,
+  as it reads logins from a file there without a word.
+- T-22 One that is there is not looked into again. When its folder is gone it
+  is fetched anew at the ref that was asked for. TS fetches the old commit,
+  and is stuck when the remote does not have it any more.
+- T-23 A request for one that never came can be taken back, with `DELETE`.
+  In TS a task whose repository cannot be fetched is refused every run until
+  it gets another workspace.
+- T-24 Closing a worktree takes along what was fetched when git finds nothing
+  there that the remote did not have. Else it is refused, as for any other
+  repository in it. TS deletes it with the work in it.
+- T-25 A task under another one takes over the requests in the folder of that
+  one for its first run, as in TS, but not from one that is hidden.
 
 ## Evidence
 

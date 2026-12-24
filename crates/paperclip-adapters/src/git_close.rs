@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::git_repositories::{is_only_fetched, is_place};
 use crate::git_worktree::{
     GitError, Known, LOCAL_TIMEOUT, ask, git, has_index, hash_of, maybe, notes_of, repository_of,
     store_of, top_of, turn_of, worktrees,
@@ -251,6 +252,21 @@ async fn nested(
     Ok(found?)
 }
 
+/// Without those that were fetched for the task and hold nothing else, which
+/// can be fetched again.
+async fn unsaved_repositories(
+    folder: &Path,
+    turn: Option<OwnedSemaphorePermit>,
+) -> Result<Vec<String>, GitError> {
+    let mut found = Vec::new();
+    for name in nested(folder, turn).await? {
+        if !(is_place(&name) && is_only_fetched(&folder.join(&name)).await?) {
+            found.push(name);
+        }
+    }
+    Ok(found)
+}
+
 /// What git cannot save: repositories, and what lies in the place of a
 /// submodule that was never filled. Git does not say a word of that.
 async fn not_saved(
@@ -258,7 +274,7 @@ async fn not_saved(
     turn: Option<OwnedSemaphorePermit>,
 ) -> Result<Vec<String>, GitError> {
     let known = ask(folder, &["ls-files", "--stage", "-z"]).await?;
-    let mut found = nested(folder, turn).await?;
+    let mut found = unsaved_repositories(folder, turn).await?;
     for entry in known.split('\0') {
         let Some((_, name)) = entry.split_once('\t') else {
             continue;
@@ -842,7 +858,7 @@ async fn check_rest(repository: &Path, folder: &Path) -> Result<(), GitError> {
     if is_another(repository, folder).await? {
         return Err(GitError::Nested(".".to_owned()));
     }
-    if let Some(first) = nested(folder, None).await?.first() {
+    if let Some(first) = unsaved_repositories(folder, None).await?.first() {
         return Err(GitError::Nested(first.clone()));
     }
     Ok(())
@@ -1459,6 +1475,43 @@ mod tests {
         assert!(removed.branch_deleted);
         let rescue = rescued.unwrap();
         assert_eq!(home.git("near", &["rev-parse", &rescue]), last);
+    }
+
+    #[tokio::test]
+    async fn what_was_fetched_beside_it_goes_when_nothing_is_only_there() {
+        use crate::git_repositories::{RepositoryPlan, have};
+        let home = Home::new();
+        let one = made(&home, "one").await;
+        let mut wanted = RepositoryPlan {
+            root: one.folder.clone(),
+            name: "other".to_owned(),
+            address: format!("file://{}", home.0.join("far").display()),
+            reference: None,
+            request: "asked".to_owned(),
+            known: false,
+        };
+        have(&wanted, "file").await.unwrap();
+        let inner = one.folder.join(".paperclip-repositories/other");
+        let state_now = state(&home, &one).await.unwrap();
+        assert!(state_now.nested.is_empty(), "{state_now:?}");
+        assert_eq!((state_now.changed, state_now.unknown), (0, 0));
+        std::fs::write(inner.join("mine"), "mine").unwrap();
+        let state_now = state(&home, &one).await.unwrap();
+        assert_eq!(state_now.nested, [".paperclip-repositories/other"]);
+        let why = close(&plan(&home, &one)).await.unwrap_err();
+        assert!(matches!(why, GitError::Nested(_)), "{why}");
+        assert!(inner.join("mine").exists());
+        std::fs::remove_file(inner.join("mine")).unwrap();
+        // Another one in it was not fetched for the task.
+        home.git(inner.to_str().unwrap(), &["init", "-q", "deeper"]);
+        let why = close(&plan(&home, &one)).await.unwrap_err();
+        assert!(matches!(why, GitError::Nested(_)), "{why}");
+        std::fs::remove_dir_all(inner.join("deeper")).unwrap();
+        wanted.known = true;
+        have(&wanted, "file").await.unwrap();
+        let (rescued, _) = close(&plan(&home, &one)).await.unwrap();
+        assert_eq!(rescued, None);
+        assert!(!one.folder.exists());
     }
 
     #[tokio::test]

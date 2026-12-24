@@ -8105,6 +8105,29 @@ async fn a_task_joins_the_working_copy_of_another() {
     assert!(said.contains("may not work in it"), "{said}");
     w.exec(trust, &["{}", &agent]).await;
 
+    // Further repositories are for all who work there.
+    let repositories = |task: Uuid| format!("/api/issues/{task}/workspace/repositories");
+    let body = json!({ "repository": { "kind": "url", "url": "https://github.com/acme/site" },
+        "requestKey": "one" });
+    let fresh = w.task("Fresh", Some(site)).await;
+    let (status, told) = w
+        .send("POST", &repositories(fresh), STRANGER, Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{told}");
+    let (status, told) = w
+        .send("POST", &repositories(host), STRANGER, Some(body))
+        .await;
+    assert_eq!(status, ok, "{told}");
+    let asked = &told["repository"];
+    assert_eq!(asked["executionWorkspaceId"], shared.to_string(), "{told}");
+    let id = told["operationId"].as_str().unwrap();
+    let path = format!("/api/issues/{guest}/workspace");
+    let (_, told) = w.send("GET", &path, STRANGER, None).await;
+    assert_eq!(told["repositories"][0]["id"], id, "{told}");
+    let path = format!("{}/{id}", repositories(guest));
+    let (status, told) = w.send("DELETE", &path, STRANGER, None).await;
+    assert_eq!(status, ok, "{told}");
+
     // One run at a time.
     let [first, second] = [w.run_on(host).await, w.run_on(guest).await];
     let begun = "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?";
@@ -9097,4 +9120,230 @@ async fn people_choose_where_a_task_is_worked_on() {
     assert!(!read.to_string().contains("hidden-word"), "{read}");
     let (status, _) = w.send("PATCH", &path, STRANGER, Some(shared)).await;
     assert_eq!(status, forbidden);
+}
+
+/// Further repositories for a task: who asks for which, and what a run does
+/// with them. None is fetched here, as that needs the network.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_task_gets_further_repositories() {
+    use paperclip_db::workspace_repositories::RepositoryPlace;
+    use paperclip_domain::HeartbeatRunStatus;
+    use paperclip_server::services::heartbeat;
+    use tokio_util::sync::CancellationToken;
+
+    let w = World::new().await;
+    w.plain_member().await;
+    let home = work_folder().canonicalize().unwrap();
+    let marker = home.join("found");
+    let config = json!({
+        "command": "sh", "args": ["-c", "pwd -P > \"$0\"", marker.to_string_lossy()],
+    });
+    let agent = w.agent.to_string();
+    let set = "UPDATE agents SET adapter_config = ? WHERE id = ?";
+    w.exec(set, &[&config.to_string(), &agent]).await;
+    let task = w.task("Compare them", None).await;
+    let assigned = "UPDATE issues SET assignee_agent_id = ? WHERE id = ?";
+    w.exec(assigned, &[&agent, &task.to_string()]).await;
+    let registry = paperclip_adapters::Registry::new();
+    let work = async || -> Result<std::path::PathBuf, String> {
+        let _ = std::fs::remove_file(&marker);
+        let payload = json!({ "issueId": task });
+        let woken = w.store.enqueue_wakeup(
+            w.company,
+            w.agent,
+            Some(task),
+            "on_demand",
+            None,
+            &payload,
+            None,
+            None,
+            None,
+        );
+        woken.await.unwrap();
+        let never = CancellationToken::new();
+        let done = heartbeat::run_once_with_shutdown(
+            &w.store,
+            &registry,
+            w.agent,
+            None,
+            None,
+            Some(&*home),
+            &never,
+        );
+        let run = done.await.unwrap().unwrap().run;
+        if run.status == HeartbeatRunStatus::Failed {
+            assert!(!marker.exists());
+            return Err(run.error.unwrap_or_default());
+        }
+        let found = std::fs::read_to_string(&marker).unwrap();
+        Ok(found.trim_end().into())
+    };
+    let path = format!("/api/issues/{task}/workspace/repositories");
+    let of = |address: &str| json!({ "kind": "url", "url": address });
+    let body = |source: Value, git_ref: Option<&str>, key: &str| json!({ "repository": source, "ref": git_ref, "requestKey": key });
+    let look = async || {
+        let path = format!("/api/issues/{task}/workspace");
+        let (status, told) = w.send("GET", &path, PLAIN, None).await;
+        assert_eq!(status, StatusCode::OK, "{told}");
+        told
+    };
+    let (ok, forbidden, missing) = (StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND);
+    let (conflict, wrong) = (StatusCode::CONFLICT, StatusCode::UNPROCESSABLE_ENTITY);
+    let site = "https://github.com/Acme/site";
+
+    let told = look().await;
+    assert_eq!(told["repositories"], json!([]), "{told}");
+    let prepare = &told["capabilities"]["prepareRepository"];
+    assert_eq!(prepare, "next_normal_admission", "{told}");
+    let catalog = json!({ "kind": "catalog", "id": "1" });
+    for (key, sent, expected) in [
+        (VIEWER, body(of(site), None, "a"), forbidden),
+        // Without a run of this task.
+        (AGENT, body(of(site), None, "a"), forbidden),
+        (PLAIN, body(catalog, None, "a"), forbidden),
+        (PLAIN, body(of("https://127.0.0.1/a/b"), None, "a"), wrong),
+        (PLAIN, body(of("file:///etc"), None, "a"), wrong),
+        (PLAIN, body(of(site), Some("--upload-pack=x"), "a"), wrong),
+        (PLAIN, body(of(site), None, ""), wrong),
+        (PLAIN, body(json!({ "kind": "url" }), None, "a"), wrong),
+    ] {
+        let (status, told) = w.send("POST", &path, key, Some(sent.clone())).await;
+        assert_eq!(status, expected, "{key} {sent} {told}");
+    }
+    // The same again is no other request.
+    let mut id = String::new();
+    for (address, key) in [
+        (site, "first"),
+        (site, "first"),
+        ("https://github.com/acme/site.git", "second"),
+    ] {
+        let sent = body(of(address), None, key);
+        let (status, told) = w.send("POST", &path, PLAIN, Some(sent)).await;
+        assert_eq!(status, ok, "{told}");
+        assert_eq!(told["kind"], "requires_next_admission", "{told}");
+        let now = told["operationId"].as_str().unwrap();
+        assert!(id.is_empty() || id == now, "{told}");
+        now.clone_into(&mut id);
+    }
+    let other = "https://github.com/acme/other";
+    for sent in [
+        body(of(site), Some("side"), "third"),
+        body(of(other), None, "first"),
+    ] {
+        let (status, told) = w.send("POST", &path, PLAIN, Some(sent)).await;
+        assert_eq!(status, conflict, "{told}");
+    }
+    let repositories = look().await["repositories"].clone();
+    assert_eq!(repositories.as_array().unwrap().len(), 1);
+    assert_eq!(repositories[0]["state"], "pending", "{repositories}");
+    let relative = repositories[0]["relativePath"].as_str().unwrap();
+
+    // Not over what is there.
+    let own = home.join("run-folders/tasks").join(task.to_string());
+    let place = own.join(relative);
+    std::fs::create_dir_all(&place).unwrap();
+    std::fs::write(place.join("mine"), "mine").unwrap();
+    let said = work().await.unwrap_err();
+    assert!(said.contains("Move that away"), "{said}");
+    assert!(!said.contains(home.to_str().unwrap()), "{said}");
+    assert!(place.join("mine").exists());
+    let now = &look().await["repositories"][0];
+    assert_eq!(now["state"], "needs_repair", "{now}");
+    assert_eq!(now["failureCode"], "repository_preparation_failed", "{now}");
+    // Its ref is not what was wrong.
+    let sent = body(of(site), Some("side"), "third");
+    let (status, _) = w.send("POST", &path, PLAIN, Some(sent)).await;
+    assert_eq!(status, conflict);
+
+    // One that was fetched for this request, and was not noted.
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let note = json!({ "version": 1, "repositoryId": id, "pinnedCommit": commit,
+        "branch": "main" });
+    let git = place.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(git.join("paperclip-workspace-owner.json"), note.to_string()).unwrap();
+    assert_eq!(work().await.unwrap(), own);
+    let now = &look().await["repositories"][0];
+    assert_eq!(now["state"], "ready", "{now}");
+    assert_eq!(now["pinnedCommit"], commit, "{now}");
+    assert_eq!(now["branchName"], "main", "{now}");
+    assert!(place.join("mine").exists());
+
+    // A ref that is not there can be put right, or the request taken back.
+    let sent = body(of(other), Some("gone"), "other");
+    let (status, told) = w.send("POST", &path, PLAIN, Some(sent)).await;
+    assert_eq!(status, ok, "{told}");
+    let second = told["operationId"].as_str().unwrap().to_owned();
+    let failed = "UPDATE execution_workspace_repositories SET state = 'needs_repair', \
+         failure_code = 'repository_ref_not_found' WHERE id = ?";
+    w.exec(failed, &[&second]).await;
+    let sent = body(of(other), Some("main"), "again");
+    let (status, told) = w.send("POST", &path, PLAIN, Some(sent)).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(told["operationId"], *second, "{told}");
+    assert_eq!(told["repository"]["requestedRef"], "main", "{told}");
+    assert_eq!(told["repository"]["state"], "pending", "{told}");
+
+    // Not for work that is not trusted, but what is there stays.
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    let trust = "UPDATE agents SET permissions = ? WHERE id = ?";
+    w.exec(trust, &[&low.to_string(), &agent]).await;
+    let sent = body(of("https://github.com/acme/third"), None, "last");
+    let (status, told) = w.send("POST", &path, PLAIN, Some(sent.clone())).await;
+    assert_eq!(status, forbidden, "{told}");
+    let said = work().await.unwrap_err();
+    assert!(said.contains("whose work is trusted"), "{said}");
+    let back = format!("{path}/{second}");
+    let (status, _) = w.send("DELETE", &back, VIEWER, None).await;
+    assert_eq!(status, forbidden);
+    for expected in [ok, missing] {
+        let (status, told) = w.send("DELETE", &back, PLAIN, None).await;
+        assert_eq!(status, expected, "{told}");
+    }
+    let (status, told) = w.send("DELETE", &format!("{path}/{id}"), PLAIN, None).await;
+    assert_eq!(status, conflict, "{told}");
+    assert_eq!(work().await.unwrap(), own);
+    w.exec(trust, &["{}", &agent]).await;
+
+    // An agent asks for the task its run works on, unless that is only
+    // planned.
+    let run = w.run_on(task).await;
+    let (router, token) = w.run_token(run).await;
+    let by_run = async |sent: &Value| {
+        let request = Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(sent.to_string()))
+            .unwrap();
+        router.clone().oneshot(request).await.unwrap().status()
+    };
+    let mode = "UPDATE issues SET work_mode = ? WHERE id = ?";
+    w.exec(mode, &["planning", &task.to_string()]).await;
+    assert_eq!(by_run(&sent).await, forbidden);
+    w.exec(mode, &["standard", &task.to_string()]).await;
+    assert_eq!(by_run(&sent).await, ok);
+
+    // A task below it begins with the same requests, one time, and not when
+    // the one above is hidden from who reads it.
+    let private = "UPDATE issues SET visibility = 'private' WHERE id = ?";
+    let open = "UPDATE issues SET visibility = 'open' WHERE id = ?";
+    let part = w.task("Part", None).await;
+    let above = "UPDATE issues SET parent_id = ? WHERE id = ?";
+    w.exec(above, &[&task.to_string(), &part.to_string()]).await;
+    let first = Uuid::now_v7();
+    for (set, expected) in [(private, 0), (open, 2), (open, 0)] {
+        w.run(set, task).await;
+        let taken = w.store.inherit_repositories(w.company, part, first).await;
+        assert_eq!(taken.unwrap().len(), expected);
+    }
+    let taken = w
+        .store
+        .repositories_in(w.company, RepositoryPlace::Task(part))
+        .await
+        .unwrap();
+    assert!(taken.iter().all(|one| one.pinned_commit.is_none()));
 }

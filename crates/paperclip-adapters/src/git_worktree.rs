@@ -70,7 +70,7 @@ pub enum GitError {
     BranchInUse { branch: String, folder: PathBuf },
     #[error("The folder for the worktree of \"{branch}\" is there and is no worktree of it")]
     FolderInUse { branch: String, folder: PathBuf },
-    #[error("The folder for worktrees leads out of the repository")]
+    #[error("A folder in the repository or workspace leads out of it")]
     ParentOutside,
     #[error(
         "The worktree holds a repository of its own in \"{0}\", or files in the place of one, which \
@@ -559,9 +559,15 @@ async fn parent_of(repository: &Path, own: Option<&Path>) -> Result<PathBuf, Git
         tokio::fs::create_dir_all(own).await?;
         return Ok(tokio::fs::canonicalize(own).await?);
     }
-    let mut parent = repository.to_owned();
+    folder_within(repository, &USUAL_PARENT).await
+}
+
+/// A folder in another one, `root`, that git leaves out there. `root` is
+/// without links.
+pub(crate) async fn folder_within(root: &Path, parts: &[&str]) -> Result<PathBuf, GitError> {
+    let mut parent = root.to_owned();
     // One after the other, so that nothing is made behind a link.
-    for part in USUAL_PARENT {
+    for part in parts {
         parent.push(part);
         match tokio::fs::create_dir(&parent).await {
             Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err.into()),

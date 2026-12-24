@@ -45,6 +45,9 @@
   is taken out of them, and one that signs a connection in is kept.
 - Routines: history and restoring, editing triggers and all fields, firing
   rules with time zones and activity checks, and environment variables.
+- A task can ask for further public repositories of GitHub. They are fetched
+  into its worktree, or the folder it has for itself, before its next run
+  begins. A request that could not be met can be put right or taken back.
 
 ## 0.1.54 — 2026-12-17
 

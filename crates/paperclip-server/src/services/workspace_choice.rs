@@ -164,11 +164,34 @@ async fn may_use(
         company_id,
         project_id: Some(project_id),
     };
+    is_trusted_there(store, &there, agent.id).await
+}
+
+/// Whether the work of this agent on a task needs no look first, by what its
+/// task and project say now.
+pub(crate) async fn is_trusted_with(
+    store: &Store,
+    issue: &Issue,
+    agent_id: Uuid,
+) -> Result<bool, StoreError> {
+    let there = IssueTrustContext {
+        issue_id: issue.id,
+        company_id: issue.company_id,
+        project_id: issue.project_id,
+    };
+    is_trusted_there(store, &there, agent_id).await
+}
+
+async fn is_trusted_there(
+    store: &Store,
+    there: &IssueTrustContext,
+    agent_id: Uuid,
+) -> Result<bool, StoreError> {
     let by = SourceTrustActor {
-        agent_id: Some(agent.id),
+        agent_id: Some(agent_id),
         run_id: None,
     };
-    match resolve_actor_source_trust_state(store, &there, &by).await {
+    match resolve_actor_source_trust_state(store, there, &by).await {
         Ok(trust) => Ok(trust == ActorSourceTrustState::Standard),
         Err(deny) if deny.reason == "store_error" => Err(StoreError::InvalidData(
             "trust preset".to_owned(),

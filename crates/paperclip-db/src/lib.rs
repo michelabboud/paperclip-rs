@@ -35,6 +35,7 @@ pub mod tree_control;
 pub mod workspace_choice;
 mod workspace_leases;
 pub mod workspace_operations;
+pub mod workspace_repositories;
 pub mod workspace_services;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -588,6 +589,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0127_shared_worktrees",
         include_str!("../migrations/0127_shared_worktrees.sql"),
+    ),
+    (
+        "0128_workspace_repositories",
+        include_str!("../migrations/0128_workspace_repositories.sql"),
     ),
 ];
 
