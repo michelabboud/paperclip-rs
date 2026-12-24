@@ -13,7 +13,7 @@
   original, which name no company.
 - The services set up for a workspace of a project can be started, stopped
   and started again. They run on when the server restarts, which then finds
-  them.
+  them, and starts those again that should run and do not.
 - A run works in the folder of its task's project, and fails when that is
   missing. Without one it works in the folder set for the agent, or in one
   of its own below the server's home, no longer where the server started.

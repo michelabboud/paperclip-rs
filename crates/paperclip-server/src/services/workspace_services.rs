@@ -3,6 +3,7 @@
 //! `services/local-service-supervisor.ts`).
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use paperclip_adapters::service_process::{ServiceIdentity, ServiceStart, log_tail, start_service};
 use paperclip_db::project_workspaces::WorkspacePlace;
+use paperclip_db::workspace_operations::{NewWorkspaceJob, WorkspaceJobEnd};
 use paperclip_db::workspace_services::{NewWorkspaceService, ServiceEnd, WorkspaceService};
 use paperclip_db::{Store, StoreError};
 use serde_json::{Map, Value, json};
@@ -19,8 +21,11 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::sha256_hex;
+use crate::error::ApiError;
+use crate::routes_project_workspaces::check_folders_allowed;
 use crate::services::workspace_commands::{
-    CommandKind, JobActor, WorkspaceCommand, filled, own_secrets, render, surroundings, values_of,
+    CommandKind, JobActor, WorkspaceCommand, beating, commands, file_end, filled, own_secrets,
+    render, surroundings, values_of,
 };
 
 /// A service that is not asked whether it is ready has to live so long.
@@ -35,6 +40,8 @@ const READY_TIMEOUT_MAX: Duration = Duration::from_secs(600);
 const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 /// How often to look whether a service nobody waits for is still there.
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
+/// How often to ask a service that runs whether it still answers.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 /// The end of a log that is told when a service does not start.
 const LOG_SHOWN: u64 = 16 * 1024;
 /// Exit by TERM, as when somebody ends it.
@@ -213,9 +220,10 @@ async fn is_alive(process: &ServiceIdentity) -> Result<bool, String> {
 
 /// By which its processes are found, as it is saved with a service.
 /// `settings` tells whether they changed since; it is never shown, as it is
-/// made of values that may be secret.
-fn saved_identity(identity: &ServiceIdentity, settings: &str) -> Value {
-    json!({ "process": identity, "settings": settings })
+/// made of values that may be secret. `ready` is where it is asked whether
+/// it is ready.
+fn saved_identity(identity: &ServiceIdentity, settings: &str, ready: Option<&str>) -> Value {
+    json!({ "process": identity, "settings": settings, "ready": ready })
 }
 
 fn identity_of(service: &WorkspaceService) -> Option<(ServiceIdentity, &str)> {
@@ -299,7 +307,23 @@ async fn until_ready(
     }
 }
 
-/// File the end of a service when it comes by itself.
+/// Ask a service from time to time whether it answers, and write down what
+/// changed.
+async fn ask_health(store: &Store, id: Uuid, saved: &Value) -> Infallible {
+    let Some(url) = saved["ready"].as_str() else {
+        return std::future::pending().await;
+    };
+    loop {
+        let healthy = answers(url).await.is_ok();
+        if let Err(err) = store.note_service_health(id, saved, healthy).await {
+            tracing::warn!(?err, %id, "the health of a service is not filed");
+        }
+        tokio::time::sleep(HEALTH_INTERVAL).await;
+    }
+}
+
+/// See to a service while it runs: whether it answers, and its end when it
+/// comes by itself.
 fn watch(
     store: Store,
     id: Uuid,
@@ -308,37 +332,50 @@ fn watch(
     child: Option<tokio::process::Child>,
 ) {
     tokio::spawn(async move {
-        let mut end = ServiceEnd::Stopped;
-        if let Some(mut child) = child {
-            let status = child.wait().await;
-            #[cfg(unix)]
-            let signal = |status: &std::process::ExitStatus| {
-                std::os::unix::process::ExitStatusExt::signal(status)
-            };
-            #[cfg(not(unix))]
-            let signal = |_: &std::process::ExitStatus| None::<i32>;
-            let fine =
-                status.is_ok_and(|status| status.success() || signal(&status) == Some(SIGTERM));
-            if !fine {
-                end = ServiceEnd::Failed;
-                // Helpers that are left do not make it a running service.
-                if let Err(err) = process.stop().await {
-                    tracing::warn!(%err, %id, "what a failed service left behind still runs");
-                }
-            }
-        }
-        loop {
-            match is_alive(&process).await {
-                Ok(false) => match store.service_ended(id, Some(&saved), end).await {
-                    Ok(_) => return,
-                    Err(err) => tracing::warn!(?err, %id, "the end of a service is not filed yet"),
-                },
-                Ok(true) => {}
-                Err(err) => tracing::warn!(%err, %id, "cannot see whether a service runs"),
-            }
-            tokio::time::sleep(WATCH_INTERVAL).await;
+        tokio::select! {
+            () = until_ended(&store, id, &process, &saved, child) => {}
+            never = ask_health(&store, id, &saved) => match never {},
         }
     });
+}
+
+/// Wait for the end of a service and file it.
+async fn until_ended(
+    store: &Store,
+    id: Uuid,
+    process: &ServiceIdentity,
+    saved: &Value,
+    child: Option<tokio::process::Child>,
+) {
+    let mut end = ServiceEnd::Stopped;
+    if let Some(mut child) = child {
+        let status = child.wait().await;
+        #[cfg(unix)]
+        let signal = |status: &std::process::ExitStatus| {
+            std::os::unix::process::ExitStatusExt::signal(status)
+        };
+        #[cfg(not(unix))]
+        let signal = |_: &std::process::ExitStatus| None::<i32>;
+        let fine = status.is_ok_and(|status| status.success() || signal(&status) == Some(SIGTERM));
+        if !fine {
+            end = ServiceEnd::Failed;
+            // Helpers that are left do not make it a running service.
+            if let Err(err) = process.stop().await {
+                tracing::warn!(%err, %id, "what a failed service left behind still runs");
+            }
+        }
+    }
+    loop {
+        match is_alive(process).await {
+            Ok(false) => match store.service_ended(id, Some(saved), end).await {
+                Ok(_) => return,
+                Err(err) => tracing::warn!(?err, %id, "the end of a service is not filed yet"),
+            },
+            Ok(true) => {}
+            Err(err) => tracing::warn!(%err, %id, "cannot see whether a service runs"),
+        }
+        tokio::time::sleep(WATCH_INTERVAL).await;
+    }
 }
 
 /// The folder of the logs, for the server's user alone.
@@ -492,7 +529,7 @@ pub async fn start(
         owner_agent_id: starter.actor.agent_id,
         run_id: starter.run_id,
         // Whatever happens from here on, it can be found again.
-        identity: saved_identity(&identity, &settings),
+        identity: saved_identity(&identity, &settings, asked.as_deref()),
     };
     let id = store
         .start_workspace_service(what.place, what.workspace_id, &new)
@@ -521,7 +558,7 @@ pub async fn start(
         Ok(Err(err)) | Err(err) => return Err(failed(err.to_string()).await),
     };
     identity.leader = Some(started.leader);
-    let saved = saved_identity(&identity, &settings);
+    let saved = saved_identity(&identity, &settings, asked.as_deref());
     let noted = store.note_service_process(id, started.leader.pid, &saved);
     let ran = match noted.await {
         Ok(()) => {
@@ -604,6 +641,139 @@ pub async fn find_again(store: &Store) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Start the services again that should run and do not, as after a start of
+/// the host. Those of one workspace after those of another; what fails is
+/// told in the operations of its workspace.
+pub async fn start_wanted(state: AppState) {
+    let wanted = match state.store.workspaces_with_wanted_services().await {
+        Ok(wanted) => wanted,
+        Err(err) => {
+            tracing::error!(?err, "could not look which services should run");
+            return;
+        }
+    };
+    for (place, workspace_id) in wanted {
+        if state.shutdown.is_cancelled() {
+            return;
+        }
+        if let Err(err) = start_wanted_in(&state, place, workspace_id).await {
+            tracing::error!(%err, %workspace_id, "could not start the services that should run");
+        }
+    }
+}
+
+/// A workspace with its services that should run and do not.
+async fn missing_in(
+    store: &Store,
+    place: WorkspacePlace,
+    workspace_id: Uuid,
+) -> Result<Option<(Value, Vec<WorkspaceCommand>, Vec<usize>)>, StoreError> {
+    let rows = store.project_workspaces(place).await?;
+    let id = json!(workspace_id);
+    let Some(workspace) = rows.into_iter().find(|row| row["id"] == id) else {
+        return Ok(None);
+    };
+    if workspace["cwd"].is_null() {
+        return Ok(None);
+    }
+    let config = &workspace["runtimeConfig"];
+    let all = commands(&config["workspaceRuntime"]);
+    let known = store
+        .workspace_services(place.company_id, workspace_id)
+        .await?;
+    let runs = |command: &WorkspaceCommand| {
+        let same = |service: &WorkspaceService| {
+            service.live && service.command_id.as_deref() == Some(command.id.as_str())
+        };
+        known.iter().any(same)
+    };
+    let usual = config["desiredState"].as_str();
+    let missing = services(&all).into_iter().enumerate();
+    let missing = missing.filter(|(at, command)| {
+        let state = config["serviceStates"][at.to_string()].as_str().or(usual);
+        state == Some("running") && command.disabled_reason.is_none() && !runs(command)
+    });
+    let missing: Vec<usize> = missing.map(|(at, _)| at).collect();
+    Ok((!missing.is_empty()).then_some((workspace, all, missing)))
+}
+
+async fn start_wanted_in(
+    state: &AppState,
+    place: WorkspacePlace,
+    workspace_id: Uuid,
+) -> Result<(), ApiError> {
+    let store = &state.store;
+    let Some((workspace, ..)) = missing_in(store, place, workspace_id).await? else {
+        return Ok(());
+    };
+    check_folders_allowed(state, workspace["cwd"].as_str()).await?;
+    let new = NewWorkspaceJob {
+        company_id: place.company_id,
+        project_id: place.project_id,
+        workspace_id,
+        phase: "workspace_provision",
+        command: "workspace command start".to_owned(),
+        cwd: workspace["cwd"].as_str().unwrap_or_default().to_owned(),
+        metadata: json!({ "action": "start", "reason": "server_start" }),
+    };
+    // Somebody is at it already, and says what should run.
+    let Some(claim) = store.start_workspace_job(&new).await? else {
+        return Ok(());
+    };
+    let work = async {
+        // Read again, now that nobody else changes it.
+        let found = missing_in(store, place, workspace_id).await;
+        let found = found.map_err(|err| {
+            tracing::error!(?err, %workspace_id, "workspace not read again");
+            vec!["The workspace could not be read".to_owned()]
+        })?;
+        let Some((workspace, all, missing)) = found else {
+            return Ok(());
+        };
+        let starter = Starter {
+            actor: JobActor {
+                agent_id: None,
+                name: "Paperclip",
+            },
+            run_id: None,
+            may_replace: false,
+        };
+        let all = services(&all);
+        let mut failed = Vec::new();
+        for index in missing {
+            let what = ServiceToStart {
+                place,
+                workspace_id,
+                workspace: &workspace,
+                command: all[index],
+                index,
+            };
+            // One that fails does not keep the others from it.
+            failed.extend(start(state, &what, &starter).await.err());
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed)
+        }
+    };
+    let end = match beating(store, &claim, work).await {
+        Ok(()) => WorkspaceJobEnd {
+            succeeded: true,
+            exit_code: Some(0),
+            system: "Started the services that should run.\n".to_owned(),
+            ..WorkspaceJobEnd::default()
+        },
+        Err(failed) => WorkspaceJobEnd {
+            stderr: failed.join("\n"),
+            metadata: json!({ "failureReason": "runtime_control_error" }),
+            ..WorkspaceJobEnd::default()
+        },
+    };
+    file_end(store, &claim, &end).await?;
+    Ok(())
+}
+
 /// The services that are set up, in their order.
 pub fn services(all: &[WorkspaceCommand]) -> Vec<&WorkspaceCommand> {
     let service = |command: &&WorkspaceCommand| command.kind == CommandKind::Service;
@@ -644,7 +814,6 @@ pub fn wanted(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::workspace_commands::commands;
 
     fn planned(service: Value) -> Result<Plan, String> {
         let command = commands(&json!({ "services": [service] })).remove(0);

@@ -188,6 +188,10 @@ async fn main() -> Result<()> {
     if let Err(err) = paperclip_server::services::workspace_services::find_again(&state.store).await
     {
         tracing::error!(%err, "could not look for the services that were running");
+    } else {
+        // Not waited for: a development server takes its time.
+        let wanted = paperclip_server::services::workspace_services::start_wanted(state.clone());
+        workspace_jobs.spawn(wanted);
     }
 
     // Skill-source worker ticker (Phase 42 E42-9): spawned

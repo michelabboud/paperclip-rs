@@ -238,6 +238,8 @@ $PAPERCLIP_HOME/                      (default ~/.paperclip-rs)
 ├── context.json                      CLI connection profiles (apiBase/companyId/apiKey)
 ├── data/
 │   └── paperclip.db                  direct-server default SQLite file (+ -wal/-shm sidecars)
+├── run-folders/                      0700, folders of runs that have no other ("Folders of runs")
+├── runtime-service-logs/             0700, logs of services ("Services of workspaces")
 └── instances/default/                (or -d/--data-dir DIR)
     ├── config.json                   server.port / server.bind / database.mode (onboard)
     ├── .env                          PORT/HOST/PAPERCLIP_HOME/DATABASE_URL (onboard)
@@ -406,6 +408,8 @@ is gone.
   Ending a container or a systemd unit ends them as well.
 - Stopping a service ends all that it started, also what went into the
   background, such as a tmux server or a build daemon that began with it.
+- After a start of the host, Paperclip starts the services again that people
+  left running. To keep one from it, stop it in the workspace.
 - A service has to stay in the foreground. One that turns itself into a
   daemon is shown as failed.
 - Services run on Linux only.

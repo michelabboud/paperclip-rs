@@ -228,6 +228,56 @@ impl Store {
         Ok(noted.rows_affected() > 0)
     }
 
+    /// Whether a service that runs still answers, while the row tells of the
+    /// process of `identity`.
+    pub async fn note_service_health(
+        &self,
+        id: Uuid,
+        identity: &Value,
+        healthy: bool,
+    ) -> StoreResult<()> {
+        let health = if healthy { "healthy" } else { "unhealthy" };
+        sqlx::query(
+            "UPDATE workspace_runtime_services SET health_status = ?, updated_at = ? \
+             WHERE id = ? AND process_identity = ? AND status = 'running' AND health_status <> ?",
+        )
+        .bind(health)
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .bind(identity.to_string())
+        .bind(health)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// The workspaces with a folder of which some services should run.
+    pub async fn workspaces_with_wanted_services(
+        &self,
+    ) -> StoreResult<Vec<(WorkspacePlace, Uuid)>> {
+        let rows = sqlx::query(
+            "SELECT id, project_id, company_id FROM project_workspaces \
+             WHERE cwd IS NOT NULL AND json_valid(metadata) \
+               AND json_extract(metadata, '$.runtimeConfig.desiredState') = 'running' \
+             ORDER BY created_at, id",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        let id = |row: &sqlx::any::AnyRow, key: &'static str| -> StoreResult<Uuid> {
+            super::parse_uuid(key, &text(row, key)?)
+        };
+        rows.iter()
+            .map(|row| {
+                let place = WorkspacePlace {
+                    company_id: id(row, "company_id")?,
+                    project_id: id(row, "project_id")?,
+                    may_name_folder: false,
+                };
+                Ok((place, id(row, "id")?))
+            })
+            .collect()
+    }
+
     /// The service is gone. With an `identity`, only while the row still
     /// tells of that process. Whether that was so.
     pub async fn service_ended(

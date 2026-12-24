@@ -6356,3 +6356,80 @@ async fn a_run_works_in_the_folder_of_its_project() {
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
+
+/// After a start of the host the services come back that should run, and no
+/// others.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn services_that_should_run_are_started_with_the_server() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    use paperclip_server::services::workspace_services::{find_again, start_wanted, stop};
+
+    let told = tracing_subscriber::fmt().with_test_writer().finish();
+    let _told = tracing::subscriber::set_default(told);
+    let w = World::new().await;
+    let folder = work_folder();
+    let home = folder.join("home");
+    let config = Config::from_getter(|key| {
+        (key == "PAPERCLIP_HOME").then(|| home.to_string_lossy().into_owned())
+    });
+    let state = AppState::new(w.store.clone(), config.unwrap());
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site.unwrap().id,
+        may_name_folder: true,
+    };
+    let add = async |desired: &str, states: Value| -> Uuid {
+        let config = json!({
+            "workspaceRuntime": { "services": [
+                { "name": "bad", "command": "exit 3" },
+                { "name": "good", "command": "exec sleep 120" },
+                { "name": "off", "command": "exec sleep 120" },
+                { "name": "by-hand", "command": "exec sleep 120" },
+            ] },
+            "desiredState": desired,
+            "serviceStates": states,
+        });
+        let new = WorkspaceChange {
+            cwd: Some(Some(folder.to_string_lossy().into_owned())),
+            runtime_config: Some(config.as_object().cloned()),
+            ..WorkspaceChange::default()
+        };
+        let made = w.store.create_project_workspace(place, &new).await.unwrap();
+        made["id"].as_str().unwrap().parse().unwrap()
+    };
+    let one = add(
+        "running",
+        json!({ "0": "running", "1": "running", "2": "stopped", "3": "manual" }),
+    );
+    let one = one.await;
+    let stopped = add("stopped", json!({ "1": "running" })).await;
+    let live = async |id: Uuid| {
+        let known = w.store.workspace_services(w.company, id).await.unwrap();
+        let live = known.into_iter().filter(|service| service.live);
+        live.collect::<Vec<_>>()
+    };
+
+    start_wanted(state.clone()).await;
+    let first = live(one).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].name, "good");
+    assert!(live(stopped).await.is_empty());
+    let (status, code, why): (String, Option<i64>, String) =
+        sqlx::query_as("SELECT status, exit_code, stderr_excerpt FROM workspace_operations")
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), code), ("failed", None));
+    assert!(why.contains("exit code 3"), "{why}");
+
+    // One that still runs is kept.
+    find_again(&w.store).await.unwrap();
+    start_wanted(state.clone()).await;
+    let again = live(one).await;
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].identity, first[0].identity);
+    stop(&w.store, &again[0]).await.unwrap();
+    let _ = std::fs::remove_dir_all(&folder);
+}

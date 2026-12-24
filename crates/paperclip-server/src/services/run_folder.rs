@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use paperclip_db::project_workspaces::TaskFolder;
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,34 @@ pub struct RunFolder {
     /// Another one than is set for the agent, or than it had before there
     /// were others. A session of its settings did not begin there.
     pub moved: bool,
+}
+
+/// Which session of its program an agent goes on with. It belongs to the
+/// folder it began in.
+const SESSION_SETTINGS: [&str; 4] = [
+    "sessionId",
+    "newSessionId",
+    "continueSession",
+    "forkSession",
+];
+
+impl RunFolder {
+    /// Fit the settings of the agent to this folder. Whether a session was
+    /// left out of them.
+    pub fn settle_in(&self, config: &mut Value) -> bool {
+        let Some(config) = config.as_object_mut() else {
+            return false;
+        };
+        // Adapters go by the folder set for the agent before any other.
+        if let Some(cwd) = config.get_mut("cwd") {
+            *cwd = json!(self.cwd.to_string_lossy());
+        }
+        let before = config.len();
+        if self.moved {
+            config.retain(|key, _| !SESSION_SETTINGS.contains(&key.as_str()));
+        }
+        config.len() < before
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -42,8 +70,8 @@ pub enum RunFolderError {
 
 /// The folder set for an agent, if there is one.
 fn configured(config: &Value) -> Option<PathBuf> {
-    let cwd = config["cwd"].as_str().filter(|cwd| !cwd.is_empty());
-    cwd.map(PathBuf::from)
+    let cwd = config["cwd"].as_str().map(str::trim);
+    cwd.filter(|cwd| !cwd.is_empty()).map(PathBuf::from)
 }
 
 /// For the server's user alone.
@@ -123,4 +151,53 @@ pub async fn folder_of_run(
         source,
         moved,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_is_read_without_the_spaces_around_it() {
+        for (cwd, found) in [
+            (json!(" /srv/x "), Some("/srv/x")),
+            (json!("  "), None),
+            (Value::Null, None),
+        ] {
+            let found = found.map(PathBuf::from);
+            assert_eq!(configured(&json!({ "cwd": cwd })), found);
+        }
+    }
+
+    #[test]
+    fn a_session_stays_in_its_folder() {
+        let set = json!({ "cwd": "x", "sessionId": "s", "forkSession": true, "model": "m" });
+        for (moved, left) in [
+            (
+                false,
+                json!({ "cwd": "/srv/x", "sessionId": "s", "forkSession": true, "model": "m" }),
+            ),
+            (true, json!({ "cwd": "/srv/x", "model": "m" })),
+        ] {
+            let folder = RunFolder {
+                cwd: PathBuf::from("/srv/x"),
+                workspace_id: None,
+                source: "task_session",
+                moved,
+            };
+            let mut config = set.clone();
+            assert_eq!(folder.settle_in(&mut config), moved);
+            assert_eq!(config, left);
+        }
+        // One without a folder of its own does not get one.
+        let folder = RunFolder {
+            cwd: PathBuf::from("/srv/x"),
+            workspace_id: None,
+            source: "agent_home",
+            moved: true,
+        };
+        let mut config = json!({ "model": "m" });
+        assert!(!folder.settle_in(&mut config));
+        assert_eq!(config, json!({ "model": "m" }));
+    }
 }

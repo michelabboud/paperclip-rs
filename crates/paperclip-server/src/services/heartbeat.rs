@@ -535,15 +535,6 @@ fn build_prompt(snapshot: Option<&Value>, issue: Option<&Issue>) -> String {
     parts.join("\n\n")
 }
 
-/// Which session of its program an agent goes on with. It belongs to the
-/// folder it began in.
-const SESSION_SETTINGS: [&str; 4] = [
-    "sessionId",
-    "newSessionId",
-    "continueSession",
-    "forkSession",
-];
-
 /// `adapter_config.env` object, texts only, bare or as `{type: plain}`,
 /// the form people are shown; others are skipped.
 /// Loader-injection keys (`LD_*` / `DYLD_*`) are never folded into the
@@ -1489,16 +1480,8 @@ async fn prepare_heartbeat_execution(
             }));
         }
     };
-    if let Some(config) = agent.adapter_config.as_object_mut() {
-        // Adapters go by the folder set for the agent before any other.
-        if let Some(cwd) = config.get_mut("cwd") {
-            *cwd = json!(folder.cwd.to_string_lossy());
-        }
-        if folder.moved {
-            for key in SESSION_SETTINGS {
-                config.remove(key);
-            }
-        }
+    if folder.settle_in(&mut agent.adapter_config) {
+        tracing::info!(run_id = %run.id, "a session of the agent's settings is left out, as it began in another folder");
     }
 
     // Build the adapter from the agent's stored config (registry falls
