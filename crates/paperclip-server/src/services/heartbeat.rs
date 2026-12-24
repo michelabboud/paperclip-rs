@@ -685,9 +685,8 @@ fn low_trust_bindings_from_policy(policy: Option<&Value>) -> Option<Vec<Uuid>> {
 /// env var on steps 1–6 and provider-unavailable; decrypt errors
 /// (and store failures) always fail. Returns `Err(message)` for a
 /// fatal failure — the caller settles the run Failed and never
-/// executes the adapter. All other object values (`plain`,
-/// `secret_ref`, unknown shapes) are skipped exactly as before:
-/// company `secret_ref` env resolution is a separate slice and
+/// executes the adapter. All other object values are skipped
+/// here: `plain` ones are taken by [`config_env`], and company `secret_ref` env resolution is a separate slice and
 /// no value is ever invented for them. Route declaration-sync
 /// writers stay deferred loud; nothing here writes declarations.
 #[allow(clippy::too_many_arguments)]

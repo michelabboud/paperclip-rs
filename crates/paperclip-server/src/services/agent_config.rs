@@ -82,7 +82,13 @@ fn hidden(value: &Value) -> Value {
         reference if is_reference(reference) => shown_reference(reference),
         Value::Object(map) => map
             .iter()
-            .map(|(key, value)| (key.clone(), hidden(value)))
+            .map(|(key, value)| {
+                let shown = match value {
+                    Value::Number(_) if is_number_secret(key) => json!(REDACTED),
+                    _ => hidden(value),
+                };
+                (key.clone(), shown)
+            })
             .collect::<Map<_, _>>()
             .into(),
         Value::Array(items) => items.iter().map(hidden).collect(),
@@ -90,14 +96,17 @@ fn hidden(value: &Value) -> Value {
     }
 }
 
-/// Whether an address carries a login or a secret in its query.
+/// Whether an address carries a login or a secret. The user `git` is what
+/// everyone logs in as; `hooks.` hosts have the secret in the path.
 fn is_telling_address(text: &str) -> bool {
     let Some((_, rest)) = text.split_once("://") else {
         return false;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let login = host.rsplit_once('@').map(|(login, _)| login);
     let mut query = rest.split(['?', '&', '#', ';']).skip(1);
-    host.contains('@')
+    login.is_some_and(|login| login != "git")
+        || (host.starts_with("hooks.") && rest.len() > host.len() + 1)
         || query.any(|pair| {
             pair.split_once('=').is_some_and(|(name, value)| {
                 !value.is_empty() && (is_credential_key(name) || looks_like_credential_token(value))
@@ -105,26 +114,51 @@ fn is_telling_address(text: &str) -> bool {
         })
 }
 
+/// Whether the word after this flag is a secret: not when it is another
+/// flag, a variable to be filled in, or a count.
+fn is_secret_after(flag: &str, word: &str) -> bool {
+    let count = word.parse::<f64>().is_ok() && !is_number_secret(flag);
+    bare_flag_pending(flag) == ArgvPending::CredentialValue
+        && !word.starts_with("--")
+        && !word.starts_with('$')
+        && !count
+}
+
+/// Whether this is a header with a secret said in it, not filled in later.
+fn is_telling_header(text: &str) -> bool {
+    let value = text.split_once(':').map_or("", |(_, value)| value);
+    let last = value.split_whitespace().last();
+    is_credential_header_value(text) && last.is_some_and(|word| !word.starts_with('$'))
+}
+
 /// A text with nothing in it that tells a secret. A command line and an
 /// address that do are masked whole.
 fn masked_text(text: &str) -> Value {
-    let mut pending = ArgvPending::None;
-    let telling = text.split_whitespace().any(|word| {
-        let word = word.trim_matches(['"', '\'']);
-        let after_flag = match pending {
-            ArgvPending::CredentialValue => true,
-            ArgvPending::HeaderValue => is_credential_header_value(word),
-            ArgvPending::None => false,
-        };
-        pending = bare_flag_pending(word);
-        let bare = word.rsplit(['=', ':', ',']).next().unwrap_or(word);
-        after_flag
-            || is_flag_with_secret(word)
+    let bare = |word: &str| word.trim_matches(['"', '\'']).to_owned();
+    let words: Vec<String> = text.split_whitespace().map(bare).collect();
+    let word_tells = |word: &String| {
+        let last = word.rsplit(['=', ':', ',']).next().unwrap_or(word);
+        is_flag_with_secret(word)
             || looks_like_credential_token(word)
-            || looks_like_credential_token(bare)
+            || looks_like_credential_token(last)
             || is_telling_address(word)
-    });
-    if telling {
+    };
+    let pair_tells = |at: usize| {
+        let (flag, word) = (&words[at], &words[at + 1]);
+        let header = bare_flag_pending(flag) == ArgvPending::HeaderValue && {
+            // Its value is one word, or two as in `Bearer <secret>`.
+            let scheme = words.get(at + 2).is_some_and(|word| {
+                ["bearer", "basic", "token"].contains(&word.to_ascii_lowercase().as_str())
+            });
+            let end = words.len().min(at + 3 + usize::from(scheme));
+            is_telling_header(&words[at + 1..end].join(" "))
+        };
+        header || is_secret_after(flag, word)
+    };
+    if looks_like_credential_token(text)
+        || words.iter().any(word_tells)
+        || (1..words.len()).any(|at| pair_tells(at - 1))
+    {
         return json!(REDACTED);
     }
     json!(redact_text(text))
@@ -133,7 +167,10 @@ fn masked_text(text: &str) -> Value {
 fn is_flag_with_secret(text: &str) -> bool {
     let flag = text.trim_start().strip_prefix("--");
     flag.and_then(|rest| rest.split_once('='))
-        .is_some_and(|(flag, value)| !value.is_empty() && is_credential_key(flag))
+        .is_some_and(|(flag, value)| {
+            let count = value.parse::<f64>().is_ok() && !is_number_secret(flag);
+            !value.is_empty() && !value.starts_with('$') && !count && is_credential_key(flag)
+        })
 }
 
 /// Settings with everything masked that is, or may be, a secret. Of an
@@ -142,21 +179,28 @@ pub(crate) fn masked(config: &Value) -> Value {
     match config {
         reference if is_reference(reference) => shown_reference(reference),
         Value::Object(map) => {
-            let shown = map
-                .iter()
-                .map(|(key, value)| (key.clone(), masked_field(key, value)));
+            // A pair: `{"name": "GH_TOKEN", "value": ...}`.
+            let named = map.get("name").and_then(Value::as_str);
+            let secret = named.is_some_and(is_secret_name);
+            let shown = map.iter().map(|(key, value)| {
+                let shown = match key.as_str() {
+                    "value" if secret => hidden(value),
+                    _ => masked_field(key, value),
+                };
+                (key.clone(), shown)
+            });
             Value::Object(shown.collect())
         }
         Value::Array(items) => {
-            let mut pending = ArgvPending::None;
-            let shown = items.iter().map(|item| {
-                let text = item.as_str();
-                let secret = match pending {
-                    ArgvPending::CredentialValue => true,
-                    ArgvPending::HeaderValue => text.is_some_and(is_credential_header_value),
-                    ArgvPending::None => false,
-                };
-                pending = text.map_or(ArgvPending::None, bare_flag_pending);
+            let shown = items.iter().enumerate().map(|(at, item)| {
+                let flag = at.checked_sub(1).and_then(|at| items[at].as_str());
+                let secret = flag.is_some_and(|flag| match (bare_flag_pending(flag), item) {
+                    (ArgvPending::HeaderValue, Value::String(text)) => is_telling_header(text),
+                    (ArgvPending::CredentialValue, Value::String(text)) => {
+                        is_secret_after(flag, text)
+                    }
+                    (pending, _) => pending == ArgvPending::CredentialValue,
+                });
                 if secret { hidden(item) } else { masked(item) }
             });
             shown.collect()
@@ -226,7 +270,8 @@ fn restore(sent: &Value, saved: &Value, shown: &Value) -> Result<Value, ApiError
 
 /// An entry of a list has no name to find it by. One that holds a mask has
 /// to be as it was shown, and there must be no doubt which it was: a text
-/// is known by the one before it, as in `--token <secret>`.
+/// is known by the one before it, as in `--token <secret>`. Those that look
+/// the same are taken in their order, while there are as many as before.
 fn restore_item(
     items: &[Value],
     at: usize,
@@ -239,18 +284,25 @@ fn restore_item(
     }
     let empty = Vec::new();
     let shown = shown.as_array().unwrap_or(&empty);
-    let before = |list: &[Value], at: usize| at.checked_sub(1).map(|at| list[at].clone());
-    let mut found = (0..shown.len()).filter(|&was| {
-        shown[was] == *item && (item.is_object() || before(shown, was) == before(items, at))
-    });
-    let was = match (found.next(), found.next()) {
-        (Some(only), None) => only,
-        // Two that look the same: each is still where it was, if nothing
-        // else in the list changed place.
-        (Some(_), Some(_)) if items == shown.as_slice() => at,
-        _ => return Err(moved()),
+    let alike = |list: &[Value]| -> Vec<usize> {
+        (0..list.len()).filter(|&at| list[at] == *item).collect()
     };
-    Ok(saved[was].clone())
+    let (now, was) = (alike(items), alike(shown));
+    let before = |list: &[Value], at: usize| at.checked_sub(1).map(|at| list[at].clone());
+    let flag = before(items, at);
+    let fits = |was: usize| item.is_object() || before(shown, was) == flag;
+    if now.len() == was.len()
+        && let Some(nth) = now.iter().position(|&now| now == at)
+        && fits(was[nth])
+    {
+        return Ok(saved[was[nth]].clone());
+    }
+    let told_by = item.is_object() || flag.as_ref().is_some_and(|flag| !has_mask(flag));
+    let mut found = was.into_iter().filter(|&was| told_by && fits(was));
+    match (found.next(), found.next()) {
+        (Some(only), None) => Ok(saved[only].clone()),
+        _ => Err(moved()),
+    }
 }
 
 #[cfg(test)]
@@ -381,6 +433,26 @@ mod tests {
     }
 
     #[test]
+    fn arguments_that_look_the_same_keep_their_order() {
+        let args = json!(["-H", "Authorization: one", "-H", "Cookie: two"]);
+        let sent = json!(["-v", "-H", REDACTED, "-H", REDACTED]);
+        assert_eq!(
+            unmasked(&sent, &args).unwrap(),
+            json!(["-v", "-H", "Authorization: one", "-H", "Cookie: two"])
+        );
+        assert!(unmasked(&json!(["-H", REDACTED]), &args).is_err());
+        let args = json!(["--api-key=one", "--token=two"]);
+        assert_eq!(masked(&args), json!([REDACTED, REDACTED]));
+        assert!(unmasked(&json!([REDACTED]), &args).is_err());
+        let args = json!(["--token", "one", "--password", "two"]);
+        let sent = json!(["--password", REDACTED, "--token", REDACTED]);
+        assert_eq!(
+            unmasked(&sent, &args).unwrap(),
+            json!(["--password", "two", "--token", "one"])
+        );
+    }
+
+    #[test]
     fn every_secret_the_server_keeps_is_masked() {
         for name in crate::routes_core::ADAPTER_CONFIG_CREDENTIAL_ALLOWLIST
             .iter()
@@ -410,6 +482,10 @@ mod tests {
             json!({ "args": ["-H", "Authorization: words"] }),
             json!({ "note": format!("words {token}") }),
             json!({ "password": { "current": "words" } }),
+            json!({ "command": "curl -H 'Authorization: Bearer words' https://host" }),
+            json!({ "list": [{ "name": "GH_TOKEN", "value": "words" }] }),
+            json!({ "url": "https://hooks.host.test/services/words" }),
+            json!({ "pem": "-----BEGIN RSA PRIVATE KEY-----\nwords" }),
         ] {
             let shown = masked(&config).to_string();
             assert!(!shown.contains("words"), "{shown}");
@@ -421,7 +497,9 @@ mod tests {
             "tokenLimit": 5,
             "sessionCompaction": { "enabled": true, "maxRuns": 3 },
             "url": "https://host/run?page=2",
-            "command": "tool --verbose",
+            "command": "tool --max-tokens 4000 --no-auth --verbose --token $TOKEN",
+            "args": ["--max-tokens", "4000", "-H", "Authorization: Basic $KEY"],
+            "repository": "ssh://git@github.com/team/app",
             "paperclipSkillSync": { "desiredSkills": [{ "key": "review", "versionId": null }] },
         });
         assert_eq!(masked(&plain), plain);
