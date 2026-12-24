@@ -54,6 +54,8 @@ const SESSION_SETTINGS: [&str; 4] = [
 /// With what others of the same repository take before it. Well below what
 /// a run may take before it starts.
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long a run that has begun waits for another one.
+const ENTER_TIMEOUT: Duration = Duration::from_secs(60);
 /// With the command that prepares it. A run that has not begun after an hour
 /// is taken for lost.
 const READY_TIMEOUT: Duration = Duration::from_secs(50 * 60);
@@ -135,6 +137,11 @@ fn refused(why: &str) -> RunFolderError {
     RunFolderError::Refused(why.to_owned())
 }
 
+/// When a worktree has to be there.
+fn limit(until: Instant) -> Instant {
+    until.min(Instant::now() + PREPARATION_TIMEOUT)
+}
+
 /// The folder set for an agent, if there is one.
 fn configured(config: &Value) -> Option<PathBuf> {
     let cwd = config["cwd"].as_str().map(str::trim);
@@ -189,13 +196,16 @@ async fn enter(
     cancelled: &CancellationToken,
 ) -> Result<bool, RunFolderError> {
     let mut waited = false;
+    let until = until.min(Instant::now() + ENTER_TIMEOUT);
     loop {
         match store.enter_worktree(run.company_id, id, run.id).await? {
             Entered::Yes => return Ok(waited),
             Entered::Closed => return Err(refused(GONE)),
+            // It stays queued while another one works there. What comes here
+            // began in the same moment.
             Entered::NotYet if Instant::now() >= until => {
                 return Err(refused(
-                    "Another task still works in the workspace of this one. Try again.",
+                    "Another task works in the workspace of this one. Try again.",
                 ));
             }
             Entered::NotYet => waited = true,
@@ -256,7 +266,10 @@ impl InTree<'_> {
         folder.cwd = made.folder;
         folder.repo_ref = Some(made.base);
         folder.warnings = made.warnings;
-        if let Some(said) = ready_comment(&made.branch, &services) {
+        // The branch can tell of the task it was made for, which not all who
+        // read this one see.
+        let own = self.runtime.is_some();
+        if let Some(said) = ready_comment(&made.branch, &services).filter(|_| own) {
             let (task, by, run) = (issue.id, Some(agent.id), Some(run.id));
             let company = issue.company_id;
             let told = store.create_comment(company, task, by, None, run, &said, None, None);
@@ -290,8 +303,17 @@ pub async fn folder_of_run(
         None => None,
     };
     if let (Some(issue), Some(Selection::Existing { workspace_id: id })) = (issue, &choice) {
-        enter(store, run, *id, until, cancelled).await?;
-        let (of_project, tree) = worktree_of_other(store, run.company_id, *id).await?;
+        if enter(store, run, *id, until, cancelled).await?
+            && choice_for_run(store, agent, run, issue).await? != choice
+        {
+            return Err(refused(GONE));
+        }
+        let found = worktree_of_other(store, run.company_id, *id);
+        let found = tokio::select! {
+            found = tokio::time::timeout_at(limit(until), found) => found,
+            () = cancelled.cancelled() => return Err(RunFolderError::Cancelled),
+        };
+        let (of_project, tree) = found.map_err(|_| refused(TOO_LONG))??;
         let place = InTree {
             run,
             agent,
@@ -358,7 +380,7 @@ pub async fn folder_of_run(
                         let made = worktree_of(store, agent, issue, of_project, &cwd, wanted);
                         // What is left half made is known, and made again later.
                         let made = tokio::select! {
-                            made = tokio::time::timeout(PREPARATION_TIMEOUT, made) => made,
+                            made = tokio::time::timeout_at(limit(until), made) => made,
                             () = cancelled.cancelled() => return Err(RunFolderError::Cancelled),
                         };
                         let tree = made.map_err(|_| refused(TOO_LONG))??;

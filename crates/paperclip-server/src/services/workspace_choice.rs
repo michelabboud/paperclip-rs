@@ -28,6 +28,8 @@ pub(super) const GONE: &str = "The workspace chosen for this task is not there a
 pub(super) const NOT_APART: &str = "This task is to be worked on in a working copy of its own, \
      and this installation or the project of that workspace does not make any. Choose another \
      workspace for the task.";
+const OWN: &str = "This workspace was made for the task itself. Choose the workspace of the \
+     project it was made from.";
 const HIDES: &str = "This task is hidden from people who work in that workspace, and they would \
      not see it any more. Choose another one.";
 
@@ -56,23 +58,24 @@ pub async fn check_choice(
             }
             let found = store.shared_worktree(company_id, id, issue.id).await?;
             let found = found.ok_or_else(missing)?;
+            if found.source == issue.id {
+                return Err(ApiError::validation(OWN));
+            }
             if found.hides {
                 return Err(ApiError::validation(HIDES));
             }
-            if found.source != issue.id {
-                let policy = match found.project_id {
-                    Some(project) => store.get_project_execution_policy(project).await?,
-                    None => None,
-                };
-                let source = match found.project_workspace_id {
-                    Some(source) => store.workspace_source(company_id, source).await?,
-                    None => None,
-                };
-                steers = steers
-                    || found.has_commands
-                    || source.is_some_and(|source| source.has_commands)
-                    || policy.as_ref().is_some_and(has_commands);
-            }
+            let policy = match found.project_id {
+                Some(project) => store.get_project_execution_policy(project).await?,
+                None => None,
+            };
+            let source = match found.project_workspace_id {
+                Some(source) => store.workspace_source(company_id, source).await?,
+                None => None,
+            };
+            steers = steers
+                || found.has_commands
+                || source.is_some_and(|source| source.has_commands)
+                || policy.as_ref().is_some_and(has_commands);
         }
         Selection::ConfiguredSource {
             project_workspace_id,
@@ -102,7 +105,9 @@ pub async fn check_choice(
             // The commands of that project would run on what is there, or
             // on what the task makes of it.
             let settings = saved.settings.as_ref();
-            let same = saved.project_workspace_id == Some(*project_workspace_id)
+            let joined = matches!(saved.chosen()?, Some(Selection::Existing { .. }));
+            let same = !joined
+                && saved.project_workspace_id == Some(*project_workspace_id)
                 && settings.is_some_and(|settings| settings["mode"] == mode.setting());
             if !same {
                 let policy = store.get_project_execution_policy(project).await?;
@@ -212,13 +217,13 @@ async fn settled(
             let company_id = run.company_id;
             let found = store.shared_worktree(company_id, *workspace_id, issue.id);
             let found = found.await?.ok_or_else(|| refused(GONE))?;
-            if !waits && task.bound != Some(*workspace_id) {
+            if found.source == issue.id || (!waits && task.bound != Some(*workspace_id)) {
                 return Err(refused(GONE));
             }
             let scope = scope_of(agent, run);
             let readable = store.execution_workspace_readable(company_id, &scope, *workspace_id);
             let mut may = readable.await?;
-            if may && found.source != issue.id {
+            if may {
                 may = agent_has_standard_trust(store, company_id, agent.id, Some(run.id)).await?;
             }
             if let Some(project) = found.project_id.filter(|_| may) {

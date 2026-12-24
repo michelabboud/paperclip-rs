@@ -11,6 +11,7 @@ use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::task_worktrees::{OWN, PREPARED, is_agreed};
+use super::workspace_choice::WORKED_IN;
 use super::workspace_operations::{Of, runs_on};
 use super::{Store, StoreError, StoreResult, fmt_time, now, opt_json, opt_text, text};
 
@@ -154,23 +155,25 @@ impl WorkspaceToClose {
 }
 
 async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToClose> {
-    let row = sqlx::query(
+    let sql = format!(
         "SELECT w.company_id, w.mode, w.provider_type, w.status, w.provider_ref, w.branch_name, \
            w.base_ref, w.source_issue_id, w.metadata_json, w.repo_url, w.project_id, \
            w.project_workspace_id, p.cwd AS project_cwd, p.cleanup_command, \
            COALESCE(p.cleanup_command_confirmed, 0) AS cleanup_command_confirmed, \
            j.execution_workspace_policy AS policy, \
-           COALESCE(i.workspace_refs_unconfirmed, 1) AS refs_unconfirmed \
+           COALESCE(i.workspace_refs_unconfirmed, 1) AS refs_unconfirmed, \
+           {WORKED_IN} AS worked_in \
          FROM execution_workspaces w LEFT JOIN project_workspaces p \
            ON p.id = w.project_workspace_id AND p.company_id = w.company_id \
          LEFT JOIN projects j ON j.id = w.project_id AND j.company_id = w.company_id \
          LEFT JOIN issues i ON i.id = w.source_issue_id AND i.company_id = w.company_id \
-         WHERE w.id = ?",
-    )
-    .bind(id.to_string())
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or_else(|| StoreError::NotFound(format!("execution workspace {id}")))?;
+         WHERE w.id = ?"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("execution workspace {id}")))?;
     let company = text(&row, "company_id")?;
     let source = opt_text(&row, "source_issue_id")?;
     let rows = sqlx::query(
@@ -237,7 +240,8 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
         task: None,
         source: uuid("source_issue_id")?,
         tasks: Vec::new(),
-        running: false,
+        // Also one of a task that was taken out of it meanwhile.
+        running: row.try_get::<i64, _>("worked_in")? != 0,
     };
     for row in &rows {
         let task = ClosingTask {
@@ -262,7 +266,7 @@ async fn finished_on(
     only: Option<Uuid>,
 ) -> StoreResult<Vec<Uuid>> {
     let since = fmt_time(now() - cooldown);
-    let rows: Vec<String> = sqlx::query_scalar(
+    let sql = format!(
         "WITH RECURSIVE candidates (id, company_id, source) AS ( \
            SELECT w.id, w.company_id, w.source_issue_id FROM execution_workspaces w \
            JOIN issues i ON i.id = w.source_issue_id AND i.company_id = w.company_id \
@@ -277,7 +281,7 @@ async fn finished_on(
            UNION SELECT t.workspace, t.company_id, i.id FROM tree t \
              JOIN issues i ON i.parent_id = t.id AND i.company_id = t.company_id) \
          SELECT c.id FROM candidates c JOIN execution_workspaces w ON w.id = c.id \
-         WHERE COALESCE(w.last_used_at, w.opened_at) <= ? \
+         WHERE COALESCE(w.last_used_at, w.opened_at) <= ? AND NOT {WORKED_IN} \
          AND NOT EXISTS (SELECT 1 FROM tree t JOIN issues i ON i.id = t.id \
            WHERE t.workspace = c.id AND (i.status NOT IN ('done', 'cancelled') \
              OR COALESCE(CASE i.status WHEN 'done' THEN i.completed_at \
@@ -285,14 +289,15 @@ async fn finished_on(
          AND NOT EXISTS (SELECT 1 FROM tree t JOIN heartbeat_runs r ON r.issue_id = t.id \
            WHERE t.workspace = c.id AND r.company_id = c.company_id AND r.status NOT IN \
              ('succeeded', 'interrupted', 'failed', 'cancelled', 'timed_out')) \
-         ORDER BY w.updated_at, w.id",
-    )
-    .bind(only.map(|id| id.to_string()))
-    .bind(only.map(|id| id.to_string()))
-    .bind(&since)
-    .bind(&since)
-    .fetch_all(&mut *conn)
-    .await?;
+         ORDER BY w.updated_at, w.id"
+    );
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(only.map(|id| id.to_string()))
+        .bind(only.map(|id| id.to_string()))
+        .bind(&since)
+        .bind(&since)
+        .fetch_all(&mut *conn)
+        .await?;
     rows.iter().map(|id| super::parse_uuid("id", id)).collect()
 }
 

@@ -12530,6 +12530,11 @@ impl Store {
                     tree_control::suppress_run(&mut tx, &run, &gate).await?;
                     continue;
                 }
+                // One run at a time works in a worktree, also when several
+                // tasks share it.
+                if workspace_choice::held_on(&mut tx, issue_id, run.id).await? {
+                    continue;
+                }
                 // W2-12 queued-comment runs: another running holder
                 // fences this run, and a verified legacy receipt is
                 // indexed before the claim starts it.
@@ -12628,6 +12633,9 @@ impl Store {
                     continue;
                 }
                 claimed.issue_id = issue_id;
+                if let Some(issue_id) = issue_id {
+                    workspace_choice::reserve_on(&mut tx, issue_id, claimed.id).await?;
+                }
                 tx.commit().await?;
                 return Ok(Some(claimed));
             }
@@ -16728,6 +16736,7 @@ impl Store {
         if let Some(why) = workspace_services::busy_with_task_on(&mut tx, id).await? {
             return Err(StoreError::Conflict(why.to_owned()));
         }
+        workspace_choice::leave_on(&mut tx, id).await?;
         let res = sqlx::query("DELETE FROM issues WHERE id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)

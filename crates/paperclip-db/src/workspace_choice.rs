@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::resource_visibility::WORKSPACE_TASKS;
@@ -101,8 +101,86 @@ pub enum Entered {
     Closed,
 }
 
+/// The run `h` works, or its processes have not ended yet.
+const BUSY: &str = "(h.status = 'running' OR h.tree_executor_boot_id IS NOT NULL)";
+/// A run works in `w`, whatever its task is tied to by now.
+pub(super) const WORKED_IN: &str = "EXISTS (SELECT 1 FROM heartbeat_runs h \
+     WHERE h.id = w.working_run_id \
+       AND (h.status = 'running' OR h.tree_executor_boot_id IS NOT NULL))";
+
+/// Whether another run works where this one would, so that it stays queued.
+pub(super) async fn held_on(
+    conn: &mut AnyConnection,
+    issue_id: Uuid,
+    run_id: Uuid,
+) -> StoreResult<bool> {
+    let sql = format!(
+        "SELECT COUNT(*) FROM execution_workspaces w JOIN heartbeat_runs h \
+           ON h.id = w.working_run_id AND h.id <> ? AND {BUSY} \
+         WHERE w.closed_at IS NULL AND w.id IN ( \
+           SELECT execution_workspace_id FROM issues WHERE id = ? \
+           UNION SELECT id FROM execution_workspaces WHERE source_issue_id = ? \
+           UNION SELECT CASE WHEN json_valid(workspace_pending_selection) THEN json_extract( \
+             workspace_pending_selection, '$.intent.selection.workspaceId') END \
+             FROM issues WHERE id = ?)"
+    );
+    let issue = issue_id.to_string();
+    let held: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(run_id.to_string())
+        .bind(&issue)
+        .bind(&issue)
+        .bind(&issue)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(held > 0)
+}
+
+/// Keep the worktree a run that begins will work in for it.
+pub(super) async fn reserve_on(
+    conn: &mut AnyConnection,
+    issue_id: Uuid,
+    run_id: Uuid,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE execution_workspaces SET working_run_id = ? \
+         WHERE closed_at IS NULL AND status <> 'archived' AND id = ( \
+           SELECT CASE WHEN workspace_pending_selection IS NULL THEN execution_workspace_id \
+             WHEN json_valid(workspace_pending_selection) THEN json_extract( \
+               workspace_pending_selection, '$.intent.selection.workspaceId') END \
+           FROM issues WHERE id = ?)",
+    )
+    .bind(run_id.to_string())
+    .bind(issue_id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Let go of a task that is deleted, where others work too: once it is gone,
+/// nobody can be asked whether they may read it. One that not all of them saw
+/// goes on hiding what it did there.
+pub(super) async fn leave_on(conn: &mut AnyConnection, issue_id: Uuid) -> StoreResult<()> {
+    let sql = format!(
+        "UPDATE execution_workspaces SET metadata_json = json_remove(metadata_json, \
+           '$.{WORKSPACE_TASKS}.\"' || ?1 || '\"') \
+         WHERE source_issue_id <> ?1 AND json_valid(metadata_json) \
+           AND json_type(metadata_json, '$.{WORKSPACE_TASKS}.\"' || ?1 || '\"') IS NOT NULL \
+           AND EXISTS (SELECT 1 FROM issues i LEFT JOIN projects p ON p.id = i.project_id \
+             WHERE i.id = ?1 AND i.company_id = execution_workspaces.company_id \
+               AND i.visibility = 'open' AND i.privacy_parent_issue_id IS NULL \
+               AND (p.id IS NULL OR p.visibility = 'open' \
+                 OR p.id = execution_workspaces.project_id))"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(issue_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Not for the tasks of others while it is made, or closed.
-const SHARED: &str = "w.provider_type = 'git_worktree' AND w.status IN ('active', 'idle') \
+const SHARED: &str = "w.provider_type = 'git_worktree' \
+     AND w.status IN ('active', 'idle', 'in_review') \
      AND w.closed_at IS NULL AND w.opened_at IS NOT NULL AND w.provider_ref IS NOT NULL";
 
 fn selection_in(intent: &Value) -> StoreResult<Selection> {
@@ -340,16 +418,20 @@ impl Store {
     ) -> StoreResult<Option<SharedWorktree>> {
         let sql = format!(
             "SELECT w.project_id, w.project_workspace_id, w.source_issue_id, w.metadata_json, \
-               (SELECT COUNT(*) FROM issues g LEFT JOIN projects p ON p.id = g.project_id \
-                WHERE g.id = ? AND ((g.visibility <> 'open' AND (h.visibility = 'open' \
-                    OR h.privacy_root_issue_id IS NOT g.privacy_root_issue_id)) \
-                  OR (p.visibility <> 'open' AND g.project_id IS NOT w.project_id \
-                    AND g.project_id IS NOT h.project_id))) AS hides \
+               (WITH RECURSIVE above (id) AS (SELECT ? UNION \
+                  SELECT a.privacy_parent_issue_id FROM issues a JOIN above ON above.id = a.id \
+                  WHERE a.privacy_parent_issue_id IS NOT NULL) \
+                SELECT COUNT(*) FROM issues g LEFT JOIN projects p ON p.id = g.project_id \
+                WHERE g.id = ? AND (((g.visibility <> 'open' \
+                    OR g.privacy_parent_issue_id IS NOT NULL) \
+                    AND h.id NOT IN (SELECT id FROM above)) \
+                  OR (p.visibility <> 'open' AND g.project_id IS NOT w.project_id))) AS hides \
              FROM execution_workspaces w JOIN issues h \
                ON h.id = w.source_issue_id AND h.company_id = w.company_id \
              WHERE w.id = ? AND w.company_id = ? AND {SHARED}"
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(issue_id.to_string())
             .bind(issue_id.to_string())
             .bind(id.to_string())
             .bind(company_id.to_string())
@@ -394,17 +476,18 @@ impl Store {
         run_id: Uuid,
     ) -> StoreResult<Entered> {
         let mut tx = self.begin_write().await?;
-        let row = sqlx::query(
-            "SELECT w.metadata_json, (SELECT COUNT(*) FROM heartbeat_runs r \
-               WHERE r.id = w.working_run_id AND r.id <> ? AND r.status = 'running') AS others \
+        let sql = format!(
+            "SELECT w.metadata_json, (SELECT COUNT(*) FROM heartbeat_runs h \
+               WHERE h.id = w.working_run_id AND h.id <> ? AND {BUSY}) AS others \
              FROM execution_workspaces w WHERE w.id = ? AND w.company_id = ? \
-               AND w.closed_at IS NULL AND w.status <> 'archived'",
-        )
-        .bind(run_id.to_string())
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
+               AND w.closed_at IS NULL AND w.status <> 'archived'"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(run_id.to_string())
+            .bind(id.to_string())
+            .bind(company_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(row) = row else {
             return Ok(Entered::Closed);
         };

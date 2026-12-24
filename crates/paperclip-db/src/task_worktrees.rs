@@ -10,6 +10,7 @@ use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::resource_visibility::WORKSPACE_TASKS;
+use super::workspace_choice::WORKED_IN;
 use super::{Store, StoreError, StoreResult, fmt_time, new_id, now, opt_json, opt_text, text};
 
 /// Of a task of this project, in this workspace of it.
@@ -389,7 +390,7 @@ impl Store {
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         let refuse = |why: &str| Err(StoreError::Conflict(why.to_owned()));
-        let row = sqlx::query(
+        let sql = format!(
             "SELECT w.branch_name, w.metadata_json, \
                EXISTS (SELECT 1 FROM workspace_runtime_services s \
                  WHERE s.execution_workspace_id = w.id \
@@ -397,13 +398,15 @@ impl Store {
                EXISTS (SELECT 1 FROM heartbeat_runs r JOIN issues i ON i.id = r.issue_id \
                  AND i.company_id = r.company_id \
                  WHERE r.company_id = w.company_id AND r.status = 'running' \
-                   AND (i.id = w.source_issue_id OR i.execution_workspace_id = w.id)) AS runs \
+                   AND (i.id = w.source_issue_id OR i.execution_workspace_id = w.id)) \
+                 OR {WORKED_IN} AS runs \
              FROM execution_workspaces w WHERE w.id = ? AND w.closed_at IS NULL \
-               AND w.status <> 'archived' AND w.provider_type = 'git_worktree'",
-        )
-        .bind(id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
+               AND w.status <> 'archived' AND w.provider_type = 'git_worktree'"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(row) = row else {
             return refuse("Only a workspace that is a git worktree and in use has a branch");
         };

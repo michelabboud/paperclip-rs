@@ -85,13 +85,19 @@ repositories, which are put below that folder before a run begins.
   right to name commands is needed when any are set up for it, as in T-10.
 - T-16 A task that is hidden from people who see the workspace now does not
   join it: they could not see or close it any more. TS allows that. A task
-  that is hidden later, or deleted, still hides it, as in TS.
+  that is hidden later still hides it, as in TS. One that is deleted lets go
+  of it when all of them saw it; in TS it hides it for ever.
 - T-17 The working copy stays that of the task it was made for. Only a run of
   that task makes it again, opens it again after it was closed, or changes
-  what is set up for it. Its services count for the runs of all.
-- T-18 A run waits while one of another task works there, for as long as a run
-  may take to begin, and says so when that is not enough. TS lets several
-  work in it at once.
+  what is set up for it. Its services count for the runs of all, and so does
+  the prepare command its last run was given. Only its own task is told of
+  the branch and the services in a comment. A task does not choose the
+  working copy that was made for it, but the workspace it was made from.
+- T-18 A run stays queued while one of another task works there, or has not
+  ended all of its processes. TS lets several work in it at once. The
+  workspace knows the run that works in it, so it is not closed, its branch
+  is not put right and its services stay, also when the task is taken out
+  of it meanwhile.
 - T-19 An agent that is CEO starts services and jobs without a task there, so
   no project is asked for trust, only the agent and its run.
 

@@ -507,6 +507,8 @@ impl Store {
                  IN ('on_run_finish', 'idle_timeout')) \
                AND (? IS NULL OR w.id = ?) \
                AND NOT EXISTS (SELECT 1 {THERE} AND r.status = 'running') \
+               AND NOT EXISTS (SELECT 1 FROM heartbeat_runs h \
+                 WHERE h.id = w.working_run_id AND h.status = 'running') \
              ORDER BY w.id, s.config_index, s.id",
             columns.join(", ")
         );

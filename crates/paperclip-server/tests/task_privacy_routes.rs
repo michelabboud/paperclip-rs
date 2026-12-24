@@ -8074,6 +8074,9 @@ async fn a_task_joins_the_working_copy_of_another() {
     w.run(private, secret).await;
     let (status, told) = choose(secret, OWNER, join()).await;
     assert_eq!(status, wrong, "{told}");
+    // Its own is not another one's.
+    let (status, told) = choose(host, STRANGER, join()).await;
+    assert_eq!(status, wrong, "{told}");
 
     let (status, told) = choose(guest, STRANGER, join()).await;
     assert_eq!(status, ok, "{told}");
@@ -8107,10 +8110,33 @@ async fn a_task_joins_the_working_copy_of_another() {
         let found = w.store.enter_worktree(w.company, shared, run).await;
         assert_eq!(found.unwrap(), expected);
     }
-    w.run(over, first).await;
+    // Nor while what it started has not ended. The next one stays queued.
+    let ends = "UPDATE heartbeat_runs SET status = 'cancelled', tree_executor_boot_id = 'x' \
+         WHERE id = ?";
+    let ended = "UPDATE heartbeat_runs SET tree_executor_boot_id = NULL WHERE id = ?";
+    w.run(ends, first).await;
     let found = w.store.enter_worktree(w.company, shared, second).await;
-    assert_eq!(found.unwrap(), Entered::Yes);
+    assert_eq!(found.unwrap(), Entered::NotYet);
     w.run(over, second).await;
+    let payload = json!({ "issueId": guest });
+    let woken = w.store.enqueue_wakeup(
+        w.company,
+        w.agent,
+        Some(guest),
+        "on_demand",
+        None,
+        &payload,
+        None,
+        None,
+        None,
+    );
+    woken.await.unwrap();
+    assert!(w.store.claim_next_run(w.agent).await.unwrap().is_none());
+    w.run(ended, first).await;
+    let claimed = w.store.claim_next_run(w.agent).await.unwrap().unwrap();
+    // It has its place from then on.
+    let found = w.store.enter_worktree(w.company, shared, second).await;
+    assert_eq!(found.unwrap(), Entered::NotYet);
 
     // It stays open until all of them are over.
     let finished = "UPDATE issues SET status = 'done' WHERE id = ?";
@@ -8127,10 +8153,22 @@ async fn a_task_joins_the_working_copy_of_another() {
     let (status, told) = w.send("PATCH", &issue, STRANGER, Some(mode)).await;
     assert_eq!(status, ok, "{told}");
     assert_eq!(tied(guest).await, None);
+    // Its run still works there.
+    let (status, told) = w
+        .send("PATCH", &path, STRANGER, Some(archive.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{told}");
+    w.run(over, claimed.id).await;
     assert_eq!(work(guest).await.unwrap(), repository.to_string_lossy());
     // One that was closed is not opened again by another task.
     let (status, told) = choose(guest, STRANGER, join()).await;
     assert_eq!(status, ok, "{told}");
+    // One that joined and is deleted does not hide it.
+    let short = w.task("Short", Some(site)).await;
+    let (status, told) = choose(short, STRANGER, join()).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(work(short).await.unwrap(), tree);
+    w.store.delete_issue(short).await.unwrap();
     let (status, told) = w.send("PATCH", &path, STRANGER, Some(archive)).await;
     assert_eq!(status, ok, "{told}");
     let said = work(guest).await.unwrap_err();
