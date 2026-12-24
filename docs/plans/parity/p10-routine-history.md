@@ -173,12 +173,15 @@ changes only status and folder.
   `false` are never taken for secrets. At most 100 names, 32 KiB each.
 - E38 A person's own secrets are used only in runs that work for the
   person the routine works for, and that a schedule or that person started;
-  never for a webhook, a start by someone else or by an agent. The run
-  fails once somebody else has changed the task's words or agent, or
-  written under it. While a routine names any, only that person changes its
+  never for a webhook, a start by someone else or by an agent, nor by the
+  nameless operator of a local installation. Later runs on the task get them
+  too, until its words or agent change, or anybody but that person and the
+  task's agent working for them has commented, asked, answered or decided
+  something on it: from then on, runs fail. While a routine names any, only that person changes its
   words, variables, agent, place or environment; others may take the
   secrets out, or make the routine work for themselves, and it then uses
-  theirs. What else an agent reads, such as documents, is not looked at.
+  theirs. What else an agent reads, such as documents,
+  and what is said while it already runs, is not looked at.
   Only the latest version can be named, and one that its owner turned off
   is not used. TS has only this last rule.
 - E39 A run has the environment of the revision that fired it. A company

@@ -1572,6 +1572,7 @@ async fn prepare_heartbeat_execution(
             store,
             provider.as_ref(),
             run,
+            issue.as_ref(),
             responsible_raw.as_deref(),
             low_trust_allowed_bindings.as_deref(),
             &mut ctx.env,

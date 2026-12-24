@@ -5,6 +5,7 @@
 //! An environment is kept in one form, which the server checks before it is
 //! saved: each name has `plain`, `secret_ref` or `user_secret_ref`.
 
+use paperclip_domain::Issue;
 use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
@@ -153,53 +154,83 @@ pub(crate) async fn bind_on(
 }
 
 /// What a task tells its agent to do, and which agent.
+fn words_mark(title: &str, description: Option<&str>, assignee: Option<&str>) -> String {
+    p10_sha256_hex(&p10_canonical(&json!({
+        "title": title,
+        "description": description,
+        "assigneeAgentId": assignee,
+    })))
+}
+
+/// The mark of a task that was just made.
 pub(crate) async fn words_mark_on(conn: &mut AnyConnection, issue_id: Uuid) -> StoreResult<String> {
     let row = sqlx::query("SELECT title, description, assignee_agent_id FROM issues WHERE id = ?")
         .bind(issue_id.to_string())
         .fetch_one(&mut *conn)
         .await?;
-    let field = |name: &str| -> StoreResult<Option<String>> { Ok(row.try_get(name)?) };
-    Ok(p10_sha256_hex(&p10_canonical(&json!({
-        "title": field("title")?,
-        "description": field("description")?,
-        "assigneeAgentId": field("assignee_agent_id")?,
-    }))))
+    let title: String = row.try_get("title")?;
+    let description: Option<String> = row.try_get("description")?;
+    let assignee: Option<String> = row.try_get("assignee_agent_id")?;
+    Ok(words_mark(
+        &title,
+        description.as_deref(),
+        assignee.as_deref(),
+    ))
 }
 
-/// Whether the task still says what it was made with, and nobody but this
-/// person and its own agent has written under it.
-async fn says_the_same_on(
+/// Whether anybody but this person, and the task's agent working for them,
+/// has said something on it: in a comment, a question or its answer, a
+/// decision, or an approval. Also when it is deleted since.
+async fn others_spoke_on(
     conn: &mut AnyConnection,
-    issue_id: Uuid,
-    mark: &str,
+    issue: &Issue,
+    agent: &str,
     person: &str,
 ) -> StoreResult<bool> {
-    if words_mark_on(conn, issue_id).await? != mark {
-        return Ok(false);
-    }
-    let other: Option<String> = sqlx::query_scalar(
-        "SELECT c.id FROM issue_comments c JOIN issues i ON i.id = c.issue_id \
-         WHERE c.issue_id = ? AND ((c.author_user_id IS NOT NULL AND c.author_user_id <> ?) \
-           OR (c.author_agent_id IS NOT NULL \
-             AND c.author_agent_id <> COALESCE(i.assignee_agent_id, ''))) \
-         LIMIT 1",
+    let found: Option<i64> = sqlx::query_scalar(
+        "WITH said (person, agent, run) AS ( \
+           SELECT author_user_id, author_agent_id, created_by_run_id \
+             FROM issue_comments WHERE issue_id = ?1 \
+           UNION ALL SELECT on_behalf_of_user_id, NULL, NULL \
+             FROM issue_comments WHERE issue_id = ?1 \
+           UNION ALL SELECT created_by_user_id, created_by_agent_id, source_run_id \
+             FROM issue_thread_interactions WHERE company_id = ?4 AND issue_id = ?1 \
+           UNION ALL SELECT resolved_by_user_id, resolved_by_agent_id, resolved_by_run_id \
+             FROM issue_thread_interactions WHERE company_id = ?4 AND issue_id = ?1 \
+           UNION ALL SELECT decided_by_user_id, origin_agent_id, origin_run_id \
+             FROM decisions WHERE origin_issue_id = ?1 \
+               OR id IN (SELECT decision_id FROM decision_target_issues WHERE issue_id = ?1) \
+           UNION ALL SELECT created_by_user_id, created_by_agent_id, NULL \
+             FROM issue_approvals WHERE issue_id = ?1 \
+           UNION ALL SELECT a.requested_by_user_id, a.requested_by_agent_id, NULL \
+             FROM approvals a JOIN issue_approvals l ON l.approval_id = a.id \
+             WHERE l.issue_id = ?1 \
+           UNION ALL SELECT a.decided_by_user_id, NULL, NULL \
+             FROM approvals a JOIN issue_approvals l ON l.approval_id = a.id \
+             WHERE l.issue_id = ?1 \
+           UNION ALL SELECT c.author_user_id, c.author_agent_id, NULL \
+             FROM approval_comments c JOIN issue_approvals l ON l.approval_id = c.approval_id \
+             WHERE l.issue_id = ?1) \
+         SELECT 1 FROM said LEFT JOIN heartbeat_runs h ON h.id = said.run \
+         WHERE said.person <> ?2 OR said.agent <> ?3 OR h.responsible_user_id <> ?2 LIMIT 1",
     )
-    .bind(issue_id.to_string())
+    .bind(issue.id.to_string())
     .bind(person.to_owned())
+    .bind(agent.to_owned())
+    .bind(issue.company_id.to_string())
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(other.is_none())
+    Ok(found.is_some())
 }
 
 impl Store {
     /// The environment for a run on this task, when a routine made it: as
     /// it was when the routine fired. For a secret that is deleted since, it
     /// has what the routine has under that name now, or nothing, as in TS.
-    pub async fn routine_run_env(
-        &self,
-        company_id: Uuid,
-        issue_id: Uuid,
-    ) -> StoreResult<Option<RoutineRunEnv>> {
+    /// `issue` is the task as the run is told it: were it read again here,
+    /// it could have changed in between.
+    pub async fn routine_run_env(&self, issue: &Issue) -> StoreResult<Option<RoutineRunEnv>> {
+        let (company_id, issue_id) = (issue.company_id, issue.id);
         let row = sqlx::query(
             "SELECT r.id, r.env, r.responsible_user_id, f.own_words_mark, v.snapshot FROM issues i \
              JOIN routines r ON r.id = i.origin_id AND r.company_id = i.company_id \
@@ -268,12 +299,13 @@ impl Store {
             && let Some(theirs) = &person
         {
             let mark: Option<String> = row.try_get("own_words_mark")?;
+            let agent = issue.assignee_agent_id.map(|id| id.to_string());
+            let agent = agent.as_deref();
+            let told = words_mark(&issue.title, issue.description.as_deref(), agent);
             let mut conn = self.pool().acquire().await?;
-            let same = match mark {
-                Some(mark) => says_the_same_on(&mut conn, issue_id, &mark, theirs).await?,
-                None => false,
-            };
-            if !same {
+            if mark != Some(told)
+                || others_spoke_on(&mut conn, issue, agent.unwrap_or_default(), theirs).await?
+            {
                 person = None;
             }
         }

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use paperclip_db::routine_env::{ROUTINE, SecretRefused};
 use paperclip_db::{NewSecretAccessEvent, Store};
-use paperclip_domain::HeartbeatRun;
 use paperclip_domain::redaction::{REDACTED, redact_value};
+use paperclip_domain::{HeartbeatRun, Issue};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -166,14 +166,15 @@ pub(crate) async fn add_routine_env(
     store: &Store,
     provider: Option<&Arc<dyn SecretProvider>>,
     run: &HeartbeatRun,
+    issue: Option<&Issue>,
     responsible: Option<&str>,
     low_trust_allowed: Option<&[Uuid]>,
     out: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let Some(issue_id) = run.issue_id else {
+    let Some(issue) = issue else {
         return Ok(());
     };
-    let found = store.routine_run_env(run.company_id, issue_id).await;
+    let found = store.routine_run_env(issue).await;
     let Some(routine) = found.map_err(|_| "The routine's environment could not be read")? else {
         return Ok(());
     };
@@ -227,8 +228,8 @@ pub(crate) async fn add_routine_env(
     .map_err(|why| match person {
         Some(_) => why,
         None => "This routine uses its responsible person's own secrets. They are only for runs \
-                 that a schedule or that person started, while nobody else has changed the task \
-                 or written under it"
+                 that a schedule or that person started, while the task says what it said then \
+                 and nobody else has written under it"
             .to_owned(),
     })
 }
