@@ -189,6 +189,8 @@ fn parse_safe_positive_decimal(text: &str) -> Option<i64> {
 
 fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        // The API of GitHub answers 403 without one.
+        .user_agent("Paperclip")
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(std::time::Duration::from_secs(30))

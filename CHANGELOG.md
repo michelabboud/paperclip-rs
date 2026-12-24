@@ -48,6 +48,9 @@
 - A task can ask for further public repositories of GitHub. They are fetched
   into its worktree, or the folder it has for itself, before its next run
   begins. A request that could not be met can be put right or taken back.
+- Connecting a GitHub account and reading skills from GitHub were refused by
+  GitHub, as the server did not name itself. Disconnecting an account now
+  also ends its token at GitHub.
 
 ## 0.1.54 — 2026-12-17
 

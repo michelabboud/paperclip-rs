@@ -295,12 +295,12 @@ fn valid_github_login(login: &str) -> bool {
 /// never `/grant`). Returns whether GitHub confirmed.
 pub(crate) async fn revoke_github_token(
     client: &reqwest::Client,
-    web_base: &str,
+    api_base: &str,
     client_id: &str,
     client_secret: &str,
     access_token: &str,
 ) -> bool {
-    let url = format!("{web_base}/applications/{client_id}/token");
+    let url = format!("{api_base}/applications/{client_id}/token");
     let credentials =
         base64::engine::general_purpose::STANDARD.encode(format!("{client_id}:{client_secret}"));
     let Ok(mut auth) = reqwest::header::HeaderValue::from_str(&format!("Basic {credentials}"))
@@ -1150,7 +1150,7 @@ async fn oauth_callback_handler(
             Err(_) => {
                 revoke_github_token(
                     client,
-                    &web_base,
+                    &api_base,
                     &attempt.client_id,
                     &client_secret,
                     &tokens.access_token,
@@ -1165,7 +1165,7 @@ async fn oauth_callback_handler(
         Err(_) => {
             revoke_github_token(
                 client,
-                &web_base,
+                &api_base,
                 &attempt.client_id,
                 &client_secret,
                 &tokens.access_token,
@@ -1202,7 +1202,7 @@ async fn oauth_callback_handler(
         Ok(paperclip_db::CompleteGithubSigninOutcome::DifferentAccount) => {
             revoke_github_token(
                 client,
-                &web_base,
+                &api_base,
                 &attempt.client_id,
                 &client_secret,
                 &tokens.access_token,
@@ -1213,7 +1213,7 @@ async fn oauth_callback_handler(
         Err(_) => {
             revoke_github_token(
                 client,
-                &web_base,
+                &api_base,
                 &attempt.client_id,
                 &client_secret,
                 &tokens.access_token,
@@ -1985,11 +1985,11 @@ async fn delete_grant_handler(
         })?;
     let mut github_revoked = false;
     if let (Some(token), Some(secret), Some(cid)) = (access_token, client_secret, client_id)
-        && let Some(web_base) = validate_github_base(&state.config.github_web_base_url)
+        && let Some(api_base) = validate_github_base(&state.config.github_api_base_url)
     {
         github_revoked = revoke_github_token(
             &state.skill_scan_shared.client,
-            &web_base,
+            &api_base,
             &cid,
             &secret,
             &token,
@@ -3260,6 +3260,14 @@ mod tests {
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(requests[0].contains("code=code-1"), "{}", requests[0]);
         assert!(requests[1].starts_with("GET /user"), "{}", requests[1]);
+        // The API of GitHub refuses who does not say what it is.
+        for request in &requests {
+            let request = request.to_ascii_lowercase();
+            assert!(
+                request.contains("\r\nuser-agent: paperclip\r\n"),
+                "{request}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3814,7 +3822,8 @@ mod tests {
             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
         ])
         .await;
-        let state = github_config_state(&base, &base).await;
+        // By the API: the web address has no such route.
+        let state = github_config_state("https://web.example.test", &base).await;
         let cid = seed_company(&state, "W301N").await;
         let admin = member_with_role(&state, cid, "owner", "Admin").await;
         let other = member_with_role(&state, cid, "member", "Other").await;
