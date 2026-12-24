@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 use sqlx::any::AnyRow;
-use sqlx::{AnyConnection, Row};
+use sqlx::AnyConnection;
 use uuid::Uuid;
 
 use super::resource_visibility::WORKSPACE_TASKS;
