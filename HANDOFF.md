@@ -17,16 +17,22 @@ lane/w2-42-recovery-actions. TS original, read-only:
 - W2-34 secrets: the original addresses, and deleting one with all that
   uses it, landed (3136ac1).
 - W2-40 execution workspaces and services, plan
-  docs/plans/parity/w2-40-execution-workspaces.md: S3a (services) on
-  lane/p12-services, in review; E1 (lists) on lane/w2-40-reading, on top.
+  docs/plans/parity/w2-40-execution-workspaces.md: landed. What is left
+  over (E6c, merged pull requests, services in a shared folder) is in
+  BACKLOG.md and the plan.
+- W2-41 the workspace of a task, plan
+  docs/plans/parity/w2-41-task-workspace.md: T1 (choosing one) landed
+  (a8727da). T2 (sharing a worktree, 22ebb26) and T3 (further
+  repositories) are on lane/w2-41-task-workspace, in test and review.
+- The latest migration is 0128 there, 0126 on the main lane.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
 ## Next frontier
 
 Sources: docs/plans/parity/wave-{2,4,5}-split.md and the residuals in
-each plan's build record. Running: W2-40, next E2a (where a run
-works). Then P16 (no plan file), then the W4 cluster (w4-02/w4-03 plans exist;
+each plan's build record. Running: W2-41, next T4 (repositories of
+connected accounts, tools for agents). Then P16 (no plan file), then the W4 cluster (w4-02/w4-03 plans exist;
 w4-30/35/36/37 need plans), deferred b/c slices, remaining wave 5
 (W5-01..19, W5-21, W5-22; W5-01, W5-07 and W5-19 have no
 prerequisites). FINAL PHASE (user-mandated): about 10 scenarios,
