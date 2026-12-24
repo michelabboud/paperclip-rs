@@ -5812,7 +5812,7 @@ async fn services_of_a_workspace_run_until_they_are_stopped() {
           "env": { "API_TOKEN": "very-hidden" } },
         { "name": "taken", "command": "sleep 60", "port": port },
         { "name": "silent", "command": "exec sleep 60", "readiness": silent },
-        { "name": "odd", "command": "sleep 60", "lifecycle": "ephemeral" },
+        { "name": "odd", "command": "sleep 60", "lifecycle": "forever" },
     ] });
     let (base, id) = workspace(runtime, Some("team")).await;
     for (index, why) in [
