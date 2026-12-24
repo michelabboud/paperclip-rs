@@ -1027,7 +1027,9 @@ async fn patch_instance_experimental(
     // multi-key widening. Each key is a bool when present, at
     // least one key must be present, unknown keys stay 422.
     // `set_instance_experimental` merges supplied keys only.
-    const ALLOWED: [&str; 4] = [
+    const ALLOWED: [&str; 6] = [
+        "enableIsolatedWorkspaces",
+        "enableIsolatedWorkspacesByDefault",
         "enableManagedSandboxOnly",
         "enableResponsibilities",
         "enableCases",
@@ -1049,9 +1051,10 @@ async fn patch_instance_experimental(
         }
     }
     if patch.is_empty() {
-        return Err(ApiError::validation(
-            "at least one field is required: enableManagedSandboxOnly, enableResponsibilities, enableCases or enableExternalObjects",
-        ));
+        return Err(ApiError::validation(format!(
+            "at least one field is required of {}",
+            ALLOWED.join(", ")
+        )));
     }
     let merged = state
         .store

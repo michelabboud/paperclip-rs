@@ -107,4 +107,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · W2-40 E2b · open · Changing a task saves its title, assignee and status before its workspace, so a conflict on the last leaves the first saved.
 - 2026-12-24 · W2-40 S3b · open · Two services of a workspace with the same name take over each other's state when one is removed; equal names should be refused.
 - 2026-12-24 · W2-40 E2c · open · Bases are fetched while other tasks of the repository wait, up to 120 seconds each.
-- 2026-12-24 · W2-40 E2b · open · A task below another one does not take over its project when none is named (TS `issues.ts:10744`), and `defaultProjectWorkspaceId` of a policy is saved but not used.
+- 2026-12-24 · W2-40 E2b · open · A task below another one does not take over its project when none is named (TS `issues.ts:10744`).

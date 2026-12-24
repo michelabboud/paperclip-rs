@@ -162,6 +162,24 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - G6 An old worktree is not moved to a newer base by itself (TS does while
   nothing was done in it).
 
+## Decisions for the worktree of a run (E2d)
+
+- W1 A worktree is saved, and tied to its task, before it is made. So one a
+  crash left is known again, and one that is there and not known is refused.
+- W2 It belongs to one task. Another task that comes to the same branch is
+  refused, also of another company. TS lets both work in it.
+- W3 A task keeps its worktree when its title or the settings change, and
+  when it works in the shared folder for a while. One that moves to another
+  project gets a new one there.
+- W4 A task that works in the shared folder has no workspace of its own
+  saved, as there is nothing to close. TS saves one each time.
+- W5 A setting the server does not know yet refuses the run and is named:
+  storage by a plugin, another strategy, commands, services, and running one
+  after the other in a shared folder.
+- W6 In `operator_branch` a task works in the folder of the project, on the
+  branch that is on, as in TS. `allowIssueOverride` has no effect, as in TS.
+- W7 A mode a task names only as its preference counts. In TS it does not.
+
 ## Decisions for the policy and the choice (E2b)
 
 - P1 Who names or changes a command needs the right to configure agents, and

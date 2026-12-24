@@ -1454,10 +1454,10 @@ async fn prepare_heartbeat_execution(
         }
     }
 
-    let folder = match folder_of_run(store, &agent, run, issue.as_ref(), home).await {
+    let folder = match folder_of_run(store, &agent, run, issue.as_ref(), home, shutdown).await {
         Ok(folder) => folder,
         Err(err) => {
-            if !matches!(err, RunFolderError::Missing | RunFolderError::NoFolder) {
+            if matches!(err, RunFolderError::Own(_) | RunFolderError::Store(_)) {
                 tracing::error!(run_id = %run.id, %err, "no folder for a run");
             }
             let settled = store
@@ -1480,6 +1480,14 @@ async fn prepare_heartbeat_execution(
             }));
         }
     };
+    for warning in &folder.warnings {
+        let said = (Some("system"), Some("warn"), Some(warning.as_str()));
+        let (stream, level, message) = said;
+        let filed = store.append_run_event(run.id, "log", stream, level, message, None);
+        if let Err(err) = filed.await {
+            tracing::error!(run_id = %run.id, ?err, warning, "a warning of a run was not filed");
+        }
+    }
     if folder.settle_in(&mut agent.adapter_config) {
         tracing::info!(run_id = %run.id, "a session of the agent's settings is left out, as it began in another folder");
     }
@@ -1633,17 +1641,7 @@ async fn prepare_heartbeat_execution(
         agent.adapter_type.as_str() == "grok_local",
         std::env::var("HOME").ok(),
     );
-    for (key, value) in [
-        (
-            "PAPERCLIP_WORKSPACE_CWD",
-            Some(folder.cwd.to_string_lossy().into_owned()),
-        ),
-        ("PAPERCLIP_WORKSPACE_SOURCE", Some(folder.source.to_owned())),
-        (
-            "PAPERCLIP_WORKSPACE_ID",
-            folder.workspace_id.map(|id| id.to_string()),
-        ),
-    ] {
+    for (key, value) in folder.variables() {
         // What the server says of it, whatever the settings say.
         match value {
             Some(value) => ctx.env.insert(key.to_owned(), value),

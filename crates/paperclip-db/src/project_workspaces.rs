@@ -39,7 +39,10 @@ pub(super) fn imported_metadata(sent: Option<&Value>) -> Option<String> {
 pub struct TaskFolder {
     pub workspace_id: Uuid,
     pub cwd: Option<String>,
-    /// The task asks for this one.
+    pub repo_url: Option<String>,
+    /// What work there starts from.
+    pub repo_ref: Option<String>,
+    /// The task asks for this one, or its project for tasks that do not say.
     pub named: bool,
 }
 
@@ -610,9 +613,13 @@ impl Store {
         issue_id: Uuid,
     ) -> StoreResult<Vec<TaskFolder>> {
         let rows = sqlx::query(
-            "SELECT w.id, w.cwd, CASE WHEN w.id = i.project_workspace_id THEN 1 ELSE 0 END \
-               AS named FROM project_workspaces w \
+            "SELECT w.id, w.cwd, w.repo_url, COALESCE(w.repo_ref, w.default_ref) AS repo_ref, \
+               CASE WHEN w.id = COALESCE(i.project_workspace_id, \
+                 CASE WHEN json_valid(p.execution_workspace_policy) THEN json_extract( \
+                   p.execution_workspace_policy, '$.defaultProjectWorkspaceId') END) \
+               THEN 1 ELSE 0 END AS named FROM project_workspaces w \
              JOIN issues i ON i.project_id = w.project_id AND i.company_id = w.company_id \
+             JOIN projects p ON p.id = w.project_id \
              WHERE i.id = ? AND i.company_id = ? \
              ORDER BY named DESC, w.is_primary DESC, w.created_at, w.id",
         )
@@ -625,6 +632,8 @@ impl Store {
             let found = TaskFolder {
                 workspace_id: super::parse_uuid("id", &text(row, "id")?)?,
                 cwd: folder(opt_text(row, "cwd")?),
+                repo_url: opt_text(row, "repo_url")?,
+                repo_ref: opt_text(row, "repo_ref")?,
                 named: row.try_get::<i64, _>("named")? != 0,
             };
             if found.named || found.cwd.is_some() {

@@ -1,0 +1,453 @@
+//! Which kind of folder a run gets, and the worktree of a task (W2-40 E2d;
+//! TS `services/execution-workspace-policy.ts` and
+//! `services/heartbeat/workspace-preparation.ts`).
+
+use std::path::{Path, PathBuf};
+
+use paperclip_adapters::git_worktree::{
+    GitError, Worktree, WorktreePlan, branch_name, make_worktree, place_of,
+};
+use paperclip_db::project_workspaces::TaskFolder;
+use paperclip_db::task_workspace::TaskWorkspace;
+use paperclip_db::task_worktrees::{MadeWorktree, NewWorktree, WorktreeOwner};
+use paperclip_db::{Store, StoreError};
+use paperclip_domain::{Agent, Issue};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::services::run_folder::RunFolderError;
+use crate::services::workspace_policy::{COMMANDS, filled};
+
+const USUAL_BRANCH: &str = "{{issue.identifier}}-{{slug}}";
+const SHARED: &str = "shared_workspace";
+const ISOLATED: &str = "isolated_workspace";
+
+/// What is set up about a worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WantedWorktree {
+    base: Option<String>,
+    template: Option<String>,
+    parent: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderKind {
+    /// The folder of the project, which its tasks share.
+    Shared,
+    /// Not that of the project, but what is set for the agent.
+    OfAgent,
+    Worktree(WantedWorktree),
+}
+
+/// What the original does with a setting and this server does not yet. The
+/// run is refused: it would not do what somebody asked for.
+fn later(what: impl std::fmt::Display) -> String {
+    format!("{what} is not supported yet. Change it for the task or its project, then try again.")
+}
+
+/// What the installation, the project, the task and the agent say, in that
+/// order of who may. `has_folder` is whether the project has one here.
+pub fn folder_kind(
+    experimental: &Value,
+    policy: Option<&Value>,
+    task: &TaskWorkspace,
+    agent_config: &Value,
+    has_folder: bool,
+) -> Result<FolderKind, String> {
+    if experimental["enableIsolatedWorkspaces"] != true {
+        return Ok(FolderKind::Shared);
+    }
+    let policy = policy.filter(|policy| policy.as_object().is_some_and(|parts| !parts.is_empty()));
+    // A project that has a policy which is off wants the shared folder.
+    let project = match policy {
+        Some(policy) if policy["enabled"] == true => policy.clone(),
+        None if experimental["enableIsolatedWorkspacesByDefault"] == true && has_folder => {
+            json!({ "defaultMode": ISOLATED })
+        }
+        _ => Value::Null,
+    };
+    let own = task.settings.clone().unwrap_or_default();
+    let named = |mode: Option<&str>| {
+        let mode = mode.map(str::trim);
+        let mode = mode.filter(|mode| !mode.is_empty() && *mode != "inherit");
+        mode.map(str::to_owned)
+    };
+    let mode = named(own["mode"].as_str())
+        .or_else(|| named(task.preference.as_deref()))
+        .or_else(|| named(project["defaultMode"].as_str()));
+    let mode = mode.as_deref().unwrap_or(SHARED);
+    if matches!(mode, "agent_default" | "adapter_default") {
+        return Ok(FolderKind::OfAgent);
+    }
+    if filled(&project["storageProviderPluginId"]).is_some() {
+        return Err(later("Storage of workspaces by a plugin"));
+    }
+    match mode {
+        ISOLATED => {}
+        // A branch of the operator is the one the project folder is on.
+        SHARED | "operator_branch" => {
+            let order = filled(&own["sharedWorkspaceConcurrency"]);
+            let order = order.or_else(|| filled(&project["sharedWorkspaceConcurrency"]));
+            if order == Some("serialize") {
+                return Err(later("Running one after the other in a shared workspace"));
+            }
+            return Ok(FolderKind::Shared);
+        }
+        other => return Err(later(format!("The workspace mode \"{other}\""))),
+    }
+    let part = |of: &Value| of["workspaceStrategy"].as_object().cloned();
+    let kind = |parts: &serde_json::Map<String, Value>| {
+        parts.get("type").and_then(filled).map(str::to_owned)
+    };
+    let strategy = match (part(&project), part(&own)) {
+        (Some(mut all), Some(own)) if kind(&own).is_none() || kind(&own) == kind(&all) => {
+            all.extend(own.into_iter().filter(|(_, value)| !value.is_null()));
+            all
+        }
+        (_, Some(own)) => own,
+        (Some(all), None) => all,
+        (None, None) => {
+            let of_agent = part(agent_config).unwrap_or_default();
+            if of_agent.get("worktreeParentDir").and_then(filled).is_some() {
+                return Err(later("A folder for worktrees in the settings of an agent"));
+            }
+            of_agent
+        }
+    };
+    match kind(&strategy).as_deref() {
+        None | Some("git_worktree") => {}
+        Some("project_primary") => return Ok(FolderKind::Shared),
+        Some(other) => return Err(later(format!("The workspace strategy \"{other}\""))),
+    }
+    let strategy = Value::Object(strategy);
+    if let Some(name) = COMMANDS
+        .iter()
+        .find(|name| filled(&strategy[**name]).is_some())
+    {
+        return Err(later(format!("The {name} of a workspace")));
+    }
+    let services = |of: &Value| {
+        of["workspaceRuntime"]
+            .as_object()
+            .is_some_and(|parts| !parts.is_empty())
+    };
+    if services(&project) || services(&own) {
+        return Err(later("Setting up services for the worktree of a task"));
+    }
+    if !has_folder {
+        return Err(
+            "This task is to be worked on in a worktree of its own, and has no project with a \
+             folder to make it from. Give it one, then try again."
+                .to_owned(),
+        );
+    }
+    let text = |key: &str| filled(&strategy[key]).map(str::to_owned);
+    Ok(FolderKind::Worktree(WantedWorktree {
+        base: text("baseRef"),
+        template: text("branchTemplate"),
+        parent: text("worktreeParentDir").map(PathBuf::from),
+    }))
+}
+
+/// TS `sanitizeSlugPart`.
+fn slug(text: &str) -> String {
+    let mut slug = String::new();
+    for c in text.trim().to_lowercase().chars() {
+        let kept = c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-');
+        let c = if kept { c } else { '-' };
+        if !(c == '-' && slug.ends_with('-')) {
+            slug.push(c);
+        }
+    }
+    slug.trim_matches(['-', '_']).to_owned()
+}
+
+/// The template with what it names; what is not known is nothing.
+fn render(template: &str, value: impl Fn(&str) -> Option<String>) -> String {
+    let mut left = template;
+    let mut done = String::new();
+    while let Some((before, rest)) = left.split_once("{{") {
+        let Some((name, after)) = rest.split_once("}}") else {
+            break;
+        };
+        done.push_str(before);
+        done.push_str(&value(name.trim()).unwrap_or_default());
+        left = after;
+    }
+    done + left
+}
+
+fn branch_for(wanted: &WantedWorktree, issue: &Issue, agent: &Agent, base: Option<&str>) -> String {
+    let template = wanted.template.as_deref().unwrap_or(USUAL_BRANCH);
+    let name = render(template, |name| match name {
+        "issue.id" => Some(issue.id.to_string()),
+        "issue.identifier" => issue.identifier.clone(),
+        "issue.title" => Some(issue.title.clone()),
+        "agent.id" => Some(agent.id.to_string()),
+        "agent.name" => Some(agent.name.clone()),
+        "project.id" => issue.project_id.map(|id| id.to_string()),
+        "workspace.repoRef" => base.map(str::to_owned),
+        "slug" => [issue.title.as_str()]
+            .into_iter()
+            .chain(issue.identifier.as_deref())
+            .chain(["issue"])
+            .map(slug)
+            .find(|slug| !slug.is_empty()),
+        _ => None,
+    });
+    branch_name(&name)
+}
+
+/// What git says, without the folders of the host.
+struct Folders(Vec<String>);
+
+impl Folders {
+    fn new<'a>(all: impl IntoIterator<Item = &'a Path>) -> Self {
+        let all = all
+            .into_iter()
+            .map(|folder| folder.to_string_lossy().into_owned());
+        let mut all: Vec<String> = all.filter(|folder| folder.len() > 1).collect();
+        all.sort_by_key(|folder| std::cmp::Reverse(folder.len()));
+        Self(all)
+    }
+
+    fn hide(&self, said: &str) -> String {
+        let hide = |said: String, folder: &String| said.replace(folder, "<project folder>");
+        self.0.iter().fold(said.to_owned(), hide)
+    }
+
+    fn refuse(&self, err: &GitError) -> RunFolderError {
+        if let GitError::BranchInUse { folder, .. } | GitError::FolderInUse { folder, .. } = err {
+            tracing::warn!(folder = %folder.display(), %err, "no worktree for a run");
+        }
+        RunFolderError::Refused(self.hide(&err.to_string()))
+    }
+}
+
+/// The worktree of the task: the one it had, or a new one, which is saved
+/// before it is made.
+pub async fn worktree_of(
+    store: &Store,
+    agent: &Agent,
+    issue: &Issue,
+    of_project: &TaskFolder,
+    cwd: &Path,
+    wanted: &WantedWorktree,
+    shutdown: &CancellationToken,
+) -> Result<Worktree, RunFolderError> {
+    let Some(project_id) = issue.project_id else {
+        return Err(RunFolderError::NoFolder);
+    };
+    let owner = WorktreeOwner {
+        company_id: issue.company_id,
+        issue_id: issue.id,
+        project_id,
+        project_workspace_id: of_project.workspace_id,
+    };
+    let base = wanted.base.clone().or(of_project.repo_ref.clone());
+    let mut plan = WorktreePlan {
+        folder: cwd.to_owned(),
+        branch: branch_for(wanted, issue, agent, base.as_deref()),
+        base,
+        parent: wanted.parent.clone(),
+        same_work: false,
+    };
+    let folders = Folders::new([cwd]);
+    let had = store.worktree_of_task(&owner).await?;
+    let had = had.filter(|had| had.opened);
+    if let Some(had) = &had {
+        // Also when the title or the settings changed since.
+        plan.branch.clone_from(&had.branch);
+        plan.same_work = true;
+    }
+    let mut place = place_of(&plan).await.map_err(|err| folders.refuse(&err))?;
+    if let Some(had) = &had
+        && place.folder != Path::new(&had.folder)
+    {
+        plan.parent = Path::new(&had.folder).parent().map(Path::to_owned);
+        place = place_of(&plan).await.map_err(|err| folders.refuse(&err))?;
+        if place.folder != Path::new(&had.folder) {
+            return Err(RunFolderError::Refused(
+                "The worktree of this task is not where it was made".to_owned(),
+            ));
+        }
+    }
+    let folders = Folders::new([cwd, &place.folder, &place.repository]);
+    let (id, fresh) = match &had {
+        Some(had) => (had.id, false),
+        None => {
+            let folder = place.folder.to_str().ok_or_else(|| {
+                RunFolderError::Refused("The folder of the project has an odd name".to_owned())
+            })?;
+            let new = NewWorktree {
+                folder: folder.to_owned(),
+                branch: plan.branch.clone(),
+                base: plan.base.clone(),
+                repo_url: of_project.repo_url.clone(),
+            };
+            let claimed = store.claim_worktree(&owner, &new).await;
+            let (claimed, fresh) = claimed.map_err(|err| match err {
+                StoreError::Conflict(why) => RunFolderError::Refused(why),
+                err => err.into(),
+            })?;
+            (claimed.id, fresh)
+        }
+    };
+    plan.same_work = !fresh;
+    let made = tokio::select! {
+        made = make_worktree(&plan) => made.map_err(|err| folders.refuse(&err)),
+        () = shutdown.cancelled() => Err(RunFolderError::Stopping),
+    };
+    let made = made.and_then(|made| {
+        if fresh && !made.created {
+            // It was there, and nobody here knows of it.
+            let (branch, folder) = (made.branch, made.folder);
+            return Err(folders.refuse(&GitError::FolderInUse { branch, folder }));
+        }
+        Ok(made)
+    });
+    let mut made = match made {
+        Ok(made) => made,
+        Err(err) => {
+            if had.is_none()
+                && let Err(err) = store.forget_worktree(id).await
+            {
+                tracing::error!(%id, ?err, "a worktree that was not made is still known");
+            }
+            return Err(err);
+        }
+    };
+    let details = MadeWorktree {
+        base: made.base.clone(),
+        base_hash: made.base_hash.clone(),
+        branch_created: made.branch_created,
+    };
+    store.open_worktree(id, &details).await?;
+    if had.is_some() && made.created {
+        made.warnings.push(
+            "The worktree of this task was gone and was made again from its branch. What was \
+             not committed is lost."
+                .to_owned(),
+        );
+    }
+    for warning in &mut made.warnings {
+        *warning = folders.hide(warning);
+    }
+    Ok(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(policy: Value, task: Value) -> Result<FolderKind, String> {
+        let on = json!({ "enableIsolatedWorkspaces": true });
+        let task = TaskWorkspace {
+            settings: Some(task),
+            ..TaskWorkspace::default()
+        };
+        folder_kind(&on, Some(&policy), &task, &Value::Null, true)
+    }
+
+    #[test]
+    fn the_installation_the_project_and_the_task_say_where() {
+        let isolated = json!({ "enabled": true, "defaultMode": "isolated_workspace" });
+        let usual = FolderKind::Worktree(WantedWorktree::default());
+        let none = TaskWorkspace::default();
+        let by_default =
+            json!({ "enableIsolatedWorkspaces": true, "enableIsolatedWorkspacesByDefault": true });
+        for (experimental, policy, has_folder, expected) in [
+            (json!({}), Some(&isolated), true, FolderKind::Shared),
+            (
+                json!({ "enableIsolatedWorkspacesByDefault": true }),
+                None,
+                true,
+                FolderKind::Shared,
+            ),
+            (by_default.clone(), None, true, usual.clone()),
+            (by_default.clone(), None, false, FolderKind::Shared),
+            (
+                by_default,
+                Some(&json!({ "enabled": false })),
+                true,
+                FolderKind::Shared,
+            ),
+        ] {
+            let found = folder_kind(&experimental, policy, &none, &Value::Null, has_folder);
+            assert_eq!(found, Ok(expected), "{experimental}");
+        }
+        for (task, expected) in [
+            (json!({}), usual.clone()),
+            (json!({ "mode": "inherit" }), usual),
+            (json!({ "mode": "shared_workspace" }), FolderKind::Shared),
+            (json!({ "mode": "operator_branch" }), FolderKind::Shared),
+            (json!({ "mode": "agent_default" }), FolderKind::OfAgent),
+            (
+                json!({ "workspaceStrategy": { "type": "project_primary" } }),
+                FolderKind::Shared,
+            ),
+        ] {
+            assert_eq!(kind(isolated.clone(), task.clone()), Ok(expected), "{task}");
+        }
+    }
+
+    #[test]
+    fn the_task_says_the_details_over_its_project() {
+        let project = json!({ "enabled": true, "defaultMode": "isolated_workspace",
+            "workspaceStrategy": { "type": "git_worktree", "baseRef": "a", "branchTemplate": "b" } });
+        let task = json!({ "workspaceStrategy": { "baseRef": "c", "branchTemplate": null } });
+        let expected = WantedWorktree {
+            base: Some("c".to_owned()),
+            template: Some("b".to_owned()),
+            parent: None,
+        };
+        assert_eq!(kind(project, task), Ok(FolderKind::Worktree(expected)));
+    }
+
+    #[test]
+    fn what_is_not_here_yet_is_refused_by_its_name() {
+        let isolated = |more: Value| {
+            let mut policy = json!({ "enabled": true, "defaultMode": "isolated_workspace" });
+            let parts = more.as_object().cloned().unwrap_or_default();
+            policy.as_object_mut().unwrap().extend(parts);
+            policy
+        };
+        for (policy, why) in [
+            (
+                isolated(json!({ "workspaceStrategy": { "provisionCommand": "x" } })),
+                "provisionCommand",
+            ),
+            (
+                isolated(json!({ "workspaceStrategy": { "type": "cloud_sandbox" } })),
+                "cloud_sandbox",
+            ),
+            (
+                isolated(json!({ "workspaceRuntime": { "services": [] } })),
+                "services",
+            ),
+            (
+                isolated(json!({ "storageProviderPluginId": "x" })),
+                "a plugin",
+            ),
+            (
+                json!({ "enabled": true, "sharedWorkspaceConcurrency": "serialize" }),
+                "one after the other",
+            ),
+        ] {
+            let said = kind(policy.clone(), json!({})).unwrap_err();
+            assert!(
+                said.contains(why) && said.contains("not supported"),
+                "{said}"
+            );
+        }
+        let said = kind(json!({}), json!({ "mode": "reuse_existing" })).unwrap_err();
+        assert!(said.contains("reuse_existing"), "{said}");
+    }
+
+    #[test]
+    fn a_template_names_the_task() {
+        let value = |name: &str| (name == "slug").then(|| slug(" Fix the  Login!_"));
+        assert_eq!(render("a/{{ slug }}-{{odd}}x", value), "a/fix-the-login-x");
+        assert_eq!(render("{{slug", value), "{{slug");
+    }
+}

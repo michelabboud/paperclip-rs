@@ -16,6 +16,10 @@
   them, and starts those again that should run and do not.
 - A project can say how its tasks are worked on, and a task can choose a
   workspace of its project and a mode for itself.
+- A task can be worked on in a git worktree of its own, on a branch of its
+  own, when its project or the task says so. An administrator of the
+  installation turns this on (`enableIsolatedWorkspaces`, and
+  `enableIsolatedWorkspacesByDefault` for projects that say nothing).
 - A run works in the folder of its task's project, and fails when that is
   missing. Without one it works in the folder set for the agent, or in one
   of its own below the server's home, no longer where the server started.

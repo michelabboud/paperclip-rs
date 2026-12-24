@@ -3,13 +3,18 @@
 
 use std::path::{Path, PathBuf};
 
+use paperclip_adapters::WORKSPACE_ENV;
 use paperclip_db::project_workspaces::TaskFolder;
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::routes_project_workspaces::shown_address;
+use crate::services::task_worktree::{FolderKind, folder_kind, worktree_of};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFolder {
     pub cwd: PathBuf,
     /// The workspace of a project it belongs to.
@@ -19,6 +24,12 @@ pub struct RunFolder {
     /// Another one than is set for the agent, or than it had before there
     /// were others. A session of its settings did not begin there.
     pub moved: bool,
+    pub repo_url: Option<String>,
+    pub repo_ref: Option<String>,
+    /// Of the worktree this is, when it is one.
+    pub branch: Option<String>,
+    /// For whoever reads of the run.
+    pub warnings: Vec<String>,
 }
 
 /// Which session of its program an agent goes on with. It belongs to the
@@ -31,6 +42,30 @@ const SESSION_SETTINGS: [&str; 4] = [
 ];
 
 impl RunFolder {
+    /// What the run is told of it, in [`WORKSPACE_ENV`]; nothing for what
+    /// does not apply.
+    pub fn variables(&self) -> [(&'static str, Option<String>); WORKSPACE_ENV.len()] {
+        let cwd = self.cwd.to_string_lossy().into_owned();
+        let strategy = match (&self.branch, self.workspace_id) {
+            (Some(_), _) => Some("git_worktree"),
+            (None, Some(_)) => Some("project_primary"),
+            (None, None) => None,
+        };
+        let url = self.repo_url.as_deref();
+        let mut at = WORKSPACE_ENV.into_iter();
+        [
+            Some(cwd.clone()),
+            Some(self.source.to_owned()),
+            self.workspace_id.map(|id| id.to_string()),
+            strategy.map(str::to_owned),
+            url.map(shown_address),
+            self.repo_ref.clone(),
+            self.branch.clone(),
+            self.branch.is_some().then_some(cwd),
+        ]
+        .map(|value| (at.next().unwrap_or_default(), value))
+    }
+
     /// Fit the settings of the agent to this folder. Whether a session was
     /// left out of them.
     pub fn settle_in(&self, config: &mut Value) -> bool {
@@ -58,10 +93,15 @@ pub enum RunFolderError {
     )]
     Missing,
     #[error(
-        "The workspace this task names has no folder on this host. Set one, or choose another \
-         workspace for the task."
+        "The workspace this task or its project names has no folder on this host. Set one, or \
+         choose another workspace for the task."
     )]
     NoFolder,
+    /// In words for whoever reads of the run.
+    #[error("{0}")]
+    Refused(String),
+    #[error("The server is stopping")]
+    Stopping,
     #[error("The folder for this run could not be made: {0}")]
     Own(#[from] std::io::Error),
     #[error(transparent)]
@@ -90,6 +130,26 @@ async fn make_private(all: &Path, folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether the task is worked on in the folder of its project.
+async fn kind_for(
+    store: &Store,
+    agent: &Agent,
+    issue: &Issue,
+    folders: &[TaskFolder],
+) -> Result<FolderKind, RunFolderError> {
+    let settings = store.get_instance_settings().await?;
+    let task = store.task_workspace(issue.id).await?;
+    let policy = match issue.project_id {
+        Some(id) => store.get_project_execution_policy(id).await?,
+        None => None,
+    };
+    let has_folder = folders.iter().any(|folder| folder.cwd.is_some());
+    let config = &agent.adapter_config;
+    let experimental = &settings["experimental"];
+    folder_kind(experimental, policy.as_ref(), &task, config, has_folder)
+        .map_err(RunFolderError::Refused)
+}
+
 /// The folder of the task's project first, then the one of the agent, then
 /// one of its own below `home`.
 pub async fn folder_of_run(
@@ -98,15 +158,20 @@ pub async fn folder_of_run(
     run: &HeartbeatRun,
     issue: Option<&Issue>,
     home: Option<&Path>,
+    shutdown: &CancellationToken,
 ) -> Result<RunFolder, RunFolderError> {
     let set = configured(&agent.adapter_config).map(std::path::absolute);
     let set = set.transpose()?;
     if let Some(issue) = issue {
-        let folders = store.folders_of_task(run.company_id, issue.id).await?;
-        for TaskFolder {
-            workspace_id, cwd, ..
-        } in &folders
-        {
+        let mut folders = store.folders_of_task(run.company_id, issue.id).await?;
+        let kind = kind_for(store, agent, issue, &folders).await?;
+        if kind == FolderKind::OfAgent {
+            folders.clear();
+        }
+        for of_project in &folders {
+            let TaskFolder {
+                workspace_id, cwd, ..
+            } = of_project;
             // The others are left out by the store.
             let Some(cwd) = cwd else {
                 return Err(RunFolderError::NoFolder);
@@ -114,12 +179,25 @@ pub async fn folder_of_run(
             let found = tokio::fs::metadata(cwd).await;
             if found.is_ok_and(|found| found.is_dir()) {
                 let cwd = std::path::absolute(cwd)?;
-                return Ok(RunFolder {
-                    moved: set.as_ref() != Some(&cwd),
+                let mut folder = RunFolder {
                     cwd,
                     workspace_id: Some(*workspace_id),
                     source: "project_primary",
-                });
+                    repo_url: of_project.repo_url.clone(),
+                    repo_ref: of_project.repo_ref.clone(),
+                    ..RunFolder::default()
+                };
+                if let FolderKind::Worktree(wanted) = &kind {
+                    let cwd = &folder.cwd;
+                    let made = worktree_of(store, agent, issue, of_project, cwd, wanted, shutdown);
+                    let made = made.await?;
+                    folder.cwd = made.folder;
+                    folder.repo_ref = Some(made.base);
+                    folder.branch = Some(made.branch);
+                    folder.warnings = made.warnings;
+                }
+                folder.moved = set.as_ref() != Some(&folder.cwd);
+                return Ok(folder);
             }
             tracing::warn!(run_id = %run.id, %workspace_id, "the folder of a workspace is not there");
         }
@@ -150,6 +228,7 @@ pub async fn folder_of_run(
         workspace_id: None,
         source,
         moved,
+        ..RunFolder::default()
     })
 }
 
@@ -184,6 +263,7 @@ mod tests {
                 workspace_id: None,
                 source: "task_session",
                 moved,
+                ..RunFolder::default()
             };
             let mut config = set.clone();
             assert_eq!(folder.settle_in(&mut config), moved);
@@ -195,6 +275,7 @@ mod tests {
             workspace_id: None,
             source: "agent_home",
             moved: true,
+            ..RunFolder::default()
         };
         let mut config = json!({ "model": "m" });
         assert!(!folder.settle_in(&mut config));

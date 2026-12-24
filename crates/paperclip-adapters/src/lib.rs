@@ -93,10 +93,15 @@ pub trait LocalSpawnGuard: std::fmt::Debug + Send + Sync {
 
 /// Where a run works: the folder, how it was chosen, and the workspace. A
 /// run speaks of its files all the time, so these are not hidden.
-pub const WORKSPACE_ENV: [&str; 3] = [
+pub const WORKSPACE_ENV: [&str; 8] = [
     "PAPERCLIP_WORKSPACE_CWD",
     "PAPERCLIP_WORKSPACE_SOURCE",
     "PAPERCLIP_WORKSPACE_ID",
+    "PAPERCLIP_WORKSPACE_STRATEGY",
+    "PAPERCLIP_WORKSPACE_REPO_URL",
+    "PAPERCLIP_WORKSPACE_REPO_REF",
+    "PAPERCLIP_WORKSPACE_BRANCH",
+    "PAPERCLIP_WORKSPACE_WORKTREE_PATH",
 ];
 
 /// Everything an adapter needs for one execution.

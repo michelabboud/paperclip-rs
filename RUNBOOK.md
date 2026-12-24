@@ -394,6 +394,24 @@ by the server's user alone. These are not cleaned up by themselves. One of a
 task that is done can be removed by hand. Codex refuses to work outside of a
 git repository unless `skipGitRepoCheck` is set for the agent.
 
+### Worktrees of tasks
+
+Off until an administrator of the installation sends
+`{"enableIsolatedWorkspaces": true}` to
+`PATCH /api/instance/settings/experimental`. A task in the mode
+`isolated_workspace` then works in
+`<repository>/.paperclip/worktrees/<branch>` (`/` in the branch becomes `+`),
+or below the `worktreeParentDir` of the project. The server fetches the base
+as its own user, so that user needs access to the remote without a prompt
+(an ssh agent, or a helper for logins).
+
+A run that cannot get its worktree fails and says why; the folders are in the
+log of the server only. "Is the working copy of another task": two tasks
+come to the same branch, so change the `branchTemplate`. "Is there and is no
+worktree of it": somebody made that folder by hand; move it away, or remove
+it with `git worktree remove` once nothing in it is needed. Nothing removes
+the worktree of a finished task yet.
+
 ## Services of workspaces
 
 A service that somebody started for a workspace (a development server, for
