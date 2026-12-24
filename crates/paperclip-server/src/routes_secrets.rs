@@ -760,6 +760,12 @@ pub(crate) async fn patch_secret(
         .await?;
         body["providerConfigId"] = json!(config.id);
     }
+    // The secret of an OAuth client is found by its name.
+    let renamed = opt_str(&body, "name")?.is_some_and(|name| name != secret.name);
+    if renamed && secret.name.starts_with("tool_oauth:") {
+        let used = state.store.secret_sign_in(cid, secret.id).await?;
+        refuse_sign_in(used, "renaming")?;
+    }
     if let Some(status) = opt_str(&body, "status")? {
         // Deleting has a route of its own, which looks after what uses it.
         if !["active", "disabled", "archived"].contains(&status) {
@@ -1045,15 +1051,11 @@ pub(crate) async fn delete_secret(
             }
         }
     } else {
-        refuse_sign_in(
-            state.store.secret_sign_in(cid, secret.id).await?,
-            "deleting",
-        )?;
         state
             .store
-            .delete_secret(secret.id)
+            .remove_personal_secret(cid, secret.id)
             .await
-            .map_err(ApiError::from)?;
+            .map_err(removal_error)?;
     }
     // Audit-then-return, mirroring reveal/resolve (see create_secret).
     audit(
@@ -3070,12 +3072,10 @@ async fn patch_definition(
             return Err(ApiError::validation("field status must be a string"));
         }
     };
-    if let Some(status) = status_patch.as_deref().filter(|status| *status != "active") {
-        let deleting = status == "deleted";
-        if deleting || existing.status == "active" {
-            let used = state.store.definition_sign_in(cid, existing.id).await?;
-            refuse_sign_in(used, if deleting { "deleting" } else { "disabling" })?;
-        }
+    let switched_off = !matches!(status_patch.as_deref(), None | Some("active" | "deleted"));
+    if switched_off && existing.status == "active" {
+        let used = state.store.definition_sign_in(cid, existing.id).await?;
+        refuse_sign_in(used, "disabling")?;
     }
     if let Some(status) = &status_patch {
         patch["status"] = Value::String(status.clone());
@@ -3121,7 +3121,7 @@ async fn patch_definition(
                 None,
             )
             .await
-            .map_err(store_validation)?
+            .map_err(removal_error)?
             .ok_or_else(definition_not_found)?;
         (deleted, "user_secret_definition.deleted")
     } else {
@@ -3155,12 +3155,11 @@ async fn delete_definition(
     let cid = path_uuid(&cid)?;
     require_definition_admin(&state, &actor, cid).await?;
     let id = Uuid::parse_str(&definition_id).map_err(|_| definition_not_found())?;
-    refuse_sign_in(state.store.definition_sign_in(cid, id).await?, "deleting")?;
     let removed = state
         .store
         .soft_delete_user_secret_definition(cid, id, Some(&board_user_id(&actor)), None)
         .await
-        .map_err(store_validation)?
+        .map_err(removal_error)?
         .ok_or_else(definition_not_found)?;
     let entity_id = removed.id.to_string();
     entity_audit(
@@ -3685,19 +3684,17 @@ async fn patch_my_secret(
         let rotated = rotate_my_secret_value(&state, &actor, cid, &owner, &secret, &input).await?;
         return json_response(StatusCode::OK, metadata(&rotated));
     }
-    if let Some(status) = status_patch.as_deref().filter(|status| *status != "active") {
-        let deleting = status == "deleted";
-        if deleting || secret.status == "active" {
-            let used = state.store.secret_sign_in(cid, secret.id).await?;
-            refuse_sign_in(used, if deleting { "deleting" } else { "disabling" })?;
-        }
+    let switched_off = !matches!(status_patch.as_deref(), None | Some("active" | "deleted"));
+    if switched_off && secret.status == "active" {
+        let used = state.store.secret_sign_in(cid, secret.id).await?;
+        refuse_sign_in(used, "disabling")?;
     }
     if status_patch.as_deref() == Some("deleted") {
         state
             .store
-            .delete_secret(secret.id)
+            .remove_personal_secret(cid, secret.id)
             .await
-            .map_err(ApiError::from)?;
+            .map_err(removal_error)?;
         let entity_id = secret.id.to_string();
         entity_audit(
             &state,
@@ -3749,15 +3746,11 @@ async fn delete_my_secret(
     require_company_board(&actor, cid)?;
     let owner = me_owner(&actor)?;
     let secret = fetch_own_user_secret(&state, cid, &owner, &secret_id).await?;
-    refuse_sign_in(
-        state.store.secret_sign_in(cid, secret.id).await?,
-        "deleting",
-    )?;
     state
         .store
-        .delete_secret(secret.id)
+        .remove_personal_secret(cid, secret.id)
         .await
-        .map_err(ApiError::from)?;
+        .map_err(removal_error)?;
     let entity_id = secret.id.to_string();
     entity_audit(
         &state,

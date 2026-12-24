@@ -4177,6 +4177,9 @@ async fn a_routines_run_finds_its_environment() {
     let found = fire(&one, STRANGER, None).await.unwrap();
     assert_eq!(found, "of the agent|of the agent||");
     let routine = routine.to_string();
+    let sql = "UPDATE routine_revisions SET snapshot = json_set(snapshot, '$.routine.env', \
+               json(?1)) WHERE routine_id = ?2";
+    w.exec(sql, &[&left.to_string(), &routine]).await;
     let sql = "UPDATE routines SET env = ?1 WHERE id = ?2";
     w.exec(sql, &[&left.to_string(), &routine]).await;
     let why = fire(&one, STRANGER, None).await.unwrap_err();
@@ -5489,6 +5492,23 @@ async fn deleting_a_secret_reaches_every_place_that_names_it() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
+    // A routine is changed by who may assign work, an environment by the
+    // administrators of the installation.
+    w.plain_member().await;
+    let daily = w.secret("DAILY", "words").await;
+    bind(&daily, "routine", &routine, "env.OTHER").await;
+    let shared = w.secret("SHARED", "words").await;
+    let env = json!({ "KEY": { "type": "secret_ref", "secretId": shared } });
+    let sql = "UPDATE environments SET env_vars_json = ?1 WHERE id = ?2";
+    w.exec(sql, &[&env.to_string(), &place]).await;
+    for (secret, no, yes) in [(&daily, PLAIN, STRANGER), (&shared, STRANGER, ADMIN)] {
+        let path = format!("{secrets}/{secret}");
+        let (status, body) = w.send("DELETE", &path, no, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = w.send("DELETE", &path, yes, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
     // An agent whose instructions are kept elsewhere is not changed by a
     // member.
     let two = w.secret("TWO", "words").await;
@@ -5540,7 +5560,11 @@ async fn a_saved_sign_in_is_neither_deleted_nor_switched_off() {
 
     let granted = w.secret("granted", "words").await;
     grant("g1", &granted).await;
-    let client = w.secret("tool_oauth:c:oauth.client_secret", "words").await;
+    // The server names this one itself.
+    let client = w.secret("client", "words").await;
+    let sql = "UPDATE company_secrets SET name = ?1 WHERE id = ?2";
+    w.exec(sql, &["tool_oauth:c:oauth.client_secret", &client])
+        .await;
     let signing = w.secret("signing", "words").await;
     w.exec(
         "INSERT INTO chat_endpoints (id, company_id, connection_id, provider, public_id, \
@@ -5554,6 +5578,10 @@ async fn a_saved_sign_in_is_neither_deleted_nor_switched_off() {
         refused("DELETE", &path, ADMIN, None).await;
         refused("PATCH", &path, ADMIN, off()).await;
     }
+
+    let path = format!("/api/companies/{company}/secrets/{client}");
+    let renamed = Some(json!({ "name": "old" }));
+    refused("PATCH", &path, ADMIN, renamed).await;
 
     // One's own as well, and what it is defined by.
     w.own_secret(STRANGER, "mine", "words").await;

@@ -1405,7 +1405,7 @@ fn import_agents_atomic_roundtrip_collisions_and_rollback() {
         // Binding sync rows target each agent (target_type agent).
         let binding_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM company_secret_bindings \
-             WHERE company_id = ? AND target_type = 'agent' AND config_path = 'TOKEN'",
+             WHERE company_id = ? AND target_type = 'agent' AND config_path = 'env.TOKEN'",
         )
         .bind(company.id.to_string())
         .fetch_one(store.pool())
