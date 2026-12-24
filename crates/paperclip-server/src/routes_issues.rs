@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::task_workspace::{TaskWorkspace, TaskWorkspaceChange};
 use paperclip_db::tree_control::TreeControlActor;
 use paperclip_db::{IssueCreator, IssueUpdate, NewIssue};
 use paperclip_domain::{CostEvent, CostStatus, Issue, IssuePriority, IssueStatus, new_id, now};
@@ -30,6 +31,7 @@ use crate::services::authorization::{
     redact_issue_references, require_read_scope, require_readable_issue, require_readable_run,
     retain_readable_issues,
 };
+use crate::services::workspace_policy::{self, SentWorkspace, task_workspace_change};
 
 type HandlerResult = Result<Response, ApiError>;
 
@@ -179,6 +181,8 @@ async fn issue_response(
 ) -> HandlerResult {
     let mut value = serde_json::to_value(issue)
         .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
+    let workspace = state.store.task_workspace(issue.id).await?;
+    workspace_policy::show_on(&mut value, &workspace);
     redact_issue_references(
         &state.store,
         actor,
@@ -280,6 +284,12 @@ struct CreateIssueBody {
     assignee_agent_id: Option<String>,
     assignee_user_id: Option<String>,
     visibility: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_opt_value")]
+    project_workspace_id: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "de_opt_opt_value")]
+    execution_workspace_preference: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "de_opt_opt_value")]
+    execution_workspace_settings: Option<Option<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -299,6 +309,12 @@ struct PatchIssueBody {
     // deserializer below.
     #[serde(default, deserialize_with = "de_opt_opt_value")]
     execution_policy: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "de_opt_opt_value")]
+    project_workspace_id: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "de_opt_opt_value")]
+    execution_workspace_preference: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "de_opt_opt_value")]
+    execution_workspace_settings: Option<Option<Value>>,
 }
 
 /// Present-null → `Some(None)`; present value → `Some(Some(v))`;
@@ -566,6 +582,39 @@ async fn create_issue_inner(
             return Err(ApiError::not_found("Project not found"));
         }
     }
+    let sent = SentWorkspace {
+        project_workspace_id: body.project_workspace_id,
+        preference: body.execution_workspace_preference,
+        settings: body.execution_workspace_settings,
+    };
+    let mut workspace = TaskWorkspace::default();
+    if let (Some(parent), Some(project)) = (parent_id, project_id)
+        && state.store.get_issue(parent).await?.project_id == Some(project)
+    {
+        workspace = workspace_policy::inherited(&state.store.task_workspace(parent).await?);
+    }
+    // What is taken over needs no right; what somebody names does.
+    let none = TaskWorkspace::default();
+    let own = task_workspace_change(state, actor, company_id, project_id, sent, &none).await?;
+    // Another folder is another start; what was meant for the one of the
+    // parent does not go along.
+    let elsewhere = own
+        .project_workspace_id
+        .is_some_and(|id| id != workspace.project_workspace_id);
+    if elsewhere {
+        workspace = TaskWorkspace::default();
+    }
+    let workspace = TaskWorkspaceChange {
+        project_workspace_id: Some(
+            own.project_workspace_id
+                .unwrap_or(workspace.project_workspace_id),
+        ),
+        preference: own.preference,
+        settings: Some(workspace_policy::merged(
+            workspace.settings,
+            own.settings.flatten(),
+        )),
+    };
     let assignee_agent_id = parse_opt_uuid(&body.assignee_agent_id, "assigneeAgentId")?;
     let assignee_user_id = body.assignee_user_id.filter(|s| !s.is_empty());
     if assignee_agent_id.is_some() && assignee_user_id.is_some() {
@@ -648,6 +697,7 @@ async fn create_issue_inner(
             },
             &IssueCreator {
                 private,
+                workspace,
                 ..crate::services::authorization::issue_creator(actor)
             },
         )
@@ -838,6 +888,21 @@ async fn patch_issue(
     if by_person && issue.visibility != "open" {
         crate::routes_privacy::require_issue_privacy_manager(&state, &actor, &issue).await?;
     }
+    let sent = SentWorkspace {
+        project_workspace_id: body.project_workspace_id.clone(),
+        preference: body.execution_workspace_preference.clone(),
+        settings: body.execution_workspace_settings.clone(),
+    };
+    let saved = state.store.task_workspace(id).await?;
+    let workspace = task_workspace_change(
+        &state,
+        &actor,
+        issue.company_id,
+        issue.project_id,
+        sent,
+        &saved,
+    )
+    .await?;
     let has_other_fields = body.title.is_some()
         || body.description.is_some()
         || priority.is_some()
@@ -884,6 +949,12 @@ async fn patch_issue(
                 .set_issue_status(id, new_status, stamp)
                 .await
                 .map_err(ApiError::from)?;
+        }
+        if workspace != TaskWorkspaceChange::default() {
+            let store = &state.store;
+            store
+                .change_task_workspace(issue.company_id, id, &workspace)
+                .await?;
         }
         if body.execution_policy.is_some() {
             let clear = Value::Null;
@@ -956,6 +1027,8 @@ async fn patch_issue(
     if body.execution_policy.is_some() {
         let mut value = serde_json::to_value(&updated)
             .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
+        let workspace = state.store.task_workspace(id).await?;
+        workspace_policy::show_on(&mut value, &workspace);
         redact_issue_references(
             &state.store,
             &actor,

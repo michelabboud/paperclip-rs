@@ -81,7 +81,7 @@ fn one_of(value: Option<&str>, allowed: &[&str], field: &str) -> Result<(), ApiE
 }
 
 /// A folder of this machine, said in full.
-fn check_folder(cwd: &str) -> Result<(), ApiError> {
+pub(crate) fn check_folder(cwd: &str) -> Result<(), ApiError> {
     let path = std::path::Path::new(cwd.trim());
     let up = |part| matches!(part, std::path::Component::ParentDir);
     if !path.is_absolute() || path.components().any(up) || cwd.contains('\0') {
@@ -229,7 +229,7 @@ fn check_size(field: &str, value: Option<&Map<String, Value>>) -> Result<(), Api
 }
 
 /// Handed to git later, which reads a leading dash as an option.
-fn check_ref(name: &str) -> Result<(), ApiError> {
+pub(crate) fn check_ref(name: &str) -> Result<(), ApiError> {
     let odd = |c: char| c.is_whitespace() || c.is_control();
     if name.trim().starts_with('-') || name.trim().contains(odd) {
         return Err(ApiError::validation("a ref is not a valid name"));

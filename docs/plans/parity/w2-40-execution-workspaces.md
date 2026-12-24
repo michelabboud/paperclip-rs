@@ -36,8 +36,10 @@ program that keeps running in a workspace, such as a development server.
 | S3b | Services that should run are started with the server; health is looked at while they run | S3a |
 | E1 | Reading: list, short rows, pages, overview, privacy | - |
 | E2a | Where a run works: the folder of its project as in TS, where until now only the folder set for the agent counts | E1 |
-| E2b | The policy of a project and the choice of a task, saved and checked. A run gets its worktree: made or used again, saved, bound to the task; the run fails when that fails | E2a |
-| E3 | Changing and closing: what stands in the way, the lock, removing the worktree | E2b |
+| E2b | The policy of a project and the choice of a task: saved, checked, shown, taken over by tasks below it | E2a |
+| E2c | Git worktrees: a runner without hooks or keys, making one, finding it again | - |
+| E2d | A run gets its worktree: made or used again, saved, bound to the task; the run fails when that fails | E2b, E2c |
+| E3 | Changing and closing: what stands in the way, the lock, removing the worktree | E2d |
 | E4 | Commands that prepare and tear down a workspace; services in it, with the control lease of agents | S3b, E3 |
 | E5 | Missing worktrees restored, reopening, branches put right | E3 |
 | E6 | Closing by itself after the work is done; services of a run and stopping idle ones | E4, E5 |
@@ -134,12 +136,27 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   yet, so it counts as having no folder. TS clones it; in the backlog. When
   the task names that one, the run fails and says so.
 
+## Decisions for the policy and the choice (E2b)
+
+- P1 Who names or changes a command needs the right to configure agents, and
+  no agent does. Another parent folder for worktrees takes an administrator
+  of the installation. What is sent back unchanged needs neither.
+- P2 A choice of a task that has no effect yet (`reuse_existing`, network
+  limits, an environment, services of its own) is refused, not saved and left
+  out. The policy of a project is saved whole, as imports bring it; the run
+  refuses what it does not know (X8).
+- P3 A task does not copy the mode of its project when it is made, as it does
+  in TS. A changed policy counts for all tasks that say nothing themselves.
+- P4 A task below another one in the same project takes over the workspace of
+  the project and how work is set up, not a branch somebody named, nor the
+  working copy.
+
 ## Decision for reading (E1)
 
 - L1 A workspace keeps the ids of the tasks it held in its metadata, under
   the key of TS. A task that is gone goes on hiding it, from everyone, as the
   name and branch may tell of the task. Whatever ties a task to a workspace
-  (E2b on) writes that key in the same transaction.
+  (E2d on) writes that key in the same transaction.
 
 ## Evidence
 

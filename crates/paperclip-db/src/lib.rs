@@ -28,6 +28,7 @@ pub mod routine_gates;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod secret_removal;
+pub mod task_workspace;
 pub mod tree_control;
 pub mod workspace_operations;
 pub mod workspace_services;
@@ -551,6 +552,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0119_workspace_tasks",
         include_str!("../migrations/0119_workspace_tasks.sql"),
+    ),
+    (
+        "0120_task_workspace_choice",
+        include_str!("../migrations/0120_task_workspace_choice.sql"),
     ),
 ];
 
@@ -1418,6 +1423,8 @@ pub struct IssueCreator {
     /// They asked for it to be private. What it is placed under can make
     /// it private without that.
     pub private: bool,
+    /// Where they want it to be worked on.
+    pub workspace: task_workspace::TaskWorkspaceChange,
 }
 
 impl IssueCreator {
@@ -4436,6 +4443,7 @@ impl Store {
         if private {
             issue_privacy::share_new_issue_on(conn, id, inherited, creator).await?;
         }
+        task_workspace::save_on(conn, company_id, id, &creator.workspace).await?;
         Ok(id)
     }
 

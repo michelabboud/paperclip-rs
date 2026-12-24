@@ -6433,3 +6433,146 @@ async fn services_that_should_run_are_started_with_the_server() {
     stop(&w.store, &again[0]).await.unwrap();
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// What a project and a task say about where work happens: who may say it,
+/// what is taken over, and what is refused.
+#[tokio::test]
+async fn people_choose_where_a_task_is_worked_on() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+
+    let w = World::new().await;
+    w.plain_member().await;
+    let (ok, invalid) = (StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY);
+    let forbidden = StatusCode::FORBIDDEN;
+    let add = async |name: &str| {
+        let made = w.store.create_project(w.company, None, name, None).await;
+        let place = WorkspacePlace {
+            company_id: w.company,
+            project_id: made.unwrap().id,
+            may_name_folder: true,
+        };
+        let new = WorkspaceChange {
+            repo_url: Some(Some("https://host.test/a".to_owned())),
+            ..WorkspaceChange::default()
+        };
+        let folder = w.store.create_project_workspace(place, &new).await.unwrap();
+        (place.project_id, folder["id"].clone())
+    };
+    let (site, folder) = add("Site").await;
+    let (_, elsewhere) = add("Other").await;
+
+    // The policy of a project.
+    let project = format!("/api/projects/{site}");
+    let policy = |strategy: Value| {
+        json!({ "executionWorkspacePolicy": {
+            "enabled": true, "defaultMode": "isolated_workspace", "workspaceStrategy": strategy,
+        } })
+    };
+    let plain = json!({ "type": "git_worktree", "baseRef": "main" });
+    let command = json!({ "type": "git_worktree", "provisionCommand": "TOKEN=hidden-word make" });
+    let parent = json!({ "type": "git_worktree", "worktreeParentDir": "/srv/trees" });
+    for (key, strategy, expected) in [
+        (PLAIN, plain.clone(), ok),
+        (PLAIN, command.clone(), forbidden),
+        (STRANGER, parent.clone(), forbidden),
+        (ADMIN, parent, ok),
+        (STRANGER, json!({ "type": "svn" }), invalid),
+        (STRANGER, json!({ "baseRef": "-x" }), invalid),
+        (STRANGER, command, ok),
+    ] {
+        let (status, told) = w.send("PATCH", &project, key, Some(policy(strategy))).await;
+        assert_eq!(status, expected, "{key} {told}");
+    }
+    // It is read without its secret, and goes back as it was read.
+    let (_, read) = w.send("GET", &project, STRANGER, None).await;
+    assert!(!read.to_string().contains("hidden-word"), "{read}");
+    let back = json!({ "executionWorkspacePolicy": read["executionWorkspacePolicy"] });
+    let (status, told) = w.send("PATCH", &project, PLAIN, Some(back)).await;
+    assert_eq!(status, ok, "{told}");
+    let saved = w.store.get_project_execution_policy(site).await.unwrap();
+    assert!(saved.unwrap().to_string().contains("hidden-word"));
+
+    // The choice of a task.
+    let issues = format!("/api/companies/{}/issues", w.company);
+    let new = json!({
+        "title": "Build it", "projectId": site, "projectWorkspaceId": folder,
+        "executionWorkspacePreference": "isolated_workspace",
+        "executionWorkspaceSettings": { "mode": "isolated_workspace", "workspaceStrategy": plain },
+    });
+    let (status, task) = w.send("POST", &issues, STRANGER, Some(new.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+    for key in [
+        "projectWorkspaceId",
+        "executionWorkspacePreference",
+        "executionWorkspaceSettings",
+    ] {
+        assert_eq!(task[key], new[key], "{task}");
+    }
+    let one = format!("/api/issues/{}", task["id"].as_str().unwrap());
+    let (_, read) = w.send("GET", &one, STRANGER, None).await;
+    assert_eq!(read["projectWorkspaceId"], folder);
+
+    // One below it takes over how, and says itself what differs.
+    let below = async |body: Value| {
+        let path = format!("{one}/children");
+        let (status, told) = w.send("POST", &path, STRANGER, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{told}");
+        told
+    };
+    let child = below(json!({ "title": "Part", "projectId": site })).await;
+    assert_eq!(child["projectWorkspaceId"], folder, "{child}");
+    assert_eq!(child["executionWorkspacePreference"], Value::Null);
+    assert_eq!(
+        child["executionWorkspaceSettings"],
+        new["executionWorkspaceSettings"]
+    );
+    let shared = json!({ "mode": "shared_workspace" });
+    let child = below(json!({
+        "title": "Part", "projectId": site, "executionWorkspaceSettings": shared,
+    }));
+    assert_eq!(child.await["executionWorkspaceSettings"], shared);
+    let child = below(json!({ "title": "Part" })).await;
+    assert_eq!(child["projectWorkspaceId"], Value::Null, "{child}");
+
+    let strategy = |strategy: Value| json!({ "executionWorkspaceSettings": { "workspaceStrategy": strategy } });
+    for (key, body, expected) in [
+        (
+            STRANGER,
+            json!({ "projectWorkspaceId": elsewhere }),
+            invalid,
+        ),
+        (STRANGER, json!({ "projectWorkspaceId": "x" }), invalid),
+        (
+            STRANGER,
+            json!({ "executionWorkspacePreference": "reuse_existing" }),
+            invalid,
+        ),
+        (
+            STRANGER,
+            json!({ "executionWorkspaceSettings": { "networkEgress": {} } }),
+            invalid,
+        ),
+        (
+            PLAIN,
+            strategy(json!({ "teardownCommand": "x" })),
+            forbidden,
+        ),
+        (
+            STRANGER,
+            strategy(json!({ "worktreeParentDir": "/x" })),
+            forbidden,
+        ),
+        (
+            STRANGER,
+            json!({ "projectWorkspaceId": null, "executionWorkspaceSettings": null }),
+            ok,
+        ),
+    ] {
+        let (status, told) = w.send("PATCH", &one, key, Some(body.clone())).await;
+        assert_eq!(status, expected, "{body} {told}");
+    }
+    let (_, read) = w.send("GET", &one, STRANGER, None).await;
+    assert_eq!(read["projectWorkspaceId"], Value::Null);
+    assert_eq!(read["executionWorkspaceSettings"], Value::Null);
+    assert_eq!(read["executionWorkspacePreference"], "isolated_workspace");
+}

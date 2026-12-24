@@ -1233,7 +1233,7 @@ pub fn issue_creator(actor: &Actor) -> IssueCreator {
             // operator puts private work in that operator's project.
             responsible_user_id: crate::routes_issues::d1_person(responsible_user_id)
                 .or_else(|| Some(responsible_user_id.clone()).filter(|id| id == "local-board")),
-            private: false,
+            ..IssueCreator::default()
         },
         Actor::None => IssueCreator::default(),
     }

@@ -35,6 +35,7 @@ use crate::services::authorization::{
     issue_readable, read_scope, redact_issue_references, require_readable_approval,
     require_readable_project, require_readable_run,
 };
+use crate::services::workspace_policy::{self, new_project_policy};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -2066,7 +2067,10 @@ async fn get_project(
     let id = path_uuid(&id)?;
     let project = state.store.get_project(id).await?;
     let project = require_readable_project(&state.store, &actor, project).await?;
-    ok(to_json(&project)?)
+    let policy = state.store.get_project_execution_policy(id).await?;
+    let mut value = to_json(&project)?;
+    value["executionWorkspacePolicy"] = workspace_policy::shown(policy.as_ref());
+    ok(value)
 }
 
 async fn patch_project(
@@ -2088,7 +2092,7 @@ async fn patch_project(
     // from an agent answers 403 before any mutation; board values
     // validate the trust subtree here and apply after the update.
     // Null clears via the widened setter (S1.6.2).
-    let policy_value = body.get("executionWorkspacePolicy").cloned();
+    let mut policy_value = body.get("executionWorkspacePolicy").cloned();
     if policy_value.is_some() {
         if matches!(actor, Actor::Agent { .. }) {
             return Err(ApiError::forbidden(
@@ -2109,6 +2113,12 @@ async fn patch_project(
             }
             None => unreachable!("presence checked above"),
         }
+    }
+    if let Some(sent) = &policy_value {
+        let saved = state.store.get_project_execution_policy(id).await?;
+        let saved = saved.unwrap_or_default();
+        let new = new_project_policy(&state, &actor, project.company_id, sent, &saved).await?;
+        policy_value = Some(new);
     }
     let name = opt_str(&body, "name")?;
     let description = present_str(&body, "description")?;
@@ -2157,7 +2167,10 @@ async fn patch_project(
             .get_project_execution_policy(id)
             .await?
             .unwrap_or(Value::Null);
-        map.insert("executionWorkspacePolicy".to_owned(), read_back);
+        map.insert(
+            "executionWorkspacePolicy".to_owned(),
+            workspace_policy::shown(Some(&read_back)),
+        );
     }
     ok(value)
 }
