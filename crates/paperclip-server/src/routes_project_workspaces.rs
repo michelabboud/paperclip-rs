@@ -177,10 +177,11 @@ impl WorkspaceBody {
             &self.shared_workspace_key,
         ];
         let texts = texts.into_iter().flatten().flatten().chain(&self.name);
-        if texts.clone().any(|text| text.len() > MAX_TEXT) {
+        let texts: Vec<&String> = texts.collect();
+        if texts.iter().any(|text| text.len() > MAX_TEXT) {
             return Err(ApiError::validation("a text of the workspace is too long"));
         }
-        if texts.clone().any(|text| looks_like_credential_token(text)) {
+        if texts.iter().any(|text| looks_like_credential_token(text)) {
             return Err(ApiError::validation(
                 "a text of the workspace looks like a token",
             ));
