@@ -537,10 +537,6 @@ mod tests {
         };
         for (policy, why) in [
             (
-                isolated(json!({ "workspaceStrategy": { "runtimeProvisionCommand": "x" } })),
-                "runtimeProvisionCommand",
-            ),
-            (
                 isolated(json!({ "workspaceStrategy": { "type": "cloud_sandbox" } })),
                 "cloud_sandbox",
             ),

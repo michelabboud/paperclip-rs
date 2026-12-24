@@ -6554,10 +6554,6 @@ async fn a_run_gets_the_worktree_of_its_task() {
         assert_eq!(known().await.len(), 1);
         assert_eq!(bound(other).await, None);
     }
-    // What cannot be done yet is not left out in silence.
-    policy(json!({ "type": "git_worktree", "runtimeProvisionCommand": "make" })).await;
-    let said = work(other).await.unwrap_err();
-    assert!(said.contains("runtimeProvisionCommand"), "{said}");
 
     // What the project set up runs first, from the folder of the project
     // and in the worktree. The run does not begin where that fails.
@@ -6753,6 +6749,219 @@ async fn a_run_gets_the_worktree_of_its_task() {
     let mode = json!({ "mode": "shared_workspace" }).to_string();
     w.exec(shares, &[&mode, &other.to_string()]).await;
     assert_eq!(work(other).await.unwrap()[0], shared);
+    for folder in [repository, home] {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+/// The services set up for a project run in the working copy of a task too,
+/// each time in its own folder, until it is closed.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn services_run_in_the_working_copy_of_a_task() {
+    use paperclip_adapters::git_worktree::{WorktreePlan, make_worktree};
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    use paperclip_db::task_worktrees::{
+        MadeWorktree, NewWorktree, WorktreeCommands, WorktreeOwner,
+    };
+    let repository = work_folder().canonicalize().unwrap();
+    let home = work_folder();
+    let config = Config::from_getter(|key| {
+        (key == "PAPERCLIP_HOME").then(|| home.to_string_lossy().into_owned())
+    });
+    let w = World::new().await;
+    let w = World {
+        router: app(AppState::new(w.store.clone(), config.unwrap())),
+        ..w
+    };
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "one"],
+    ] {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.test"])
+            .args(args)
+            .current_dir(&repository)
+            .status();
+        assert!(done.unwrap().success());
+    }
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let runtime = json!({ "workspaceRuntime": { "commands": [
+        {
+            "name": "web", "kind": "service", "port": { "type": "auto" },
+            "command": "exec timeout 120 python3 -m http.server $PORT --bind 127.0.0.1",
+            "readiness": { "type": "http", "urlTemplate": "http://127.0.0.1:{{port}}/" },
+        },
+        { "name": "where", "kind": "job", "command": "pwd -P" },
+        { "name": "idle", "kind": "service", "command": "exec sleep 120" },
+    ] } });
+    let new = WorkspaceChange {
+        cwd: Some(Some(repository.to_string_lossy().into_owned())),
+        runtime_config: Some(runtime.as_object().cloned()),
+        ..WorkspaceChange::default()
+    };
+    let made = w.store.create_project_workspace(place, &new).await.unwrap();
+    let workspace: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    let task = w.task("Build it", Some(site)).await;
+    let plan = WorktreePlan {
+        folder: repository.clone(),
+        branch: "one".to_owned(),
+        ..WorktreePlan::default()
+    };
+    let made = make_worktree(&plan).await.unwrap();
+    let owner = WorktreeOwner {
+        company_id: w.company,
+        issue_id: task,
+        project_id: site,
+        project_workspace_id: workspace,
+    };
+    let new = NewWorktree {
+        repository: repository.to_string_lossy().into_owned(),
+        folder: made.folder.to_string_lossy().into_owned(),
+        branch: "one".to_owned(),
+        taken: false,
+        base: None,
+        repo_url: None,
+        branch_there: false,
+        not_agreed: None,
+    };
+    let (known, _) = w.store.claim_worktree(&owner, &new).await.unwrap();
+    let details = MadeWorktree {
+        branch: made.branch,
+        base: made.base,
+        base_hash: made.base_hash,
+        branch_created: true,
+    };
+    w.store.open_worktree(known.id, &details).await.unwrap();
+    let commands = WorktreeCommands {
+        runtime_provision: Some("echo ready; echo once >> before".to_owned()),
+        ..WorktreeCommands::default()
+    };
+    let noted = w
+        .store
+        .note_worktree_commands(known.id, &commands, true, None);
+    noted.await.unwrap();
+    let folder = made.folder;
+    let base = format!("/api/execution-workspaces/{}", known.id);
+    let act = async |action: &str, key: &str, body: Value| {
+        let kind = if action == "run" {
+            "commands"
+        } else {
+            "services"
+        };
+        let path = format!("{base}/runtime-{kind}/{action}");
+        w.send("POST", &path, key, Some(body)).await
+    };
+    let (ok, forbidden, conflict) = (StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::CONFLICT);
+    let state = |told: &Value, name: &str| -> Value {
+        let rows = told["workspace"]["runtimeServices"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["serviceName"] == name);
+        row.map_or(Value::Null, |row| row["status"].clone())
+    };
+    let ran = || std::fs::read_to_string(folder.join("before")).unwrap_or_default();
+
+    assert_eq!(act("start", VIEWER, json!({})).await.0, forbidden);
+    assert_eq!(
+        act("repair", STRANGER, json!({})).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, told) = act("start", STRANGER, json!({})).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(told["operation"]["stdoutExcerpt"], "ready\n");
+    assert_eq!(
+        (state(&told, "web"), state(&told, "idle")),
+        (json!("running"), json!("running"))
+    );
+    assert_eq!(told["workspace"]["config"]["desiredState"], "running");
+    // All of them run, so nothing is made ready again.
+    assert_eq!(act("start", STRANGER, json!({})).await.0, ok);
+    assert_eq!(ran(), "once\n");
+    let (status, told) = act(
+        "run",
+        STRANGER,
+        json!({ "workspaceCommandId": "job:where" }),
+    )
+    .await;
+    assert_eq!(status, ok, "{told}");
+    let here = format!("{}\n", folder.display());
+    assert_eq!(told["operation"]["stdoutExcerpt"], here);
+    // The project's own workspace runs none of it.
+    let of_project = w.store.workspace_services(w.company, workspace).await;
+    assert!(of_project.unwrap().is_empty());
+    let wanted = w.store.workspaces_with_wanted_services().await.unwrap();
+    let wanted: Vec<Uuid> = wanted.iter().map(|site| site.id()).collect();
+    assert_eq!(wanted, [known.id]);
+
+    // An agent only for its own work, and not while that of another one goes
+    // on there.
+    let one = || json!({ "workspaceCommandId": "service:idle" });
+    assert_eq!(act("restart", AGENT, one()).await.0, forbidden);
+    let assign = "UPDATE issues SET assignee_agent_id = ? WHERE id = ?";
+    w.exec(assign, &[&w.agent.to_string(), &task.to_string()])
+        .await;
+    let (status, told) = act("restart", AGENT, one()).await;
+    assert_eq!(status, ok, "{told}");
+    let owner = "SELECT owner_key FROM execution_workspace_runtime_leases";
+    let owner: String = sqlx::query_scalar(owner)
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(owner, format!("issue:{task}"));
+    let other = w.task("Other", Some(site)).await;
+    let holds = "UPDATE execution_workspace_runtime_leases SET owner_key = 'issue:' || ?";
+    w.run(holds, other).await;
+    let (status, told) = act("stop", AGENT, one()).await;
+    assert_eq!(status, conflict, "{told}");
+    assert_eq!(act("start", STRANGER, one()).await.0, ok);
+    w.run("UPDATE issues SET status = 'done' WHERE id = ?", other)
+        .await;
+    let (status, told) = act("stop", AGENT, one()).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(
+        (state(&told, "web"), state(&told, "idle")),
+        (json!("running"), json!("stopped"))
+    );
+
+    // Nothing starts on a branch nobody agreed to; what runs can be stopped.
+    let named = "UPDATE issues SET workspace_refs_unconfirmed = 1 WHERE id = ?";
+    w.run(named, task).await;
+    assert_eq!(act("start", STRANGER, one()).await.0, conflict);
+    let run = json!({ "workspaceCommandId": "job:where" });
+    assert_eq!(act("run", STRANGER, run).await.0, conflict);
+    let web = json!({ "workspaceCommandId": "service:web" });
+    assert_eq!(act("stop", STRANGER, web).await.0, ok);
+    let agreed = "UPDATE issues SET workspace_refs_unconfirmed = 0 WHERE id = ?";
+    w.run(agreed, task).await;
+    assert_eq!(act("start", STRANGER, json!({})).await.0, ok);
+    assert_eq!(ran(), "once\nonce\n");
+
+    // Closing it ends them first.
+    w.run("UPDATE issues SET status = 'done' WHERE id = ?", task)
+        .await;
+    let (_, told) = w
+        .send("GET", &format!("{base}/close-readiness"), STRANGER, None)
+        .await;
+    let actions = told["plannedActions"].as_array().unwrap();
+    let stops = |one: &Value| one["kind"] == "stop_runtime_services";
+    assert!(actions.iter().any(stops), "{told}");
+    let archive = Some(json!({ "status": "archived" }));
+    let (status, told) = w.send("PATCH", &base, STRANGER, archive).await;
+    assert_eq!(status, ok, "{told}");
+    assert!(!folder.exists());
+    assert!(w.store.live_workspace_services().await.unwrap().is_empty());
+    let left = "SELECT COUNT(*) FROM execution_workspace_runtime_leases";
+    let left: i64 = sqlx::query_scalar(left)
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(act("start", STRANGER, json!({})).await.0, conflict);
     for folder in [repository, home] {
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -7103,6 +7312,8 @@ async fn a_worktree_is_closed_without_losing_work() {
         command: "make".to_owned(),
         cwd: folder.to_string_lossy().into_owned(),
         metadata: json!({}),
+        closing: false,
+        control: None,
     };
     let claim = w.store.start_task_workspace_job(&job).await.unwrap();
     let claim = claim.unwrap();

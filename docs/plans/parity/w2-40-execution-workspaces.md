@@ -235,6 +235,26 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   project, as each agent that works in it, can also change what is on others.
   So can who pushes there, when the project's folder is what they push to.
 
+## Decisions for services in a worktree (E4b)
+
+- S1 The services and jobs of the project's workspace can be started in the
+  worktree of a task as well, each time in its own folder. Its own settings
+  (`config.workspaceRuntime`) win where an import brought some; people set
+  them with E5.
+- S2 Only in worktrees. Another kind of workspace has no folder of its own
+  here. `repair`, HTTPS addresses and workspaces elsewhere are not here.
+- S3 `runtimeProvisionCommand` runs first when one of the services does not
+  run yet, in the same operation, for at most 20 minutes. Nothing starts when
+  it fails.
+- S4 Nothing starts or runs on a branch that nobody agreed to (K8, K10, K11).
+  What runs can be stopped.
+- S5 An agent that starts or stops them holds the control for its task until
+  that is over, or for 30 minutes after its last action. The work on another
+  task is refused meanwhile. People are not bound by it.
+- S6 Closing stops them first, and fails when one cannot be stopped. A
+  closing that fails later leaves them stopped, and still wanted.
+- S7 Those that should run start again with the server, as for a project.
+
 ## Decisions for the worktree of a run (E2d)
 
 - W1 A worktree is saved, and tied to its task, before it is made. So one a
