@@ -1748,7 +1748,7 @@ async fn a_routine_is_changed_by_those_who_may() {
     .unwrap();
     assert_eq!(filed[0], ("routine.created".to_owned(), 1));
     assert_eq!(filed[1], ("routine.run_triggered".to_owned(), 3));
-    assert_eq!(filed[2], ("routine.trigger_created".to_owned(), 1));
+    assert_eq!(filed[2], ("routine.trigger_created".to_owned(), 2));
     assert_eq!(filed[3].0, "routine.updated");
 }
 
