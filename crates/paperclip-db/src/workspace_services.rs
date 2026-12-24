@@ -313,14 +313,14 @@ impl Store {
         Ok(ended.rows_affected() > 0)
     }
 
-    /// Which services should run from now on, by their place in the list.
-    /// What else is saved of the workspace stays as it is.
+    /// Which services should run from now on. `next` says it, in one word and
+    /// by their place in the list, from the settings that are saved at that
+    /// moment. What else is saved of the workspace stays as it is.
     pub async fn want_workspace_services(
         &self,
         place: WorkspacePlace,
         workspace_id: Uuid,
-        desired: &str,
-        states: &Map<String, Value>,
+        next: impl FnOnce(&Value) -> (&'static str, Map<String, Value>),
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         let saved: Option<String> = sqlx::query_scalar(
@@ -338,6 +338,7 @@ impl Store {
         if !metadata["runtimeConfig"].is_object() {
             metadata["runtimeConfig"] = json!({});
         }
+        let (desired, states) = next(&metadata["runtimeConfig"]);
         metadata["runtimeConfig"]["desiredState"] = json!(desired);
         metadata["runtimeConfig"]["serviceStates"] = json!(states);
         sqlx::query("UPDATE project_workspaces SET metadata = ?, updated_at = ? WHERE id = ?")

@@ -654,22 +654,30 @@ pub async fn find_again(store: &Store) -> Result<(), StoreError> {
 /// told in the operations of its workspace. Where a command runs, it is tried
 /// again later.
 pub async fn start_wanted(state: AppState) {
-    let mut wanted = match state.store.workspaces_with_wanted_services().await {
-        Ok(wanted) => wanted,
-        Err(err) => {
-            tracing::error!(?err, "could not look which services should run");
-            return;
-        }
-    };
+    let mut left: Option<Vec<Uuid>> = None;
     loop {
+        // Asked each time, as a project can be deleted meanwhile.
+        let wanted = match state.store.workspaces_with_wanted_services().await {
+            Ok(wanted) => wanted,
+            Err(err) => {
+                tracing::error!(?err, "could not look which services should run");
+                return;
+            }
+        };
         let mut busy = Vec::new();
         for (place, workspace_id) in wanted {
+            if left
+                .as_ref()
+                .is_some_and(|left| !left.contains(&workspace_id))
+            {
+                continue;
+            }
             if state.shutdown.is_cancelled() {
                 return;
             }
             match start_wanted_in(&state, place, workspace_id).await {
                 Ok(true) => {}
-                Ok(false) => busy.push((place, workspace_id)),
+                Ok(false) => busy.push(workspace_id),
                 Err(err) => {
                     tracing::error!(%err, %workspace_id, "could not start the services that should run");
                 }
@@ -678,7 +686,7 @@ pub async fn start_wanted(state: AppState) {
         if busy.is_empty() {
             return;
         }
-        wanted = busy;
+        left = Some(busy);
         tokio::select! {
             () = tokio::time::sleep(BUSY_INTERVAL) => {}
             () = state.shutdown.cancelled() => return,
@@ -772,8 +780,12 @@ async fn start_wanted_in(
         let mut failed = Vec::new();
         // Read again before each: one can take minutes, and people change
         // their minds and settings meanwhile.
-        while !state.shutdown.is_cancelled() {
+        loop {
             let next = match next_missing(store, place, workspace_id, &tried).await {
+                Ok(Some(_)) if state.shutdown.is_cancelled() => {
+                    failed.push("The server is stopping".to_owned());
+                    break;
+                }
                 Ok(Some(next)) => next,
                 Ok(None) => break,
                 Err(err) => {
@@ -853,12 +865,12 @@ pub fn wanted(
     (word, next)
 }
 
-/// Which services should run after they were set up anew. They are saved by
+/// The settings after services were set up anew. Which should run is saved by
 /// their place, so each takes its state along to its new one; one that is new
 /// waits until somebody starts it.
-pub fn carried(before: &Value, runtime: &Value) -> Option<(&'static str, Map<String, Value>)> {
+pub fn carried(before: &Value, mut config: Value) -> Value {
     if before["desiredState"].is_null() && before["serviceStates"].is_null() {
-        return None;
+        return config;
     }
     let usual = before["desiredState"].as_str().unwrap_or("stopped");
     let all = commands(&before["workspaceRuntime"]);
@@ -870,15 +882,32 @@ pub fn carried(before: &Value, runtime: &Value) -> Option<(&'static str, Map<Str
             (command.id.as_str(), state.unwrap_or(usual))
         })
         .collect();
-    let all = commands(runtime);
+    let all = commands(&config["workspaceRuntime"]);
     let all = services(&all);
     let states = all.iter().enumerate().map(|(at, command)| {
         let state = known.get(command.id.as_str()).copied();
         (at.to_string(), json!(state.unwrap_or("stopped")))
     });
     let states: Map<String, Value> = states.collect();
-    let config = json!({ "serviceStates": states });
-    Some(wanted(&config, all.len(), &[], false))
+    let (word, states) = wanted(&json!({ "serviceStates": states }), all.len(), &[], false);
+    config["desiredState"] = json!(word);
+    config["serviceStates"] = json!(states);
+    config
+}
+
+/// The same after an action on the services with these ids, by the settings as
+/// they are now.
+pub fn wanted_after(
+    config: &Value,
+    changed: &[String],
+    run: bool,
+) -> (&'static str, Map<String, Value>) {
+    let all = commands(&config["workspaceRuntime"]);
+    let all = services(&all);
+    let places = all.iter().enumerate();
+    let places = places.filter(|(_, command)| changed.contains(&command.id));
+    let places: Vec<usize> = places.map(|(at, _)| at).collect();
+    wanted(config, all.len(), &places, run)
 }
 
 #[cfg(test)]
@@ -1007,21 +1036,35 @@ mod tests {
         });
         let to = |names: &[&str]| {
             let services: Vec<Value> = names.iter().map(|name| json!({ "name": name })).collect();
-            let (word, states) = carried(&before, &json!({ "services": services })).unwrap();
-            (word, Value::Object(states))
+            let after = json!({ "workspaceRuntime": { "services": services } });
+            let after = carried(&before, after);
+            (
+                after["desiredState"].clone(),
+                after["serviceStates"].clone(),
+            )
         };
         assert_eq!(
             to(&["wipe", "hand"]),
-            ("manual", json!({ "0": "stopped", "1": "manual" }))
+            (json!("manual"), json!({ "0": "stopped", "1": "manual" }))
         );
         assert_eq!(
             to(&["new", "wipe", "web"]),
             (
-                "running",
+                json!("running"),
                 json!({ "0": "stopped", "1": "stopped", "2": "running" })
             )
         );
-        assert_eq!(to(&[]), ("stopped", json!({})));
-        assert_eq!(carried(&json!({}), &json!({})), None);
+        assert_eq!(to(&[]), (json!("stopped"), json!({})));
+        assert_eq!(carried(&json!({}), json!({ "a": 1 })), json!({ "a": 1 }));
+
+        // An action that took long goes by the names, not by the old places.
+        let now = json!({
+            "workspaceRuntime": { "services": [{ "name": "wipe" }, { "name": "web" }] },
+            "desiredState": "stopped",
+            "serviceStates": { "0": "stopped", "1": "stopped" },
+        });
+        let (word, states) = wanted_after(&now, &["service:web".to_owned()], true);
+        assert_eq!(word, "running");
+        assert_eq!(json!(states), json!({ "0": "stopped", "1": "running" }));
     }
 }

@@ -58,6 +58,9 @@ pub struct WorkspaceChange {
     pub remote_provider: Option<Option<String>>,
     pub remote_workspace_ref: Option<Option<String>>,
     pub shared_workspace_key: Option<Option<String>>,
+    /// Settles the run configuration when its services are set up anew: from
+    /// the one before and the new one, what it is to be.
+    pub settle_services: Option<fn(&Value, Value) -> Value>,
     /// Without the run configuration, which has its own field.
     pub metadata: Option<Option<Map<String, Value>>>,
     /// Its parts that are named replace those saved.
@@ -285,7 +288,13 @@ impl Saved {
             Some(Some(parts)) => {
                 let mut whole = before.as_object().cloned().unwrap_or_default();
                 whole.extend(parts.clone());
-                run_config(Some(&json!({ RUN_CONFIG: whole })))
+                let whole = run_config(Some(&json!({ RUN_CONFIG: whole })));
+                match change.settle_services {
+                    Some(settle) if parts.contains_key("workspaceRuntime") => {
+                        settle(&before, whole)
+                    }
+                    _ => whole,
+                }
             }
         };
         if !config.is_null() {

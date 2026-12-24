@@ -303,9 +303,9 @@ impl ServiceAction {
         let run = !self.chosen.start.is_empty();
         let changed = if run { &started } else { &self.chosen.changed };
         if !changed.is_empty() {
-            let config = &self.workspace["runtimeConfig"];
-            let (word, states) = workspace_services::wanted(config, services.len(), changed, run);
-            let saved = store.want_workspace_services(self.place, self.workspace_id, word, &states);
+            let changed: Vec<String> = changed.iter().map(|at| services[*at].id.clone()).collect();
+            let next = |config: &Value| workspace_services::wanted_after(config, &changed, run);
+            let saved = store.want_workspace_services(self.place, self.workspace_id, next);
             saved.await.map_err(|err| {
                 tracing::error!(?err, id = %self.workspace_id, "wanted services not saved");
                 "Which services should run could not be saved".to_owned()
