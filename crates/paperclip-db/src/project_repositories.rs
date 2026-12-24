@@ -196,8 +196,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_project_follows_what_is_chosen_for_it() {
+    #[test]
+    fn a_project_follows_what_is_chosen_for_it() {
+        sqlx::test_block_on(follows());
+    }
+
+    async fn follows() {
         let store = Store::connect_memory().await.unwrap();
         let company = store.create_company("Company", "PREP").await.unwrap().id;
         let project = Uuid::new_v4();
@@ -229,11 +233,8 @@ mod tests {
         };
         let by_hand = store.create_project_workspace(place, &by_hand).await;
         let by_hand = by_hand.unwrap();
-        let now = set(
-            &[chosen("1", "acme/old"), chosen("2", "acme/two")],
-            false,
-            false,
-        );
+        let both = [chosen("1", "acme/old"), chosen("2", "acme/two")];
+        let now = set(&both, false, false);
         let now = now.await.unwrap();
         assert_eq!(now.len(), 2);
         let first = &now[0];
