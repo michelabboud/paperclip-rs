@@ -25,7 +25,9 @@ const OWNER: &str = "paperclip-workspace-owner.json";
 const TAGS: &str = "paperclip-fetched-tags";
 /// Before the name of one that goes with its worktree. Nothing in it is asked
 /// about any more, as it can be deleted in part.
-const GOING: &str = ".gone-";
+const GOING: &str = ".paperclip-gone-";
+/// Before the name of one that is being fetched.
+const NEW: &str = ".paperclip-new-";
 /// More is no note of ours.
 const OWNER_BYTES: u64 = 4096;
 const TAGS_BYTES: u64 = 64 << 20;
@@ -196,7 +198,7 @@ pub(crate) async fn have(
         };
     }
 
-    let staging = all.join(format!(".new-{}", plan.name));
+    let staging = all.join(format!("{NEW}{}", plan.name));
     match kind_of(&staging).await? {
         // Left when the server ended meanwhile. Nobody works in it.
         Some(found) if found.is_dir() => tokio::fs::remove_dir_all(&staging).await?,
@@ -324,25 +326,42 @@ pub(crate) async fn take_repositories(folder: &Path, names: &[String]) -> Result
     if tokio::fs::canonicalize(&all).await? != all {
         return Err(GitError::ParentOutside);
     }
-    clear(&all).await?;
+    clear(&all, GOING).await?;
     for name in names.iter().filter(|name| is_place(name)) {
         let place = folder.join(name);
         if let Some(name) = place.file_name().and_then(|name| name.to_str()) {
             tokio::fs::rename(&place, all.join(format!("{GOING}{name}"))).await?;
         }
     }
-    clear(&all).await
+    clear(&all, GOING).await
 }
 
-async fn clear(all: &Path) -> Result<(), GitError> {
+/// Delete all with such a name.
+async fn clear(all: &Path, prefix: &str) -> Result<(), GitError> {
     let mut entries = tokio::fs::read_dir(all).await?;
     while let Some(entry) = entries.next_entry().await? {
-        let going = entry.file_name().to_string_lossy().starts_with(GOING);
-        if going && entry.file_type().await?.is_dir() {
+        if !entry.file_name().to_string_lossy().starts_with(prefix) {
+            continue;
+        }
+        if entry.file_type().await?.is_dir() {
             tokio::fs::remove_dir_all(entry.path()).await?;
+        } else {
+            tokio::fs::remove_file(entry.path()).await?;
         }
     }
     Ok(())
+}
+
+/// Delete what was being fetched when a server ended. Nobody works in that,
+/// and nobody may want it any more.
+pub async fn clear_unfinished(root: &Path) -> Result<(), GitError> {
+    let all = tokio::fs::canonicalize(root).await?.join(REPOSITORIES);
+    if !kind_of(&all).await?.is_some_and(|found| found.is_dir()) {
+        return Ok(());
+    }
+    let turn = turn_of(&all);
+    let _turn = turn.lock().await;
+    clear(&all, NEW).await
 }
 
 /// Whether a repository that was fetched holds nothing that its remote does
@@ -470,6 +489,15 @@ mod tests {
             assert!(is_only_fetched(&place).await.unwrap(), "{asked:?}");
             std::fs::remove_dir_all(&place).unwrap();
         }
+        // What a server that ended left goes, and nothing else.
+        let near = home.0.join("near");
+        clear_unfinished(&near).await.unwrap();
+        for name in [".paperclip-new-one/repository", "two"] {
+            std::fs::create_dir_all(near.join(REPOSITORIES).join(name)).unwrap();
+        }
+        clear_unfinished(&near).await.unwrap();
+        assert!(!near.join(REPOSITORIES).join(".paperclip-new-one").exists());
+        std::fs::remove_dir(near.join(REPOSITORIES).join("two")).unwrap();
         // Nothing else is left behind.
         let left = std::fs::read_dir(place.parent().unwrap()).unwrap();
         let left: Vec<_> = left.map(|one| one.unwrap().file_name()).collect();
@@ -510,7 +538,7 @@ mod tests {
         assert!(have(&plan, "file").await.is_err());
         std::fs::remove_file(&all).unwrap();
         std::fs::create_dir(&all).unwrap();
-        for name in ["one", ".new-one"] {
+        for name in ["one", ".paperclip-new-one"] {
             std::os::unix::fs::symlink(&away, all.join(name)).unwrap();
             let said = have(&plan, "file").await.unwrap_err();
             assert!(matches!(said, RepositoryError::InTheWay(_)), "{said}");
@@ -604,7 +632,7 @@ mod tests {
             (".paperclip-repositories/one/deeper", false),
             (".paperclip-repositories/", false),
             (".paperclip-repositories", false),
-            (".paperclip-repositories/.gone-one", false),
+            (".paperclip-repositories/.paperclip-gone-one", false),
             ("other/one", false),
         ] {
             assert_eq!(is_place(name), expected, "{name}");

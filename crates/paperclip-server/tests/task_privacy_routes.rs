@@ -9264,6 +9264,16 @@ async fn a_task_gets_further_repositories() {
     let (status, _) = w.send("POST", &path, PLAIN, Some(sent)).await;
     assert_eq!(status, conflict);
 
+    // Such a request can be taken back, and what is there stays.
+    let (status, told) = w.send("DELETE", &format!("{path}/{id}"), PLAIN, None).await;
+    assert_eq!(status, ok, "{told}");
+    assert!(place.join("mine").exists());
+    assert_eq!(work().await.unwrap(), own);
+    let sent = body(of(site), None, "first");
+    let (status, told) = w.send("POST", &path, PLAIN, Some(sent)).await;
+    assert_eq!(status, ok, "{told}");
+    let id = told["operationId"].as_str().unwrap().to_owned();
+
     // One that was fetched for this request, and was not noted.
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let note = json!({ "version": 1, "repositoryId": id, "pinnedCommit": commit,

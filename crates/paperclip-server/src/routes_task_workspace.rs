@@ -292,11 +292,17 @@ async fn ask_for_repository(
     }
     let identity = url.to_lowercase();
     let relative_path = path_of(&identity);
+    // In this order: a run can fetch it meanwhile.
+    let there = store.repositories_in(company_id, place).await?;
+    let before = there
+        .into_iter()
+        .find(|one| one.repository_identity == identity);
+    let absent = is_absent(folder.as_deref(), &relative_path).await;
     let asked = AskedRepository {
         company_id,
         issue_id: issue.id,
         place,
-        absent: is_absent(folder.as_deref(), &relative_path).await,
+        absent_since: before.filter(|_| absent).map(|one| one.updated_at),
         relative_path,
         identity,
         url,
@@ -345,7 +351,7 @@ async fn withdraw_repository(
     let absent = is_absent(folder.as_deref(), &found.relative_path).await;
     let gone = state
         .store
-        .withdraw_repository(company_id, place, id, absent);
+        .withdraw_repository(company_id, place, found, absent);
     let gone = gone.await?.ok_or_else(missing)?;
     let details = json!({ "repositoryId": id, "issueId": issue.id, "projectId": issue.project_id });
     let action = "workspace.repository.withdrawn";

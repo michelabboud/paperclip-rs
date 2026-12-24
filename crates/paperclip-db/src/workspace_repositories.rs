@@ -82,8 +82,9 @@ pub struct AskedRepository {
     pub relative_path: String,
     pub reference: String,
     pub key: String,
-    /// Nothing is in its place on the disk.
-    pub absent: bool,
+    /// When nothing is in its place on the disk: the `updated_at` of the one
+    /// that was asked for before, as it was read before that was looked at.
+    pub absent_since: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,7 +300,8 @@ impl Store {
         let corrected = found.requested_ref != asked.reference;
         if corrected {
             // Nothing is on another ref when nothing is there.
-            if !asked.absent || found.state == "pending" || is_fetched_now(&mut tx, found).await? {
+            let absent = asked.absent_since.as_ref() == Some(&found.updated_at);
+            if !absent || found.state == "pending" || is_fetched_now(&mut tx, found).await? {
                 return Err(other_ref());
             }
             now.requested_ref.clone_from(&asked.reference);
@@ -342,27 +344,34 @@ impl Store {
         })
     }
 
-    /// Take back the request for one that is not there; `absent` says so.
-    /// `None` when there is no such request in this place.
+    /// Take back a request, as it was read before the disk was looked at.
+    /// `absent` is that nothing is in its place there. What was never fetched
+    /// can be somebody else's, which stays. `None` when there is no such
+    /// request in this place.
     pub async fn withdraw_repository(
         &self,
         company_id: Uuid,
         place: RepositoryPlace,
-        id: Uuid,
+        seen: &WorkspaceRepository,
         absent: bool,
     ) -> StoreResult<Option<WorkspaceRepository>> {
         let mut tx = self.begin_write().await?;
         let there = all_in(&mut tx, company_id, place).await?;
-        let Some(found) = there.into_iter().find(|one| one.id == id) else {
+        let Some(found) = there.into_iter().find(|one| one.id == seen.id) else {
             return Ok(None);
         };
-        if !absent || is_fetched_now(&mut tx, &found).await? {
+        if found.updated_at != seen.updated_at || is_fetched_now(&mut tx, &found).await? {
             return Err(StoreError::Conflict(
-                "Something is in the place of this repository, or it is being fetched".to_owned(),
+                "A run fetches this repository. Look at it again after that.".to_owned(),
+            ));
+        }
+        if !absent && found.pinned_commit.is_some() {
+            return Err(StoreError::Conflict(
+                "This repository was fetched and is there".to_owned(),
             ));
         }
         sqlx::query("DELETE FROM execution_workspace_repositories WHERE id = ?")
-            .bind(id.to_string())
+            .bind(found.id.to_string())
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -475,7 +484,7 @@ impl Store {
                 relative_path: one.relative_path,
                 reference: one.requested_ref,
                 key: format!("inherited:{}", one.id),
-                absent: true,
+                absent_since: None,
             };
             taken.push(add(&mut tx, &asked, &stamp).await?);
         }

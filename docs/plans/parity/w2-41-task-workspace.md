@@ -113,7 +113,9 @@ repositories, which are put below that folder before a run begins.
   and is stuck when the remote does not have it any more.
 - T-23 A request can be taken back with `DELETE`, or get another ref, while
   nothing is in its place and no run fetches it, also when it was fetched
-  before: the branch can be gone since, or the repository. In TS a task whose repository cannot be fetched is refused every run until
+  before: the branch can be gone since, or the repository. One that never
+  came is also taken back when something else is there, which stays. In TS a
+  task whose repository cannot be fetched is refused every run until
   it gets another workspace.
 - T-24 Closing a worktree takes along what was fetched when git finds nothing
   there that the remote did not have. Else it is refused, as for any other

@@ -5,7 +5,8 @@
 use std::path::Path;
 
 use paperclip_adapters::git_repositories::{
-    REPOSITORIES, Repository, RepositoryError, RepositoryPlan, have_repository, is_repository_there,
+    REPOSITORIES, Repository, RepositoryError, RepositoryPlan, clear_unfinished, have_repository,
+    is_repository_there,
 };
 use paperclip_db::task_workspace::TaskWorkspace;
 use paperclip_db::workspace_choice::Selection;
@@ -133,6 +134,16 @@ pub(crate) async fn is_absent(root: Option<&Path>, relative: &str) -> bool {
     }
 }
 
+/// An error without the folders of the host, which are for whoever runs it.
+fn shown_error(err: &dyn std::error::Error, root: &Path) -> String {
+    let mut said = err.to_string();
+    let real = std::fs::canonicalize(root);
+    for folder in [real.as_deref().ok(), Some(root)].into_iter().flatten() {
+        said = said.replace(&*folder.to_string_lossy(), "<task folder>");
+    }
+    said
+}
+
 /// A run that is about to begin, and what it may take.
 pub(super) struct Fetching<'a> {
     pub store: &'a Store,
@@ -167,6 +178,9 @@ impl Fetching<'_> {
                 return Ok(asked.then(|| said.to_owned()).into_iter().collect());
             }
         };
+        clear_unfinished(&folder.cwd)
+            .await
+            .map_err(|err| RunFolderError::Refused(shown_error(&err, &folder.cwd)))?;
         let mut wanted = store.repositories_in(run.company_id, place).await?;
         if wanted.is_empty() && place == own {
             wanted = self.inherit().await?;
@@ -250,13 +264,7 @@ impl Fetching<'_> {
                     _ => PREPARATION_FAILED,
                 };
                 store.leave_repository(wanted.id, Some(failure)).await?;
-                // The folders of the host are for whoever runs it.
-                let mut said = err.to_string();
-                let real = tokio::fs::canonicalize(root).await;
-                for folder in [Some(root), real.as_deref().ok()].into_iter().flatten() {
-                    said = said.replace(&*folder.to_string_lossy(), "<task folder>");
-                }
-                said
+                shown_error(&err, root)
             }
             Err(_) => {
                 let failure = Some(PREPARATION_FAILED);

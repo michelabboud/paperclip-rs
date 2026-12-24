@@ -1544,7 +1544,9 @@ mod tests {
         wanted.known = true;
         have(&wanted, "file").await.unwrap();
         // The removal was stopped when a part of one was gone.
-        let left = one.folder.join(".paperclip-repositories/.gone-before");
+        let left = one
+            .folder
+            .join(".paperclip-repositories/.paperclip-gone-before");
         home.git(".", &["clone", "-q", "far", left.to_str().unwrap()]);
         std::fs::remove_file(left.join("file")).unwrap();
         let why = close(&plan(&home, &one)).await.unwrap_err();
