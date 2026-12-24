@@ -6847,14 +6847,19 @@ async fn a_worktree_is_closed_without_losing_work() {
     // Who may not read the task learns nothing of it here.
     let feed = format!("/api/companies/{}/activity", w.company);
     let (_, told) = w.send("GET", &feed, STRANGER, None).await;
-    assert!(told.to_string().contains("execution_workspace.updated"));
+    let one_id = one.rsplit('/').next().unwrap();
+    let is_told = |told: &Value| {
+        let mut all = told.as_array().unwrap().iter();
+        all.any(|entry| entry["entityId"] == one_id)
+    };
+    assert!(is_told(&told), "{told}");
     w.run(
         "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
         task,
     )
     .await;
     let (_, told) = w.send("GET", &feed, STRANGER, None).await;
-    assert!(!told.to_string().contains("execution_workspace.updated"));
+    assert!(!is_told(&told), "{told}");
     for (method, path, body) in [("GET", &readiness, None), ("PATCH", &one, archive())] {
         let (status, _) = w.send(method, path, STRANGER, body).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
