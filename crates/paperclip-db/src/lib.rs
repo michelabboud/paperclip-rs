@@ -1130,7 +1130,14 @@ impl Store {
     /// database alive for the pool's lifetime).
     pub async fn connect_memory() -> StoreResult<Self> {
         sqlx::any::install_default_drivers();
-        let pool = Self::pool_options(1).connect("sqlite::memory:").await?;
+        // Without its connection the database is gone. The pool closes one
+        // for its age, and when a caller goes away while it is tested.
+        let pool = Self::pool_options(1)
+            .test_before_acquire(false)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect("sqlite::memory:")
+            .await?;
         let store = Self::from_pool(pool, true);
         store.migrate().await?;
         Ok(store)

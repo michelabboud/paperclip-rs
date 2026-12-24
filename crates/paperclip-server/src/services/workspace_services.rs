@@ -44,8 +44,9 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 /// The end of a log that is told when a service does not start.
 const LOG_SHOWN: u64 = 16 * 1024;
-/// Exit by TERM, as when somebody ends it.
+/// Exit by TERM, as when somebody ends it; and how a shell tells of it.
 const SIGTERM: i32 = 15;
+const TERM_EXIT_CODE: i32 = 128 + SIGTERM;
 
 static PROBE: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
     let client = reqwest::Client::builder().no_proxy().timeout(PROBE_TIMEOUT);
@@ -356,7 +357,11 @@ async fn until_ended(
         };
         #[cfg(not(unix))]
         let signal = |_: &std::process::ExitStatus| None::<i32>;
-        let fine = status.is_ok_and(|status| status.success() || signal(&status) == Some(SIGTERM));
+        let fine = status.is_ok_and(|status| {
+            status.success()
+                || signal(&status) == Some(SIGTERM)
+                || status.code() == Some(TERM_EXIT_CODE)
+        });
         if !fine {
             end = ServiceEnd::Failed;
             // Helpers that are left do not make it a running service.

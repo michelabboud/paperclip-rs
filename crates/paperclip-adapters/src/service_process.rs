@@ -164,7 +164,7 @@ impl ServiceIdentity {
     /// The same, looking twice before it says that there is nothing.
     fn still_there(&self, known: &HashSet<(i32, u64)>) -> io::Result<Vec<Seen>> {
         let own = self.own_processes(known)?;
-        if !own.is_empty() {
+        if !own.is_empty() || boot()? != self.boot {
             return Ok(own);
         }
         std::thread::sleep(SECOND_LOOK);

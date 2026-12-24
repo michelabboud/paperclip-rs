@@ -411,5 +411,8 @@ is gone.
 - After a start of the host, Paperclip starts the services again that people
   left running. To keep one from it, stop it in the workspace.
 - A service has to stay in the foreground. One that turns itself into a
-  daemon is shown as failed.
+  daemon and clears its environment is shown as failed but runs on, and has to
+  be ended by hand.
+- After a restart of Paperclip it is not known how a service ended. One that
+  crashed is shown as running while something it left in the background runs.
 - Services run on Linux only.

@@ -58,13 +58,15 @@ fn live() -> MutexGuard<'static, BTreeSet<Uuid>> {
 #[derive(Debug)]
 pub struct WorkspaceJobClaim(Uuid);
 
-impl WorkspaceJobClaim {
-    fn new() -> Self {
+impl Default for WorkspaceJobClaim {
+    fn default() -> Self {
         let id = new_id();
         live().insert(id);
         Self(id)
     }
+}
 
+impl WorkspaceJobClaim {
     pub fn id(&self) -> Uuid {
         self.0
     }
@@ -149,7 +151,7 @@ impl Store {
         .bind(job.workspace_id.to_string())
         .execute(&mut *tx)
         .await?;
-        let claim = WorkspaceJobClaim::new();
+        let claim = WorkspaceJobClaim::default();
         let id = claim.id();
         let made = sqlx::query(
             "INSERT INTO workspace_operations (id, company_id, project_workspace_id, phase, \

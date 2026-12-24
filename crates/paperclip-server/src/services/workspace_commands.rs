@@ -263,9 +263,9 @@ pub(super) fn own_secrets(command: &WorkspaceCommand) -> Vec<String> {
 }
 
 /// Say from time to time that a job still goes on.
-async fn beats(store: &Store, claim: &WorkspaceJobClaim) -> Infallible {
+async fn beats(store: &Store, claim: &WorkspaceJobClaim, every: Duration) -> Infallible {
     loop {
-        tokio::time::sleep(OPERATION_BEAT).await;
+        tokio::time::sleep(every).await;
         if let Err(err) = store.beat_workspace_job(claim.id()).await {
             tracing::warn!(?err, id = %claim.id(), "could not say that a job still runs");
         }
@@ -279,9 +279,18 @@ pub(crate) async fn beating<T>(
     claim: &WorkspaceJobClaim,
     work: impl Future<Output = T>,
 ) -> T {
+    beating_every(OPERATION_BEAT, store, claim, work).await
+}
+
+async fn beating_every<T>(
+    every: Duration,
+    store: &Store,
+    claim: &WorkspaceJobClaim,
+    work: impl Future<Output = T>,
+) -> T {
     tokio::select! {
         done = work => done,
-        never = beats(store, claim) => match never {},
+        never = beats(store, claim, every) => match never {},
     }
 }
 
@@ -392,6 +401,28 @@ mod tests {
         });
         assert_eq!(ids(&runtime), ["service:a", "job:b"]);
         assert!(ids(&Value::Null).is_empty());
+    }
+
+    /// The work holds the only connection when it is time to say that it
+    /// goes on. It is not kept from going on by that.
+    #[tokio::test]
+    async fn work_goes_on_while_a_beat_waits_for_the_database() {
+        let store = Store::connect_memory().await.unwrap();
+        let claim = WorkspaceJobClaim::default();
+        let work = async {
+            let held = store.pool().acquire().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let every = Duration::from_millis(10);
+        let work = beating_every(every, &store, &claim, work);
+        // Well below the time after which the pool gives up.
+        tokio::time::timeout(Duration::from_secs(10), work)
+            .await
+            .unwrap();
+        // The database is still there.
+        assert!(store.live_workspace_services().await.unwrap().is_empty());
     }
 
     #[test]
