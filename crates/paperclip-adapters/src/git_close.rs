@@ -670,6 +670,7 @@ async fn save_now(plan: &ClosePlan) -> Result<Saved, GitError> {
     };
     Ok(Saved {
         rescued,
+        before: None,
         commit: Some(all),
         warnings,
         snapshot: Some(now),
