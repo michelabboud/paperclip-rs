@@ -105,6 +105,8 @@ const NOT_AGREED: &str = "notAgreed";
 const REOPENING: &str = "reopening";
 /// What people said for this one alone.
 pub(super) const OWN: &str = "ownConfig";
+/// Its branch is being put right, for as long as a command runs in it.
+const CORRECTING: &str = "correctingBranch";
 /// The branches that closing it made before it was opened again.
 const RESCUED: &str = "rescued";
 /// Its folder is not there, or not whole yet.
@@ -336,6 +338,102 @@ impl Store {
         Ok(tx.commit().await?)
     }
 
+    /// Keep runs and services out while its branch is put right. The command
+    /// that does it has the workspace already. `from` is the branch that was
+    /// recorded when somebody looked.
+    pub async fn begin_branch_correction(&self, id: Uuid, from: &str) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        let refuse = |why: &str| Err(StoreError::Conflict(why.to_owned()));
+        let row = sqlx::query(
+            "SELECT w.branch_name, w.metadata_json, \
+               EXISTS (SELECT 1 FROM workspace_runtime_services s \
+                 WHERE s.execution_workspace_id = w.id \
+                   AND s.status IN ('provisioning', 'starting', 'running')) AS serves, \
+               EXISTS (SELECT 1 FROM heartbeat_runs r JOIN issues i ON i.id = r.issue_id \
+                 AND i.company_id = r.company_id \
+                 WHERE r.company_id = w.company_id AND r.status = 'running' \
+                   AND (i.id = w.source_issue_id OR i.execution_workspace_id = w.id)) AS runs \
+             FROM execution_workspaces w WHERE w.id = ? AND w.closed_at IS NULL \
+               AND w.status <> 'archived' AND w.provider_type = 'git_worktree'",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return refuse("Only a workspace that is a git worktree and in use has a branch");
+        };
+        if opt_text(&row, "branch_name")?.as_deref() != Some(from) {
+            return refuse("The workspace changed meanwhile. Try again.");
+        }
+        if row.try_get::<i64, _>("runs")? != 0 {
+            return refuse("A run is still working in this workspace.");
+        }
+        if row.try_get::<i64, _>("serves")? != 0 {
+            return refuse("Stop the services of this workspace first.");
+        }
+        let metadata = opt_json(&row, "metadata_json")?.filter(Value::is_object);
+        let mut metadata = metadata.unwrap_or(json!({}));
+        metadata[CORRECTING] = json!(true);
+        sqlx::query("UPDATE execution_workspaces SET metadata_json = ? WHERE id = ?")
+            .bind(metadata.to_string())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx.commit().await?)
+    }
+
+    /// It is done, or was given up. `branch` is the one that is recorded and
+    /// checked out now; `rescued` has what was not committed.
+    pub async fn end_branch_correction(
+        &self,
+        id: Uuid,
+        branch: Option<&str>,
+        rescued: Option<&str>,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT name, branch_name, metadata_json FROM execution_workspaces WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("execution workspace {id}")))?;
+        let before = opt_text(&row, "branch_name")?;
+        let mut name = text(&row, "name")?;
+        let metadata = opt_json(&row, "metadata_json")?.filter(Value::is_object);
+        let mut metadata = metadata.unwrap_or(json!({}));
+        if let Some(all) = metadata.as_object_mut() {
+            all.remove(CORRECTING);
+            if branch.is_some() {
+                all.remove(LAST_BRANCH);
+            }
+        }
+        if let Some(rescued) = rescued {
+            let mut all = strings(&metadata[RESCUED]);
+            all.push(rescued.to_owned());
+            metadata[RESCUED] = json!(all);
+        }
+        if let Some(branch) = branch.filter(|now| Some(*now) != before.as_deref()) {
+            // Closing does not delete what was not made with it.
+            metadata["createdByRuntime"] = json!(false);
+            if Some(&name) == before.as_ref() {
+                branch.clone_into(&mut name);
+            }
+        }
+        sqlx::query(
+            "UPDATE execution_workspaces SET name = ?, branch_name = ?, metadata_json = ?, \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(name)
+        .bind(branch.map(str::to_owned).or(before))
+        .bind(metadata.to_string())
+        .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        Ok(tx.commit().await?)
+    }
+
     /// The one the task has in this workspace of its project, also when it
     /// worked in another one since; else the last one that was closed.
     pub async fn worktree_of_task(
@@ -407,7 +505,22 @@ impl Store {
                         .to_owned(),
                 ));
             }
-            mine.get_or_insert((worktree(row)?, metadata));
+            let known = worktree(row)?;
+            let correcting = metadata.as_ref().map(|all| &all[CORRECTING]);
+            if correcting.is_some_and(|word| *word == true)
+                && super::workspace_operations::runs_on(
+                    &mut tx,
+                    super::workspace_operations::Of::Task,
+                    known.id,
+                )
+                .await?
+            {
+                return Err(StoreError::Conflict(
+                    "The branch of this worktree is being put right. Try again after that."
+                        .to_owned(),
+                ));
+            }
+            mine.get_or_insert((known, metadata));
         }
         let fresh = mine.is_none();
         if fresh && new.taken {

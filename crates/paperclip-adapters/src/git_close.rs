@@ -915,6 +915,80 @@ async fn take_away(
     Ok(())
 }
 
+/// The commit of a branch, and whether `head` has all of it.
+pub async fn branch_against(
+    repository: &Path,
+    branch: &str,
+    head: &str,
+) -> Result<(Option<String>, Option<bool>), GitError> {
+    let Some(hash) = hash_of(repository, &format!("refs/heads/{branch}")).await? else {
+        return Ok((None, None));
+    };
+    let holds = ["merge-base", "--is-ancestor", &hash, head];
+    let holds = maybe(repository, &holds).await?.is_some();
+    Ok((Some(hash), Some(holds)))
+}
+
+/// Put the worktree on another branch after [`save_work`], without what was
+/// not committed. Nothing changes when it is not as it was saved. Files git
+/// ignores stay; when one is in the way, the branch is not changed.
+pub async fn back_to_branch(plan: &ClosePlan, saved: &Saved, branch: &str) -> Result<(), GitError> {
+    let folder = &plan.folder;
+    let Some((repository, Some(known), false)) = found(plan).await? else {
+        return Err(GitError::RepositoryElsewhere);
+    };
+    let turn = turn_of(&repository);
+    let _turn = turn.lock().await;
+    let full = format!("refs/heads/{branch}");
+    let all = worktrees(&repository).await?;
+    if let Some(used) = all.iter().find(|one| one.on.as_ref() == Some(&full)) {
+        return Err(GitError::BranchInUse {
+            branch: branch.to_owned(),
+            folder: used.folder.clone(),
+        });
+    }
+    if hash_of(&repository, &full).await?.is_none() {
+        return Err(GitError::Failed(format!("there is no branch \"{branch}\"")));
+    }
+    check_own(&repository, folder).await?;
+    if let Some(first) = nested(folder, None).await?.first() {
+        return Err(GitError::Nested(first.clone()));
+    }
+    let (now, ..) = snapshot(&repository, &known, false, None).await?;
+    if saved.snapshot.as_ref() != Some(&now) {
+        return Err(GitError::StillUsed);
+    }
+    // What goes is what is saved: by the rules for ignored files as they are
+    // now, so before those of the commit are there again.
+    let new = ["ls-files", "--others", "--exclude-standard", "-z"];
+    let new = ask(folder, &new).await?;
+    let held = [
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        "--full-tree",
+        &now.work,
+    ];
+    let held = ask(&repository, &held).await?;
+    let held: HashSet<&str> = held.split('\0').collect();
+    let mut new = new.split('\0').filter(|name| !name.is_empty());
+    if new.any(|name| !held.contains(name)) {
+        return Err(GitError::StillUsed);
+    }
+    ask(folder, &["clean", "--quiet", "--force", "-d"]).await?;
+    ask(folder, &["reset", "--quiet", "--hard", "HEAD"]).await?;
+    let args = ["checkout", "--quiet", "--no-guess", "--no-overwrite-ignore"];
+    ask(folder, &[&args[..], &[branch, "--"]].concat()).await?;
+    let on = maybe(folder, &["symbolic-ref", "--quiet", "HEAD"]).await?;
+    if on != Some(full) {
+        return Err(GitError::Failed(format!(
+            "it is not on \"{branch}\" after that"
+        )));
+    }
+    Ok(())
+}
+
 /// Why the branch stays, if it does.
 async fn delete_merged(
     repository: &Path,
@@ -995,6 +1069,76 @@ mod tests {
         let project = home.0.join("near");
         let found = look_at(&project, &made.folder, Some(&made.base)).await;
         found.unwrap()
+    }
+
+    #[tokio::test]
+    async fn work_on_a_wrong_branch_is_saved_and_the_right_one_is_back() {
+        let home = Home::new();
+        let one = made(&home, "one").await;
+        let at = one.folder.to_string_lossy().into_owned();
+        let here = |name: &str| one.folder.join(name);
+        std::fs::write(here(".gitignore"), "secret\n").unwrap();
+        std::fs::write(here("kept"), "one").unwrap();
+        home.git(&at, &["add", "."]);
+        home.git(&at, &["commit", "-q", "-m", "rules"]);
+        let first = home.git(&at, &["rev-parse", "HEAD"]);
+        home.git(&at, &["checkout", "-q", "-b", "other"]);
+        home.commit(&at, "elsewhere");
+        let head = home.git(&at, &["rev-parse", "HEAD"]);
+        let repository = &one.repository;
+        let against = branch_against(repository, "one", &head).await.unwrap();
+        assert_eq!(against, (Some(first.clone()), Some(true)));
+        let against = branch_against(repository, "other", &first).await.unwrap();
+        assert_eq!(against.1, Some(false));
+        let against = branch_against(repository, "none", &head).await.unwrap();
+        assert_eq!(against, (None, None));
+
+        // Hidden by rules nobody committed: neither saved nor taken away.
+        std::fs::write(here(".gitignore"), "secret\nhidden\n").unwrap();
+        for name in ["secret", "hidden", "new"] {
+            std::fs::write(here(name), name).unwrap();
+        }
+        std::fs::write(here("kept"), "two").unwrap();
+        std::fs::write(here("staged"), "staged").unwrap();
+        home.git(&at, &["add", "staged"]);
+        let plan = plan(&home, &one);
+        let saved = save_work(&plan).await.unwrap();
+        // Not when more was done since.
+        std::fs::write(here("late"), "late").unwrap();
+        let refused = back_to_branch(&plan, &saved, "one").await;
+        assert!(matches!(refused, Err(GitError::StillUsed)), "{refused:?}");
+        assert!(here("new").exists());
+        std::fs::remove_file(here("late")).unwrap();
+        // Nor to one that is checked out elsewhere, or not there.
+        for branch in ["main", "none"] {
+            assert!(back_to_branch(&plan, &saved, branch).await.is_err());
+            assert!(here("new").exists());
+        }
+        back_to_branch(&plan, &saved, "one").await.unwrap();
+        assert_eq!(home.git(&at, &["symbolic-ref", "--short", "HEAD"]), "one");
+        assert_eq!(home.git(&at, &["rev-parse", "HEAD"]), first);
+        assert_eq!(std::fs::read_to_string(here("kept")).unwrap(), "one");
+        assert!(!here("new").exists() && !here("staged").exists());
+        assert!(here("secret").exists() && here("hidden").exists());
+        let rescue = saved.rescued.unwrap();
+        for (name, text) in [("kept", "two"), ("new", "new"), ("staged", "staged")] {
+            assert_eq!(home.git(&at, &["show", &format!("{rescue}:{name}")]), text);
+        }
+
+        // An ignored file is not written over.
+        home.git(&at, &["checkout", "-q", "-b", "tracks"]);
+        home.git(&at, &["add", "--force", "secret"]);
+        home.git(&at, &["commit", "-q", "-m", "tracked"]);
+        home.git(&at, &["checkout", "-q", "one"]);
+        std::fs::write(here("secret"), "mine").unwrap();
+        std::fs::write(here("more"), "more").unwrap();
+        let plan = ClosePlan {
+            rescue: "paperclip/rescue/one/later".to_owned(),
+            ..plan
+        };
+        let saved = save_work(&plan).await.unwrap();
+        assert!(back_to_branch(&plan, &saved, "tracks").await.is_err());
+        assert_eq!(std::fs::read_to_string(here("secret")).unwrap(), "mine");
     }
 
     #[tokio::test]

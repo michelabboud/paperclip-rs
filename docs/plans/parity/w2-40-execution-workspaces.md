@@ -284,6 +284,18 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   workspace are not changed by a caller (X1). Which services should run is
   said by starting and stopping them.
 
+- O6 `reconcile-branch` records the branch that is checked out (`forward`,
+  `override`), or saves what is not committed on a rescue branch and checks
+  out the recorded one (`quarantine_restore`). For people who may assign work.
+  Not while a run, a service or a command is there. TS wants the workspace to
+  be `idle`; here it is `active` for as long as it is in use.
+- O7 A run goes on on the branch it finds, so a wrong one stops no task here.
+  The status of the task stays, and there is no recovery action to resolve:
+  `recoveryAction` is null and `sourceIssueStatusChanged` false.
+- O8 A branch that was recorded in this way is not deleted when the workspace
+  is closed: it was not made with it. Files git ignores stay where they are;
+  when one is in the way of the recorded branch, that is refused.
+
 ## Decisions for the worktree of a run (E2d)
 
 - W1 A worktree is saved, and tied to its task, before it is made. So one a

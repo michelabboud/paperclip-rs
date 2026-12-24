@@ -290,10 +290,6 @@ pub async fn stop_in_lost_folder(
         company_id: issue.company_id,
         workspace_id,
     };
-    let known = store.services_of(site).await?;
-    if !known.iter().any(|service| service.live) {
-        return Ok(false);
-    }
     let new = NewTaskWorkspaceJob {
         company_id: issue.company_id,
         workspace_id,
@@ -306,13 +302,16 @@ pub async fn stop_in_lost_folder(
         closing: false,
         control: None,
     };
+    // Also what runs there and is no service is waited for.
     let claim = taken(store, &new, &CancellationToken::new()).await?;
+    let known = store.services_of(site).await?;
+    let any = known.iter().any(|service| service.live);
     let done = stop_all(store, site).await;
     let end = match &done {
         Ok(()) => WorkspaceJobEnd {
             succeeded: true,
             exit_code: Some(0),
-            system: "Stopped the services, as their folder was gone.\n".to_owned(),
+            system: "The folder was gone. No service runs there any more.\n".to_owned(),
             ..WorkspaceJobEnd::default()
         },
         Err(why) => WorkspaceJobEnd {
@@ -322,7 +321,7 @@ pub async fn stop_in_lost_folder(
         },
     };
     file_end(store, &claim, &end).await?;
-    done.map(|()| true).map_err(RunFolderError::Refused)
+    done.map(|()| any).map_err(RunFolderError::Refused)
 }
 
 /// Why a command that is set up does not run.

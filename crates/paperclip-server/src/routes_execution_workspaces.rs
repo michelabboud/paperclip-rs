@@ -145,7 +145,7 @@ pub(crate) fn shown(mut workspace: Value) -> Value {
         }
     }
     if let Some(metadata) = workspace["metadata"].as_object_mut() {
-        for key in ["config", "ownConfig", "reopening"] {
+        for key in ["config", "ownConfig", "reopening", "correctingBranch"] {
             metadata.remove(key);
         }
         metadata.remove("workspaceProviderPreparationPlacement");

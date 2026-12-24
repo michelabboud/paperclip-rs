@@ -42,6 +42,7 @@ pub mod routes_connection_intents;
 pub mod routes_core;
 pub mod routes_decisions;
 pub mod routes_environments;
+pub mod routes_execution_workspace_branch;
 pub mod routes_execution_workspace_close;
 pub mod routes_execution_workspaces;
 pub mod routes_external_objects;
@@ -400,6 +401,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_privacy::routes())
         .merge(routes_project_workspaces::routes())
         .merge(routes_execution_workspaces::routes())
+        .merge(routes_execution_workspace_branch::routes())
         .merge(routes_execution_workspace_close::routes())
         .merge(routes_workspace_operations::routes())
         .merge(routes_workspace_commands::routes())

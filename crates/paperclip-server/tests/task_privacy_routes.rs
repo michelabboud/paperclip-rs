@@ -7142,6 +7142,69 @@ async fn services_run_in_the_working_copy_of_a_task() {
     assert_eq!(act("start", STRANGER, json!({})).await.0, ok);
     assert_eq!(ran(), "once\n".repeat(times + 2));
 
+    // Which branch it is on is put right by people, and not while something
+    // runs there.
+    let correct = async |key: &str, body: Value| {
+        let path = format!("{base}/reconcile-branch");
+        w.send("POST", &path, key, Some(body)).await
+    };
+    let forward = || json!({ "mode": "forward" });
+    let restore = || json!({ "mode": "quarantine_restore", "reason": "Wrong branch" });
+    assert_eq!(correct(AGENT, forward()).await.0, forbidden);
+    assert_eq!(correct(VIEWER, forward()).await.0, forbidden);
+    assert_eq!(correct(STRANGER, forward()).await.0, conflict);
+    assert_eq!(act("stop", STRANGER, json!({})).await.0, ok);
+    let invalid = StatusCode::UNPROCESSABLE_ENTITY;
+    for body in [
+        json!({ "mode": "override" }),
+        json!({ "mode": "forward", "reason": " " }),
+        json!({ "mode": "other" }),
+        // It is on the right one.
+        restore(),
+    ] {
+        let (status, told) = correct(STRANGER, body.clone()).await;
+        assert_eq!(status, invalid, "{body} {told}");
+    }
+    let git = |args: &[&str]| -> String {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=T", "-c", "user.email=t@example.test"]);
+        let done = git.args(args).current_dir(&folder).output().unwrap();
+        let why = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{args:?} {why}");
+        String::from_utf8_lossy(&done.stdout).trim().to_owned()
+    };
+    git(&["checkout", "-q", "-b", "side"]);
+    std::fs::write(folder.join("mine"), "work").unwrap();
+    let (status, told) = correct(STRANGER, forward()).await;
+    assert_eq!(status, invalid, "{told}");
+    assert_eq!(told["details"]["inspection"]["cleanliness"], "dirty");
+    let (status, told) = correct(STRANGER, restore()).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(git(&["symbolic-ref", "--short", "HEAD"]), "one");
+    assert!(!folder.join("mine").exists());
+    let rescue = told["rescueRef"]["branchName"].as_str().unwrap();
+    assert_eq!(git(&["show", &format!("{rescue}:mine")]), "work");
+    assert_eq!(told["workspace"]["branchName"], "one");
+    // One with other commits only when somebody says why.
+    git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+    git(&["checkout", "-q", "side"]);
+    assert_eq!(correct(STRANGER, forward()).await.0, invalid);
+    let forced = json!({ "mode": "override", "reason": "We go on there" });
+    let (status, told) = correct(STRANGER, forced).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(told["inspection"]["ancestryVerdict"], "diverged");
+    assert_eq!(told["workspace"]["branchName"], "side");
+    assert_eq!(told["workspace"]["metadata"]["createdByRuntime"], false);
+    let said = "SELECT body FROM issue_comments WHERE issue_id = ? ORDER BY created_at, id";
+    let said: Vec<String> = sqlx::query_scalar(said)
+        .bind(task.to_string())
+        .fetch_all(w.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("paperclip/rescue/") && said[1].contains("We go on there"));
+    assert_eq!(act("start", STRANGER, json!({})).await.0, ok);
+
     // Closing it ends them first.
     w.run("UPDATE issues SET status = 'done' WHERE id = ?", task)
         .await;

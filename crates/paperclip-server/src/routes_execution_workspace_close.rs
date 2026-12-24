@@ -68,7 +68,11 @@ struct ChangeBody {
 
 /// People who may assign work, and the CEO when its work is trusted. Another
 /// agent could only close what no open task is in.
-async fn may_change(state: &AppState, actor: &Actor, company_id: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn may_change(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+) -> Result<(), ApiError> {
     if let Actor::Agent { agent_id, .. } = *actor {
         require_trust(state, actor, company_id).await?;
         if state.store.get_agent(agent_id).await?.role == AgentRole::Ceo {
@@ -301,7 +305,7 @@ async fn readiness(
 }
 
 /// A branch for what nobody committed, as the original names it.
-fn rescue_branch(task: Option<&str>, id: Uuid) -> String {
+pub(crate) fn rescue_branch(task: Option<&str>, id: Uuid) -> String {
     let at = time::macros::format_description!(
         "[year][month][day]-[hour][minute][second]-[subsecond digits:3]"
     );
