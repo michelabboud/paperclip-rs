@@ -296,6 +296,21 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   is closed: it was not made with it. Files git ignores stay where they are;
   when one is in the way of the recorded branch, that is refused.
 
+## Decisions for closing by itself (E6a)
+
+- A1 A worktree closes by itself a day after its task and all tasks below it
+  are over (`PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS`), when nobody works
+  there, nothing is uncommitted, and its base has all of its commits. The
+  commands that tear it down do not run then, as in TS. Its services stop.
+- A2 Files git ignores go with it, as in TS: with them most folders of
+  packages and builds would keep a worktree for ever.
+- A3 What the host knows of the base counts; nothing is fetched. A pull
+  request that was squashed does not count as merged yet: that needs the
+  connected GitHub account. TS asks GitHub.
+- A4 One that stays is looked at again after an hour, then after twice as
+  long each time, up to a day; after a restart of the server at once. A run
+  of its task opens a closed one again (O1).
+
 ## Decisions for the worktree of a run (E2d)
 
 - W1 A worktree is saved, and tied to its task, before it is made. So one a

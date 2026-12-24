@@ -4,6 +4,8 @@
 //! One that is being closed is saved as not cleaned up until its files are
 //! gone, so that a server that stops in the middle leaves the truth behind.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
@@ -94,6 +96,16 @@ impl ClosingTask {
 }
 
 impl WorkspaceToClose {
+    /// Without the commands that tear it down.
+    pub fn without_commands(self) -> Self {
+        Self {
+            own_cleanup: None,
+            cleanup: None,
+            teardown: None,
+            ..self
+        }
+    }
+
     pub fn is_shared(&self) -> bool {
         self.mode == "shared_workspace"
     }
@@ -238,6 +250,44 @@ async fn metadata_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<Value> {
 }
 
 impl Store {
+    /// The worktrees whose task, and all below it, are over for `cooldown`
+    /// at least, and where nobody works any more. All of them, or `only` one.
+    pub async fn worktrees_of_finished_tasks(
+        &self,
+        cooldown: Duration,
+        only: Option<Uuid>,
+    ) -> StoreResult<Vec<Uuid>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE candidates (id, company_id, source) AS ( \
+               SELECT w.id, w.company_id, w.source_issue_id FROM execution_workspaces w \
+               JOIN issues i ON i.id = w.source_issue_id AND i.company_id = w.company_id \
+               WHERE i.status IN ('done', 'cancelled') AND w.provider_type = 'git_worktree' \
+                 AND w.mode <> 'shared_workspace' AND w.opened_at IS NOT NULL \
+                 AND w.closed_at IS NULL AND w.status IN ('active', 'idle', 'in_review') \
+                 AND (? IS NULL OR w.id = ?)), \
+             tree (workspace, id) AS ( \
+               SELECT id, source FROM candidates \
+               UNION SELECT c.id, i.id FROM candidates c \
+                 JOIN issues i ON i.execution_workspace_id = c.id AND i.company_id = c.company_id \
+               UNION SELECT t.workspace, i.id FROM tree t JOIN issues i ON i.parent_id = t.id) \
+             SELECT c.id FROM candidates c JOIN execution_workspaces w ON w.id = c.id \
+             WHERE NOT EXISTS (SELECT 1 FROM tree t JOIN issues i ON i.id = t.id \
+               WHERE t.workspace = c.id AND (i.status NOT IN ('done', 'cancelled') \
+                 OR COALESCE(CASE i.status WHEN 'done' THEN i.completed_at \
+                   ELSE i.cancelled_at END, i.updated_at) > ?)) \
+             AND NOT EXISTS (SELECT 1 FROM tree t JOIN heartbeat_runs r ON r.issue_id = t.id \
+               WHERE t.workspace = c.id AND r.company_id = c.company_id AND r.status NOT IN \
+                 ('succeeded', 'interrupted', 'failed', 'cancelled', 'timed_out')) \
+             ORDER BY w.updated_at, w.id",
+        )
+        .bind(only.map(|id| id.to_string()))
+        .bind(only.map(|id| id.to_string()))
+        .bind(fmt_time(now() - cooldown))
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(|id| super::parse_uuid("id", id)).collect()
+    }
+
     pub async fn workspace_to_close(&self, id: Uuid) -> StoreResult<WorkspaceToClose> {
         let mut conn = self.pool().acquire().await?;
         read_on(&mut conn, id).await

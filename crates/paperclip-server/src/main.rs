@@ -196,6 +196,9 @@ async fn main() -> Result<()> {
         let wanted = paperclip_server::services::workspace_services::start_wanted(state.clone());
         workspace_jobs.spawn(wanted);
     }
+    workspace_jobs.spawn(paperclip_server::services::workspace_sweep::run(
+        state.clone(),
+    ));
 
     // Skill-source worker ticker (Phase 42 E42-9): spawned
     // AFTER AppState::new so the worker shares the once-built

@@ -78,6 +78,10 @@ pub const SECRETS_MASTER_KEY_PLACEHOLDER: &str =
 
 pub type ConfigResult<T> = Result<T, ConfigError>;
 
+const ONE_DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// So that no date is out of range.
+const MOST_DAYS: f64 = 36_500.0;
+
 #[derive(Clone)]
 pub struct Config {
     pub port: u16,
@@ -120,6 +124,10 @@ pub struct Config {
     /// pinning the Cloud primary company. Blank values normalize
     /// to `None`; omitted from `Debug` like the secret fields.
     pub cloud_stack_id: Option<String>,
+    /// `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS`, default 1: how long
+    /// the worktree of a finished task stays before it is closed by
+    /// itself. What is no number of days counts as not set (TS).
+    pub workspace_reaper_cooldown: std::time::Duration,
     /// `PAPERCLIP_SERVER_METRICS` (W2-52), default off: enables
     /// the instance server-metrics snapshot route.
     pub server_metrics_enabled: bool,
@@ -472,6 +480,10 @@ impl Config {
             secrets_strict_mode,
             cloud_managed: get("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN").is_some()
                 || get("PAPERCLIP_MANAGED_CONFIG").is_some(),
+            workspace_reaper_cooldown: get("PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS")
+                .and_then(|days| days.trim().parse::<f64>().ok())
+                .filter(|days| (0.0..=MOST_DAYS).contains(days))
+                .map_or(ONE_DAY, |days| ONE_DAY.mul_f64(days)),
             cloud_stack_id: get("PAPERCLIP_CLOUD_STACK_ID")
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty()),

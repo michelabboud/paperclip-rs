@@ -7248,6 +7248,7 @@ async fn a_worktree_is_closed_without_losing_work() {
         MadeWorktree, NewWorktree, WorktreeCommands, WorktreeOwner,
     };
     use paperclip_db::workspace_operations::NewTaskWorkspaceJob;
+    use paperclip_server::services::workspace_sweep::{Stayed, sweep};
 
     let w = World::new().await;
     let site = w.store.create_project(w.company, None, "Site", None).await;
@@ -7432,6 +7433,55 @@ async fn a_worktree_is_closed_without_losing_work() {
     let again = Some(json!({ "status": "active" }));
     let (status, _) = w.send("PATCH", &one, STRANGER, again).await;
     assert_eq!(status, conflict);
+
+    // It goes by itself a day after its task and all below it are over, when
+    // nothing would be lost with it.
+    let state = AppState::new(w.store.clone(), Config::from_getter(|_| None).unwrap());
+    let mut stayed = Stayed::default();
+    let mut all = Vec::new();
+    for name in [
+        "merged", "ahead", "dirty", "recent", "above", "busy", "open",
+    ] {
+        let task = w.task(name, Some(site)).await;
+        let (path, folder) = open(task, name).await;
+        if !["open", "recent"].contains(&name) {
+            w.exec(
+                "UPDATE issues SET status = 'done', completed_at = ?1 WHERE id = ?2",
+                &[STAMP, &task.to_string()],
+            )
+            .await;
+        }
+        all.push((name, task, path, folder));
+    }
+    let of = |name: &str| all.iter().find(|one| one.0 == name).unwrap();
+    let just = "UPDATE issues SET status = 'done', completed_at = updated_at WHERE id = ?";
+    w.run(just, of("recent").1).await;
+    let under = "UPDATE issues SET parent_id = ?1 WHERE id = ?2";
+    let (above, below) = (of("above").1.to_string(), of("open").1.to_string());
+    w.exec(under, &[&above, &below]).await;
+    let run = w.run_on(of("busy").1).await;
+    w.run(
+        "UPDATE heartbeat_runs SET status = 'queued' WHERE id = ?",
+        run,
+    )
+    .await;
+    std::fs::write(of("dirty").3.join("new"), "work").unwrap();
+    let ahead = of("ahead").3.to_string_lossy().into_owned();
+    git(&["-C", &ahead, "commit", "-q", "--allow-empty", "-m", "mine"]);
+    assert_eq!(sweep(&state, &mut stayed).await, 1);
+    for (name, _, path, folder) in &all {
+        let gone = *name == "merged";
+        assert_eq!(folder.exists(), !gone, "{name}");
+        let (_, told) = w.send("GET", path, STRANGER, None).await;
+        let expected = if gone { "archived" } else { "active" };
+        assert_eq!(told["status"], expected, "{name} {told}");
+        assert_eq!(told["cleanupReason"] == "issue_terminal", gone, "{told}");
+    }
+    // Merged meanwhile, it goes when it is looked at again.
+    git(&["merge", "-q", "--ff-only", "ahead"]);
+    assert_eq!(sweep(&state, &mut stayed).await, 0);
+    assert_eq!(sweep(&state, &mut Stayed::default()).await, 1);
+    assert!(!of("ahead").3.exists());
 
     // What cannot be saved is not taken away.
     let next = w.task("Next", Some(site)).await;

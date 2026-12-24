@@ -473,7 +473,36 @@ async fn clean_up(
     }
 }
 
-async fn close(state: &AppState, id: Uuid) -> Result<Vec<String>, ApiError> {
+/// Whether nothing would be lost with it: all is committed, and the base has
+/// all of it. Files git ignores are not asked about.
+fn is_delivered(git: &WorktreeState) -> bool {
+    git.changed + git.unknown == 0
+        && git.ahead == Some(0)
+        && git.nested.is_empty()
+        && !git.locked
+        && !git.head.is_empty()
+}
+
+/// Close the worktree of a task that is over, when its work is in the base.
+/// The commands that tear it down do not run (TS `runCleanupCommands`).
+/// Whether it was closed.
+pub(crate) async fn close_finished(state: &AppState, id: Uuid) -> Result<bool, ApiError> {
+    let found = state.store.workspace_to_close(id).await?;
+    let git = state_of(&found).await.map_err(ApiError::conflict)?;
+    if !git.as_ref().is_some_and(is_delivered) {
+        return Ok(false);
+    }
+    // Looking takes a while.
+    let cooldown = state.config.workspace_reaper_cooldown;
+    let still = state.store.worktrees_of_finished_tasks(cooldown, Some(id));
+    if still.await?.is_empty() {
+        return Ok(false);
+    }
+    close(state, id, true).await?;
+    Ok(true)
+}
+
+async fn close(state: &AppState, id: Uuid, by_itself: bool) -> Result<Vec<String>, ApiError> {
     let turn = Closing::of(id);
     let turn = turn.ok_or_else(|| ApiError::conflict("This workspace is being closed already"))?;
     let found = state.store.workspace_to_close(id).await?;
@@ -484,7 +513,10 @@ async fn close(state: &AppState, id: Uuid) -> Result<Vec<String>, ApiError> {
         )));
     }
     let git = state_of(&found).await;
-    let said: Vec<String> = git.iter().flatten().filter_map(ignored).collect();
+    let mut said: Vec<String> = git.iter().flatten().filter_map(ignored).collect();
+    if by_itself {
+        said.insert(0, "issue_terminal".to_owned());
+    }
     let readiness = assess(id, &found, git);
     if let Some(why) = readiness["blockingReasons"][0].as_str() {
         return Err(ApiError::conflict(why));
@@ -495,7 +527,10 @@ async fn close(state: &AppState, id: Uuid) -> Result<Vec<String>, ApiError> {
         let (state, jobs) = (state.clone(), state.workspace_jobs.clone());
         jobs.spawn(async move {
             let _turn = turn;
-            let (found, generation) = state.store.begin_workspace_close(id).await?;
+            let (mut found, generation) = state.store.begin_workspace_close(id).await?;
+            if by_itself {
+                found = found.without_commands();
+            }
             Ok::<_, StoreError>(clean_up(&state, id, &found, generation, said).await)
         })
     };
@@ -631,7 +666,7 @@ async fn change(
     }
     let mut failed = None;
     if closes && !store.workspace_to_close(id).await?.is_closed() {
-        match close(&state, id).await {
+        match close(&state, id, false).await {
             Ok(said) if said.is_empty() => {}
             Ok(said) => details["cleanupWarnings"] = json!(said),
             Err(err) => failed = Some(err),
