@@ -118,6 +118,22 @@ impl World {
         }
     }
 
+    /// One that can keep secrets.
+    async fn with_secrets() -> Self {
+        let w = Self::new().await;
+        let home = std::env::temp_dir().join(format!("task-privacy-{}", Uuid::new_v4()));
+        let config = Config::from_getter(|key| match key {
+            "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+            "PAPERCLIP_SECRETS_MASTER_KEY" => Some("01234567890123456789012345678901".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        Self {
+            router: app(AppState::new(w.store.clone(), config)),
+            ..w
+        }
+    }
+
     async fn send(
         &self,
         method: &str,
@@ -4220,18 +4236,7 @@ async fn making_and_changing_agents_takes_the_right_to() {
 /// Secrets and vaults by their own address: the company is that of the row.
 #[tokio::test]
 async fn secrets_are_reached_without_naming_their_company() {
-    let w = World::new().await;
-    let home = std::env::temp_dir().join(format!("task-privacy-{}", Uuid::new_v4()));
-    let config = Config::from_getter(|key| match key {
-        "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
-        "PAPERCLIP_SECRETS_MASTER_KEY" => Some("01234567890123456789012345678901".to_owned()),
-        _ => None,
-    })
-    .unwrap();
-    let w = World {
-        router: app(AppState::new(w.store.clone(), config)),
-        ..w
-    };
+    let w = World::with_secrets().await;
     // Someone of another company.
     const FAR: &str = "privacy-far-key";
     let other = w.store.create_company("Other", "OTH").await.unwrap().id;
@@ -4389,4 +4394,162 @@ async fn secrets_are_reached_without_naming_their_company() {
     assert_eq!(said[7], json!({ "ok": true }));
     let (status, _) = w.send("DELETE", &secret, ADMIN, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A secret goes with the settings that use it, for those who may change
+/// all of them.
+#[tokio::test]
+async fn a_deleted_secret_leaves_the_settings_that_used_it() {
+    let w = World::with_secrets().await;
+    w.plain_member().await;
+    let all = format!("/api/companies/{}/secrets", w.company);
+    let make = async |name: &str| -> String {
+        let body = json!({ "name": name, "value": "words" });
+        let (status, made) = w.send("POST", &all, ADMIN, Some(body)).await;
+        assert!(status.is_success(), "{made}");
+        made["id"].as_str().unwrap().to_owned()
+    };
+    let bind = async |secret: &str, kind: &str, target: &str, path: &str| {
+        w.exec(
+            "INSERT INTO company_secret_bindings (id, company_id, secret_id, target_type, \
+             target_id, config_path, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            &[
+                &Uuid::now_v7().to_string(),
+                &w.company.to_string(),
+                secret,
+                kind,
+                target,
+                path,
+                STAMP,
+            ],
+        )
+        .await;
+    };
+    let delete = async |key: &str, secret: &str| {
+        let path = format!("/api/secrets/{secret}");
+        w.send("DELETE", &path, key, None).await
+    };
+    let (ok, forbidden) = (StatusCode::OK, StatusCode::FORBIDDEN);
+    let agent = w.agent.to_string();
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id.to_string();
+    let vault = w.private_project().await.to_string();
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let body = json!({ "title": "Daily", "assigneeAgentId": agent });
+    let (status, made) = w.send("POST", &routines, STRANGER, Some(body)).await;
+    assert!(status.is_success(), "{made}");
+    let routine = made["id"].as_str().unwrap().to_owned();
+
+    // Used by an agent, a project and a routine; one variable has another
+    // value by now.
+    let one = make("ONE").await;
+    let env = json!({
+        "KEY": { "type": "secret_ref", "secretId": one },
+        "OLD": { "type": "plain", "value": "x" },
+        "STAYS": { "type": "plain", "value": "y" },
+    });
+    let left = json!({ "OLD": env["OLD"], "STAYS": env["STAYS"] });
+    let config = json!({ "command": "true", "env": env });
+    w.exec(
+        "UPDATE agents SET adapter_config = ?1 WHERE id = ?2",
+        &[&config.to_string(), &agent],
+    )
+    .await;
+    for (sql, id) in [
+        ("UPDATE projects SET env = ?1 WHERE id = ?2", &site),
+        ("UPDATE routines SET env = ?1 WHERE id = ?2", &routine),
+    ] {
+        w.exec(sql, &[&env.to_string(), id]).await;
+    }
+    for (kind, id) in [("agent", &agent), ("project", &site), ("routine", &routine)] {
+        bind(&one, kind, id, "env.KEY").await;
+    }
+    bind(&one, "agent", &agent, "env.OLD").await;
+    let revisions = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM routine_revisions")
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    let before = revisions().await;
+    // It takes the right to change the agent.
+    let (status, body) = delete(PLAIN, &one).await;
+    assert_eq!(status, forbidden, "{body}");
+    let saved = async |sql: &'static str, id: &str| -> Value {
+        let text: String = sqlx::query_scalar(sql)
+            .bind(id.to_owned())
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let agents = "SELECT adapter_config FROM agents WHERE id = ?";
+    assert_eq!(saved(agents, &agent).await, config);
+    let (status, body) = delete(STRANGER, &one).await;
+    assert_eq!((status, body), (ok, json!({ "ok": true })));
+    assert_eq!(saved(agents, &agent).await["env"], left);
+    let projects = "SELECT env FROM projects WHERE id = ?";
+    assert_eq!(saved(projects, &site).await, left);
+    let of_routine = "SELECT env FROM routines WHERE id = ?";
+    assert_eq!(saved(of_routine, &routine).await, left);
+    assert_eq!(revisions().await, before + 1);
+
+    // Not where the caller may not look, nor what is there for everyone.
+    let two = make("TWO").await;
+    bind(&two, "project", &vault, "env.KEY").await;
+    let three = make("THREE").await;
+    bind(
+        &three,
+        "environment",
+        &Uuid::now_v7().to_string(),
+        "env.KEY",
+    )
+    .await;
+    for secret in [&two, &three] {
+        let (status, body) = delete(STRANGER, secret).await;
+        assert_eq!(status, forbidden, "{body}");
+        assert_eq!(delete(ADMIN, secret).await.0, ok);
+    }
+
+    // What signs a connection in stays, and stays in use.
+    let four = make("FOUR").await;
+    let refs = json!([{ "secretId": four, "configPath": "token" }]);
+    w.exec(
+        "INSERT INTO tool_applications (id, company_id, name, type, created_at, updated_at) \
+         VALUES ('a', ?1, 'App', 'mcp_http', ?2, ?2)",
+        &[&w.company.to_string(), STAMP],
+    )
+    .await;
+    w.exec(
+        "INSERT INTO tool_connections (id, company_id, application_id, name, uid, transport, \
+         credential_secret_refs, created_at, updated_at) \
+         VALUES ('c', ?1, 'a', 'Mail', 'mail', 'mcp_remote', ?2, ?3, ?3)",
+        &[&w.company.to_string(), &refs.to_string(), STAMP],
+    )
+    .await;
+    let (status, body) = delete(ADMIN, &four).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "secret_used_by_connection");
+    let path = format!("/api/secrets/{four}");
+    for (status, answer) in [
+        ("disabled", StatusCode::CONFLICT),
+        ("deleted", StatusCode::UNPROCESSABLE_ENTITY),
+        ("active", ok),
+    ] {
+        let body = json!({ "status": status });
+        let (told, body) = w.send("PATCH", &path, ADMIN, Some(body)).await;
+        assert_eq!(told, answer, "{status} {body}");
+    }
+
+    // One that is switched off gets no new value.
+    let five = make("FIVE").await;
+    let path = format!("/api/secrets/{five}");
+    let body = json!({ "status": "disabled" });
+    assert_eq!(w.send("PATCH", &path, ADMIN, Some(body)).await.0, ok);
+    let body = json!({ "value": "new" });
+    let (status, _) = w
+        .send("POST", &format!("{path}/rotate"), ADMIN, Some(body))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }

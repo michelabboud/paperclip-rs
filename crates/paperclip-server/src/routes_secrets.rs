@@ -35,6 +35,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use paperclip_db::secret_removal::{SecretRemovalError, SecretUse};
 use paperclip_db::{
     NewProviderConfig, NewSecret, NewSecretAccessEvent, NewSecretProposal, NewUserSecretDefinition,
     ProviderConfigRow, SecretProposalRow, SecretRow, StoreError, UserSecretDefinitionRow,
@@ -48,6 +49,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource, sha256_hex};
 use crate::error::ApiError;
+use crate::routes_access::assert_company_permission;
 use crate::services::secrets::{SecretProvider, global_provider, record_secret_access_event};
 
 const MAX_VALUE_BYTES: usize = 16 * 1024;
@@ -758,6 +760,27 @@ pub(crate) async fn patch_secret(
         .await?;
         body["providerConfigId"] = json!(config.id);
     }
+    if let Some(status) = opt_str(&body, "status")? {
+        // Deleting has a route of its own, which looks after what uses it.
+        if !["active", "disabled", "archived"].contains(&status) {
+            return Err(ApiError::validation(
+                "field status must be one of: active, disabled, archived",
+            ));
+        }
+        if status != "active"
+            && let Some(name) = state.store.secret_sign_in(cid, secret.id).await?
+        {
+            return Err(ApiError::detailed(
+                StatusCode::CONFLICT,
+                format!(
+                    "This secret is the saved sign-in for \"{name}\". Disconnect that account \
+                     instead of disabling its secret."
+                ),
+                "secret_used_by_connection",
+                json!({}),
+            ));
+        }
+    }
     let updated = state
         .store
         .update_secret_metadata(secret.id, &body)
@@ -811,6 +834,11 @@ pub(crate) async fn rotate_secret_value(
     let secret = fetch_secret_in_company(&state, cid, id).await?;
     if secret.scope != "company" {
         return Err(ApiError::not_found("secret not found"));
+    }
+    if secret.status != "active" {
+        return Err(ApiError::validation(
+            "Only an active secret can get a new value",
+        ));
     }
     // Named, even as null, it is where the secret belongs from now on.
     let vault = match opt_str(&body, "providerConfigId")? {
@@ -969,11 +997,33 @@ pub(crate) async fn delete_secret(
     require_company_board(&actor, cid)?;
     let secret = fetch_secret_in_company(&state, cid, id).await?;
     require_user_scope_visible(&secret, &actor)?;
-    state
-        .store
-        .delete_secret(secret.id)
-        .await
-        .map_err(ApiError::from)?;
+    let mut cleared = 0;
+    if secret.scope == "company" {
+        let uses = state.store.secret_uses(cid, secret.id).await?;
+        check_may_clear(&state, &actor, cid, &uses).await?;
+        let by = crate::services::authorization::issue_creator(&actor);
+        let removed = state
+            .store
+            .remove_company_secret(cid, secret.id, &uses, &by)
+            .await;
+        let (count, rejected) = removed.map_err(removal_error)?;
+        cleared = count;
+        for proposal in &rejected {
+            let details = json!({
+                "ciphertextScrubbed": true,
+                "issueId": proposal.origin_issue_id,
+                "reason": proposal.resolution_reason,
+            });
+            let (by, action) = (board_user_id(&actor), "secret.proposal.rejected");
+            log_proposal_activity(&state, proposal, "user", &by, action, details).await?;
+        }
+    } else {
+        state
+            .store
+            .delete_secret(secret.id)
+            .await
+            .map_err(ApiError::from)?;
+    }
     // Audit-then-return, mirroring reveal/resolve (see create_secret).
     audit(
         &state,
@@ -981,10 +1031,79 @@ pub(crate) async fn delete_secret(
         &actor,
         "secret.deleted",
         &secret,
-        json!({ "name": secret.name, "secretId": secret.id.to_string() }),
+        json!({
+            "name": secret.name,
+            "secretId": secret.id.to_string(),
+            "removedRuntimeBindings": cleared,
+        }),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Deleting a secret changes every setting that uses it, so it takes the
+/// right to change each of them (TS `authorizeRuntimeRemoval`).
+async fn check_may_clear(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    uses: &[SecretUse],
+) -> Result<(), ApiError> {
+    if uses.is_empty() || actor.require_instance_admin().is_ok() {
+        return Ok(());
+    }
+    let denied = || {
+        ApiError::forbidden(
+            "You need permission to edit the settings that use this secret. Ask an administrator \
+             to review its bindings and delete it.",
+        )
+    };
+    let readable =
+        crate::services::authorization::readable_projects(&state.store, actor, company_id).await?;
+    let mut seen = std::collections::BTreeSet::new();
+    for used in uses {
+        if !seen.insert((&used.kind, used.target)) {
+            continue;
+        }
+        let project = match used.kind.as_str() {
+            "agent" => {
+                let right = "agents:configure";
+                match assert_company_permission(state, actor, company_id, right).await {
+                    Err(ApiError::Forbidden(_)) => return Err(denied()),
+                    checked => checked?,
+                }
+                let agent = found(state.store.get_agent(used.target).await)?;
+                let external = agent.is_some_and(|agent| {
+                    agent.adapter_config["instructionsBundleMode"] == "external"
+                });
+                if external {
+                    return Err(denied());
+                }
+                None
+            }
+            "project" => Some(used.target),
+            "routine" => {
+                let routine = found(state.store.get_routine(used.target).await)?;
+                let project = routine.as_ref().and_then(|row| row["projectId"].as_str());
+                project.and_then(|id| Uuid::parse_str(id).ok())
+            }
+            // An environment is there for all companies.
+            _ => return Err(denied()),
+        };
+        if project.is_some_and(|project| !readable.contains(&project)) {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
+fn removal_error(err: SecretRemovalError) -> ApiError {
+    let code = match err {
+        SecretRemovalError::Store(err) => return err.into(),
+        SecretRemovalError::SignIn(_) => "secret_used_by_connection",
+        SecretRemovalError::Changed => "secret_changed",
+    };
+    ApiError::detailed(StatusCode::CONFLICT, err.to_string(), code, json!({}))
 }
 
 async fn resolve_secret(

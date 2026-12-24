@@ -25,6 +25,7 @@ pub mod routine_env;
 pub mod routine_gates;
 pub mod routine_revisions;
 pub mod routine_variables;
+pub mod secret_removal;
 pub mod tree_control;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -51627,13 +51628,22 @@ impl Store {
         company_id: Uuid,
         proposal_id: Uuid,
     ) -> StoreResult<Option<SecretProposalRow>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::secret_proposal_on(&mut conn, company_id, proposal_id).await
+    }
+
+    async fn secret_proposal_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        proposal_id: Uuid,
+    ) -> StoreResult<Option<SecretProposalRow>> {
         let row = sqlx::query(
             "SELECT id,company_id,kind,status,proposed_name,proposed_key,proposed_description,justification,value_ciphertext,value_fingerprint_sha256,value_length,secret_id,secret_proposal_id,target_type,target_id,config_path,projection_class,binding_target_policy_snapshot,proposer_ancestor_ids_snapshot,target_ancestor_ids_snapshot,proposed_by_agent_id,origin_issue_id,origin_run_id,interaction_id,resolved_by_user_id,resolved_at,resolution_reason,created_secret_id,applied_binding_config_path,ciphertext_scrubbed_at,expires_at,created_at,updated_at FROM company_secret_proposals \
              WHERE company_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
         .bind(proposal_id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await?;
         match row {
             Some(row) => Ok(Some(secret_proposal_row_from(&row)?)),

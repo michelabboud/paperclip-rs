@@ -9,6 +9,10 @@
   role. They become ordinary members, who may invite people, assign tasks
   and manage tools.
 - An agent's settings are shown with their secrets masked.
+- Secrets and provider vaults are also served under the addresses of the
+  original, which name no company.
+- Deleting a secret takes the right to change the settings that use it. It
+  is taken out of them, and one that signs a connection in is kept.
 - Routines: history and restoring, editing triggers and all fields, firing
   rules with time zones and activity checks, and environment variables.
 
