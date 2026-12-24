@@ -1445,9 +1445,10 @@ async fn a_routine_is_changed_by_those_who_may() {
             json!({ "concurrencyPolicy": "sometimes" }),
             invalid,
         ),
+        (STRANGER, json!({ "catchUpPolicy": "sometimes" }), invalid),
         (
             STRANGER,
-            json!({ "catchUpPolicy": "enqueue_missed_with_cap" }),
+            json!({ "schedule": { "cronExpression": "0 9 * * *", "timezone": "Mars/Olympus" } }),
             invalid,
         ),
         (
@@ -1484,6 +1485,7 @@ async fn a_routine_is_changed_by_those_who_may() {
         "description": "Look twice",
         "priority": "high",
         "concurrencyPolicy": "always_enqueue",
+        "catchUpPolicy": "enqueue_missed_with_cap",
         "baseRevisionId": now["latestRevisionId"],
     });
     let (status, body) = patch(PLAIN, fields).await;
@@ -1491,6 +1493,7 @@ async fn a_routine_is_changed_by_those_who_may() {
     assert_eq!(body["title"], "Monthly");
     assert_eq!(body["priority"], "high");
     assert_eq!(body["concurrencyPolicy"], "always_enqueue");
+    assert_eq!(body["catchUpPolicy"], "enqueue_missed_with_cap");
     assert_eq!(body["latestRevisionNumber"], 2);
     let (_, body) = patch(PLAIN, json!({ "title": "Monthly" })).await;
     assert_eq!(body["latestRevisionNumber"], 2);
@@ -1503,6 +1506,36 @@ async fn a_routine_is_changed_by_those_who_may() {
     let triggers = format!("{one}/triggers");
     let (status, body) = w.send("POST", &triggers, STRANGER, Some(extra)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    // On the clock of its zone, which nobody can make up.
+    let tokyo =
+        |zone: &str| json!({ "kind": "schedule", "cronExpression": "0 9 1 1 *", "timezone": zone });
+    let (status, body) = w
+        .send("POST", &triggers, STRANGER, Some(tokyo("Mars/Olympus")))
+        .await;
+    assert_eq!(status, invalid, "{body}");
+    let (status, body) = w
+        .send("POST", &triggers, STRANGER, Some(tokyo("Asia/Tokyo")))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(
+        body["nextRunAt"]
+            .as_str()
+            .unwrap()
+            .ends_with("-01-01T00:00:00Z"),
+        "{body}"
+    );
+    let own = format!("/api/routine-triggers/{}", body["id"].as_str().unwrap());
+    let zone = |zone: &str| json!({ "timezone": zone });
+    let (status, _) = w
+        .send("PATCH", &own, STRANGER, Some(zone("Mars/Olympus")))
+        .await;
+    assert_eq!(status, invalid);
+    let (status, body) = w.send("PATCH", &own, STRANGER, Some(zone("UTC"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let next = body["nextRunAt"].as_str().unwrap();
+    assert!(next.contains("-01-01T09:00:00"), "{body}");
+    let (status, _) = w.send("DELETE", &own, STRANGER, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     let later = json!({ "schedule": { "cronExpression": "0 17 * * *" } });
     let (status, body) = patch(STRANGER, later).await;
     assert_eq!(status, StatusCode::OK, "{body}");

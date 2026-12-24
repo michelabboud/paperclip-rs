@@ -15468,6 +15468,7 @@ impl Store {
             status: "active",
             folder_id: None,
             concurrency_policy: "coalesce_if_active",
+            catch_up_policy: "skip_missed",
             variables: &[],
         };
         let mut tx = self.begin_write().await?;
@@ -15557,6 +15558,7 @@ impl Store {
     pub async fn due_schedule_triggers(&self, now_text: &str) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
             "SELECT id,company_id,routine_id,kind,label,enabled,archived,cron_expression,timezone,next_run_at,last_fired_at,public_id,signing_mode,last_result,setup_pending,secret_id,replay_window_sec,last_rotated_at,last_webhook_delivery,created_by_agent_id,created_by_user_id,updated_by_agent_id,updated_by_user_id,created_at,updated_at FROM routine_triggers WHERE enabled = 1 AND archived = 0 AND kind = 'schedule' \
+             AND EXISTS (SELECT 1 FROM companies c WHERE c.id = routine_triggers.company_id AND c.status = 'active') \
              AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at, id",
         )
         .bind(now_text)

@@ -52,8 +52,11 @@ changes only status and folder.
      filled in. Concurrency: join, skip or enqueue while the last task is
      open. Security floor (outside text reaches the agent): deep review.
    - **S5b Time.** Schedules in their own time zone, also across a clock
-     change; runs missed while down, up to 25; none while the project is
-     paused. Needs time zone data: a dependency, vetted first (rule 1.5).
+     change; runs missed while down, up to 25; none while the company is
+     paused. Time zone data comes from `jiff`
+     (`docs/reports/2026-12-24-dependency-vetting-jiff.md`). Waiting for a
+     paused project comes with budget enforcement, which is what pauses one
+     (see `BACKLOG.md`).
    - **S5c Gates and testing.** Only when something happened outside the
      routine; a webhook's test mode; environment variables with their
      secret bindings (E8). Security floor: deep review.
@@ -129,6 +132,14 @@ changes only status and folder.
   starts in the open belongs to the routine's person.
 - E26 Work under a paused task is made, counts as open, and starts when the
   pause is lifted, as in TS. Nothing is made for an agent that has gone.
+- E27 A schedule is read on the clock of its zone, as in TS: a time that a
+  clock change skips does not fire that day, one that it repeats fires
+  twice. An unknown zone is refused; a trigger saved with one earlier is
+  turned off when it comes due, with a revision that says so. The first
+  firing of a trigger saved before this step still comes at the time in
+  UTC.
+- E28 A revision whose schedule cannot fire, such as one in an unknown zone,
+  is restored with that schedule off.
 
 ## Evidence
 

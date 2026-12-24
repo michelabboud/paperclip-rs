@@ -17,8 +17,8 @@ use super::{
     parse_uuid,
 };
 
-/// The next time a schedule fires after another.
-pub type NextRun = fn(&str, time::OffsetDateTime) -> Option<time::OffsetDateTime>;
+/// The next time a schedule fires after another, on the clock of a zone.
+pub type NextRun = fn(&str, &str, time::OffsetDateTime) -> Option<time::OffsetDateTime>;
 
 pub struct NewRoutine<'a> {
     pub company_id: Uuid,
@@ -32,6 +32,7 @@ pub struct NewRoutine<'a> {
     pub status: &'a str,
     pub folder_id: Option<Uuid>,
     pub concurrency_policy: &'a str,
+    pub catch_up_policy: &'a str,
     /// As checked by `routine_variables::parse_definitions`.
     pub variables: &'a [Value],
 }
@@ -50,6 +51,7 @@ pub struct RoutineChange {
     pub status: Option<String>,
     pub responsible_user_id: Option<String>,
     pub concurrency_policy: Option<String>,
+    pub catch_up_policy: Option<String>,
     pub variables: Option<Vec<Value>>,
     /// The one time it runs at, or none at all.
     pub schedule: Option<Option<RoutineSchedule>>,
@@ -144,8 +146,8 @@ pub(crate) async fn insert_routine_on(
         "INSERT INTO routines (id, company_id, title, description, project_id, goal_id, \
          parent_issue_id, assignee_agent_id, priority, status, folder_id, responsible_user_id, \
          created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
-         concurrency_policy, variables, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         concurrency_policy, catch_up_policy, variables, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(new.company_id.to_string())
@@ -164,6 +166,7 @@ pub(crate) async fn insert_routine_on(
     .bind(agent)
     .bind(person)
     .bind(new.concurrency_policy.to_owned())
+    .bind(new.catch_up_policy.to_owned())
     .bind(Value::from(variables).to_string())
     .bind(&stamp)
     .bind(&stamp)
@@ -238,9 +241,9 @@ async fn replace_schedule_on(
                     .to_owned(),
             )
         })?;
-        let next = next_run(&schedule.cron_expression, now()).ok_or_else(|| {
+        let next = next_run(&schedule.cron_expression, &zone, now()).ok_or_else(|| {
             RoutineChangeError::Invalid(
-                "invalid cron expression or no upcoming fire time".to_owned(),
+                "invalid cron expression or time zone, or no upcoming fire time".to_owned(),
             )
         })?;
         let trigger = match &first {
@@ -402,6 +405,9 @@ impl Store {
         if let Some(policy) = &change.concurrency_policy {
             routine["concurrencyPolicy"] = json!(policy);
         }
+        if let Some(policy) = &change.catch_up_policy {
+            routine["catchUpPolicy"] = json!(policy);
+        }
         let known = routine["variables"].as_array().cloned().unwrap_or_default();
         let variables = routine_variables::in_step(
             routine["title"].as_str().unwrap_or_default(),
@@ -414,7 +420,7 @@ impl Store {
         sqlx::query(
             "UPDATE routines SET title = ?, description = ?, project_id = ?, goal_id = ?, \
              parent_issue_id = ?, assignee_agent_id = ?, priority = ?, status = ?, \
-             responsible_user_id = ?, concurrency_policy = ?, variables = ?, \
+             responsible_user_id = ?, concurrency_policy = ?, catch_up_policy = ?, variables = ?, \
              updated_by_agent_id = ?, updated_by_user_id = ?, updated_at = ? WHERE id = ?",
         )
         .bind(text(&routine, "title"))
@@ -427,6 +433,7 @@ impl Store {
         .bind(text(&routine, "status"))
         .bind(text(&routine, "responsibleUserId"))
         .bind(text(&routine, "concurrencyPolicy"))
+        .bind(text(&routine, "catchUpPolicy"))
         .bind(routine["variables"].to_string())
         .bind(by.agent_id.map(|id| id.to_string()))
         .bind(by.user_id.clone().filter(|id| identity_stampable(id)))

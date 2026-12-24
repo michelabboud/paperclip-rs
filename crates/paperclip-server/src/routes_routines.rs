@@ -1,8 +1,7 @@
 //! Routine routes: CRUD-lite, manual fire, trigger creation, run list.
 //!
 //! Notes:
-//! - Schedule triggers store their `timezone` but next-fire math is
-//!   UTC (see `services::routines`).
+//! - Schedule triggers are read on the clock of their `timezone`.
 //! - The public webhook fire endpoint (Phase 8 contract section 9)
 //!   verifies a timestamped HMAC-SHA256 over the raw body against
 //!   the trigger's company secret, with a replay window; unknown
@@ -44,7 +43,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::services::routines::{WebhookDelivery, fire_by_itself, next_fire_after};
+use crate::services::routines::{WebhookDelivery, fire_by_itself, is_time_zone, next_fire_after};
 use paperclip_db::routine_changes::{
     NewRoutine, RoutineChange, RoutineChangeError, RoutineSchedule,
 };
@@ -100,6 +99,7 @@ const DEFAULT_ROUTINE_RUNS: i64 = 50;
 const MAX_NOTED_PAYLOAD: usize = 16_384;
 /// Longest key of a run started by hand, as in TS.
 const MAX_IDEMPOTENCY_KEY: usize = 255;
+const CATCH_UP_POLICIES: [&str; 2] = ["skip_missed", "enqueue_missed_with_cap"];
 const CONCURRENCY_POLICIES: [&str; 3] = ["coalesce_if_active", "always_enqueue", "skip_if_active"];
 
 /// Why a routine did not fire.
@@ -266,7 +266,7 @@ fn parse_optional_uuid(value: &Option<String>, field: &str) -> Result<Option<Uui
 #[serde(rename_all = "camelCase")]
 struct FiringRules {
     concurrency_policy: Option<String>,
-    catch_up_policy: Option<Value>,
+    catch_up_policy: Option<String>,
     activity_gate_policy: Option<Value>,
     activity_gate_scope: Option<Value>,
     variables: Option<Vec<Value>>,
@@ -276,7 +276,6 @@ struct FiringRules {
 impl FiringRules {
     fn check(&self, now: &Value) -> Result<(), ApiError> {
         for (field, wanted) in [
-            ("catchUpPolicy", &self.catch_up_policy),
             ("activityGatePolicy", &self.activity_gate_policy),
             ("activityGateScope", &self.activity_gate_scope),
             ("env", &self.env),
@@ -298,6 +297,18 @@ impl FiringRules {
             Some(_) => Err(ApiError::validation(format!(
                 "concurrencyPolicy must be one of {}",
                 CONCURRENCY_POLICIES.join(", ")
+            ))),
+        }
+    }
+
+    /// What happens to runs missed while nothing was running.
+    fn catch_up(&self) -> Result<Option<String>, ApiError> {
+        match self.catch_up_policy.as_deref() {
+            None => Ok(None),
+            Some(policy) if CATCH_UP_POLICIES.contains(&policy) => Ok(Some(policy.to_owned())),
+            Some(_) => Err(ApiError::validation(format!(
+                "catchUpPolicy must be one of {}",
+                CATCH_UP_POLICIES.join(", ")
             ))),
         }
     }
@@ -399,9 +410,9 @@ async fn create_routine(
         Some(priority) => routine_priority(priority)?,
     };
     let policy = body.rules.concurrency()?;
+    let catch_up = body.rules.catch_up()?;
     let variables = body.rules.defined()?.unwrap_or_default();
     body.rules.check(&json!({
-        "catchUpPolicy": "skip_missed",
         "activityGatePolicy": "always",
         "activityGateScope": "company",
     }))?;
@@ -436,6 +447,7 @@ async fn create_routine(
         status: &status,
         folder_id,
         concurrency_policy: policy.as_deref().unwrap_or("coalesce_if_active"),
+        catch_up_policy: catch_up.as_deref().unwrap_or("skip_missed"),
         variables: &variables,
     };
     routine_variables::in_step(&title, new.description, &variables)
@@ -535,16 +547,26 @@ fn patched_uuid(value: &Patched<String>, field: &str) -> Result<Patched<Uuid>, A
         .transpose()
 }
 
+/// A zone as the system knows it.
+fn checked_zone(zone: &str) -> Result<String, ApiError> {
+    let zone = zone.trim();
+    if zone.is_empty() {
+        return Err(ApiError::validation("timezone must not be empty"));
+    }
+    if !is_time_zone(zone) {
+        return Err(ApiError::validation(format!("Invalid timezone: {zone}")));
+    }
+    Ok(zone.to_owned())
+}
+
 fn routine_schedule(body: ScheduleBody) -> Result<RoutineSchedule, ApiError> {
     let cron_expression = body.cron_expression.trim().to_owned();
-    if next_fire_after(&cron_expression, paperclip_domain::now()).is_none() {
+    let timezone = body.timezone.as_deref().map(checked_zone).transpose()?;
+    let zone = timezone.as_deref().unwrap_or("UTC");
+    if next_fire_after(&cron_expression, zone, paperclip_domain::now()).is_none() {
         return Err(ApiError::validation(
             "invalid cron expression or no upcoming fire time",
         ));
-    }
-    let timezone = body.timezone.map(|zone| zone.trim().to_owned());
-    if timezone.as_deref() == Some("") {
-        return Err(ApiError::validation("timezone must not be empty"));
     }
     Ok(RoutineSchedule {
         cron_expression,
@@ -583,6 +605,7 @@ async fn patch_routine(
             .transpose()?,
         base_revision_id: parse_optional_uuid(&body.base_revision_id, "baseRevisionId")?,
         concurrency_policy: body.rules.concurrency()?,
+        catch_up_policy: body.rules.catch_up()?,
         variables: body.rules.defined()?,
     };
 
@@ -891,13 +914,9 @@ async fn create_trigger(
                 .as_deref()
                 .filter(|text| !text.trim().is_empty())
                 .ok_or_else(|| ApiError::validation("cronExpression is required"))?;
-            if let Some(tz) = &body.timezone
-                && tz.trim().is_empty()
-            {
-                return Err(ApiError::validation("timezone must not be empty"));
-            }
-            let next_run_at =
-                next_fire_after(expression, paperclip_domain::now()).ok_or_else(|| {
+            let zone = checked_zone(body.timezone.as_deref().unwrap_or("UTC"))?;
+            let next_run_at = next_fire_after(expression, &zone, paperclip_domain::now())
+                .ok_or_else(|| {
                     ApiError::validation("invalid cron expression or no upcoming fire time")
                 })?;
             if !disabled {
@@ -908,7 +927,7 @@ async fn create_trigger(
                 label,
                 disabled,
                 cron_expression: Some(expression),
-                timezone: Some(body.timezone.as_deref().map_or("UTC", str::trim)),
+                timezone: Some(&zone),
                 next_run_at: Some(next_run_at),
                 ..Default::default()
             };
@@ -1254,11 +1273,16 @@ fn trigger_change(
     }
     if trigger.kind == "schedule" {
         change.cron_expression = filled(body.cron_expression, "cronExpression")?;
-        change.timezone = filled(body.timezone, "timezone")?;
+        change.timezone = filled(body.timezone, "timezone")?
+            .map(|zone| checked_zone(&zone))
+            .transpose()?;
+        let zone = change.timezone.as_deref();
+        let zone = zone.or(trigger.shown["timezone"].as_str()).unwrap_or("UTC");
         // Always from now: a schedule that was off does not catch up.
         let cron = change.cron_expression.as_ref();
         let cron = cron.or(trigger.cron_expression.as_ref());
-        change.next_run_at = cron.and_then(|cron| next_fire_after(cron, paperclip_domain::now()));
+        change.next_run_at =
+            cron.and_then(|cron| next_fire_after(cron, zone, paperclip_domain::now()));
         let on = change.enabled.unwrap_or(trigger.enabled);
         if change.next_run_at.is_none() && (on || change.cron_expression.is_some()) {
             return Err(ApiError::validation(

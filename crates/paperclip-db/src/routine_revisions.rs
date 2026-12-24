@@ -100,7 +100,7 @@ pub struct RoutineRestore<'a> {
     /// One new secret for each webhook of the revision, by trigger ID.
     /// Only a webhook that was deleted since takes its one.
     pub secrets: &'a HashMap<Uuid, SealedSecret>,
-    pub next_run: fn(&str, time::OffsetDateTime) -> Option<time::OffsetDateTime>,
+    pub next_run: super::routine_changes::NextRun,
 }
 
 #[derive(Debug, Clone)]
@@ -354,10 +354,13 @@ async fn restore_trigger_on(
     }
     let enabled = trigger["enabled"].as_bool().unwrap_or(false);
     let cron = text("cronExpression").filter(|_| schedule);
+    let zone = text("timezone").unwrap_or_else(|| "UTC".to_owned());
     let next_run = cron
         .as_deref()
         .filter(|_| enabled)
-        .and_then(|cron| (restore.next_run)(cron, now()));
+        .and_then(|cron| (restore.next_run)(cron, &zone, now()));
+    // One saved in a zone nobody knows would only seem to be on.
+    let enabled = enabled && (!schedule || next_run.is_some());
     sqlx::query(
         "UPDATE routine_triggers SET label = ?, enabled = ?, archived = 0, cron_expression = ?, \
          timezone = ?, next_run_at = ?, signing_mode = ?, replay_window_sec = ?, \

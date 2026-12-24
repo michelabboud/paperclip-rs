@@ -2,8 +2,7 @@
 //! schedule triggers, and compute next-fire times.
 //!
 //! Phase 1 scope, deliberately:
-//! - Schedule evaluation is UTC-only. A trigger's stored `timezone` is
-//!   carried through but not applied yet (no tz database dependency).
+//! - A schedule is read on the clock of its trigger's `timezone`.
 //! - The public webhook fire endpoint lives in `routes_routines`
 //!   (Phase 8 contract section 9: timestamped HMAC + replay window);
 //!   firing itself is `Store::dispatch_routine`.
@@ -20,6 +19,11 @@ use paperclip_domain::now;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+/// Most missed times one tick makes up for, as in TS.
+const MAX_CATCH_UP_RUNS: usize = 25;
+/// The zone of a trigger saved without one.
+const DEFAULT_ZONE: &str = "UTC";
 
 /// A change can be saved a little after the time it carries.
 const SETTLE_OVERLAP: time::Duration = time::Duration::minutes(1);
@@ -211,69 +215,104 @@ fn day_matches(cron: &ParsedCron, candidate: OffsetDateTime) -> bool {
     }
 }
 
-/// Midnight UTC at the start of the month after `candidate`'s month.
-fn next_month_start(candidate: OffsetDateTime) -> Option<OffsetDateTime> {
-    use time::Month;
-    let (year, month) = match candidate.month() {
-        Month::January => (candidate.year(), Month::February),
-        Month::February => (candidate.year(), Month::March),
-        Month::March => (candidate.year(), Month::April),
-        Month::April => (candidate.year(), Month::May),
-        Month::May => (candidate.year(), Month::June),
-        Month::June => (candidate.year(), Month::July),
-        Month::July => (candidate.year(), Month::August),
-        Month::August => (candidate.year(), Month::September),
-        Month::September => (candidate.year(), Month::October),
-        Month::October => (candidate.year(), Month::November),
-        Month::November => (candidate.year(), Month::December),
-        Month::December => (candidate.year() + 1, Month::January),
-    };
-    Some(
-        time::Date::from_calendar_date(year, month, 1)
-            .ok()?
-            .with_hms(0, 0, 0)
-            .ok()?
-            .assume_utc(),
-    )
+/// The data of an IANA time zone: the system's own, else the copy built in.
+fn time_zone(name: &str) -> Option<jiff::tz::TimeZone> {
+    jiff::tz::TimeZone::get(name).ok()
+}
+
+pub fn is_time_zone(name: &str) -> bool {
+    time_zone(name).is_some()
+}
+
+/// The clock on the wall in this zone at this moment.
+fn local(zone: &jiff::tz::TimeZone, at: OffsetDateTime) -> Option<OffsetDateTime> {
+    let moment = jiff::Timestamp::from_second(at.unix_timestamp()).ok()?;
+    let offset = zone.to_offset(moment).seconds();
+    Some(at.to_offset(time::UtcOffset::from_whole_seconds(offset).ok()?))
 }
 
 /// First fire time strictly after `after` for a 5-field upstream cron
-/// expression (`minute hour dom month dow`, Sun=0, 7 also Sunday).
-/// Evaluation is in UTC. Returns `None` for malformed expressions,
-/// out-of-range values, and expressions with no fire time inside a
-/// four-year horizon (long enough to always cover a Feb 29).
-pub fn next_fire_after(cron5: &str, after: OffsetDateTime) -> Option<OffsetDateTime> {
+/// expression (`minute hour dom month dow`, Sun=0, 7 also Sunday), read on
+/// the clock of `timezone`. As in TS, a time that a clock change skips does
+/// not fire that day, and one that it repeats fires twice. Returns `None`
+/// for an unknown zone, malformed expressions, out-of-range values, and
+/// expressions with no fire time inside a four-year horizon (long enough
+/// to always cover a Feb 29).
+pub fn next_fire_after(
+    cron5: &str,
+    timezone: &str,
+    after: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    /// Clocks change by whole quarters, and by less than this at once.
+    const QUARTER: i64 = 15;
+    const LONGEST_CHANGE: i64 = 180;
     let cron = parse_cron(cron5)?;
+    let zone = time_zone(timezone)?;
     let start = after.to_offset(time::UtcOffset::UTC);
     // Strictly after `after`, on a minute boundary (seconds = 0).
     let mut candidate =
         start.replace_second(0).ok()?.replace_nanosecond(0).ok()? + time::Duration::minutes(1);
     let limit = start + time::Duration::days(366 * 4 + 1);
     while candidate <= limit {
-        if !cron
-            .month
-            .values
-            .contains(&(candidate.month() as u8 as u32))
+        let wall = local(&zone, candidate)?;
+        let (hour, minute) = (i64::from(wall.hour()), i64::from(wall.minute()));
+        let quarter = QUARTER - minute % QUARTER;
+        let step = if !cron.month.values.contains(&(wall.month() as u8 as u32))
+            || !day_matches(&cron, wall)
         {
-            candidate = next_month_start(candidate)?;
-            continue;
-        }
-        if !day_matches(&cron, candidate) {
-            let tomorrow = candidate.date() + time::Duration::days(1);
-            candidate = tomorrow.with_hms(0, 0, 0).ok()?.assume_utc();
-            continue;
-        }
-        if !cron.hour.values.contains(&u32::from(candidate.hour())) {
-            candidate = candidate.replace_minute(0).ok()? + time::Duration::hours(1);
-            continue;
-        }
-        if !cron.minute.values.contains(&u32::from(candidate.minute())) {
-            candidate += time::Duration::minutes(1);
-            continue;
-        }
-        return Some(candidate);
+            let left = 24 * 60 - hour * 60 - minute;
+            if left > LONGEST_CHANGE {
+                left - LONGEST_CHANGE
+            } else {
+                quarter
+            }
+        } else if !cron.hour.values.contains(&u32::from(wall.hour())) {
+            quarter
+        } else if !cron.minute.values.contains(&u32::from(wall.minute())) {
+            1
+        } else {
+            return Some(candidate);
+        };
+        candidate += time::Duration::minutes(step);
     }
     None
+}
+
+/// How often a due schedule fires, and when it is next due (TS
+/// `tickScheduledTriggers`). Missed times are only made up when the routine
+/// asks for it, up to a cap, and not for one that fires more than hourly.
+fn due_times(
+    cron: &str,
+    timezone: &str,
+    due: OffsetDateTime,
+    now: OffsetDateTime,
+    catch_up: bool,
+) -> Option<(usize, OffsetDateTime)> {
+    let next = next_fire_after(cron, timezone, now)?;
+    if !catch_up || more_than_hourly(cron, timezone, now) {
+        return Some((1, next));
+    }
+    let (mut times, mut at) = (0, due);
+    while at <= now && times < MAX_CATCH_UP_RUNS {
+        times += 1;
+        at = next_fire_after(cron, timezone, at)?;
+    }
+    Some((times, at))
+}
+
+/// More than 24 times in the day after its next one.
+fn more_than_hourly(cron: &str, timezone: &str, after: OffsetDateTime) -> bool {
+    let Some(first) = next_fire_after(cron, timezone, after) else {
+        return false;
+    };
+    let mut at = first;
+    for _ in 0..24 {
+        match next_fire_after(cron, timezone, at) {
+            Some(next) if next < first + time::Duration::days(1) => at = next,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Validate a 5-field cron expression for trigger creation: it must
@@ -283,7 +322,7 @@ pub fn validate_cron(expr: &str) -> Result<(), RoutineError> {
     crate::services::cron::translate(expr).map_err(|e| {
         RoutineError::InvalidRoutine(format!("invalid cron expression {expr:?}: {e}"))
     })?;
-    if next_fire_after(expr, now()).is_none() {
+    if next_fire_after(expr, DEFAULT_ZONE, now()).is_none() {
         return Err(RoutineError::InvalidRoutine(format!(
             "cron expression {expr:?} has no fire time within the search horizon"
         )));
@@ -333,35 +372,45 @@ pub async fn fire_by_itself(
     if fired.repeated {
         return Ok(fired);
     }
-    let actor = match source {
-        RoutineSource::Webhook => "routine-webhook",
-        _ => "routine-scheduler",
-    };
     let details = json!({
         "routineId": routine_id,
         "triggerId": trigger_id,
         "source": source.as_str(),
         "status": fired.status,
     });
-    let run = fired.run_id.to_string();
-    // It has fired: a feed that cannot be written changes nothing.
-    if let Err(err) = store
-        .log_activity(
-            company_id,
-            "system",
-            actor,
-            "routine.run_triggered",
-            "routine_run",
-            &run,
-            None,
-            None,
-            &details,
-        )
-        .await
-    {
-        tracing::warn!(%routine_id, %run, error = %err, "routine run could not be filed");
-    }
+    let action = "routine.run_triggered";
+    file_run(store, company_id, source, action, fired.run_id, &details).await;
     Ok(fired)
+}
+
+/// It has happened: a feed that cannot be written changes nothing.
+async fn file_run(
+    store: &Store,
+    company_id: Uuid,
+    source: RoutineSource,
+    action: &str,
+    run_id: Uuid,
+    details: &Value,
+) {
+    let actor = match source {
+        RoutineSource::Webhook => "routine-webhook",
+        _ => "routine-scheduler",
+    };
+    let run = run_id.to_string();
+    let filed = store.log_activity(
+        company_id,
+        "system",
+        actor,
+        action,
+        "routine_run",
+        &run,
+        None,
+        None,
+        details,
+    );
+    if let Err(err) = filed.await {
+        tracing::warn!(%run, error = %err, "routine run could not be filed");
+    }
 }
 
 /// Advance every due schedule trigger once and fire its routine.
@@ -421,10 +470,7 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
             .get("cronExpression")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let next = cron_expression
-            .as_deref()
-            .and_then(|expr| next_fire_after(expr, current));
-
+        let timezone = trigger["timezone"].as_str().unwrap_or(DEFAULT_ZONE);
         let (routine, load_error) = match store.get_routine(routine_id).await {
             Ok(routine) => (Some(routine), None),
             Err(e) => {
@@ -444,6 +490,19 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
             .as_ref()
             .is_some_and(|routine| routine.get("status").and_then(Value::as_str) == Some("active"));
         let inactive = routine.is_some() && !is_active;
+        let catch_up = is_active
+            && routine
+                .as_ref()
+                .is_some_and(|routine| routine["catchUpPolicy"] == "enqueue_missed_with_cap");
+        let due_at = OffsetDateTime::parse(
+            &expected_next_run_at,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap_or(current);
+        let plan = cron_expression
+            .as_deref()
+            .and_then(|expr| due_times(expr, timezone, due_at, current, catch_up));
+        let next = plan.map(|(_, next)| next);
         let invalid_cron = next.is_none() && routine.is_some() && is_active;
         let initial_result = if inactive {
             "skipped_inactive"
@@ -527,24 +586,29 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
             }
         };
         let which = (company_id, routine_id, trigger_id);
-        match fire_by_itself(store, which, RoutineSource::Schedule, None, None, None).await {
-            Ok(_) => fired += 1,
-            Err(e) => {
+        for _ in 0..plan.map_or(0, |(times, _)| times) {
+            let Err(e) =
+                fire_by_itself(store, which, RoutineSource::Schedule, None, None, None).await
+            else {
+                fired += 1;
+                continue;
+            };
+            tracing::error!(
+                routine_id = %routine_id,
+                trigger_id = %trigger_id,
+                error = %e,
+                "routine fire failed"
+            );
+            let result = format!("error: {}", e.told());
+            if let Err(e) = store.set_trigger_result(trigger_id, &result).await {
                 tracing::error!(
-                    routine_id = %routine_id,
                     trigger_id = %trigger_id,
                     error = %e,
-                    "routine fire failed"
+                    "failed to record routine trigger error"
                 );
-                let result = format!("error: {}", e.told());
-                if let Err(e) = store.set_trigger_result(trigger_id, &result).await {
-                    tracing::error!(
-                        trigger_id = %trigger_id,
-                        error = %e,
-                        "failed to record routine trigger error"
-                    );
-                }
             }
+            // The next one would fail alike.
+            break;
         }
     }
     Ok(fired)
@@ -592,7 +656,7 @@ mod tests {
     }
 
     fn next(cron: &str, after: &str) -> Option<OffsetDateTime> {
-        next_fire_after(cron, dt(after))
+        next_fire_after(cron, "UTC", dt(after))
     }
 
     #[test]
@@ -1020,6 +1084,7 @@ mod tests {
             status: "active",
             folder_id: None,
             concurrency_policy: policy,
+            catch_up_policy: "skip_missed",
             variables: variables.as_array().expect("variables"),
         };
         store
@@ -1303,5 +1368,144 @@ mod tests {
             .checkout_issue(made[0], agent, answer.id)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn a_schedule_is_read_on_the_clock_of_its_zone() {
+        for (cron, zone, after, at) in [
+            // Winter and summer in Berlin.
+            (
+                "0 9 * * *",
+                "Europe/Berlin",
+                "2026-01-15T00:00:00Z",
+                Some("2026-01-15T08:00:00Z"),
+            ),
+            (
+                "0 9 * * *",
+                "Europe/Berlin",
+                "2026-07-15T00:00:00Z",
+                Some("2026-07-15T07:00:00Z"),
+            ),
+            // Still Sunday there.
+            (
+                "0 21 * * 0",
+                "America/New_York",
+                "2026-01-19T00:00:00Z",
+                Some("2026-01-19T02:00:00Z"),
+            ),
+            // Skipped on the day the clock goes on.
+            (
+                "30 2 * * *",
+                "America/New_York",
+                "2026-03-07T08:00:00Z",
+                Some("2026-03-09T06:30:00Z"),
+            ),
+            // Twice on the day it goes back.
+            (
+                "30 1 * * *",
+                "America/New_York",
+                "2026-11-01T00:00:00Z",
+                Some("2026-11-01T05:30:00Z"),
+            ),
+            (
+                "30 1 * * *",
+                "America/New_York",
+                "2026-11-01T05:30:00Z",
+                Some("2026-11-01T06:30:00Z"),
+            ),
+            (
+                "30 1 * * *",
+                "America/New_York",
+                "2026-11-01T06:30:00Z",
+                Some("2026-11-02T06:30:00Z"),
+            ),
+            // Zones off by part of an hour, and one that changes by half.
+            (
+                "0 0 1 * *",
+                "Asia/Kathmandu",
+                "2026-02-10T00:00:00Z",
+                Some("2026-02-28T18:15:00Z"),
+            ),
+            (
+                "15 2 * * *",
+                "Australia/Lord_Howe",
+                "2026-10-03T12:00:00Z",
+                Some("2026-10-04T15:15:00Z"),
+            ),
+            ("0 9 * * *", "Mars/Olympus", "2026-01-15T00:00:00Z", None),
+            (
+                "0 9 * * *",
+                "../../etc/passwd",
+                "2026-01-15T00:00:00Z",
+                None,
+            ),
+            ("0 9 * * *", "", "2026-01-15T00:00:00Z", None),
+        ] {
+            assert_eq!(
+                next_fire_after(cron, zone, dt(after)),
+                at.map(dt),
+                "{cron} {zone} {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn missed_times_are_made_up_for_up_to_a_cap() {
+        let (due, now) = (dt("2026-01-10T09:00:00Z"), dt("2026-01-15T10:00:00Z"));
+        let daily = |catch_up| due_times("0 9 * * *", "UTC", due, now, catch_up);
+        assert_eq!(daily(false), Some((1, dt("2026-01-16T09:00:00Z"))));
+        assert_eq!(daily(true), Some((6, dt("2026-01-16T09:00:00Z"))));
+        // The rest comes with the next tick.
+        assert_eq!(
+            due_times("0 * * * *", "UTC", due, now, true),
+            Some((25, dt("2026-01-11T10:00:00Z")))
+        );
+        // Too often to make up for.
+        assert_eq!(
+            due_times("*/30 * * * *", "UTC", due, now, true),
+            Some((1, dt("2026-01-15T10:30:00Z")))
+        );
+        assert_eq!(due_times("0 9 31 2 *", "UTC", due, now, true), None);
+    }
+
+    #[tokio::test]
+    async fn a_schedule_makes_up_for_missed_runs() {
+        let (store, company, agent) = seeded().await;
+        let words = ("Look", "always_enqueue", json!([]));
+        let routine = agent_routine(&store, company, agent, words).await;
+        let id = routine_id(&routine);
+        let trigger = due_trigger(&store, company, &routine, Some("0 9 * * *"), None).await;
+        let set = async |sql: &'static str, value: String| {
+            sqlx::query(sql)
+                .bind(value)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        };
+        let next = async || -> String {
+            sqlx::query_scalar("SELECT next_run_at FROM routine_triggers WHERE id = ?")
+                .bind(trigger.to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap()
+        };
+        let due = "UPDATE routine_triggers SET next_run_at = ?";
+        // Three days down.
+        let missed = next_fire_after("0 9 * * *", "UTC", now() - time::Duration::days(3)).unwrap();
+        set(
+            "UPDATE routines SET catch_up_policy = ?",
+            "enqueue_missed_with_cap".to_owned(),
+        )
+        .await;
+        set(due, fmt_utc(missed)).await;
+        assert_eq!(tick_once(&store).await.unwrap(), 3);
+        assert_eq!(store.list_routine_runs(id).await.unwrap().len(), 3);
+        assert!(next().await > fmt_utc(now()));
+
+        // A paused company's schedule is left as it is.
+        set("UPDATE companies SET status = ?", "paused".to_owned()).await;
+        set(due, fmt_utc(missed)).await;
+        assert_eq!(tick_once(&store).await.unwrap(), 0);
+        assert_eq!(next().await, fmt_utc(missed));
     }
 }
