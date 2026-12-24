@@ -7826,7 +7826,12 @@ async fn a_task_is_worked_on_where_somebody_chose() {
     // It waits, takes over, and is tied to it.
     assert_eq!(told["bindingRevision"], 5, "{told}");
     assert_eq!(work().await.unwrap(), tree);
-    assert_eq!(look().await["bindingRevision"], 5);
+    // Who may not see it any more can still choose another one.
+    w.run(close, other).await;
+    let told = look().await;
+    assert_eq!(told["workspace"], Value::Null, "{told}");
+    assert_eq!(told["bindingRevision"], 5, "{told}");
+    w.run(open, other).await;
     // Not in the shared folder when that is turned off.
     let off = json!({ "enableIsolatedWorkspaces": false });
     let (status, _) = w.send("PATCH", settings, ADMIN, Some(off)).await;
@@ -7836,12 +7841,16 @@ async fn a_task_is_worked_on_where_somebody_chose() {
 
     // What somebody says in the settings of the task takes its place, and
     // the task is back in its project.
+    let (status, told) = choose(STRANGER, directory.clone()).await;
+    assert_eq!(status, ok, "{told}");
     let mode = json!({ "executionWorkspaceSettings": { "mode": "shared_workspace" } });
     let issue = format!("/api/issues/{task}");
     let (status, told) = w.send("PATCH", &issue, STRANGER, Some(mode)).await;
     assert_eq!(status, ok, "{told}");
     assert_eq!(told["workspaceSelection"], Value::Null, "{told}");
+    assert_eq!(told["workspacePendingSelection"], Value::Null, "{told}");
     assert_eq!(told["projectWorkspaceId"], Value::Null, "{told}");
+    assert_eq!(look().await["workspace"], Value::Null);
     assert_eq!(work().await.unwrap(), own);
 
     // Where commands of the project run, somebody chooses who may name them.
@@ -7887,15 +7896,26 @@ async fn a_task_is_worked_on_where_somebody_chose() {
     let folder = home.join("run-folders/tasks").join(task.to_string());
     assert_eq!(work().await.unwrap(), folder);
 
-    // One that is gone is not replaced by another one.
-    let none = json!({});
-    let set = w
-        .store
-        .set_project_execution_policy(w.company, other, &none);
-    set.await.unwrap();
-    let (status, told) = choose(STRANGER, there).await;
+    // Another mode of the same source is where its commands run.
+    let (status, told) = choose(STRANGER, there.clone()).await;
     assert_eq!(status, ok, "{told}");
     assert_eq!(work().await.unwrap(), elsewhere);
+    let on = json!({ "enableIsolatedWorkspaces": true });
+    let (status, _) = w.send("PATCH", settings, ADMIN, Some(on)).await;
+    assert_eq!(status, ok);
+    for (selection, expected) in [(apart, forbidden), (there, ok)] {
+        let (status, told) = choose(PLAIN, selection).await;
+        assert_eq!(status, expected, "{told}");
+    }
+    // Nor in a project whose work is looked at first.
+    for (policy, works) in [(low, false), (json!({}), true)] {
+        let set = w
+            .store
+            .set_project_execution_policy(w.company, other, &policy);
+        set.await.unwrap();
+        assert_eq!(work().await.is_ok_and(|at| at == elsewhere), works);
+    }
+    // One that is gone is not replaced by another one.
     w.run("DELETE FROM project_workspaces WHERE id = ?", source)
         .await;
     let said = work().await.unwrap_err();
@@ -7906,7 +7926,16 @@ async fn a_task_is_worked_on_where_somebody_chose() {
          source, created_at) SELECT 'grant', ?, 'user', id, 'explicit', created_at \
          FROM \"user\" WHERE name = ?";
     w.exec(grant, &[&task.to_string(), STRANGER]).await;
-    w.run(close, site).await;
+    let feed = format!("{issue}/activity");
+    for (seen, shut) in [(true, false), (false, true)] {
+        if shut {
+            w.run(close, site).await;
+        }
+        let (status, told) = w.send("GET", &feed, STRANGER, None).await;
+        assert_eq!(status, ok, "{told}");
+        let names = told.to_string().contains(&source.to_string());
+        assert_eq!(names, seen, "{told}");
+    }
     assert_eq!(look().await["selection"], Value::Null);
     let (_, told) = w.send("GET", &issue, STRANGER, None).await;
     assert_eq!(told["workspaceSelection"], Value::Null, "{told}");

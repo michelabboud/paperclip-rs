@@ -74,6 +74,12 @@ repositories, which are put below that folder before a run begins.
   own project only, and nobody's run works in one whose project asks for
   such work.
 
+- T-13 Who may not see the workspace a task is tied to is told of none
+  (TS answers 404), so that another one can still be chosen.
+- T-14 Who reads a task and not the other project sees the id of its
+  workspace, and the branch and the addresses of services in the comments of
+  the task. That comes with T-4.
+
 ## Evidence
 
 Tests for every route with each refusal, and an attack test per line of the

@@ -233,7 +233,13 @@ fn render(template: &str, value: impl Fn(&str) -> Option<String>) -> String {
     done + left
 }
 
-fn branch_for(wanted: &WantedWorktree, issue: &Issue, agent: &Agent, base: Option<&str>) -> String {
+fn branch_for(
+    wanted: &WantedWorktree,
+    issue: &Issue,
+    agent: &Agent,
+    project_id: Uuid,
+    base: Option<&str>,
+) -> String {
     let template = wanted.template.as_deref().unwrap_or(USUAL_BRANCH);
     let name = render(template, |name| match name {
         "issue.id" => Some(issue.id.to_string()),
@@ -241,7 +247,7 @@ fn branch_for(wanted: &WantedWorktree, issue: &Issue, agent: &Agent, base: Optio
         "issue.title" => Some(issue.title.clone()),
         "agent.id" => Some(agent.id.to_string()),
         "agent.name" => Some(agent.name.clone()),
-        "project.id" => issue.project_id.map(|id| id.to_string()),
+        "project.id" => Some(project_id.to_string()),
         "workspace.repoRef" => base.map(str::to_owned),
         "slug" => [issue.title.as_str()]
             .into_iter()
@@ -365,7 +371,7 @@ async fn one_worktree_of(
     let base = wanted.base.clone().or(of_project.repo_ref.clone());
     let mut plan = WorktreePlan {
         folder: cwd.to_owned(),
-        branch: branch_for(wanted, issue, agent, base.as_deref()),
+        branch: branch_for(wanted, issue, agent, of_project.project_id, base.as_deref()),
         base,
         parent: wanted.parent.clone(),
         place: None,

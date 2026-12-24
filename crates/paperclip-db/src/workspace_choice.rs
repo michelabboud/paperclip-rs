@@ -20,6 +20,16 @@ pub enum SourceMode {
     ManagedIsolated,
 }
 
+impl SourceMode {
+    /// As the settings of a task say it.
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::Shared => "shared_workspace",
+            Self::ManagedIsolated => "isolated_workspace",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Selection {
@@ -59,6 +69,8 @@ pub enum AnsweredSelection {
 pub struct WorkspaceSource {
     pub project_id: Uuid,
     pub has_folder: bool,
+    /// Commands, jobs or services are set up for it.
+    pub has_commands: bool,
 }
 
 fn selection_in(intent: &Value) -> StoreResult<Selection> {
@@ -119,7 +131,8 @@ impl Store {
         id: Uuid,
     ) -> StoreResult<Option<WorkspaceSource>> {
         let row = sqlx::query(
-            "SELECT project_id, cwd FROM project_workspaces WHERE id = ? AND company_id = ?",
+            "SELECT project_id, cwd, setup_command, cleanup_command, metadata \
+             FROM project_workspaces WHERE id = ? AND company_id = ?",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -128,10 +141,17 @@ impl Store {
         let Some(row) = row else {
             return Ok(None);
         };
-        let cwd = opt_text(&row, "cwd")?;
+        let filled = |column| -> StoreResult<bool> {
+            Ok(opt_text(&row, column)?.is_some_and(|text| !text.trim().is_empty()))
+        };
+        let metadata = super::opt_json_value(&row, "metadata")?.unwrap_or_default();
+        let runtime = metadata["runtimeConfig"]["workspaceRuntime"].as_object();
         Ok(Some(WorkspaceSource {
             project_id: super::parse_uuid("project_id", &super::text(&row, "project_id")?)?,
-            has_folder: cwd.is_some_and(|cwd| !cwd.trim().is_empty()),
+            has_folder: filled("cwd")?,
+            has_commands: filled("setup_command")?
+                || filled("cleanup_command")?
+                || runtime.is_some_and(|runtime| !runtime.is_empty()),
         }))
     }
 
@@ -195,19 +215,11 @@ impl Store {
             return Ok(());
         };
         let (source, mode) = match waiting {
-            Selection::TaskDirectory {} => (None, "shared_workspace"),
+            Selection::TaskDirectory {} => (None, SourceMode::Shared),
             Selection::ConfiguredSource {
                 project_workspace_id,
                 mode,
-            } => {
-                let apart = mode == SourceMode::ManagedIsolated;
-                let mode = if apart {
-                    "isolated_workspace"
-                } else {
-                    "shared_workspace"
-                };
-                (Some(project_workspace_id.to_string()), mode)
-            }
+            } => (Some(project_workspace_id.to_string()), mode),
             Selection::Existing { .. } => {
                 return Err(StoreError::Conflict(
                     "Working in the workspace of another task is not supported yet".to_owned(),
@@ -245,7 +257,7 @@ impl Store {
         )
         .bind(intent)
         .bind(source)
-        .bind(json!({ "mode": mode }).to_string())
+        .bind(json!({ "mode": mode.setting() }).to_string())
         .bind(fmt_time(now()))
         .bind(issue_id.to_string())
         .bind(company_id.to_string())

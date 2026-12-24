@@ -101,13 +101,11 @@ async fn as_it_is(store: &Store, site: ServiceSite) -> Result<Value, String> {
 const NOT_TRUSTED: &str = "Services are set up for the runs of this task, and an agent whose \
      work is not trusted does not get any.";
 
-/// `trusted` is whether the agent gets any: they can be set up while it
-/// waits for its turn.
 async fn start_all(
     host: &ServiceHost<'_>,
     site: ServiceSite,
     starter: &Starter,
-    trusted: bool,
+    agent: Uuid,
 ) -> Done {
     let mut done = Done::default();
     let work = async {
@@ -131,7 +129,10 @@ async fn start_all(
         if for_a_run(&workspace).is_empty() {
             return Ok(());
         }
-        if !trusted {
+        // They can be set up while the run waits for its turn.
+        let trusted =
+            agent_has_standard_trust(host.store, site.company_id(), agent, starter.run_id);
+        if !trusted.await.map_err(unread)? {
             return Err(NOT_TRUSTED.to_owned());
         }
         check_usable(&workspace)?;
@@ -194,8 +195,7 @@ pub async fn services_of_run(
     if idle && !any {
         return Ok(Vec::new());
     }
-    let trusted = agent_has_standard_trust(store, run.company_id, agent.id, Some(run.id)).await?;
-    if any && !trusted {
+    if any && !agent_has_standard_trust(store, run.company_id, agent.id, Some(run.id)).await? {
         return Err(RunFolderError::Refused(NOT_TRUSTED.to_owned()));
     }
     if idle {
@@ -239,7 +239,7 @@ pub async fn services_of_run(
     };
     let mut late = false;
     let done = {
-        let work = beating(store, &claim, start_all(&host, site, &starter, trusted));
+        let work = beating(store, &claim, start_all(&host, site, &starter, agent.id));
         tokio::pin!(work);
         tokio::select! {
             done = &mut work => done,

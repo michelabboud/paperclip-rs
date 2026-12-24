@@ -163,7 +163,6 @@ pub async fn prepare(
     // Another run can have prepared it meanwhile.
     let first = tree.first && !store.is_worktree_prepared(tree.id).await?;
     let repository = made.repository.to_string_lossy();
-    let id = |id: Option<Uuid>| id.map(|id| id.to_string()).unwrap_or_default();
     let url = of_project.repo_url.as_deref().map(shown_address);
     let env = environment(&[
         ("WORKSPACE_CWD", &folder),
@@ -176,7 +175,7 @@ pub async fn prepare(
         ("WORKSPACE_REPO_REF", &made.base),
         ("WORKSPACE_REPO_URL", &url.unwrap_or_default()),
         ("WORKSPACE_CREATED", if first { "true" } else { "false" }),
-        ("PROJECT_ID", &id(issue.project_id)),
+        ("PROJECT_ID", &of_project.project_id.to_string()),
         ("PROJECT_WORKSPACE_ID", &of_project.workspace_id.to_string()),
         ("AGENT_ID", &agent.id.to_string()),
         ("AGENT_NAME", &agent.name),

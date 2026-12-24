@@ -368,7 +368,7 @@ impl Store {
     }
 
     /// The open tasks this agent, or one that reports to it, has in the
-    /// working copy of a task, with their projects.
+    /// working copy of a task, with the project of that copy.
     pub async fn open_tasks_in_worktree(
         &self,
         company_id: Uuid,
@@ -380,7 +380,7 @@ impl Store {
                SELECT id FROM agents WHERE id = ? AND company_id = ? \
                UNION SELECT a.id FROM agents a JOIN team t ON a.reports_to = t.id \
                  WHERE a.company_id = ? AND a.status <> 'terminated') \
-             SELECT i.id, i.project_id FROM issues i JOIN execution_workspaces w ON w.id = ? \
+             SELECT i.id, w.project_id FROM issues i JOIN execution_workspaces w ON w.id = ? \
                AND (i.execution_workspace_id = w.id OR i.id = w.source_issue_id) \
              WHERE i.company_id = ? AND i.assignee_agent_id IN (SELECT id FROM team) \
                AND i.hidden_at IS NULL \

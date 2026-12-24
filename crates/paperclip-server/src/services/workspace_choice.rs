@@ -69,10 +69,14 @@ pub async fn check_choice(
                     ));
                 }
             }
-            // The commands of that project would run on what is there.
-            if saved.project_workspace_id != Some(*project_workspace_id) {
+            // The commands of that project would run on what is there, or
+            // on what the task makes of it.
+            let settings = saved.settings.as_ref();
+            let same = saved.project_workspace_id == Some(*project_workspace_id)
+                && settings.is_some_and(|settings| settings["mode"] == mode.setting());
+            if !same {
                 let policy = store.get_project_execution_policy(project).await?;
-                steers = steers || policy.as_ref().is_some_and(has_commands);
+                steers = steers || source.has_commands || policy.as_ref().is_some_and(has_commands);
             }
         }
     }
@@ -142,8 +146,27 @@ pub async fn choice_for_run(
     run: &HeartbeatRun,
     issue: &Issue,
 ) -> Result<Option<Selection>, RunFolderError> {
+    let mut task = store.task_workspace(issue.id).await?;
+    loop {
+        let found = settled(store, agent, run, issue, &task).await;
+        let now = store.task_workspace(issue.id).await?;
+        // Somebody chose something else while this was looked at.
+        let changed = now.selection != task.selection || now.pending != task.pending;
+        if found.is_ok() || !changed {
+            return found;
+        }
+        task = now;
+    }
+}
+
+async fn settled(
+    store: &Store,
+    agent: &Agent,
+    run: &HeartbeatRun,
+    issue: &Issue,
+    task: &TaskWorkspace,
+) -> Result<Option<Selection>, RunFolderError> {
     let refused = |why: &str| RunFolderError::Refused(why.to_owned());
-    let task = store.task_workspace(issue.id).await?;
     let waiting = task.waiting()?;
     let waits = waiting.is_some();
     let Some(selection) = waiting.map_or_else(|| task.chosen(), |found| Ok(Some(found)))? else {
@@ -164,7 +187,7 @@ pub async fn choice_for_run(
         }
     }
     if waits {
-        let taken = store.take_over_selection(run.company_id, issue.id, run.id, &task);
+        let taken = store.take_over_selection(run.company_id, issue.id, run.id, task);
         taken.await.map_err(|err| match err {
             StoreError::Conflict(why) => RunFolderError::Refused(why),
             err => err.into(),

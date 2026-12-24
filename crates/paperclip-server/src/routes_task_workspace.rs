@@ -42,9 +42,13 @@ async fn inspect(
 ) -> Result<Json<Value>, ApiError> {
     let issue = load_issue_by_ref(&state, &actor, &reference).await?;
     let task = state.store.task_workspace(issue.id).await?;
-    // Who may not see it is not told that there is one that is hidden.
+    // Who may not see it is told of none, and can choose another one.
     let workspace = match task.bound {
-        Some(id) => shown(readable_workspace(&state, &actor, &id.to_string()).await?.2),
+        Some(id) => match readable_workspace(&state, &actor, &id.to_string()).await {
+            Ok((_, _, workspace)) => shown(workspace),
+            Err(ApiError::NotFound(_)) => Value::Null,
+            Err(err) => return Err(err),
+        },
         None => Value::Null,
     };
     // As for the task itself: who may not see its project is not told.
@@ -123,7 +127,9 @@ async fn select(
         let company_id = issue.company_id;
         let answer = store.select_task_workspace(company_id, issue.id, &saved, &asked);
         let answer = answer.await?;
-        let details = json!({ "selection": asked.selection, "applies": NEXT_RUN });
+        // With the project, by which the feed leaves out what tells of it.
+        let details = json!({ "projectId": issue.project_id,
+            "workspaceSelection": asked.selection, "applies": NEXT_RUN });
         let action = "issue.workspace.selection_requested";
         let entity = ("issue", issue.id);
         note_change(&state, &actor, company_id, action, entity, &details).await;

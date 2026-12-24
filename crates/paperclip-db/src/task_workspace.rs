@@ -307,7 +307,19 @@ impl Store {
         change: &TaskWorkspaceChange,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
-        if read_on(&mut tx, issue_id).await? != *saved {
+        // Not that a run was tied to its worktree meanwhile.
+        let found = TaskWorkspace {
+            bound: saved.bound,
+            revision: saved.revision,
+            ..read_on(&mut tx, issue_id).await?
+        };
+        let waits = |task: &TaskWorkspace| task.pending.as_ref().map(|all| all["intent"].clone());
+        let found_waits = waits(&found);
+        let found = TaskWorkspace {
+            pending: saved.pending.clone(),
+            ..found
+        };
+        if found != *saved || found_waits != waits(saved) {
             return Err(changed_meanwhile());
         }
         let mut change = change.clone();
@@ -318,8 +330,11 @@ impl Store {
             }
             sqlx::query(
                 "UPDATE issues SET workspace_binding_revision = workspace_binding_revision + 1, \
-                 workspace_selection = NULL, workspace_pending_selection = NULL WHERE id = ?",
+                 workspace_selection = NULL, workspace_pending_selection = NULL, \
+                 execution_workspace_id = CASE WHEN ? = 1 THEN NULL \
+                   ELSE execution_workspace_id END WHERE id = ?",
             )
+            .bind(i64::from(saved.elsewhere))
             .bind(issue_id.to_string())
             .execute(&mut *tx)
             .await?;

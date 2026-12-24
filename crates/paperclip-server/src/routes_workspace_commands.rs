@@ -113,18 +113,24 @@ async fn may_run(
             issue_id,
         })
     };
-    for (issue_id, project_id) in tasks {
-        let context = IssueTrustContext {
-            issue_id,
-            company_id,
-            project_id,
-        };
-        let source = SourceTrustActor {
-            agent_id: Some(agent_id),
-            run_id,
-        };
-        let trust = resolve_actor_source_trust_state(store, &context, &source).await;
-        if matches!(trust, Ok(ActorSourceTrustState::Standard)) {
+    for (issue_id, of_site) in tasks {
+        // A task can work in the workspace of another project than its own.
+        let own = store.get_issue(issue_id).await?.project_id;
+        let mut trusted = true;
+        for project_id in [of_site, own] {
+            let context = IssueTrustContext {
+                issue_id,
+                company_id,
+                project_id,
+            };
+            let source = SourceTrustActor {
+                agent_id: Some(agent_id),
+                run_id,
+            };
+            let trust = resolve_actor_source_trust_state(store, &context, &source).await;
+            trusted = trusted && matches!(trust, Ok(ActorSourceTrustState::Standard));
+        }
+        if trusted {
             return Ok(for_work(Some(issue_id)));
         }
     }
