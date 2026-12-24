@@ -16,7 +16,7 @@ use super::{Store, StoreError, StoreResult, fmt_time, new_id, now, opt_json, opt
 /// In one of these a process may be there.
 const LIVE: &str = "('provisioning', 'starting', 'running')";
 const COLUMNS: &str = "id, company_id, project_workspace_id, service_name, status, command_id, \
-                       reuse_key, port, url, process_identity";
+                       reuse_key, port, url, process_identity, used_by_run_id";
 
 /// Whose services: those of the folder of a project, or of the working copy
 /// of a task.
@@ -67,6 +67,9 @@ pub struct WorkspaceService {
     pub url: Option<String>,
     /// Which process it is, as the one who started it wrote it down.
     pub identity: Option<Value>,
+    /// The run it was started for. Without one it is there until somebody
+    /// stops it.
+    pub used_by: Option<Uuid>,
 }
 
 /// A service that is about to start.
@@ -131,6 +134,7 @@ fn service_from(row: &sqlx::any::AnyRow) -> StoreResult<WorkspaceService> {
         port: port.and_then(|port| u16::try_from(port).ok()),
         url: opt_text(row, "url")?,
         identity: opt_json(row, "process_identity")?,
+        used_by: id("used_by_run_id")?,
     })
 }
 
@@ -440,26 +444,50 @@ impl Store {
         Ok(noted.rows_affected() > 0)
     }
 
-    /// A service that runs already is there for this run from now on, or for
-    /// nobody in particular.
-    pub async fn service_used_by(&self, id: Uuid, run_id: Option<Uuid>) -> StoreResult<()> {
-        sqlx::query("UPDATE workspace_runtime_services SET used_by_run_id = ? WHERE id = ?")
-            .bind(run_id.map(|id| id.to_string()))
-            .bind(id.to_string())
-            .execute(self.pool())
-            .await?;
+    /// A service runs on with other settings for its end.
+    pub async fn keep_service(
+        &self,
+        id: Uuid,
+        used_by: Option<Uuid>,
+        stop_policy: &Value,
+        ephemeral: bool,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE workspace_runtime_services SET used_by_run_id = ?, stop_policy_json = ?, \
+             lifecycle = ? WHERE id = ?",
+        )
+        .bind(used_by.map(|id| id.to_string()))
+        .bind((!stop_policy.is_null()).then(|| stop_policy.to_string()))
+        .bind(if ephemeral { "ephemeral" } else { "shared" })
+        .bind(id.to_string())
+        .execute(self.pool())
+        .await?;
         Ok(())
     }
 
-    /// The services that were there for a run, where no run works any more:
-    /// of one working copy, or of all.
+    /// The working copy a task has.
+    pub async fn workspace_of_task(&self, issue_id: Uuid) -> StoreResult<Option<Uuid>> {
+        let found: Option<Option<String>> =
+            sqlx::query_scalar("SELECT execution_workspace_id FROM issues WHERE id = ?")
+                .bind(issue_id.to_string())
+                .fetch_optional(self.pool())
+                .await?;
+        let found = found.flatten();
+        found
+            .map(|id| super::parse_uuid("execution_workspace_id", &id))
+            .transpose()
+    }
+
+    /// The services that were there for a run and can end by themselves,
+    /// where no run works any more, neither there nor the one that started
+    /// them: of one working copy, or of all.
     pub async fn unused_services(
         &self,
         workspace_id: Option<Uuid>,
     ) -> StoreResult<Vec<UnusedService>> {
-        const THERE: &str = "FROM heartbeat_runs r JOIN issues i ON i.id = r.issue_id \
-             WHERE r.company_id = w.company_id \
-               AND (i.id = w.source_issue_id OR i.execution_workspace_id = w.id)";
+        const THERE: &str = "FROM heartbeat_runs r WHERE r.issue_id IN ( \
+               SELECT w.source_issue_id UNION SELECT i.id FROM issues i \
+               WHERE i.execution_workspace_id = w.id AND i.company_id = w.company_id)";
         let columns: Vec<String> = COLUMNS
             .split(", ")
             .map(|name| format!("s.{name}"))
@@ -467,10 +495,15 @@ impl Store {
         let sql = format!(
             "SELECT {}, s.execution_workspace_id, s.lifecycle, s.stop_policy_json, \
                w.provider_ref AS folder, \
-               COALESCE((SELECT MAX(r.finished_at) {THERE}), s.last_used_at) AS since \
+               COALESCE(NULLIF(MAX(COALESCE((SELECT MAX(r.finished_at) {THERE}), ''), \
+                 COALESCE(u.finished_at, '')), ''), s.last_used_at) AS since \
              FROM workspace_runtime_services s \
              JOIN execution_workspaces w ON w.id = s.execution_workspace_id \
-             WHERE s.used_by_run_id IS NOT NULL AND s.status IN {LIVE} \
+             JOIN heartbeat_runs u ON u.id = s.used_by_run_id AND u.status <> 'running' \
+             WHERE s.status IN {LIVE} \
+               AND (s.lifecycle = 'ephemeral' OR CASE WHEN json_valid(s.stop_policy_json) \
+                 THEN json_extract(s.stop_policy_json, '$.type') END \
+                 IN ('on_run_finish', 'idle_timeout')) \
                AND (? IS NULL OR w.id = ?) \
                AND NOT EXISTS (SELECT 1 {THERE} AND r.status = 'running') \
              ORDER BY w.id, s.config_index, s.id",

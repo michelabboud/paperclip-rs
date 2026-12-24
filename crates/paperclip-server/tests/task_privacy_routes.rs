@@ -6807,9 +6807,10 @@ async fn a_run_gets_the_worktree_of_its_task() {
     work(fourth).await.unwrap();
     assert_ne!(bound(fourth).await.unwrap(), tree);
 
-    // The same for what the settings of the project say.
+    // The same for what the settings of the project say. The name stays: what
+    // was made from something else has to be closed first.
     let strategy = json!({ "type": "git_worktree", "provisionCommand": command,
-        "baseRef": "main" });
+        "baseRef": "main", "branchTemplate": "another-name" });
     policy(strategy.clone()).await;
     let set = json!({ "executionWorkspacePolicy": {
         "enabled": true, "defaultMode": "isolated_workspace", "workspaceStrategy": strategy } });
@@ -6818,7 +6819,8 @@ async fn a_run_gets_the_worktree_of_its_task() {
         assert!(work(fourth).await.is_err(), "{key}");
         let (status, told) = w.send("PATCH", &project, key, Some(set.clone())).await;
         assert_eq!(status, ok, "{told}");
-        assert_eq!(work(fourth).await.is_ok(), agreed, "{key}");
+        let done = work(fourth).await;
+        assert_eq!(done.is_ok(), agreed, "{key} {done:?}");
     }
 
     // Who may not read the task reads nothing of what was done for it.
@@ -7313,7 +7315,7 @@ async fn services_run_in_the_working_copy_of_a_task() {
 async fn a_run_gets_the_services_of_its_project() {
     use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
     use paperclip_domain::HeartbeatRunStatus;
-    use paperclip_server::services::{heartbeat, run_services};
+    use paperclip_server::services::{heartbeat, run_services, workspace_services};
     use tokio_util::sync::CancellationToken;
 
     let w = World::new().await;
@@ -7444,18 +7446,18 @@ async fn a_run_gets_the_services_of_its_project() {
 
     // One nobody uses goes after the time it is given, not while a run is
     // there.
-    run_services::release(&w.store).await;
+    run_services::release(&w.store, None).await;
     assert_eq!(live().await, ["web"]);
     let ended = "UPDATE heartbeat_runs SET finished_at = ? WHERE finished_at IS NOT NULL";
     w.exec(ended, &[STAMP]).await;
     let run = w.run_on(task).await;
     let begun = "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?";
     w.run(begun, run).await;
-    run_services::release(&w.store).await;
+    run_services::release(&w.store, None).await;
     assert_eq!(live().await, ["web"]);
     let over = "UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?";
     w.run(over, run).await;
-    run_services::release(&w.store).await;
+    run_services::release(&w.store, None).await;
     assert!(live().await.is_empty());
 
     // A run does not begin without them, and does not tell what they wrote.
@@ -7467,7 +7469,7 @@ async fn a_run_gets_the_services_of_its_project() {
         "{said}"
     );
     // Nor on a branch that nobody agreed to who may name commands.
-    policy("isolated_workspace", both).await;
+    policy("isolated_workspace", both.clone()).await;
     let named = "UPDATE issues SET workspace_refs_unconfirmed = 1 WHERE id = ?";
     w.run(named, task).await;
     let said = work().await.unwrap_err();
@@ -7493,14 +7495,106 @@ async fn a_run_gets_the_services_of_its_project() {
         let all = services.as_array().map_or(0, Vec::len);
         assert_eq!((all, url.is_empty()), (count, count == 0), "{services}");
     }
+    // What an agent stops is stopped for its own run only.
+    let run = w.run_on(task).await;
+    let (router, token) = w.run_token(run).await;
+    let by_run = World {
+        router,
+        store: w.store.clone(),
+        ..w
+    };
+    for (action, there) in [("start", true), ("stop", false)] {
+        let path = format!("{tree}/runtime-services/{action}");
+        let web = Some(json!({ "workspaceCommandId": "service:web" }));
+        let (status, told) = by_run.send("POST", &path, &token, web).await;
+        assert_eq!(status, StatusCode::OK, "{action} {told}");
+        assert_eq!(live().await.contains(&"web".to_owned()), there, "{action}");
+    }
+    w.run(over, run).await;
+    let (_, services) = work().await.unwrap();
+    assert_eq!(reused(&services), expected(false));
+    // What people start is theirs: a run works with it and leaves it, also
+    // with a stop policy that is new. What the project adds later runs too.
+    w.exec(ended, &[STAMP]).await;
+    run_services::release(&w.store, None).await;
+    assert!(live().await.is_empty());
+    let start = format!("{tree}/runtime-services/start");
+    let web = Some(json!({ "workspaceCommandId": "service:web" }));
+    let (status, told) = w.send("POST", &start, STRANGER, web).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+    let one = |name: &str, more: Value| {
+        let mut one = json!({ "name": name, "command": "exec timeout 300 sleep 200" });
+        let more = more.as_object().cloned().unwrap_or_default();
+        one.as_object_mut().unwrap().extend(more);
+        one
+    };
+    let mut web = both[0].clone();
+    web["stopPolicy"] = json!({ "type": "on_run_finish" });
+    let more = json!([
+        web,
+        one(
+            "later",
+            json!({ "stopPolicy": { "type": "on_run_finish" } })
+        ),
+        one("stays", json!({})),
+        one("off", json!({ "disabledReason": "broken" })),
+    ]);
+    policy("isolated_workspace", more).await;
+    let (_, services) = work().await.unwrap();
+    let expected = [("web", true), ("later", false), ("stays", false)];
+    assert_eq!(
+        reused(&services),
+        expected.map(|(name, reused)| (name.to_owned(), reused))
+    );
+    let mut left = live().await;
+    left.sort();
+    assert_eq!(left, ["stays", "web"]);
+    // What a run got is not what people want: the server does not start it.
+    let paths = home.clone();
+    let config = Config::from_getter(|key| {
+        (key == "PAPERCLIP_HOME").then(|| paths.to_string_lossy().into_owned())
+    });
+    let state = AppState::new(w.store.clone(), config.unwrap());
+    workspace_services::start_wanted(state.clone()).await;
+    let mut left = live().await;
+    left.sort();
+    assert_eq!(left, ["stays", "web"]);
+    // The policy that is new counts for one that runs for the runs, and what
+    // is not set up any more goes.
+    let ends = json!([one(
+        "stays",
+        json!({ "stopPolicy": { "type": "on_run_finish" } })
+    )]);
+    policy("isolated_workspace", ends).await;
+    let (_, services) = work().await.unwrap();
+    assert_eq!(reused(&services), [("stays".to_owned(), true)]);
+    assert_eq!(live().await, ["web"]);
+    // Nor when the project sets up none any more, which ends what was there
+    // for its runs.
+    policy("isolated_workspace", json!([one("stays", json!({}))])).await;
+    work().await.unwrap();
+    let mut left = live().await;
+    left.sort();
+    assert_eq!(left, ["stays", "web"]);
+    let none = json!({ "enabled": true, "defaultMode": "isolated_workspace" });
+    let set = w.store.set_project_execution_policy(w.company, site, &none);
+    set.await.unwrap();
+    assert_eq!(work().await.unwrap().0, "");
+    workspace_services::start_wanted(state).await;
+    assert_eq!(live().await, ["web"]);
+    let stop = format!("{tree}/runtime-services/stop");
+    let (status, told) = w.send("POST", &stop, STRANGER, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{told}");
+    assert!(live().await.is_empty());
     // An agent whose work is not trusted gets none.
+    policy("isolated_workspace", both.clone()).await;
     let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
     let set = "UPDATE agents SET permissions = ? WHERE id = ?";
     w.exec(set, &[&low.to_string(), &w.agent.to_string()]).await;
     assert!(work().await.is_err());
 
     w.exec(ended, &[STAMP]).await;
-    run_services::release(&w.store).await;
+    run_services::release(&w.store, None).await;
     assert!(live().await.is_empty());
     for folder in [repository, home] {
         let _ = std::fs::remove_dir_all(&folder);
@@ -7770,9 +7864,8 @@ async fn a_worktree_is_closed_without_losing_work() {
     set.await.unwrap();
     assert_eq!(sweep(&state, &mut stayed).await, 2);
     assert!(!never.exists());
-    let set = w
-        .store
-        .set_project_execution_policy(w.company, site, &json!({}));
+    let none = json!({});
+    let set = w.store.set_project_execution_policy(w.company, site, &none);
     set.await.unwrap();
     for (name, _, path, folder) in &all {
         let gone = ["merged", "cancelled"].contains(name);

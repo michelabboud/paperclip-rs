@@ -1254,8 +1254,8 @@ pub async fn run_once_with_shutdown(
     };
     let done = one_run(store, registry, &run, run_auth, provider, home, shutdown).await;
     // Else whoever looks for them from time to time does it after the start.
-    if !shutdown.is_cancelled() {
-        run_services::release(store).await;
+    if let Some(task) = run.issue_id.filter(|_| !shutdown.is_cancelled()) {
+        run_services::release_after(store, task).await;
     }
     done
 }

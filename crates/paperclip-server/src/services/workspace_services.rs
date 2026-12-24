@@ -341,7 +341,7 @@ async fn until_ready(
         }
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
-            () = stop.cancelled() => return Err("the server is stopping".to_owned()),
+            () = stop.cancelled() => return Err("it was stopped before it was ready".to_owned()),
         }
     }
 }
@@ -487,10 +487,14 @@ pub async fn start(
         && let Some((identity, same)) = identity_of(before)
         && is_alive(&identity).await.map_err(refuse)?
     {
-        // One that is for a single run is not taken over by the next.
-        let next = plan.ephemeral && starter.used_by.is_some();
+        // One that was for a single run is not taken over by the next.
+        let another = before.used_by.is_some() && before.used_by != starter.used_by;
+        let next = plan.ephemeral && starter.used_by.is_some() && another;
         running = Some((before, same == settings && !next));
     }
+    // What people started stays theirs, also when a run works with it.
+    let of_people = running.is_some_and(|(before, _)| before.used_by.is_none());
+    let used_by = starter.used_by.filter(|_| !of_people);
     if let Some((before, true)) = running {
         let port = before
             .port
@@ -505,8 +509,8 @@ pub async fn start(
                 .service_runs(before.id, healthy)
                 .await
                 .map_err(database)?;
-            let used = store.service_used_by(before.id, starter.used_by);
-            used.await.map_err(database)?;
+            let kept = store.keep_service(before.id, used_by, &plan.stop_policy, plan.ephemeral);
+            kept.await.map_err(database)?;
             let (id, new) = (before.id, false);
             return Ok(Begun { id, new });
         }
@@ -574,7 +578,7 @@ pub async fn start(
         ephemeral: plan.ephemeral,
         owner_agent_id: starter.actor.agent_id,
         run_id: starter.run_id,
-        used_by: starter.used_by,
+        used_by,
         // Whatever happens from here on, it can be found again.
         identity: saved_identity(&identity, &settings, asked.as_deref()),
     };
@@ -714,8 +718,10 @@ pub async fn find_again(store: &Store) -> Result<(), StoreError> {
                 store.service_runs(id, None).await?;
                 watch(store.clone(), id, process, saved, None);
             }
-            (Ok(_), ..) => {
-                store.service_ended(id, None, ServiceEnd::Stopped).await?;
+            // Unless a run started it again since.
+            (Ok(_), _, saved) => {
+                let ended = store.service_ended(id, saved.as_ref(), ServiceEnd::Stopped);
+                ended.await?;
             }
             // Not known, so it stays as it is and can be stopped by hand.
             (Err(err), ..) => tracing::error!(%err, %id, "cannot see whether a service runs"),
@@ -917,6 +923,10 @@ pub fn services(all: &[WorkspaceCommand]) -> Vec<&WorkspaceCommand> {
     all.iter().filter(service).collect()
 }
 
+/// The state of a service in a worktree that nobody started or stopped yet. A
+/// run gets it; the server does not start it for people.
+pub const NEW: &str = "new";
+
 /// Which services should run after an action on some of `count`, and in one
 /// word. One that is left to people stays so (TS
 /// `buildWorkspaceRuntimeDesiredStatePatch`).
@@ -926,8 +936,19 @@ pub fn wanted(
     changed: &[usize],
     run: bool,
 ) -> (&'static str, Map<String, Value>) {
+    wanted_or(config, count, changed, run, "stopped")
+}
+
+/// The same, with the state of those nobody said anything of.
+fn wanted_or(
+    config: &Value,
+    count: usize,
+    changed: &[usize],
+    run: bool,
+    unsaid: &str,
+) -> (&'static str, Map<String, Value>) {
     let states = &config["serviceStates"];
-    let usual = config["desiredState"].as_str().unwrap_or("stopped");
+    let usual = config["desiredState"].as_str().unwrap_or(unsaid);
     let mut next = Map::new();
     for at in 0..count {
         let key = at.to_string();
@@ -951,11 +972,21 @@ pub fn wanted(
 /// The settings after services were set up anew. Which should run is saved by
 /// their place, so each takes its state along to its new one; one that is new
 /// waits until somebody starts it.
-pub fn carried(before: &Value, mut config: Value) -> Value {
+pub fn carried(before: &Value, config: Value) -> Value {
+    carried_with(before, config, "stopped")
+}
+
+/// The same, with the state of those that are new.
+fn carried_with(before: &Value, mut config: Value, new: &str) -> Value {
     if before["desiredState"].is_null() && before["serviceStates"].is_null() {
         return config;
     }
-    let usual = before["desiredState"].as_str().unwrap_or("stopped");
+    // One without a state, where others have theirs, was set up after them:
+    // nobody stopped it.
+    let usual = match before["desiredState"].as_str() {
+        Some("stopped") if before["serviceStates"].is_object() => new,
+        usual => usual.unwrap_or("stopped"),
+    };
     let all = commands(&before["workspaceRuntime"]);
     let known: HashMap<&str, &str> = services(&all)
         .into_iter()
@@ -969,7 +1000,7 @@ pub fn carried(before: &Value, mut config: Value) -> Value {
     let all = services(&all);
     let states = all.iter().enumerate().map(|(at, command)| {
         let state = known.get(command.id.as_str()).copied();
-        (at.to_string(), json!(state.unwrap_or("stopped")))
+        (at.to_string(), json!(state.unwrap_or(new)))
     });
     let states: Map<String, Value> = states.collect();
     let (word, states) = wanted(&json!({ "serviceStates": states }), all.len(), &[], false);
@@ -988,7 +1019,7 @@ pub fn set_runtime(config: &mut Value, of_project: &Value, runtime: &Value) {
     let mut before = config.clone();
     before["workspaceRuntime"] = counts(&config["workspaceRuntime"]);
     let after = json!({ "workspaceRuntime": counts(runtime) });
-    let after = carried(&before, after);
+    let after = carried_with(&before, after, NEW);
     for key in ["desiredState", "serviceStates"] {
         config[key] = after[key].clone();
     }
@@ -1001,13 +1032,15 @@ pub fn wanted_after(
     config: &Value,
     changed: &[String],
     run: bool,
+    in_worktree: bool,
 ) -> (&'static str, Map<String, Value>) {
     let all = commands(&config["workspaceRuntime"]);
     let all = services(&all);
     let places = all.iter().enumerate();
     let places = places.filter(|(_, command)| changed.contains(&command.id));
     let places: Vec<usize> = places.map(|(at, _)| at).collect();
-    wanted(config, all.len(), &places, run)
+    let unsaid = if in_worktree { NEW } else { "stopped" };
+    wanted_or(config, all.len(), &places, run, unsaid)
 }
 
 #[cfg(test)]
@@ -1155,6 +1188,14 @@ mod tests {
             )
         );
         assert_eq!(to(&[]), (json!("stopped"), json!({})));
+        // One that came to the project after the states were saved.
+        let services = json!({ "services": [{ "name": "web" }, { "name": "late" }] });
+        for (states, late) in [(json!({ "0": "stopped" }), NEW), (Value::Null, "stopped")] {
+            let mut config = json!({ "desiredState": "stopped", "serviceStates": states });
+            set_runtime(&mut config, &services, &services);
+            let expected = json!({ "0": "stopped", "1": late });
+            assert_eq!(config["serviceStates"], expected);
+        }
         assert_eq!(carried(&json!({}), json!({ "a": 1 })), json!({ "a": 1 }));
 
         // An action that took long goes by the names, not by the old places.
@@ -1163,7 +1204,14 @@ mod tests {
             "desiredState": "stopped",
             "serviceStates": { "0": "stopped", "1": "stopped" },
         });
-        let (word, states) = wanted_after(&now, &["service:web".to_owned()], true);
+        // In a worktree, one nobody said anything of is not stopped.
+        let mut unsaid = now.clone();
+        for key in ["desiredState", "serviceStates"] {
+            unsaid[key] = Value::Null;
+        }
+        let (_, states) = wanted_after(&unsaid, &["service:web".to_owned()], true, true);
+        assert!(states.values().any(|state| state == NEW), "{states:?}");
+        let (word, states) = wanted_after(&now, &["service:web".to_owned()], true, false);
         assert_eq!(word, "running");
         assert_eq!(json!(states), json!({ "0": "stopped", "1": "running" }));
     }

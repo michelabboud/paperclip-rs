@@ -378,9 +378,15 @@ impl ServiceAction {
         let store = &self.state.store;
         let run = !self.chosen.start.is_empty();
         let changed = if run { &started } else { &self.chosen.changed };
-        if !changed.is_empty() {
+        // What an agent does in its run holds for that run: it is not what
+        // people want, neither to run on nor to stay stopped.
+        let for_run = self.starter.used_by.is_some();
+        if !changed.is_empty() && !for_run {
             let changed: Vec<String> = changed.iter().map(|at| services[*at].id.clone()).collect();
-            let next = |config: &Value| workspace_services::wanted_after(config, &changed, run);
+            let in_worktree = matches!(self.site, ServiceSite::Task { .. });
+            let next = |config: &Value| {
+                workspace_services::wanted_after(config, &changed, run, in_worktree)
+            };
             let saved = store.want_workspace_services(self.site, next);
             saved.await.map_err(|err| {
                 tracing::error!(?err, id = %self.site.id(), "wanted services not saved");
@@ -638,7 +644,8 @@ async fn act(
             starter: Starter {
                 actor: runner,
                 run_id,
-                used_by: None,
+                // Without a working copy of their own runs have none.
+                used_by: run_id.filter(|_| matches!(site, ServiceSite::Task { .. })),
                 may_replace: !kept,
             },
             said: String::new(),
