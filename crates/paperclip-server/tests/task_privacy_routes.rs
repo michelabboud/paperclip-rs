@@ -1166,6 +1166,108 @@ async fn cases_and_routines_follow_what_they_were_made_from() {
 }
 
 #[tokio::test]
+async fn a_trigger_is_changed_only_by_who_manages_its_routine() {
+    let w = World::new().await;
+    let routines = format!("/api/companies/{}/routines", w.company);
+    let (_, made) = w
+        .send("POST", &routines, ADMIN, Some(json!({ "title": "Weekly" })))
+        .await;
+    let routine = made["id"].as_str().unwrap().to_owned();
+    let triggers = format!("/api/routines/{routine}/triggers");
+    let webhook = json!({ "kind": "webhook", "signingMode": "bearer" });
+    let (status, made) = w
+        .send("POST", &triggers, ADMIN, Some(webhook.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_owned();
+    let calls = |id: &str| {
+        let one = format!("/api/routine-triggers/{id}");
+        [
+            ("PATCH", one.clone(), Some(json!({ "enabled": false }))),
+            ("POST", format!("{one}/rotate-secret"), Some(json!({}))),
+            ("DELETE", one, None),
+        ]
+    };
+    let state = async || -> (i64, i64, String) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM routine_revisions), \
+             (SELECT COUNT(*) FROM company_secret_versions), \
+             (SELECT updated_at FROM routine_triggers)",
+        )
+        .fetch_one(w.store.pool())
+        .await
+        .unwrap()
+    };
+    let before = state().await;
+    // Someone who may not assign tasks, and an agent the routine is not for.
+    for key in [VIEWER, AGENT] {
+        for (method, path, body) in calls(&id) {
+            let (status, body) = w.send(method, &path, key, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{key} {method} {body}");
+        }
+        let (status, _) = w.send("POST", &triggers, key, Some(webhook.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{key}");
+    }
+    // To someone of another company it is not there.
+    let elsewhere = w.store.create_company("Other", "OTH").await.unwrap().id;
+    let outsider = "privacy-outsider-key";
+    let user = w
+        .store
+        .create_user(outsider, "outsider@example.test", None)
+        .await
+        .unwrap()
+        .id;
+    w.store
+        .ensure_membership(elsewhere, "user", &user.to_string(), Some("owner"))
+        .await
+        .unwrap();
+    let hash = hash_agent_key(outsider);
+    w.store
+        .create_board_key(user, Some(elsewhere), outsider, &hash, None, None, None)
+        .await
+        .unwrap();
+    let missing = calls(&Uuid::now_v7().to_string());
+    for (real, none) in calls(&id).into_iter().zip(missing) {
+        let hidden = w.send(real.0, &real.1, outsider, real.2).await;
+        assert_eq!(hidden.0, StatusCode::NOT_FOUND, "{}", real.0);
+        assert_eq!(hidden, w.send(none.0, &none.1, outsider, none.2).await);
+    }
+    assert_eq!(state().await, before);
+
+    // Whoever may not assign may pause the routine, but not start it.
+    let one = format!("/api/routines/{routine}");
+    for (status, answer) in [
+        ("paused", StatusCode::OK),
+        ("active", StatusCode::FORBIDDEN),
+    ] {
+        let (got, body) = w
+            .send("PATCH", &one, VIEWER, Some(json!({ "status": status })))
+            .await;
+        assert_eq!(got, answer, "{body}");
+    }
+    // The routine's own agent, and a member who may assign.
+    let agent = w.agent.to_string();
+    w.exec(
+        "UPDATE routines SET assignee_agent_id = ? WHERE id = ?",
+        &[&agent, &routine],
+    )
+    .await;
+    let (status, body) = w
+        .send(
+            "PATCH",
+            &format!("/api/routine-triggers/{id}"),
+            AGENT,
+            Some(json!({ "label": "Mine" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (method, path, body) in calls(&id) {
+        let (status, body) = w.send(method, &path, STRANGER, body).await;
+        assert!(status.is_success(), "{method} {status} {body}");
+    }
+}
+
+#[tokio::test]
 async fn tools_secrets_and_chats_follow_their_task() {
     let w = World::new().await;
     w.store

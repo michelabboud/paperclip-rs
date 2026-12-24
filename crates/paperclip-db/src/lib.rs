@@ -507,8 +507,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0110_chat_responsible_person.sql"),
     ),
     (
-        "0111_routine_revision_runs",
-        include_str!("../migrations/0111_routine_revision_runs.sql"),
+        "0111_routine_history",
+        include_str!("../migrations/0111_routine_history.sql"),
     ),
 ];
 
@@ -15678,7 +15678,7 @@ impl Store {
         signing_mode: Option<&str>,
     ) -> StoreResult<()> {
         let result = sqlx::query(
-            "UPDATE routine_triggers SET secret_id = ?, replay_window_sec = ?, signing_mode = ?, updated_at = ? \
+            "UPDATE routine_triggers SET secret_id = ?, owns_secret = 0, replay_window_sec = ?, signing_mode = ?, updated_at = ? \
              WHERE id = ?",
         )
         .bind(secret_id.map(|id| id.to_string()))

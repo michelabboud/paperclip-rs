@@ -33,7 +33,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use hmac::{Hmac, KeyInit, Mac};
 use paperclip_domain::IssuePriority;
 use serde::Deserialize;
@@ -46,7 +46,9 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::services::routines::{RoutineError, WebhookDelivery, fire_routine, next_fire_after};
-use paperclip_db::routine_revisions::NewRoutineTrigger;
+use paperclip_db::routine_revisions::{
+    NewRoutineTrigger, NewTriggerSecret, RoutineTrigger, RoutineTriggerUpdate, TriggerSecret,
+};
 use paperclip_db::{NewSecretAccessEvent, SecretRow};
 
 use crate::services::authorization::issue_creator;
@@ -63,6 +65,14 @@ pub fn routes() -> Router<AppState> {
         .route("/api/routines/{id}/triggers", post(create_trigger))
         .route("/api/routines/{id}/runs", get(list_runs))
         .route("/api/routines/{id}/revisions", get(list_revisions))
+        .route(
+            "/api/routine-triggers/{id}",
+            patch(patch_trigger).delete(delete_trigger),
+        )
+        .route(
+            "/api/routine-triggers/{id}/rotate-secret",
+            post(rotate_trigger_secret),
+        )
         // Public webhook fire (no Actor): HMAC-authenticated by the
         // handler itself (contract section 9). Unknown publicId
         // answers 404; every authentication failure answers 401.
@@ -71,6 +81,9 @@ pub fn routes() -> Router<AppState> {
             post(fire_webhook_trigger),
         )
 }
+
+/// Longest label of a trigger, as in TS.
+const MAX_TRIGGER_LABEL: usize = 120;
 
 fn map_routine_error(err: RoutineError) -> ApiError {
     match err {
@@ -374,6 +387,9 @@ async fn patch_routine(
             Some(folder_id)
         }
     };
+    if status.as_deref() == Some("active") && routine["status"] != "active" {
+        require_assigner(&state, &actor, &routine).await?;
+    }
     let mut result = routine;
     if let Some(folder_id) = folder_change {
         result = state.store.set_routine_folder(id, folder_id).await?;
@@ -425,8 +441,7 @@ struct CreateTriggerBody {
     #[serde(default)]
     timezone: Option<String>,
     /// Webhook only: company secret the fire route verifies
-    /// against. Required at create for every accepted mode
-    /// (Phase 9 section 6.2).
+    /// against. Absent: the trigger gets one of its own.
     #[serde(default)]
     secret_id: Option<String>,
     /// Webhook only: replay window in seconds (default 300 at fire;
@@ -448,6 +463,7 @@ async fn create_trigger(
     let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
     require_board_or_assignee(&actor, &routine)?;
+    require_assigner(&state, &actor, &routine).await?;
     let company_id = routine
         .get("companyId")
         .and_then(Value::as_str)
@@ -503,46 +519,31 @@ async fn create_trigger(
             // D1 is unanswered, so `none` stays 422 for every
             // actor (pre-Phase-10 behavior restored by gap-fix).
             // `fireflies_hmac` stays deferred loud.
-            let signing_mode = match body.signing_mode.as_deref() {
-                None => "hmac_sha256",
-                Some(mode @ ("bearer" | "app_webhook" | "hmac_sha256" | "github_hmac")) => mode,
-                Some("none") => {
-                    return Err(ApiError::validation("signingMode none not supported"));
-                }
-                Some("fireflies_hmac") => {
-                    return Err(ApiError::validation(
-                        "signingMode fireflies_hmac not supported",
-                    ));
-                }
-                Some(other) => {
-                    return Err(ApiError::validation(format!(
-                        "unknown signingMode {other:?}"
-                    )));
+            let signing_mode = parse_signing_mode(body.signing_mode.as_deref())?;
+            // The secret named must be this company's. Without one the
+            // trigger gets its own, shown in this answer only.
+            let mut own = None;
+            let (secret, secret_id) = match parse_optional_uuid(&body.secret_id, "secretId")? {
+                Some(id) => match state.store.get_secret(id).await? {
+                    Some(secret) if secret.company_id == company_id => {
+                        (TriggerSecret::Company(id), Some(id))
+                    }
+                    Some(_) | None => {
+                        return Err(ApiError::validation("secretId not found"));
+                    }
+                },
+                None => {
+                    let (value, stored) = new_trigger_secret(&state, company_id)?;
+                    own = Some(value);
+                    (TriggerSecret::Own(stored), None)
                 }
             };
-            // Every accepted mode requires a secret at create
-            // (stricter-at-create than upstream, recorded);
-            // the secret must exist in this company.
-            let secret_id = parse_optional_uuid(&body.secret_id, "secretId")?
-                .ok_or_else(|| ApiError::validation("secretId is required for webhook triggers"))?;
-            match state.store.get_secret(secret_id).await? {
-                Some(secret) if secret.company_id == company_id => {}
-                Some(_) | None => {
-                    return Err(ApiError::validation("secretId not found"));
-                }
-            }
-            if let Some(window) = body.replay_window_sec
-                && !(30..=86_400).contains(&window)
-            {
-                return Err(ApiError::validation(
-                    "replayWindowSec must be between 30 and 86400",
-                ));
-            }
+            check_replay_window(body.replay_window_sec)?;
             let public_id = format!("rt_{}", Uuid::new_v4().simple());
             let new = NewRoutineTrigger {
                 kind: "webhook",
                 public_id: Some(&public_id),
-                secret_id: Some(secret_id),
+                secret,
                 replay_window_sec: body.replay_window_sec,
                 signing_mode: Some(signing_mode),
                 ..Default::default()
@@ -557,8 +558,12 @@ async fn create_trigger(
                 "kind": "webhook",
                 "publicId": public_id,
                 "signingMode": signing_mode,
-                "secretId": secret_id.to_string(),
+                "secretId": secret_id.map(|id| id.to_string()),
             });
+            if let Some(value) = own {
+                response["webhookUrl"] = json!(webhook_url(&state, &public_id));
+                response["webhookSecret"] = json!(value);
+            }
             if let Some(window) = body.replay_window_sec {
                 response["replayWindowSec"] = json!(window);
             }
@@ -579,6 +584,282 @@ async fn list_runs(
     let company_id = routine_company(&load_routine(&state, &actor, id).await?)?;
     let runs = state.store.list_routine_runs(id).await?;
     Ok(Json(json!(shown(&state, &actor, company_id, runs).await?)))
+}
+
+/// Signing mode of a webhook. Phase 9 section 6.2: absent stores
+/// `hmac_sha256` (recorded divergence from upstream's `bearer` default).
+/// `none` ships only on recorded owner approval (Phase 10 S8.2, contract
+/// section 12), so it answers 422 for every actor; `fireflies_hmac` stays
+/// deferred loud.
+fn parse_signing_mode(mode: Option<&str>) -> Result<&str, ApiError> {
+    match mode {
+        None => Ok("hmac_sha256"),
+        Some(mode @ ("bearer" | "app_webhook" | "hmac_sha256" | "github_hmac")) => Ok(mode),
+        Some(mode @ ("none" | "fireflies_hmac")) => Err(ApiError::validation(format!(
+            "signingMode {mode} not supported"
+        ))),
+        Some(other) => Err(ApiError::validation(format!(
+            "unknown signingMode {other:?}"
+        ))),
+    }
+}
+
+fn check_replay_window(window: Option<i64>) -> Result<(), ApiError> {
+    if window.is_some_and(|window| !(30..=86_400).contains(&window)) {
+        return Err(ApiError::validation(
+            "replayWindowSec must be between 30 and 86400",
+        ));
+    }
+    Ok(())
+}
+
+/// When a routine runs, and whether it does, is for people who may assign
+/// tasks, and for the agent that runs it. Call after
+/// [`require_board_or_assignee`].
+async fn require_assigner(
+    state: &AppState,
+    actor: &Actor,
+    routine: &Value,
+) -> Result<(), ApiError> {
+    if !matches!(actor, Actor::Board { .. }) {
+        return Ok(());
+    }
+    let company_id = routine_company(routine)?;
+    crate::routes_access::assert_company_permission(state, actor, company_id, "tasks:assign").await
+}
+
+/// A random secret for one webhook: its value, and what is stored.
+fn new_trigger_secret(
+    state: &AppState,
+    company_id: Uuid,
+) -> Result<(String, NewTriggerSecret), ApiError> {
+    let mut raw = [0u8; 24];
+    getrandom::fill(&mut raw).map_err(|err| ApiError::internal(err.to_string()))?;
+    let value: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+    let ciphertext = global_provider(&state.config)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .encrypt(&company_id.to_string(), &value)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let stored = NewTriggerSecret {
+        value_sha256: crate::auth::sha256_hex(&value),
+        fingerprint_sha256: crate::auth::sha256_hex(&ciphertext),
+        ciphertext,
+    };
+    Ok((value, stored))
+}
+
+/// Where callers send to. Only the path when no public address is set.
+fn webhook_url(state: &AppState, public_id: &str) -> String {
+    let origin = state.config.public_mcp_origin.as_deref().unwrap_or("");
+    let origin = origin.trim().trim_end_matches('/');
+    format!("{origin}/api/routine-triggers/public/{public_id}/fire")
+}
+
+/// The trigger with its routine, for whoever manages that. A trigger of
+/// another company answers as a missing one.
+async fn managed_trigger(
+    state: &AppState,
+    actor: &Actor,
+    raw: &str,
+) -> Result<(RoutineTrigger, Value), ApiError> {
+    if matches!(actor, Actor::None) {
+        return Err(ApiError::unauthorized("authentication required"));
+    }
+    let missing = || ApiError::not_found("Routine trigger not found");
+    let id = Uuid::parse_str(raw).map_err(|_| missing())?;
+    let trigger = state
+        .store
+        .get_routine_trigger(id)
+        .await?
+        .ok_or_else(missing)?;
+    let routine = match load_routine(state, actor, trigger.routine_id).await {
+        Ok(routine) => routine,
+        Err(ApiError::NotFound(_)) => return Err(missing()),
+        Err(err) => return Err(err),
+    };
+    require_board_or_assignee(actor, &routine)?;
+    Ok((trigger, routine))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchTriggerBody {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    label: Option<Option<String>>,
+    enabled: Option<bool>,
+    archived: Option<bool>,
+    setup_pending: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    cron_expression: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    timezone: Option<Option<String>>,
+    signing_mode: Option<String>,
+    replay_window_sec: Option<i64>,
+}
+
+fn trigger_change(
+    trigger: &RoutineTrigger,
+    body: PatchTriggerBody,
+) -> Result<RoutineTriggerUpdate, ApiError> {
+    let filled = |value: Option<Option<String>>, field: &str| match value {
+        None => Ok(None),
+        Some(text) => match text.as_deref().map(str::trim) {
+            None | Some("") => Err(ApiError::validation(format!(
+                "a schedule trigger needs {field}"
+            ))),
+            Some(text) => Ok(Some(text.to_owned())),
+        },
+    };
+    if body.setup_pending == Some(true) {
+        return Err(ApiError::validation("setupPending is not supported"));
+    }
+    let label = body
+        .label
+        .map(|label| label.map(|text| text.trim().to_owned()));
+    if label
+        .iter()
+        .flatten()
+        .any(|text| text.chars().count() > MAX_TRIGGER_LABEL)
+    {
+        return Err(ApiError::validation("label must be at most 120 characters"));
+    }
+    let mut change = RoutineTriggerUpdate {
+        label,
+        enabled: body.enabled,
+        archived: body.archived,
+        ..Default::default()
+    };
+    if trigger.kind == "webhook" {
+        if let Some(mode) = body.signing_mode.as_deref() {
+            change.signing_mode = Some(parse_signing_mode(Some(mode))?.to_owned());
+        }
+        check_replay_window(body.replay_window_sec)?;
+        change.replay_window_sec = body.replay_window_sec;
+    } else if body.signing_mode.is_some() || body.replay_window_sec.is_some() {
+        return Err(ApiError::validation(
+            "signingMode and replayWindowSec are for webhook triggers",
+        ));
+    }
+    if trigger.kind == "schedule" {
+        change.cron_expression = filled(body.cron_expression, "cronExpression")?;
+        change.timezone = filled(body.timezone, "timezone")?;
+        // Always from now: a schedule that was off does not catch up.
+        let cron = change.cron_expression.as_ref();
+        let cron = cron.or(trigger.cron_expression.as_ref());
+        change.next_run_at = cron.and_then(|cron| next_fire_after(cron, paperclip_domain::now()));
+        let on = change.enabled.unwrap_or(trigger.enabled);
+        if change.next_run_at.is_none() && (on || change.cron_expression.is_some()) {
+            return Err(ApiError::validation(
+                "invalid cron expression or no upcoming fire time",
+            ));
+        }
+    } else if body.cron_expression.is_some() || body.timezone.is_some() {
+        return Err(ApiError::validation(
+            "cronExpression and timezone are for schedule triggers",
+        ));
+    }
+    Ok(change)
+}
+
+async fn patch_trigger(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<PatchTriggerBody>,
+) -> Result<Json<Value>, ApiError> {
+    let (trigger, routine) = managed_trigger(&state, &actor, &id).await?;
+    require_assigner(&state, &actor, &routine).await?;
+    let change = trigger_change(&trigger, body)?;
+    let (updated, revision) = state
+        .store
+        .update_routine_trigger(trigger.id, &change, &issue_creator(&actor))
+        .await?
+        .ok_or_else(|| ApiError::not_found("Routine trigger not found"))?;
+    let action = match change.archived {
+        Some(true) => "routine.trigger_removed",
+        Some(false) => "routine.trigger_restored",
+        None => "routine.trigger_updated",
+    };
+    log_trigger(&state, &actor, &trigger, action).await?;
+    log_revision(&state, &actor, &routine, Some(&revision)).await?;
+    Ok(Json(updated.shown))
+}
+
+async fn delete_trigger(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let (trigger, routine) = managed_trigger(&state, &actor, &id).await?;
+    // Different from TS, which lets anyone on the board: this changes when
+    // the routine runs, like changing the trigger does.
+    require_assigner(&state, &actor, &routine).await?;
+    let revision = state
+        .store
+        .delete_routine_trigger(trigger.id, &issue_creator(&actor))
+        .await?
+        .ok_or_else(|| ApiError::not_found("Routine trigger not found"))?;
+    log_trigger(&state, &actor, &trigger, "routine.trigger_deleted").await?;
+    log_revision(&state, &actor, &routine, Some(&revision)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rotate_trigger_secret(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (trigger, routine) = managed_trigger(&state, &actor, &id).await?;
+    // Different from TS, as for deleting: the old secret stops working and
+    // the answer holds the new one.
+    require_assigner(&state, &actor, &routine).await?;
+    let Some(public_id) = trigger
+        .public_id
+        .as_deref()
+        .filter(|_| trigger.kind == "webhook")
+    else {
+        return Err(ApiError::validation(
+            "Only webhook triggers can rotate secrets",
+        ));
+    };
+    let (value, secret) = new_trigger_secret(&state, trigger.company_id)?;
+    let (updated, revision) = state
+        .store
+        .rotate_routine_trigger_secret(trigger.id, &secret, &issue_creator(&actor))
+        .await?
+        .ok_or_else(|| ApiError::not_found("Routine trigger not found"))?;
+    log_trigger(&state, &actor, &trigger, "routine.trigger_secret_rotated").await?;
+    log_revision(&state, &actor, &routine, Some(&revision)).await?;
+    // The revision names the project and task the routine works in.
+    let mut revision = revision;
+    let shown_routine = revision["snapshot"]["routine"].take();
+    let mut rows = shown(&state, &actor, trigger.company_id, vec![shown_routine]).await?;
+    revision["snapshot"]["routine"] = rows.pop().unwrap_or_default();
+    Ok(Json(json!({
+        "trigger": updated.shown,
+        "secretMaterial": {
+            "webhookUrl": webhook_url(&state, public_id),
+            "webhookSecret": value,
+        },
+        "revision": revision,
+    })))
+}
+
+async fn log_trigger(
+    state: &AppState,
+    actor: &Actor,
+    trigger: &RoutineTrigger,
+    action: &str,
+) -> Result<(), ApiError> {
+    crate::routes_privacy::log_change(
+        state,
+        actor,
+        trigger.company_id,
+        action,
+        ("routine_trigger", trigger.id),
+        &json!({ "routineId": trigger.routine_id, "kind": trigger.kind }),
+    )
+    .await
 }
 
 /// File a new revision in the company's feed (TS
@@ -1404,6 +1685,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_trigger_can_be_changed_and_its_own_secret_replaced() {
+        let fx = mode_fixture().await;
+        let router = routes().with_state(fx.state.clone());
+        let call = async |method: &str, path: String, body: Value| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            send(router.clone(), peered(request)).await
+        };
+        let fire = async |public: &str, secret: &str| {
+            let bearer = [("authorization", format!("Bearer {secret}"))];
+            send(router.clone(), fire_request(public, "{}", &bearer))
+                .await
+                .0
+        };
+        let field = |body: &Value, name: &str| body[name].as_str().expect(name).to_owned();
+        let secrets = async || {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM company_secrets")
+                .fetch_one(fx.store.pool())
+                .await
+                .expect("secrets")
+        };
+        let bearer = json!({ "kind": "webhook", "signingMode": "bearer" });
+
+        // One with its own secret: the old one stops working.
+        let (status, own) = create_webhook(router.clone(), &fx, bearer).await;
+        assert_eq!(status, StatusCode::CREATED, "{own}");
+        let (public, first) = (field(&own, "publicId"), field(&own, "webhookSecret"));
+        assert_eq!(first.len(), 48);
+        let url = format!("/api/routine-triggers/public/{public}/fire");
+        assert_eq!(own["webhookUrl"], json!(url));
+        assert_eq!(fire(&public, &first).await, StatusCode::ACCEPTED);
+        assert_eq!(secrets().await, 2);
+        let one = format!("/api/routine-triggers/{}", field(&own, "id"));
+        let (status, turned) = call("POST", format!("{one}/rotate-secret"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{turned}");
+        let second = field(&turned["secretMaterial"], "webhookSecret");
+        assert_eq!(turned["secretMaterial"]["webhookUrl"], json!(url));
+        assert!(turned["trigger"]["lastRotatedAt"].is_string(), "{turned}");
+        assert_eq!(
+            turned["revision"]["changeSummary"],
+            "Rotated webhook trigger secret"
+        );
+        assert_eq!(fire(&public, &first).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(fire(&public, &second).await, StatusCode::ACCEPTED);
+        assert_eq!(secrets().await, 2);
+
+        // Changes to it.
+        let (status, body) = call(
+            "PATCH",
+            one.clone(),
+            json!({ "enabled": false, "label": " Shop ", "replayWindowSec": 60 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["label"], "Shop");
+        assert_eq!(body["replayWindowSec"], 60);
+        assert_eq!(body["signingMode"], "bearer");
+        assert_eq!(fire(&public, &second).await, StatusCode::CONFLICT);
+        let (_, body) = call("PATCH", one.clone(), json!({ "label": null })).await;
+        assert_eq!(
+            (&body["label"], &body["enabled"]),
+            (&json!(null), &json!(false))
+        );
+        for (change, answer) in [
+            (
+                json!({ "enabled": true, "archived": true }),
+                StatusCode::NOT_FOUND,
+            ),
+            (json!({ "archived": false }), StatusCode::ACCEPTED),
+        ] {
+            let (status, body) = call("PATCH", one.clone(), change).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(fire(&public, &second).await, answer);
+        }
+        for refused in [
+            json!({ "signingMode": "none" }),
+            json!({ "signingMode": "fireflies_hmac" }),
+            json!({ "replayWindowSec": 29 }),
+            json!({ "label": "x".repeat(121) }),
+            json!({ "setupPending": true }),
+            json!({ "cronExpression": "0 9 * * *" }),
+        ] {
+            let (status, body) = call("PATCH", one.clone(), refused.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused} {body}");
+        }
+
+        // One that names a company secret: that secret stays as it is.
+        let named = json!({ "kind": "webhook", "signingMode": "bearer", "secretId": fx.secret_id });
+        let (_, shared) = create_webhook(router.clone(), &fx, named).await;
+        assert!(shared.get("webhookSecret").is_none(), "{shared}");
+        let shared_public = field(&shared, "publicId");
+        let other = format!("/api/routine-triggers/{}", field(&shared, "id"));
+        let (status, turned) = call("POST", format!("{other}/rotate-secret"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{turned}");
+        let third = field(&turned["secretMaterial"], "webhookSecret");
+        assert_eq!(
+            fire(&shared_public, WEBHOOK_SECRET).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(fire(&shared_public, &third).await, StatusCode::ACCEPTED);
+        let kept = fx.store.get_secret(fx.secret_id).await.expect("secret");
+        assert_eq!(kept.expect("kept").version, 1);
+        assert_eq!(secrets().await, 3);
+        // Deleting it takes only its own.
+        let (status, _) = call("DELETE", other.clone(), Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(fire(&shared_public, &third).await, StatusCode::NOT_FOUND);
+        assert_eq!(secrets().await, 2);
+        let (status, _) = call("DELETE", other, Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A secret made for one trigger that another has come to use.
+        let made: String =
+            sqlx::query_scalar("SELECT secret_id FROM routine_triggers WHERE id = ?")
+                .bind(field(&own, "id"))
+                .fetch_one(fx.store.pool())
+                .await
+                .expect("its secret");
+        let borrows = json!({ "kind": "webhook", "signingMode": "bearer", "secretId": made });
+        let (_, borrower) = create_webhook(router.clone(), &fx, borrows).await;
+        let (status, _) = call("DELETE", one, Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(secrets().await, 2);
+        let borrower = field(&borrower, "publicId");
+        assert_eq!(fire(&borrower, &second).await, StatusCode::ACCEPTED);
+
+        // A schedule.
+        let triggers = format!("/api/routines/{}/triggers", fx.routine_id);
+        let daily = json!({ "kind": "schedule", "cronExpression": "0 9 * * *" });
+        let (_, daily) = call("POST", triggers, daily).await;
+        let daily = format!("/api/routine-triggers/{}", field(&daily, "id"));
+        let (status, body) = call(
+            "PATCH",
+            daily.clone(),
+            json!({ "cronExpression": "30 6 * * *" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["cronExpression"], "30 6 * * *");
+        assert!(field(&body, "nextRunAt").contains("T06:30:00"), "{body}");
+        for refused in [
+            json!({ "cronExpression": "whenever" }),
+            json!({ "cronExpression": null }),
+            json!({ "timezone": " " }),
+            json!({ "signingMode": "bearer" }),
+        ] {
+            let (status, body) = call("PATCH", daily.clone(), refused.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused} {body}");
+        }
+        let (status, _) = call("POST", format!("{daily}/rotate-secret"), json!({})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // The history and the feed tell of it all, but not the secrets.
+        let history = format!("/api/routines/{}/revisions", fx.routine_id);
+        let (_, history) = call("GET", history, Value::Null).await;
+        let feed: Vec<(String, String)> =
+            sqlx::query_as("SELECT action, COALESCE(details, '') FROM activity_log")
+                .fetch_all(fx.store.pool())
+                .await
+                .expect("feed");
+        let told = format!("{history} {feed:?}");
+        for secret in [&first, &second, &third] {
+            assert!(!told.contains(secret.as_str()));
+        }
+        for (action, count) in [
+            ("routine.trigger_updated", 3),
+            ("routine.trigger_removed", 1),
+            ("routine.trigger_restored", 1),
+            ("routine.trigger_deleted", 2),
+            ("routine.trigger_secret_rotated", 2),
+        ] {
+            let filed = feed.iter().filter(|(name, _)| name == action).count();
+            assert_eq!(filed, count, "{action}");
+        }
+    }
+
+    #[tokio::test]
     async fn webhook_fire_hmac_gate_and_fire() {
         // S7 webhook (contract section 9): unknown publicId 404;
         // missing/bad/stale authentication 401 with no run recorded;
@@ -1560,9 +2023,8 @@ mod tests {
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert_eq!(runs[0]["source"], "webhook");
 
-        // Phase 9 flip (contract 11.1): secret-less webhook
-        // create for a secret mode now answers 422 at create.
-        let (status, _) = send(
+        // Without a secret named, the trigger gets its own.
+        let (status, body) = send(
             router.clone(),
             peered(
                 Request::builder()
@@ -1575,7 +2037,8 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body["webhookSecret"].is_string());
 
         // Legacy NULL-mode row (created store-direct, mode never
         // written) still dispatches the timestamped-HMAC branch
@@ -1749,15 +2212,6 @@ mod tests {
                 "expected {needle:?} in {body}"
             );
         }
-
-        // Secret required at create for accepted modes.
-        let (status, _) = create_webhook(
-            router.clone(),
-            &fx,
-            json!({ "kind": "webhook", "signingMode": "bearer" }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
         // Replay window bounds (flip: was >= 0).
         for window in [0_i64, 29, 86_401] {

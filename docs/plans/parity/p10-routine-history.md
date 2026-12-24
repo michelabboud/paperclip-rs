@@ -33,7 +33,7 @@ changes only status and folder.
    migration). `GET /routines/:id/revisions`, newest first, with TS's
    limit. Existing routines get their first revision at their next change.
 2. **S2 Trigger edits.** `PATCH` and `DELETE /routine-triggers/:id`,
-   `POST .../rotate-secret`, each under a lock on the routine.
+   `POST .../rotate-secret`, each in one transaction with its revision.
 3. **S3 Restore.** `POST /routines/:id/revisions/:revisionId/restore`,
    with triggers rebuilt and new secrets for webhooks that were deleted.
 4. **S4 Routine fields.** The other fields of `PATCH /routines/:id`
@@ -55,6 +55,12 @@ changes only status and folder.
   `tasks:assign` for people. TS also lets an agent act for the person
   responsible for a routine; that comes with S4.
 - E4 Signing mode `none` stays refused here, also in a restore.
+- E5 Testing a webhook before it goes live (`setupPending: true`) is
+  refused: firing here has no testing mode yet.
+- E6 Deleting a trigger and rotating its secret need `tasks:assign` for
+  people, as changing it does. TS asks for less there.
+- E7 A webhook made without naming a secret gets its own, as in TS; the
+  answer shows it once.
 
 ## Evidence
 
