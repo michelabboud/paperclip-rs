@@ -429,9 +429,10 @@ all who may read the task: a command should print no secrets. "Came with a
 package, or from before it had an effect": save the cleanup command of the
 project's workspace once more, as somebody who may configure agents. "Nobody
 who may name commands agreed to the branch": save the workspace settings of
-the task, or the ref of the project's workspace, once more as such a person,
-also with nothing changed. A worktree that was made from another ref before
-that has to be closed; its commands do not run then.
+the task, the ref of the project's workspace, or the settings of the project,
+once more as such a person, also with nothing changed. A worktree that was made
+from another ref before that has to be closed, and its branch deleted; its
+commands do not run then.
 
 ## Services of workspaces
 

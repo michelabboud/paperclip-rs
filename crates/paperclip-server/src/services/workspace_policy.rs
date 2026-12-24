@@ -266,23 +266,26 @@ pub(crate) fn has_commands(settings: &Value) -> bool {
         || services.is_some_and(|parts| !parts.is_empty())
 }
 
-/// The policy of a project as it is to be saved, from what somebody sent.
+/// The policy of a project as it is to be saved, from what somebody sent, and
+/// whether its refs are agreed to from now on, if that changes.
 pub async fn new_project_policy(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
     sent: &Value,
     saved: &Value,
-) -> Result<Value, ApiError> {
+) -> Result<(Value, Option<bool>), ApiError> {
     let new = unmasked(sent, saved)?;
-    if new.is_null() {
-        check_rights(state, actor, company_id, &new, saved).await?;
-        return Ok(new);
+    if !new.is_null() {
+        check_project_policy(&new).map_err(|why| {
+            ApiError::validation(format!("invalid executionWorkspacePolicy: {why}"))
+        })?;
     }
-    check_project_policy(&new)
-        .map_err(|why| ApiError::validation(format!("invalid executionWorkspacePolicy: {why}")))?;
     check_rights(state, actor, company_id, &new, saved).await?;
-    Ok(new)
+    let may = assert_company_permission(state, actor, company_id, "agents:configure");
+    let may = !matches!(actor, Actor::Agent { .. }) && may.await.is_ok();
+    let changed = named_refs(Some(&new)) != named_refs(Some(saved));
+    Ok((new, (may || changed).then_some(may)))
 }
 
 /// What somebody sent about the workspace of a task. The outer `None` is

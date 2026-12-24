@@ -3100,7 +3100,7 @@ impl Store {
                     task_workspace::settle_imported_policy(policy_value);
                 }
                 if let Some(policy_value) = &policy {
-                    sqlx::query("UPDATE projects SET execution_workspace_policy = ? WHERE id = ?")
+                    sqlx::query("UPDATE projects SET execution_workspace_policy = ?, workspace_refs_unconfirmed = 1 WHERE id = ?")
                         .bind(policy_value.to_string())
                         .bind(&project_id)
                         .execute(&mut *tx)
@@ -47103,8 +47103,8 @@ impl Store {
         }
         let encoded = p10_encode(policy)?;
         let result = sqlx::query(
-            "UPDATE projects SET execution_workspace_policy = ?, updated_at = ? \
-             WHERE id = ? AND company_id = ?",
+            "UPDATE projects SET execution_workspace_policy = ?, updated_at = ?, \
+             workspace_refs_unconfirmed = 1 WHERE id = ? AND company_id = ?",
         )
         .bind(&encoded)
         .bind(fmt_time(now()))

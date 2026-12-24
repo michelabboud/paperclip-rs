@@ -6,7 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch};
-use paperclip_db::project_workspaces::{WorkspaceChange, WorkspaceError, WorkspacePlace};
+use paperclip_db::project_workspaces::{RefsSaid, WorkspaceChange, WorkspaceError, WorkspacePlace};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -346,7 +346,7 @@ impl WorkspaceBody {
             remote_workspace_ref: self.remote_workspace_ref,
             shared_workspace_key: self.shared_workspace_key,
             settle_services: None,
-            refs_confirmed: None,
+            refs_said: None,
             metadata: self.metadata,
             runtime_config: self.runtime_config,
             is_primary: self.is_primary,
@@ -382,25 +382,20 @@ async fn writable(
     })
 }
 
-/// Whether whoever says what work starts from may name commands. Said again
-/// as it is, by somebody who may, it is agreed to.
-async fn judge_refs(
+/// The refs as they are said, also as they are saved, and whether whoever
+/// says them may name commands: then they are agreed to.
+async fn note_refs(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
-    said: bool,
     change: &mut WorkspaceChange,
 ) {
-    if !said {
-        return;
-    }
     let may = assert_company_permission(state, actor, company_id, "agents:configure");
-    let changed = change.repo_ref.is_some() || change.default_ref.is_some();
-    if !matches!(actor, Actor::Agent { .. }) && may.await.is_ok() {
-        change.refs_confirmed = Some(true);
-    } else if changed {
-        change.refs_confirmed = Some(false);
-    }
+    change.refs_said = Some(RefsSaid {
+        may: !matches!(actor, Actor::Agent { .. }) && may.await.is_ok(),
+        repo_ref: change.repo_ref.clone(),
+        default_ref: change.default_ref.clone(),
+    });
 }
 
 /// The commands of a project run in what its workspaces hold. Who says which
@@ -595,9 +590,8 @@ async fn create_workspace(
 ) -> Result<Response, ApiError> {
     let place = writable(&state, &actor, &id).await?;
     let mut new = body.restored(&Value::Null)?.checked(&actor)?;
-    let said = new.repo_ref.is_some() || new.default_ref.is_some();
+    note_refs(&state, &actor, place.company_id, &mut new).await;
     drop_unchanged(&mut new, &Value::Null);
-    judge_refs(&state, &actor, place.company_id, said, &mut new).await;
     // One more is there to be chosen.
     check_steering(&state, &actor, place, &Value::Null).await?;
     drop_known_cleanup(&state, &actor, place.company_id, &mut new, &Value::Null).await;
@@ -629,9 +623,8 @@ async fn patch_workspace(
     let body: WorkspaceBody =
         serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))?;
     let mut change = body.restored(saved)?.checked(&actor)?;
-    let said_refs = change.repo_ref.is_some() || change.default_ref.is_some();
+    note_refs(&state, &actor, place.company_id, &mut change).await;
     drop_unchanged(&mut change, saved);
-    judge_refs(&state, &actor, place.company_id, said_refs, &mut change).await;
     if moves(&change, saved) {
         check_steering(&state, &actor, place, saved).await?;
     }

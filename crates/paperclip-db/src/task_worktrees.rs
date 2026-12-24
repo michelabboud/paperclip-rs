@@ -54,6 +54,8 @@ pub struct NewWorktree {
     pub taken: bool,
     pub base: Option<String>,
     pub repo_url: Option<String>,
+    /// What is asked for, when nobody who may name commands agreed to it.
+    pub not_agreed: Option<String>,
 }
 
 /// What is known of it afterwards.
@@ -65,6 +67,9 @@ pub struct MadeWorktree {
     pub base_hash: String,
     pub branch_created: bool,
 }
+
+/// For one that no run looked at in this way.
+const NOT_KNOWN: &str = "not known";
 
 const COLUMNS: &str = "w.id, w.company_id, w.project_id, w.provider_ref, w.branch_name, \
      w.opened_at, w.source_issue_id, w.metadata_json";
@@ -80,6 +85,13 @@ const LAST_BRANCH: &str = "lastBranch";
 pub(super) const PREPARED: &str = "prepared";
 pub(super) const NOT_AGREED: &str = "notAgreed";
 
+/// What was asked for and not agreed to.
+fn mark_of(metadata: &Value) -> Option<String> {
+    let known = metadata[NOT_AGREED].as_str();
+    let unknown = || (!metadata[PREPARED].is_boolean()).then_some(NOT_KNOWN);
+    known.or_else(unknown).map(str::to_owned)
+}
+
 fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
     let metadata = opt_json(row, "metadata_json")?.unwrap_or_default();
     let last = metadata[LAST_BRANCH].as_str().map(str::to_owned);
@@ -89,7 +101,7 @@ fn worktree(row: &AnyRow) -> StoreResult<TaskWorktree> {
         branch: last.or(opt_text(row, "branch_name")?).unwrap_or_default(),
         opened: opt_text(row, "opened_at")?.is_some(),
         prepared: metadata[PREPARED] == true,
-        not_agreed: metadata[NOT_AGREED].as_str().map(str::to_owned),
+        not_agreed: mark_of(&metadata),
     })
 }
 
@@ -98,9 +110,8 @@ async fn bind_on(
     conn: &mut AnyConnection,
     owner: &WorktreeOwner,
     id: Uuid,
-    metadata: Option<Value>,
+    mut metadata: Value,
 ) -> StoreResult<()> {
-    let mut metadata = metadata.filter(Value::is_object).unwrap_or(json!({}));
     if !metadata[WORKSPACE_TASKS].is_object() {
         metadata[WORKSPACE_TASKS] = json!({});
     }
@@ -243,6 +254,35 @@ impl Store {
                 return Err(taken());
             }
         }
+        // A branch can be there from one that is closed by now.
+        let mut before = None;
+        if fresh {
+            let part = |key: &str| {
+                format!(
+                    "CASE WHEN json_valid(w.metadata_json) \
+                     THEN json_extract(w.metadata_json, '$.{key}') END"
+                )
+            };
+            let sql = format!(
+                "SELECT w.metadata_json FROM execution_workspaces w \
+                 WHERE w.strategy_type = 'git_worktree' AND w.status = 'archived' \
+                 AND (w.branch_name = ? OR {} = ?) AND (w.project_workspace_id = ? OR {} = ?) \
+                 ORDER BY w.created_at DESC, w.id DESC LIMIT 1",
+                part(LAST_BRANCH),
+                part(REPOSITORY),
+            );
+            before = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(&new.branch)
+                .bind(&new.branch)
+                .bind(owner.project_workspace_id.to_string())
+                .bind(&new.repository)
+                .fetch_optional(&mut *tx)
+                .await?;
+        }
+        let before = match &before {
+            Some(row) => mark_of(&opt_json(row, "metadata_json")?.unwrap_or_default()),
+            None => new.not_agreed.clone(),
+        };
         let (found, metadata) = match mine {
             Some(mine) => mine,
             None => {
@@ -252,7 +292,7 @@ impl Store {
                     branch: new.branch.clone(),
                     opened: false,
                     prepared: false,
-                    not_agreed: None,
+                    not_agreed: before,
                 };
                 let stamp = fmt_time(now());
                 sqlx::query(
@@ -280,6 +320,11 @@ impl Store {
                 (found, Some(json!({ REPOSITORY: new.repository })))
             }
         };
+        let mut metadata = metadata.filter(Value::is_object).unwrap_or(json!({}));
+        metadata[PREPARED] = json!(found.prepared);
+        // Its branch can be made anew before a run says how that went.
+        let mark = found.not_agreed.as_ref().or(new.not_agreed.as_ref());
+        metadata[NOT_AGREED] = json!(mark);
         bind_on(&mut tx, owner, found.id, metadata).await?;
         // One that was never made, and is not wanted under that name now.
         sqlx::query(

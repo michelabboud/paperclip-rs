@@ -44,8 +44,20 @@ pub struct TaskFolder {
     pub repo_ref: Option<String>,
     /// Somebody who may name commands said that.
     pub refs_confirmed: bool,
+    /// The same of the base and the names of branches in the settings of the
+    /// project.
+    pub policy_confirmed: bool,
     /// The task asks for this one, or its project for tasks that do not say.
     pub named: bool,
+}
+
+/// The refs as somebody said them, also as they are.
+#[derive(Debug, Clone, Default)]
+pub struct RefsSaid {
+    /// They may name commands.
+    pub may: bool,
+    pub repo_ref: Option<Option<String>>,
+    pub default_ref: Option<Option<String>>,
 }
 
 /// New values. What is `None` stays; `Some(None)` clears.
@@ -57,8 +69,7 @@ pub struct WorkspaceChange {
     pub repo_url: Option<Option<String>>,
     pub repo_ref: Option<Option<String>>,
     pub default_ref: Option<Option<String>>,
-    /// Whether who says the refs, or says them again, may name commands.
-    pub refs_confirmed: Option<bool>,
+    pub refs_said: Option<RefsSaid>,
     pub visibility: Option<String>,
     pub setup_command: Option<Option<String>>,
     pub cleanup_command: Option<Option<String>>,
@@ -236,6 +247,11 @@ fn derived_name(cwd: Option<&str>, repo_url: Option<&str>) -> String {
 }
 
 impl Saved {
+    /// What work starts from.
+    fn used_ref(&self) -> Option<&String> {
+        self.repo_ref.as_ref().or(self.default_ref.as_ref())
+    }
+
     /// Bring a change in. What a workspace is made of has to be there.
     fn apply(
         &mut self,
@@ -255,14 +271,29 @@ impl Saved {
             self.cwd = cwd;
         }
         set(&mut self.repo_url, &change.repo_url);
+        let before = self.used_ref().cloned();
         set(&mut self.repo_ref, &change.repo_ref);
         set(&mut self.default_ref, &change.default_ref);
+        if self.used_ref() != before.as_ref() {
+            self.refs_unconfirmed = true;
+        }
+        if let Some(said) = change.refs_said.as_ref().filter(|said| said.may) {
+            // The one that work starts from, as it is saved now, and not only
+            // the other.
+            let word = if self.repo_ref.is_some() {
+                &said.repo_ref
+            } else {
+                &said.default_ref
+            };
+            if let Some(word) = word
+                && filled(word.clone()).as_ref() == self.used_ref()
+            {
+                self.refs_unconfirmed = false;
+            }
+        }
         set(&mut self.setup_command, &change.setup_command);
         set(&mut self.cleanup_command, &change.cleanup_command);
         self.cleanup_confirmed |= change.cleanup_command.is_some();
-        if let Some(confirmed) = change.refs_confirmed {
-            self.refs_unconfirmed = !confirmed;
-        }
         set(&mut self.remote_provider, &change.remote_provider);
         set(&mut self.remote_workspace_ref, &change.remote_workspace_ref);
         set(&mut self.shared_workspace_key, &change.shared_workspace_key);
@@ -634,7 +665,7 @@ impl Store {
     ) -> StoreResult<Vec<TaskFolder>> {
         let rows = sqlx::query(
             "SELECT w.id, w.cwd, w.repo_url, COALESCE(w.repo_ref, w.default_ref) AS repo_ref, \
-               w.refs_unconfirmed, \
+               w.refs_unconfirmed, p.workspace_refs_unconfirmed, \
                CASE WHEN w.id = COALESCE(i.project_workspace_id, \
                  CASE WHEN json_valid(p.execution_workspace_policy) THEN lower(json_extract( \
                    p.execution_workspace_policy, '$.defaultProjectWorkspaceId')) END) \
@@ -656,6 +687,7 @@ impl Store {
                 repo_url: opt_text(row, "repo_url")?,
                 repo_ref: opt_text(row, "repo_ref")?,
                 refs_confirmed: row.try_get::<i64, _>("refs_unconfirmed")? == 0,
+                policy_confirmed: row.try_get::<i64, _>("workspace_refs_unconfirmed")? == 0,
                 named: row.try_get::<i64, _>("named")? != 0,
             };
             if found.named || found.cwd.is_some() {
@@ -717,6 +749,51 @@ async fn oldest_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_ref_that_is_used_is_agreed_to() {
+        let text = |text: &str| Some(Some(text.to_owned()));
+        let say = |saved: &mut Saved, may: bool, repo: Option<&str>, usual: Option<&str>| {
+            let (repo_ref, default_ref) = (repo.and_then(text), usual.and_then(text));
+            let change = WorkspaceChange {
+                repo_url: text("https://host.test/a"),
+                repo_ref: repo_ref.clone(),
+                default_ref: default_ref.clone(),
+                refs_said: Some(RefsSaid {
+                    may,
+                    repo_ref,
+                    default_ref,
+                }),
+                ..WorkspaceChange::default()
+            };
+            saved.apply(&change, false).unwrap();
+            !saved.refs_unconfirmed
+        };
+        let mut saved = Saved {
+            visibility: "default".to_owned(),
+            refs_unconfirmed: true,
+            ..Saved::default()
+        };
+        assert!(!say(&mut saved, false, Some("theirs"), None));
+        assert!(!say(&mut saved, true, None, Some("main")));
+        assert!(!say(&mut saved, false, Some("theirs"), None));
+        assert!(say(&mut saved, true, Some("theirs"), None));
+        // The other one is not used, so it changes nothing.
+        assert!(say(&mut saved, false, None, Some("other")));
+        // It is used once the first is taken back.
+        let back = WorkspaceChange {
+            repo_ref: Some(None),
+            refs_said: Some(RefsSaid {
+                may: true,
+                repo_ref: Some(None),
+                default_ref: None,
+            }),
+            ..WorkspaceChange::default()
+        };
+        saved.apply(&back, false).unwrap();
+        assert!(saved.refs_unconfirmed);
+        assert!(say(&mut saved, true, None, Some("other")));
+    }
 
     #[test]
     fn a_package_does_not_say_what_runs() {

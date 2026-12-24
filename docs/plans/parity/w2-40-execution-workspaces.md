@@ -216,18 +216,23 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 - K8 A task whose branch was named by somebody without that right gets no
   worktree with commands until somebody with it saves the settings of the
   task. Taking the name back does not change that, as work began there.
-- K10 The same goes for the ref of the project's workspace. One that is there
+- K10 The same goes for the ref of the project's workspace, and for the base
+  and the names of branches in the project's settings. One that is there
   already counts as not agreed to until it is saved once more. In a project
   with commands, changing a workspace's folder, address, refs or whether it is
   the primary one, adding or deleting one, and choosing the usual one take the
   right to name commands, and agents may not.
-- K11 A worktree remembers that it was made from what nobody agreed to. It
+- K11 A worktree, and its branch after it was closed, remembers that it was made from what nobody agreed to. It
   gets commands once the same is agreed to, and otherwise is closed without
   any. Closing runs none either when its task is gone.
 - K12 The work is saved again after the commands of a closing. What was saved
-  before and no branch has any more goes on `<rescue branch>-before`. They run
+  before and no branch has any more goes on `<rescue branch>-before`;
+  meanwhile `refs/paperclip/closing/<workspace>` holds it. They run
   again when the server stopped in between.
 - K9 Commands in the settings of an agent are refused at the run.
+- K13 A branch that is there and that no workspace here was on is used as it
+  is, also with commands. Who can make branches in the repository of the
+  project, as each agent that works in it, can also change what is on others.
 
 ## Decisions for the worktree of a run (E2d)
 
