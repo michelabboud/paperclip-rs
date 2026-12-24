@@ -6503,6 +6503,32 @@ async fn a_run_gets_the_worktree_of_its_task() {
     assert!(folder.join("mine").exists());
     assert_eq!(known().await.len(), 1);
 
+    // Also when it was tied to another one meanwhile.
+    let untied = "UPDATE issues SET execution_workspace_id = NULL WHERE id = ?";
+    w.exec(untied, &[&task.to_string()]).await;
+    assert_eq!(work(task).await.unwrap(), expected);
+    assert_eq!(bound(task).await.as_ref(), Some(&rows[0].0));
+    assert_eq!(known().await.len(), 1);
+
+    // When the branch is gone with the folder, that is said.
+    for args in [
+        &["worktree", "remove", "--force", &path][..],
+        &["branch", "-q", "-D", &branch],
+    ] {
+        let mut git = std::process::Command::new("git");
+        let done = git.args(args).current_dir(&repository).status();
+        assert!(done.unwrap().success());
+    }
+    assert_eq!(work(task).await.unwrap(), expected);
+    let told: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM heartbeat_run_events WHERE level = 'warn' \
+         AND message LIKE '%earlier commits of this task are not in it%'",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(told, 1);
+
     // Another task does not get into it by its name, nor into one nobody
     // here knows of.
     let other = w.task("Next", Some(site)).await;
@@ -6512,11 +6538,17 @@ async fn a_run_gets_the_worktree_of_its_task() {
         .current_dir(&repository)
         .status();
     assert!(loose.unwrap().success());
-    for (template, why) in [
-        (&*branch, "another task"),
-        ("loose", "is no worktree of it"),
+    // Nor to its commits by a folder elsewhere.
+    let elsewhere = home.join("trees");
+    for (template, parent, why) in [
+        (&*branch, None, "another task"),
+        (&*branch, Some(&elsewhere), "another task"),
+        ("loose", None, "is no worktree of it"),
     ] {
-        policy(json!({ "type": "git_worktree", "branchTemplate": template })).await;
+        policy(json!({
+            "type": "git_worktree", "branchTemplate": template, "worktreeParentDir": parent,
+        }))
+        .await;
         let said = work(other).await.unwrap_err();
         assert!(said.contains(why), "{said}");
         assert_eq!(known().await.len(), 1);
