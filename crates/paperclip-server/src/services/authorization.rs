@@ -1103,6 +1103,18 @@ pub async fn redact_issue_references(
                 && !Uuid::parse_str(id).is_ok_and(|id| readable.contains(&id))
             {
                 row.remove(key);
+                // They tell of the project: its folders and its branches.
+                if key == "projectId" {
+                    for name in [
+                        "projectWorkspaceId",
+                        "executionWorkspacePreference",
+                        "executionWorkspaceSettings",
+                    ] {
+                        if let Some(value) = row.get_mut(name) {
+                            *value = Value::Null;
+                        }
+                    }
+                }
             }
         }
     }

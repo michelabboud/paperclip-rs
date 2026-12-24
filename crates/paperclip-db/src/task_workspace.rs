@@ -102,32 +102,160 @@ pub(super) async fn save_on(
     Ok(())
 }
 
+/// What a new task takes over from the one it is placed under, in the same
+/// project: how work is set up, never where (TS
+/// `buildIndependentTaskWorkspaceSettings`). A branch somebody named is the
+/// other task's own.
+pub fn inherited(parent: &TaskWorkspace) -> TaskWorkspace {
+    if parent.project_workspace_id.is_none() {
+        return TaskWorkspace::default();
+    }
+    let mut settings = parent.settings.clone().unwrap_or_default();
+    if let Some(settings) = settings.as_object_mut() {
+        let mode = settings.get("mode").and_then(Value::as_str);
+        if matches!(mode, Some("inherit" | "operator_branch" | "reuse_existing")) {
+            settings.remove("mode");
+        }
+        settings.retain(|_, value| !value.is_null());
+    }
+    let some = settings.as_object().is_some_and(|parts| !parts.is_empty());
+    TaskWorkspace {
+        project_workspace_id: parent.project_workspace_id,
+        preference: None,
+        settings: some.then_some(settings),
+    }
+}
+
+impl TaskWorkspaceChange {
+    /// The fields that differ from what is saved, by their names.
+    pub fn changed(&self, saved: &TaskWorkspace) -> Vec<&'static str> {
+        let differs = [
+            (
+                "projectWorkspaceId",
+                self.project_workspace_id
+                    .is_some_and(|new| new != saved.project_workspace_id),
+            ),
+            (
+                "executionWorkspacePreference",
+                self.preference
+                    .as_ref()
+                    .is_some_and(|new| *new != saved.preference),
+            ),
+            (
+                "executionWorkspaceSettings",
+                self.settings
+                    .as_ref()
+                    .is_some_and(|new| *new != saved.settings),
+            ),
+        ];
+        let differs = differs.into_iter().filter(|(_, differs)| *differs);
+        differs.map(|(name, _)| name).collect()
+    }
+}
+
+async fn read_on(conn: &mut AnyConnection, issue_id: Uuid) -> StoreResult<TaskWorkspace> {
+    let row = sqlx::query(
+        "SELECT project_workspace_id, execution_workspace_preference, \
+         execution_workspace_settings FROM issues WHERE id = ?",
+    )
+    .bind(issue_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound(format!("issue {issue_id}")))?;
+    let workspace = opt_text(&row, "project_workspace_id")?;
+    let workspace = workspace.map(|id| super::parse_uuid("project_workspace_id", &id));
+    Ok(TaskWorkspace {
+        project_workspace_id: workspace.transpose()?,
+        preference: opt_text(&row, "execution_workspace_preference")?,
+        settings: opt_json(&row, "execution_workspace_settings")?,
+    })
+}
+
+/// What a new task gets when whoever makes it says nothing of it.
+pub(super) async fn taken_over_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    parent_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+) -> StoreResult<TaskWorkspaceChange> {
+    let (Some(parent), Some(project)) = (parent_id, project_id) else {
+        return Ok(TaskWorkspaceChange::default());
+    };
+    let same: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM issues WHERE id = ? AND project_id = ? AND company_id = ?",
+    )
+    .bind(parent.to_string())
+    .bind(project.to_string())
+    .bind(company_id.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if same.is_none() {
+        return Ok(TaskWorkspaceChange::default());
+    }
+    let taken = inherited(&read_on(conn, parent).await?);
+    Ok(TaskWorkspaceChange {
+        project_workspace_id: taken.project_workspace_id.map(Some),
+        preference: None,
+        settings: taken.settings.map(Some),
+    })
+}
+
+fn changed_meanwhile() -> StoreError {
+    StoreError::Conflict(
+        "Somebody else changed this meanwhile. Read it again, then change it.".to_owned(),
+    )
+}
+
 impl Store {
-    pub async fn task_workspace(&self, issue_id: Uuid) -> StoreResult<TaskWorkspace> {
+    /// The policy of a project, in place of the one that was looked at.
+    pub async fn replace_project_policy(
+        &self,
+        company_id: Uuid,
+        project_id: Uuid,
+        saved: &Value,
+        policy: &Value,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query(
-            "SELECT project_workspace_id, execution_workspace_preference, \
-             execution_workspace_settings FROM issues WHERE id = ?",
+            "SELECT execution_workspace_policy FROM projects WHERE id = ? AND company_id = ?",
         )
-        .bind(issue_id.to_string())
-        .fetch_optional(self.pool())
+        .bind(project_id.to_string())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| StoreError::NotFound(format!("issue {issue_id}")))?;
-        let workspace = opt_text(&row, "project_workspace_id")?;
-        let workspace = workspace.map(|id| super::parse_uuid("project_workspace_id", &id));
-        Ok(TaskWorkspace {
-            project_workspace_id: workspace.transpose()?,
-            preference: opt_text(&row, "execution_workspace_preference")?,
-            settings: opt_json(&row, "execution_workspace_settings")?,
-        })
+        .ok_or_else(|| StoreError::NotFound(format!("project {project_id}")))?;
+        let now_saved = opt_json(&row, "execution_workspace_policy")?.unwrap_or_default();
+        if now_saved != *saved {
+            return Err(changed_meanwhile());
+        }
+        sqlx::query(
+            "UPDATE projects SET execution_workspace_policy = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind((!policy.is_null()).then(|| policy.to_string()))
+        .bind(fmt_time(now()))
+        .bind(project_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        Ok(tx.commit().await?)
     }
 
+    pub async fn task_workspace(&self, issue_id: Uuid) -> StoreResult<TaskWorkspace> {
+        let mut conn = self.pool().acquire().await?;
+        read_on(&mut conn, issue_id).await
+    }
+
+    /// In place of what was looked at.
     pub async fn change_task_workspace(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
+        saved: &TaskWorkspace,
         change: &TaskWorkspaceChange,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
+        if read_on(&mut tx, issue_id).await? != *saved {
+            return Err(changed_meanwhile());
+        }
         save_on(&mut tx, company_id, issue_id, change).await?;
         Ok(tx.commit().await?)
     }

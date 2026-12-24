@@ -2,7 +2,7 @@
 //! `services/execution-workspace-policy.ts`, `validators/project.ts` and
 //! `routes/workspace-command-authz.ts`).
 
-use paperclip_db::task_workspace::{TaskWorkspace, TaskWorkspaceChange};
+use paperclip_db::task_workspace::{TaskWorkspace, TaskWorkspaceChange, inherited};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -12,6 +12,8 @@ use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_project_workspaces::{check_folder, check_ref};
 use crate::services::agent_config::{masked, unmasked};
+use crate::services::authorization::read_scope;
+use crate::services::trust_preset::agent_has_standard_trust;
 
 const MAX_TEXT: usize = 4096;
 const MAX_SETTINGS: usize = 64 * 1024;
@@ -69,6 +71,21 @@ fn text(value: &Value, field: &str) -> Checked {
     }
 }
 
+/// A template without what stands for something else.
+fn fixed_text(template: &str) -> String {
+    let mut left = template;
+    let mut fixed = String::new();
+    while let Some((before, rest)) = left.split_once("{{") {
+        let Some((_, after)) = rest.split_once("}}") else {
+            break;
+        };
+        fixed.push_str(before);
+        fixed.push('x');
+        left = after;
+    }
+    fixed + left
+}
+
 fn strategy(value: &Value, field: &str, kinds: &[&str]) -> Checked {
     let Some(parts) = value.as_object() else {
         return if value.is_null() {
@@ -85,8 +102,8 @@ fn strategy(value: &Value, field: &str, kinds: &[&str]) -> Checked {
         text(&value[*key], &format!("{field}.{key}"))?;
     }
     for key in ["baseRef", "branchTemplate"] {
-        let name = value[key].as_str().unwrap_or_default();
-        check_ref(name).map_err(|_| format!("{field}.{key} is not a valid name"))?;
+        let name = fixed_text(value[key].as_str().unwrap_or_default());
+        check_ref(&name).map_err(|_| format!("{field}.{key} is not a valid name"))?;
     }
     if let Some(folder) = filled(&value["worktreeParentDir"]) {
         let wrong = || format!("{field}.worktreeParentDir must be an absolute path without ..");
@@ -211,7 +228,8 @@ fn check_mode(value: &Value, field: &str) -> Checked {
 /// Commands run as the server's own user, so whoever names one needs the
 /// right that it takes to name the command of an agent; and only who runs
 /// the installation says where else on the host something is made. What
-/// stays as it was needs no right.
+/// stays as it was needs no right. A command that is there runs in what the
+/// branch holds, so naming another one steers it.
 async fn check_rights(
     state: &AppState,
     actor: &Actor,
@@ -223,7 +241,8 @@ async fn check_rights(
     let changed = |key: &str| strategy(new, key) != strategy(saved, key);
     let commands =
         COMMANDS.into_iter().any(changed) || new["workspaceRuntime"] != saved["workspaceRuntime"];
-    if commands {
+    let steered = has_commands(new) && ["baseRef", "branchTemplate"].into_iter().any(changed);
+    if commands || steered {
         if matches!(actor, Actor::Agent { .. }) {
             return Err(ApiError::forbidden(
                 "Agent keys cannot modify host-executed workspace commands",
@@ -237,6 +256,12 @@ async fn check_rights(
     Ok(())
 }
 
+fn has_commands(settings: &Value) -> bool {
+    let strategy = &settings["workspaceStrategy"];
+    let mut commands = COMMANDS.into_iter();
+    commands.any(|key| filled(&strategy[key]).is_some())
+}
+
 /// The policy of a project as it is to be saved, from what somebody sent.
 pub async fn new_project_policy(
     state: &AppState,
@@ -247,6 +272,7 @@ pub async fn new_project_policy(
 ) -> Result<Value, ApiError> {
     let new = unmasked(sent, saved)?;
     if new.is_null() {
+        check_rights(state, actor, company_id, &new, saved).await?;
         return Ok(new);
     }
     check_project_policy(&new)
@@ -264,6 +290,94 @@ pub struct SentWorkspace {
     pub settings: Option<Option<Value>>,
 }
 
+impl SentWorkspace {
+    fn is_empty(&self) -> bool {
+        self.project_workspace_id.is_none() && self.preference.is_none() && self.settings.is_none()
+    }
+}
+
+/// Choices of the original that have no effect here yet.
+pub fn refuse_later(fields: [(&str, &Option<Value>); 3]) -> Result<(), ApiError> {
+    match fields.iter().find(|(_, value)| value.is_some()) {
+        Some((name, _)) => Err(ApiError::validation(format!("{name} is not supported yet"))),
+        None => Ok(()),
+    }
+}
+
+/// A task says where its next run works, so an agent whose work is not
+/// trusted does not say it, nor does who may not see the project.
+async fn check_place(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if let Actor::Agent {
+        agent_id, run_id, ..
+    } = *actor
+        && !agent_has_standard_trust(&state.store, company_id, agent_id, run_id).await?
+    {
+        return Err(ApiError::forbidden(
+            "Low-trust agents cannot choose where a task is worked on",
+        ));
+    }
+    if let Some(project) = project_id {
+        let denied = || ApiError::forbidden("You may not choose where this task is worked on");
+        let scope = read_scope(actor).ok_or_else(denied)?;
+        let store = &state.store;
+        if !store.project_readable(company_id, &scope, project).await? {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
+/// What a new task gets: what somebody sent over what it takes over from
+/// `parent`, which is in the same project.
+pub async fn new_task_workspace(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    project_id: Option<Uuid>,
+    sent: SentWorkspace,
+    parent: Option<&TaskWorkspace>,
+) -> Result<TaskWorkspaceChange, ApiError> {
+    // What is taken over needs no right; what somebody names does.
+    let none = TaskWorkspace::default();
+    let own = task_workspace_change(state, actor, company_id, project_id, sent, &none).await?;
+    let mut taken = parent.map(inherited).unwrap_or_default();
+    // Another folder is another start; what was meant for the one of the
+    // parent does not go along.
+    let elsewhere = own
+        .project_workspace_id
+        .is_some_and(|id| id != taken.project_workspace_id);
+    if elsewhere {
+        taken = TaskWorkspace::default();
+    }
+    let settings = match own.settings {
+        None => taken.settings,
+        // Nothing, and not what the parent has.
+        Some(None) => None,
+        Some(own) => {
+            let before = taken.settings.clone().unwrap_or_default();
+            let settings = merged(taken.settings, own);
+            let new = settings.clone().unwrap_or_default();
+            if has_commands(&before) {
+                check_rights(state, actor, company_id, &new, &before).await?;
+            }
+            settings
+        }
+    };
+    Ok(TaskWorkspaceChange {
+        project_workspace_id: Some(
+            own.project_workspace_id
+                .unwrap_or(taken.project_workspace_id),
+        ),
+        preference: own.preference,
+        settings: Some(settings),
+    })
+}
+
 /// The change to a task of `project_id`, looked at in all ways.
 pub async fn task_workspace_change(
     state: &AppState,
@@ -274,6 +388,10 @@ pub async fn task_workspace_change(
     saved: &TaskWorkspace,
 ) -> Result<TaskWorkspaceChange, ApiError> {
     let mut change = TaskWorkspaceChange::default();
+    if sent.is_empty() {
+        return Ok(change);
+    }
+    check_place(state, actor, company_id, project_id).await?;
     if let Some(workspace) = sent.project_workspace_id {
         let wrong = || ApiError::validation("projectWorkspaceId must be a valid uuid");
         let workspace = workspace.map(|id| {
@@ -314,31 +432,34 @@ pub async fn task_workspace_change(
         check_rights(state, actor, company_id, &new, &before).await?;
         change.settings = Some(settings);
     }
-    Ok(change)
-}
-
-/// What a new task takes over from the one it is placed under, in the same
-/// project: how work is set up, never where (TS
-/// `buildIndependentTaskWorkspaceSettings`). A branch somebody named is the
-/// other task's own.
-pub fn inherited(parent: &TaskWorkspace) -> TaskWorkspace {
-    if parent.project_workspace_id.is_none() {
-        return TaskWorkspace::default();
-    }
-    let mut settings = parent.settings.clone().unwrap_or_default();
-    if let Some(settings) = settings.as_object_mut() {
-        let mode = settings.get("mode").and_then(Value::as_str);
-        if matches!(mode, Some("inherit" | "operator_branch" | REUSE)) {
-            settings.remove("mode");
+    let settings = change.settings.clone().unwrap_or(saved.settings.clone());
+    let moved = change
+        .project_workspace_id
+        .is_some_and(|id| id != saved.project_workspace_id);
+    // The commands of the task would run in another repository, or those of
+    // its project on another branch.
+    let steered = moved && has_commands(&settings.clone().unwrap_or_default());
+    let steered = steered || {
+        let of_project = match project_id {
+            Some(id) => state.store.get_project_execution_policy(id).await?,
+            None => None,
+        };
+        let named = |settings: &Option<Value>| {
+            let settings = settings.clone().unwrap_or_default();
+            ["baseRef", "branchTemplate"].map(|key| settings["workspaceStrategy"][key].clone())
+        };
+        of_project.is_some_and(|policy| has_commands(&policy))
+            && named(&settings) != named(&saved.settings)
+    };
+    if steered {
+        if matches!(actor, Actor::Agent { .. }) {
+            return Err(ApiError::forbidden(
+                "Agent keys cannot choose what host-executed workspace commands run on",
+            ));
         }
-        settings.retain(|_, value| !value.is_null());
+        assert_company_permission(state, actor, company_id, "agents:configure").await?;
     }
-    let some = settings.as_object().is_some_and(|parts| !parts.is_empty());
-    TaskWorkspace {
-        project_workspace_id: parent.project_workspace_id,
-        preference: None,
-        settings: some.then_some(settings),
-    }
+    Ok(change)
 }
 
 /// What a task says itself over what it takes over (TS
@@ -386,7 +507,7 @@ mod tests {
         for fine in [
             json!({}),
             json!({ "enabled": true, "defaultMode": "isolated_workspace", "workspaceStrategy": {
-                "type": "git_worktree", "baseRef": "origin/main", "branchTemplate": "{{issue.identifier}}-{{slug}}",
+                "type": "git_worktree", "baseRef": "origin/main", "branchTemplate": "{{ issue.identifier }}-{{slug}}",
                 "worktreeParentDir": "/srv/trees", "provisionCommand": "make", "teardownCommand": null,
             } }),
             json!({ "authorizationPolicy": { "trustPreset": "standard" }, "environmentId": null }),
@@ -411,6 +532,10 @@ mod tests {
             (
                 json!({ "workspaceStrategy": { "baseRef": "--upload-pack=x" } }),
                 "baseRef is not a valid name",
+            ),
+            (
+                json!({ "workspaceStrategy": { "branchTemplate": "{{slug}} x" } }),
+                "branchTemplate is not a valid name",
             ),
             (
                 json!({ "workspaceStrategy": { "worktreeParentDir": "../x" } }),

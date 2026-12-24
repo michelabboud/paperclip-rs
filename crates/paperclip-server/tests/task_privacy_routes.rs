@@ -6585,4 +6585,111 @@ async fn people_choose_where_a_task_is_worked_on() {
     assert_eq!(read["projectWorkspaceId"], Value::Null);
     assert_eq!(read["executionWorkspaceSettings"], Value::Null);
     assert_eq!(read["executionWorkspacePreference"], "isolated_workspace");
+    let told: String = sqlx::query_scalar(
+        "SELECT details FROM activity_log WHERE action = 'issue.updated' \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(w.store.pool())
+    .await
+    .unwrap();
+    let told: Value = serde_json::from_str(&told).unwrap();
+    let changed = json!(["projectWorkspaceId", "executionWorkspaceSettings"]);
+    assert_eq!(told["changedWorkspace"], changed);
+
+    // Saying nothing is a choice too, and what is not here yet is said.
+    let with_command = strategy(json!({ "provisionCommand": "make" }));
+    let set = async |key: &str, body: Value| w.send("PATCH", &one, key, Some(body)).await.0;
+    assert_eq!(
+        set(STRANGER, json!({ "projectWorkspaceId": folder })).await,
+        ok
+    );
+    assert_eq!(set(STRANGER, with_command).await, ok);
+    let child = below(json!({
+        "title": "Part", "projectId": site, "executionWorkspaceSettings": null,
+    }));
+    assert_eq!(child.await["executionWorkspaceSettings"], Value::Null);
+    for name in [
+        "executionWorkspaceId",
+        "workspaceSelection",
+        "inheritExecutionWorkspaceFromIssueId",
+    ] {
+        assert_eq!(set(STRANGER, json!({ name: site })).await, invalid);
+        assert_eq!(set(STRANGER, json!({ name: null })).await, ok);
+    }
+
+    // A command that is there runs on what is named, and goes only by the
+    // right it came with.
+    let children = format!("{one}/children");
+    let settings = json!({ "workspaceStrategy": { "baseRef": "mine" } });
+    let steered = json!({
+        "title": "Part", "projectId": site, "executionWorkspaceSettings": settings,
+    });
+    let (status, _) = w.send("POST", &children, PLAIN, Some(steered)).await;
+    assert_eq!(status, forbidden);
+    let elsewhere = json!({ "projectWorkspaceId": null });
+    assert_eq!(set(PLAIN, elsewhere).await, forbidden);
+    let none = json!({ "executionWorkspacePolicy": null });
+    let (status, _) = w.send("PATCH", &project, PLAIN, Some(none.clone())).await;
+    assert_eq!(status, forbidden);
+
+    // What was changed meanwhile is not written over.
+    let id: Uuid = task["id"].as_str().unwrap().parse().unwrap();
+    let known = w.store.task_workspace(id).await.unwrap();
+    assert_eq!(set(STRANGER, strategy(json!({}))).await, ok);
+    let late = paperclip_db::task_workspace::TaskWorkspaceChange {
+        settings: Some(known.settings.clone()),
+        ..Default::default()
+    };
+    let store = &w.store;
+    let late = store.change_task_workspace(w.company, id, &known, &late);
+    assert!(late.await.is_err());
+    let late = store.replace_project_policy(w.company, site, &Value::Null, &json!({}));
+    assert!(late.await.is_err());
+    let (status, _) = w.send("PATCH", &project, STRANGER, Some(none)).await;
+    assert_eq!(status, ok);
+
+    // A project can be made with its policy.
+    let projects = format!("/api/companies/{}/projects", w.company);
+    let mut new = policy(plain.clone());
+    new["name"] = json!("Third");
+    let (status, made) = w.send("POST", &projects, STRANGER, Some(new.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(
+        made["executionWorkspacePolicy"],
+        new["executionWorkspacePolicy"]
+    );
+    let (status, _) = w.send("POST", &projects, AGENT, Some(new)).await;
+    assert_eq!(status, forbidden);
+
+    // An agent says it for its own task, while its work is trusted, and
+    // names no command.
+    let assigned = "UPDATE issues SET assignee_agent_id = ? WHERE id = ?";
+    w.exec(assigned, &[&w.agent.to_string(), &id.to_string()])
+        .await;
+    let shared = json!({ "executionWorkspaceSettings": { "mode": "shared_workspace" } });
+    assert_eq!(set(AGENT, shared.clone()).await, ok);
+    let command = strategy(json!({ "teardownCommand": "x" }));
+    assert_eq!(set(AGENT, command).await, forbidden);
+    let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+    w.exec(
+        "UPDATE agents SET permissions = ? WHERE id = ?",
+        &[&low.to_string(), &w.agent.to_string()],
+    )
+    .await;
+    assert_eq!(set(AGENT, shared.clone()).await, forbidden);
+
+    // Who sees a task and not its project is not told of the project, nor
+    // chooses there.
+    let vault = w.private_project().await;
+    let open = w.task("Open", Some(vault)).await;
+    let set = "UPDATE issues SET execution_workspace_settings = ? WHERE id = ?";
+    let hidden = json!({ "workspaceStrategy": { "baseRef": "hidden-word" } });
+    w.exec(set, &[&hidden.to_string(), &open.to_string()]).await;
+    let path = format!("/api/issues/{open}");
+    let (status, read) = w.send("GET", &path, STRANGER, None).await;
+    assert_eq!(status, ok);
+    assert!(read["projectId"].is_null(), "{read}");
+    assert!(!read.to_string().contains("hidden-word"), "{read}");
+    let (status, _) = w.send("PATCH", &path, STRANGER, Some(shared)).await;
+    assert_eq!(status, forbidden);
 }

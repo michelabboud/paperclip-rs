@@ -2015,6 +2015,40 @@ fn body_private(body: &Value) -> Result<Option<bool>, ApiError> {
     }
 }
 
+/// `executionWorkspacePolicy` in a project body, as it is to be saved. Only
+/// people set it, with the trust it gives and the commands it names.
+async fn sent_policy(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    body: &Value,
+    saved: &Value,
+) -> Result<Option<Value>, ApiError> {
+    let Some(sent) = body.get("executionWorkspacePolicy") else {
+        return Ok(None);
+    };
+    if matches!(actor, Actor::Agent { .. }) {
+        return Err(ApiError::forbidden(
+            "executionWorkspacePolicy can only be set by board users",
+        ));
+    }
+    match sent {
+        Value::Null => {}
+        Value::Object(_) => {
+            crate::services::trust_preset::validate_trust_policy(sent).map_err(|reason| {
+                ApiError::validation(format!("invalid executionWorkspacePolicy: {reason}"))
+            })?;
+        }
+        _ => {
+            return Err(ApiError::validation(
+                "field executionWorkspacePolicy must be an object or null",
+            ));
+        }
+    }
+    let new = new_project_policy(state, actor, company_id, sent, saved).await?;
+    Ok(Some(new))
+}
+
 async fn create_project(
     State(state): State<AppState>,
     actor: Actor,
@@ -2029,6 +2063,7 @@ async fn create_project(
     let goal_id = opt_uuid(&body, "goalId")?;
     let lead_agent_id = opt_uuid(&body, "leadAgentId")?;
     let description = opt_str(&body, "description")?;
+    let policy = sent_policy(&state, &actor, cid, &body, &Value::Null).await?;
     let by = IssueCreator {
         private: body_private(&body)? == Some(true),
         ..crate::services::authorization::issue_creator(&actor)
@@ -2053,10 +2088,20 @@ async fn create_project(
         }
         None => project,
     };
+    if let Some(policy) = &policy {
+        let store = &state.store;
+        store
+            .replace_project_policy(cid, project.id, &Value::Null, policy)
+            .await?;
+    }
     let details = json!({ "goalId": project.goal_id });
     let entity = ("project", project.id);
     note_change(&state, &actor, cid, "project.created", entity, &details).await;
-    created(to_json(&project)?)
+    let mut value = to_json(&project)?;
+    if policy.is_some() {
+        value["executionWorkspacePolicy"] = workspace_policy::shown(policy.as_ref());
+    }
+    created(value)
 }
 
 async fn get_project(
@@ -2087,39 +2132,10 @@ async fn patch_project(
     if private.is_some() {
         crate::routes_privacy::require_project_privacy_manager(&state, &actor, &project).await?;
     }
-    // sourceTrust writer gate (Phase 11 S1.5, D2 board-only):
-    // `executionWorkspacePolicy` present (any value incl. null)
-    // from an agent answers 403 before any mutation; board values
-    // validate the trust subtree here and apply after the update.
-    // Null clears via the widened setter (S1.6.2).
-    let mut policy_value = body.get("executionWorkspacePolicy").cloned();
-    if policy_value.is_some() {
-        if matches!(actor, Actor::Agent { .. }) {
-            return Err(ApiError::forbidden(
-                "executionWorkspacePolicy can only be set by board users",
-            ));
-        }
-        match &policy_value {
-            Some(Value::Null) => {}
-            Some(value @ Value::Object(_)) => {
-                crate::services::trust_preset::validate_trust_policy(value).map_err(|reason| {
-                    ApiError::validation(format!("invalid executionWorkspacePolicy: {reason}"))
-                })?;
-            }
-            Some(_) => {
-                return Err(ApiError::validation(
-                    "field executionWorkspacePolicy must be an object or null",
-                ));
-            }
-            None => unreachable!("presence checked above"),
-        }
-    }
-    if let Some(sent) = &policy_value {
-        let saved = state.store.get_project_execution_policy(id).await?;
-        let saved = saved.unwrap_or_default();
-        let new = new_project_policy(&state, &actor, project.company_id, sent, &saved).await?;
-        policy_value = Some(new);
-    }
+    let saved_policy = state.store.get_project_execution_policy(id).await?;
+    let saved_policy = saved_policy.unwrap_or_default();
+    let policy_value =
+        sent_policy(&state, &actor, project.company_id, &body, &saved_policy).await?;
     let name = opt_str(&body, "name")?;
     let description = present_str(&body, "description")?;
     let status: Option<ProjectStatus> = opt_enum(&body, "status")?;
@@ -2143,7 +2159,7 @@ async fn patch_project(
     if let Some(policy) = &policy_value {
         state
             .store
-            .set_project_execution_policy(project.company_id, id, policy)
+            .replace_project_policy(project.company_id, id, &saved_policy, policy)
             .await?;
     }
     let details = changed_keys(&body);

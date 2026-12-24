@@ -158,8 +158,10 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
 ## Decisions for the policy and the choice (E2b)
 
 - P1 Who names or changes a command needs the right to configure agents, and
-  no agent does. Another parent folder for worktrees takes an administrator
-  of the installation. What is sent back unchanged needs neither.
+  no agent does. The same goes for the base, the branch or the repository a
+  command that is there would run on. Another parent folder for worktrees
+  takes an administrator of the installation. What is sent back unchanged
+  needs neither.
 - P2 A choice of a task that has no effect yet (`reuse_existing`, network
   limits, an environment, services of its own) is refused, not saved and left
   out. The policy of a project is saved whole, as imports bring it; the run
@@ -168,9 +170,15 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   in TS. A changed policy counts for all tasks that say nothing themselves.
 - P5 A package that is imported brings no command and no folder of the host
   into the policy of a project. TS keeps them.
-- P4 A task below another one in the same project takes over the workspace of
-  the project and how work is set up, not a branch somebody named, nor the
-  working copy.
+- P6 An agent whose work is not trusted does not choose where a task is
+  worked on. Who sees a task and not its project is not told of it and does
+  not choose either.
+- P7 For E4: a command is not run on a branch somebody without that right
+  named before the command was there, and one of an imported package (also of
+  its workspaces) not before somebody here confirmed it.
+- P4 A task below another one in the same project, however it is made, takes
+  over the workspace of the project and how work is set up, not a branch
+  somebody named, nor the working copy.
 
 ## Decision for reading (E1)
 

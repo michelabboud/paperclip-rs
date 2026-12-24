@@ -103,4 +103,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · W2-40 · open · HTTPS exposure of services, `repair` and the login handoff of execution workspaces.
 - 2026-12-24 · W2-40 E2a · open · A project workspace with only a repository is not cloned for runs (TS `resolveConfiguredOrManagedProjectCwd`).
 - 2026-12-24 · W2-40 S3b · open · Deleting a project or a company archives it and leaves its running services on; they should be stopped first.
+- 2026-12-24 · W2-40 E2b · open · The environment and the workspace a project policy names are checked for their form only; whatever uses them has to look at the company. Policies of imported packages are not checked for their form either.
+- 2026-12-24 · W2-40 E2b · open · Changing a task saves its title, assignee and status before its workspace, so a conflict on the last leaves the first saved.
 - 2026-12-24 · W2-40 E2b · open · A task below another one does not take over its project when none is named (TS `issues.ts:10744`), and `defaultProjectWorkspaceId` of a policy is saved but not used.

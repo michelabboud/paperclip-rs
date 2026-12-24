@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use paperclip_db::resource_visibility::ReadScope;
-use paperclip_db::task_workspace::{TaskWorkspace, TaskWorkspaceChange};
+use paperclip_db::task_workspace::TaskWorkspaceChange;
 use paperclip_db::tree_control::TreeControlActor;
 use paperclip_db::{IssueCreator, IssueUpdate, NewIssue};
 use paperclip_domain::{CostEvent, CostStatus, Issue, IssuePriority, IssueStatus, new_id, now};
@@ -290,6 +290,9 @@ struct CreateIssueBody {
     execution_workspace_preference: Option<Option<Value>>,
     #[serde(default, deserialize_with = "de_opt_opt_value")]
     execution_workspace_settings: Option<Option<Value>>,
+    execution_workspace_id: Option<Value>,
+    workspace_selection: Option<Value>,
+    inherit_execution_workspace_from_issue_id: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -315,6 +318,9 @@ struct PatchIssueBody {
     execution_workspace_preference: Option<Option<Value>>,
     #[serde(default, deserialize_with = "de_opt_opt_value")]
     execution_workspace_settings: Option<Option<Value>>,
+    execution_workspace_id: Option<Value>,
+    workspace_selection: Option<Value>,
+    inherit_execution_workspace_from_issue_id: Option<Value>,
 }
 
 /// Present-null → `Some(None)`; present value → `Some(Some(v))`;
@@ -582,39 +588,29 @@ async fn create_issue_inner(
             return Err(ApiError::not_found("Project not found"));
         }
     }
+    workspace_policy::refuse_later([
+        ("executionWorkspaceId", &body.execution_workspace_id),
+        ("workspaceSelection", &body.workspace_selection),
+        (
+            "inheritExecutionWorkspaceFromIssueId",
+            &body.inherit_execution_workspace_from_issue_id,
+        ),
+    ])?;
     let sent = SentWorkspace {
         project_workspace_id: body.project_workspace_id,
         preference: body.execution_workspace_preference,
         settings: body.execution_workspace_settings,
     };
-    let mut workspace = TaskWorkspace::default();
+    let mut above = None;
     if let (Some(parent), Some(project)) = (parent_id, project_id)
         && state.store.get_issue(parent).await?.project_id == Some(project)
     {
-        workspace = workspace_policy::inherited(&state.store.task_workspace(parent).await?);
+        above = Some(state.store.task_workspace(parent).await?);
     }
-    // What is taken over needs no right; what somebody names does.
-    let none = TaskWorkspace::default();
-    let own = task_workspace_change(state, actor, company_id, project_id, sent, &none).await?;
-    // Another folder is another start; what was meant for the one of the
-    // parent does not go along.
-    let elsewhere = own
-        .project_workspace_id
-        .is_some_and(|id| id != workspace.project_workspace_id);
-    if elsewhere {
-        workspace = TaskWorkspace::default();
-    }
-    let workspace = TaskWorkspaceChange {
-        project_workspace_id: Some(
-            own.project_workspace_id
-                .unwrap_or(workspace.project_workspace_id),
-        ),
-        preference: own.preference,
-        settings: Some(workspace_policy::merged(
-            workspace.settings,
-            own.settings.flatten(),
-        )),
-    };
+    let above = above.as_ref();
+    let workspace =
+        workspace_policy::new_task_workspace(state, actor, company_id, project_id, sent, above)
+            .await?;
     let assignee_agent_id = parse_opt_uuid(&body.assignee_agent_id, "assigneeAgentId")?;
     let assignee_user_id = body.assignee_user_id.filter(|s| !s.is_empty());
     if assignee_agent_id.is_some() && assignee_user_id.is_some() {
@@ -888,6 +884,14 @@ async fn patch_issue(
     if by_person && issue.visibility != "open" {
         crate::routes_privacy::require_issue_privacy_manager(&state, &actor, &issue).await?;
     }
+    workspace_policy::refuse_later([
+        ("executionWorkspaceId", &body.execution_workspace_id),
+        ("workspaceSelection", &body.workspace_selection),
+        (
+            "inheritExecutionWorkspaceFromIssueId",
+            &body.inherit_execution_workspace_from_issue_id,
+        ),
+    ])?;
     let sent = SentWorkspace {
         project_workspace_id: body.project_workspace_id.clone(),
         preference: body.execution_workspace_preference.clone(),
@@ -953,7 +957,7 @@ async fn patch_issue(
         if workspace != TaskWorkspaceChange::default() {
             let store = &state.store;
             store
-                .change_task_workspace(issue.company_id, id, &workspace)
+                .change_task_workspace(issue.company_id, id, &saved, &workspace)
                 .await?;
         }
         if body.execution_policy.is_some() {
@@ -982,7 +986,15 @@ async fn patch_issue(
                 let action = "issue.visibility_changed";
                 note_change(&state, &actor, company_id, action, entity, &details).await;
             }
-            let details = issue_change(&issue, &updated);
+            let mut details = issue_change(&issue, &updated);
+            if state
+                .store
+                .task_workspace(id)
+                .await
+                .is_ok_and(|now| now != saved)
+            {
+                details["changedWorkspace"] = json!(workspace.changed(&saved));
+            }
             note_change(
                 &state,
                 &actor,
@@ -1010,7 +1022,11 @@ async fn patch_issue(
         )
         .await?;
     }
-    let details = issue_change(&issue, &updated);
+    let mut details = issue_change(&issue, &updated);
+    let changed = workspace.changed(&saved);
+    if !changed.is_empty() {
+        details["changedWorkspace"] = json!(changed);
+    }
     let entity = ("issue", id);
     let company_id = issue.company_id;
     note_change(

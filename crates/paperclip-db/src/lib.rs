@@ -4445,7 +4445,12 @@ impl Store {
         if private {
             issue_privacy::share_new_issue_on(conn, id, inherited, creator).await?;
         }
-        task_workspace::save_on(conn, company_id, id, &creator.workspace).await?;
+        let mut workspace = creator.workspace.clone();
+        if workspace == Default::default() {
+            let (parent, project) = (new.parent_id, new.project_id);
+            workspace = task_workspace::taken_over_on(conn, company_id, parent, project).await?;
+        }
+        task_workspace::save_on(conn, company_id, id, &workspace).await?;
         Ok(id)
     }
 
