@@ -382,3 +382,17 @@ both entrypoints against what should be one database.
 `could not open registry lock … Read-only file system` means you are
 inside the sandbox (§1). Re-run troll outside it. Do not hand-edit
 anything under `~/.config/fleet/ports/` to work around it.
+
+## Services of workspaces
+
+A service that somebody started for a workspace (a development server, for
+example) runs on when Paperclip stops. The next start finds it by the
+process that was written down and shows it as running, or as stopped when it
+is gone.
+
+- What it writes is in `<PAPERCLIP_HOME>/runtime-service-logs/<service id>.log`,
+  readable by the server's user alone. A log over 10 MiB is moved to `.log.1`
+  at the next start of the service, in place of the one before.
+- To end all of them, stop them in the workspace before stopping Paperclip.
+  Ending a container or a systemd unit ends them as well.
+- Services run on Linux only.

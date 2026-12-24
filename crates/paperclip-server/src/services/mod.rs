@@ -29,3 +29,4 @@ pub mod skill_source_worker;
 pub mod skill_update_diff;
 pub mod trust_preset;
 pub mod workspace_commands;
+pub mod workspace_services;

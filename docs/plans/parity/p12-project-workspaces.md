@@ -115,8 +115,7 @@ For S2:
 - J5 A job goes on when the caller goes away. It is filed once, where TS
   files the request and the job, and the feed tells of failed ones too. A
   job with a `disabledReason` is refused.
-- J6 `start`, `stop` and `restart` answer that this server cannot do it
-  yet, until S3.
+- J6 `start`, `stop` and `restart` came with S3a.
 
 ## Evidence
 

@@ -1,0 +1,710 @@
+//! Starting, watching and stopping the services set up for a workspace
+//! (W2-40 S3a; TS `services/workspace-runtime.ts` and
+//! `services/local-service-supervisor.ts`).
+
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use paperclip_adapters::service_process::{ServiceIdentity, ServiceStart, log_tail, start_service};
+use paperclip_db::project_workspaces::WorkspacePlace;
+use paperclip_db::workspace_services::{NewWorkspaceService, ServiceEnd, WorkspaceService};
+use paperclip_db::{Store, StoreError};
+use serde_json::{Map, Value, json};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::sha256_hex;
+use crate::services::workspace_commands::{
+    CommandKind, JobActor, WorkspaceCommand, filled, own_secrets, render, surroundings, values_of,
+};
+
+/// A service that is not asked whether it is ready has to live so long.
+const SETTLE: Duration = Duration::from_millis(500);
+/// How long one question to a service may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// For a service that says nothing else (TS has both).
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+const DEV_SERVER_TIMEOUT: Duration = Duration::from_secs(90);
+/// The caller waits, so not longer than this, whatever is set.
+const READY_TIMEOUT_MAX: Duration = Duration::from_secs(600);
+const PROBE_INTERVAL: Duration = Duration::from_millis(500);
+/// How often to look whether a service nobody waits for is still there.
+const WATCH_INTERVAL: Duration = Duration::from_secs(5);
+/// The end of a log that is told when a service does not start.
+const LOG_SHOWN: u64 = 16 * 1024;
+/// Exit by TERM, as when somebody ends it.
+const SIGTERM: i32 = 15;
+
+static PROBE: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
+    let client = reqwest::Client::builder().no_proxy().timeout(PROBE_TIMEOUT);
+    client.build().ok()
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Port {
+    None,
+    Fixed(u16),
+    Any,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Ready {
+    url: String,
+    timeout: Duration,
+    interval: Duration,
+}
+
+/// What the settings of a service say about it.
+#[derive(Debug, Clone, PartialEq)]
+struct Plan {
+    port: Port,
+    port_name: String,
+    /// Where people find it.
+    url: Option<String>,
+    ready: Option<Ready>,
+    stop_policy: Value,
+}
+
+/// `pnpm dev` and the like build a lot before they answer.
+fn is_dev_server(command: &str) -> bool {
+    let words: Vec<String> = command.split_whitespace().map(str::to_lowercase).collect();
+    words.windows(2).enumerate().any(|(at, two)| {
+        let manager = ["pnpm", "npm", "yarn", "bun"].contains(&two[0].as_str());
+        let after = words.get(at + 2).map(String::as_str);
+        manager && (two[1] == "dev" || (two[1] == "run" && after == Some("dev")))
+    })
+}
+
+fn plan(command: &WorkspaceCommand, text: &str) -> Result<Plan, String> {
+    let name = &command.name;
+    let refuse = |what: &str| format!("Workspace service \"{name}\": {what}");
+    if filled(Some(command.setting("lifecycle"))).is_some_and(|kind| kind != "shared") {
+        return Err(refuse("only the lifecycle \"shared\" is known here"));
+    }
+    let port = command.setting("port");
+    let number = |value: &Value| -> Result<u16, String> {
+        let number = value.as_u64().and_then(|port| u16::try_from(port).ok());
+        number
+            .filter(|port| *port > 0)
+            .ok_or_else(|| refuse("port is no port number"))
+    };
+    let port_kind = match port {
+        Value::Null => Port::None,
+        Value::String(kind) if kind == "auto" => Port::Any,
+        Value::Object(port) => {
+            let kind = port.get("type").unwrap_or(&Value::Null);
+            match (kind.as_str(), port.get("value").unwrap_or(&Value::Null)) {
+                (Some("auto"), _) => Port::Any,
+                (Some("fixed") | None, value) if kind.is_null() || kind.is_string() => {
+                    Port::Fixed(number(value)?)
+                }
+                _ => return Err(refuse("port.type is \"auto\" or \"fixed\"")),
+            }
+        }
+        value => Port::Fixed(number(value)?),
+    };
+    let port_name = filled(port.get("envKey")).unwrap_or("PORT").to_owned();
+    if port_name.contains(['=', '\0']) {
+        return Err(refuse("port.envKey is no name of a variable"));
+    }
+    let expose = command.setting("expose");
+    if filled(expose.get("type")).is_some_and(|kind| kind != "url") {
+        return Err(refuse("only expose.type \"url\" is known here"));
+    }
+    let readiness = command.setting("readiness");
+    let asked = filled(readiness.get("urlTemplate")).map(str::to_owned);
+    let ready = match filled(readiness.get("type")) {
+        None => None,
+        Some("http") => {
+            let at_least = |key: &str, least: u64| {
+                let value = readiness[key].as_f64().filter(|value| *value > 0.0);
+                value.map(|value| (value as u64).max(least))
+            };
+            let usual = if is_dev_server(text) {
+                DEV_SERVER_TIMEOUT
+            } else {
+                READY_TIMEOUT
+            };
+            let timeout = at_least("timeoutSec", 1).map_or(usual, Duration::from_secs);
+            let interval =
+                at_least("intervalMs", 100).map_or(PROBE_INTERVAL, Duration::from_millis);
+            let url = filled(expose.get("urlTemplate")).map(str::to_owned);
+            asked.clone().or(url).map(|url| Ready {
+                url,
+                timeout: timeout.min(READY_TIMEOUT_MAX),
+                interval: interval.min(PROBE_TIMEOUT),
+            })
+        }
+        Some(_) => return Err(refuse("only readiness.type \"http\" is known here")),
+    };
+    Ok(Plan {
+        port: port_kind,
+        port_name,
+        url: filled(expose.get("urlTemplate"))
+            .map(str::to_owned)
+            .or(asked),
+        ready,
+        stop_policy: command.setting("stopPolicy").clone(),
+    })
+}
+
+/// An address people can open, without a login in it.
+fn address(name: &str, template: &str, values: &BTreeMap<&str, String>) -> Result<String, String> {
+    let text = render(template, values);
+    let url = reqwest::Url::parse(&text).ok().filter(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+    });
+    url.map(|_| text).ok_or_else(|| {
+        format!(
+            "Workspace service \"{name}\": its address has to begin with http:// or https:// and \
+             name no user"
+        )
+    })
+}
+
+fn is_free(port: u16) -> bool {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+        && TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+}
+
+fn any_port() -> std::io::Result<u16> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    Ok(listener.local_addr()?.port())
+}
+
+async fn answers(url: &str) -> Result<(), String> {
+    let client = PROBE.as_ref().ok_or("no HTTP client")?;
+    let answer = client.get(url).send().await;
+    let answer = answer.map_err(|err| {
+        if err.is_timeout() {
+            "no answer in time".to_owned()
+        } else if err.is_connect() {
+            "nothing listens there".to_owned()
+        } else {
+            "no valid answer".to_owned()
+        }
+    })?;
+    if answer.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("HTTP {}", answer.status().as_u16()))
+    }
+}
+
+async fn is_alive(process: &ServiceIdentity) -> Result<bool, String> {
+    let process = process.clone();
+    let found = tokio::task::spawn_blocking(move || process.is_alive()).await;
+    let found = found.map_err(|err| err.to_string())?;
+    found.map_err(|err| format!("The processes of the host cannot be read: {err}"))
+}
+
+/// Which process runs a service, as it is saved with it. `settings` tells
+/// whether they changed since; it is never shown, as it is made of values
+/// that may be secret.
+fn saved_process(process: &ServiceIdentity, settings: &str) -> Value {
+    json!({ "process": process, "settings": settings })
+}
+
+fn process_of(service: &WorkspaceService) -> Option<(ServiceIdentity, &str)> {
+    let saved = service.identity.as_ref()?;
+    let process = serde_json::from_value(saved["process"].clone()).ok()?;
+    Some((process, saved["settings"].as_str().unwrap_or_default()))
+}
+
+/// Who starts it, and for whom.
+pub struct Starter {
+    pub actor: JobActor,
+    pub run_id: Option<Uuid>,
+}
+
+/// One service of a workspace that is to be started.
+pub struct ServiceToStart<'a> {
+    pub place: WorkspacePlace,
+    pub workspace_id: Uuid,
+    pub workspace: &'a Value,
+    pub command: &'a WorkspaceCommand,
+    /// Its place among the services that are set up.
+    pub index: usize,
+}
+
+/// Wait until it is ready, or say why it will not be.
+async fn until_ready(
+    child: &mut tokio::process::Child,
+    process: &ServiceIdentity,
+    ready: Option<(&str, &Ready)>,
+    stop: &CancellationToken,
+) -> Result<Option<bool>, String> {
+    let begun = Instant::now();
+    let interval = ready.map_or(SETTLE, |(_, ready)| ready.interval);
+    loop {
+        let why = match ready {
+            None if begun.elapsed() >= SETTLE => None,
+            None => Some(String::new()),
+            Some((url, _)) => match answers(url).await {
+                Ok(()) => None,
+                Err(why) => Some(why),
+            },
+        };
+        // Asked last, so that it is there when it is called ready.
+        if let Some(status) = child.try_wait().map_err(|err| err.to_string())?
+            && !is_alive(process).await?
+        {
+            return Err(match status.code() {
+                Some(code) => format!("it ended with exit code {code}"),
+                None => "it was ended by a signal".to_owned(),
+            });
+        }
+        let Some(why) = why else {
+            return Ok(ready.is_some().then_some(true));
+        };
+        if let Some((url, ready)) = ready
+            && begun.elapsed() >= ready.timeout
+        {
+            let seconds = ready.timeout.as_secs();
+            return Err(format!(
+                "{url} was not ready after {seconds} seconds ({why})"
+            ));
+        }
+        tokio::select! {
+            () = tokio::time::sleep(interval) => {}
+            () = stop.cancelled() => return Err("the server is stopping".to_owned()),
+        }
+    }
+}
+
+/// File the end of a service when it comes by itself.
+fn watch(
+    store: Store,
+    id: Uuid,
+    process: ServiceIdentity,
+    saved: Value,
+    child: Option<tokio::process::Child>,
+) {
+    tokio::spawn(async move {
+        let mut end = ServiceEnd::Stopped;
+        if let Some(mut child) = child {
+            let status = child.wait().await;
+            #[cfg(unix)]
+            let signal = |status: &std::process::ExitStatus| {
+                std::os::unix::process::ExitStatusExt::signal(status)
+            };
+            #[cfg(not(unix))]
+            let signal = |_: &std::process::ExitStatus| None::<i32>;
+            let fine =
+                status.is_ok_and(|status| status.success() || signal(&status) == Some(SIGTERM));
+            if !fine {
+                end = ServiceEnd::Failed;
+            }
+        }
+        loop {
+            match is_alive(&process).await {
+                Ok(false) => match store.service_ended(id, Some(&saved), end).await {
+                    Ok(_) => return,
+                    Err(err) => tracing::warn!(?err, %id, "the end of a service is not filed yet"),
+                },
+                Ok(true) => {}
+                Err(err) => tracing::warn!(%err, %id, "cannot see whether a service runs"),
+            }
+            tokio::time::sleep(WATCH_INTERVAL).await;
+        }
+    });
+}
+
+/// The folder of the logs, for the server's user alone.
+fn log_folder(home: &Path) -> std::io::Result<PathBuf> {
+    let folder = home.join("runtime-service-logs");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&folder)?;
+    Ok(folder)
+}
+
+/// What a service wrote since it started, without its own secrets.
+fn said(command: &WorkspaceCommand, log: &Path, from: u64) -> String {
+    let Ok(text) = log_tail(log, from, LOG_SHOWN) else {
+        return String::new();
+    };
+    // The first line may begin in the middle of a secret.
+    let whole = (text.len() as u64) < LOG_SHOWN;
+    let text = if whole {
+        text.as_str()
+    } else {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    };
+    let hide = |text: String, secret: &String| text.replace(secret.as_str(), "***");
+    own_secrets(command).iter().fold(text.to_owned(), hide)
+}
+
+/// Start a service, or keep it when it runs with these settings and
+/// answers. `Err` says why it does not run.
+pub async fn start(
+    state: &AppState,
+    what: &ServiceToStart<'_>,
+    starter: &Starter,
+) -> Result<(), String> {
+    let store = &state.store;
+    let (command, name) = (what.command, &what.command.name);
+    let text = command
+        .command
+        .as_deref()
+        .ok_or_else(|| format!("Workspace service \"{name}\" is missing command"))?;
+    let refuse = |why: String| format!("Workspace service \"{name}\" did not start: {why}");
+    let database = |err: StoreError| {
+        tracing::error!(?err, service = %command.id, "service not saved");
+        refuse("it could not be saved".to_owned())
+    };
+    let plan = plan(command, text)?;
+    let mut values = values_of(what.workspace, &starter.actor);
+    let settings = {
+        let (cwd, env) = surroundings(command, what.workspace, &values);
+        let keys = ["port", "readiness", "expose"].map(|key| command.setting(key));
+        sha256_hex(&json!([text, cwd, env, keys]).to_string())
+    };
+
+    let known = store
+        .workspace_services(what.place.company_id, what.workspace_id)
+        .await
+        .map_err(database)?;
+    let before = known
+        .into_iter()
+        .find(|service| service.command_id.as_deref() == Some(command.id.as_str()));
+    if let Some(before) = &before
+        && before.live
+        && let Some((process, same)) = process_of(before)
+        && is_alive(&process).await.map_err(refuse)?
+    {
+        let url = before
+            .port
+            .map_or_else(String::new, |port| port.to_string());
+        values.insert("port", url);
+        let healthy = match &plan.ready {
+            Some(ready) => Some(answers(&address(name, &ready.url, &values)?).await.is_ok()),
+            None => None,
+        };
+        if same == settings && healthy != Some(false) {
+            return store
+                .service_runs(before.id, healthy)
+                .await
+                .map_err(database);
+        }
+        stop(store, before).await?;
+    }
+
+    let port = match plan.port {
+        Port::None => None,
+        Port::Fixed(port) if is_free(port) => Some(port),
+        Port::Fixed(port) => {
+            return Err(refuse(format!(
+                "port {port} is in use. Stop what uses it, or set another port or \"auto\""
+            )));
+        }
+        // The one people know, when it can be had.
+        Port::Any => {
+            let last = before
+                .and_then(|before| before.port)
+                .filter(|port| is_free(*port));
+            let port = last.map_or_else(any_port, Ok);
+            Some(port.map_err(|err| refuse(format!("there is no free port: {err}")))?)
+        }
+    };
+    values.insert(
+        "port",
+        port.map_or_else(String::new, |port| port.to_string()),
+    );
+    let (cwd, mut env) = surroundings(command, what.workspace, &values);
+    if let Some(port) = port {
+        env.insert(plan.port_name, port.to_string());
+    }
+    if !tokio::fs::metadata(&cwd)
+        .await
+        .is_ok_and(|found| found.is_dir())
+    {
+        return Err(refuse("the folder it runs in is not there".to_owned()));
+    }
+    let url = plan
+        .url
+        .map(|url| address(name, &url, &values))
+        .transpose()?;
+    let ready = plan.ready;
+    let asked = ready
+        .as_ref()
+        .map(|ready| address(name, &ready.url, &values));
+    let asked = asked.transpose()?;
+
+    let new = NewWorkspaceService {
+        command_id: command.id.clone(),
+        name: name.clone(),
+        command: text.to_owned(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        reuse_key: format!("{}:{}", what.workspace_id, command.id),
+        config_index: what.index,
+        port,
+        url,
+        stop_policy: plan.stop_policy,
+        owner_agent_id: starter.actor.agent_id,
+        run_id: starter.run_id,
+    };
+    let id = store
+        .start_workspace_service(what.place, what.workspace_id, &new)
+        .await
+        .map_err(database)?;
+    let failed = async |why: String| {
+        if let Err(err) = store.service_ended(id, None, ServiceEnd::Failed).await {
+            tracing::error!(?err, %id, "a service that did not start is not filed as failed");
+        }
+        refuse(why)
+    };
+    let home = state.config.paperclip_home.clone();
+    let shell = text.to_owned();
+    let started = tokio::task::spawn_blocking(move || {
+        let log = log_folder(&home)?.join(format!("{id}.log"));
+        let start = ServiceStart {
+            command: shell,
+            cwd,
+            env,
+            log,
+        };
+        Ok::<_, std::io::Error>((start_service(&start)?, start.log))
+    });
+    let (mut started, log) = match started.await.map_err(std::io::Error::other) {
+        Ok(Ok(started)) => started,
+        Ok(Err(err)) | Err(err) => return Err(failed(err.to_string()).await),
+    };
+    let process = started.identity;
+    let saved = saved_process(&process, &settings);
+    // Known before anything else, so that it can be stopped after a crash.
+    let ran = match store.note_service_process(id, process.pid, &saved).await {
+        Ok(()) => {
+            let ready = asked.as_deref().zip(ready.as_ref());
+            until_ready(&mut started.child, &process, ready, &state.shutdown).await
+        }
+        Err(err) => Err(database(err)),
+    };
+    let healthy = match ran {
+        Ok(healthy) => healthy,
+        Err(why) => {
+            let left = process.stop().await;
+            // Nobody else waits for it.
+            let _ = started.child.try_wait();
+            if let Err(err) = left {
+                // Still there, so still shown, and to be stopped.
+                watch(store.clone(), id, process, saved, Some(started.child));
+                return Err(refuse(format!("{why}, and it could not be ended: {err}")));
+            }
+            let said = said(command, &log, started.log_from);
+            let said = said.trim();
+            let mut why = failed(why).await;
+            if !said.is_empty() {
+                why = format!("{why}\n{said}");
+            }
+            return Err(why);
+        }
+    };
+    let filed = store.service_runs(id, healthy).await;
+    watch(store.clone(), id, process, saved, Some(started.child));
+    filed.map_err(database)
+}
+
+/// End a service. It is shown as stopped only when it is gone.
+pub async fn stop(store: &Store, service: &WorkspaceService) -> Result<(), String> {
+    let name = &service.name;
+    if let Some((process, _)) = process_of(service) {
+        process
+            .stop()
+            .await
+            .map_err(|err| format!("Workspace service \"{name}\" could not be stopped: {err}"))?;
+    }
+    let filed = store.service_ended(service.id, None, ServiceEnd::Stopped);
+    filed.await.map(|_| ()).map_err(|err| {
+        tracing::error!(?err, id = %service.id, "a stopped service is not filed");
+        format!("Workspace service \"{name}\" was stopped, but that could not be saved")
+    })
+}
+
+/// Find the services again that an earlier server started. Those that are
+/// gone are filed as stopped.
+pub async fn find_again(store: &Store) -> Result<(), StoreError> {
+    for service in store.live_workspace_services().await? {
+        let id = service.id;
+        let process = process_of(&service).map(|(process, _)| process);
+        let alive = match &process {
+            Some(process) => is_alive(process).await,
+            None => Ok(false),
+        };
+        match (alive, process, service.identity) {
+            (Ok(true), Some(process), Some(saved)) => {
+                store.service_runs(id, None).await?;
+                watch(store.clone(), id, process, saved, None);
+            }
+            (Ok(_), ..) => {
+                store.service_ended(id, None, ServiceEnd::Stopped).await?;
+            }
+            // Not known, so it stays as it is and can be stopped by hand.
+            (Err(err), ..) => tracing::error!(%err, %id, "cannot see whether a service runs"),
+        }
+    }
+    Ok(())
+}
+
+/// The services that are set up, in their order.
+pub fn services(all: &[WorkspaceCommand]) -> Vec<&WorkspaceCommand> {
+    let service = |command: &&WorkspaceCommand| command.kind == CommandKind::Service;
+    all.iter().filter(service).collect()
+}
+
+/// Which services should run after an action on some of `count`, and in one
+/// word. One that is left to people stays so (TS
+/// `buildWorkspaceRuntimeDesiredStatePatch`).
+pub fn wanted(
+    config: &Value,
+    count: usize,
+    changed: &[usize],
+    run: bool,
+) -> (&'static str, Map<String, Value>) {
+    let states = &config["serviceStates"];
+    let usual = config["desiredState"].as_str().unwrap_or("stopped");
+    let mut next = Map::new();
+    for at in 0..count {
+        let key = at.to_string();
+        let mut state = states[&key].as_str().unwrap_or(usual);
+        if state != "manual" && changed.contains(&at) {
+            state = if run { "running" } else { "stopped" };
+        }
+        next.insert(key, json!(state));
+    }
+    let any = |state: &str| next.values().any(|value| value == state);
+    let word = if any("running") {
+        "running"
+    } else if any("manual") {
+        "manual"
+    } else {
+        "stopped"
+    };
+    (word, next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::workspace_commands::commands;
+
+    fn planned(service: Value) -> Result<Plan, String> {
+        let command = commands(&json!({ "services": [service] })).remove(0);
+        let text = command.command.clone().unwrap_or_default();
+        plan(&command, &text)
+    }
+
+    #[test]
+    fn the_settings_of_the_original_are_understood() {
+        let found = planned(json!({
+            "name": "web", "command": "pnpm dev --bind lan", "port": { "type": "auto" },
+            "readiness": { "type": "http", "urlTemplate": "http://127.0.0.1:{{port}}" },
+            "expose": { "type": "url", "urlTemplate": "https://a.example.com" },
+            "lifecycle": "shared", "reuseScope": "execution_workspace",
+            "stopPolicy": { "type": "manual" },
+        }))
+        .unwrap();
+        assert_eq!(found.port, Port::Any);
+        assert_eq!(found.port_name, "PORT");
+        assert_eq!(found.url.as_deref(), Some("https://a.example.com"));
+        let ready = found.ready.unwrap();
+        assert_eq!(ready.url, "http://127.0.0.1:{{port}}");
+        assert_eq!(ready.timeout, DEV_SERVER_TIMEOUT);
+        for (port, expected) in [
+            (json!(3100), Port::Fixed(3100)),
+            (json!({ "value": 81, "envKey": "WEB" }), Port::Fixed(81)),
+            (json!("auto"), Port::Any),
+            (Value::Null, Port::None),
+        ] {
+            let found = planned(json!({ "command": "x", "port": port })).unwrap();
+            assert_eq!(found.port, expected);
+        }
+        let ready =
+            json!({ "type": "http", "urlTemplate": "x", "timeoutSec": 9999, "intervalMs": 1 });
+        let found = planned(json!({ "command": "x", "readiness": ready }));
+        let ready = found.unwrap().ready.unwrap();
+        assert_eq!(ready.timeout, READY_TIMEOUT_MAX);
+        assert_eq!(ready.interval, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_setting_that_is_not_known_is_refused_by_its_name() {
+        for (service, named) in [
+            (json!({ "lifecycle": "ephemeral" }), "lifecycle"),
+            (json!({ "port": 0 }), "port"),
+            (json!({ "port": 70000 }), "port"),
+            (
+                json!({ "port": { "type": "range", "value": 1 } }),
+                "port.type",
+            ),
+            (
+                json!({ "port": { "value": 1, "envKey": "A=B" } }),
+                "port.envKey",
+            ),
+            (
+                json!({ "expose": { "type": "tailscale_https" } }),
+                "expose.type",
+            ),
+            (json!({ "readiness": { "type": "tcp" } }), "readiness.type"),
+        ] {
+            let why = planned(service).unwrap_err();
+            assert!(why.contains(named), "{why}");
+        }
+    }
+
+    #[test]
+    fn an_address_is_one_people_can_open() {
+        let values = BTreeMap::from([("port", "81".to_owned())]);
+        let of = |template: &str| address("a", template, &values);
+        assert_eq!(
+            of("http://localhost:{{port}}/a").unwrap(),
+            "http://localhost:81/a"
+        );
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc",
+            "{{port}}",
+            "https://a:b@c.de",
+            "",
+        ] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_dev_server_gets_more_time() {
+        for (command, dev) in [
+            ("pnpm dev", true),
+            ("cd web && npm run dev -- --host", true),
+            ("yarn build", false),
+            ("npm run develop", false),
+            ("dev", false),
+        ] {
+            assert_eq!(is_dev_server(command), dev, "{command}");
+        }
+    }
+
+    #[test]
+    fn what_should_run_follows_what_was_done() {
+        let config = json!({ "desiredState": "running", "serviceStates": { "1": "manual" } });
+        let (word, states) = wanted(&config, 3, &[0, 1], false);
+        assert_eq!(word, "running");
+        let expected = json!({ "0": "stopped", "1": "manual", "2": "running" });
+        assert_eq!(json!(states), expected);
+        let (word, _) = wanted(&config, 3, &[0, 1, 2], false);
+        assert_eq!(word, "manual");
+        let (word, states) = wanted(&Value::Null, 2, &[1], true);
+        assert_eq!(word, "running");
+        assert_eq!(json!(states), json!({ "0": "stopped", "1": "running" }));
+        assert_eq!(wanted(&Value::Null, 0, &[], false).0, "stopped");
+    }
+}

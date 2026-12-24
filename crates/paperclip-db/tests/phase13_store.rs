@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 117);
+        assert_eq!(versions.len(), 118);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -363,6 +363,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[114], "0115_member_roles");
         assert_eq!(versions[115], "0116_project_workspaces");
         assert_eq!(versions[116], "0117_workspace_operations");
+        assert_eq!(versions[117], "0118_workspace_services");
     });
 }
 

@@ -11,6 +11,9 @@
 - An agent's settings are shown with their secrets masked.
 - Secrets and provider vaults are also served under the addresses of the
   original, which name no company.
+- The services set up for a workspace of a project can be started, stopped
+  and started again. They run on when the server restarts, which then finds
+  them.
 - Deleting a secret takes the right to change the settings that use it. It
   is taken out of them, and one that signs a connection in is kept.
 - Routines: history and restoring, editing triggers and all fields, firing

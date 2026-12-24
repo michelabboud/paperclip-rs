@@ -68,10 +68,17 @@ belong to the remote workspaces of wave 4 and 5 and stay in the backlog.
   grow without end. Secrets set for the service are taken out of what is
   shown of it.
 - V7 A port is a number, or `auto`. One in use refuses the start with what
-  to do. The address is of this host, never one given by the caller to
-  probe: readiness is asked for at 127.0.0.1 and `localhost` only.
-- V8 A setting that is not known here (`expose`, `ephemeral`, idle stop
-  until E6) refuses the start and is named. It is not left out in silence.
+  to do; TS takes another one at times. An address is `http` or `https` and
+  names no user. Whoever sets it may set the command as well, so asking it
+  for readiness gives them nothing new.
+- V8 A setting that is not known here (`expose` by HTTPS, `ephemeral`)
+  refuses the start and is named. It is not left out in silence. An idle
+  stop is saved and does nothing, as in TS for what no run uses; until E6.
+- V10 One row and one process for each service that is set up. Starting one
+  whose settings changed, or that does not answer, replaces it. In TS the
+  one before may go on beside it.
+- V11 A workspace with a running service is not deleted. TS lets the
+  service run on without it.
 - V9 A failed start says so with the end of its log (422). TS answers 500.
 
 ## Decisions for execution workspaces

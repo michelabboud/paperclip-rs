@@ -576,6 +576,11 @@ impl Store {
                 "A job is still running in this workspace.".to_owned(),
             ));
         }
+        if super::workspace_services::any_live_on(&mut tx, id).await? {
+            return Err(StoreError::Conflict(
+                "Stop the services of this workspace first.".to_owned(),
+            ));
+        }
         let gone = shown_on(&mut tx, place, id).await?;
         drop_skill_sources_on(&mut tx, place, id, None).await?;
         sqlx::query("DELETE FROM project_workspaces WHERE id = ?")

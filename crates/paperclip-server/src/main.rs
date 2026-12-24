@@ -181,6 +181,11 @@ async fn main() -> Result<()> {
     state.decision_signing_secret = decision_signing_secret;
     state.shutdown = shutdown.clone();
     let workspace_jobs = state.workspace_jobs.clone();
+    // Before anybody can start or stop one.
+    if let Err(err) = paperclip_server::services::workspace_services::find_again(&state.store).await
+    {
+        tracing::error!(%err, "could not look for the services that were running");
+    }
 
     // Skill-source worker ticker (Phase 42 E42-9): spawned
     // AFTER AppState::new so the worker shares the once-built

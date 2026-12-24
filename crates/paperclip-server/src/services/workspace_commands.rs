@@ -53,7 +53,14 @@ pub struct WorkspaceCommand {
     raw: Map<String, Value>,
 }
 
-fn filled(value: Option<&Value>) -> Option<&str> {
+impl WorkspaceCommand {
+    /// A setting of it, or null.
+    pub fn setting(&self, key: &str) -> &Value {
+        self.raw.get(key).unwrap_or(&Value::Null)
+    }
+}
+
+pub(super) fn filled(value: Option<&Value>) -> Option<&str> {
     let value = value.and_then(Value::as_str).map(str::trim);
     value.filter(|value| !value.is_empty())
 }
@@ -134,7 +141,7 @@ pub fn commands(runtime: &Value) -> Vec<WorkspaceCommand> {
 }
 
 /// `{{ a.b }}` becomes the value of that name, or nothing.
-fn render(template: &str, values: &BTreeMap<&str, String>) -> String {
+pub(super) fn render(template: &str, values: &BTreeMap<&str, String>) -> String {
     let mut out = String::new();
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
@@ -170,10 +177,21 @@ pub fn shell_job(
     actor: &JobActor,
     stop: CancellationToken,
 ) -> ShellJob {
+    let (cwd, env) = surroundings(command, workspace, &values_of(workspace, actor));
+    ShellJob {
+        command: text.to_owned(),
+        cwd,
+        env,
+        timeout: JOB_TIMEOUT,
+        stop,
+    }
+}
+
+/// What the settings of a command may name in braces.
+pub(super) fn values_of(workspace: &Value, actor: &JobActor) -> BTreeMap<&'static str, String> {
     let of = |key: &str| workspace[key].as_str().unwrap_or_default().to_owned();
-    let folder = of("cwd");
-    let values = BTreeMap::from([
-        ("workspace.cwd", folder.clone()),
+    BTreeMap::from([
+        ("workspace.cwd", of("cwd")),
         ("workspace.branchName", of("defaultRef")),
         ("workspace.repoUrl", of("repoUrl")),
         ("workspace.repoRef", of("repoRef")),
@@ -182,14 +200,23 @@ pub fn shell_job(
             actor.agent_id.map(|id| id.to_string()).unwrap_or_default(),
         ),
         ("agent.name", actor.name.to_owned()),
-    ]);
-    let below = render(filled(command.raw.get("cwd")).unwrap_or("."), &values);
+    ])
+}
+
+/// The folder a command runs in and its environment.
+pub(super) fn surroundings(
+    command: &WorkspaceCommand,
+    workspace: &Value,
+    values: &BTreeMap<&str, String>,
+) -> (PathBuf, BTreeMap<String, String>) {
+    let folder = workspace["cwd"].as_str().unwrap_or_default();
+    let below = render(filled(command.raw.get("cwd")).unwrap_or("."), values);
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let cwd = match below.strip_prefix("~/") {
-        Some(below) => home().map_or_else(|| Path::new(&folder).join(below), |h| h.join(below)),
-        None if below == "~" => home().unwrap_or_else(|| PathBuf::from(&folder)),
-        None if below == "." => PathBuf::from(&folder),
-        None => Path::new(&folder).join(&below),
+        Some(below) => home().map_or_else(|| Path::new(folder).join(below), |h| h.join(below)),
+        None if below == "~" => home().unwrap_or_else(|| PathBuf::from(folder)),
+        None if below == "." => PathBuf::from(folder),
+        None => Path::new(folder).join(&below),
     };
     let mut env: BTreeMap<String, String> = PASSED_ON
         .into_iter()
@@ -203,16 +230,10 @@ pub fn shell_job(
         let plain = (value["type"] == "plain").then_some(&value["value"]);
         let value = plain.unwrap_or(value);
         if let Some(value) = value.as_str().filter(|value| fine && !value.contains('\0')) {
-            env.insert(key.clone(), render(value, &values));
+            env.insert(key.clone(), render(value, values));
         }
     }
-    ShellJob {
-        command: text.to_owned(),
-        cwd,
-        env,
-        timeout: JOB_TIMEOUT,
-        stop,
-    }
+    (cwd, env)
 }
 
 fn output_facts(stdout: &ShellOutput, stderr: &ShellOutput) -> Value {
@@ -226,7 +247,7 @@ fn output_facts(stdout: &ShellOutput, stderr: &ShellOutput) -> Value {
 }
 
 /// Values set for the job under the name of a secret.
-fn own_secrets(command: &WorkspaceCommand) -> Vec<String> {
+pub(super) fn own_secrets(command: &WorkspaceCommand) -> Vec<String> {
     let env = command.raw.get("env").and_then(Value::as_object);
     let mut found: Vec<String> = env
         .into_iter()
@@ -238,6 +259,26 @@ fn own_secrets(command: &WorkspaceCommand) -> Vec<String> {
         .collect();
     found.sort_by_key(|value| std::cmp::Reverse(value.len()));
     found
+}
+
+/// Do the work, saying from time to time that it still goes on.
+pub(super) async fn beating<T>(
+    store: &Store,
+    claim: &WorkspaceJobClaim,
+    work: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    let mut beat = tokio::time::interval(OPERATION_BEAT);
+    loop {
+        tokio::select! {
+            done = &mut work => return done,
+            _ = beat.tick() => {
+                if let Err(err) = store.beat_workspace_job(claim.id()).await {
+                    tracing::warn!(?err, id = %claim.id(), "could not say that a job still runs");
+                }
+            }
+        }
+    }
 }
 
 /// Run a job that is filed as running, and file its end.
@@ -252,20 +293,7 @@ pub async fn run_filed_job(
         let hide = |text: String, secret: &String| text.replace(secret.as_str(), "***");
         secrets.iter().fold(text, hide)
     };
-    let run = run_shell_job(job);
-    tokio::pin!(run);
-    let mut beat = tokio::time::interval(OPERATION_BEAT);
-    let outcome = loop {
-        tokio::select! {
-            outcome = &mut run => break outcome,
-            _ = beat.tick() => {
-                if let Err(err) = store.beat_workspace_job(claim.id()).await {
-                    tracing::warn!(?err, id = %claim.id(), "could not say that a job still runs");
-                }
-            }
-        }
-    };
-    let end = match outcome {
+    let end = match beating(store, claim, run_shell_job(job)).await {
         Ok(done) => {
             let succeeded = done.exit_code == Some(0);
             let mut metadata = output_facts(&done.stdout, &done.stderr);
@@ -294,10 +322,19 @@ pub async fn run_filed_job(
             ..WorkspaceJobEnd::default()
         },
     };
-    // A busy database must not cost the result of a long job.
+    file_end(store, claim, &end).await
+}
+
+/// File how it ended. A busy database must not cost the result of a long
+/// job.
+pub(super) async fn file_end(
+    store: &Store,
+    claim: &WorkspaceJobClaim,
+    end: &WorkspaceJobEnd,
+) -> StoreResult<Value> {
     let mut wait = Duration::from_millis(500);
     for _ in 0..FILING_RETRIES {
-        match store.finish_workspace_job(claim.id(), &end).await {
+        match store.finish_workspace_job(claim.id(), end).await {
             Err(StoreError::Database(err)) => {
                 tracing::warn!(?err, id = %claim.id(), "filing the end of a job again");
                 tokio::time::sleep(wait).await;
@@ -306,7 +343,7 @@ pub async fn run_filed_job(
             filed => return filed,
         }
     }
-    store.finish_workspace_job(claim.id(), &end).await
+    store.finish_workspace_job(claim.id(), end).await
 }
 
 #[cfg(test)]

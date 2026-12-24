@@ -27,6 +27,8 @@ pub struct NewWorkspaceJob {
     pub company_id: Uuid,
     pub project_id: Uuid,
     pub workspace_id: Uuid,
+    /// `workspace_provision` or `workspace_teardown`.
+    pub phase: &'static str,
     pub command: String,
     pub cwd: String,
     pub metadata: Value,
@@ -152,10 +154,11 @@ impl Store {
         let made = sqlx::query(
             "INSERT INTO workspace_operations (id, company_id, project_workspace_id, phase, \
              command, cwd, status, metadata, started_at, created_at, updated_at) \
-             SELECT ?, company_id, id, 'workspace_provision', ?, ?, 'running', ?, ?, ?, ? \
+             SELECT ?, company_id, id, ?, ?, ?, 'running', ?, ?, ?, ? \
              FROM project_workspaces WHERE id = ? AND project_id = ? AND company_id = ?",
         )
         .bind(id.to_string())
+        .bind(job.phase)
         .bind(job.command.clone())
         .bind(job.cwd.clone())
         .bind(job.metadata.to_string())

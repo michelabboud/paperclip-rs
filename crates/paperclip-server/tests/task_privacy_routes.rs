@@ -5618,3 +5618,219 @@ async fn a_saved_sign_in_is_neither_deleted_nor_switched_off() {
     let (status, body) = w.send("DELETE", &own, STRANGER, None).await;
     assert!(status.is_success(), "{body}");
 }
+
+/// A service from its first start to its last stop, over a restart of the
+/// server.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn services_of_a_workspace_run_until_they_are_stopped() {
+    use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+    use paperclip_server::services::workspace_services::find_again;
+    let folder = work_folder();
+    let home = folder.join("home");
+    // A server that knows nothing but what is saved.
+    let server = |store: &Store| {
+        let config = Config::from_getter(|key| {
+            (key == "PAPERCLIP_HOME").then(|| home.to_string_lossy().into_owned())
+        });
+        app(AppState::new(store.clone(), config.unwrap()))
+    };
+    let w = World::new().await;
+    let w = World {
+        router: server(&w.store),
+        ..w
+    };
+    let site = w.store.create_project(w.company, None, "Site", None).await;
+    let site = site.unwrap().id;
+    let place = WorkspacePlace {
+        company_id: w.company,
+        project_id: site,
+        may_name_folder: true,
+    };
+    let runtime = json!({ "commands": [
+        {
+            "name": "web", "kind": "service", "port": { "type": "auto" },
+            "command": "echo $API_TOKEN; exec timeout 120 python3 -m http.server $PORT --bind 127.0.0.1",
+            "env": { "API_TOKEN": "very-hidden" },
+            "readiness": { "type": "http", "urlTemplate": "http://127.0.0.1:{{port}}/" },
+        },
+        { "name": "job", "kind": "job", "command": "true" },
+        { "name": "idle", "kind": "service", "command": "exec sleep 120" },
+        { "name": "off", "kind": "service", "command": "x", "disabledReason": "Not here" },
+    ] });
+    let store = w.store.clone();
+    let workspace = async |runtime: Value, shared: Option<&str>| -> (String, Uuid) {
+        let config = json!({ "workspaceRuntime": runtime });
+        let new = WorkspaceChange {
+            cwd: Some(Some(folder.to_string_lossy().into_owned())),
+            shared_workspace_key: shared.map(|key| Some(key.to_owned())),
+            runtime_config: Some(config.as_object().cloned()),
+            ..Default::default()
+        };
+        let made = store.create_project_workspace(place, &new).await.unwrap();
+        let id: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+        (format!("/api/projects/{site}/workspaces/{id}"), id)
+    };
+    let (base, _) = workspace(runtime, None).await;
+    let act = async |w: &World, base: &str, action: &str, key: &str, body: Value| {
+        let path = format!("{base}/runtime-services/{action}");
+        w.send("POST", &path, key, Some(body)).await
+    };
+    let (ok, invalid) = (StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY);
+    let found = |told: &Value, name: &str| -> Value {
+        let rows = told["workspace"]["runtimeServices"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["serviceName"] == name);
+        row.unwrap_or(&Value::Null).clone()
+    };
+
+    let (status, _) = act(&w, &base, "start", VIEWER, json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, told) = act(&w, &base, "start", STRANGER, json!({})).await;
+    assert_eq!(status, ok, "{told}");
+    assert!(!told.to_string().contains("very-hidden"), "{told}");
+    assert_eq!(told["operation"]["status"], "succeeded");
+    let (web, idle) = (found(&told, "web"), found(&told, "idle"));
+    assert_eq!(web["status"], "running");
+    assert_eq!(web["healthStatus"], "healthy");
+    assert_eq!(idle["status"], "running");
+    assert_eq!(found(&told, "off"), Value::Null);
+    let port = web["port"].as_i64().unwrap();
+    assert_eq!(web["url"], format!("http://127.0.0.1:{port}/"));
+    let config = &told["workspace"]["runtimeConfig"];
+    assert_eq!(config["desiredState"], "running");
+    let states = json!({ "0": "running", "1": "running", "2": "stopped" });
+    assert_eq!(config["serviceStates"], states);
+    // What runs already stays.
+    let (status, told) = act(&w, &base, "start", STRANGER, json!({})).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(found(&told, "web")["providerRef"], web["providerRef"]);
+    // Nor is the workspace taken away under them.
+    let (status, told) = w.send("DELETE", &base, ADMIN, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{told}");
+
+    // Another server finds them, and can stop what it did not start.
+    let w = World {
+        router: server(&w.store),
+        ..w
+    };
+    find_again(&w.store).await.unwrap();
+    let named = json!({ "workspaceCommandId": "service:web" });
+    let (status, told) = act(&w, &base, "restart", STRANGER, named).await;
+    assert_eq!(status, ok, "{told}");
+    let again = found(&told, "web");
+    assert_eq!((&again["id"], &again["port"]), (&web["id"], &web["port"]));
+    assert_ne!(again["providerRef"], web["providerRef"]);
+    assert_eq!(found(&told, "idle")["providerRef"], idle["providerRef"]);
+    let named = json!({ "runtimeServiceId": idle["id"] });
+    let (status, told) = act(&w, &base, "stop", STRANGER, named).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(found(&told, "idle")["status"], "stopped");
+    assert_eq!(found(&told, "web")["status"], "running");
+    let states = json!({ "0": "running", "1": "stopped", "2": "stopped" });
+    assert_eq!(told["workspace"]["runtimeConfig"]["serviceStates"], states);
+
+    // One that ends by itself is seen to.
+    let pid = again["providerRef"].as_str().unwrap();
+    let kill = ["-KILL", "--", &format!("-{pid}")].map(str::to_owned);
+    let killed = std::process::Command::new("kill").args(kill).status();
+    assert!(killed.unwrap().success());
+    let state = async || -> String {
+        sqlx::query_scalar("SELECT status FROM workspace_runtime_services WHERE id = ?")
+            .bind(web["id"].as_str().unwrap().to_owned())
+            .fetch_one(w.store.pool())
+            .await
+            .unwrap()
+    };
+    for _ in 0..200 {
+        if state().await != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(state().await, "failed");
+    let (status, told) = act(&w, &base, "start", STRANGER, json!({ "serviceIndex": 0 })).await;
+    assert_eq!(status, ok, "{told}");
+
+    // What cannot be done is said.
+    for (action, body, expected, why) in [
+        (
+            "start",
+            json!({ "serviceIndex": 9 }),
+            invalid,
+            "not defined",
+        ),
+        ("start", json!({ "serviceIndex": 2 }), invalid, "Not here"),
+        (
+            "run",
+            json!({ "workspaceCommandId": "service:web" }),
+            invalid,
+            "not run",
+        ),
+        (
+            "stop",
+            json!({ "workspaceCommandId": "job:job" }),
+            invalid,
+            "only be run",
+        ),
+        (
+            "stop",
+            json!({ "runtimeServiceId": Uuid::new_v4() }),
+            StatusCode::NOT_FOUND,
+            "not found",
+        ),
+    ] {
+        let (status, told) = act(&w, &base, action, STRANGER, body).await;
+        assert_eq!(status, expected, "{told}");
+        assert!(told["error"].as_str().unwrap().contains(why), "{told}");
+    }
+    let (status, told) = act(&w, &base, "stop", STRANGER, json!({})).await;
+    assert_eq!(status, ok, "{told}");
+    assert_eq!(found(&told, "web")["status"], "stopped");
+    assert_eq!(
+        told["workspace"]["runtimeConfig"]["desiredState"],
+        "stopped"
+    );
+    let (status, told) = w.send("DELETE", &base, ADMIN, None).await;
+    assert_eq!(status, ok, "{told}");
+
+    // One that does not come up says why, without its secrets.
+    let busy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let silent = json!({ "type": "http", "urlTemplate": format!("http://127.0.0.1:{port}/"),
+        "timeoutSec": 1 });
+    let runtime = json!({ "services": [
+        { "name": "bad", "command": "echo $API_TOKEN broken; exit 3",
+          "env": { "API_TOKEN": "very-hidden" } },
+        { "name": "taken", "command": "sleep 60", "port": port },
+        { "name": "silent", "command": "exec sleep 60", "readiness": silent },
+        { "name": "odd", "command": "sleep 60", "lifecycle": "ephemeral" },
+    ] });
+    let (base, id) = workspace(runtime, Some("team")).await;
+    for (index, why) in [
+        (0, vec!["exit code 3", "*** broken"]),
+        (1, vec!["is in use"]),
+        (2, vec!["was not ready after 1 seconds"]),
+        (3, vec!["lifecycle"]),
+    ] {
+        let body = json!({ "serviceIndex": index });
+        let (status, told) = act(&w, &base, "start", STRANGER, body).await;
+        assert_eq!(status, invalid, "{told}");
+        assert_eq!(told["code"], "workspace_service_failed", "{told}");
+        let said = told["error"].as_str().unwrap();
+        assert!(why.iter().all(|why| said.contains(why)), "{said}");
+        assert!(!told.to_string().contains("very-hidden"), "{told}");
+    }
+    let left = w.store.workspace_services(w.company, id).await.unwrap();
+    assert!(left.iter().all(|service| !service.live), "{left:?}");
+
+    // An agent does not stop what a project shares; it may start it.
+    w.run("UPDATE agents SET role = 'ceo' WHERE id = ?", w.agent)
+        .await;
+    for action in ["stop", "restart"] {
+        let (status, told) = act(&w, &base, action, AGENT, json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{told}");
+    }
+    let (status, _) = act(&w, &base, "start", AGENT, json!({ "serviceIndex": 0 })).await;
+    assert_eq!(status, invalid);
+    let _ = std::fs::remove_dir_all(&folder);
+}
