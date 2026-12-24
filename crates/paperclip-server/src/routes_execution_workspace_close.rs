@@ -604,19 +604,9 @@ async fn change_config(
         let Some(runtime) = parts.get("workspaceRuntime") else {
             return;
         };
-        let counts = |runtime: &Value| {
-            let own = Some(runtime).filter(|own| own.is_object());
-            own.unwrap_or(of_project).clone()
-        };
-        let mut before = config.clone();
-        before["workspaceRuntime"] = counts(&config["workspaceRuntime"]);
-        // Each service takes along whether it should run.
-        let after = json!({ "workspaceRuntime": counts(runtime) });
-        let after = workspace_services::carried(&before, after);
-        for key in ["desiredState", "serviceStates"] {
-            config[key] = after[key].clone();
-        }
-        config["workspaceRuntime"] = runtime.clone();
+        // Else the next run sets up what the project says.
+        own["workspaceRuntime"] = json!(runtime.is_object());
+        workspace_services::set_runtime(config, of_project, runtime);
     };
     Ok(state.store.change_worktree_settings(id, next).await?)
 }

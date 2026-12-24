@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
+use crate::services::run_services;
 use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
 
@@ -1251,11 +1252,29 @@ pub async fn run_once_with_shutdown(
     let Some(run) = store.claim_next_run(agent_id).await? else {
         return Ok(None);
     };
-    match prepare_heartbeat_execution(store, registry, &run, run_auth, provider, home, shutdown)
+    let done = one_run(store, registry, &run, run_auth, provider, home, shutdown).await;
+    // Else whoever looks for them from time to time does it after the start.
+    if !shutdown.is_cancelled() {
+        run_services::release(store).await;
+    }
+    done
+}
+
+/// Prepare a run that was claimed, and see to it until it is settled.
+async fn one_run(
+    store: &Store,
+    registry: &Registry,
+    run: &HeartbeatRun,
+    run_auth: Option<RunAuthContext>,
+    provider: Option<Arc<dyn SecretProvider>>,
+    home: Option<&Path>,
+    shutdown: &CancellationToken,
+) -> Result<Option<RunOutcome>, ServiceError> {
+    match prepare_heartbeat_execution(store, registry, run, run_auth, provider, home, shutdown)
         .await
     {
         Ok(ControlFlow::Continue(prepared)) => {
-            execute_heartbeat_run(store, &run, prepared, shutdown)
+            execute_heartbeat_run(store, run, prepared, shutdown)
                 .await
                 .map(Some)
         }
@@ -1270,7 +1289,7 @@ pub async fn run_once_with_shutdown(
             let settlement = tokio::time::timeout(
                 EXECUTION_LEASE_DURATION,
                 retry_execution_settlement(run.id, || {
-                    store.fail_unadmitted_heartbeat_execution(&run, &message)
+                    store.fail_unadmitted_heartbeat_execution(run, &message)
                 }),
             )
             .await;

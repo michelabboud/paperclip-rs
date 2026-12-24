@@ -100,7 +100,7 @@ fn named(name: &str, command: &str) -> WorkspaceCommand {
 }
 
 /// Take the worktree, when the command that runs in it is done.
-async fn taken(
+pub(super) async fn taken(
     store: &Store,
     job: &NewTaskWorkspaceJob,
     stop: &CancellationToken,
@@ -244,7 +244,7 @@ pub async fn before_services(
             "AGENT_ID",
             &actor.agent_id.map(|id| id.to_string()).unwrap_or_default(),
         ),
-        ("AGENT_NAME", actor.name),
+        ("AGENT_NAME", &actor.name),
         ("COMPANY_ID", &company_id.to_string()),
         ("ISSUE_ID", of("sourceIssueId")),
         ("ISSUE_IDENTIFIER", of("sourceIssueIdentifier")),

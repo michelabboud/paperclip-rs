@@ -15,6 +15,7 @@ pub mod public_mcp_oauth;
 pub(crate) mod routine_env;
 pub mod routines;
 pub mod run_folder;
+pub mod run_services;
 pub mod run_token;
 pub mod runtime_tools_token;
 pub mod secrets;

@@ -167,7 +167,7 @@ pub(super) fn render(template: &str, values: &BTreeMap<&str, String>) -> String 
 /// Who runs it, for the values a command may name.
 pub struct JobActor {
     pub agent_id: Option<Uuid>,
-    pub name: &'static str,
+    pub name: String,
 }
 
 /// Where a job runs and what it sees.
@@ -200,7 +200,7 @@ pub(super) fn values_of(workspace: &Value, actor: &JobActor) -> BTreeMap<&'stati
             "agent.id",
             actor.agent_id.map(|id| id.to_string()).unwrap_or_default(),
         ),
-        ("agent.name", actor.name.to_owned()),
+        ("agent.name", actor.name.clone()),
     ])
 }
 
@@ -452,7 +452,7 @@ mod tests {
         let found = commands(&runtime).remove(0);
         let actor = JobActor {
             agent_id: None,
-            name: "Board",
+            name: "Board".to_owned(),
         };
         let job = shell_job(
             &found,

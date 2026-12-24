@@ -81,6 +81,7 @@ struct Plan {
     url: Option<String>,
     ready: Option<Ready>,
     stop_policy: Value,
+    ephemeral: bool,
 }
 
 /// `pnpm dev` and the like build a lot before they answer.
@@ -96,9 +97,11 @@ fn is_dev_server(command: &str) -> bool {
 fn plan(command: &WorkspaceCommand, text: &str) -> Result<Plan, String> {
     let name = &command.name;
     let refuse = |what: &str| format!("Workspace service \"{name}\": {what}");
-    if filled(Some(command.setting("lifecycle"))).is_some_and(|kind| kind != "shared") {
-        return Err(refuse("only the lifecycle \"shared\" is known here"));
-    }
+    let ephemeral = match filled(Some(command.setting("lifecycle"))) {
+        None | Some("shared") => false,
+        Some("ephemeral") => true,
+        Some(_) => return Err(refuse("its lifecycle is \"shared\" or \"ephemeral\"")),
+    };
     let port = command.setting("port");
     let number = |value: &Value| -> Result<u16, String> {
         let number = value.as_u64().and_then(|port| u16::try_from(port).ok());
@@ -163,6 +166,7 @@ fn plan(command: &WorkspaceCommand, text: &str) -> Result<Plan, String> {
             .or(asked),
         ready,
         stop_policy: command.setting("stopPolicy").clone(),
+        ephemeral,
     })
 }
 
@@ -250,8 +254,38 @@ fn place_of(url: &str) -> String {
 pub struct Starter {
     pub actor: JobActor,
     pub run_id: Option<Uuid>,
+    /// The run that is to work with it. When it is over, the stop policy of
+    /// the service counts.
+    pub used_by: Option<Uuid>,
     /// Whether one that runs may be ended for it.
     pub may_replace: bool,
+}
+
+/// What it takes of the server to start one.
+pub struct ServiceHost<'a> {
+    pub store: &'a Store,
+    /// Where the logs go.
+    pub home: &'a Path,
+    /// Nobody waits any more until it is ready.
+    pub stop: &'a CancellationToken,
+}
+
+impl<'a> From<&'a AppState> for ServiceHost<'a> {
+    fn from(state: &'a AppState) -> Self {
+        Self {
+            store: &state.store,
+            home: &state.config.paperclip_home,
+            stop: &state.shutdown,
+        }
+    }
+}
+
+/// A service that runs.
+#[derive(Debug, Clone, Copy)]
+pub struct Begun {
+    pub id: Uuid,
+    /// It did not run before.
+    pub new: bool,
 }
 
 /// One service of a workspace that is to be started.
@@ -417,11 +451,11 @@ fn said(command: &WorkspaceCommand, log: &Path, from: u64) -> String {
 /// Start a service, or keep it when it runs with these settings and
 /// answers. `Err` says why it does not run.
 pub async fn start(
-    state: &AppState,
+    host: &ServiceHost<'_>,
     what: &ServiceToStart<'_>,
     starter: &Starter,
-) -> Result<(), String> {
-    let store = &state.store;
+) -> Result<Begun, String> {
+    let store = host.store;
     let (command, name) = (what.command, &what.command.name);
     let text = command
         .command
@@ -453,7 +487,9 @@ pub async fn start(
         && let Some((identity, same)) = identity_of(before)
         && is_alive(&identity).await.map_err(refuse)?
     {
-        running = Some((before, same == settings));
+        // One that is for a single run is not taken over by the next.
+        let next = plan.ephemeral && starter.used_by.is_some();
+        running = Some((before, same == settings && !next));
     }
     if let Some((before, true)) = running {
         let port = before
@@ -469,7 +505,10 @@ pub async fn start(
                 .service_runs(before.id, healthy)
                 .await
                 .map_err(database)?;
-            return Ok(());
+            let used = store.service_used_by(before.id, starter.used_by);
+            used.await.map_err(database)?;
+            let (id, new) = (before.id, false);
+            return Ok(Begun { id, new });
         }
     }
     if running.is_some() && !starter.may_replace {
@@ -532,8 +571,10 @@ pub async fn start(
         port,
         url,
         stop_policy: plan.stop_policy,
+        ephemeral: plan.ephemeral,
         owner_agent_id: starter.actor.agent_id,
         run_id: starter.run_id,
+        used_by: starter.used_by,
         // Whatever happens from here on, it can be found again.
         identity: saved_identity(&identity, &settings, asked.as_deref()),
     };
@@ -547,7 +588,7 @@ pub async fn start(
         }
         refuse(why)
     };
-    let home = state.config.paperclip_home.clone();
+    let home = host.home.to_owned();
     let (shell, marked) = (text.to_owned(), identity.clone());
     let started = tokio::task::spawn_blocking(move || {
         let log = log_folder(&home)?.join(format!("{id}.log"));
@@ -569,7 +610,7 @@ pub async fn start(
     let ran = match noted.await {
         Ok(()) => {
             let ready = asked.as_deref().zip(ready.as_ref());
-            until_ready(&mut started.child, &identity, ready, &state.shutdown).await
+            until_ready(&mut started.child, &identity, ready, host.stop).await
         }
         Err(err) => Err(database(err)),
     };
@@ -583,7 +624,7 @@ pub async fn start(
     };
     let Err(why) = ran else {
         watch(store.clone(), id, identity, saved, Some(started.child));
-        return Ok(());
+        return Ok(Begun { id, new: true });
     };
     if let Err(err) = identity.stop().await {
         // Still there, so still shown, and to be stopped.
@@ -799,9 +840,10 @@ async fn start_wanted_in(state: &AppState, site: ServiceSite) -> Result<bool, Ap
     let starter = Starter {
         actor: JobActor {
             agent_id: None,
-            name: "Paperclip",
+            name: "Paperclip".to_owned(),
         },
         run_id: None,
+        used_by: None,
         may_replace: false,
     };
     let work = async {
@@ -844,7 +886,7 @@ async fn start_wanted_in(state: &AppState, site: ServiceSite) -> Result<bool, Ap
                 index: next.index,
             };
             // One that fails does not keep the others from it.
-            failed.extend(start(state, &what, &starter).await.err());
+            failed.extend(start(&state.into(), &what, &starter).await.err());
         }
         failed
     };
@@ -936,6 +978,23 @@ pub fn carried(before: &Value, mut config: Value) -> Value {
     config
 }
 
+/// Set up other services in the settings of a working copy, or with null those
+/// of the project's workspace again. Each takes along whether it should run.
+pub fn set_runtime(config: &mut Value, of_project: &Value, runtime: &Value) {
+    let counts = |runtime: &Value| {
+        let own = Some(runtime).filter(|own| own.is_object());
+        own.unwrap_or(of_project).clone()
+    };
+    let mut before = config.clone();
+    before["workspaceRuntime"] = counts(&config["workspaceRuntime"]);
+    let after = json!({ "workspaceRuntime": counts(runtime) });
+    let after = carried(&before, after);
+    for key in ["desiredState", "serviceStates"] {
+        config[key] = after[key].clone();
+    }
+    config["workspaceRuntime"] = runtime.clone();
+}
+
 /// The same after an action on the services with these ids, by the settings as
 /// they are now.
 pub fn wanted_after(
@@ -997,7 +1056,7 @@ mod tests {
     #[test]
     fn a_setting_that_is_not_known_is_refused_by_its_name() {
         for (service, named) in [
-            (json!({ "lifecycle": "ephemeral" }), "lifecycle"),
+            (json!({ "lifecycle": "forever" }), "lifecycle"),
             (json!({ "port": 0 }), "port"),
             (json!({ "port": 70000 }), "port"),
             (

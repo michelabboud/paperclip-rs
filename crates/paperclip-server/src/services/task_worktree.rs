@@ -44,6 +44,8 @@ pub struct WantedWorktree {
     /// The settings of the project say what it starts from or how it is
     /// named.
     of_policy: bool,
+    /// The services for its runs.
+    pub runtime: Option<Value>,
 }
 
 /// The worktree of a task, there for its run.
@@ -121,12 +123,20 @@ pub fn folder_kind(
         return Err(later("Storage of workspaces by a plugin"));
     }
     let services = |of: &Value| {
-        let parts = of["workspaceRuntime"].as_object();
-        parts.is_some_and(|parts| !parts.is_empty())
+        let runtime = Some(&of["workspaceRuntime"]);
+        let runtime = runtime.filter(|runtime| {
+            let parts = runtime.as_object();
+            parts.is_some_and(|parts| !parts.is_empty())
+        });
+        runtime.cloned()
     };
-    if services(&project) || services(&own) {
-        return Err(later("Setting up services for the runs of a task"));
-    }
+    let runtime = services(&own).or_else(|| services(&project));
+    let shared = || {
+        if runtime.is_some() {
+            return Err(later("Services for the runs of a task in a shared folder"));
+        }
+        Ok(FolderKind::Shared)
+    };
     match mode {
         ISOLATED => {}
         // A branch of the operator is the one the project folder is on.
@@ -136,7 +146,7 @@ pub fn folder_kind(
             if order == Some("serialize") {
                 return Err(later("Running one after the other in a shared workspace"));
             }
-            return Ok(FolderKind::Shared);
+            return shared();
         }
         other => return Err(later(format!("The workspace mode \"{other}\""))),
     }
@@ -165,7 +175,7 @@ pub fn folder_kind(
     };
     match kind(&strategy).as_deref() {
         None | Some("git_worktree") => {}
-        Some("project_primary") => return Ok(FolderKind::Shared),
+        Some("project_primary") => return shared(),
         Some(other) => return Err(later(format!("The workspace strategy \"{other}\""))),
     }
     let strategy = Value::Object(strategy);
@@ -191,6 +201,7 @@ pub fn folder_kind(
         of_policy: ["baseRef", "branchTemplate"]
             .iter()
             .any(|key| filled(&project["workspaceStrategy"][*key]).is_some()),
+        runtime,
     }))
 }
 
@@ -388,7 +399,7 @@ async fn one_worktree_of(
     let asked = format!("{:?} {:?}", plan.base, wanted.template);
     let own = had.as_ref().map(|had| had.own.clone()).unwrap_or_default();
     let commands = own.or(&wanted.commands);
-    let runs = commands != WorktreeCommands::default();
+    let runs = commands != WorktreeCommands::default() || wanted.runtime.is_some();
     if runs && !agreed {
         return Err(RunFolderError::Refused(NOT_AGREED.to_owned()).into());
     }
@@ -648,8 +659,8 @@ mod tests {
                 "cloud_sandbox",
             ),
             (
-                isolated(json!({ "workspaceRuntime": { "services": [] } })),
-                "services",
+                json!({ "enabled": true, "workspaceRuntime": { "services": [] } }),
+                "in a shared folder",
             ),
             (
                 isolated(json!({ "storageProviderPluginId": "x" })),

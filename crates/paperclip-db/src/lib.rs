@@ -576,6 +576,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0124_worktree_services",
         include_str!("../migrations/0124_worktree_services.sql"),
     ),
+    (
+        "0125_services_of_runs",
+        include_str!("../migrations/0125_services_of_runs.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

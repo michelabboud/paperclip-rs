@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::routes_project_workspaces::shown_address;
+use crate::services::run_services::{ServicesOfRun, ready_comment, services_of_run};
 use crate::services::task_worktree::{FolderKind, folder_kind, worktree_of};
 use crate::services::worktree_commands::{Prepare, prepare};
 
@@ -31,6 +32,8 @@ pub struct RunFolder {
     pub repo_ref: Option<String>,
     /// Of the worktree this is, when it is one.
     pub branch: Option<String>,
+    /// The services that run there for it.
+    pub services: Vec<Value>,
     /// For whoever reads of the run.
     pub warnings: Vec<String>,
 }
@@ -63,6 +66,8 @@ impl RunFolder {
             (None, None) => None,
         };
         let url = self.repo_url.as_deref();
+        let services = &self.services;
+        let first = services.iter().find_map(|service| service["url"].as_str());
         let mut at = WORKSPACE_ENV.into_iter();
         [
             Some(cwd.clone()),
@@ -73,6 +78,8 @@ impl RunFolder {
             self.repo_ref.clone(),
             self.branch.clone(),
             self.branch.is_some().then_some(cwd),
+            (!services.is_empty()).then(|| json!(services).to_string()),
+            first.map(str::to_owned),
         ]
         .map(|value| (at.next().unwrap_or_default(), value))
     }
@@ -220,11 +227,34 @@ pub async fn folder_of_run(
                         };
                         prepare(store, &place, command, cwd, cancelled).await?;
                     }
+                    let place = ServicesOfRun {
+                        run,
+                        agent,
+                        issue,
+                        workspace_id: tree.id,
+                        runtime: wanted.runtime.as_ref(),
+                        home,
+                        until,
+                    };
+                    let services = services_of_run(store, &place, cancelled).await?;
                     let made = tree.made;
                     folder.cwd = made.folder;
                     folder.repo_ref = Some(made.base);
                     folder.branch = Some(made.branch);
                     folder.warnings = made.warnings;
+                    let branch = folder.branch.as_deref().unwrap_or_default();
+                    if let Some(said) = ready_comment(branch, &services) {
+                        let (task, by, run) = (issue.id, Some(agent.id), Some(run.id));
+                        let company = issue.company_id;
+                        let told =
+                            store.create_comment(company, task, by, None, run, &said, None, None);
+                        if let Err(err) = told.await {
+                            tracing::error!(?err, "a task is not told of its services");
+                            let why = "The task could not be told of its services.";
+                            folder.warnings.push(why.to_owned());
+                        }
+                    }
+                    folder.services = services;
                 }
                 folder.moved = set.as_ref() != Some(&folder.cwd);
                 return Ok(folder);

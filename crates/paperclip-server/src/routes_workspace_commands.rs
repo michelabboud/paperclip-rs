@@ -33,7 +33,9 @@ use crate::services::trust_preset::{
 use crate::services::workspace_commands::{
     CommandKind, JobActor, WorkspaceCommand, beating, commands, file_end, run_filed_job, shell_job,
 };
-use crate::services::workspace_services::{self, ServiceToStart, Starter, check_usable};
+use crate::services::workspace_services::{
+    self, ServiceHost, ServiceToStart, Starter, check_usable,
+};
 use crate::services::worktree_commands::before_services;
 
 const NOT_ALLOWED: &str = "Missing permission to manage workspace runtime services";
@@ -365,7 +367,9 @@ impl ServiceAction {
                 command: services[*index],
                 index: *index,
             };
-            failed = workspace_services::start(&self.state, &what, &self.starter).await;
+            let host = ServiceHost::from(&self.state);
+            let begun = workspace_services::start(&host, &what, &self.starter).await;
+            failed = begun.map(|_| ());
             if failed.is_err() {
                 break;
             }
@@ -533,14 +537,14 @@ async fn act(
         } => {
             let agent = JobActor {
                 agent_id: Some(*agent_id),
-                name: "Agent",
+                name: "Agent".to_owned(),
             };
             (agent, *run_id)
         }
         _ => {
             let board = JobActor {
                 agent_id: None,
-                name: "Board",
+                name: "Board".to_owned(),
             };
             (board, None)
         }
@@ -634,6 +638,7 @@ async fn act(
             starter: Starter {
                 actor: runner,
                 run_id,
+                used_by: None,
                 may_replace: !kept,
             },
             said: String::new(),

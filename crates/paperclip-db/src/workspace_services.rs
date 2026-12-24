@@ -4,6 +4,7 @@
 
 use serde_json::{Map, Value, json};
 use sqlx::{AnyConnection, Row};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::project_workspaces::WorkspacePlace;
@@ -80,10 +81,26 @@ pub struct NewWorkspaceService {
     pub port: Option<u16>,
     pub url: Option<String>,
     pub stop_policy: Value,
+    /// It is for one run alone.
+    pub ephemeral: bool,
     pub owner_agent_id: Option<Uuid>,
     pub run_id: Option<Uuid>,
+    /// The run that works with it, which ends it by its stop policy.
+    pub used_by: Option<Uuid>,
     /// By which its processes are found, known before it starts.
     pub identity: Value,
+}
+
+/// A service that was there for a run, while no run works in its workspace.
+#[derive(Debug, Clone)]
+pub struct UnusedService {
+    pub site: ServiceSite,
+    pub folder: Option<String>,
+    pub service: WorkspaceService,
+    pub ephemeral: bool,
+    pub stop_policy: Value,
+    /// When the last run there ended.
+    pub since: OffsetDateTime,
 }
 
 /// How a service that ended is shown.
@@ -245,6 +262,8 @@ impl Store {
             "making": shown("opened_at")?.is_none() || metadata[MAKING] == true,
             "agreed": is_agreed(&metadata, row.try_get("refs_unconfirmed")?),
             "runtimeProvisionCommand": before,
+            // Set up for the runs of its task, or for it alone.
+            "forRuns": own.is_some(),
             "runtimeConfig": {
                 "workspaceRuntime": runtime,
                 "desiredState": config["desiredState"],
@@ -303,8 +322,8 @@ impl Store {
         let stamp = fmt_time(now());
         let (from, known) = match site {
             ServiceSite::Project(..) => (
-                "id, NULL, NULL, 'project_workspace', id, ?, 'starting', 'shared', ?, ?, ?, ?, ?, \
-                 'local_process', ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?, ? \
+                "id, NULL, NULL, 'project_workspace', id, ?, 'starting', ?, ?, ?, ?, ?, ?, \
+                 'local_process', ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?, ?, ? \
                  FROM project_workspaces WHERE id = ? AND company_id = ? AND project_id = ?",
                 "(project_workspace_id, command_id) \
                  WHERE command_id IS NOT NULL AND project_workspace_id IS NOT NULL \
@@ -312,8 +331,8 @@ impl Store {
             ),
             ServiceSite::Task { .. } => (
                 "project_workspace_id, id, source_issue_id, 'execution_workspace', id, ?, \
-                 'starting', 'shared', ?, ?, ?, ?, ?, 'local_process', ?, ?, ?, ?, ?, 'unknown', \
-                 ?, ?, ?, ?, ? \
+                 'starting', ?, ?, ?, ?, ?, ?, 'local_process', ?, ?, ?, ?, ?, 'unknown', \
+                 ?, ?, ?, ?, ?, ? \
                  FROM execution_workspaces WHERE id = ? AND company_id = ? \
                    AND closed_at IS NULL AND CAST(? AS TEXT) IS NULL",
                 "(execution_workspace_id, command_id) \
@@ -329,10 +348,12 @@ impl Store {
              project_workspace_id, execution_workspace_id, issue_id, scope_type, scope_id, \
              service_name, status, lifecycle, reuse_key, command, cwd, port, url, provider, \
              owner_agent_id, started_by_run_id, last_used_at, started_at, stop_policy_json, \
-             health_status, config_index, command_id, process_identity, created_at, updated_at) \
+             health_status, config_index, command_id, process_identity, created_at, updated_at, \
+             used_by_run_id) \
              SELECT ?, company_id, project_id, {from} \
              ON CONFLICT {known} \
              DO UPDATE SET service_name = excluded.service_name, status = excluded.status, \
+               lifecycle = excluded.lifecycle, used_by_run_id = excluded.used_by_run_id, \
                reuse_key = excluded.reuse_key, command = excluded.command, cwd = excluded.cwd, \
                port = excluded.port, url = excluded.url, provider = excluded.provider, \
                provider_ref = NULL, process_identity = excluded.process_identity, \
@@ -347,6 +368,7 @@ impl Store {
         let id: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(new_id().to_string())
             .bind(new.name.clone())
+            .bind(if new.ephemeral { "ephemeral" } else { "shared" })
             .bind(new.reuse_key.clone())
             .bind(new.command.clone())
             .bind(new.cwd.clone())
@@ -362,6 +384,7 @@ impl Store {
             .bind(new.identity.to_string())
             .bind(&stamp)
             .bind(&stamp)
+            .bind(new.used_by.map(|id| id.to_string()))
             .bind(site.id().to_string())
             .bind(site.company_id().to_string())
             .bind(project)
@@ -415,6 +438,66 @@ impl Store {
             .execute(self.pool())
             .await?;
         Ok(noted.rows_affected() > 0)
+    }
+
+    /// A service that runs already is there for this run from now on, or for
+    /// nobody in particular.
+    pub async fn service_used_by(&self, id: Uuid, run_id: Option<Uuid>) -> StoreResult<()> {
+        sqlx::query("UPDATE workspace_runtime_services SET used_by_run_id = ? WHERE id = ?")
+            .bind(run_id.map(|id| id.to_string()))
+            .bind(id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// The services that were there for a run, where no run works any more:
+    /// of one working copy, or of all.
+    pub async fn unused_services(
+        &self,
+        workspace_id: Option<Uuid>,
+    ) -> StoreResult<Vec<UnusedService>> {
+        const THERE: &str = "FROM heartbeat_runs r JOIN issues i ON i.id = r.issue_id \
+             WHERE r.company_id = w.company_id \
+               AND (i.id = w.source_issue_id OR i.execution_workspace_id = w.id)";
+        let columns: Vec<String> = COLUMNS
+            .split(", ")
+            .map(|name| format!("s.{name}"))
+            .collect();
+        let sql = format!(
+            "SELECT {}, s.execution_workspace_id, s.lifecycle, s.stop_policy_json, \
+               w.provider_ref AS folder, \
+               COALESCE((SELECT MAX(r.finished_at) {THERE}), s.last_used_at) AS since \
+             FROM workspace_runtime_services s \
+             JOIN execution_workspaces w ON w.id = s.execution_workspace_id \
+             WHERE s.used_by_run_id IS NOT NULL AND s.status IN {LIVE} \
+               AND (? IS NULL OR w.id = ?) \
+               AND NOT EXISTS (SELECT 1 {THERE} AND r.status = 'running') \
+             ORDER BY w.id, s.config_index, s.id",
+            columns.join(", ")
+        );
+        let one = workspace_id.map(|id| id.to_string());
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(one.clone())
+            .bind(one)
+            .fetch_all(self.pool())
+            .await?;
+        let unused = rows.iter().map(|row| {
+            let service = service_from(row)?;
+            let workspace = text(row, "execution_workspace_id")?;
+            Ok(UnusedService {
+                site: ServiceSite::Task {
+                    company_id: service.company_id,
+                    workspace_id: super::parse_uuid("execution_workspace_id", &workspace)?,
+                },
+                folder: opt_text(row, "folder")?,
+                ephemeral: text(row, "lifecycle")? == "ephemeral",
+                stop_policy: opt_json(row, "stop_policy_json")?.unwrap_or_default(),
+                since: super::parse_time("finished_at", &text(row, "since")?)?,
+                service,
+            })
+        });
+        unused.collect()
     }
 
     /// Whether a service that runs still answers, while the row tells of the
