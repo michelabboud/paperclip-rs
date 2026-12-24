@@ -51,6 +51,9 @@
 - Connecting a GitHub account and reading skills from GitHub were refused by
   GitHub, as the server did not name itself. Disconnecting an account now
   also ends its token at GitHub.
+- A connected GitHub account stays connected: its sign-in is renewed before
+  it ends, or when GitHub refuses it. When GitHub does not renew it, the
+  connection says that somebody has to sign in again.
 
 ## 0.1.54 — 2026-12-17
 

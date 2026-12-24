@@ -225,7 +225,8 @@ impl AppState {
         // body as `production_skill_scan_readers`, which
         // keeps its own fresh deps for direct callers), so
         // slot and resolved readers share limiter counts.
-        let skill_scan_shared = services::skill_github_http::production_shared_github_deps();
+        let mut skill_scan_shared = services::skill_github_http::production_shared_github_deps();
+        skill_scan_shared.web_base = routes_github_oauth::sign_in_base(&config);
         let production_skill_scan = std::sync::Arc::new(services::skill_scan::SkillScanReaders {
             github: std::sync::Arc::new(
                 services::skill_github_http::HttpGitHubRead::new_with_shared(

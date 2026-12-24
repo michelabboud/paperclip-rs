@@ -41,6 +41,7 @@ use paperclip_db::{ConnectionGrantRow, NewSecretAccessEvent, SecretRow, Store, T
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::github_renewal::{Renewal, SignIn};
 use super::secrets::SecretProvider;
 use super::skill_github_http::{
     ActiveScanGuard, HttpGitHubRead, MSG_DENIED, MSG_PROVIDER_FAILED, SharedGitHubDeps,
@@ -322,6 +323,7 @@ fn strip_credential_prefix(plaintext: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_reader(
     base_url: &str,
     token: Option<String>,
@@ -329,6 +331,7 @@ fn build_reader(
     caller: &SkillScanCaller,
     shared: &SharedGitHubDeps,
     grant_id: Option<String>,
+    refreshed_at: Option<String>,
 ) -> ResolvedReader {
     let reader = HttpGitHubRead::new_with_shared(
         base_url.to_string(),
@@ -338,7 +341,8 @@ fn build_reader(
         caller.company_id.to_string(),
         caller.caller_id.clone(),
         shared.clone(),
-    );
+    )
+    .renewed_at(refreshed_at);
     ResolvedReader {
         connection_id: reader.connection_id().map(str::to_string),
         grant_id,
@@ -463,6 +467,35 @@ async fn resolve_grant_reader(
     if !audience_ok {
         return Ok(None);
     }
+    // Step 4b: a sign-in that ends soon, or that GitHub refused,
+    // is renewed first (sign-in contract, slice 3). What is
+    // saved for it then is read again.
+    let grant = if grant.access_token_expires_at.is_some() {
+        let renewal = Renewal {
+            store: store.clone(),
+            provider: Arc::clone(provider),
+            client: shared.client.clone(),
+            web_base: shared.web_base.clone(),
+            api_base: base_url.to_owned(),
+            refused: shared.refused.clone(),
+        };
+        let kept = renewal.keep_usable(caller.company_id, grant_id).await;
+        match kept.map_err(|_| provider_abort())? {
+            SignIn::Usable => {}
+            SignIn::Ended => return Ok(None),
+            SignIn::Later(why) => return Err(ScanError::Provider(why.to_owned())),
+        }
+        let again = store
+            .get_tool_connection_grant_with_audience(caller.company_id, connection_id, grant_id)
+            .await
+            .map_err(|_| provider_abort())?;
+        match again {
+            Some((again, _)) => again,
+            None => return Ok(None),
+        }
+    } else {
+        grant
+    };
     // Step 5: secret-ref selection — lenient JSON parse;
     // malformed/non-array/no-match/no-secretId all skip.
     let refs: Vec<Value> = match serde_json::from_str::<Value>(&grant.credential_secret_refs) {
@@ -609,6 +642,7 @@ async fn resolve_grant_reader(
         caller,
         shared,
         Some(grant_id.to_string()),
+        grant.refreshed_at.clone(),
     )))
 }
 
@@ -728,6 +762,7 @@ async fn resolve_connection_reader(
         Some(connection_id),
         caller,
         shared,
+        None,
         None,
     )))
 }
@@ -1054,6 +1089,7 @@ async fn resolve_permitted_descriptor(
             None,
             ctx.caller,
             ctx.shared,
+            None,
             None,
         ))),
     }

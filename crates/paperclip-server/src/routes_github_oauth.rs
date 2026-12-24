@@ -71,7 +71,9 @@ pub(crate) const BODY_CAP: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum GitHubHttpError {
-    /// Connection never opened / timed out / transport failure.
+    /// Connection never opened, so that nothing was sent.
+    NotOpened,
+    /// Timed out / transport failure.
     Transport,
     /// Body exceeded the cap.
     TooLarge,
@@ -91,7 +93,9 @@ impl GitHubHttpError {
     #[allow(dead_code)]
     pub(crate) fn house_text(&self) -> &'static str {
         match self {
-            GitHubHttpError::Transport => "GitHub could not be reached. Try again shortly.",
+            GitHubHttpError::NotOpened | GitHubHttpError::Transport => {
+                "GitHub could not be reached. Try again shortly."
+            }
             GitHubHttpError::TooLarge => "GitHub returned an oversized response.",
             GitHubHttpError::Redirect => "GitHub redirected the request, which is not allowed.",
             GitHubHttpError::Malformed => "GitHub returned an unexpected response.",
@@ -127,10 +131,13 @@ async fn github_request_json(
     if let Some(body) = body {
         request = request.body(body);
     }
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| GitHubHttpError::Transport)?;
+    let mut response = request.send().await.map_err(|err| {
+        if err.is_connect() {
+            GitHubHttpError::NotOpened
+        } else {
+            GitHubHttpError::Transport
+        }
+    })?;
     let status = response.status();
     if status.is_redirection() {
         return Err(GitHubHttpError::Redirect);
@@ -215,6 +222,39 @@ pub(crate) async fn exchange_github_code(
         body,
     )
     .await?;
+    tokens_in(&response)
+}
+
+/// A new pair of tokens for the refresh token, which ends with the old
+/// access token (contract slice 3).
+pub(crate) async fn renew_github_tokens(
+    client: &reqwest::Client,
+    web_base: &str,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> Result<GithubTokens, GitHubHttpError> {
+    let form = [
+        ("client_id", client_id),
+        ("client_secret", client_secret),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+    ];
+    let of = reqwest::header::HeaderValue::from_static;
+    let headers = [
+        (reqwest::header::ACCEPT, of("application/json")),
+        (
+            reqwest::header::CONTENT_TYPE,
+            of("application/x-www-form-urlencoded"),
+        ),
+    ];
+    let url = format!("{web_base}/login/oauth/access_token");
+    let (post, body) = (reqwest::Method::POST, form_urlencoded_body(&form));
+    let response = github_request_with_body(client, post, &url, &headers, body).await?;
+    tokens_in(&response)
+}
+
+fn tokens_in(response: &Value) -> Result<GithubTokens, GitHubHttpError> {
     let access_token = response
         .get("access_token")
         .and_then(Value::as_str)
@@ -385,6 +425,20 @@ pub(crate) fn validate_github_base(raw: &str) -> Option<String> {
     Some(origin)
 }
 
+/// Where people sign in and sign-ins are renewed. `None` when
+/// the address is not a usable one, or when the operator
+/// pointed the API at another host but never said where the web
+/// pages live (contract shared rule). The house default
+/// (`https://api.github.com`) is the unset case, not a set
+/// enterprise host.
+pub(crate) fn sign_in_base(config: &crate::config::Config) -> Option<String> {
+    let api_base = config.github_api_base_url.trim_end_matches('/');
+    let known = config.github_web_base_url_set
+        || api_base == "https://api.github.com"
+        || host_of_base(api_base).as_deref() == Some("github.com");
+    validate_github_base(&config.github_web_base_url).filter(|_| known)
+}
+
 pub(crate) fn host_of_base(base: &str) -> Option<String> {
     reqwest::Url::parse(base)
         .ok()
@@ -547,7 +601,7 @@ pub(crate) fn oauth_client_id(row: &paperclip_db::ToolConnectionRow) -> Option<S
         .map(str::to_owned)
 }
 
-fn client_secret_name(connection_id: Uuid) -> String {
+pub(crate) fn client_secret_name(connection_id: Uuid) -> String {
     format!("tool_oauth:{connection_id}:oauth.client_secret")
 }
 
@@ -850,16 +904,7 @@ async fn start_oauth_handler(
             "GitHub web base URL is not configured correctly",
         ));
     };
-    // Enterprise API host without a web host: the operator
-    // pointed the API elsewhere but never said where the web
-    // pages live (contract shared rule). The house default
-    // (`https://api.github.com`) is the unset case, not a set
-    // enterprise host.
-    let api_base_trimmed = state.config.github_api_base_url.trim_end_matches('/');
-    if !state.config.github_web_base_url_set
-        && api_base_trimmed != "https://api.github.com"
-        && host_of_base(&state.config.github_api_base_url).as_deref() != Some("github.com")
-    {
+    if sign_in_base(&state.config).is_none() {
         return Err(ApiError::validation(
             "Set PAPERCLIP_GITHUB_WEB_BASE_URL when the GitHub API host is not github.com",
         ));
@@ -3928,6 +3973,220 @@ mod tests {
         assert_eq!(body["githubRevoked"], false);
         assert_eq!(body["grant"]["status"], "revoked");
         let _ = server.await.expect("server task");
+    }
+
+    /// An organization that signed in, with a token that ends in so many
+    /// seconds, and what renews it.
+    async fn signed_in(
+        web_base: &str,
+        name: &str,
+        ends_in: Option<i64>,
+    ) -> (AppState, Uuid, Uuid, String) {
+        let state = github_config_state(web_base, web_base).await;
+        let cid = seed_company(&state, name).await;
+        let admin = member_with_role(&state, cid, "owner", "Admin").await;
+        let conn = seed_github_connection(&state, cid, Some("github"), "oauth", "{}").await;
+        configure_client(&state, admin, cid, conn).await;
+        let mut refs = Vec::new();
+        for (path, value) in [
+            // In this order: only the exact path counts.
+            ("oauth.refresh_token", "ghr_old"),
+            ("oauth.access_token", "ghu_old"),
+        ] {
+            let name = format!("tool_oauth:{conn}:{path}");
+            let secret = seed_token_secret(&state, cid, &name, value).await;
+            refs.push(json!({ "secretId": secret.to_string(), "configPath": path }));
+        }
+        let grant = seed_grant(&state, cid, conn, "organization", None, admin, true).await;
+        sqlx::query(
+            "UPDATE connection_grants SET credential_secret_refs = ?, \
+             access_token_expires_at = ?, refreshed_at = ? WHERE id = ?",
+        )
+        .bind(json!(refs).to_string())
+        .bind(ends_in.map(rfc3339_plus_seconds))
+        .bind(AT)
+        .bind(&grant)
+        .execute(state.store.pool())
+        .await
+        .expect("sign in");
+        (state, cid, conn, grant)
+    }
+
+    fn renewal(state: &AppState) -> crate::services::github_renewal::Renewal {
+        let shared = &state.skill_scan_shared;
+        crate::services::github_renewal::Renewal {
+            store: state.store.clone(),
+            provider: global_provider(&state.config).expect("provider"),
+            client: shared.client.clone(),
+            web_base: shared.web_base.clone(),
+            api_base: state.config.github_api_base_url.clone(),
+            refused: shared.refused.clone(),
+        }
+    }
+
+    async fn grant_now(
+        state: &AppState,
+        cid: Uuid,
+        conn: Uuid,
+    ) -> paperclip_db::ConnectionGrantRow {
+        let grants = state.store.list_tool_connection_grants(cid, conn).await;
+        grants.expect("grants").remove(0)
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_is_renewed_once_for_all_who_need_it() {
+        use crate::services::github_renewal::SignIn;
+        let (base, server) = serve_scripted(vec![exchange_ok_body()]).await;
+        let (state, cid, conn, grant) = signed_in(&base, "W301R", Some(-60)).await;
+        let (one, two) = (renewal(&state), renewal(&state));
+        let both = tokio::join!(one.keep_usable(cid, &grant), two.keep_usable(cid, &grant));
+        assert_eq!(both.0.expect("one"), SignIn::Usable);
+        assert_eq!(both.1.expect("two"), SignIn::Usable);
+        let requests = server.await.expect("server task");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        for part in [
+            "POST /login/oauth/access_token",
+            "grant_type=refresh_token",
+            "refresh_token=ghr_old",
+            "client_secret=client-secret-value",
+        ] {
+            assert!(requests[0].contains(part), "{part}");
+        }
+        assert!(!requests[0].contains("ghu_old"));
+        let now = grant_now(&state, cid, conn).await;
+        assert_eq!(now.status, "active");
+        assert_eq!(now.refresh_lease_id, None);
+        assert_ne!(now.refreshed_at.as_deref(), Some(AT));
+        assert!(now.access_token_expires_at > Some(rfc3339_plus_seconds(3600)));
+        let token = decrypt_grant_access_token(&state, cid, &now).await;
+        assert_eq!(token.as_deref(), Some("ghu_new"));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_lasts_is_left_alone_until_it_is_refused() {
+        use crate::services::github_renewal::SignIn;
+        // Without an end, and with one far off.
+        for (at, ends_in) in [None, Some(3600)].into_iter().enumerate() {
+            let (base, server) = serve_scripted(vec![exchange_ok_body()]).await;
+            let (state, cid, conn, grant) = signed_in(&base, &format!("W301S{at}"), ends_in).await;
+            let renewal = renewal(&state);
+            let kept = renewal.keep_usable(cid, &grant).await.expect("kept");
+            assert_eq!(kept, SignIn::Usable);
+            assert_eq!(
+                grant_now(&state, cid, conn).await.refreshed_at.as_deref(),
+                Some(AT)
+            );
+            // One that was renewed since then was not what GitHub refused.
+            renewal.refused.note(&grant, Some("before"));
+            renewal.keep_usable(cid, &grant).await.expect("kept");
+            assert!(!server.is_finished());
+            renewal.refused.note(&grant, Some(AT));
+            let kept = renewal.keep_usable(cid, &grant).await.expect("kept");
+            assert_eq!(kept, SignIn::Usable);
+            let renewed = grant_now(&state, cid, conn).await.refreshed_at;
+            assert_eq!(renewed.as_deref() != Some(AT), ends_in.is_some());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn what_github_answers_decides_over_a_sign_in() {
+        use crate::services::github_renewal::SignIn;
+        let error = |code: &str| http_response("200 OK", &format!(r#"{{"error":"{code}"}}"#));
+        for (at, (answer, status, refs)) in [
+            (Some(error("bad_refresh_token")), "needs_reauthorization", 0),
+            (Some(error("incorrect_client_credentials")), "active", 2),
+            (Some(error("application_suspended")), "active", 2),
+            // It may have been done.
+            (
+                Some(http_response("502 Bad Gateway", "nope")),
+                "needs_reauthorization",
+                2,
+            ),
+            (
+                Some(http_response("302 Found", "")),
+                "needs_reauthorization",
+                2,
+            ),
+            // Nobody is there.
+            (None, "active", 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (base, server) = serve_scripted(answer.iter().cloned().collect()).await;
+            if answer.is_none() {
+                server.abort();
+                let _ = server.await;
+            }
+            let (state, cid, conn, grant) =
+                signed_in(&base, &format!("W301T{at}"), Some(-60)).await;
+            let kept = renewal(&state)
+                .keep_usable(cid, &grant)
+                .await
+                .expect("kept");
+            let now = grant_now(&state, cid, conn).await;
+            assert_eq!(now.status, status, "{at}");
+            assert_eq!(now.refresh_lease_id, None, "{at}");
+            let left: Value = serde_json::from_str(&now.credential_secret_refs).expect("refs");
+            assert_eq!(left.as_array().expect("refs").len(), refs, "{at}");
+            if status == "active" {
+                assert!(matches!(kept, SignIn::Later(_)), "{at} {kept:?}");
+            } else {
+                assert_eq!(kept, SignIn::Ended, "{at}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_belongs_to_whoever_holds_it() {
+        use crate::services::github_renewal::SignIn;
+        use paperclip_db::grant_renewal::RenewedTokens;
+        let (state, cid, conn, grant) = signed_in("http://127.0.0.1:9", "W301U", Some(60)).await;
+        let store = &state.store;
+        let found = store.grant_to_renew(cid, &grant).await.expect("read");
+        let found = found.expect("there");
+        let later = rfc3339_plus_seconds(120);
+        let take = async |id: &str| {
+            let taken = store.take_renewal_lease(cid, &found, id, &later).await;
+            taken.expect("taken")
+        };
+        assert!(take("one").await);
+        assert!(!take("two").await);
+        // It can still be used while somebody else renews it.
+        let kept = renewal(&state)
+            .keep_usable(cid, &grant)
+            .await
+            .expect("kept");
+        assert_eq!(kept, SignIn::Usable);
+        let sealed = prepare_secret(&state, cid, "ghu_new").expect("sealed");
+        let renewed = RenewedTokens {
+            access: sealed.clone(),
+            refresh: Some(sealed),
+            access_expires_at: Some(later.clone()),
+            refresh_expires_at: None,
+        };
+        let saved = store.save_renewed_grant(cid, &grant, "two", &renewed).await;
+        assert!(!saved.expect("saved"));
+        // Whoever held it is gone, and may have sent the token.
+        sqlx::query("UPDATE connection_grants SET refresh_lease_expires_at = ? WHERE id = ?")
+            .bind(AT)
+            .bind(&grant)
+            .execute(store.pool())
+            .await
+            .expect("lease ends");
+        let kept = renewal(&state)
+            .keep_usable(cid, &grant)
+            .await
+            .expect("kept");
+        assert_eq!(kept, SignIn::Ended);
+        assert_eq!(
+            grant_now(&state, cid, conn).await.status,
+            "needs_reauthorization"
+        );
+        let saved = store.save_renewed_grant(cid, &grant, "one", &renewed).await;
+        assert!(!saved.expect("saved"));
+        assert!(!take("three").await);
     }
 
     #[tokio::test]
