@@ -10,6 +10,7 @@ use paperclip_db::{IssueCreator, NewIssue, Store};
 use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
 use paperclip_server::auth::hash_agent_key;
 use paperclip_server::config::Config;
+use paperclip_server::services::project_checkout::RunHost;
 use paperclip_server::{AppState, app};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -6279,13 +6280,14 @@ async fn a_run_works_in_the_folder_of_its_project() {
             .await
             .unwrap();
         let never = CancellationToken::new();
+        let host = RunHost::at(&home);
         let done = heartbeat::run_once_with_shutdown(
             &w.store,
             &registry,
             w.agent,
             None,
             None,
-            Some(&home),
+            Some(&host),
             &never,
         );
         let run = done.await.unwrap().unwrap().run;
@@ -6434,7 +6436,8 @@ async fn a_run_gets_the_worktree_of_its_task() {
         );
         woken.await.unwrap();
         let never = CancellationToken::new();
-        let home = Some(&*home);
+        let host = RunHost::at(&home);
+        let home = Some(&host);
         let done =
             heartbeat::run_once_with_shutdown(&w.store, &registry, agent, None, None, home, &never);
         let run = done.await.unwrap().unwrap().run;
@@ -6901,6 +6904,7 @@ async fn services_run_in_the_working_copy_of_a_task() {
     let plan = WorktreePlan {
         folder: repository.clone(),
         branch: "one".to_owned(),
+        login: None,
         ..WorktreePlan::default()
     };
     let made = make_worktree(&plan).await.unwrap();
@@ -7381,7 +7385,8 @@ async fn a_run_gets_the_services_of_its_project() {
         );
         woken.await.unwrap();
         let never = CancellationToken::new();
-        let home = Some(&*home);
+        let host = RunHost::at(&home);
+        let home = Some(&host);
         let done = heartbeat::run_once_with_shutdown(
             &w.store, &registry, w.agent, None, None, home, &never,
         );
@@ -7680,13 +7685,14 @@ async fn a_task_is_worked_on_where_somebody_chose() {
         );
         woken.await.unwrap();
         let never = CancellationToken::new();
+        let host = RunHost::at(&home);
         let done = heartbeat::run_once_with_shutdown(
             &w.store,
             &registry,
             w.agent,
             None,
             None,
-            Some(&*home),
+            Some(&host),
             &never,
         );
         let run = done.await.unwrap().unwrap().run;
@@ -8028,13 +8034,14 @@ async fn a_task_joins_the_working_copy_of_another() {
         );
         woken.await.unwrap();
         let never = CancellationToken::new();
+        let host = RunHost::at(&home);
         let done = heartbeat::run_once_with_shutdown(
             &w.store,
             &registry,
             w.agent,
             None,
             None,
-            Some(&*home),
+            Some(&host),
             &never,
         );
         let run = done.await.unwrap().unwrap().run;
@@ -8265,6 +8272,7 @@ async fn a_worktree_is_closed_without_losing_work() {
         let plan = WorktreePlan {
             folder: repository.clone(),
             branch: branch.to_owned(),
+            login: None,
             ..WorktreePlan::default()
         };
         let made = make_worktree(&plan).await.unwrap();
@@ -9171,13 +9179,14 @@ async fn a_task_gets_further_repositories() {
         );
         woken.await.unwrap();
         let never = CancellationToken::new();
+        let host = RunHost::at(&home);
         let done = heartbeat::run_once_with_shutdown(
             &w.store,
             &registry,
             w.agent,
             None,
             None,
-            Some(&*home),
+            Some(&host),
             &never,
         );
         let run = done.await.unwrap().unwrap().run;

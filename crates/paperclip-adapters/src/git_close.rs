@@ -1523,6 +1523,7 @@ mod tests {
             reference: None,
             request: "asked".to_owned(),
             known: false,
+            login: None,
         };
         have(&wanted, "file").await.unwrap();
         let inner = one.folder.join(".paperclip-repositories/other");

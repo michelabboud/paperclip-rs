@@ -12,6 +12,7 @@ pub mod github_renewal;
 pub mod heartbeat;
 pub mod mcp_app_views;
 pub mod mcp_skills;
+pub mod project_checkout;
 pub mod public_mcp_oauth;
 pub mod repository_catalog;
 pub(crate) mod routine_env;

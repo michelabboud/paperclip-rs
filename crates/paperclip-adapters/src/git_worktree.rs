@@ -861,6 +861,7 @@ pub(crate) mod tests {
                 parent: None,
                 place: None,
                 same_work: false,
+                login: None,
             }
         }
 
@@ -1139,12 +1140,14 @@ pub(crate) mod tests {
         // Another folder that somebody named is fine.
         let plan = WorktreePlan {
             parent: Some(outside.join("trees")),
+            login: None,
             ..home.plan("one", None)
         };
         let made = make_worktree(&plan).await.unwrap();
         assert_eq!(made.folder, outside.join("trees/one"));
         let plan = WorktreePlan {
             folder: outside,
+            login: None,
             ..home.plan("two", None)
         };
         let why = make_worktree(&plan).await.unwrap_err();

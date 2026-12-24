@@ -1,0 +1,291 @@
+//! The repository of a project that has no folder on this host (P36; TS
+//! `ensureManagedProjectWorkspace` and `project-git-authorization.ts`): it is
+//! fetched below the folder of this server, as anybody could, or else with
+//! the sign-in somebody gave the project.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use paperclip_adapters::git_login::Login;
+use paperclip_adapters::git_repositories::{
+    CheckoutPlan, RepositoryError, checkout_in, have_checkout, is_checked_out,
+};
+use paperclip_db::project_workspaces::TaskFolder;
+use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::{Store, StoreError};
+use paperclip_domain::{Agent, HeartbeatRun, Issue};
+use serde_json::Value;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::AppState;
+use crate::auth::{Actor, sha256_hex};
+use crate::services::run_folder::{RunFolderError, limit, make_private};
+use crate::services::secrets::{SecretProvider, global_provider};
+use crate::services::skill_github_auth::{
+    Person, SkillScanCaller, SkillScanFallback, is_refreshable,
+};
+use crate::services::skill_github_http::SharedGitHubDeps;
+use crate::services::trust_preset::agent_has_standard_trust;
+use crate::services::workspace_choice::is_trusted_with;
+use crate::services::workspace_repositories::{checked_address, checked_ref, shown_error};
+
+/// Below the folder of this server.
+const CHECKOUTS: &str = "project-repositories";
+/// Of the hash of the address, in the name of a folder.
+const ADDRESS_LETTERS: usize = 16;
+const WEB: &str = "https://github.com";
+const API: &str = "https://api.github.com";
+const TOO_LONG: &str = "The repository of this task's project was not there in time. Try again.";
+
+/// What it takes to use the sign-ins people have at github.com.
+#[derive(Clone)]
+pub struct GitHubAccess {
+    pub(crate) shared: SharedGitHubDeps,
+    pub(crate) api_base: String,
+    pub(crate) provider: Arc<dyn SecretProvider>,
+}
+
+impl GitHubAccess {
+    /// `None` when people sign in at another GitHub: what they get there is
+    /// never sent to this one.
+    pub fn of(state: &AppState) -> Option<Self> {
+        let is = |base: &str, usual: &str| base.trim_end_matches('/') == usual;
+        let shared = &state.skill_scan_shared;
+        let api_base = &state.config.github_api_base_url;
+        let elsewhere = shared.web_base.as_ref().is_some_and(|base| !is(base, WEB));
+        if elsewhere || !is(api_base, API) {
+            return None;
+        }
+        Some(Self {
+            shared: shared.clone(),
+            api_base: api_base.clone(),
+            provider: global_provider(&state.config).ok()?,
+        })
+    }
+}
+
+/// What the host of this server has for runs.
+#[derive(Clone, Default)]
+pub struct RunHost {
+    home: Option<PathBuf>,
+    github: Option<GitHubAccess>,
+}
+
+impl RunHost {
+    /// `home` holds the folders of runs that have no other.
+    pub fn at(home: &Path) -> Self {
+        Self {
+            home: Some(home.to_owned()),
+            github: None,
+        }
+    }
+
+    pub fn with_github(mut self, github: Option<GitHubAccess>) -> Self {
+        self.github = github;
+        self
+    }
+
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
+    /// The address of a workspace that has no folder, when its repository can
+    /// be fetched here.
+    pub(super) fn address_of(&self, workspace: &TaskFolder) -> Option<String> {
+        if self.home.is_none() || workspace.cwd.is_some() {
+            return None;
+        }
+        checked_address(workspace.repo_url.as_deref()?).ok()
+    }
+}
+
+/// A run that needs a checkout.
+pub(super) struct Checkouts<'a> {
+    pub store: &'a Store,
+    pub host: &'a RunHost,
+    pub agent: &'a Agent,
+    pub run: &'a HeartbeatRun,
+    pub issue: &'a Issue,
+    pub until: Instant,
+    pub cancelled: &'a CancellationToken,
+}
+
+fn refused(why: String) -> RunFolderError {
+    RunFolderError::Refused(why)
+}
+
+impl Checkouts<'_> {
+    /// Have the checkout of this workspace there. What is in it already
+    /// stays. With the login that a worktree of it needs to begin at the
+    /// newest base, when that is wanted.
+    pub async fn have(
+        &self,
+        workspace: &TaskFolder,
+        address: &str,
+        for_worktree: bool,
+    ) -> Result<(PathBuf, Option<Login>), RunFolderError> {
+        let home = self.host.home().ok_or(RunFolderError::NoFolder)?;
+        let all = std::path::absolute(home.join(CHECKOUTS))?;
+        let hash = sha256_hex(&address.to_ascii_lowercase());
+        let place = all.join(workspace.workspace_id.to_string());
+        let place = place.join(&hash[..ADDRESS_LETTERS]);
+        let folder = checkout_in(&place);
+        if let Some(took_login) = is_checked_out(&place).await? {
+            if !took_login || !for_worktree {
+                return Ok((folder, None));
+            }
+            // Without one, work goes on from what is there, and says so.
+            return match self.wait(self.login(workspace, address)).await? {
+                Ok(login) => Ok((folder, Some(login))),
+                Err(RunFolderError::Refused(why)) => {
+                    tracing::warn!(run_id = %self.run.id, why, "no login for a checkout");
+                    Ok((folder, None))
+                }
+                Err(err) => Err(err),
+            };
+        }
+        if !self.is_trusted().await? {
+            return Err(refused(format!(
+                "The repository {address} of this task's project is not here yet, and is fetched \
+                 only for tasks whose work is trusted."
+            )));
+        }
+        let reference = workspace.repo_ref.as_deref();
+        let reference = reference.map(|name| checked_ref(Some(name))).transpose();
+        let reference = reference.map_err(|_| {
+            let why = "The ref of the project's workspace is not a name for git. Correct it.";
+            refused(why.to_owned())
+        })?;
+        make_private(&all, &place).await?;
+        let mut plan = CheckoutPlan {
+            place,
+            address: address.to_owned(),
+            reference,
+            login: None,
+        };
+        let mut found = self.wait(have_checkout(&plan)).await?;
+        if matches!(found, Err(RepositoryError::NotPublic)) {
+            plan.login = Some(self.wait(self.login(workspace, address)).await??);
+            found = self.wait(have_checkout(&plan)).await?;
+        }
+        found.map_err(|err| {
+            let why = shown_error(&err, &plan.place);
+            refused(format!(
+                "The repository {address} of this task's project could not be fetched: {why}"
+            ))
+        })?;
+        Ok((folder, plan.login.filter(|_| for_worktree)))
+    }
+
+    async fn wait<T>(&self, work: impl Future<Output = T>) -> Result<T, RunFolderError> {
+        tokio::select! {
+            done = tokio::time::timeout_at(limit(self.until), work) => {
+                done.map_err(|_| refused(TOO_LONG.to_owned()))
+            }
+            () = self.cancelled.cancelled() => Err(RunFolderError::Cancelled),
+        }
+    }
+
+    /// The sign-in somebody gave the project, if all that it was given for
+    /// still holds, and GitHub says that it reaches this very repository.
+    async fn login(&self, workspace: &TaskFolder, address: &str) -> Result<Login, RunFolderError> {
+        let private = |why: &str| {
+            refused(format!(
+                "The repository {address} of this task's project does not exist, or not everybody \
+                 may read it. {why}"
+            ))
+        };
+        let Some(github) = &self.host.github else {
+            return Err(private("This server cannot use sign-ins of github.com."));
+        };
+        if !self.is_trusted().await? {
+            return Err(private(
+                "A sign-in is used only for tasks whose work is trusted.",
+            ));
+        }
+        let (store, company_id) = (self.store, self.run.company_id);
+        let project_id = workspace.project_id;
+        let none = "Let the project use a GitHub sign-in that reaches it, then try again.";
+        let given = store.project_git_authorization(company_id, project_id);
+        let given = given.await?.ok_or_else(|| private(none))?;
+        let giver = ReadScope::User(given.user_id.clone());
+        if !store
+            .project_readable(company_id, &giver, project_id)
+            .await?
+        {
+            return Err(private(none));
+        }
+        let shared = github.shared.apart();
+        let caller = SkillScanCaller {
+            company_id,
+            caller_id: format!("project:{project_id}"),
+        };
+        let actor = Actor::Agent {
+            agent_id: self.agent.id,
+            company_id,
+            responsible_user_id: given.user_id.clone(),
+            run_id: Some(self.run.id),
+            relayed_human_user_id: None,
+        };
+        let sign_ins = SkillScanFallback {
+            store,
+            provider: &github.provider,
+            shared: &shared,
+            base_url: &github.api_base,
+            caller: &caller,
+            actor: &actor,
+        };
+        // They gave it themselves, so it is not the agent that asks.
+        let giver = Person {
+            user: Some(given.user_id),
+            trusted: false,
+            by_agent: false,
+        };
+        let name = address.strip_prefix(WEB).unwrap_or_default();
+        let path = format!("/repos{name}");
+        let mut again = true;
+        loop {
+            let reader = sign_ins.reader_for(&giver, given.connection_id, Some(&given.grant_id));
+            let reader = reader.await.map_err(|err| private(&err.to_string()))?;
+            let reader = reader.ok_or_else(|| private(none))?;
+            match reader.reader.api_path(&path, self.cancelled).await {
+                Ok(found) => {
+                    let token = reader.token().filter(|_| is_meant(&found, name, workspace));
+                    let token = token.ok_or_else(|| {
+                        private("GitHub has another repository there than the one that was chosen.")
+                    })?;
+                    return Ok(Login::new(address, token));
+                }
+                // It is renewed when it is asked for again.
+                Err(err) if again && is_refreshable(&err) => again = false,
+                Err(err) => {
+                    let why = format!("The sign-in the project may use does not reach it: {err}");
+                    return Err(private(&why));
+                }
+            }
+        }
+    }
+
+    async fn is_trusted(&self) -> Result<bool, StoreError> {
+        let (store, issue, agent) = (self.store, self.issue, self.agent.id);
+        let run = Some(self.run.id);
+        Ok(
+            agent_has_standard_trust(store, self.run.company_id, agent, run).await?
+                && is_trusted_with(store, issue, agent).await?,
+        )
+    }
+}
+
+/// Whether GitHub speaks of the repository of this name, and of the one that
+/// was chosen, when it was chosen from a list.
+fn is_meant(found: &Value, name: &str, workspace: &TaskFolder) -> bool {
+    let named = found["full_name"].as_str().unwrap_or_default();
+    let id = found["id"].as_u64().map(|id| id.to_string());
+    let same_id = match &workspace.repository_id {
+        Some(chosen) => id.as_ref() == Some(chosen),
+        None => id.is_some(),
+    };
+    same_id && named.eq_ignore_ascii_case(name.trim_start_matches('/'))
+}

@@ -135,7 +135,7 @@ pub(crate) async fn is_absent(root: Option<&Path>, relative: &str) -> bool {
 }
 
 /// An error without the folders of the host, which are for whoever runs it.
-fn shown_error(err: &dyn std::error::Error, root: &Path) -> String {
+pub(super) fn shown_error(err: &dyn std::error::Error, root: &Path) -> String {
     let mut said = err.to_string();
     let real = std::fs::canonicalize(root);
     for folder in [real.as_deref().ok(), Some(root)].into_iter().flatten() {

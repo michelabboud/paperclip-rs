@@ -109,9 +109,15 @@ pub struct ResolvedReader {
     pub reader: Arc<dyn GitHubRead>,
     pub connection_id: Option<String>,
     pub grant_id: Option<String>,
+    token: Option<String>,
 }
 
 impl ResolvedReader {
+    /// What it reads with, for git.
+    pub(crate) fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
     pub fn connection_id(&self) -> Option<&str> {
         self.connection_id.as_deref()
     }
@@ -341,7 +347,7 @@ fn build_reader(
 ) -> ResolvedReader {
     let reader = HttpGitHubRead::new_with_shared(
         base_url.to_string(),
-        token,
+        token.clone(),
         connection_id.map(|id| id.to_string()),
         grant_id.clone(),
         caller.company_id.to_string(),
@@ -352,6 +358,7 @@ fn build_reader(
     ResolvedReader {
         connection_id: reader.connection_id().map(str::to_string),
         grant_id,
+        token,
         reader: Arc::new(reader),
     }
 }

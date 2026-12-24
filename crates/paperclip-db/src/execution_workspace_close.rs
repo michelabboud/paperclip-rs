@@ -210,7 +210,9 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
         .filter(|strategy| matches!(strategy["type"].as_str(), None | Some("git_worktree")));
     let teardown = filled(metadata["config"]["teardownCommand"].as_str())
         .or_else(|| filled(of_project?["teardownCommand"].as_str()));
-    let project_folder = opt_text(&row, "project_cwd")?;
+    let repository = metadata["repositoryRoot"].as_str().map(str::to_owned);
+    // One the server fetched itself is known by its worktrees alone.
+    let project_folder = opt_text(&row, "project_cwd")?.or(repository.clone());
     let mut found = WorkspaceToClose {
         company_id: super::parse_uuid("company_id", &company)?,
         mode: text(&row, "mode")?,
@@ -219,10 +221,7 @@ async fn read_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<WorkspaceToC
         folder: opt_text(&row, "provider_ref")?,
         branch: opt_text(&row, "branch_name")?,
         base: opt_text(&row, "base_ref")?,
-        repository: metadata["repositoryRoot"]
-            .as_str()
-            .map(str::to_owned)
-            .or(project_folder.clone()),
+        repository: repository.or(project_folder.clone()),
         own_branch: metadata["createdByRuntime"] == true,
         rescued: rescued.map(str::to_owned).collect(),
         saved: metadata[CLOSING]["saved"].as_str().map(str::to_owned),

@@ -257,7 +257,9 @@ impl Store {
             "sharedWorkspaceKey": null,
             "projectId": shown("project_id")?,
             "projectWorkspaceId": shown("project_workspace_id")?,
-            "projectFolder": shown("project_cwd")?,
+            // One the server fetched itself is known by its worktrees alone.
+            "projectFolder": shown("project_cwd")?
+                .or(metadata["repositoryRoot"].as_str().map(str::to_owned)),
             "repositoryRoot": metadata["repositoryRoot"],
             "sourceIssueId": shown("task")?,
             "sourceIssueIdentifier": shown("identifier")?,

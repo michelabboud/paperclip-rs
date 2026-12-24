@@ -41,6 +41,8 @@ pub struct TaskFolder {
     pub project_id: Uuid,
     pub cwd: Option<String>,
     pub repo_url: Option<String>,
+    /// The id GitHub gave the repository, when it was chosen from a list.
+    pub repository_id: Option<String>,
     /// What work there starts from.
     pub repo_ref: Option<String>,
     /// Somebody who may name commands said that.
@@ -717,16 +719,16 @@ impl Store {
         Ok(changed)
     }
 
-    /// The folders set for the project of a task, or for the one whose
-    /// workspace was chosen for it: the one the task names, also when it has
-    /// none, the primary one, then the oldest.
+    /// The workspaces with a folder or repository that the project of a task
+    /// has, or the one whose workspace was chosen for it: the one the task
+    /// names, also when it has neither, the primary one, then the oldest.
     pub async fn folders_of_task(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
     ) -> StoreResult<Vec<TaskFolder>> {
         let rows = sqlx::query(
-            "SELECT w.id, w.project_id, w.cwd, w.repo_url, COALESCE(w.repo_ref, w.default_ref) AS repo_ref, \
+            "SELECT w.id, w.project_id, w.cwd, w.repo_url, w.metadata, COALESCE(w.repo_ref, w.default_ref) AS repo_ref, \
                w.refs_unconfirmed, p.workspace_refs_unconfirmed, \
                CASE WHEN w.id = COALESCE(i.project_workspace_id, \
                  CASE WHEN json_valid(p.execution_workspace_policy) THEN lower(json_extract( \
@@ -747,17 +749,22 @@ impl Store {
         .await?;
         let mut folders = Vec::new();
         for row in &rows {
+            let metadata = opt_text(row, "metadata")?.unwrap_or_default();
+            let metadata: Value = serde_json::from_str(&metadata).unwrap_or_default();
             let found = TaskFolder {
                 workspace_id: super::parse_uuid("id", &text(row, "id")?)?,
                 project_id: super::parse_uuid("project_id", &text(row, "project_id")?)?,
                 cwd: folder(opt_text(row, "cwd")?),
                 repo_url: opt_text(row, "repo_url")?,
+                repository_id: metadata[super::project_repositories::ID]
+                    .as_str()
+                    .map(str::to_owned),
                 repo_ref: opt_text(row, "repo_ref")?,
                 refs_confirmed: row.try_get::<i64, _>("refs_unconfirmed")? == 0,
                 policy_confirmed: row.try_get::<i64, _>("workspace_refs_unconfirmed")? == 0,
                 named: row.try_get::<i64, _>("named")? != 0,
             };
-            if found.named || found.cwd.is_some() {
+            if found.named || found.cwd.is_some() || found.repo_url.is_some() {
                 folders.push(found);
             }
         }
