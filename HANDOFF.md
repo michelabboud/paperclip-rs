@@ -11,13 +11,16 @@ lane/w2-42-recovery-actions. TS original, read-only:
 - W2-17 task privacy, plan docs/plans/parity/w2-17-task-privacy.md:
   done. S1 to S5 are landed, each after an accepted deep review. What
   is left over is in BACKLOG.md.
+- P10 routine history and trigger edits: S1 to S4 landed after two
+  rejected and one accepted deep review (at 9757416). S5, the rules a
+  routine follows when it fires, is next: S5a to S5c in its plan.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
 ## Next frontier
 
 Sources: docs/plans/parity/wave-{2,4,5}-split.md and the residuals in
-each plan's build record. Running: P10 on lane/p10-routine-history, plan
+each plan's build record. Running: P10 S5 on lane/p10-routine-history, plan
 docs/plans/parity/p10-routine-history.md. Then P12/P16 (no plan files), W2-34
 and W2-40 partials, then the W4 cluster (w4-02/w4-03 plans exist;
 w4-30/35/36/37 need plans), deferred b/c slices, remaining wave 5

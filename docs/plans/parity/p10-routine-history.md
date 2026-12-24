@@ -1,6 +1,7 @@
 # P10 Routine history and trigger edits
 
-Status: running, written 2026-12-24. Dev mode as the project; webhook
+Status: S1 to S4 landed 2026-12-24 after an accepted deep review; S5 next.
+Written 2026-12-24. Dev mode as the project; webhook
 secrets put S2 and S3 on the security floor (deep review per slice).
 Owner: the coordinating Claude session, on `lane/p10-routine-history`.
 TS original: `services/routines.ts`, `services/routine-revision-writes.ts`
@@ -43,11 +44,19 @@ changes only status and folder.
    and a run's task gets the description and the parent. An agent may act
    for the person a routine is for. Not in the wave split; noted here as
    found while planning. Security floor: deep review.
-5. **S5 Firing rules.** Concurrency and catch-up policies, activity gates,
-   variables, environment variables, real time zones and testing a
-   webhook: nothing here follows them when a routine fires. The run, its
-   task and its wake-up become one transaction. Until then a value other than the
-   one in force is refused.
+5. **S5 Firing rules.** What a routine is set to do when it fires; until
+   each part is there, a setting other than the one in force is refused.
+   - **S5a Dispatch.** The run, its task and its wake-up in one
+     transaction, which checks again that the trigger and routine are on.
+     Variables: kept in step with the title and description, asked for,
+     filled in. Concurrency: join, skip or enqueue while the last task is
+     open. Security floor (outside text reaches the agent): deep review.
+   - **S5b Time.** Schedules in their own time zone, also across a clock
+     change; runs missed while down, up to 25; none while the project is
+     paused. Needs time zone data: a dependency, vetted first (rule 1.5).
+   - **S5c Gates and testing.** Only when something happened outside the
+     routine; a webhook's test mode; environment variables with their
+     secret bindings (E8). Security floor: deep review.
 
 ## Decisions
 
