@@ -200,7 +200,7 @@ pub fn shell_job(
         // A name with one of these cannot be handed to a program.
         let fine = !key.is_empty() && !key.contains(['=', '\0']);
         // Said as a text, or as agents have it.
-        let plain = Some(&value["value"]).filter(|_| value["type"] == "plain");
+        let plain = (value["type"] == "plain").then_some(&value["value"]);
         let value = plain.unwrap_or(value);
         if let Some(value) = value.as_str().filter(|value| fine && !value.contains('\0')) {
             env.insert(key.clone(), render(value, &values));

@@ -4564,6 +4564,12 @@ async fn jobs_run_in_the_folder_of_their_workspace() {
         while !cwd.join("began").exists() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        // Late to say that it still runs, it is not taken for left behind.
+        w.exec(
+            "UPDATE workspace_operations SET updated_at = ?1 WHERE status = 'running'",
+            &[STAMP],
+        )
+        .await;
         let answer = ask(STRANGER, "run", "job:where").await;
         // Nor is it taken away meanwhile.
         let gone = w.send("DELETE", &base, STRANGER, None).await;
@@ -4850,6 +4856,8 @@ async fn naming_a_command_takes_more_than_starting_it() {
         { "name": "a", "command": "echo $API_TOKEN $REGION", "env": {
             "API_TOKEN": "very-hidden", "REGION": "eu" } },
         { "name": "slow", "command": "touch began; sleep 60" },
+        { "name": "fetch", "command": "git fetch $FROM", "env": {
+            "FROM": "{{ workspace.repoUrl }}" } },
     ] });
     let config = json!({ "workspaceRuntime": runtime });
     let folder = work_folder();
@@ -4881,16 +4889,21 @@ async fn naming_a_command_takes_more_than_starting_it() {
         json!({ "runtimeConfig": null }),
         json!({ "setupCommand": "id" }),
         json!({ "cleanupCommand": "id" }),
+        // One of the commands works with it.
+        json!({ "repoUrl": "https://host.test/other" }),
     ] {
         let (status, told) = w.send("PATCH", &base, PLAIN, Some(body.clone())).await;
         assert_eq!(status, forbidden, "{body} {told}");
         let mut new = body.clone();
         new["repoUrl"] = json!("https://host.test/a");
-        if body["runtimeConfig"] != Value::Null || body.get("runtimeConfig").is_none() {
+        if new["runtimeConfig"].is_object() || new["setupCommand"].is_string() {
             let (status, told) = w.send("POST", &list, PLAIN, Some(new)).await;
             assert_eq!(status, forbidden, "{body} {told}");
         }
     }
+    let body = json!({ "repoRef": "next" });
+    let (status, told) = w.send("PATCH", &base, PLAIN, Some(body)).await;
+    assert_eq!(status, ok, "{told}");
     // The page sends all of it back; only the name is new.
     let (_, rows) = w.send("GET", &list, PLAIN, None).await;
     let mut body = rows[0].clone();

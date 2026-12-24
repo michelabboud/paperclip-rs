@@ -233,12 +233,19 @@ mod tests {
     #[tokio::test]
     async fn a_command_ends_with_the_server() {
         let stop = CancellationToken::new();
-        let later = stop.clone();
+        let ready = std::env::temp_dir().join(format!("shell-job-{}", uuid::Uuid::new_v4()));
+        let (later, seen) = (stop.clone(), ready.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            while !seen.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             later.cancel();
         });
-        let done = run_until("trap 'echo bye; exit 0' TERM; sleep 60 & wait", LONG, stop).await;
+        let command = format!(
+            "trap 'echo bye; exit 0' TERM; touch '{}'; sleep 60 & wait",
+            ready.display()
+        );
+        let done = run_until(&command, LONG, stop).await;
         assert!(done.stopped && !done.timed_out);
         assert_eq!(done.exit_code, None);
         assert_eq!(done.stdout.text, "bye\n");
@@ -247,7 +254,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_out_of_time_is_stopped_with_its_helpers() {
         let started = std::time::Instant::now();
-        let done = run("sleep 60 & echo $!; wait", Duration::from_millis(500)).await;
+        let done = run("sleep 60 & echo $!; wait", Duration::from_secs(3)).await;
         assert!(done.timed_out);
         assert_eq!(done.exit_code, None);
         assert!(started.elapsed() < Duration::from_secs(20));

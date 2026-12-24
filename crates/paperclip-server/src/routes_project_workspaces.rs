@@ -366,8 +366,41 @@ async fn writable(
     })
 }
 
+/// Leave out what is said again as it is saved, so that it does not undo
+/// what somebody else changes at the same time.
+fn drop_unchanged(change: &mut WorkspaceChange, saved: &Value) {
+    for (key, field) in [
+        ("setupCommand", &mut change.setup_command),
+        ("cleanupCommand", &mut change.cleanup_command),
+        ("repoUrl", &mut change.repo_url),
+        ("repoRef", &mut change.repo_ref),
+        ("defaultRef", &mut change.default_ref),
+    ] {
+        let same = field.as_ref().is_some_and(|new| {
+            let new = new.as_deref().map(str::trim);
+            new.filter(|new| !new.is_empty()) == saved[key].as_str()
+        });
+        if same {
+            *field = None;
+        }
+    }
+    let known = &saved["runtimeConfig"]["workspaceRuntime"];
+    let states = || {
+        let none = ["desiredState", "serviceStates"].map(|key| (key.to_owned(), Value::Null));
+        none.into_iter().collect()
+    };
+    match &mut change.runtime_config {
+        Some(None) if known.is_null() => change.runtime_config = Some(Some(states())),
+        Some(Some(config)) if config.get("workspaceRuntime") == Some(known) => {
+            config.remove("workspaceRuntime");
+        }
+        _ => {}
+    }
+}
+
 /// Commands run as the server's own user, so whoever names one needs the
-/// right that it takes to name the command of an agent.
+/// right that it takes to name the command of an agent. The same goes for
+/// the repository when a command that is there works with it by name.
 async fn check_commands(
     state: &AppState,
     actor: &Actor,
@@ -375,21 +408,20 @@ async fn check_commands(
     change: &WorkspaceChange,
     saved: &Value,
 ) -> Result<(), ApiError> {
-    let set = |new: &Patched<String>, key: &str| {
-        let new = new.as_ref().map(|new| new.as_deref().map(str::trim));
-        new.is_some_and(|new| new.filter(|new| !new.is_empty()) != saved[key].as_str())
-    };
-    let known = &saved["runtimeConfig"]["workspaceRuntime"];
     let runtime = match &change.runtime_config {
         None => false,
-        Some(None) => !known.is_null(),
-        Some(Some(config)) => config
-            .get("workspaceRuntime")
-            .is_some_and(|new| new != known),
+        Some(None) => true,
+        Some(Some(config)) => config.contains_key("workspaceRuntime"),
     };
+    let known = saved["runtimeConfig"]["workspaceRuntime"].to_string();
+    let steers = |field: &Patched<String>, name: &str| field.is_some() && known.contains(name);
     if runtime
-        || set(&change.setup_command, "setupCommand")
-        || set(&change.cleanup_command, "cleanupCommand")
+        || change.setup_command.is_some()
+        || change.cleanup_command.is_some()
+        || steers(&change.repo_url, "workspace.repoUrl")
+        || steers(&change.repo_ref, "workspace.repoRef")
+        || steers(&change.repo_ref, "workspace.branchName")
+        || steers(&change.default_ref, "workspace.branchName")
     {
         assert_company_permission(state, actor, company_id, "agents:configure").await?;
     }
@@ -459,7 +491,8 @@ async fn create_workspace(
     Json(body): Json<WorkspaceBody>,
 ) -> Result<Response, ApiError> {
     let place = writable(&state, &actor, &id).await?;
-    let new = body.restored(&Value::Null)?.checked(&actor)?;
+    let mut new = body.restored(&Value::Null)?.checked(&actor)?;
+    drop_unchanged(&mut new, &Value::Null);
     check_commands(&state, &actor, place.company_id, &new, &Value::Null).await?;
     let folder = new.cwd.iter().flatten().next();
     check_folders_allowed(&state, folder.map(String::as_str)).await?;
@@ -487,7 +520,8 @@ async fn patch_workspace(
     details["workspaceId"] = json!(workspace);
     let body: WorkspaceBody =
         serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))?;
-    let change = body.restored(saved)?.checked(&actor)?;
+    let mut change = body.restored(saved)?.checked(&actor)?;
+    drop_unchanged(&mut change, saved);
     check_commands(&state, &actor, place.company_id, &change, saved).await?;
     let folder = change.cwd.iter().flatten().next();
     check_folders_allowed(&state, folder.map(String::as_str)).await?;

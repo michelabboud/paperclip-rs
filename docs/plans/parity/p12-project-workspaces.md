@@ -88,7 +88,9 @@ For S2:
 
 - J1 A job runs with the rights of the server's own user, as in TS, and can
   read what that user can. So naming a command takes `agents:configure`,
-  like the command of an agent; TS asks for no right of its own. Whoever
+  like the command of an agent, and so does changing the repository when a
+  command uses `{{workspace.repoUrl}}` or the like; TS asks for no right of
+  its own. Whoever
   may assign work can start a job that is there; in TS every member who is
   no viewer. An agent does where it, or one that reports to it, has an open
   task in that workspace, or as the CEO. A task that names no workspace
