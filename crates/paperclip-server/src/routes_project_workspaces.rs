@@ -528,6 +528,13 @@ async fn patch_workspace(
         serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))?;
     let mut change = body.restored(saved)?.checked(&actor)?;
     drop_unchanged(&mut change, saved);
+    let moved = change.cwd.as_ref();
+    let moved = moved.is_some_and(|cwd| cwd.as_deref() != saved["cwd"].as_str());
+    if moved && matches!(actor, Actor::Agent { .. }) && !saved["sharedWorkspaceKey"].is_null() {
+        return Err(ApiError::forbidden(
+            "Agent keys cannot change the folder of a workspace that is shared",
+        ));
+    }
     check_commands(&state, &actor, place.company_id, &change, saved).await?;
     let folder = change.cwd.iter().flatten().next();
     check_folders_allowed(&state, folder.map(String::as_str)).await?;

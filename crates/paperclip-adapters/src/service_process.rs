@@ -21,6 +21,9 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long the host may take to end what was killed.
 const KILL_GRACE: Duration = Duration::from_secs(5);
 const STOP_POLL: Duration = Duration::from_millis(200);
+/// A process shows no environment for an instant while it turns into another
+/// program, so one look that finds nothing does not count.
+const SECOND_LOOK: Duration = Duration::from_millis(50);
 
 /// Which processes are the service's, on which boot of the host. Made and
 /// saved before the service starts, so that it is never running unknown.
@@ -158,7 +161,17 @@ impl ServiceIdentity {
         Ok(own.iter().copied().chain(beside).collect())
     }
 
-    /// Whether anything of the service still runs.
+    /// The same, looking twice before it says that there is nothing.
+    fn still_there(&self, known: &HashSet<(i32, u64)>) -> io::Result<Vec<Seen>> {
+        let own = self.own_processes(known)?;
+        if !own.is_empty() {
+            return Ok(own);
+        }
+        std::thread::sleep(SECOND_LOOK);
+        self.own_processes(known)
+    }
+
+    /// Whether anything of the service still runs. Waits a little.
     pub fn is_alive(&self) -> io::Result<bool> {
         // The usual case, without a look at every process of the host.
         let leader = self.leader.and_then(|leader| seen(leader.pid));
@@ -167,7 +180,7 @@ impl ServiceIdentity {
         {
             return Ok(true);
         }
-        Ok(!self.own_processes(&HashSet::new())?.is_empty())
+        Ok(!self.still_there(&HashSet::new())?.is_empty())
     }
 
     /// End the service and what it started. An error when it is still there
@@ -180,13 +193,15 @@ impl ServiceIdentity {
     async fn stop_within(&self, grace: Duration) -> io::Result<()> {
         use nix::sys::signal::Signal;
         let mut known = HashSet::new();
+        // One that may not be told does not keep the others from it.
+        let mut refused = None;
         for (signal, grace) in [(Signal::SIGTERM, grace), (Signal::SIGKILL, KILL_GRACE)] {
             let until = tokio::time::Instant::now() + grace;
             // Each is told once, also one that is new.
             let mut told = HashSet::new();
             loop {
                 let (service, before) = (self.clone(), known.clone());
-                let own = tokio::task::spawn_blocking(move || service.own_processes(&before));
+                let own = tokio::task::spawn_blocking(move || service.still_there(&before));
                 let own = own.await.map_err(io::Error::other)??;
                 if own.is_empty() {
                     return Ok(());
@@ -194,8 +209,10 @@ impl ServiceIdentity {
                 for process in own {
                     let id = (process.pid, process.started);
                     known.insert(id);
-                    if told.insert(id) {
-                        end_process(process, signal)?;
+                    if told.insert(id)
+                        && let Err(err) = end_process(process, signal)
+                    {
+                        refused.get_or_insert(err);
                     }
                 }
                 if tokio::time::Instant::now() >= until {
@@ -204,10 +221,12 @@ impl ServiceIdentity {
                 tokio::time::sleep(STOP_POLL).await;
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the service did not end when it was killed",
-        ))
+        Err(refused.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the service did not end when it was killed",
+            )
+        }))
     }
 
     #[cfg(not(unix))]

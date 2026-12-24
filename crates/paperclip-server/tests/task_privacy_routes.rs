@@ -5626,6 +5626,9 @@ async fn a_saved_sign_in_is_neither_deleted_nor_switched_off() {
 async fn services_of_a_workspace_run_until_they_are_stopped() {
     use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
     use paperclip_server::services::workspace_services::find_again;
+    // Says in the output why the server could not do something.
+    let told = tracing_subscriber::fmt().with_test_writer().finish();
+    let _told = tracing::subscriber::set_default(told);
     let folder = work_folder();
     let home = folder.join("home");
     // A server that knows nothing but what is saved.
@@ -5830,15 +5833,42 @@ async fn services_of_a_workspace_run_until_they_are_stopped() {
         let (status, told) = act(&w, &base, action, AGENT, json!({})).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{told}");
     }
-    let unshared = json!({ "sharedWorkspaceKey": null });
-    let (status, told) = w.send("PATCH", &base, AGENT, Some(unshared)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{told}");
+    w.exec(
+        "INSERT INTO principal_permission_grants (id, company_id, principal_type, principal_id, \
+         permission_key, created_at, updated_at) VALUES ('g', ?1, 'agent', ?2, 'tasks:assign', \
+         ?3, ?3)",
+        &[&w.company.to_string(), &w.agent.to_string(), STAMP],
+    )
+    .await;
+    let moved = json!({ "cwd": null, "repoUrl": "https://host.test/a" });
+    for (body, why) in [
+        (json!({ "sharedWorkspaceKey": null }), "shared under"),
+        (moved.clone(), "that is shared"),
+    ] {
+        let (status, told) = w.send("PATCH", &base, AGENT, Some(body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{told}");
+        assert!(told["error"].as_str().unwrap().contains(why), "{told}");
+    }
     let set = async |service: Value| {
         let config = json!({ "workspaceRuntime": { "services": [service] } });
         let body = json!({ "runtimeConfig": config });
         let (status, told) = w.send("PATCH", &base, STRANGER, Some(body)).await;
         assert_eq!(status, ok, "{told}");
     };
+    // One that fails is not kept alive by what it left behind.
+    let crash = "setsid sleep 120 & sleep 3; exit 3";
+    set(json!({ "name": "crash", "command": crash })).await;
+    let (status, told) = act(&w, &base, "start", STRANGER, json!({})).await;
+    assert_eq!(status, ok, "{told}");
+    for _ in 0..400 {
+        let known = w.store.workspace_services(w.company, id).await.unwrap();
+        if known.iter().all(|service| !service.live) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let known = w.store.workspace_services(w.company, id).await.unwrap();
+    assert!(known.iter().all(|service| !service.live), "{known:?}");
     let pid = |told: &Value| found(told, "idle")["providerRef"].clone();
     set(json!({ "name": "idle", "command": "exec sleep 120" })).await;
     let (status, told) = act(&w, &base, "start", AGENT, json!({})).await;
@@ -5862,7 +5892,13 @@ async fn services_of_a_workspace_run_until_they_are_stopped() {
     let odd = json!({ "workspaceCommandId": "service:idle", "runtimeServiceId": left[0].id });
     let (status, told) = act(&w, &base, "stop", STRANGER, odd).await;
     assert_eq!(status, invalid, "{told}");
+    // It can be stopped when the workspace has no folder any more.
+    let (status, told) = w.send("PATCH", &base, STRANGER, Some(moved)).await;
+    assert_eq!(status, ok, "{told}");
+    let (status, told) = act(&w, &base, "start", STRANGER, json!({})).await;
+    assert_eq!(status, invalid, "{told}");
     let (status, told) = act(&w, &base, "stop", STRANGER, json!({})).await;
     assert_eq!(status, ok, "{told}");
+    assert_eq!(found(&told, "idle")["status"], "stopped");
     let _ = std::fs::remove_dir_all(&folder);
 }

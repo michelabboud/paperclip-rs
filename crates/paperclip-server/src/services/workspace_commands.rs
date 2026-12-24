@@ -3,6 +3,7 @@
 //! `runWorkspaceJobForControl`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -261,23 +262,26 @@ pub(super) fn own_secrets(command: &WorkspaceCommand) -> Vec<String> {
     found
 }
 
-/// Do the work, saying from time to time that it still goes on.
+/// Say from time to time that a job still goes on.
+async fn beats(store: &Store, claim: &WorkspaceJobClaim) -> Infallible {
+    loop {
+        tokio::time::sleep(OPERATION_BEAT).await;
+        if let Err(err) = store.beat_workspace_job(claim.id()).await {
+            tracing::warn!(?err, id = %claim.id(), "could not say that a job still runs");
+        }
+    }
+}
+
+/// Do the work and say meanwhile that it goes on. Both at once, as the work
+/// may hold the connection to the database that the other one waits for.
 pub(crate) async fn beating<T>(
     store: &Store,
     claim: &WorkspaceJobClaim,
     work: impl Future<Output = T>,
 ) -> T {
-    tokio::pin!(work);
-    let mut beat = tokio::time::interval(OPERATION_BEAT);
-    loop {
-        tokio::select! {
-            done = &mut work => return done,
-            _ = beat.tick() => {
-                if let Err(err) = store.beat_workspace_job(claim.id()).await {
-                    tracing::warn!(?err, id = %claim.id(), "could not say that a job still runs");
-                }
-            }
-        }
+    tokio::select! {
+        done = work => done,
+        never = beats(store, claim) => match never {},
     }
 }
 

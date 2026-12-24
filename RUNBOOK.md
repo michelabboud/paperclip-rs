@@ -395,4 +395,8 @@ is gone.
   at the next start of the service, in place of the one before.
 - To end all of them, stop them in the workspace before stopping Paperclip.
   Ending a container or a systemd unit ends them as well.
+- Stopping a service ends all that it started, also what went into the
+  background, such as a tmux server or a build daemon that began with it.
+- A service has to stay in the foreground. One that turns itself into a
+  daemon is shown as failed.
 - Services run on Linux only.
