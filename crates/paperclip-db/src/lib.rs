@@ -47,6 +47,7 @@ pub mod routine_revisions;
 pub mod routine_variables;
 pub mod secret_removal;
 pub mod status_cards;
+pub mod status_reports;
 pub mod summary_slots;
 pub mod task_workspace;
 pub mod task_worktrees;
@@ -677,6 +678,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0144_dashboard_talks",
         include_str!("../migrations/0144_dashboard_talks.sql"),
+    ),
+    (
+        "0145_status_reports",
+        include_str!("../migrations/0145_status_reports.sql"),
     ),
 ];
 

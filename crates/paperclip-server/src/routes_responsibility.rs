@@ -925,16 +925,14 @@ pub(crate) async fn load_responsibility(
     })
 }
 
-/// Load it for a reading: for its owner, or for an agent that works under it.
-/// In a run that works for somebody else, an agent needs what it needs to see
-/// the dashboard. The older way (`by_patch`) asks nothing more of an agent
-/// that can see the dashboard, and that of all others until it is active.
-pub(crate) async fn load_to_report(
+/// Load it for an agent that writes about it, and why it may not see the
+/// dashboard, if so. In a run that works for somebody else, it needs what it
+/// needs to see that.
+pub(crate) async fn load_as_reporter(
     state: &AppState,
     actor: &Actor,
     raw_id: &str,
-    by_patch: bool,
-) -> Result<LoadedResponsibility, ApiError> {
+) -> Result<(LoadedResponsibility, Option<ApiError>), ApiError> {
     let Actor::Agent {
         agent_id,
         responsible_user_id,
@@ -942,7 +940,7 @@ pub(crate) async fn load_to_report(
         ..
     } = actor
     else {
-        return load_responsibility(state, actor, raw_id, false).await;
+        return Err(ApiError::forbidden("agent access required"));
     };
     let id = parse_uuid(raw_id, "Responsibility")?;
     let store = &state.store;
@@ -952,52 +950,68 @@ pub(crate) async fn load_to_report(
     actor.require_company(company_id)?;
     let owner = row_str(&row, "ownerUserId")
         .ok_or_else(|| ApiError::internal("responsibility row missing owner"))?;
-    let is_active = row["status"] == "active";
     let person = match agent_person(responsible_user_id) {
         None if responsible_user_id == LOCAL_BOARD => Some(Uuid::nil().to_string()),
         person => person,
     };
-    let is_for_another = person.is_some_and(|person| person != owner);
     let sees = dashboard_owner(state, actor, company_id, Some(&owner)).await;
-    let is_seen = sees.is_ok();
-    if is_for_another || (by_patch && !is_active) {
-        sees?;
-    }
-    if by_patch && is_seen {
-        return Ok(LoadedResponsibility {
-            row,
-            company_id,
-            owner,
-            is_seen,
-        });
+    let refusal = sees.err();
+    let is_for_another = person.is_some_and(|person| person != owner);
+    if is_for_another && let Some(refusal) = refusal {
+        return Err(refusal);
     }
     if !agent_has_standard_trust(store, company_id, *agent_id, *run_id).await? {
         return Err(ApiError::forbidden(
             "Responsibilities are outside this agent's authorization boundary",
         ));
     }
+    let loaded = LoadedResponsibility {
+        row,
+        company_id,
+        owner,
+        is_seen: refusal.is_none(),
+    };
+    Ok((loaded, refusal))
+}
+
+/// Load it for a reading: for its owner, or for an agent that works under it.
+/// The older way (`by_patch`) asks nothing more of an agent that can see the
+/// dashboard, and that of all others until it is active.
+pub(crate) async fn load_to_report(
+    state: &AppState,
+    actor: &Actor,
+    raw_id: &str,
+    by_patch: bool,
+) -> Result<LoadedResponsibility, ApiError> {
+    let Some(agent) = agent_of(actor) else {
+        return load_responsibility(state, actor, raw_id, false).await;
+    };
+    let (loaded, refusal) = load_as_reporter(state, actor, raw_id).await?;
+    let is_active = loaded.row["status"] == "active";
+    match refusal {
+        None if by_patch => return Ok(loaded),
+        Some(refusal) if by_patch && !is_active => return Err(refusal),
+        _ => {}
+    }
     if !is_active {
         return Err(ApiError::forbidden(
             "An agent records readings only on an active responsibility",
         ));
     }
-    let runs_it = row["runByAgentId"] == json!(agent_id);
+    let id = parse_uuid(raw_id, "Responsibility")?;
+    let runs_it = loaded.row["runByAgentId"] == json!(agent);
     let scope = require_read_scope(actor)?;
     if !runs_it
-        && !store
-            .agent_works_under(company_id, id, *agent_id, &scope)
+        && !state
+            .store
+            .agent_works_under(loaded.company_id, id, agent, &scope)
             .await?
     {
         return Err(ApiError::forbidden(
             "Only the agent that runs this responsibility, or an agent assigned a task or routine under it, can record its readings",
         ));
     }
-    Ok(LoadedResponsibility {
-        row,
-        company_id,
-        owner,
-        is_seen,
-    })
+    Ok(loaded)
 }
 
 async fn assert_area_usable(

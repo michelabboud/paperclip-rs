@@ -141,17 +141,17 @@ fn personal_chat_condition(alias: &str, scope: &ReadScope, out: &mut Vec<String>
     format!("({owner} IS NULL OR {allowed})")
 }
 
-/// A conversation about a person's dashboard belongs to that person and to the
-/// agent it is given to, for administrators too (TS
-/// `dashboardConversationCondition`). Two-valued.
-fn dashboard_talk_condition(alias: &str, scope: &ReadScope, out: &mut Vec<String>) -> String {
+/// A task that is personal, such as a conversation about somebody's dashboard,
+/// belongs to that person and to the agent it is given to, for administrators
+/// too (TS `dashboardConversationCondition`). Two-valued.
+fn personal_task_condition(alias: &str, scope: &ReadScope, out: &mut Vec<String>) -> String {
     let mut is = |column: &str, id: String| {
         out.push(id);
         format!("COALESCE({alias}.{column} = ?, FALSE)")
     };
     let allowed = match scope {
         ReadScope::System => return "TRUE".to_owned(),
-        ReadScope::Admin(id) | ReadScope::User(id) => is("origin_id", id.clone()),
+        ReadScope::Admin(id) | ReadScope::User(id) => is("personal_to", id.clone()),
         ReadScope::Agent {
             agent_id,
             on_behalf_of,
@@ -159,11 +159,11 @@ fn dashboard_talk_condition(alias: &str, scope: &ReadScope, out: &mut Vec<String
             let own = is("assignee_agent_id", agent_id.to_string());
             match on_behalf_of {
                 None => own,
-                Some(person) => format!("({own} AND {})", is("origin_id", person.clone())),
+                Some(person) => format!("({own} AND {})", is("personal_to", person.clone())),
             }
         }
     };
-    format!("({alias}.origin_kind <> 'responsibility_dashboard' OR {allowed})")
+    format!("({alias}.personal_to IS NULL OR {allowed})")
 }
 
 /// The rule as SQL over an `issues` row named `alias`. The alias is
@@ -189,7 +189,7 @@ pub fn issue_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondi
 fn task_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     let mut binds = Vec::new();
     let personal = personal_chat_condition(alias, scope, &mut binds);
-    let talk = dashboard_talk_condition(alias, scope, &mut binds);
+    let own = personal_task_condition(alias, scope, &mut binds);
     let privacy = match scope {
         ReadScope::System | ReadScope::Admin(_) => "TRUE".to_owned(),
         ReadScope::User(id) => principal_condition(alias, "user", id, &mut binds),
@@ -211,7 +211,7 @@ fn task_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition 
         }
     };
     ReadCondition {
-        sql: format!("({personal} AND {talk} AND {privacy})"),
+        sql: format!("({personal} AND {own} AND {privacy})"),
         binds,
     }
 }

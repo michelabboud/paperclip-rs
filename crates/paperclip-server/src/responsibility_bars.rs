@@ -516,6 +516,116 @@ pub fn status_rule(metric: &BarMetric) -> Option<String> {
     }
 }
 
+fn says_word(metric: &BarMetric) -> bool {
+    let unit = metric.unit.as_deref();
+    let name = metric.name.to_lowercase();
+    unit.is_some_and(|unit| !name.contains(&unit.to_lowercase()))
+}
+
+/// A reading in plain words (TS `formatResponsibilityReading`).
+pub fn reading_text(metric: &BarMetric, value: f64) -> String {
+    match metric.kind {
+        "yes_no" if value == 1.0 => "Yes".to_owned(),
+        "yes_no" => "No".to_owned(),
+        _ => with_unit(value, metric.unit.as_deref(), says_word(metric)),
+    }
+}
+
+/// What the bar asks for. `None` while it is incomplete (TS
+/// `responsibilityTargetLabel`).
+pub fn target_text(metric: &BarMetric) -> Option<String> {
+    let unit = metric.unit.as_deref();
+    let say = |value: f64| with_unit(value, unit, says_word(metric));
+    match metric.kind {
+        "yes_no" => Some("Yes".to_owned()),
+        "range" => Some(format!(
+            "Between {} and {}",
+            with_unit(metric.low?, unit, false),
+            say(metric.high?)
+        )),
+        _ => {
+            let most = metric.direction.as_deref() == Some("at_most");
+            let bound = if most { "At most" } else { "At least" };
+            Some(format!("{bound} {}", say(metric.target?)))
+        }
+    }
+}
+
+/// What the number alone says (TS `responsibilityStatusSentence`).
+pub fn status_sentence(metric: Option<&BarMetric>, current: Option<f64>) -> String {
+    let Some(metric) = metric else {
+        return "Not measured: no metric is set".to_owned();
+    };
+    let name = &metric.name;
+    let mut letters = name.chars();
+    let label = match (letters.next(), letters.next()) {
+        (_, Some(second)) if second.is_ascii_uppercase() => name.clone(),
+        (Some(first), _) => format!("{}{}", first.to_lowercase(), &name[first.len_utf8()..]),
+        _ => String::new(),
+    };
+    let unit = metric.unit.as_deref();
+    let say = |value: f64| with_unit(value, unit, says_word(metric));
+    match metric.kind {
+        "yes_no" => match current {
+            None => format!("Not measured yet: no yes-or-no reading of {label}"),
+            Some(1.0) => format!("{name}: yes"),
+            Some(_) => format!("{name}: no, the bar is yes"),
+        },
+        "range" => {
+            let (Some(low), Some(high)) = (metric.low, metric.high) else {
+                return format!("Not measured: {label} has no range");
+            };
+            let range = format!("{} to {}", with_unit(low, unit, false), say(high));
+            match current {
+                None => {
+                    format!("Not measured yet: no reading of {label} against a range of {range}")
+                }
+                Some(at) if at < low => format!(
+                    "{name}: {}, {} below the range of {range}",
+                    say(at),
+                    say(low - at)
+                ),
+                Some(at) if at > high => format!(
+                    "{name}: {}, {} above the range of {range}",
+                    say(at),
+                    say(at - high)
+                ),
+                Some(at) => format!("{name}: {}, inside the range of {range}", say(at)),
+            }
+        }
+        _ => {
+            let Some(target) = metric.target else {
+                return format!("Not measured: {label} has no target");
+            };
+            let goal = say(target);
+            let most = metric.direction.as_deref() == Some("at_most");
+            let bound = if most { "at most " } else { "" };
+            let Some(at) = current else {
+                return format!(
+                    "Not measured yet: no reading of {label} against a target of {bound}{goal}"
+                );
+            };
+            if most {
+                return format!("{name}: {} against a target of at most {goal}", say(at));
+            }
+            if metric.kind == "percentage" {
+                return format!("{name}: {} against a target of at least {goal}", say(at));
+            }
+            let head = format!("{} of {goal} {label}", with_unit(at, unit, false));
+            if target <= 0.0 {
+                let met = if at >= target {
+                    "target met"
+                } else {
+                    "below target"
+                };
+                return format!("{head}, {met}");
+            }
+            let share = attainment(metric, current).unwrap_or_default();
+            format!("{head}, {:.0}% of target", (share * 100.0 + 0.5).floor())
+        }
+    }
+}
+
 // -- row readers ---------------------------------------------------------------
 // Store rows are camelCase JSON Values; metric numbers may arrive
 // as f64 or as numeric strings (portable REAL), so readers coerce.

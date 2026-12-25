@@ -201,7 +201,7 @@ pub struct Applied {
 
 /// The conversations of the local operator are kept under the id that they
 /// read by, as those are found that way everywhere.
-fn reader_of(owner: &str) -> String {
+pub(super) fn reader_of(owner: &str) -> String {
     if owner == Uuid::nil().to_string() {
         return LOCAL_BOARD.to_owned();
     }
@@ -396,21 +396,6 @@ impl Store {
         told.collect()
     }
 
-    /// The agent that a new conversation is with: the one at the top, else
-    /// one that reports to nobody, else the oldest. `None` when none works.
-    pub async fn dashboard_talk_agent(&self, company: Uuid) -> StoreResult<Option<Uuid>> {
-        let id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM agents WHERE company_id = ? \
-             AND status NOT IN ('paused', 'terminated', 'pending_approval') \
-             ORDER BY CASE WHEN reports_to IS NOT NULL THEN 2 WHEN role = 'ceo' THEN 0 ELSE 1 END, \
-               created_at, id LIMIT 1",
-        )
-        .bind(company.to_string())
-        .fetch_optional(self.pool())
-        .await?;
-        id.map(|id| parse_uuid("id", &id)).transpose()
-    }
-
     /// What is on a dashboard, and what was proposed for it.
     pub async fn dashboard_now(&self, company: Uuid, owner: &str) -> StoreResult<Dashboard> {
         let rows = sqlx::query(
@@ -508,10 +493,11 @@ impl Store {
         Self::create_issue_in_tx(&mut tx, company, id, &issue, &by, None).await?;
         sqlx::query(
             "UPDATE issues SET status = 'todo', origin_kind = 'responsibility_dashboard', \
-             origin_id = ?, origin_fingerprint = ? WHERE id = ?",
+             origin_id = ?, origin_fingerprint = ?, personal_to = ? WHERE id = ?",
         )
         .bind(reader_of(owner))
         .bind(new.mode.as_str())
+        .bind(reader_of(owner))
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
