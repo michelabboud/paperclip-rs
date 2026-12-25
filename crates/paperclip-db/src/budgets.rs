@@ -8,7 +8,8 @@ use sqlx::any::AnyRow;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
-use super::run_retries::{Ended, USED_BUDGET, WAITS_FOR_MONEY, follow_on, note_on};
+use super::outside_agents::starts_on;
+use super::run_retries::{Ended, HAS_BEGUN, USED_BUDGET, WAITS_FOR_MONEY, follow_on, note_on};
 use super::tree_control::interrupt_run;
 use super::{
     RunSettlement, Store, StoreError, StoreResult, cost_exact_cents, cost_spend_cents, fmt_time,
@@ -545,6 +546,25 @@ async fn stop_on(
     Ok(stopped)
 }
 
+/// Remember that a run which a budget stopped was done all the same, as its
+/// program ended in that moment, so that nobody does its work again.
+pub(super) async fn was_done_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    run: Uuid,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE heartbeat_runs SET exit_code = 0 WHERE company_id = ? AND id = ? \
+           AND status = 'cancelled' AND error_code = ? AND exit_code IS NULL",
+    )
+    .bind(company.to_string())
+    .bind(run.to_string())
+    .bind(USED_BUDGET)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// From when on a budget that is used up has stopped runs.
 async fn stopped_since(
     conn: &mut AnyConnection,
@@ -582,7 +602,8 @@ async fn stopped_since(
 
 impl Store {
     /// Have the tasks go on whose runs a budget stopped, once each, now that
-    /// somebody raised it. Not those that another budget still stops.
+    /// somebody raised it. Not those that another budget still stops, that were
+    /// done all the same, or that are for programs which the server never starts.
     async fn go_on_after(
         &self,
         conn: &mut AnyConnection,
@@ -592,9 +613,11 @@ impl Store {
     ) -> StoreResult<()> {
         let sql = format!(
             "SELECT r.id, r.agent_id, COALESCE(b.project_id, i.project_id), \
-               CAST(CASE WHEN b.id IS NULL THEN 0 ELSE 1 END AS BIGINT) {RUNS} \
+               CAST(CASE WHEN {HAS_BEGUN} THEN 1 ELSE 0 END AS BIGINT) {RUNS} \
              WHERE r.company_id = ? AND {} AND r.status = 'cancelled' AND r.error_code = ? \
                AND r.finished_at >= ? AND i.id IS NOT NULL \
+               AND r.invocation_source <> 'checkout' \
+               AND (r.exit_code IS NULL OR r.exit_code <> 0) \
              ORDER BY r.created_at DESC, r.id DESC LIMIT {MOST_AGAIN}",
             runs_of(budget.scope)
         );
@@ -608,6 +631,9 @@ impl Store {
                 .await?;
         let mut again = Vec::new();
         for (run, agent, project, begun) in stopped {
+            if !starts_on(conn, company, super::parse_uuid("agent_id", &agent)?).await? {
+                continue;
+            }
             let of = (Some(agent.as_str()), project.as_deref());
             let budgets = of_work_on(conn, &company.to_string(), of, now()).await?;
             if budgets.iter().any(|(budget, used)| budget.is_over(used)) {
@@ -901,6 +927,38 @@ impl Store {
             Ok((super::parse_uuid("id", &run)?, sum, place))
         };
         found.into_iter().map(read).collect()
+    }
+
+    /// End a run that was about to begin although a budget has paused its agent,
+    /// so that it goes on when that is raised. `None` if it is paused no more, or
+    /// for another reason.
+    pub async fn stop_for_paused_budget(
+        &self,
+        run: &HeartbeatRun,
+    ) -> StoreResult<Option<HeartbeatRun>> {
+        let mut tx = self.begin_tree_write(run.company_id).await?;
+        let paused: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM agents WHERE id = ? AND company_id = ? \
+               AND status = 'paused' AND pause_reason = 'budget'",
+        )
+        .bind(run.agent_id.to_string())
+        .bind(run.company_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if paused.is_none() {
+            return Ok(None);
+        }
+        let end = RunSettlement {
+            error: Some(USED_BUDGET),
+            code: Some(USED_BUDGET),
+            ..Default::default()
+        };
+        let (company, status) = (run.company_id, HeartbeatRunStatus::Cancelled);
+        let settled = Self::settle_run_on(&mut tx, run.id, company, status, &end, true).await?;
+        let word = "Not begun: a budget of the agent is used up";
+        note_on(&mut tx, company, run.id, ("warn", word, json!({}))).await?;
+        tx.commit().await?;
+        Ok(Some(settled))
     }
 
     /// Why an agent may not begin with anything, as far as its budgets go.
@@ -1568,8 +1626,9 @@ mod tests {
             sqlx::raw_sql(before).execute(store.pool()).await.unwrap();
             let mut companies = Vec::new();
             for (at, (limit, budget, _)) in cases.iter().enumerate() {
-                let company = store.create_company("Company", &format!("BU{at}"));
-                let id = company.await.unwrap().id.to_string();
+                let prefix = format!("BU{at}");
+                let company = store.create_company("Company", &prefix).await.unwrap();
+                let id = company.id.to_string();
                 sqlx::query("UPDATE companies SET budget_monthly_cents = ? WHERE id = ?")
                     .bind(*limit)
                     .bind(id.clone())

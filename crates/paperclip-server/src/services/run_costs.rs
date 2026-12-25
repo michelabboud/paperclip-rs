@@ -438,6 +438,10 @@ async fn judge_all(store: &Store, shutdown: &CancellationToken) {
     match store.costs_left_behind(now()).await {
         Ok(left) => {
             for (run, sum, place) in left {
+                // Its program is still ending, and says more than that.
+                if heartbeat::is_seen_to(run) {
+                    continue;
+                }
                 let usage = json!({
                     "billingType": METERED, "costUsdExact": dollars(sum), "complete": false,
                     "ledgerScope": place,

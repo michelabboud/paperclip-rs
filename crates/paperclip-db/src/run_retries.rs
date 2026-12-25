@@ -24,6 +24,12 @@ pub(super) const RESERVED: &str = "budget_reserved";
 /// What it is told when a budget is used up.
 pub const USED_BUDGET: &str = "budget_exceeded";
 
+/// Whether a run `r` got as far as its program. The server cannot see that of
+/// those that others work on, which began when they took the task.
+pub(super) const HAS_BEGUN: &str = "(r.started_at IS NOT NULL AND (r.invocation_source = 'checkout' \
+    OR EXISTS (SELECT 1 FROM heartbeat_run_events e WHERE e.run_id = r.id \
+      AND e.event_type IN ('spawn', 'dispatched'))))";
+
 /// Why the run after it waits.
 pub(super) const WAITS_FOR_MONEY: &str = "budget_wait";
 /// How long it waits, in minutes, each time that there is none yet.
@@ -333,18 +339,19 @@ async fn stopped_on(
         return Ok(Some(("issue_not_in_progress", why)));
     }
     // One that was taken back before it began does nothing.
-    let taken: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? AND issue_id = ? \
-         AND id <> ? AND (status IN ('queued', 'running') OR (created_at > ? \
-           AND NOT (status = 'cancelled' AND started_at IS NULL))) LIMIT 1",
-    )
-    .bind(company.to_string())
-    .bind(agent)
-    .bind(task)
-    .bind(run.to_string())
-    .bind(text(&row, "created_at")?)
-    .fetch_optional(conn)
-    .await?;
+    let sql = format!(
+        "SELECT r.id FROM heartbeat_runs r WHERE r.company_id = ? AND r.agent_id = ? \
+           AND r.issue_id = ? AND r.id <> ? AND (r.status IN ('queued', 'running') \
+             OR (r.created_at > ? AND NOT (r.status = 'cancelled' AND NOT {HAS_BEGUN}))) LIMIT 1"
+    );
+    let taken: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(company.to_string())
+        .bind(agent)
+        .bind(task)
+        .bind(run.to_string())
+        .bind(text(&row, "created_at")?)
+        .fetch_optional(conn)
+        .await?;
     let why = "Another run takes care of the task";
     Ok(taken.map(|_| ("superseded_by_run", why)))
 }
