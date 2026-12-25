@@ -32,7 +32,7 @@ ask for an update; that is a small task for the agent, whose prompt holds how th
 - **S-e** Unlike TS, the reminder on other work is given only in runs that the person of the responsibility directed.
   Otherwise its title would be in the prompt of work for somebody else, or of work that only falls to that person
   because nobody else is named. Who works on it in the open can still say there what it wrote, as in TS.
-- **S-e2** Unlike TS, an agent without standard trust is told nothing, as it could not write a status either.
+- **S-e2** Unlike TS, an agent without standard trust is not told how the work stands, as it could not write a status either.
 - **S-f** Who reports is found as in TS: the most work, then the last change, then who runs it, then the oldest; else
   the top of the organization. An agent whose managers are gone, missing or in a circle takes no work. The agent for a
   new conversation about a dashboard is found the same way now.
