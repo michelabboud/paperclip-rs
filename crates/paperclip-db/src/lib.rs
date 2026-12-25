@@ -36,6 +36,7 @@ pub mod routine_gates;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod secret_removal;
+pub mod summary_slots;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
@@ -620,6 +621,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0133_built_in_agents",
         include_str!("../migrations/0133_built_in_agents.sql"),
+    ),
+    (
+        "0134_summary_slots",
+        include_str!("../migrations/0134_summary_slots.sql"),
     ),
 ];
 
