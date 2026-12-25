@@ -43,12 +43,14 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   (e29c44b).
 - W4-14/15 decision queues with the attention feed W4-17/13: landed
   2026-12-25 (f2d36cf).
-- Waiting to land, each on the one before: W4-18 claim, close and transfer with the history (lane/w4-17-history,
-  reviewed, in test); W4-20 training examples (lane/w4-20-decision-training,
+- W4-18 claim, close and transfer, with the history of W4-17: landed
+  2026-12-25 (de4f4ac).
+- Waiting to land, each on the one before: W4-20 training examples (lane/w4-20-decision-training,
   reviewed, in test); W4-30 and W4-08 work under a responsibility
-  (lane/w4-30-responsibility-work, being fixed after its review); W4-35 its
-  metrics (lane/w4-35-responsibility-metrics, being built).
-- The latest migration here is 0139; the waiting lanes go up to 0141.
+  (lane/w4-30-responsibility-work, fixed, second review and tests run); W4-35 its
+  metrics (lane/w4-35-responsibility-metrics, reviewed, in test); W4-22
+  versions of a dashboard (lane/w4-22-dashboard-versions, being built).
+- The latest migration here is 0139; the waiting lanes go up to 0143.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 

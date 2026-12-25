@@ -725,3 +725,5 @@
 - 2026-12-25 — one list of what waits for a person (W4-17, W4-13), and queues,
   urgency and a shelf for it (W4-14, W4-15). Reviewed; all tests but the
   seven stale pins pass.
+- 2026-12-25 — claim, close and transfer what waits for a person (W4-18), and
+  what was decided before. Reviewed; all tests but the seven stale pins pass.

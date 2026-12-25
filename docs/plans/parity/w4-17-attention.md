@@ -1,6 +1,6 @@
 # W4-17, W4-13, W4-18 What waits for a person
 
-Status: the feed, its summary and its tasks landed 2026-12-25 (f2d36cf), reviewed; the rest is in test. Seven operations below `/companies/:companyId/attention`: `GET` the feed, `GET summary`,
+Status: landed 2026-12-25 (the feed in f2d36cf, the rest in de4f4ac), reviewed. Seven operations below `/companies/:companyId/attention`: `GET` the feed, `GET summary`,
 `GET tasks`, `GET history`, `POST :sourceKind/:sourceId/{claim,close,transfer}`. TS: `routes/attention.ts`,
 `services/attention*.ts`, `services/decision-history.ts`. Follows W4-14, and contains its slice D-B.
 
