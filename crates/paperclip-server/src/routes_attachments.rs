@@ -357,7 +357,7 @@ mod tests {
 
         // It goes with its place on the disk.
         assert!(w.on_disk(&file));
-        w.drops(&w.ann, &file).await.unwrap();
+        assert!(w.drops(&w.ann, &file).await.is_ok());
         assert!(!w.on_disk(&file));
         assert_eq!(status_of(w.drops(&w.ann, &file).await), 404);
         w.clean_disk().await;
