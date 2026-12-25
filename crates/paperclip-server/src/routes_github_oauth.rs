@@ -4536,16 +4536,19 @@ mod tests {
     #[tokio::test]
     async fn two_servers_renew_a_sign_in_once() {
         use crate::services::github_renewal::SignIn;
-        let (base, server) = serve_scripted(vec![exchange_ok_body()]).await;
         let folder = std::env::temp_dir().join(format!("paperclip-renewal-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&folder).expect("folder");
         let url = format!("sqlite://{}/one.db?mode=rwc", folder.display());
+        // Before GitHub begins to wait for them, as this takes a while.
+        let first = Store::connect(&url).await.expect("first");
+        let second = Store::connect(&url).await.expect("second");
+        let (base, server) = serve_scripted(vec![exchange_ok_body()]).await;
         let mut state = github_config_state(&base, &base).await;
-        state.store = Store::connect(&url).await.expect("first");
+        state.store = first;
         let (state, cid, conn, grant) = signed_in_on(state, "W301AB", Some(-60)).await;
         let one = renewal(&state);
         let two = crate::services::github_renewal::Renewal {
-            store: Store::connect(&url).await.expect("second"),
+            store: second,
             refused: Default::default(),
             ..one.clone()
         };
