@@ -42,17 +42,19 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use paperclip_db::StoreError;
+use paperclip_db::workspace_repositories::LOCAL_BOARD;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::Actor;
+use crate::auth::{Actor, EVERYBODY};
 use crate::error::ApiError;
 use crate::responsibility_bars as bars;
 use crate::services::authorization::{
     agent_person, blank_hidden_references, names_readable_project, readable_projects,
     require_read_scope,
 };
+use crate::services::skill_access::assert_skill_visible;
 use crate::services::trust_preset::agent_has_standard_trust;
 
 const OWNER_WRITE_MESSAGE: &str = "Only the person who owns this responsibility can change it";
@@ -165,7 +167,17 @@ pub(crate) async fn dashboard_owner(
                     "Responsibilities are outside this agent's authorization boundary",
                 ));
             }
-            match (agent_person(responsible_user_id), run_id) {
+            let person = agent_person(responsible_user_id);
+            match (person, run_id) {
+                // The local operator has no account that a run could name.
+                (None, Some(run))
+                    if responsible_user_id != EVERYBODY
+                        && store
+                            .run_directed_by(company, *agent_id, *run, LOCAL_BOARD)
+                            .await? =>
+                {
+                    Some(Uuid::nil().to_string())
+                }
                 (Some(person), Some(run))
                     if store
                         .find_membership(company, "user", &person)
@@ -1260,6 +1272,21 @@ fn parse_update_patch(body: &Value) -> Result<Value, ApiError> {
 
 /// Whether the caller may read a link's target. Skills and routines are
 /// the company's own.
+/// Whether the skill is there and this person may see it.
+pub(crate) async fn assert_sees_skill(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    skill: Uuid,
+) -> Result<(), ApiError> {
+    let found = state.store.get_company_skill(company, skill).await;
+    let skill = found.map_err(|err| match err {
+        StoreError::NotFound(_) => ApiError::not_found("Skill not found"),
+        other => ApiError::from(other),
+    })?;
+    assert_skill_visible(&state.store, Some(actor), company, &skill).await
+}
+
 async fn target_readable(
     state: &AppState,
     actor: &Actor,
@@ -1937,16 +1964,7 @@ async fn create_link(
                 return Err(ApiError::not_found("Routine not found"));
             }
         }
-        _ => {
-            state
-                .store
-                .get_company_skill(loaded.company_id, target_id)
-                .await
-                .map_err(|err| match err {
-                    StoreError::NotFound(_) => ApiError::not_found("Skill not found"),
-                    other => ApiError::from(other),
-                })?;
-        }
+        _ => assert_sees_skill(&state, &actor, loaded.company_id, target_id).await?,
     }
     let (link, created) = state
         .store

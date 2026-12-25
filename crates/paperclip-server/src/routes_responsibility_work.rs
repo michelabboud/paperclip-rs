@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use paperclip_db::StoreError;
 use paperclip_db::responsibility_work::{Delegation, MoveFrom, WorkKind};
 use paperclip_domain::{AgentStatus, Issue};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -23,7 +23,9 @@ use crate::routes_access::can_assign_agent;
 use crate::routes_cases::actor_values;
 use crate::routes_issues::sync_issue_title_description;
 use crate::routes_privacy::note_change;
-use crate::routes_responsibility::{LoadedResponsibility, assert_enabled, load_responsibility};
+use crate::routes_responsibility::{
+    LoadedResponsibility, assert_enabled, assert_sees_skill, load_responsibility,
+};
 use crate::services::authorization::{issue_creator, require_read_scope};
 use crate::services::heartbeat;
 
@@ -49,6 +51,7 @@ enum ItemKind {
     Project,
     Task,
     Routine,
+    Skill,
 }
 
 #[derive(Deserialize)]
@@ -72,7 +75,7 @@ struct UnfileBody {
 }
 
 /// How the agent works with the person.
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
     PlanWithMe,
@@ -106,6 +109,7 @@ fn work(items: &[Item]) -> Result<Vec<(WorkKind, Uuid)>, ApiError> {
             ItemKind::Project => WorkKind::Project,
             ItemKind::Task => WorkKind::Task,
             ItemKind::Routine => WorkKind::Routine,
+            ItemKind::Skill => WorkKind::Skill,
         };
         (kind, item.id)
     });
@@ -120,15 +124,19 @@ fn named_missing(err: StoreError) -> ApiError {
     }
 }
 
-/// Load it for its owner, who alone may change it.
+/// Load it for its owner, who alone may change it. That of somebody else is
+/// not found.
 async fn owned(
     state: &AppState,
     actor: &Actor,
     id: &str,
 ) -> Result<(Uuid, LoadedResponsibility), ApiError> {
     assert_enabled(state).await?;
-    let loaded = load_responsibility(state, actor, id, true).await?;
-    Ok((id_of(id)?, loaded))
+    let loaded = load_responsibility(state, actor, id, false).await?;
+    match actor {
+        Actor::Board { .. } => Ok((id_of(id)?, loaded)),
+        _ => Err(ApiError::forbidden("board access required")),
+    }
 }
 
 fn id_of(id: &str) -> Result<Uuid, ApiError> {
@@ -141,10 +149,11 @@ fn target(link: &Value) -> Value {
         (WorkKind::Project, "projectId"),
         (WorkKind::Task, "issueId"),
         (WorkKind::Routine, "routineId"),
+        (WorkKind::Skill, "skillId"),
     ];
     let found = kinds.iter().find(|(_, key)| link[*key].is_string());
-    let (kind, id) = found.map_or(("skill", &link["skillId"]), |(kind, key)| {
-        (kind.as_str(), &link[*key])
+    let (kind, id) = found.map_or((None, &Value::Null), |(kind, key)| {
+        (Some(kind.as_str()), &link[*key])
     });
     json!({ "linkId": link["id"], "targetType": kind, "targetId": id })
 }
@@ -208,6 +217,9 @@ async fn file(
             MoveFrom::One(source)
         }
     };
+    for (_, skill) in work.iter().filter(|(kind, _)| *kind == WorkKind::Skill) {
+        assert_sees_skill(&state, &actor, company, *skill).await?;
+    }
     let scope = require_read_scope(&actor)?;
     let done = state
         .store
@@ -292,7 +304,7 @@ async fn delegate(
         by: &by,
     };
     let (issue, link) = state.store.delegate_responsibility(company, &new).await?;
-    tell(&state, &actor, &loaded, &issue, &link, new.takes_over).await;
+    tell(&state, &actor, &loaded, &issue, &link, body.mode).await;
     let issue =
         serde_json::to_value(&issue).map_err(|err| ApiError::internal(format!("issue: {err}")))?;
     let answer = json!({ "issue": issue, "link": link });
@@ -327,7 +339,7 @@ async fn tell(
     loaded: &LoadedResponsibility,
     issue: &Issue,
     link: &Value,
-    takes_over: bool,
+    mode: Mode,
 ) {
     if let Err(err) = sync_issue_title_description(state, issue).await {
         tracing::error!(?err, issue = %issue.id, "references of a delegated task not kept");
@@ -343,8 +355,9 @@ async fn tell(
         "identifier": issue.identifier,
         "linkId": link["id"],
         "assigneeAgentId": agent,
+        "mode": mode,
     });
-    if takes_over && loaded.row["runByAgentId"] != json!(agent) {
+    if mode == Mode::OwnFromNowOn && loaded.row["runByAgentId"] != json!(agent) {
         details["fromRunByAgentId"] = loaded.row["runByAgentId"].clone();
         details["toRunByAgentId"] = json!(agent);
     }
@@ -391,7 +404,7 @@ fn description(mode: Mode, row: &Value, instructions: &str) -> String {
             "Handle this end to end. Tell me when it is done and what you did."
         }
         Mode::OwnFromNowOn => {
-            "Own this from now on as a standing duty. You now run this responsibility: set up whatever recurring routine it needs, file that routine under this responsibility, keep its metric current, and tell me what you set up."
+            "Own this from now on as a standing duty. You now run this responsibility: set up whatever recurring routine it needs, and tell me what you set up so that I can file it under this responsibility."
         }
     };
     let said = |key: &str| row[key].as_str().map(str::trim).unwrap_or_default();
@@ -402,26 +415,6 @@ fn description(mode: Mode, row: &Value, instructions: &str) -> String {
     ];
     if !said("standard").is_empty() {
         lines.push(format!("**What good looks like:** {}", said("standard")));
-    }
-    if mode == Mode::OwnFromNowOn {
-        let at = format!("/api/responsibilities/{}", said("id"));
-        lines.push(String::new());
-        lines.push(format!(
-            "To file a routine under this responsibility, link it with `POST {at}/links` and \
-             `{{ \"routineId\": \"<routine id>\" }}`."
-        ));
-        let name = said("metricName");
-        if !name.is_empty() && said("metricKind") == "yes_no" {
-            lines.push(format!(
-                "To report whether \"{name}\" holds, send `PATCH {at}` with \
-                 `{{ \"metricCurrent\": true }}` or `{{ \"metricCurrent\": false }}`."
-            ));
-        } else if !name.is_empty() {
-            lines.push(format!(
-                "To report the latest {name}, send `PATCH {at}` with \
-                 `{{ \"metricCurrent\": <number> }}`."
-            ));
-        }
     }
     if !instructions.is_empty() {
         let more = ["", "**Instructions:**", "", instructions];
@@ -473,6 +466,7 @@ fn limit(asked: Option<&str>) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::BoardSource;
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
 
@@ -486,8 +480,14 @@ mod tests {
         async fn duty(&self, of: &Actor, title: &str, status: &str) -> Uuid {
             let new = json!({ "title": title, "status": status, "standard": "Every day" });
             let store = &self.state.store;
-            let made = store.create_responsibility(self.company, &board_user_id(of), &new);
-            id_in(&made.await.unwrap()["id"])
+            let owner = match of {
+                Actor::Board { user_id, .. } => user_id.to_string(),
+                _ => unreachable!("only a person has one"),
+            };
+            let made = store
+                .create_responsibility(self.company, &owner, &new)
+                .await;
+            id_in(&made.unwrap()["id"])
         }
 
         async fn routine(&self) -> Uuid {
@@ -619,18 +619,28 @@ mod tests {
         assert!(w.under(duty).await.is_empty());
 
         let agent = w.at_work(task, &w.ann).await;
-        for by in [&w.ben, &agent] {
+        for (by, status) in [(&w.ben, 404), (&w.viewer(), 403), (&agent, 403)] {
             let open = || body(item("task", task));
-            assert_eq!(status_of(w.put_under(by, duty, open()).await), 403);
-            assert_eq!(status_of(w.put_out(by, duty, open()).await), 403);
+            assert_eq!(status_of(w.put_under(by, duty, open()).await), status);
+            assert_eq!(status_of(w.put_out(by, duty, open()).await), status);
+            let new = json!({
+                "title": "Do", "mode": "plan_with_me", "assigneeAgentId": w.writer,
+            });
+            assert_eq!(status_of(w.hand_over(by, duty, new).await), status);
         }
+        let mut stranger = w.ann.clone();
+        if let Actor::Board { memberships, .. } = &mut stranger {
+            memberships.clear();
+        }
+        let open = body(item("task", task));
+        assert_ne!(status_of(w.put_under(&stranger, duty, open).await), 200);
         let his = w.duty(&w.ben, "His", "active").await;
         let from = json!({ "items": [item("task", task)], "moveFrom": his });
         assert_eq!(status_of(w.put_under(&w.ann, duty, from).await), 404);
         for bad in [
             json!({ "items": [] }),
             json!({ "items": vec![item("task", task); 51] }),
-            json!({ "items": [item("skill", task)] }),
+            json!({ "items": [item("other", task)] }),
             json!({ "items": [item("task", task)], "moveFrom": "some" }),
             json!({ "items": [item("task", task)], "more": 1 }),
         ] {
@@ -649,16 +659,6 @@ mod tests {
                 "assigneeAgentId": w.writer, "projectId": w.project,
             })
         };
-        // An operator may not give work to agents.
-        assert_eq!(
-            status_of(w.hand_over(&w.ann, duty, body("plan_with_me")).await),
-            403
-        );
-        w.run(
-            "UPDATE company_memberships SET membership_role = 'admin' WHERE principal_id = ?",
-            &[&board_user_id(&w.ann)],
-        )
-        .await;
         let made = w.hand_over(&w.ann, duty, body("own_from_now_on")).await;
         let made = made.unwrap();
         let issue = &made["issue"];
@@ -668,7 +668,8 @@ mod tests {
         assert_eq!(issue["responsibleUserId"], json!(board_user_id(&w.ann)));
         let told = issue["description"].as_str().unwrap();
         assert!(told.starts_with("**How to work:** Own this from now on"));
-        assert!(told.contains(&format!("POST /api/responsibilities/{duty}/links")));
+        // An agent may not file it, so it is not told to.
+        assert!(!told.contains("/api/"));
         assert!(told.ends_with("**Instructions:**\n\nBe kind"));
         assert_eq!(w.under(duty).await, [issue["id"].as_str().unwrap()]);
         let store = &w.state.store;
@@ -676,6 +677,21 @@ mod tests {
         assert_eq!(row["runByAgentId"], json!(w.writer));
         let run = store.claim_next_run(w.writer).await.unwrap().unwrap();
         assert_eq!(json!(run.issue_id), issue["id"]);
+
+        // What stopped meanwhile gets no task.
+        let past = w.duty(&w.ann, "Past", "let_go").await;
+        let new = Delegation {
+            responsibility: past,
+            project: None,
+            title: "Late",
+            description: "",
+            agent: w.writer,
+            takes_over: true,
+            by: &issue_creator(&w.ann),
+        };
+        let late = store.delegate_responsibility(w.company, &new).await;
+        assert!(matches!(late, Err(StoreError::Conflict(_))));
+        assert!(w.under(past).await.is_empty());
 
         let idea = w.duty(&w.ann, "Idea", "proposed").await;
         assert_eq!(
@@ -768,6 +784,37 @@ mod tests {
         );
         assert_eq!(shown(&w.ran_for(&w.ann, duty, "0").await.unwrap()).len(), 1);
 
+        // Another routine made it again, later. It is only told of when it is
+        // under the same responsibility.
+        let later = w.routine().await;
+        w.run(
+            "INSERT INTO routine_runs (id, company_id, routine_id, source, triggered_at, \
+             linked_issue_id, created_at, updated_at) \
+             VALUES ('r2', ?, ?, 'schedule', '2026-01-02', ?, '2026-01-02', '2026-01-02')",
+            &[
+                &w.company.to_string(),
+                &later.to_string(),
+                &made.to_string(),
+            ],
+        )
+        .await;
+        let seen = shown(&w.ran_for(&w.ann, duty, "").await.unwrap());
+        assert_eq!(seen[0].1, json!(routine));
+        let body = json!({ "items": [item("routine", later)] });
+        let _ = w.put_under(&w.ann, duty, body).await.unwrap();
+        let seen = shown(&w.ran_for(&w.ann, duty, "").await.unwrap());
+        assert_eq!(seen[0].1, json!(later));
+
+        // Through a project all its tasks are there, but for private ones.
+        let whole = w.duty(&w.ann, "Whole", "active").await;
+        let body = json!({ "items": [item("project", w.project)] });
+        let _ = w.put_under(&w.ann, whole, body).await.unwrap();
+        let there: Vec<_> = shown(&w.ran_for(&w.ann, whole, "").await.unwrap())
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(!there.contains(&ran[2]));
+
         // The agent sees it when she directed the run, not when Ben did.
         let agent = w.at_work(other, &w.ann).await;
         assert_eq!(shown(&w.ran_for(&agent, duty, "").await.unwrap()).len(), 2);
@@ -777,6 +824,80 @@ mod tests {
         let agent = w.at_work(private, &w.ann).await;
         assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 403);
         assert_eq!(status_of(w.ran_for(&w.ben, duty, "").await), 404);
+        // Nor when it is not trusted.
+        let agent = w.at_work(other, &w.ann).await;
+        w.distrust().await;
+        assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 403);
+    }
+
+    #[tokio::test]
+    async fn the_local_operator_directs_runs_too() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let mut local = w.ann.clone();
+        if let Actor::Board {
+            user_id, source, ..
+        } = &mut local
+        {
+            (*user_id, *source) = (Uuid::nil(), BoardSource::LocalImplicit);
+        }
+        let duty = w.duty(&local, "Theirs", "active").await;
+        let hers = w.duty(&w.ann, "Hers", "active").await;
+        let task = w.task("Open", "todo", &local, false).await;
+        for named in ["local-board", "unknown"] {
+            let mut agent = w.at_work(task, &local).await;
+            if let Actor::Agent {
+                responsible_user_id,
+                ..
+            } = &mut agent
+            {
+                *responsible_user_id = named.to_owned();
+            }
+            assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 200);
+            assert_eq!(status_of(w.ran_for(&agent, hers, "").await), 404);
+            // A run for everybody is nobody's.
+            if let Actor::Agent {
+                responsible_user_id,
+                ..
+            } = &mut agent
+            {
+                *responsible_user_id = crate::auth::EVERYBODY.to_owned();
+            }
+            assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 403);
+        }
+        // Nor does it see it in a run on a task that Ann made, or a routine.
+        let other = w.task("Other", "todo", &w.ann, false).await;
+        let made = w.task("Made", "todo", &local, false).await;
+        w.run(
+            "UPDATE issues SET origin_kind = 'routine_execution' WHERE id = ?",
+            &[&made.to_string()],
+        )
+        .await;
+        for task in [other, made] {
+            let agent = w.at_work(task, &local).await;
+            assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 403);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skill_is_filed_too() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let duty = w.duty(&w.ann, "Hers", "active").await;
+        let skill = Uuid::now_v7();
+        w.run(
+            "INSERT INTO company_skills (id, company_id, key, slug, name, created_at, updated_at) \
+             VALUES (?, ?, 'company/tidy', 'tidy', 'Tidy', '2026-01-01', '2026-01-01')",
+            &[&skill.to_string(), &w.company.to_string()],
+        )
+        .await;
+        let body = |id: Uuid| json!({ "items": [item("skill", id)] });
+        let done = w.put_under(&w.ann, duty, body(skill)).await.unwrap();
+        assert_eq!(done["filed"][0]["link"]["skillId"], json!(skill));
+        let unknown = w.put_under(&w.ann, duty, body(Uuid::now_v7())).await;
+        assert_eq!(status_of(unknown), 404);
+        let gone = w.put_out(&w.ann, duty, body(skill)).await.unwrap();
+        assert_eq!(gone["unfiled"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -787,7 +908,8 @@ mod tests {
         let task = w.task("Open", "todo", &w.ann, false).await;
         let body = json!({ "items": [item("task", task)] });
         let _ = w.put_under(&w.ann, duty, body).await.unwrap();
-        for (by, seen) in [(&w.ann, 1), (&w.ben, 0)] {
+        let agent = w.at_work(task, &w.ann).await;
+        for (by, seen) in [(&w.ann, 1), (&w.ben, 0), (&agent, 0)] {
             let scope = require_read_scope(by).unwrap();
             let log = w.state.store.list_activity(w.company, &scope, 50).await;
             let log = log.unwrap();

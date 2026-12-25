@@ -450,10 +450,12 @@ fn dashboard_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
     let person = match scope {
         // The caller let it through before.
         ReadScope::System => None,
+        // An agent may see one only in some of its runs, which the scope does
+        // not tell.
+        ReadScope::Agent { .. } => None,
         // The dashboards of the local operator are kept under the empty id.
         ReadScope::Admin(id) if id == "local-board" => Some(Uuid::nil().to_string()),
         ReadScope::Admin(id) | ReadScope::User(id) => Some(id.clone()),
-        ReadScope::Agent { on_behalf_of, .. } => on_behalf_of.clone(),
     };
     ReadCondition {
         sql: format!("COALESCE({alias}.owner_user_id = ?, FALSE)"),

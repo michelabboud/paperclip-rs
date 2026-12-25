@@ -659,6 +659,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0140_decision_training",
         include_str!("../migrations/0140_decision_training.sql"),
     ),
+    (
+        "0141_routine_runs_by_task",
+        include_str!("../migrations/0141_routine_runs_by_task.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

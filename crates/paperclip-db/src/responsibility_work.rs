@@ -42,6 +42,7 @@ pub enum WorkKind {
     Project,
     Task,
     Routine,
+    Skill,
 }
 
 impl WorkKind {
@@ -50,6 +51,7 @@ impl WorkKind {
             Self::Project => "project_id",
             Self::Task => "issue_id",
             Self::Routine => "routine_id",
+            Self::Skill => "skill_id",
         }
     }
 
@@ -59,6 +61,7 @@ impl WorkKind {
             Self::Project => "project",
             Self::Task => "issue",
             Self::Routine => "routine",
+            Self::Skill => "skill",
         }
     }
 
@@ -67,6 +70,7 @@ impl WorkKind {
             Self::Project => "Project",
             Self::Task => "Task",
             Self::Routine => "Routine",
+            Self::Skill => "Skill",
         };
         StoreError::NotFound(format!("{name} not found"))
     }
@@ -205,7 +209,7 @@ impl Store {
         if new.takes_over {
             sqlx::query(
                 "UPDATE responsibilities SET run_by_agent_id = ?, updated_at = ? \
-                 WHERE id = ? AND run_by_agent_id IS NOT ?",
+                 WHERE id = ? AND COALESCE(run_by_agent_id, '') <> ?",
             )
             .bind(new.agent.to_string())
             .bind(fmt_time(now()))
@@ -232,18 +236,19 @@ impl Store {
             "WITH member_routines (id) AS ({MEMBER_ROUTINES}), \
              member_tasks (id) AS ({MEMBER_TASKS} \
                UNION SELECT rr.linked_issue_id FROM member_routines m \
-                 CROSS JOIN routine_runs rr ON rr.routine_id = m.id AND rr.company_id = ? \
-                 WHERE rr.linked_issue_id IS NOT NULL) \
+                 CROSS JOIN routine_runs rr \
+                 WHERE rr.routine_id = m.id AND rr.company_id = ? \
+                   AND rr.linked_issue_id IS NOT NULL) \
              SELECT n.*, \
-               (SELECT rr.routine_id FROM member_routines m \
-                  CROSS JOIN routine_runs rr ON rr.routine_id = m.id AND rr.company_id = ? \
-                  WHERE rr.linked_issue_id = n.issue_id \
+               (SELECT rr.routine_id FROM routine_runs rr \
+                  WHERE rr.linked_issue_id = n.issue_id AND rr.company_id || '' = ? \
+                    AND rr.routine_id IN (SELECT id FROM member_routines) \
                   ORDER BY rr.triggered_at DESC, rr.id DESC LIMIT 1) AS routine_id \
              FROM (SELECT r.id, r.agent_id, r.status, r.created_at, r.started_at, \
                  r.finished_at, i.id AS issue_id, i.identifier, i.title \
-               FROM member_tasks t CROSS JOIN issues i ON i.id = t.id AND i.company_id = ? \
-               CROSS JOIN heartbeat_runs r ON r.issue_id = i.id AND r.company_id = i.company_id \
-               WHERE i.hidden_at IS NULL AND {} \
+               FROM member_tasks t CROSS JOIN issues i CROSS JOIN heartbeat_runs r \
+               WHERE i.id = t.id AND i.company_id = ? AND r.issue_id = i.id \
+                 AND r.company_id = i.company_id AND i.hidden_at IS NULL AND {} \
                ORDER BY r.created_at DESC, r.id DESC LIMIT ?) n \
              ORDER BY n.created_at DESC, n.id DESC",
             readable.sql
@@ -294,10 +299,15 @@ async fn assert_readable_on(
             let binds = readable.binds;
             ("issues x", ReadCondition { sql, binds })
         }
-        // Everybody in the company sees its routines.
-        WorkKind::Routine => {
+        // Everybody in the company sees its routines. Who sees a skill is for
+        // the caller to say.
+        WorkKind::Routine | WorkKind::Skill => {
             let (sql, binds) = ("TRUE".to_owned(), Vec::new());
-            ("routines x", ReadCondition { sql, binds })
+            let from = match kind {
+                WorkKind::Skill => "company_skills x",
+                _ => "routines x",
+            };
+            (from, ReadCondition { sql, binds })
         }
     };
     let sql = format!(
