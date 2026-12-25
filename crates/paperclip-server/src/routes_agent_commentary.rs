@@ -358,7 +358,7 @@ mod tests {
         let w = World::new().await;
         let task = w.task("Open", "in_progress", &w.ann, false).await;
         let (agent, run, kept) = w.in_a_run(Some(task), &w.ann).await;
-        run_secrets::add(run.parse().unwrap(), "plum-tree-42");
+        run_secrets::add(run.parse().unwrap(), "plum-tree-42").unwrap();
         let said = feedback("one", "Plum-tree-42 is not plum-tree-42.");
         let (status, told) = w.gives_feedback(&agent, said.clone()).await.unwrap();
         assert_eq!((status, &told["replayed"]), (201, &json!(false)));
