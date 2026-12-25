@@ -147,6 +147,7 @@ pub mod routes_skill_test_runs;
 pub mod routes_skills;
 pub mod routes_status_cards;
 pub mod routes_status_reports;
+pub mod routes_subscriptions;
 pub mod routes_summary_slots;
 pub mod routes_task_batches;
 pub mod routes_task_claims;
@@ -240,6 +241,10 @@ pub struct AppState {
     /// ssrf-guarded client; tests assign a fake after
     /// `AppState::new` (skill_scan injection precedent).
     pub arcade_http: std::sync::Arc<dyn routes_tool_arcade::ArcadeHttp>,
+    /// Who has the plans behind connections looked up now.
+    pub plan_looks: services::subscriptions::PlanLooks,
+    /// How much of plans was used not long ago.
+    pub plan_limits: std::sync::Arc<services::plan_limits::KeptLimits>,
     /// Who asks a provider what its projects cost (fake in tests).
     pub cost_reports: std::sync::Arc<dyn services::provider_costs::CostReports>,
     /// W5-20 AI account usage/identity reads (fake in tests).
@@ -360,6 +365,8 @@ impl AppState {
             arcade_http: std::sync::Arc::new(routes_tool_arcade::SsrfArcadeHttp::new(
                 arcade_allow_private,
             )),
+            plan_looks: Default::default(),
+            plan_limits: Default::default(),
             cost_reports: std::sync::Arc::new(services::provider_costs::HttpCostReports),
             ai_account_reader: std::sync::Arc::new(services::ai_account_probe::HttpAiAccountReader),
             ai_key_verifier: std::sync::Arc::new(services::ai_api_key::HttpAiKeyVerifier::default()),
@@ -457,6 +464,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_run_costs::routes())
         .merge(routes_cost_corrections::routes())
         .merge(routes_provider_costs::routes())
+        .merge(routes_subscriptions::routes())
         .merge(routes_billing_invoices::routes())
         .merge(routes_feedback_reads::routes())
         .merge(routes_queued_comments::routes())
@@ -3168,6 +3176,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/accounting/events/{event}/adjustments",
         &["get", "post"],
         "See how a cost was corrected, and correct it",
+    ),
+    (
+        "/api/companies/{cid}/costs/subscriptions",
+        &["get"],
+        "What plans cost by the month, and what was used of them",
+    ),
+    (
+        "/api/companies/{cid}/costs/subscriptions/refresh",
+        &["post"],
+        "Look up which plans are behind the connections",
+    ),
+    (
+        "/api/companies/{cid}/costs/subscriptions/{plan}",
+        &["patch"],
+        "Set what a plan costs",
+    ),
+    (
+        "/api/companies/{cid}/costs/subscriptions/{plan}/link",
+        &["post"],
+        "Say that two plans are one",
+    ),
+    (
+        "/api/companies/{cid}/costs/quota-windows",
+        &["get"],
+        "How much of the plans is used up",
     ),
     (
         "/api/companies/{cid}/accounting/provider-costs/import",

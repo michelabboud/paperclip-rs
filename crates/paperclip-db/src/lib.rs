@@ -84,6 +84,7 @@ pub mod sidebar_counts;
 pub mod standing_checks;
 pub mod status_cards;
 pub mod status_reports;
+pub mod subscriptions;
 pub mod summary_calls;
 pub mod summary_slots;
 pub mod task_batches;
@@ -853,6 +854,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0175_provider_costs",
         include_str!("../migrations/0175_provider_costs.sql"),
+    ),
+    (
+        "0176_subscriptions",
+        include_str!("../migrations/0176_subscriptions.sql"),
     ),
 ];
 

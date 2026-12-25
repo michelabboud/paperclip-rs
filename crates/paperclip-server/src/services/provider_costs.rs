@@ -198,7 +198,7 @@ async fn fetch(address: Url, headers: Headers) -> Result<Value, Failure> {
     let away = |_| Failure::Unavailable;
     let mut all = HeaderMap::new();
     for (name, value) in headers {
-        let mut value = HeaderValue::from_str(&value).map_err(|_| Failure::Unavailable)?;
+        let mut value = HeaderValue::from_str(&value).map_err(|_| Failure::Refused)?;
         value.set_sensitive(true);
         all.insert(HeaderName::from_static(name), value);
     }

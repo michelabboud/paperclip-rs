@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Costs tell what is paid by use from what a plan covers, what plans cost by the
+  month and whose they are, and how much of each is used up. Owners can set the
+  price of a plan and say that two are one.
 - Admins can have the server read from OpenAI or Anthropic what the projects of
   a company cost each day. The secret with the key has to say that it is for
   that (`providerMetadata.providerBilling`).
