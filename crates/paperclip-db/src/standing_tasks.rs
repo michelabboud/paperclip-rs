@@ -13,9 +13,10 @@ use sqlx::any::AnyRow;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::budgets::{self, USED_BUDGET};
+use super::budgets;
 use super::outside_agents::starts_on;
 use super::resource_visibility::{ReadScope, issue_read_condition};
+use super::run_retries::USED_BUDGET;
 use super::tree_control::active_pause;
 use super::{
     Store, StoreError, StoreResult, UpsertIssueRecoveryAction, WakeAdmission, WakeupInput,
