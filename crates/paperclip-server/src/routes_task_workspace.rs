@@ -1,9 +1,12 @@
 //! Choosing where a task is worked on, and further repositories there (W2-41
 //! T1 and T3; TS `routes/task-workspaces.ts`).
 
+use std::collections::BTreeSet;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::routing::{delete, get, post};
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_workspace::TaskWorkspace;
 use paperclip_db::workspace_choice::{AnsweredSelection, AskedSelection, Selection};
 use paperclip_db::workspace_repositories::{
@@ -263,22 +266,41 @@ fn entity(place: RepositoryPlace) -> (&'static str, Uuid) {
 pub(crate) async fn chosen_from_list(
     state: &AppState,
     actor: &Actor,
-    company_id: Uuid,
+    issue: &Issue,
     id: &str,
 ) -> Result<(String, ChosenBy), ApiError> {
-    let user_id = match actor {
+    let local = matches!(
+        actor,
         Actor::Board {
             source: BoardSource::LocalImplicit,
             ..
-        } => LOCAL_BOARD.to_owned(),
-        Actor::Board { user_id, .. } => user_id.to_string(),
-        _ => {
+        }
+    );
+    let user_id = match actor.browser_user_id() {
+        _ if local => LOCAL_BOARD.to_owned(),
+        Some(user) => user.to_string(),
+        None => {
             return Err(ApiError::forbidden(
-                "Only people choose from the list of GitHub repositories. Give the address of a \
-                 public one.",
+                "Only people who are signed in choose from the list of GitHub repositories. Give \
+                 the address of a public one.",
             ));
         }
     };
+    // As the run looks at it, for which administrators are members like others.
+    let ids = BTreeSet::from([issue.id]);
+    let scope = ReadScope::User(user_id.clone());
+    let company_id = issue.company_id;
+    if !local
+        && state
+            .store
+            .readable_issue_ids(company_id, &scope, &ids)
+            .await?
+            .is_empty()
+    {
+        return Err(ApiError::forbidden(
+            "This task is not shared with you, so your sign-in is not used for it",
+        ));
+    }
     let catalog = load(state, actor, company_id).await?;
     let found = catalog.repositories.iter().find(|one| one.id == id);
     let found = found.ok_or_else(|| {
@@ -307,7 +329,7 @@ async fn ask_for_repository(
                     "repository.id is not one of a catalog",
                 ));
             }
-            let (url, by) = chosen_from_list(&state, &actor, issue.company_id, id).await?;
+            let (url, by) = chosen_from_list(&state, &actor, &issue, id).await?;
             (url, Some(by))
         }
     };
@@ -348,9 +370,13 @@ async fn ask_for_repository(
     let repository = answer.repository();
     let mut details = json!({ "repositoryId": repository.id, "issueId": issue.id,
         "projectId": issue.project_id, "applies": NEXT_RUN });
+    if let Some(by) = &repository.chosen_by_user_id {
+        details["chosenByUserId"] = json!(by);
+    }
     let action = match &answer {
         AnsweredRepository::Known(_) => None,
         AnsweredRepository::New(_) => Some("workspace.repository.requested"),
+        AnsweredRepository::Chosen(_) => Some("workspace.repository.chosen"),
         AnsweredRepository::Corrected { repository, before } => {
             details["previousRef"] = json!(before);
             details["requestedRef"] = json!(repository.requested_ref);

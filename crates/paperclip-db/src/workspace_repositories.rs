@@ -115,6 +115,8 @@ pub enum AnsweredRepository {
     New(WorkspaceRepository),
     /// It was asked for before.
     Known(WorkspaceRepository),
+    /// The same, and now it is for this person that it is fetched.
+    Chosen(WorkspaceRepository),
     /// In place of a ref that was not there.
     Corrected {
         repository: WorkspaceRepository,
@@ -124,8 +126,10 @@ pub enum AnsweredRepository {
 
 impl AnsweredRepository {
     pub fn repository(&self) -> &WorkspaceRepository {
-        let (Self::New(repository) | Self::Known(repository) | Self::Corrected { repository, .. }) =
-            self;
+        let (Self::New(repository)
+        | Self::Known(repository)
+        | Self::Chosen(repository)
+        | Self::Corrected { repository, .. }) = self;
         repository
     }
 }
@@ -339,18 +343,28 @@ impl Store {
             now.updated_at.clone_from(&stamp);
         }
         // One that is not there yet can be fetched for whoever chose it last.
+        let mut chosen_anew = false;
         if let Some(chosen) = &asked.chosen
             && (found.pinned_commit.is_none()
                 || asked.absent_since.as_ref() == Some(&found.updated_at))
-            && !is_fetched_now(&mut tx, found).await?
         {
             now.catalog_repository_id = Some(chosen.repository_id.clone());
             now.chosen_by_user_id = Some(chosen.user_id.clone());
-            if now.state == "needs_repair" {
+            chosen_anew = now.catalog_repository_id != found.catalog_repository_id
+                || now.chosen_by_user_id != found.chosen_by_user_id;
+            let again = now.state == "needs_repair";
+            if (chosen_anew || again) && is_fetched_now(&mut tx, found).await? {
+                return Err(StoreError::Conflict(
+                    "A run fetches this repository. Choose it again after that.".to_owned(),
+                ));
+            }
+            if again {
                 "pending".clone_into(&mut now.state);
                 now.failure_code = None;
             }
-            now.updated_at = stamp;
+            if chosen_anew || again {
+                now.updated_at = stamp;
+            }
         }
         if !now.request_keys.contains(&asked.key) {
             now.request_keys.push(asked.key.clone());
@@ -383,6 +397,8 @@ impl Store {
                 repository: now,
                 before: found.requested_ref.clone(),
             }
+        } else if chosen_anew {
+            AnsweredRepository::Chosen(now)
         } else {
             AnsweredRepository::Known(now)
         })
@@ -427,11 +443,13 @@ impl Store {
     pub async fn begin_repository(&self, found: &WorkspaceRepository) -> StoreResult<bool> {
         let done = sqlx::query(
             "UPDATE execution_workspace_repositories SET state = 'preparing', \
-             failure_code = NULL, updated_at = ? WHERE id = ? AND requested_ref = ?",
+             failure_code = NULL, updated_at = ? \
+             WHERE id = ? AND requested_ref = ? AND updated_at = ?",
         )
         .bind(fmt_time(now()))
         .bind(found.id.to_string())
         .bind(&found.requested_ref)
+        .bind(&found.updated_at)
         .execute(self.pool())
         .await?;
         Ok(done.rows_affected() > 0)

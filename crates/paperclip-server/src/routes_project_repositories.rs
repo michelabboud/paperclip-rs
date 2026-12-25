@@ -773,15 +773,26 @@ mod tests {
         let store = &world.state.store;
         let company = world.company;
         let (task, actors) = world.runs_for(&world.ben).await;
+        let issue = store.get_issue(task).await.unwrap();
         let choose = async |actor: &Actor| {
-            crate::routes_task_workspace::chosen_from_list(&world.state, actor, company, "11").await
+            crate::routes_task_workspace::chosen_from_list(&world.state, actor, &issue, "11").await
         };
         let (url, by_ann) = choose(&world.ann).await.unwrap();
         assert_eq!(url, "https://github.com/acme/secret");
-        for actor in [&world.ben, &actors[0]] {
+        // Nobody else, no key of hers, and not where the run would refuse her.
+        let mut key = world.ann.clone();
+        if let Actor::Board { source, .. } = &mut key {
+            *source = BoardSource::BoardKey;
+        }
+        for actor in [&world.ben, &actors[0], &key] {
             let refused = choose(actor).await;
             assert!(matches!(refused, Err(ApiError::Forbidden(_))));
         }
+        let hide = "UPDATE issues SET visibility = 'private'";
+        run(&world.state, hide, &[]).await;
+        let refused = choose(&world.ann).await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        run(&world.state, "UPDATE issues SET visibility = 'open'", &[]).await;
         let Actor::Agent {
             agent_id, run_id, ..
         } = &actors[0]
@@ -790,7 +801,6 @@ mod tests {
         };
         let agent = store.get_agent(*agent_id).await.unwrap();
         let work = store.get_run(run_id.unwrap()).await.unwrap();
-        let issue = store.get_issue(task).await.unwrap();
         let mut github = GitHubAccess {
             shared: world.state.skill_scan_shared.clone(),
             api_base: world.state.config.github_api_base_url.clone(),
@@ -824,15 +834,15 @@ mod tests {
                 chosen,
                 absent_since: None,
             };
-            let answer = store.ask_for_repository(&asked).await.unwrap();
-            answer.repository().clone()
+            let answer = store.ask_for_repository(&asked).await?;
+            Ok::<_, StoreError>(answer.repository().clone())
         };
         let refused = async |wanted: &WorkspaceRepository| {
             let found = fetching(&host).login(wanted).await;
             found.unwrap_err().to_string()
         };
         // An address alone, as an agent can give it, uses nobody's sign-in.
-        let written = ask("a", None).await;
+        let written = ask("a", None).await.unwrap();
         let why = refused(&written).await;
         assert!(why.contains("can choose it from the list"), "{why}");
         store
@@ -840,9 +850,20 @@ mod tests {
             .await
             .unwrap();
         // Chosen later, the same request goes on with it, and stays so.
-        let chosen = ask("b", Some(by_ann.clone())).await;
+        let chosen = ask("b", Some(by_ann.clone())).await.unwrap();
         assert_eq!((chosen.id, &*chosen.state), (written.id, "pending"));
-        assert_eq!(ask("c", None).await.chosen_by_user_id, Some(by_ann.user_id));
+        let same = ask("c", None).await.unwrap();
+        assert_eq!(same.chosen_by_user_id.as_ref(), Some(&by_ann.user_id));
+        // A run does not begin with what was read before it was chosen, and
+        // nobody else is taken for it while it is fetched.
+        assert!(!store.begin_repository(&written).await.unwrap());
+        assert!(store.begin_repository(&chosen).await.unwrap());
+        let by_ben = ChosenBy {
+            user_id: world.ben.browser_user_id().unwrap().to_string(),
+            ..by_ann
+        };
+        let refused_now = ask("d", Some(by_ben)).await;
+        assert!(matches!(refused_now, Err(StoreError::Conflict(_))));
         let login = fetching(&host).login(&chosen).await.unwrap();
         assert!(login == Login::new(&url, "ghu_ann"));
         let mut other = chosen.clone();
