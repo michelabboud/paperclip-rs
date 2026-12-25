@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use paperclip_adapters::git_login::Login;
 use paperclip_adapters::git_worktree::{
     GitError, Worktree, WorktreePlan, branch_name, has_branch, make_worktree, place_of,
 };
@@ -49,6 +50,14 @@ pub struct WantedWorktree {
     of_policy: bool,
     /// The services for its runs.
     pub runtime: Option<Value>,
+}
+
+/// The repository of the project, which the worktree is made from.
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectCheckout<'a> {
+    pub folder: &'a Path,
+    /// For one that not everybody may read.
+    pub login: Option<&'a Login>,
 }
 
 /// The worktree of a task, there for its run.
@@ -339,12 +348,12 @@ pub async fn worktree_of(
     agent: &Agent,
     issue: &Issue,
     of_project: &TaskFolder,
-    cwd: &Path,
+    from: ProjectCheckout<'_>,
     wanted: &WantedWorktree,
 ) -> Result<TaskTree, RunFolderError> {
     let mut again = true;
     loop {
-        let found = one_worktree_of(store, agent, issue, of_project, cwd, wanted, again).await;
+        let found = one_worktree_of(store, agent, issue, of_project, from, wanted, again).await;
         match found {
             Ok(tree) => return Ok(tree),
             Err(Missed::Corrected) => tokio::time::sleep(LOOK_AGAIN).await,
@@ -361,7 +370,7 @@ async fn one_worktree_of(
     agent: &Agent,
     issue: &Issue,
     of_project: &TaskFolder,
-    cwd: &Path,
+    from: ProjectCheckout<'_>,
     wanted: &WantedWorktree,
     again: bool,
 ) -> Result<TaskTree, Missed> {
@@ -371,6 +380,7 @@ async fn one_worktree_of(
         project_id: of_project.project_id,
         project_workspace_id: of_project.workspace_id,
     };
+    let cwd = from.folder;
     let base = wanted.base.clone().or(of_project.repo_ref.clone());
     let mut plan = WorktreePlan {
         folder: cwd.to_owned(),
@@ -379,6 +389,7 @@ async fn one_worktree_of(
         parent: wanted.parent.clone(),
         place: None,
         same_work: false,
+        login: from.login.cloned(),
     };
     let real = tokio::fs::canonicalize(cwd).await?;
     let folders = Folders::new([cwd, &real]);
@@ -579,6 +590,7 @@ pub async fn worktree_of_other(
         project_id,
         cwd: Some(cwd.clone()),
         repo_url: text("repoUrl"),
+        repository_id: None,
         repo_ref: text("repoRef"),
         refs_confirmed: false,
         policy_confirmed: false,
@@ -593,6 +605,7 @@ pub async fn worktree_of_other(
         parent: None,
         place: Some(PathBuf::from(&folder)),
         same_work: true,
+        login: None,
     };
     let folders = Folders::new([&*cwd, &real, Path::new(&folder)]);
     let made = make_worktree(&plan).await;
@@ -696,6 +709,7 @@ mod tests {
             project_id: Uuid::nil(),
             cwd: None,
             repo_url: None,
+            repository_id: None,
             repo_ref: None,
             refs_confirmed: false,
             policy_confirmed: false,

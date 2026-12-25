@@ -601,6 +601,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0129_project_git_authorization",
         include_str!("../migrations/0129_project_git_authorization.sql"),
     ),
+    (
+        "0130_repositories_of_people",
+        include_str!("../migrations/0130_repositories_of_people.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -28121,6 +28125,9 @@ impl Store {
         let next_created_by = created_by_user_id
             .map(str::to_owned)
             .or_else(|| opt_text(&current, "created_by_user_id").ok().flatten());
+        if text(&current, "status")? == "revoked" && next_status != "revoked" {
+            project_git_authorization::forget_consent_on(&mut tx, company_id, grant_id).await?;
+        }
         sqlx::query(
             "UPDATE connection_grants SET credential_secret_refs = ?, status = ?, \
              revoked_at = ?, revoked_by_agent_id = ?, revoked_by_user_id = ?, \

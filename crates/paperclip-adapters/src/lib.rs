@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub mod git_close;
+pub mod git_login;
 pub mod git_repositories;
 pub mod git_worktree;
 mod local_child;

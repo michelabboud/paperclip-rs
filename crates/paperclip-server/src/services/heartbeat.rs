@@ -16,7 +16,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::ControlFlow;
-use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
@@ -37,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
+use crate::services::project_checkout::RunHost;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_services;
 use crate::services::run_token;
@@ -1235,15 +1235,15 @@ pub async fn run_once(
     .await
 }
 
-/// `home` holds the folders of runs that have no other; without it they
-/// work where the server was started.
+/// Without a `host`, runs that have no folder work where the server was
+/// started.
 pub async fn run_once_with_shutdown(
     store: &Store,
     registry: &Registry,
     agent_id: Uuid,
     run_auth: Option<RunAuthContext>,
     provider: Option<Arc<dyn SecretProvider>>,
-    home: Option<&Path>,
+    host: Option<&RunHost>,
     shutdown: &CancellationToken,
 ) -> Result<Option<RunOutcome>, ServiceError> {
     if shutdown.is_cancelled() {
@@ -1252,7 +1252,7 @@ pub async fn run_once_with_shutdown(
     let Some(run) = store.claim_next_run(agent_id).await? else {
         return Ok(None);
     };
-    let done = one_run(store, registry, &run, run_auth, provider, home, shutdown).await;
+    let done = one_run(store, registry, &run, run_auth, provider, host, shutdown).await;
     // Else whoever looks for them from time to time does it after the start.
     if let Some(task) = run.issue_id.filter(|_| !shutdown.is_cancelled()) {
         run_services::release_after(store, task).await;
@@ -1267,10 +1267,10 @@ async fn one_run(
     run: &HeartbeatRun,
     run_auth: Option<RunAuthContext>,
     provider: Option<Arc<dyn SecretProvider>>,
-    home: Option<&Path>,
+    host: Option<&RunHost>,
     shutdown: &CancellationToken,
 ) -> Result<Option<RunOutcome>, ServiceError> {
-    match prepare_heartbeat_execution(store, registry, run, run_auth, provider, home, shutdown)
+    match prepare_heartbeat_execution(store, registry, run, run_auth, provider, host, shutdown)
         .await
     {
         Ok(ControlFlow::Continue(prepared)) => {
@@ -1323,7 +1323,7 @@ async fn prepare_heartbeat_execution(
     run: &HeartbeatRun,
     run_auth: Option<RunAuthContext>,
     provider: Option<Arc<dyn SecretProvider>>,
-    home: Option<&Path>,
+    host: Option<&RunHost>,
     shutdown: &CancellationToken,
 ) -> Result<ControlFlow<RunOutcome, PreparedHeartbeatExecution>, ServiceError> {
     let agent_id = run.agent_id;
@@ -1476,7 +1476,7 @@ async fn prepare_heartbeat_execution(
     // From here on, as a folder can take a while.
     let cancellation = shutdown.child_token();
     register_cancellation(run.id, cancellation.clone());
-    let folder = folder_of_run(store, &agent, run, issue.as_ref(), home, &cancellation).await;
+    let folder = folder_of_run(store, &agent, run, issue.as_ref(), host, &cancellation).await;
     let folder = match folder {
         Ok(folder) => folder,
         Err(err @ RunFolderError::Cancelled) => {
@@ -1973,7 +1973,7 @@ async fn execute_heartbeat_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use paperclip_db::NewIssue;
     use paperclip_domain::{AdapterType, AgentRole, IssuePriority};

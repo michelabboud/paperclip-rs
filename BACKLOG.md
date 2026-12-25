@@ -101,7 +101,9 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · P12 S2 · What jobs of workspaces said is kept (up to some 3 MB each) and nothing removes it; no route reads the whole of it yet. Comes with W2-40. Open.
 - 2026-12-24 · W2-40 · open · Fetching the base of a worktree through a connected GitHub account (TS `createGitRemoteAuthProvider`); until then the access of the host counts.
 - 2026-12-24 · W2-40 · open · HTTPS exposure of services, `repair` and the login handoff of execution workspaces.
-- 2026-12-24 · W2-40 E2a · open · A project workspace with only a repository is not cloned for runs (TS `resolveConfiguredOrManagedProjectCwd`).
+- 2026-12-24 · P36 · open · Checkouts of projects stay on disk when their workspace is deleted or has another address; nothing removes them. Jobs and services of a workspace that has only a repository still need a folder.
+- 2026-12-25 · P36 · open · Before the page for giving a project a GitHub sign-in ships: its text must say that runs of agents use it for the repositories chosen from the list. The text of the original says the opposite.
+- 2026-12-25 · P36 · open · Before a release: try one private repository of the real GitHub by hand (fetched without a login, refused, fetched with the sign-in of the project), as the tests have no github.com. A test that git reads no settings of the checkout during a fetch with a login is missing too (`core.alternateRefsCommand`).
 - 2026-12-24 · W2-40 S3b · open · Deleting a project or a company archives it and leaves its running services on; they should be stopped first.
 - 2026-12-24 · W2-40 E2b · open · The environment and the workspace a project policy names are checked for their form only; whatever uses them has to look at the company. Policies of imported packages are not checked for their form either.
 - 2026-12-24 · W2-40 E2b · open · Changing a task saves its title, assignee and status before its workspace, so a conflict on the last leaves the first saved.
@@ -114,3 +116,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · W2-41 T3 · open · A server that ends while it fetches a repository leaves a folder `.paperclip-new-*` behind. The next run there removes it; until then the worktree cannot be closed.
 - 2026-12-24 · P36 · open · The GitHub credentials of agents (routes_connection_intents.rs) want the account id as `userId` and the counts of installations and repositories, which our sign-in does not save, so no agent gets one. They are also not renewed before use. A step of its own with its own review: it hands a person's token to an agent.
 - 2026-12-24 · P36 · open · `POST /companies/:id/projects` does not take `repositoryIds` and `repositoryUrls` yet, as TS does.
+- 2026-12-25 · P36, W2-41 · open · A repository chosen from the list that is public is fetched without comparing its id, so another owner of the name would be taken (T-30). Asking GitHub without a login is limited to 60 requests an hour for the whole server; ask with a sign-in when there is one.

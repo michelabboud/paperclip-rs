@@ -2,16 +2,20 @@
 //! `services/execution-workspace-repositories.ts`): which ones may be asked
 //! for, where they go, and fetching them before a run begins.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
+use paperclip_adapters::git_login::Login;
 use paperclip_adapters::git_repositories::{
     REPOSITORIES, Repository, RepositoryError, RepositoryPlan, clear_unfinished, have_repository,
     is_repository_there,
 };
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_workspace::TaskWorkspace;
 use paperclip_db::workspace_choice::Selection;
 use paperclip_db::workspace_repositories::{
-    PREPARATION_FAILED, REF_NOT_FOUND, RepositoryPlace, USUAL_REF, WorkspaceRepository,
+    Inherited, LOCAL_BOARD, PREPARATION_FAILED, REF_NOT_FOUND, RepositoryPlace, USUAL_REF,
+    WorkspaceRepository,
 };
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
@@ -21,7 +25,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::sha256_hex;
 use crate::error::ApiError;
+use crate::services::project_checkout::{Lender, RunHost};
 use crate::services::run_folder::{RunFolder, RunFolderError, TOO_LONG, limit};
+use crate::services::skill_github_auth::{Person, reachable};
 use crate::services::trust_preset::agent_has_standard_trust;
 use crate::services::workspace_choice::is_trusted_with;
 
@@ -135,7 +141,7 @@ pub(crate) async fn is_absent(root: Option<&Path>, relative: &str) -> bool {
 }
 
 /// An error without the folders of the host, which are for whoever runs it.
-fn shown_error(err: &dyn std::error::Error, root: &Path) -> String {
+pub(super) fn shown_error(err: &dyn std::error::Error, root: &Path) -> String {
     let mut said = err.to_string();
     let real = std::fs::canonicalize(root);
     for folder in [real.as_deref().ok(), Some(root)].into_iter().flatten() {
@@ -145,13 +151,14 @@ fn shown_error(err: &dyn std::error::Error, root: &Path) -> String {
 }
 
 /// A run that is about to begin, and what it may take.
-pub(super) struct Fetching<'a> {
+pub(crate) struct Fetching<'a> {
     pub store: &'a Store,
     pub agent: &'a Agent,
     pub run: &'a HeartbeatRun,
     pub issue: &'a Issue,
     pub until: Instant,
     pub cancelled: &'a CancellationToken,
+    pub host: &'a RunHost,
 }
 
 impl Fetching<'_> {
@@ -182,24 +189,33 @@ impl Fetching<'_> {
             .await
             .map_err(|err| RunFolderError::Refused(shown_error(&err, &folder.cwd)))?;
         let mut wanted = store.repositories_in(run.company_id, place).await?;
+        let mut said = Vec::new();
         if wanted.is_empty() && place == own {
-            wanted = self.inherit().await?;
+            let inherited = self.inherit().await?;
+            wanted = inherited.taken;
+            said.extend(inherited.left.iter().map(|url| {
+                format!(
+                    "The repository {url} was chosen for the task above this one alone. Somebody \
+                     who reaches it can choose it for this task too."
+                )
+            }));
         }
         for one in &wanted {
             self.fetch(&folder.cwd, one).await?;
         }
-        Ok(Vec::new())
+        Ok(said)
     }
 
     /// Those of the task above, for the first run of one that is new.
-    async fn inherit(&self) -> Result<Vec<WorkspaceRepository>, RunFolderError> {
+    async fn inherit(&self) -> Result<Inherited, RunFolderError> {
         let (store, issue) = (self.store, self.issue);
         let company_id = self.run.company_id;
         if issue.parent_id.is_none() {
-            return Ok(Vec::new());
+            return Ok(Inherited::default());
         }
-        let taken = store.inherit_repositories(company_id, issue.id, self.run.id);
-        let taken = taken.await?;
+        let inherited = store.inherit_repositories(company_id, issue.id, self.run.id);
+        let inherited = inherited.await?;
+        let taken = &inherited.taken;
         if !taken.is_empty() {
             let ids: Vec<_> = taken.iter().map(|one| one.id).collect();
             let details = json!({ "issueId": issue.id, "projectId": issue.project_id,
@@ -214,7 +230,79 @@ impl Fetching<'_> {
                 tracing::error!(?err, %id, action, "not filed in the activity feed");
             }
         }
-        Ok(taken)
+        Ok(inherited)
+    }
+
+    /// With a sign-in of whoever chose it, if they still reach this very
+    /// repository, and still see the task.
+    pub(crate) async fn login(
+        &self,
+        wanted: &WorkspaceRepository,
+    ) -> Result<Login, RunFolderError> {
+        let private = |why: &str| {
+            RunFolderError::Refused(format!(
+                "It does not exist, or not everybody may read it. {why}"
+            ))
+        };
+        let (Some(chosen), Some(by)) = (&wanted.catalog_repository_id, &wanted.chosen_by_user_id)
+        else {
+            return Err(private(
+                "Somebody who reaches it can choose it from the list of GitHub repositories.",
+            ));
+        };
+        let Some(github) = &self.host.github else {
+            return Err(private("This server cannot use sign-ins of github.com."));
+        };
+        if !self.is_trusted().await? {
+            return Err(private(NOT_TRUSTED));
+        }
+        let gone = "Whoever chose it cannot use it here any more. Choose it again.";
+        let (store, company_id) = (self.store, self.run.company_id);
+        let trusted = by == LOCAL_BOARD;
+        if trusted {
+            if !github.local {
+                return Err(private(gone));
+            }
+        } else {
+            let ids = BTreeSet::from([self.issue.id]);
+            let scope = ReadScope::User(by.clone());
+            let seen = store.readable_issue_ids(company_id, &scope, &ids).await?;
+            if seen.is_empty() {
+                return Err(private(gone));
+            }
+        }
+        let person = Person {
+            user: (!trusted).then(|| by.clone()),
+            trusted,
+            by_agent: false,
+        };
+        let found = reachable(store, company_id, &person).await;
+        let found = found.map_err(|err| private(&err.to_string()))?;
+        let sign_ins = found.into_iter().flat_map(|one| {
+            let id = one.connection.id;
+            one.grants.into_iter().map(move |grant| (id, grant))
+        });
+        let lender = Lender {
+            person,
+            sign_ins: sign_ins.collect(),
+        };
+        let address = &wanted.repo_url;
+        let login = github.login(store, self.run, &lender, address, chosen, self.cancelled);
+        login.await.map_err(|why| private(&why))
+    }
+
+    /// As anybody could, or else for whoever chose it.
+    async fn have(
+        &self,
+        mut plan: RepositoryPlan,
+        wanted: &WorkspaceRepository,
+    ) -> Result<Result<Repository, RepositoryError>, RunFolderError> {
+        let found = have_repository(&plan).await;
+        if !matches!(found, Err(RepositoryError::NotPublic)) {
+            return Ok(found);
+        }
+        plan.login = Some(self.login(wanted).await?);
+        Ok(have_repository(&plan).await)
     }
 
     async fn fetch(&self, root: &Path, wanted: &WorkspaceRepository) -> Result<(), RunFolderError> {
@@ -243,9 +331,10 @@ impl Fetching<'_> {
             reference: Some(wanted.requested_ref.clone()).filter(|name| name != USUAL_REF),
             request: wanted.id.to_string(),
             known: wanted.pinned_commit.is_some(),
+            login: None,
         };
         let found = tokio::select! {
-            found = tokio::time::timeout_at(limit(self.until), have_repository(&plan)) => found,
+            found = tokio::time::timeout_at(limit(self.until), self.have(plan, wanted)) => found,
             () = self.cancelled.cancelled() => {
                 // Nothing is wrong with it.
                 store.leave_repository(wanted.id, None).await?;
@@ -253,12 +342,23 @@ impl Fetching<'_> {
             }
         };
         let why = match found {
-            Ok(Ok(Repository::There)) => return Ok(store.end_repository(wanted.id, None).await?),
-            Ok(Ok(Repository::Fetched { commit, branch })) => {
+            Ok(Ok(Ok(Repository::There))) => {
+                return Ok(store.end_repository(wanted.id, None).await?);
+            }
+            Ok(Ok(Ok(Repository::Fetched { commit, branch }))) => {
                 let fetched = Some((commit.as_str(), branch.as_deref()));
                 return Ok(store.end_repository(wanted.id, fetched).await?);
             }
             Ok(Err(err)) => {
+                store
+                    .leave_repository(wanted.id, Some(PREPARATION_FAILED))
+                    .await?;
+                match err {
+                    RunFolderError::Refused(why) => why,
+                    err => return Err(err),
+                }
+            }
+            Ok(Ok(Err(err))) => {
                 let failure = match err {
                     RepositoryError::NoRef(_) => REF_NOT_FOUND,
                     _ => PREPARATION_FAILED,

@@ -8,7 +8,7 @@ use super::project_workspaces::{
 use super::{Store, parse_uuid};
 use serde_json::{Map, Value, json};
 
-const ID: &str = "githubRepositoryId";
+pub(super) const ID: &str = "githubRepositoryId";
 const URL: &str = "githubRepositoryUrl";
 const PRIVATE: &str = "githubRepositoryPrivate";
 /// Only the server notes these: a sign-in may be used for what they name.

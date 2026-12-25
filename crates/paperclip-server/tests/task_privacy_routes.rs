@@ -10,6 +10,7 @@ use paperclip_db::{IssueCreator, NewIssue, Store};
 use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
 use paperclip_server::auth::hash_agent_key;
 use paperclip_server::config::Config;
+use paperclip_server::services::project_checkout::RunHost;
 use paperclip_server::{AppState, app};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -6279,13 +6280,14 @@ async fn a_run_works_in_the_folder_of_its_project() {
             .await
             .unwrap();
         let never = CancellationToken::new();
+        let host = RunHost::at(&home);
         let done = heartbeat::run_once_with_shutdown(
             &w.store,
             &registry,
             w.agent,
             None,
             None,
-            Some(&home),
+            Some(&host),
             &never,
         );
         let run = done.await.unwrap().unwrap().run;
@@ -6338,6 +6340,40 @@ async fn a_run_works_in_the_folder_of_its_project() {
     w.exec(named, &[&bare, &task.to_string()]).await;
     let why = work(Some(task)).await.unwrap_err();
     assert!(why.contains("has no folder"), "{why}");
+
+    // One with a repository of GitHub works in the checkout of that, as it is.
+    let address = "https://github.com/acme/site";
+    let change = WorkspaceChange {
+        repo_url: Some(Some("https://github.com/Acme/site.git".to_owned())),
+        ..WorkspaceChange::default()
+    };
+    let id = Uuid::parse_str(&bare).unwrap();
+    let changed = w.store.update_project_workspace(place, id, &change).await;
+    changed.unwrap();
+    let hash = paperclip_server::auth::sha256_hex(address);
+    let checkout = home.join("project-repositories").join(&bare);
+    let checkout = checkout.join(&hash[..16]).join("repository");
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    let expected = found(&checkout, "project_primary", &bare);
+    assert_eq!(work(Some(task)).await, expected);
+    // Also when no task names it, before others that have a folder.
+    std::fs::create_dir(&first).unwrap();
+    w.exec(
+        "UPDATE issues SET project_workspace_id = NULL WHERE id = ?",
+        &[&task.to_string()],
+    )
+    .await;
+    let main = "UPDATE project_workspaces SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END";
+    w.exec(main, &[&bare]).await;
+    assert_eq!(work(Some(task)).await, expected);
+    // One that cannot be fetched ends the run, and no other takes its place.
+    std::fs::remove_dir_all(home.join("project-repositories")).unwrap();
+    let odd = "UPDATE project_workspaces SET repo_ref = 'a b' WHERE id = ?";
+    w.exec(odd, &[&bare]).await;
+    let why = work(Some(task)).await.unwrap_err();
+    assert!(why.contains("is not a name for git"), "{why}");
+    w.exec(main, &[&primary]).await;
+    std::fs::remove_dir(&first).unwrap();
 
     let loose = w.task("No project", None).await;
     assign(loose).await;
@@ -6434,7 +6470,8 @@ async fn a_run_gets_the_worktree_of_its_task() {
         );
         woken.await.unwrap();
         let never = CancellationToken::new();
-        let home = Some(&*home);
+        let host = RunHost::at(&home);
+        let home = Some(&host);
         let done =
             heartbeat::run_once_with_shutdown(&w.store, &registry, agent, None, None, home, &never);
         let run = done.await.unwrap().unwrap().run;
@@ -6901,6 +6938,7 @@ async fn services_run_in_the_working_copy_of_a_task() {
     let plan = WorktreePlan {
         folder: repository.clone(),
         branch: "one".to_owned(),
+        login: None,
         ..WorktreePlan::default()
     };
     let made = make_worktree(&plan).await.unwrap();
@@ -7381,7 +7419,8 @@ async fn a_run_gets_the_services_of_its_project() {
         );
         woken.await.unwrap();
         let never = CancellationToken::new();
-        let home = Some(&*home);
+        let host = RunHost::at(&home);
+        let home = Some(&host);
         let done = heartbeat::run_once_with_shutdown(
             &w.store, &registry, w.agent, None, None, home, &never,
         );
@@ -7680,13 +7719,14 @@ async fn a_task_is_worked_on_where_somebody_chose() {
         );
         woken.await.unwrap();
         let never = CancellationToken::new();
+        let host = RunHost::at(&home);
         let done = heartbeat::run_once_with_shutdown(
             &w.store,
             &registry,
             w.agent,
             None,
             None,
-            Some(&*home),
+            Some(&host),
             &never,
         );
         let run = done.await.unwrap().unwrap().run;
@@ -8028,13 +8068,14 @@ async fn a_task_joins_the_working_copy_of_another() {
         );
         woken.await.unwrap();
         let never = CancellationToken::new();
+        let host = RunHost::at(&home);
         let done = heartbeat::run_once_with_shutdown(
             &w.store,
             &registry,
             w.agent,
             None,
             None,
-            Some(&*home),
+            Some(&host),
             &never,
         );
         let run = done.await.unwrap().unwrap().run;
@@ -8265,6 +8306,7 @@ async fn a_worktree_is_closed_without_losing_work() {
         let plan = WorktreePlan {
             folder: repository.clone(),
             branch: branch.to_owned(),
+            login: None,
             ..WorktreePlan::default()
         };
         let made = make_worktree(&plan).await.unwrap();
@@ -9171,13 +9213,14 @@ async fn a_task_gets_further_repositories() {
         );
         woken.await.unwrap();
         let never = CancellationToken::new();
+        let host = RunHost::at(&home);
         let done = heartbeat::run_once_with_shutdown(
             &w.store,
             &registry,
             w.agent,
             None,
             None,
-            Some(&*home),
+            Some(&host),
             &never,
         );
         let run = done.await.unwrap().unwrap().run;
@@ -9378,7 +9421,7 @@ async fn a_task_gets_further_repositories() {
     for (set, expected) in [(private, 0), (open, 1), (open, 0)] {
         w.run(set, task).await;
         let taken = w.store.inherit_repositories(w.company, part, first).await;
-        assert_eq!(taken.unwrap().len(), expected);
+        assert_eq!(taken.unwrap().taken.len(), expected);
     }
     let taken = w
         .store
@@ -9386,4 +9429,13 @@ async fn a_task_gets_further_repositories() {
         .await
         .unwrap();
     assert!(taken.iter().all(|one| one.pinned_commit.is_none()));
+    // What a person chose for the one above is for that alone.
+    let mark = "UPDATE execution_workspace_repositories SET chosen_by_user_id = 'x' \
+                WHERE task_id = ?";
+    w.exec(mark, &[&task.to_string()]).await;
+    let next = w.task("Next", None).await;
+    w.exec(above, &[&task.to_string(), &next.to_string()]).await;
+    let taken = w.store.inherit_repositories(w.company, next, first).await;
+    let taken = taken.unwrap();
+    assert_eq!((taken.taken.len(), taken.left.len()), (0, 1));
 }

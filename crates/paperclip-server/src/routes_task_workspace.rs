@@ -1,25 +1,31 @@
 //! Choosing where a task is worked on, and further repositories there (W2-41
 //! T1 and T3; TS `routes/task-workspaces.ts`).
 
+use std::collections::BTreeSet;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::routing::{delete, get, post};
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_workspace::TaskWorkspace;
 use paperclip_db::workspace_choice::{AnsweredSelection, AskedSelection, Selection};
-use paperclip_db::workspace_repositories::{AnsweredRepository, AskedRepository, RepositoryPlace};
+use paperclip_db::workspace_repositories::{
+    AnsweredRepository, AskedRepository, ChosenBy, LOCAL_BOARD, RepositoryPlace,
+};
 use paperclip_domain::Issue;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::Actor;
+use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_execution_workspaces::{require_trust, shown};
 use crate::routes_issues::{load_issue_by_ref, require_assignee_actor};
 use crate::routes_mcp5::readable_workspace;
 use crate::routes_privacy::note_change;
 use crate::services::authorization::require_read_scope;
+use crate::services::repository_catalog::load;
 use crate::services::run_folder::{configured, own_folder};
 use crate::services::workspace_choice::{check_choice, is_trusted_with};
 use crate::services::workspace_policy::check_place;
@@ -255,6 +261,58 @@ fn entity(place: RepositoryPlace) -> (&'static str, Uuid) {
     }
 }
 
+/// A repository from the list of whoever asks. It is fetched with a sign-in
+/// of theirs, which only they can lend.
+pub(crate) async fn chosen_from_list(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    id: &str,
+) -> Result<(String, ChosenBy), ApiError> {
+    let local = matches!(
+        actor,
+        Actor::Board {
+            source: BoardSource::LocalImplicit,
+            ..
+        }
+    );
+    let user_id = match actor.browser_user_id() {
+        _ if local => LOCAL_BOARD.to_owned(),
+        Some(user) => user.to_string(),
+        None => {
+            return Err(ApiError::forbidden(
+                "Only people who are signed in choose from the list of GitHub repositories. Give \
+                 the address of a public one.",
+            ));
+        }
+    };
+    // As the run looks at it, for which administrators are members like others.
+    let ids = BTreeSet::from([issue.id]);
+    let scope = ReadScope::User(user_id.clone());
+    let company_id = issue.company_id;
+    if !local
+        && state
+            .store
+            .readable_issue_ids(company_id, &scope, &ids)
+            .await?
+            .is_empty()
+    {
+        return Err(ApiError::forbidden(
+            "This task is not shared with you, so your sign-in is not used for it",
+        ));
+    }
+    let catalog = load(state, actor, company_id).await?;
+    let found = catalog.repositories.iter().find(|one| one.id == id);
+    let found = found.ok_or_else(|| {
+        ApiError::forbidden("You do not reach this repository any more. Refresh the list.")
+    })?;
+    let by = ChosenBy {
+        repository_id: found.id.clone(),
+        user_id,
+    };
+    Ok((checked_address(&found.url)?, by))
+}
+
 async fn ask_for_repository(
     State(state): State<AppState>,
     actor: Actor,
@@ -263,18 +321,16 @@ async fn ask_for_repository(
 ) -> Result<Json<Value>, ApiError> {
     let issue = load_issue_by_ref(&state, &actor, &reference).await?;
     let (place, folder) = place_for(&state, &actor, &issue).await?;
-    let url = match &body.repository {
-        RepositorySource::Url { url } => checked_address(url)?,
+    let (url, chosen) = match &body.repository {
+        RepositorySource::Url { url } => (checked_address(url)?, None),
         RepositorySource::Catalog { id } => {
-            let long = id.is_empty() || id.chars().count() > MAX_REPOSITORY_KEY;
-            return Err(if long {
-                ApiError::validation("repository.id is not one of a catalog")
-            } else {
-                ApiError::forbidden(
-                    "Repositories of connected accounts are not supported yet. Give the address \
-                     of a public one.",
-                )
-            });
+            if id.is_empty() || id.chars().count() > MAX_REPOSITORY_KEY {
+                return Err(ApiError::validation(
+                    "repository.id is not one of a catalog",
+                ));
+            }
+            let (url, by) = chosen_from_list(&state, &actor, &issue, id).await?;
+            (url, Some(by))
         }
     };
     let git_ref = checked_ref(body.r#ref.as_deref())?;
@@ -308,14 +364,19 @@ async fn ask_for_repository(
         url,
         reference: git_ref,
         key,
+        chosen,
     };
     let answer = store.ask_for_repository(&asked).await?;
     let repository = answer.repository();
     let mut details = json!({ "repositoryId": repository.id, "issueId": issue.id,
         "projectId": issue.project_id, "applies": NEXT_RUN });
+    if let Some(by) = &repository.chosen_by_user_id {
+        details["chosenByUserId"] = json!(by);
+    }
     let action = match &answer {
         AnsweredRepository::Known(_) => None,
         AnsweredRepository::New(_) => Some("workspace.repository.requested"),
+        AnsweredRepository::Chosen(_) => Some("workspace.repository.chosen"),
         AnsweredRepository::Corrected { repository, before } => {
             details["previousRef"] = json!(before);
             details["requestedRef"] = json!(repository.requested_ref);

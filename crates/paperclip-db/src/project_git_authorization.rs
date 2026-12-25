@@ -13,6 +13,7 @@ use super::{Store, StoreError, StoreResult, fmt_time, now, opt_text, text};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnSignIn {
     pub grant_id: String,
+    connection_id: Uuid,
     pub connection_name: String,
     pub login: String,
     account_id: String,
@@ -21,6 +22,7 @@ pub struct OwnSignIn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitAuthorization {
     pub grant_id: String,
+    pub connection_id: Uuid,
     pub user_id: String,
 }
 
@@ -46,7 +48,7 @@ async fn own_sign_ins_on(
     user_id: &str,
 ) -> StoreResult<Vec<OwnSignIn>> {
     let rows = sqlx::query(
-        "SELECT g.id, g.provider_tenant, c.name, c.config, c.transport_config \
+        "SELECT g.id, c.id AS connection_id, g.provider_tenant, c.name, c.config, c.transport_config \
          FROM connection_grants g \
          JOIN tool_connections c ON c.id = g.connection_id AND c.company_id = g.company_id \
          WHERE g.company_id = ? AND g.kind = 'user' AND g.subject_user_id = ? \
@@ -73,6 +75,7 @@ async fn own_sign_ins_on(
         {
             found.push(OwnSignIn {
                 grant_id: text(row, "id")?,
+                connection_id: super::parse_uuid("id", &text(row, "connection_id")?)?,
                 connection_name: text(row, "name")?,
                 login,
                 account_id,
@@ -112,7 +115,8 @@ impl Store {
     }
 
     /// What a project may use, as long as that person could still let it: not
-    /// after they left or signed out, nor for another account.
+    /// after they left or signed out, nor for another account. An archived one
+    /// uses none.
     pub async fn project_git_authorization(
         &self,
         company_id: Uuid,
@@ -121,7 +125,8 @@ impl Store {
         let mut conn = self.pool().acquire().await?;
         let row = sqlx::query(
             "SELECT git_authorization_grant_id, git_authorized_by_user_id, \
-             git_authorized_account_id FROM projects WHERE id = ? AND company_id = ?",
+             git_authorized_account_id FROM projects \
+             WHERE id = ? AND company_id = ? AND archived_at IS NULL",
         )
         .bind(project_id.to_string())
         .bind(company_id.to_string())
@@ -138,10 +143,12 @@ impl Store {
             return Ok(None);
         };
         let own = own_sign_ins_on(&mut conn, company_id, &user_id).await?;
-        let holds = own
-            .iter()
-            .any(|own| own.grant_id == grant_id && own.account_id == account_id);
-        Ok(holds.then_some(GitAuthorization { grant_id, user_id }))
+        let holds = |own: &OwnSignIn| own.grant_id == grant_id && own.account_id == account_id;
+        Ok(own.into_iter().find(holds).map(|own| GitAuthorization {
+            grant_id: own.grant_id,
+            connection_id: own.connection_id,
+            user_id,
+        }))
     }
 
     /// Let the project use one of this person's own sign-ins. An archived one

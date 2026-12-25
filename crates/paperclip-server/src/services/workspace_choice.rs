@@ -21,6 +21,7 @@ use crate::services::trust_preset::{
     resolve_actor_source_trust_state,
 };
 use crate::services::workspace_policy::{check_place, has_commands};
+use crate::services::workspace_repositories::checked_address;
 
 /// Not which of them it is, nor what it was.
 pub(super) const GONE: &str = "The workspace chosen for this task is not there any more, or this agent may \
@@ -89,9 +90,10 @@ pub async fn check_choice(
             if !store.project_readable(company_id, &scope, project).await? {
                 return Err(missing());
             }
-            if !source.has_folder {
+            let address = source.repo_url.as_deref();
+            if !source.has_folder && !address.is_some_and(|url| checked_address(url).is_ok()) {
                 return Err(ApiError::validation(
-                    "This workspace has no folder on this host",
+                    "This workspace has no folder on this host, and no repository of github.com",
                 ));
             }
             if *mode == SourceMode::ManagedIsolated {

@@ -55,11 +55,20 @@
 - A connected GitHub account stays connected: its sign-in is renewed before
   it ends, or when GitHub refuses it. When GitHub does not renew it, the
   connection says that somebody has to sign in again.
+- Somebody can add a private repository to a single task, chosen from the
+  list of those they reach at GitHub. It is fetched with their sign-in.
 - A project can be given repositories of GitHub from a list of those that
   somebody's own sign-ins reach. The same list is there for skills, where it
   never worked, and neither did the list of branches.
 - Somebody can let a project use their own GitHub sign-in, and take it back.
-  Fetching private repositories with it comes next.
+  A workspace that names a repository of GitHub and no folder is fetched by
+  the server for the first run that needs it, a private one with that
+  sign-in when it was chosen from the list.
+- To know before upgrading: such workspaces were passed over until now. Their
+  runs worked in the folder of another workspace of the project, or in the
+  one set for the agent. Now they work in the new checkout, and begin a new
+  session there; a private repository nobody lets the project use ends the
+  run with the reason. To keep a folder, set it for the workspace.
 
 ## 0.1.54 — 2026-12-17
 

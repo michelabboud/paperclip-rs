@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use paperclip_server::config::Config;
+use paperclip_server::services::project_checkout::{GitHubAccess, RunHost};
 use paperclip_server::{AppState, app};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -129,7 +130,9 @@ async fn main() -> Result<()> {
             None
         }
     };
-    let dispatch_home = config.paperclip_home.clone();
+    let mut state = AppState::new(store.clone(), config);
+    let dispatch_host =
+        RunHost::at(&state.config.paperclip_home).with_github(GitHubAccess::of(&state));
     let dispatcher = tokio::spawn(async move {
         let registry = std::sync::Arc::new(paperclip_adapters::Registry::new());
         let mut runs = tokio::task::JoinSet::new();
@@ -157,7 +160,7 @@ async fn main() -> Result<()> {
                         let task_registry = registry.clone();
                         let task_run_auth = run_auth_ctx.clone();
                         let task_provider = secret_provider.clone();
-                        let task_home = dispatch_home.clone();
+                        let task_host = dispatch_host.clone();
                         let task_shutdown = dispatch_shutdown.clone();
                         runs.spawn(async move {
                             if let Err(err) =
@@ -167,7 +170,7 @@ async fn main() -> Result<()> {
                                     agent_id,
                                     task_run_auth,
                                     task_provider,
-                                    Some(&task_home),
+                                    Some(&task_host),
                                     &task_shutdown,
                                 )
                                 .await
@@ -189,7 +192,6 @@ async fn main() -> Result<()> {
         std::time::Duration::from_secs(30),
     );
 
-    let mut state = AppState::new(store, config);
     state.decision_signing_secret = decision_signing_secret;
     state.shutdown = shutdown.clone();
     let workspace_jobs = state.workspace_jobs.clone();

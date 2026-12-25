@@ -4,12 +4,12 @@
 //! sign-in reaches, administrators included. Nothing of it is saved.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -20,7 +20,7 @@ use crate::error::ApiError;
 use crate::routes_skill_sources::skill_scan_resolved;
 use crate::services::secrets::global_provider;
 use crate::services::skill_github_auth::{
-    Person, SkillScanFallback, is_refreshable, reachable, scan_caller,
+    Person, SkillScanCaller, SkillScanFallback, is_refreshable, reachable, scan_caller,
 };
 use crate::services::skill_publish::scan_api_error;
 use crate::services::skill_scan::{AccountList, GitHubRead, ScanError};
@@ -29,6 +29,8 @@ use crate::services::skill_scan::{AccountList, GitHubRead, ScanError};
 const TIME: Duration = Duration::from_secs(60);
 /// Lists that are read at once.
 static READING: Semaphore = Semaphore::const_new(8);
+/// Who reads or waits. One after the other, so that nobody takes all places.
+static TURNS: Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>> = Mutex::new(BTreeMap::new());
 /// Of one hundred each. Whoever reaches more names the address instead.
 const MAX_PAGES: u32 = 100;
 
@@ -137,6 +139,18 @@ async fn pages_of(
     Err(odd("more repositories than can be listed"))
 }
 
+fn turn_of(caller: &SkillScanCaller) -> Arc<AsyncMutex<()>> {
+    let name = format!("{}:{}", caller.company_id, caller.caller_id);
+    let mut all = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|_, turn| turn.strong_count() > 0);
+    if let Some(turn) = all.get(&name).and_then(Weak::upgrade) {
+        return turn;
+    }
+    let turn = Arc::default();
+    all.insert(name, Arc::downgrade(&turn));
+    turn
+}
+
 async fn repositories_of(
     reader: &dyn GitHubRead,
     list: AccountList,
@@ -219,15 +233,19 @@ impl Loading<'_> {
         } else {
             None
         };
-        let until = Instant::now() + TIME;
-        let turn = tokio::time::timeout_at(until, READING.acquire()).await;
-        let Ok(Ok(_turn)) = turn else {
+        let caller = scan_caller(self.actor, self.company_id);
+        let own = turn_of(&caller);
+        let turn = async {
+            let own = own.lock().await;
+            (own, READING.acquire().await)
+        };
+        let Ok((_own, Ok(_place))) = tokio::time::timeout(TIME, turn).await else {
             return Err(ApiError::conflict(
                 "Many lists of repositories are being read. Try again shortly.",
             ));
         };
+        let until = Instant::now() + TIME;
         let shared = state.skill_scan_shared.apart();
-        let caller = scan_caller(self.actor, self.company_id);
         let resolver = provider.as_ref().map(|provider| SkillScanFallback {
             store: &state.store,
             provider,
@@ -333,6 +351,50 @@ pub async fn load(state: &AppState, actor: &Actor, company_id: Uuid) -> Result<C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::skill_scan::{GitSkillSnapshot, OpenSnapshotInput, SnapshotOptions};
+
+    /// A whole first page, one row of which is odd, and no second one.
+    struct Broken;
+
+    #[async_trait::async_trait]
+    impl GitHubRead for Broken {
+        async fn api_path(&self, path: &str, _: &CancellationToken) -> Result<Value, ScanError> {
+            if !path.ends_with("&page=1") {
+                return Err(odd("gone"));
+            }
+            let row = |id| serde_json::json!({ "id": id, "full_name": format!("acme/r{id}") });
+            Ok((0..100).map(row).collect())
+        }
+
+        async fn open_snapshot(
+            &self,
+            _: OpenSnapshotInput,
+            _: SnapshotOptions,
+        ) -> Result<Arc<dyn GitSkillSnapshot>, ScanError> {
+            Err(odd("none"))
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_read_stays_when_a_page_fails() {
+        let mut all = Vec::new();
+        assert!(reached(&Broken, false, &mut all).await.is_err());
+        // The id of the first one is none.
+        assert_eq!(all.len(), 99);
+        assert_eq!(all[0].full_name, "acme/r1");
+    }
+
+    #[tokio::test]
+    async fn one_caller_reads_one_list_at_a_time() {
+        let caller = |name: &str| SkillScanCaller {
+            company_id: Uuid::nil(),
+            caller_id: name.to_owned(),
+        };
+        let (first, again) = (turn_of(&caller("ann")), turn_of(&caller("ann")));
+        let _reading = first.lock().await;
+        assert!(again.try_lock().is_err());
+        assert!(turn_of(&caller("ben")).try_lock().is_ok());
+    }
 
     #[test]
     fn only_plain_names_and_ids_are_taken() {

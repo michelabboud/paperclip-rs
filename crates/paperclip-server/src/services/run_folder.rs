@@ -15,9 +15,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::routes_project_workspaces::shown_address;
+use crate::services::project_checkout::{Checkouts, RunHost};
 use crate::services::run_services::{ServicesOfRun, ready_comment, services_of_run};
 use crate::services::task_worktree::{
-    FolderKind, TaskTree, folder_kind, worktree_of, worktree_of_other,
+    FolderKind, ProjectCheckout, TaskTree, folder_kind, worktree_of, worktree_of_other,
 };
 use crate::services::workspace_choice::{GONE, NOT_APART, choice_for_run};
 use crate::services::workspace_repositories::Fetching;
@@ -123,8 +124,9 @@ pub enum RunFolderError {
     )]
     Missing,
     #[error(
-        "The workspace this task or its project names has no folder on this host. Set one, or \
-         choose another workspace for the task."
+        "The workspace this task or its project names has no folder on this host, and no \
+         repository of github.com to make one from. Set one, or choose another workspace for the \
+         task."
     )]
     NoFolder,
     /// In words for whoever reads of the run.
@@ -155,7 +157,7 @@ pub(crate) fn configured(config: &Value) -> Option<PathBuf> {
 }
 
 /// For the server's user alone.
-async fn make_private(all: &Path, folder: &Path) -> std::io::Result<()> {
+pub(super) async fn make_private(all: &Path, folder: &Path) -> std::io::Result<()> {
     let mut builder = tokio::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -176,6 +178,7 @@ async fn kind_for(
     agent: &Agent,
     issue: &Issue,
     folders: &[TaskFolder],
+    has_folder: bool,
 ) -> Result<FolderKind, RunFolderError> {
     let settings = store.get_instance_settings().await?;
     let task = store.task_workspace(issue.id).await?;
@@ -185,7 +188,6 @@ async fn kind_for(
         Some(id) => store.get_project_execution_policy(id).await?,
         None => None,
     };
-    let has_folder = folders.iter().any(|folder| folder.cwd.is_some());
     let config = &agent.adapter_config;
     let experimental = &settings["experimental"];
     folder_kind(experimental, policy.as_ref(), &task, config, has_folder)
@@ -293,17 +295,19 @@ impl InTree<'_> {
 }
 
 /// What somebody chose for the task, or else the folder of its project first,
-/// then the one of the agent, then one of its own below `home`.
+/// then the one of the agent, then one of its own on this host.
 pub async fn folder_of_run(
     store: &Store,
     agent: &Agent,
     run: &HeartbeatRun,
     issue: Option<&Issue>,
-    home: Option<&Path>,
+    host: Option<&RunHost>,
     cancelled: &CancellationToken,
 ) -> Result<RunFolder, RunFolderError> {
     let until = Instant::now() + READY_TIMEOUT;
-    let mut folder = find_folder(store, agent, run, issue, home, until, cancelled).await?;
+    let none = RunHost::default();
+    let host = host.unwrap_or(&none);
+    let mut folder = find_folder(store, agent, run, issue, host, until, cancelled).await?;
     // Others need not wait for one it does not work in.
     store.settle_in_worktree(run.id, folder.worktree_id).await?;
     if let Some(issue) = issue {
@@ -314,6 +318,7 @@ pub async fn folder_of_run(
             issue,
             until,
             cancelled,
+            host,
         };
         folder.warnings.extend(fetching.fetch_all(&folder).await?);
     }
@@ -325,10 +330,11 @@ async fn find_folder(
     agent: &Agent,
     run: &HeartbeatRun,
     issue: Option<&Issue>,
-    home: Option<&Path>,
+    host: &RunHost,
     until: Instant,
     cancelled: &CancellationToken,
 ) -> Result<RunFolder, RunFolderError> {
+    let home = host.home();
     let set = configured(&agent.adapter_config).map(std::path::absolute);
     let set = set.transpose()?;
     let choice = match issue {
@@ -370,7 +376,10 @@ async fn find_folder(
     let own = matches!(choice, Some(Selection::TaskDirectory {}));
     if let Some(issue) = issue.filter(|_| !own) {
         let mut folders = store.folders_of_task(run.company_id, issue.id).await?;
-        let kind = kind_for(store, agent, issue, &folders).await?;
+        let usable = |of: &TaskFolder| of.cwd.is_some() || host.address_of(of).is_some();
+        folders.retain(|of| of.named || usable(of));
+        let has_folder = folders.iter().any(usable);
+        let kind = kind_for(store, agent, issue, &folders, has_folder).await?;
         if let Some(Selection::ConfiguredSource {
             project_workspace_id: chosen,
             mode,
@@ -388,15 +397,28 @@ async fn find_folder(
         } else if kind == FolderKind::OfAgent {
             folders.clear();
         }
+        let checkouts = Checkouts {
+            store,
+            host,
+            agent,
+            run,
+            issue,
+            until,
+            cancelled,
+        };
         for of_project in &folders {
-            let TaskFolder {
-                workspace_id, cwd, ..
-            } = of_project;
-            // The others are left out by the store.
-            let Some(cwd) = cwd else {
-                return Err(RunFolderError::NoFolder);
+            let workspace_id = &of_project.workspace_id;
+            let (cwd, login, warning) = match (&of_project.cwd, host.address_of(of_project)) {
+                (Some(cwd), _) => (PathBuf::from(cwd), None, None),
+                (None, Some(address)) => {
+                    let apart = matches!(kind, FolderKind::Worktree(_));
+                    let made = checkouts.have(of_project, &address, apart).await?;
+                    (made.folder, made.login, made.warning)
+                }
+                // The others are left out above.
+                (None, None) => return Err(RunFolderError::NoFolder),
             };
-            let found = tokio::fs::metadata(cwd).await;
+            let found = tokio::fs::metadata(&cwd).await;
             if found.is_ok_and(|found| found.is_dir()) {
                 let cwd = std::path::absolute(cwd)?;
                 let mut folder = RunFolder {
@@ -405,12 +427,17 @@ async fn find_folder(
                     source: "project_primary",
                     repo_url: of_project.repo_url.clone(),
                     repo_ref: of_project.repo_ref.clone(),
+                    warnings: warning.into_iter().collect(),
                     ..RunFolder::default()
                 };
                 if let FolderKind::Worktree(wanted) = &kind {
                     let cwd = folder.cwd.clone();
+                    let from = ProjectCheckout {
+                        folder: &cwd,
+                        login: login.as_ref(),
+                    };
                     let tree = loop {
-                        let made = worktree_of(store, agent, issue, of_project, &cwd, wanted);
+                        let made = worktree_of(store, agent, issue, of_project, from, wanted);
                         // What is left half made is known, and made again later.
                         let made = tokio::select! {
                             made = tokio::time::timeout_at(limit(until), made) => made,
