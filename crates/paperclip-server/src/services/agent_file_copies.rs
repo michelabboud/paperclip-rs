@@ -6,9 +6,9 @@
 //! Different from TS: instructions that somebody changed while the run
 //! worked are not overwritten. The run's text is kept for a person to settle.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use paperclip_db::Store;
@@ -58,25 +58,17 @@ pub(crate) async fn may_save_own(
     Ok(person_can && agent_has_standard_trust(store, company_id, agent_id, run_id).await?)
 }
 
-/// Runs that work in their copies now, though some may be said to have
-/// ended, as one that is stopped takes its time.
-fn working() -> &'static Mutex<HashSet<Uuid>> {
-    static WORKING: OnceLock<Mutex<HashSet<Uuid>>> = OnceLock::new();
-    WORKING.get_or_init(Default::default)
-}
-
-fn set_working(run_id: Uuid, works: bool) {
-    let mut all = working().lock().unwrap_or_else(|held| held.into_inner());
-    if works {
-        all.insert(run_id);
-    } else {
-        all.remove(&run_id);
-    }
+/// The copies this server knows of, and whether their runs still work in
+/// them, though some may be said to have ended, as one that is stopped takes
+/// its time.
+fn known() -> MutexGuard<'static, HashMap<Uuid, bool>> {
+    static KNOWN: OnceLock<Mutex<HashMap<Uuid, bool>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    known.lock().unwrap_or_else(|held| held.into_inner())
 }
 
 fn is_working(run_id: Uuid) -> bool {
-    let all = working().lock().unwrap_or_else(|held| held.into_inner());
-    all.contains(&run_id)
+    known().get(&run_id) == Some(&true)
 }
 
 /// Copy the files of an agent for a run. Whoever calls holds the turn.
@@ -88,7 +80,7 @@ pub(super) async fn prepare(
 ) -> Result<PathBuf, ApiError> {
     let (company, agent) = (owner.company_id, owner.agent_id);
     store.begin_file_copy(run_id, company, agent, entry).await?;
-    set_working(run_id, true);
+    known().insert(run_id, true);
     let to = owner.copy_of(run_id).join("live");
     let (of, root) = (owner.clone(), to.clone());
     let made = blocking(move || {
@@ -125,7 +117,7 @@ pub(super) async fn prepare(
                 tracing::warn!(%run_id, %err, "a copy of an agent's files that failed is left");
             }
         }
-        set_working(run_id, false);
+        known().remove(&run_id);
         return Err(err);
     }
     Ok(to)
@@ -178,9 +170,13 @@ pub(super) async fn collect(
 ) -> Option<Collected> {
     let host = host?;
     // The run may have written until the machine stopped.
-    let was_left = !is_working(run_id);
+    let was_left = !known().contains_key(&run_id);
     let ended = try_collect(store, host, run_id, was_left).await;
-    set_working(run_id, false);
+    if ended.is_ok() || was_left {
+        known().remove(&run_id);
+    } else {
+        known().insert(run_id, false);
+    }
     ended.unwrap_or_else(|err| {
         // Its row is still there, so that it is tried again.
         tracing::error!(%run_id, %err, "the files of a run could not be collected");
@@ -298,6 +294,8 @@ struct Left {
     /// New and changed files, with their hashes and sizes.
     written: BTreeMap<String, (String, u64)>,
     removed: Vec<String>,
+    /// Removed as well, with something else in their place.
+    replaced: Vec<String>,
 }
 
 /// The folders that a file is in.
@@ -330,11 +328,9 @@ fn look(owner: &Owner, copy: &FileCopy) -> Result<Left, FileError> {
         // removed, unless a file has the place of its folder, or a folder
         // with files its own.
         let mut above = above(path);
-        let is_folder = folders.contains(path.as_str());
-        if is_folder
-            || above.any(|above| found.contains(above))
-            || matches!(folder.open_file(path), Ok(None))
-        {
+        if folders.contains(path.as_str()) || above.any(|above| found.contains(above)) {
+            left.replaced.push(path.clone());
+        } else if matches!(folder.open_file(path), Ok(None)) {
             left.removed.push(path.clone());
         }
     }
@@ -381,6 +377,7 @@ async fn save(
         Ok(left) => left,
         Err(why) => return Ok(Saved::too_much(&why, text)),
     };
+    let replaced = std::mem::take(&mut left.replaced);
     if was_left {
         // What a machine that stopped had not written yet is empty or gone.
         left.removed.clear();
@@ -398,6 +395,7 @@ async fn save(
             leaves_copy: false,
         });
     }
+    left.removed.extend(replaced);
     let works_for = store.responsible_user_of_run(copy.run_id).await?;
     let works_for = works_for.unwrap_or_default();
     let ids = (copy.company_id, copy.agent_id);
@@ -551,7 +549,11 @@ fn apply(
     let mut removed = Vec::new();
     for path in &left.removed {
         // One that somebody else changed meanwhile stays.
-        let now = to.inspect(path, 0)?;
+        let now = match to.inspect(path, 0) {
+            // Something else has its place, maybe from the try before.
+            Err(FileError::Link) => None,
+            now => now?,
+        };
         if now.is_some_and(|now| copy.base.get(path) == Some(&now.hash)) {
             sizes.remove(path);
             removed.push(path);
@@ -955,7 +957,7 @@ mod tests {
             .await
             .unwrap();
         let (run, _) = w.run().await;
-        set_working(run, false);
+        known().remove(&run);
         let other = w.owner.copy_of(Uuid::new_v4());
         std::fs::create_dir(&other).unwrap();
         tidy(&w.store, &w.host).await.unwrap();
@@ -989,7 +991,7 @@ mod tests {
         std::fs::write(copy.join("AGENTS.md"), "").unwrap();
         std::fs::remove_file(copy.join("notes/a.md")).unwrap();
         std::fs::write(copy.join("notes/b.md"), "more").unwrap();
-        set_working(run, false);
+        known().remove(&run);
         assert_eq!(w.end(run).await.0, CopyState::Saved);
         let has = ["AGENTS.md", "notes/a.md", "notes/b.md"].map(|one| w.has(one));
         assert_eq!(has, ["One", "a", "more"]);
@@ -1003,6 +1005,8 @@ mod tests {
         std::fs::remove_file(copy.join("life")).unwrap();
         std::fs::create_dir(copy.join("life")).unwrap();
         std::fs::write(copy.join("life/a.md"), "a").unwrap();
+        // Also when the server stopped before it saw to it.
+        known().remove(&run);
         assert_eq!(w.end(run).await.0, CopyState::Saved);
         assert_eq!(w.has("life/a.md"), "a");
     }
@@ -1014,7 +1018,7 @@ mod tests {
         std::fs::write(copy.join("notes/a.md"), "late").unwrap();
         let state = || async { w.store.file_copy(run).await.unwrap().unwrap().state };
         // It still runs.
-        set_working(run, false);
+        known().remove(&run);
         collect_left(&w.store, &w.host, None).await;
         assert_eq!(state().await, CopyState::Prepared);
         sqlx::query("UPDATE heartbeat_runs SET status = 'cancelled'")
@@ -1022,10 +1026,10 @@ mod tests {
             .await
             .unwrap();
         // It is said to be over, and still stops.
-        set_working(run, true);
+        known().insert(run, true);
         collect_left(&w.store, &w.host, None).await;
         assert_eq!(state().await, CopyState::Prepared);
-        set_working(run, false);
+        known().remove(&run);
         collect_left(&w.store, &w.host, Some(w.owner.agent_id)).await;
         assert_eq!(state().await, CopyState::Saved);
         assert_eq!(w.has("notes/a.md"), "late");
