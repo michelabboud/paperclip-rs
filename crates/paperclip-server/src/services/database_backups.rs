@@ -586,7 +586,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_copy_has_all_and_is_only_for_this_user() {
-        let w = World::on_disk().await;
+        let w = World::with_a_file().await;
         let dir = w.state.config.backups.dir.clone();
         w.task("Remember me", "todo", &w.ann, false).await;
         let before = health(&w.state).await.unwrap();
@@ -623,7 +623,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_who_runs_the_server_has_it_copied_and_one_at_a_time() {
-        let w = World::on_disk().await;
+        let w = World::with_a_file().await;
         let ann = w.limited_key(None, None).await;
         let at = "/api/instance/database-backups";
         let told = asks(&w, Some(&ann), ("POST", at), json!({})).await;
@@ -684,7 +684,7 @@ mod tests {
 
     #[tokio::test]
     async fn old_copies_go_and_others_stay() {
-        let w = World::on_disk().await;
+        let w = World::with_a_file().await;
         let dir = w.state.config.backups.dir.clone();
         let old = now() - time::Duration::days(400);
         let mut ours = Vec::new();
@@ -722,7 +722,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_clock_that_was_wrong_does_not_have_it_copied_again_and_again() {
-        let w = World::on_disk().await;
+        let w = World::with_a_file().await;
         let ahead = put(&w, now() + time::Duration::days(2)).await;
         let told = health(&w.state).await.unwrap();
         assert_eq!(told["warnings"][0]["code"], "database_backup_missing");
@@ -735,7 +735,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_database_has_its_own_copies_in_one_folder() {
-        let (one, other) = (World::on_disk().await, World::on_disk().await);
+        let (one, other) = (World::with_a_file().await, World::with_a_file().await);
         let mut other = other.state.clone();
         other.config.backups.dir = one.state.config.backups.dir.clone();
         assert!(copy_if_due(&one.state).await.unwrap());
@@ -755,7 +755,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_copy_goes_where_all_can_write() {
-        let w = World::on_disk().await;
+        let w = World::with_a_file().await;
         let old = put(&w, now() - time::Duration::days(400)).await;
         let dir = &w.state.config.backups.dir;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
