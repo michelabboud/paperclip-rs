@@ -624,6 +624,14 @@ mod tests {
         let duty = w.duty(&local, "Mail", "active").await;
         let _ = w.asks(&local, duty).await.unwrap();
         let task = w.requests().await[0].to_string();
+        // The inbox has what somebody took part in.
+        w.run(
+            "INSERT INTO issue_comments (id, company_id, issue_id, author_user_id, body, \
+             created_at, updated_at) VALUES (?, ?, ?, 'local-board', 'Please', \
+             '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            &[&Uuid::now_v7().to_string(), &w.company.to_string(), &task],
+        )
+        .await;
         for place in [
             "search?q=Status".to_owned(),
             "inbox/mine".to_owned(),
