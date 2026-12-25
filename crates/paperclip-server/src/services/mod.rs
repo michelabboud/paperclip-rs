@@ -24,6 +24,8 @@ pub mod cron;
 pub(crate) mod dashboard_changes;
 pub(crate) mod dashboard_guidance;
 pub(crate) mod decision_history;
+pub mod decision_model;
+pub mod decision_provider;
 pub mod decision_signing;
 pub mod external_object_refresh;
 pub mod github_renewal;

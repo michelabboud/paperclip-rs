@@ -112,17 +112,19 @@ pub enum Spent {
     },
 }
 
-/// The limit that an agent has reached: one of its company, else its own.
-async fn spent_on(
+/// The limit that an agent has reached: one of its company, else its own. Only
+/// those of the company count for what no agent does.
+pub(super) async fn spent_on(
     conn: &mut AnyConnection,
     company: Uuid,
-    agent: Uuid,
+    agent: Option<Uuid>,
     at: OffsetDateTime,
 ) -> StoreResult<Option<Spent>> {
     let day = at
         .to_offset(UtcOffset::UTC)
         .replace_time(time::Time::MIDNIGHT);
     let month = fmt_time(day - Duration::days(i64::from(day.day()) - 1));
+    let agent = agent.map(|id| id.to_string());
     let policies = sqlx::query(
         "SELECT scope_type, window_kind, amount_cents, \
            CAST(CASE WHEN is_active = 1 AND hard_stop_enabled = 1 THEN 1 ELSE 0 END AS BIGINT) \
@@ -133,7 +135,7 @@ async fn spent_on(
          ORDER BY updated_at DESC, id DESC",
     )
     .bind(company.to_string())
-    .bind(agent.to_string())
+    .bind(agent.clone().unwrap_or_default())
     .fetch_all(&mut *conn)
     .await?;
     // Two kinds of limit are for a month, and the one set last counts.
@@ -153,16 +155,22 @@ async fn spent_on(
             limits.push((is_own, is_monthly, int(policy, "amount_cents")?));
         }
     }
-    // An agent has a limit of its own without a policy only from before those.
-    let (own, whole): (i64, i64) = sqlx::query_as(
-        "SELECT CAST(a.budget_monthly_cents AS BIGINT), CAST(c.budget_monthly_cents AS BIGINT) \
-         FROM agents a JOIN companies c ON c.id = a.company_id WHERE a.id = ? AND c.id = ?",
+    let whole: i64 = sqlx::query_scalar(
+        "SELECT CAST(budget_monthly_cents AS BIGINT) FROM companies WHERE id = ?",
     )
-    .bind(agent.to_string())
     .bind(company.to_string())
     .fetch_one(&mut *conn)
     .await?;
-    if !seen.contains(&(true, true)) {
+    // An agent has a limit of its own without a policy only from before those.
+    if let Some(agent) = agent.clone().filter(|_| !seen.contains(&(true, true))) {
+        let own: i64 = sqlx::query_scalar(
+            "SELECT CAST(budget_monthly_cents AS BIGINT) FROM agents \
+             WHERE id = ? AND company_id = ?",
+        )
+        .bind(agent)
+        .bind(company.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
         limits.push((true, true, own));
     }
     limits.push((false, true, whole));
@@ -181,7 +189,7 @@ async fn spent_on(
                 String::new()
             });
         if is_own {
-            query = query.bind(agent.to_string());
+            query = query.bind(agent.clone().unwrap_or_default());
         }
         let spent: i64 = query.fetch_one(&mut *conn).await?;
         if budget_exceeded(cents, spent) {
@@ -207,7 +215,7 @@ async fn is_allowed_on(
 ) -> StoreResult<bool> {
     // At the limit of the company a run is still queued. When it starts, its
     // agent is paused and somebody is asked.
-    if spent_on(conn, timer.company, timer.agent, at).await? == Some(Spent::Agent) {
+    if spent_on(conn, timer.company, Some(timer.agent), at).await? == Some(Spent::Agent) {
         return Ok(false);
     }
     let (company, agent) = (timer.company.to_string(), timer.agent.to_string());
@@ -267,7 +275,7 @@ impl Store {
     /// The limit that an agent has reached, if any.
     pub async fn agent_spent(&self, company: Uuid, agent: Uuid) -> StoreResult<Option<Spent>> {
         let mut conn = self.pool().acquire().await?;
-        spent_on(&mut conn, company, agent, now()).await
+        spent_on(&mut conn, company, Some(agent), now()).await
     }
 
     /// The agents that wake up by themselves and take work, whether or not it

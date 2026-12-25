@@ -8,6 +8,7 @@
 | [docs/plans/parity/p16-agent-instructions.md](docs/plans/parity/p16-agent-instructions.md) | Part of the parity program: the instruction files of agents, and runs that use them | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-19-built-in-agents.md](docs/plans/parity/w4-19-built-in-agents.md) | Part of the parity program: the agents that Paperclip brings along, with their instructions, skills and routines | done 2026-12-25 |
 | [docs/plans/parity/w4-14-decision-queues.md](docs/plans/parity/w4-14-decision-queues.md) | Part of the parity program: queues, urgency and a shelf for what waits for a person | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/w4-25-decision-model.md](docs/plans/parity/w4-25-decision-model.md) | Part of the parity program: a shared connection whose model answers small questions of the server | running (written 2026-12-25) |
 | [docs/plans/parity/w4-20-decision-training.md](docs/plans/parity/w4-20-decision-training.md) | Part of the parity program: decisions kept as examples to learn from | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-17-attention.md](docs/plans/parity/w4-17-attention.md) | Part of the parity program: one list of what waits for a person, and what can be done with it | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-36-templates-inbox-profiles.md](docs/plans/parity/w4-36-templates-inbox-profiles.md) | Part of the parity program: templates for work on cases, inbox rules for agents, managed agent profiles | landed 2026-12-25 (written 2026-12-25) |
