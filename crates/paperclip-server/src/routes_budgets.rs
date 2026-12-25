@@ -527,6 +527,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nobody_is_asked_about_an_agent_that_is_gone() {
+        let w = World::new().await;
+        w.budget(("agent", w.writer), 10, json!({})).await;
+        w.run("UPDATE agents SET status = 'terminated'", &[]).await;
+        w.spends(10, false).await;
+        w.judged().await;
+        let all = w.all_budgets().await;
+        assert_eq!(all["activeIncidents"], json!([]));
+        assert_eq!(all["pendingApprovalCount"], 0);
+    }
+
+    #[tokio::test]
     async fn who_keeps_it_paused_is_not_asked_again() {
         let w = World::new().await;
         w.budget(("agent", w.writer), 10, json!({})).await;

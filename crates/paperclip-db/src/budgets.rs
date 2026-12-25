@@ -739,8 +739,16 @@ impl Store {
     ) -> StoreResult<Vec<Uuid>> {
         let id = company.to_string();
         let (mut over, mut ends) = (Vec::new(), Vec::new());
+        // Nobody has to say what one that is gone may spend.
+        let ended: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM agents WHERE company_id = ? AND status = 'terminated'",
+        )
+        .bind(id.clone())
+        .fetch_all(&mut *conn)
+        .await?;
         for budget in all_on(conn, &id).await? {
-            if !budget.counts() {
+            let is_ended = budget.scope == Scope::Agent && ended.contains(&budget.scope_id);
+            if is_ended || !budget.counts() {
                 close_on(conn, &budget, "hard", by).await?;
                 close_on(conn, &budget, "soft", by).await?;
                 continue;
@@ -1532,6 +1540,80 @@ mod tests {
                     (MONTHLY, 8, 1),
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn a_company_keeps_the_limit_that_stopped_it() {
+        // The limit at the company, a budget of it with its window and whether it
+        // is on and stops, and what holds after that.
+        let cases = [
+            (
+                50_i64,
+                Some((MONTHLY, 0_i64, 1_i64, 1_i64)),
+                (50, 1, "allow"),
+            ),
+            (50, Some((MONTHLY, 30, 0, 1)), (50, 1, "allow")),
+            (50, Some((MONTHLY, 30, 1, 0)), (50, 1, "allow")),
+            (100, Some((MONTHLY, 30, 1, 1)), (30, 1, "allow")),
+            (100, Some(("month", 50, 1, 1)), (100, 1, "allow")),
+            (60, None, (60, 1, "allow")),
+            // Somebody took it away. The next one is a new one.
+            (0, Some(("month", 50, 1, 1)), (0, 0, "block")),
+        ];
+        sqlx::test_block_on(async {
+            let store = Store::connect_memory().await.unwrap();
+            let before = "DROP INDEX budget_reservations_held_run_idx; \
+                ALTER TABLE budget_policies DROP COLUMN reservation_sub_cents;";
+            sqlx::raw_sql(before).execute(store.pool()).await.unwrap();
+            let mut companies = Vec::new();
+            for (at, (limit, budget, _)) in cases.iter().enumerate() {
+                let company = store.create_company("Company", &format!("BU{at}"));
+                let id = company.await.unwrap().id.to_string();
+                sqlx::query("UPDATE companies SET budget_monthly_cents = ? WHERE id = ?")
+                    .bind(*limit)
+                    .bind(id.clone())
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
+                if let Some((window, cents, is_active, stops)) = budget {
+                    sqlx::query(
+                        "INSERT INTO budget_policies (id, company_id, scope_type, scope_id, \
+                           window_kind, amount_cents, is_active, hard_stop_enabled, created_at, \
+                           updated_at) VALUES (?, ?, 'company', ?, ?, ?, ?, ?, '2026', '2026')",
+                    )
+                    .bind(format!("budget-{at}"))
+                    .bind(id.clone())
+                    .bind(id.clone())
+                    .bind(*window)
+                    .bind(*cents)
+                    .bind(*is_active)
+                    .bind(*stops)
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
+                }
+                companies.push(id);
+            }
+            let change = include_str!("../migrations/0179_budgets_that_hold.sql");
+            sqlx::raw_sql(change).execute(store.pool()).await.unwrap();
+            for (id, (limit, budget, holds)) in companies.iter().zip(cases) {
+                let (cents, is_active, stops, unpriced, at_company): (i64, i64, i64, String, i64) =
+                    sqlx::query_as(
+                        "SELECT p.amount_cents, CAST(p.is_active AS BIGINT), \
+                           CAST(p.hard_stop_enabled AS BIGINT), p.unpriced_usage_policy, \
+                           c.budget_monthly_cents \
+                         FROM budget_policies p JOIN companies c ON c.id = p.scope_id \
+                         WHERE p.company_id = ?",
+                    )
+                    .bind(id.clone())
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+                let of = format!("{limit} {budget:?}");
+                assert_eq!((cents, is_active, unpriced.as_str()), holds, "{of}");
+                assert_eq!((stops, at_company), (1, cents), "{of}");
+            }
         });
     }
 }
