@@ -2065,6 +2065,8 @@ pub(crate) async fn agent_wakeup(
         // the store strips it for agent actors.
         if matches!(&actor, Actor::Board { .. }) {
             payload["manualUserWake"] = json!(true);
+            // To see whether an account that was used up works again.
+            payload[paperclip_db::run_retries::BY_HAND] = json!(true);
         }
         payload
     };
