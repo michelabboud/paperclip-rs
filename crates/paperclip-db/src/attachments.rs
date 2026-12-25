@@ -17,10 +17,11 @@ const OPERATOR: &str = "local-board";
 /// The address of a file, as people paste it into a text.
 const ASSET_PATH: &str = "/api/assets/";
 const ID_LENGTH: usize = 36;
+const BOUND: &str = "Comment attachments are already bound to another comment";
 
 const SELECT: &str = "SELECT a.*, t.id AS attachment_id, t.issue_id, t.issue_comment_id, \
                       t.originating_run_id, t.created_at AS attached_at, \
-                      t.updated_at AS changed_at \
+                      t.updated_at AS changed_at, t.source_trust AS file_trust \
                       FROM issue_attachments t JOIN assets a \
                       ON a.id = t.asset_id AND a.company_id = t.company_id";
 
@@ -33,6 +34,8 @@ pub struct Attachment {
     pub run: Option<String>,
     pub attached_at: String,
     pub changed_at: String,
+    /// How far to trust it, if a run without trust brought it.
+    pub source_trust: Option<Value>,
     pub file: Asset,
 }
 
@@ -60,6 +63,10 @@ fn attachment_from(row: &AnyRow) -> StoreResult<Attachment> {
         run: opt_text(row, "originating_run_id")?,
         attached_at: text(row, "attached_at")?,
         changed_at: text(row, "changed_at")?,
+        source_trust: opt_text(row, "file_trust")?
+            .map(|trust| serde_json::from_str(&trust))
+            .transpose()
+            .map_err(|err| wrong(&format!("source_trust: {err}")))?,
         file: asset_from(row)?,
     })
 }
@@ -149,9 +156,7 @@ pub(super) async fn give_to_comment_on(
         let found = found
             .ok_or_else(|| wrong("Comment attachments must belong to the same task and company"))?;
         if found.comment.is_some() {
-            return Err(StoreError::Conflict(
-                "Comment attachments are already bound to another comment".to_owned(),
-            ));
+            return Err(StoreError::Conflict(BOUND.to_owned()));
         }
         if let Some(agent) = by.agent {
             let is_own = found.file.created_by_agent_id == Some(agent.to_string())
@@ -162,7 +167,7 @@ pub(super) async fn give_to_comment_on(
                 ));
             }
         }
-        sqlx::query(
+        let given = sqlx::query(
             "UPDATE issue_attachments SET issue_comment_id = ?, issue_level = 0, updated_at = ? \
              WHERE id = ? AND issue_comment_id IS NULL",
         )
@@ -171,6 +176,10 @@ pub(super) async fn give_to_comment_on(
         .bind(file.to_string())
         .execute(&mut *conn)
         .await?;
+        // Another comment was faster.
+        if given.rows_affected() != 1 {
+            return Err(StoreError::Conflict(BOUND.to_owned()));
+        }
     }
     Ok(())
 }
@@ -187,14 +196,18 @@ fn pasted(text: &str) -> BTreeSet<Uuid> {
 }
 
 /// Pictures that the author pasted while writing become files of the task, so
-/// that all who read it see them.
+/// that all who read it see them. Whose words they save may be another's:
+/// only what they wrote themselves counts, and not what was there `before`.
 pub(super) async fn take_drafts_on(
     conn: &mut AnyConnection,
     company: Uuid,
     issue: Uuid,
-    words: Option<&str>,
+    (before, words): (Option<&str>, Option<&str>),
     by: &IssueCreator,
 ) -> StoreResult<()> {
+    if !by.wrote {
+        return Ok(());
+    }
     let user = match &by.user_id {
         Some(user) => Some(user.clone()),
         None if by.is_operator => Some(OPERATOR.to_owned()),
@@ -206,7 +219,11 @@ pub(super) async fn take_drafts_on(
         (Some(user), None) => ("created_by_user_id", user),
         (None, None) => return Ok(()),
     };
-    for file in pasted(words.unwrap_or_default()) {
+    let known = pasted(before.unwrap_or_default());
+    let files = pasted(words.unwrap_or_default());
+    // What an agent uploads belongs to whom it works for, too.
+    let person = by.responsible_user_id.clone();
+    for file in files.difference(&known) {
         let stamp = fmt_time(now());
         // A file belongs to one task, so nobody can take it from there.
         let sql = format!(
@@ -214,6 +231,8 @@ pub(super) async fn take_drafts_on(
                created_at, updated_at) \
              SELECT ?, a.company_id, ?, a.id, 1, ?, ? FROM assets a \
              WHERE a.id = ? AND a.company_id = ? AND a.{column} = ? AND a.object_key LIKE ? \
+               AND (a.created_by_agent_id IS NULL OR a.created_by_user_id IS NULL \
+                 OR a.created_by_user_id = ?) \
              ON CONFLICT (asset_id) DO NOTHING"
         );
         sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -225,6 +244,7 @@ pub(super) async fn take_drafts_on(
             .bind(company.to_string())
             .bind(author.clone())
             .bind(format!("{company}/assets/issues/drafts/%"))
+            .bind(person.clone())
             .execute(&mut *conn)
             .await?;
     }
@@ -232,7 +252,16 @@ pub(super) async fn take_drafts_on(
 }
 
 /// The files of a task that is deleted go with it.
-pub(super) async fn drop_files_on(conn: &mut AnyConnection, issue: Uuid) -> StoreResult<()> {
+pub(super) async fn drop_files_on(
+    conn: &mut AnyConnection,
+    issue: Uuid,
+) -> StoreResult<Vec<Attachment>> {
+    let sql = format!("{SELECT} WHERE t.issue_id = ?");
+    let gone = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(issue.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+    let gone = gone.iter().map(attachment_from).collect::<Result<_, _>>()?;
     sqlx::query(
         "DELETE FROM assets WHERE id IN \
          (SELECT asset_id FROM issue_attachments WHERE issue_id = ?)",
@@ -240,10 +269,21 @@ pub(super) async fn drop_files_on(conn: &mut AnyConnection, issue: Uuid) -> Stor
     .bind(issue.to_string())
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(gone)
 }
 
 impl Store {
+    /// The tasks a file is attached to, as their file.
+    pub async fn attachments_with_asset(&self, asset: &Asset) -> StoreResult<Vec<Attachment>> {
+        let sql = format!("{SELECT} WHERE t.asset_id = ? AND t.company_id = ?");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(asset.id.to_string())
+            .bind(asset.company_id.to_string())
+            .fetch_all(self.pool())
+            .await?;
+        rows.iter().map(attachment_from).collect()
+    }
+
     /// The files of a task, the last one first.
     pub async fn task_files(&self, issue: Uuid) -> StoreResult<Vec<Attachment>> {
         let sql = format!("{SELECT} WHERE t.issue_id = ? ORDER BY t.created_at DESC, t.id DESC");
@@ -269,15 +309,24 @@ impl Store {
         let file = new.file;
         let company = file.company_id.to_string();
         let stamp = file.created_at.clone();
+        let trust = new.source_trust.map(Value::to_string);
         let mut tx = self.begin_write().await?;
+        let task = sqlx::query("SELECT id FROM issues WHERE id = ? AND company_id = ?")
+            .bind(new.issue.to_string())
+            .bind(company.clone())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if task.is_none() {
+            return Err(StoreError::Conflict("The task was deleted".to_owned()));
+        }
         if let Some(comment) = new.comment {
             require_comment_on(&mut tx, comment, new, by).await?;
         }
         insert_asset_on(&mut tx, file).await?;
         sqlx::query(
             "INSERT INTO issue_attachments (id, company_id, issue_id, asset_id, \
-               issue_comment_id, originating_run_id, issue_level, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               issue_comment_id, originating_run_id, issue_level, source_trust, created_at, \
+               updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company.clone())
@@ -286,6 +335,7 @@ impl Store {
         .bind(new.comment.map(|comment| comment.to_string()))
         .bind(by.run.map(|run| run.to_string()))
         .bind(i64::from(new.is_of_issue && new.comment.is_none()))
+        .bind(trust.clone())
         .bind(stamp.clone())
         .bind(stamp.clone())
         .execute(&mut *tx)
@@ -331,7 +381,7 @@ impl Store {
             .bind(id.to_string())
             .bind(title.to_owned())
             .bind(about.to_string())
-            .bind(new.source_trust.map(Value::to_string))
+            .bind(trust)
             .bind(run.to_string())
             .bind(stamp.clone())
             .bind(stamp)

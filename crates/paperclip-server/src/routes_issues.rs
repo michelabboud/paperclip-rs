@@ -28,6 +28,7 @@ use crate::error::ApiError;
 use crate::routes_attachments::{files_in, forget_files};
 use crate::routes_inbox_agent_policy::inbox_target;
 use crate::routes_privacy::note_change;
+use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{
     blank_hidden_references, blank_hidden_runs, issue_readable, read_scope,
     redact_issue_references, require_read_scope, require_readable_issue, require_readable_run,
@@ -700,6 +701,7 @@ async fn create_issue_inner(
             &IssueCreator {
                 private,
                 workspace,
+                wrote: true,
                 ..crate::services::authorization::issue_creator(actor)
             },
         )
@@ -932,7 +934,10 @@ async fn patch_issue(
                     assignee_user_id,
                     private,
                     assign_only_open: by_person && private.is_none() && issue.visibility == "open",
-                    by: crate::services::authorization::issue_creator(&actor),
+                    by: IssueCreator {
+                        wrote: true,
+                        ..crate::services::authorization::issue_creator(&actor)
+                    },
                 },
             )
             .await
@@ -1133,13 +1138,13 @@ async fn delete_issue(
     // its company — never an existence oracle across tenants.
     let issue = load_issue(&state, &actor, id).await?;
     actor.require_board()?;
-    let files = state.store.task_files(issue.id).await?;
-    state
-        .store
-        .delete_issue(issue.id)
-        .await
-        .map_err(ApiError::from)?;
-    forget_files(&state, &files).await;
+    let at = state.clone();
+    to_the_end(async move {
+        let files = at.store.delete_issue(id).await?;
+        forget_files(&at, &files).await;
+        Ok(())
+    })
+    .await?;
     let details = json!({ "parentId": issue.parent_id, "projectId": issue.project_id });
     let entity = ("issue", issue.id);
     let company_id = issue.company_id;

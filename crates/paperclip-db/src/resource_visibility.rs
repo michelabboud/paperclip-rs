@@ -587,6 +587,19 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
         ),
         ("case", "cases c", "c", case_read_condition("c", scope)),
         (
+            // The id of a file leads to it, and that of a draft or of a file
+            // for a task or case is not for all.
+            "asset",
+            "assets a",
+            "a",
+            ReadCondition {
+                sql: "a.object_key NOT LIKE '%/assets/issues/%' \
+                      AND a.object_key NOT LIKE '%/assets/cases/%'"
+                    .to_owned(),
+                binds: Vec::new(),
+            },
+        ),
+        (
             "decision",
             "decisions d",
             "d",

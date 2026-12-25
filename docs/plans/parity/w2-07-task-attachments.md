@@ -14,7 +14,9 @@ a run becomes a document to review (the second half of W2-05).
 - An uploaded page runs a script. As in W2-06 it is only downloaded, with a sandbox policy.
 - An agent adds files to what others said, or takes files of another run for its own comment. Both are refused.
 - Somebody makes a draft of another person public by pasting its address into a task. Only the author's own drafts become
-  files of the task.
+  files of the task, and only those whose address they add themselves: not those in words of others that they save.
+- A file of a run without trust tells other agents what to do. Agents with trust do not see it, as what such a run says
+  or writes; a result that names it carries the same mark.
 - Who may change the task may attach and delete; recovery runs that may only set a status may not.
 
 ## Steps
@@ -28,8 +30,10 @@ a run becomes a document to review (the second half of W2-05).
 
 - **T-a** With a task its files leave the disk too, and with the row of a file. TS deletes the file first, so a failure
   there leaves a row without a file.
-- **T-b** What an agent without trust attaches carries that mark on its work product.
+- **T-b** What an agent without trust attaches carries that mark (`0153_attachment_trust.sql`), also on its work product.
+  TS shows such files to every agent.
 - **T-c** A comment that comes with a change of the task (`PATCH /issues/:id`) takes no files yet; see `BACKLOG.md`.
-- **T-d** Pages are downloaded with a sandbox policy, not only SVGs.
+- **T-d** The activity log shows no uploads for tasks, cases and drafts, as their ids lead to the files.
+- **T-e** Pages are downloaded with a sandbox policy, not only SVGs.
 
 Tests: `routes_attachments.rs`, `attachments.rs` in the database crate, `services/file_types.rs`.
