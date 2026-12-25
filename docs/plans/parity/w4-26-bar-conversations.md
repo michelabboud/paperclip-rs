@@ -22,6 +22,9 @@ person accepts it, without the metrics they do not want, or says it is not right
   server from the same values that are applied, never sent by the agent. The card is settled in the transaction that
   changes the responsibility.
 
+The deep review of 98775c0 accepted it. Its two findings to fix, the missing entries in the API catalog and a usual agent
+that could not hold the conversation, are fixed.
+
 ## Decisions
 
 - **B-a** The parts of a card that the conversation about a dashboard has too (put it there in place of the one that
@@ -31,7 +34,9 @@ person accepts it, without the metrics they do not want, or says it is not right
 - **B-d** As in TS, a proposal is applied as the card shows it, also when somebody changed the bar since. A
   responsibility that was let go or dismissed takes none.
 - **B-e** Unlike TS, an agent without standard trust cannot hold the conversation, as it may not see responsibilities.
+  Nor is it the usual agent; the next one with standard trust is.
 - **B-f** Unlike TS, how the reading was counted is kept with it as its note.
+- **B-h** As in TS, an accepted reading has the time of the acceptance, also when a newer one was recorded since.
 - **B-g** What a person answered on question cards is added to what the agent is told, as for a dashboard.
 
 Tests: `routes_bar_talks.rs`, `responsibility_bars.rs`.

@@ -95,15 +95,21 @@ fn refused(refusal: Refusal) -> ApiError {
     }
 }
 
-/// The agent that a new conversation is with, when nobody names one.
+/// The agent that a new conversation is with, when nobody names one. It has
+/// standard trust, as no other may hold the conversation.
 async fn usual_agent(
     state: &AppState,
     loaded: &LoadedResponsibility,
 ) -> Result<Option<Uuid>, ApiError> {
     let runs_it = loaded.row["runByAgentId"].as_str();
     let runs_it = runs_it.and_then(|id| Uuid::parse_str(id).ok());
-    let agent = state.store.bar_talk_agent(loaded.company_id, runs_it);
-    Ok(agent.await?)
+    let (store, company) = (&state.store, loaded.company_id);
+    for agent in store.bar_talk_agents(company, runs_it).await? {
+        if agent_has_standard_trust(store, company, agent, None).await? {
+            return Ok(Some(agent));
+        }
+    }
+    Ok(None)
 }
 
 async fn read_state(State(state): State<AppState>, actor: Actor, Path(id): Path<String>) -> Answer {
@@ -633,10 +639,12 @@ async fn settled(
 
 #[cfg(test)]
 mod tests {
+    use paperclip_domain::AgentRole;
+
     use super::*;
     use crate::auth::BoardSource;
     use crate::routes_issues::board_user_id;
-    use crate::routes_mcp4::read_issue_interactions;
+    use crate::routes_mcp4::{self, read_issue_interactions};
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
     use crate::services::bar_guidance;
 
@@ -813,6 +821,18 @@ mod tests {
             assert_eq!(metric.by_agent, Some(w.writer.to_string()));
             assert_eq!(readings[0]["recordedByAgentId"], json!(w.writer));
         }
+        let notes = metrics.iter().map(|(_, readings)| &readings[0]["note"]);
+        assert_eq!(
+            notes.collect::<Vec<_>>(),
+            [&json!("Counted 50 mails"), &json!("Counted")]
+        );
+        let entries = w.entries("responsibility.bar_updated").await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["interactionId"], json!(second));
+        let entries = w.entries("responsibility.metric_updated").await;
+        assert_eq!(entries[0]["to"], json!(72.0));
+        let entries = w.entries("responsibility.metrics_set").await;
+        assert_eq!(entries[0]["droppedMetrics"], json!(["Mails waiting"]));
         let shown = w.weighed(&w.ann, duty).await.unwrap();
         assert_eq!(
             (&shown["state"], &shown["proposal"]),
@@ -949,6 +969,67 @@ mod tests {
             status_of(w.weighs(&w.ann, duty, body).await),
             403 | 404
         ));
+    }
+
+    #[tokio::test]
+    async fn a_bar_is_accepted_nowhere_else() {
+        let w = World::new().await;
+        let (duty, talk, agent) = w.weighing().await;
+        let store = &w.state.store;
+        let before = store.get_responsibility(duty).await.unwrap();
+        let (_, card) = w.offers(&agent, talk, answered()).await.unwrap();
+        let card = (talk, id_in(&card["id"]));
+        let path = || Path((talk.to_string(), card.1.to_string()));
+        let state = || State(w.state.clone());
+        let nothing = || Json(json!({}));
+        let done = routes_mcp4::accept_interaction(state(), w.ann.clone(), path(), nothing());
+        assert_ne!(status_of(done.await), 200);
+        let shown = w.weighed(&w.ann, duty).await.unwrap();
+        assert_eq!(shown["state"], "proposal_waiting");
+        // It can be taken back there, and then not accepted any more.
+        let done = routes_mcp4::withdraw_interaction(state(), w.ann.clone(), path(), nothing());
+        assert_eq!(status_of(done.await), 200);
+        assert_eq!(status_of(w.takes_bar(&w.ann, card, json!({})).await), 409);
+        let after = store.get_responsibility(duty).await.unwrap();
+        assert_eq!(after["standard"], before["standard"]);
+        assert_eq!(after["metricName"], before["metricName"]);
+        assert!(w.gauges(duty).await.is_empty());
+        assert!(w.entries("responsibility.bar_updated").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_usual_agent_can_hold_the_conversation() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let duty = w.duty(&w.ann, "Mail", "active").await;
+        let kind = "claude_local".parse().unwrap();
+        let (role, config) = (AgentRole::General, json!({}));
+        let store = &w.state.store;
+        let other = store
+            .create_agent(w.company, "Other", role, &kind, &config, None, false)
+            .await
+            .unwrap()
+            .id;
+        let usual = async || w.weighed(&w.ann, duty).await.unwrap()["defaultAgentId"].clone();
+        assert_eq!(usual().await, json!(w.writer));
+        w.run(
+            "UPDATE responsibilities SET run_by_agent_id = ?",
+            &[&other.to_string()],
+        )
+        .await;
+        assert_eq!(usual().await, json!(other));
+        // One without standard trust could not propose anything.
+        w.distrust().await;
+        assert_eq!(usual().await, Value::Null);
+        assert_eq!(status_of(w.weighs(&w.ann, duty, json!({})).await), 422);
+        w.run(
+            "UPDATE agents SET permissions = '{}' WHERE id = ?",
+            &[&w.writer.to_string()],
+        )
+        .await;
+        assert_eq!(usual().await, json!(w.writer));
+        let (status, _) = w.weighs(&w.ann, duty, json!({})).await.unwrap();
+        assert_eq!(status, StatusCode::CREATED);
     }
 
     #[test]
