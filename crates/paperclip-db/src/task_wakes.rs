@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use super::{Store, StoreResult, fmt_time, now, parse_uuid, text};
 use paperclip_domain::IssueStatus;
+use time::OffsetDateTime;
 
 /// A task of an agent that nothing blocks any more.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,48 +205,84 @@ impl Store {
         run.map(|run| parse_uuid("id", &run)).transpose()
     }
 
-    /// What others said on a task since this agent last began to work on it, the
-    /// oldest first: at most so many of the newest, and how many there are.
+    /// What others said on a task that no run of this agent was told, the oldest
+    /// first with when: at most so many of the newest, and how many there are.
     /// What still waits for a run of its own is not among them, as who said it
     /// can still change it or take it back.
-    pub async fn comments_since_last_run(
+    pub async fn comments_not_told(
         &self,
         (company, task): (Uuid, Uuid),
         agent: Uuid,
         run: Uuid,
         most: i64,
-    ) -> StoreResult<(Vec<Uuid>, i64)> {
+    ) -> StoreResult<(Vec<(String, Uuid)>, i64)> {
+        // Also what waited while others were told, for a run that then never
+        // got to it.
         const NEW: &str = "FROM issue_comments c WHERE c.company_id = ? AND c.issue_id = ? \
              AND c.deleted_at IS NULL AND COALESCE(c.author_agent_id, '') <> ? \
-             AND c.created_at > COALESCE((SELECT MAX(r.started_at) FROM heartbeat_runs r \
-               WHERE r.company_id = c.company_id AND r.issue_id = c.issue_id \
-                 AND r.agent_id = ? AND r.id <> ? AND r.started_at IS NOT NULL), '') \
+             AND (c.created_at >= ? OR EXISTS (SELECT 1 FROM queued_comments q \
+               JOIN agent_wakeup_requests w ON w.id = q.queue_id \
+               JOIN heartbeat_runs r ON r.id = w.run_id \
+               WHERE q.comment_id = c.id AND r.agent_id = ? AND r.id <> ? \
+                 AND r.told_at IS NULL AND r.finished_at > ?)) \
              AND NOT EXISTS (SELECT 1 FROM queued_comments q \
                JOIN agent_wakeup_requests w ON w.id = q.queue_id \
                WHERE q.comment_id = c.id AND w.status IN ('queued', 'deferred_issue_execution'))";
         let (agent, run) = (agent.to_string(), run.to_string());
         let (company, task) = (company.to_string(), task.to_string());
+        let told: Option<String> = sqlx::query_scalar(
+            "SELECT MAX(told_at) FROM heartbeat_runs \
+             WHERE company_id = ? AND issue_id = ? AND agent_id = ? AND id <> ?",
+        )
+        .bind(&company)
+        .bind(&task)
+        .bind(&agent)
+        .bind(&run)
+        .fetch_one(self.pool())
+        .await?;
+        let told = told.unwrap_or_default();
         let all: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {NEW}")))
             .bind(&company)
             .bind(&task)
             .bind(&agent)
+            .bind(&told)
             .bind(&agent)
             .bind(&run)
+            .bind(&told)
             .fetch_one(self.pool())
             .await?;
-        let sql = format!("SELECT c.id {NEW} ORDER BY c.created_at DESC, c.id DESC LIMIT ?");
-        let mut found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        let sql = format!(
+            "SELECT c.id, c.created_at {NEW} ORDER BY c.created_at DESC, c.id DESC LIMIT ?"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&company)
             .bind(&task)
             .bind(&agent)
+            .bind(&told)
             .bind(&agent)
             .bind(&run)
+            .bind(&told)
             .bind(most)
             .fetch_all(self.pool())
             .await?;
-        found.reverse();
-        let found = found.iter().map(|id| parse_uuid("id", id));
-        Ok((found.collect::<StoreResult<_>>()?, all))
+        let mut found = Vec::with_capacity(rows.len());
+        for row in rows.iter().rev() {
+            found.push((
+                text(row, "created_at")?,
+                parse_uuid("id", &text(row, "id")?)?,
+            ));
+        }
+        Ok((found, all))
+    }
+
+    /// The program of a run got the whole prompt, with what was said up to then.
+    pub async fn note_told(&self, run: Uuid, at: OffsetDateTime) -> StoreResult<()> {
+        sqlx::query("UPDATE heartbeat_runs SET told_at = ? WHERE id = ?")
+            .bind(fmt_time(at))
+            .bind(run.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(())
     }
 
     /// Put a task that was closed or blocked back to work, unless somebody

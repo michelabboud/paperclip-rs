@@ -757,6 +757,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0157_announcements",
         include_str!("../migrations/0157_announcements.sql"),
     ),
+    (
+        "0158_run_told_at",
+        include_str!("../migrations/0158_run_told_at.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

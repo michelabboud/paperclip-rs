@@ -4,6 +4,8 @@
 
 - A run is told in words why it runs, with the new comments, their files, the
   answer it waited for and the state of related tasks. Before, it got ids.
+  Agents of the types `process` and `http` get the same text and no longer the
+  JSON of the wake-up.
 - What happens to a task starts its agent: being given the task, a comment, its
   leaving the backlog or being reopened, the last task it waited for being done
   and the last of its parts being closed. Before, somebody had to wake it.

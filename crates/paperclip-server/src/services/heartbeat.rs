@@ -1360,6 +1360,8 @@ struct PreparedHeartbeatExecution {
     session: Option<SessionPlan>,
     /// What the prompt begins with.
     instructions: String,
+    /// Up to when `wake` says what was said, if it does.
+    told_at: Option<time::OffsetDateTime>,
     /// Why it runs, and for what.
     wake: String,
     admitted_at: Instant,
@@ -1838,6 +1840,7 @@ async fn prepare_heartbeat_execution(
             budget_blocked: false,
         }));
     }
+    let told_at = interaction_comment.is_none().then(now);
     let wake = match &interaction_comment {
         None => run_wake::told(store, &agent, run, issue.as_ref(), snapshot.as_ref()).await,
         // It hears only that comment.
@@ -1851,6 +1854,7 @@ async fn prepare_heartbeat_execution(
         interaction_comment,
         session,
         instructions: told.text + &skills.text,
+        told_at,
         wake,
         admitted_at,
     }))
@@ -2035,6 +2039,7 @@ async fn execute_heartbeat_run(
         interaction_comment,
         mut session,
         instructions,
+        told_at,
         wake,
         admitted_at,
     } = prepared;
@@ -2114,7 +2119,7 @@ async fn execute_heartbeat_run(
         ctx.prompt.push_str("\n\n");
         ctx.prompt.push_str(handoff);
     }
-    ctx.prompt.insert_str(0, &instructions);
+    ctx.prompt = run_wake::fitted(&instructions, &ctx.prompt);
     let launched = Arc::new(Notify::new());
     let (panic_children, mut abandoned_children) = mpsc::unbounded_channel();
     ctx.local_spawn_guard = Some(Arc::new(HeartbeatSpawnGuard {
@@ -2193,6 +2198,13 @@ async fn execute_heartbeat_run(
         session: own_session,
     } = done_with;
     Box::pin(run_skills::clear(host, run)).await;
+    // Not when the program did not start or was stopped: the next run is told
+    // the same again, rather than nobody.
+    if let (Some(at), Ok(_)) = (told_at, &executed)
+        && let Err(err) = store.note_told(run_id, at).await
+    {
+        tracing::error!(%run_id, %err, "the next run is told again what this one was");
+    }
     // Before the run is over, as the next one of the agent begins with it.
     if let Some(files) = Box::pin(agent_file_copies::collect(store, host, run_id)).await {
         let level = if files.is_fine { "info" } else { "warn" };
@@ -3237,6 +3249,11 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
             instructions.contains("Be kind.") && task.contains("Say hello"),
             "{told}"
         );
+        let told_at: Option<String> = sqlx::query_scalar("SELECT told_at FROM heartbeat_runs")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(told_at.is_some());
         // What it wrote down is there for the next one, and its copy is gone.
         assert_eq!(std::fs::read(root.join("life/a.md")).unwrap(), b"learned");
         let copies = root.parent().unwrap().join("file-sync/runs");

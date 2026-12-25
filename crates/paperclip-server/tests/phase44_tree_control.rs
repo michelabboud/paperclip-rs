@@ -2105,6 +2105,14 @@ async fn paused_adapter_receives_verified_comment_without_task_description() {
         "{prompt}"
     );
     assert!(prompt.contains("Issue tree route fixture"), "{prompt}");
+    // It heard only that, so that the next one is told the rest.
+    let told_at: Option<String> =
+        sqlx::query_scalar("SELECT told_at FROM heartbeat_runs WHERE id = ?")
+            .bind(outcome.run.id.to_string())
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(told_at, None);
 }
 
 #[tokio::test]
