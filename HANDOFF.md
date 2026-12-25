@@ -94,10 +94,13 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   PAPERCLIP_DB_BACKUP_ENABLED=false.
 - P74 agents work with the AI accounts of the company: landed 2026-12-25
   (75c387d).
-- Waiting, each on top of the one before: lane/p75-sign-in-to-plans (0177),
-  accepted in review; p76-accounts-that-stop-working, in review;
-  p77-used-up-accounts, its tests are written.
-- The latest migration here is 0176.
+- P75 people sign in to plans of Claude, ChatGPT and Grok, and P76 accounts
+  that do not work any more are marked and asked for: landed 2026-12-25
+  (eee758e). Migration 0177.
+- Waiting, each on top of the one before: lane/p77-used-up-accounts,
+  p78-accounts-of-new-agents and p79-company-packages, accepted in review, their
+  tests run; p80-new-companies-from-packages, in review.
+- The latest migration here is 0177.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 

@@ -792,3 +792,7 @@
   old ledger pins.
 - 2026-12-25 — P74 landed (75c387d): agents work with the AI accounts of the
   company, each run with the one of whoever it works for or a shared one.
+- 2026-12-25 — P75 and P76 landed (eee758e; migration 0177): people sign in to a
+  plan of Claude, ChatGPT or Grok in the browser and agents work with it, and an
+  account that the provider does not take any more is marked until somebody signs
+  in again. Accepted in review. All tests pass but the 7 old ledger pins.

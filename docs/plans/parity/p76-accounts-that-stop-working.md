@@ -1,6 +1,6 @@
 # P76 · AI accounts that stop working
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p76-accounts-that-stop-working`, from P75 · **Next** P77 (accounts that are used up)
+Status: landed 2026-12-25 (eee758e). Written 2026-12-25. Mode: production. **Lane** `lane/p76-accounts-that-stop-working`, from P75 · **Next** P77 (accounts that are used up)
 
 **What it is.** A run whose program is told by its provider that the sign-in does not work ends with a code for that. The account is marked, so that no other run
 is started with it. Whoever the run worked for gets a request in the task. When they sign in again and say so there, the agent goes on. TS:
