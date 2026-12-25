@@ -41,6 +41,9 @@ const MOST_PASSED: usize = 100;
 /// depend on can have.
 const FORGET: Duration = Duration::from_secs(600);
 
+/// To save a change takes less than this.
+const SAVING: time::Duration = time::Duration::seconds(30);
+
 /// What is known of a channel from one look to the next.
 #[derive(Default)]
 struct Seen {
@@ -207,7 +210,8 @@ async fn hand_out_from(
         seen.passed.clear();
         seen.settings = settings;
     }
-    let at = fmt_time(now());
+    // What was being saved during the last look counts too.
+    let at = fmt_time(now() - SAVING);
     if !seen.passed.is_empty() {
         for task in store.tasks_changed_in(pool, &seen.at).await? {
             seen.passed.remove(&task);
@@ -247,8 +251,13 @@ async fn hand_out_from(
             }
             Ok(HandedOut::Enough) => break,
             Ok(HandedOut::Not) => {}
-            // It does not hold up those behind it.
-            Err(err) => tracing::warn!(%err, %task, "a task could not be handed out"),
+            // It does not hold up those behind it, and is looked at again soon.
+            Err(err) => {
+                tracing::warn!(%err, %task, "a task could not be handed out");
+                passed += 1;
+                ready.skip.insert(task);
+                continue;
+            }
         }
         passed += 1;
         ready.skip.insert(task);
@@ -639,7 +648,14 @@ mod tests {
             assert_eq!(json!(ann.assignee_agent_id), to, "{path}");
         }
         // Without trust, it hands out nothing any more, and sets nothing up.
-        s.w.distrust().await;
+        let limits = "UPDATE agents SET permissions = '{\"trustPreset\":\"low_trust_review\"}' \
+             WHERE id = ?";
+        s.w.run(limits, &[told["agentId"].as_str().unwrap()]).await;
+        let sql = "UPDATE issues SET channel_id = (SELECT id FROM channels WHERE path = 'others') \
+             WHERE id = ?";
+        let late = s.w.task("Late", "todo", &s.w.ann, false).await;
+        s.w.run(sql, &[&late.to_string()]).await;
+        assert_eq!(s.hands_out().await, 0);
         let new = json!({ "path": "more", "queueConfig": { "managedPool": {
             "agentId": s.w.writer, "maxConcurrency": 1,
         } } });
@@ -660,6 +676,9 @@ mod tests {
             .await;
         }
         let last = s.files("This", &s.w.ann).await;
+        // They did not change just now.
+        let long_ago = "UPDATE issues SET updated_at = '2026-01-01T00:00:00.000Z'";
+        s.w.run(long_ago, &[]).await;
         let mut seen = AllSeen::new();
         let (state, company) = (&s.w.state, Some(s.w.company));
         assert_eq!(hand_out(state, company, &mut seen).await.unwrap(), 0);

@@ -249,6 +249,12 @@ impl Store {
         if !Self::agent_may_work_for_on(&mut tx, pool.company, pool.agent, person, task).await? {
             return Ok(HandedOut::Not);
         }
+        // Who left the company is not spoken for, also by an agent that takes
+        // the task up by itself.
+        let is_here = Self::identity_valid_candidate(&mut tx, pool.company, person).await?;
+        if is_here.as_deref() != person {
+            return Ok(HandedOut::Not);
+        }
         sqlx::query("UPDATE issues SET assignee_agent_id = ?, updated_at = ? WHERE id = ?")
             .bind(pool.agent.to_string())
             .bind(fmt_time(now()))
@@ -296,8 +302,7 @@ impl Store {
             .enqueue_wakeup_inner(&mut tx, &wake, WakeAdmission::Normal)
             .await;
         match started {
-            // Who left the company is not spoken for. The run would speak for
-            // somebody else then, who did not ask for this.
+            // It would speak for somebody else, who did not ask for this.
             Ok(run) if run.responsible_user_id.as_deref() != person => {
                 return Ok(HandedOut::Not);
             }
