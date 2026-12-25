@@ -2,10 +2,12 @@
 //! whether it was the last part of the task above it.
 
 use sha2::{Digest, Sha256};
+use sqlx::AnyConnection;
 use uuid::Uuid;
 
+use super::tree_control::TaskNews;
 use super::{Store, StoreResult, fmt_time, now, parse_uuid, text};
-use paperclip_domain::IssueStatus;
+use paperclip_domain::{Issue, IssueStatus};
 use time::OffsetDateTime;
 
 /// A task of an agent that nothing blocks any more.
@@ -75,20 +77,56 @@ const FREED: &str = "SELECT i.id AS id, i.assignee_agent_id AS agent FROM issues
          WHERE r.company_id = i.company_id AND r.type = 'blocks' \
            AND r.related_issue_id = i.id AND b.status <> 'done')";
 
+async fn waits_on(conn: &mut AnyConnection, company: Uuid, task: Uuid) -> StoreResult<bool> {
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM issue_relations r \
+         JOIN issues b ON b.id = r.issue_id AND b.company_id = r.company_id \
+         WHERE r.company_id = ? AND r.type = 'blocks' AND r.related_issue_id = ? \
+           AND b.status <> 'done'",
+    )
+    .bind(company.to_string())
+    .bind(task.to_string())
+    .fetch_one(conn)
+    .await?;
+    Ok(open > 0)
+}
+
+/// Show that a run has begun on a task, which was `before` until it was
+/// checked out. An answer takes a task out of review. It does not take up one
+/// that somebody has set aside, and what is said there leaves it in review.
+pub(super) async fn begin_on(
+    conn: &mut AnyConnection,
+    before: &Issue,
+    news: TaskNews,
+    stamp: &str,
+) -> StoreResult<()> {
+    let begins = match before.status {
+        IssueStatus::Todo => true,
+        IssueStatus::Backlog | IssueStatus::Blocked => news != TaskNews::Answer,
+        IssueStatus::InReview => news == TaskNews::Answer,
+        _ => false,
+    };
+    // A talk goes on for as long as somebody talks.
+    let is_talk = before.conversation_agent_id.is_some();
+    if !begins || is_talk || waits_on(conn, before.company_id, before.id).await? {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE issues SET status = 'in_progress', updated_at = ? WHERE id = ? AND status = ?",
+    )
+    .bind(stamp)
+    .bind(before.id.to_string())
+    .bind(before.status.as_str())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 impl Store {
     /// Whether a task waits for another that is not done.
     pub async fn waits_for_tasks(&self, company: Uuid, task: Uuid) -> StoreResult<bool> {
-        let open: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM issue_relations r \
-             JOIN issues b ON b.id = r.issue_id AND b.company_id = r.company_id \
-             WHERE r.company_id = ? AND r.type = 'blocks' AND r.related_issue_id = ? \
-               AND b.status <> 'done'",
-        )
-        .bind(company.to_string())
-        .bind(task.to_string())
-        .fetch_one(self.pool())
-        .await?;
-        Ok(open > 0)
+        let mut conn = self.pool().acquire().await?;
+        waits_on(&mut conn, company, task).await
     }
 
     /// The tasks that waited for this one and now for no other.

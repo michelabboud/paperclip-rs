@@ -636,7 +636,8 @@ async fn recover(
         let id = store.recovery_task(task, &wanted, what.set_by_run).await?;
         new = Some(store.get_issue(id).await?);
     }
-    // Once, also when two look at it.
+    // One goes on when two look at it. The board can be told twice then, which
+    // is better than not at all.
     if !clear(state, task, monitor, limit).await? {
         return Ok(Look::Ended);
     }
@@ -664,15 +665,17 @@ async fn begin_recovery(state: &AppState, new: &Issue, next: &str) {
         "issueId": new.id,
     });
     let key = format!("issue-monitor-recovery-issue:{}:{next}", new.id);
-    let woken = wake(state, new, agent, &why, &key, BY_SERVER).await;
-    let woken = match woken {
-        // It is made up for when the work goes on.
-        Err(StoreError::IssuePaused(gate)) => {
-            let owed = state.store.owe_run(new.company_id, agent, new.id, &gate);
-            owed.await.map(|_| ())
-        }
-        woken => woken,
-    };
+    let wake = || wake(state, new, agent, &why, &key, BY_SERVER);
+    let mut woken = wake().await;
+    if let Err(StoreError::IssuePaused(gate)) = &woken {
+        let owed = state.store.owe_run(new.company_id, agent, new.id, gate);
+        woken = match owed.await {
+            // It is made up for when the work goes on.
+            Ok(true) => Ok(()),
+            Ok(false) => wake().await,
+            Err(err) => Err(err),
+        };
+    }
     if let Err(err) = woken {
         tracing::warn!(%err, issue = %new.id, "nobody was woken for a task made for a monitor");
     }

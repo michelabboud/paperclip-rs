@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A task is in progress as soon as an agent works on it, and to do again when
+  the agent releases it.
 - A person can answer a confirmation in a comment, and the agent at work on the
   task records it (`resolve-from-comment`).
 - A question with `supersedeOnUserComment` ends once a person comments. Before,

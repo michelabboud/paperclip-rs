@@ -5123,12 +5123,13 @@ impl Store {
         {
             return Ok(issue);
         }
+        let news = tree_control::news_of_task(conn, run).await?;
         let review_continuation = issue.status == IssueStatus::InReview
             && issue.assignee_agent_id == Some(agent_id)
             && issue.assignee_user_id.is_none()
             && !issue.is_locked()
-            && (tree_control::is_tree_continuation(conn, run).await?
-                || tree_control::is_told_of_task(conn, run).await?);
+            && (news != tree_control::TaskNews::Nothing
+                || tree_control::is_tree_continuation(conn, run).await?);
         if !review_continuation && !issue.may_checkout_by(agent_id) {
             return Err(StoreError::Conflict(format!(
                 "issue {issue_id} cannot be checked out by agent {agent_id} now"
@@ -5181,9 +5182,12 @@ impl Store {
                 "issue {issue_id} was claimed concurrently"
             )));
         }
+        task_wakes::begin_on(conn, &issue, news, &stamp).await?;
         Self::get_issue_on(conn, issue_id).await
     }
 
+    /// Have a run let go of its task, which is to be done again then. The task
+    /// stays with its agent, as nobody else could check it out.
     pub async fn release_issue(&self, issue_id: Uuid, run_id: Uuid) -> StoreResult<()> {
         let not_owner = || {
             StoreError::Conflict(format!(
@@ -5219,7 +5223,8 @@ impl Store {
         // Release the checkout while keeping the live executor's dispatch fence.
         let result = sqlx::query(
             "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, \
-             tree_released_execution_run_id = ?, execution_locked_at = NULL, updated_at = ? \
+             tree_released_execution_run_id = ?, execution_locked_at = NULL, updated_at = ?, \
+             status = CASE WHEN status = 'in_progress' THEN 'todo' ELSE status END \
              WHERE company_id = ? AND id = ? AND (checkout_run_id = ? OR execution_run_id = ?)",
         )
         .bind(leased_status.map(|_| run_id.to_string()))

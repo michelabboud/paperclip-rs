@@ -21,8 +21,8 @@ everybody, nothing else can be imported under their keys, and what is found ther
 - **BS-c** They cannot be deleted. In TS they come back when the library is read next.
 - **BS-d** The older releases of the `paperclip` skill (V0, V7), which TS offers to choose, are left out: they tell of an older server.
 
-**Not yet.** The texts name some addresses that are not here: handing over cases, `schemas`, `kv-labels` of a task, resolving a card from a
-comment, checking a monitor now. An agent gets 404 there (BACKLOG).
+**Not yet.** The texts name some addresses that are not here: handing over cases, `schemas`, and `kv-labels` of a task. An agent gets
+404 there (BACKLOG).
 
 **Found by the review.** Forking a skill took the version of the skill that was forked, any skill and not only these. Migration 0161 gives such
 skills their last version back. The description of a built-in skill can no longer be changed, and what differs from the server's is replaced.

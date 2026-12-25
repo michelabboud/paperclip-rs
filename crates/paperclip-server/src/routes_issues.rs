@@ -5701,6 +5701,58 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_task_shows_that_somebody_works_on_it() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        let first = w.files_task(&w.ann, json!({ "title": "First" })).await;
+        let begins = async |status: &str, why: &str| {
+            let given = json!({ "title": "Then", "assigneeAgentId": w.writer });
+            let task = w.files_task(&w.ann, given).await;
+            w.run(
+                "UPDATE issues SET status = ? WHERE id = ?",
+                &[status, &task.to_string()],
+            )
+            .await;
+            w.run(
+                "UPDATE heartbeat_runs SET context_snapshot = ? WHERE issue_id = ?",
+                &[why, &task.to_string()],
+            )
+            .await;
+            task
+        };
+        let assigned = r#"{"wakeReason":"issue_assigned"}"#;
+        let answer = r#"{"wakeReason":"issue_commented","interactionId":"x"}"#;
+        let said = r#"{"wakeReason":"issue_commented"}"#;
+        for (status, why, then) in [
+            ("todo", assigned, IssueStatus::InProgress),
+            ("blocked", said, IssueStatus::InProgress),
+            ("blocked", answer, IssueStatus::Blocked),
+            ("in_review", said, IssueStatus::InReview),
+            ("in_review", answer, IssueStatus::InProgress),
+        ] {
+            let task = begins(status, why).await;
+            w.on(task).await;
+            assert_eq!(w.status_now(task).await, then, "{status} {why}");
+            w.end_runs().await;
+        }
+
+        // What it waits for is not there yet.
+        let waits = begins("todo", said).await;
+        w.holds_up(first, waits).await;
+        w.on(waits).await;
+        assert_eq!(w.status_now(waits).await, IssueStatus::Todo);
+        w.end_runs().await;
+
+        // Whoever lets go of it has not done it.
+        let task = begins("todo", assigned).await;
+        let run = run_of(&w.on(task).await);
+        store.release_issue(task, run).await.unwrap();
+        let now = store.get_issue(task).await.unwrap();
+        assert_eq!(now.status, IssueStatus::Todo);
+        assert_eq!(now.assignee_agent_id, Some(w.writer));
+    }
+
+    #[tokio::test]
     async fn of_two_runs_claimed_for_one_task_the_second_waits() {
         let w = World::new().await;
         let given = json!({ "title": "Fix it", "assigneeAgentId": w.writer });

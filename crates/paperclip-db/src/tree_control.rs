@@ -779,12 +779,21 @@ pub(super) async fn is_tree_continuation(
     .is_some())
 }
 
-/// Whether a run was asked for by something that happened to its task. That
-/// has to reach the agent also while the task is in review.
-pub(super) async fn is_told_of_task(
+/// What a run was asked for by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskNews {
+    /// An answer to a card, or a decision that the agent asked for.
+    Answer,
+    /// Something else that happened to its task. That and an answer have to
+    /// reach the agent also while the task is in review.
+    Other,
+    Nothing,
+}
+
+pub(super) async fn news_of_task(
     conn: &mut AnyConnection,
     run: &HeartbeatRun,
-) -> StoreResult<bool> {
+) -> StoreResult<TaskNews> {
     let context: Option<String> =
         sqlx::query_scalar("SELECT context_snapshot FROM heartbeat_runs WHERE id = ?")
             .bind(run.id.to_string())
@@ -792,19 +801,18 @@ pub(super) async fn is_told_of_task(
             .await?
             .flatten();
     let context = context.and_then(|context| serde_json::from_str::<Value>(&context).ok());
-    // An answer to a card, or a decision that the agent asked for.
     let is_answer = |context: &Value| {
         let of = |name: &str| context.get(name).is_some_and(Value::is_string);
         of("interactionId") || of("decisionId")
     };
     if context.as_ref().is_some_and(is_answer) {
-        return Ok(true);
+        return Ok(TaskNews::Answer);
     }
     let reason = context.as_ref().and_then(|context| {
         let reason = context.get("wakeReason").or_else(|| context.get("reason"));
         reason.and_then(Value::as_str)
     });
-    Ok(matches!(
+    let is_news = matches!(
         reason,
         Some(
             "issue_commented"
@@ -815,8 +823,13 @@ pub(super) async fn is_told_of_task(
                 | "issue_children_completed"
                 | "issue_monitor_due"
                 | "issue_monitor_recovery"
+                | "issue_monitor_recovery_issue"
         )
-    ))
+    );
+    Ok(match is_news {
+        true => TaskNews::Other,
+        false => TaskNews::Nothing,
+    })
 }
 
 pub(super) async fn run_pause_gate(
