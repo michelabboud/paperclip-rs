@@ -93,6 +93,14 @@ pub struct Setter {
     pub person: Option<String>,
 }
 
+/// One that is to be set.
+#[derive(Debug, Clone)]
+pub struct NewWatchdog {
+    pub agent: Uuid,
+    pub instructions: Option<String>,
+    pub by: Setter,
+}
+
 /// Why an agent is to look now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trigger {
@@ -158,9 +166,9 @@ const GOES_ON: &str = "(EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.issue_id 
        ON r.id IN (i.checkout_run_id, i.execution_run_id) \
        WHERE i.id = sub.id AND r.status IN ('queued', 'running', 'scheduled_retry')) \
      OR EXISTS (SELECT 1 FROM agent_wakeup_requests w \
-       JOIN issues i ON i.company_id = w.company_id \
-       WHERE i.id = sub.id AND w.status IN ('queued', 'deferred_issue_execution') \
-         AND json_extract(w.payload, '$.issueId') = i.id) \
+       WHERE w.company_id = (SELECT i.company_id FROM issues i WHERE i.id = sub.id) \
+         AND w.status IN ('queued', 'deferred_issue_execution') \
+         AND json_extract(w.payload, '$.issueId') = sub.id) \
      OR EXISTS (SELECT 1 FROM task_monitors m WHERE m.issue_id = sub.id \
        AND m.next_check_at IS NOT NULL))";
 
@@ -404,7 +412,8 @@ struct Review {
     id: Uuid,
     status: String,
     fingerprint: String,
-    /// Somebody other than its agent is to do something about it.
+    /// Somebody other than its agent is to do something about it, or its
+    /// agent has looked and wants nothing more.
     has_path: bool,
 }
 
@@ -419,24 +428,30 @@ impl Review {
 }
 
 /// The one of this watchdog: for the same agent and the same person, as it can
-/// say what only they may read.
+/// say what only they may read. For nobody in particular it is the one it had.
 async fn review_on(conn: &mut AnyConnection, of: &Watchdog) -> StoreResult<Option<Review>> {
     let sql = format!(
         "SELECT i.id, i.status, i.origin_fingerprint, CAST(CASE WHEN i.assignee_user_id IS NOT \
          NULL OR {HAS_WAIT} OR EXISTS (SELECT 1 FROM task_monitors m WHERE m.issue_id = i.id \
-         AND m.next_check_at IS NOT NULL) THEN 1 ELSE 0 END AS BIGINT) AS has_path \
+         AND m.next_check_at IS NOT NULL) OR EXISTS (SELECT 1 FROM heartbeat_runs r \
+         WHERE r.issue_id = i.id AND r.created_at >= ? \
+           AND r.status NOT IN ('queued', 'running', 'scheduled_retry')) \
+         THEN 1 ELSE 0 END AS BIGINT) AS has_path \
          FROM issues i WHERE i.company_id = ? AND i.origin_kind = '{ORIGIN}' AND i.origin_id = ? \
          AND i.hidden_at IS NULL AND (i.assignee_agent_id = ? OR (i.assignee_user_id IS NOT NULL \
-           AND i.id = ?)) AND (CAST(? AS TEXT) IS NULL OR i.responsible_user_id = ?) \
-         ORDER BY i.created_at DESC, i.id DESC LIMIT 1"
+           AND i.id = ?)) AND (i.responsible_user_id = ? OR (CAST(? AS TEXT) IS NULL \
+           AND i.id = ?)) ORDER BY i.created_at DESC, i.id DESC LIMIT 1"
     );
+    let had = of.review.map(|id| id.to_string());
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(of.triggered_at.clone().unwrap_or_default())
         .bind(of.company.to_string())
         .bind(of.task.to_string())
         .bind(of.agent.to_string())
-        .bind(of.review.map(|id| id.to_string()))
+        .bind(had.clone())
         .bind(of.for_person.clone())
         .bind(of.for_person.clone())
+        .bind(had)
         .fetch_optional(conn)
         .await?;
     let Some(row) = row else {
@@ -519,17 +534,33 @@ impl Store {
     pub async fn set_task_watchdog(
         &self,
         (company, task): (Uuid, Uuid),
-        agent: Uuid,
-        instructions: Option<&str>,
-        by: &Setter,
+        new: &NewWatchdog,
     ) -> StoreResult<(Watchdog, bool)> {
-        let stamp = fmt_time(now());
         let mut tx = self.begin_tree_write(company).await?;
+        let set = Self::set_watchdog_on(&mut tx, (company, task), new).await?;
+        tx.commit().await?;
+        Ok(set)
+    }
+
+    pub(super) async fn set_watchdog_on(
+        conn: &mut AnyConnection,
+        (company, task): (Uuid, Uuid),
+        new: &NewWatchdog,
+    ) -> StoreResult<(Watchdog, bool)> {
+        let (agent, by) = (new.agent, &new.by);
+        let person = by.person.as_deref();
+        // Else it would never look, and nobody know.
+        if !Self::agent_may_work_for_on(&mut *conn, company, agent, person, task).await? {
+            return Err(StoreError::Conflict(
+                "The agent that is to watch this private task takes no part in it".to_owned(),
+            ));
+        }
+        let stamp = fmt_time(now());
         let before: Option<(String, Option<String>)> = sqlx::query_as(
             "SELECT watchdog_agent_id, for_user_id FROM issue_watchdogs WHERE issue_id = ?",
         )
         .bind(task.to_string())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
         let by_agent = by.agent.map(|id| id.to_string());
         let by_run = by.run.map(|id| id.to_string());
@@ -548,7 +579,7 @@ impl Store {
             .bind(by_run.clone())
             .bind(&stamp)
             .bind(&stamp)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
         sqlx::query(
@@ -558,13 +589,13 @@ impl Store {
         )
         .bind(agent.to_string())
         .bind(by.person.clone())
-        .bind(instructions.map(str::to_owned))
+        .bind(new.instructions.clone())
         .bind(by_agent)
         .bind(by.user.clone())
         .bind(by_run)
         .bind(&stamp)
         .bind(task.to_string())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         // Somebody else has not looked at anything yet.
         let is_other = before
@@ -578,12 +609,11 @@ impl Store {
                  WHERE issue_id = ?",
             )
             .bind(task.to_string())
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
-        let now = active_on(&mut tx, task).await?;
+        let now = active_on(&mut *conn, task).await?;
         let now = now.ok_or_else(|| StoreError::NotFound("watchdog".to_owned()))?;
-        tx.commit().await?;
         Ok((now, before.is_none()))
     }
 
@@ -684,12 +714,19 @@ impl Store {
         {
             return Ok(None);
         }
-        let stamp = fmt_time(at);
+        // Runs that begin after this look for what is found now.
+        let stamp = fmt_time(now());
         if let Some(review) = &review {
+            // Somebody wants it to rest.
+            if active_pause(&mut *conn, company, review.id)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
             let is_same = review.fingerprint == stop.fingerprint;
             let is_open = !review.is_over() && review.status != IssueStatus::Backlog.as_str();
-            let waits_unseen = review.status == IssueStatus::InReview.as_str() && !review.has_path;
-            if goes_on_on(&mut *conn, review.id).await? || (is_same && is_open && !waits_unseen) {
+            if goes_on_on(&mut *conn, review.id).await? || (is_same && is_open) {
                 note_seen_on(&mut *conn, &of, review.id, &stop, &stamp).await?;
                 // Nobody was woken for it, as when the server stopped.
                 let since = of.triggered_at.as_deref().unwrap_or_default();
@@ -701,10 +738,18 @@ impl Store {
                 return Ok(is_lost.then(|| trigger(&of, review.id, &stop, count)));
             }
         }
-        let sql = "SELECT COUNT(*) FROM activity_log WHERE entity_id = ? \
-                   AND action = 'issue.task_watchdog_triggered' AND created_at > ?";
-        let day = fmt_time(at - Duration::DAY);
-        if count_on(&mut *conn, sql, [&watched.to_string(), &day]).await? >= MOST_A_DAY {
+        // Agents can file what they like, but not as the server.
+        let looked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_log WHERE company_id = ? AND entity_type = 'issue' \
+             AND entity_id = ? AND actor_type = 'system' \
+             AND action = 'issue.task_watchdog_triggered' AND created_at > ?",
+        )
+        .bind(company.to_string())
+        .bind(watched.to_string())
+        .bind(fmt_time(at - Duration::DAY))
+        .fetch_one(&mut *conn)
+        .await?;
+        if looked >= MOST_A_DAY {
             tracing::debug!(issue = %watched, "a watchdog looked as often as it may in a day");
             return Ok(None);
         }
@@ -914,7 +959,8 @@ impl Store {
         fingerprint: &str,
     ) -> StoreResult<bool> {
         let mut conn = self.pool().acquire().await?;
-        let now = look_on(&mut conn, company, watched, now()).await?;
+        // It was woken for this already, so that no first run is waited for.
+        let now = look_on(&mut conn, company, watched, now() + FIRST_RUN).await?;
         Ok(matches!(now, Tree::Stopped(stop) if stop.fingerprint == fingerprint))
     }
 

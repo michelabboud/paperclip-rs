@@ -331,6 +331,11 @@ mod tests {
         let at = Path((w.company.to_string(), "codex_local".to_owned()));
         let environment_id = None;
         let query = Query(SignalQuery { environment_id });
+        w.run(
+            "UPDATE company_memberships SET membership_role = 'viewer'",
+            &[],
+        )
+        .await;
         let refused = auth_signal(State(w.state.clone()), w.ann.clone(), at, query).await;
         assert_eq!(status_of(refused), 403);
         w.run(

@@ -646,6 +646,8 @@ async fn run_token_actor(
             return Err(ApiError::validation("run id header mismatch"));
         }
     }
+    let path = parts.uri.path();
+    crate::services::task_watchdogs::may_ask(app, run_id, &parts.method, path).await?;
 
     let person = match row.reads_open_only {
         true => EVERYBODY.to_owned(),
