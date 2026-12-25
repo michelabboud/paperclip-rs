@@ -349,7 +349,12 @@ async fn is_seen(state: &AppState, actor: &Actor, call: &Call) -> Result<bool, S
         }
     }
     let queued = store.queued_run_for(call.company, call.agent, call.task);
-    Ok(queued.await?.is_some())
+    if queued.await?.is_none() {
+        return Ok(false);
+    }
+    // One that waits because the task was given does not begin while it is set
+    // aside.
+    Ok(store.get_issue(call.task).await?.status != IssueStatus::Backlog)
 }
 
 async fn wake(state: &AppState, actor: &Actor, call: Call) -> Option<HeartbeatRun> {
