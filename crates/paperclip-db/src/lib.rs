@@ -17071,7 +17071,11 @@ impl Store {
         // Nobody vouched for what an agent without trust writes now, or one of
         // whom that is not known.
         let is_doubtful = upd.by.trust.is_some() || (upd.by.agent_id.is_some() && !upd.by.wrote);
-        if is_doubtful && (upd.title.is_some() || upd.description.is_some()) {
+        let data = upd.program.as_ref();
+        let has_content = upd.title.is_some()
+            || upd.description.is_some()
+            || data.is_some_and(|data| data.blocks.is_some() || data.labels.is_some());
+        if is_doubtful && has_content {
             let mark = upd.by.trust.as_ref().map(Value::to_string);
             sqlx::query(
                 "UPDATE issues SET source_trust = \

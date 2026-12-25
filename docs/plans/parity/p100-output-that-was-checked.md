@@ -9,7 +9,7 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p100-outpu
 **Threats.**
 - An agent vouches for itself or for another one, and so gets text to agents with more rights. Only people may vouch.
 - A person vouches for something of another task or company, or of a part that they may not open. It has to belong to the task, and a part has to be readable for them; else 404.
-- The text changes while it is checked. What an agent without trust writes later is marked anew, on a work product and in the title or description of a task too. Whoever vouches can say when what they read was last changed (`sourceUpdatedAt`); 409 when it was changed since.
+- The text changes while it is checked. What an agent without trust writes later is marked anew, on a work product and in the title, description, labels or data of a task too. Whoever vouches can say when what they read was last changed (`sourceUpdatedAt`); 409 when it was changed since.
 
 **Decisions.**
 - **CO-a** (differs from TS) Agents get 403, also those with trust. They are shown a placeholder, so they would vouch for what they cannot see.
