@@ -15,6 +15,7 @@
 
 use std::future::Future;
 
+use paperclip_db::budgets::{Answer, BudgetChange, MONTHLY, Scope};
 use paperclip_db::{NewIssue, Store, StoreError};
 use paperclip_domain::{
     AdapterType, Agent, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, Company, CostEvent,
@@ -1876,14 +1877,14 @@ fn budget_overview_counts_and_resolve_lifecycle() {
             .await
             .expect("pause agent");
         let policy = store
-            .upsert_budget_policy(
+            .set_budget(
                 company.id,
-                "agent",
-                &agent.id.to_string(),
-                "month",
-                1000,
-                80,
-                true,
+                (Scope::Agent, agent.id, MONTHLY),
+                &BudgetChange {
+                    cents: Some(1000),
+                    ..BudgetChange::default()
+                },
+                None,
             )
             .await
             .expect("policy");
@@ -1916,7 +1917,7 @@ fn budget_overview_counts_and_resolve_lifecycle() {
                 policy_id,
                 "agent",
                 &agent.id.to_string(),
-                "month",
+                MONTHLY,
                 start,
                 end,
                 "hard_stop",
@@ -1943,11 +1944,14 @@ fn budget_overview_counts_and_resolve_lifecycle() {
         );
         assert_eq!(overview["pendingApprovalCount"], json!(1));
 
-        let resolved = store
-            .resolve_budget_incident(company.id, incident_id)
-            .await
-            .expect("resolve");
-        assert_eq!(resolved["status"], json!("resolved"));
+        let keep = async |incident| {
+            store
+                .answer_incident(company.id, incident, Answer::KeepPaused, ("ann", None))
+                .await
+        };
+        let resolved = keep(incident_id).await.expect("resolve");
+        assert_eq!(resolved["status"], json!("dismissed"));
+        assert_eq!(resolved["approvalStatus"], json!("rejected"));
         assert!(resolved["resolvedAt"].is_string());
         assert!(
             store
@@ -1956,13 +1960,11 @@ fn budget_overview_counts_and_resolve_lifecycle() {
                 .expect("open after resolve")
                 .is_empty()
         );
-        let again = store
-            .resolve_budget_incident(company.id, incident_id)
+        let again = keep(incident_id)
             .await
             .expect_err("double resolve rejected");
         assert!(matches!(again, StoreError::Conflict(_)), "{again:?}");
-        let absent = store
-            .resolve_budget_incident(company.id, Uuid::now_v7())
+        let absent = keep(Uuid::now_v7())
             .await
             .expect_err("absent resolve rejected");
         assert!(matches!(absent, StoreError::NotFound(_)), "{absent:?}");

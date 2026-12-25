@@ -44,6 +44,7 @@ pub mod routes_automation;
 pub mod routes_automation_talks;
 pub mod routes_bar_talks;
 pub mod routes_billing_invoices;
+pub mod routes_budgets;
 pub mod routes_built_in_agents;
 pub mod routes_case_annotations;
 mod routes_case_attachments;
@@ -470,6 +471,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_issues::routes())
         .merge(routes_attention_run_history::routes())
         .merge(routes_accounting_health::routes())
+        .merge(routes_budgets::routes())
         .merge(routes_run_costs::routes())
         .merge(routes_cost_corrections::routes())
         .merge(routes_provider_costs::routes())

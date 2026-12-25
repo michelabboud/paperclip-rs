@@ -16507,7 +16507,7 @@ impl Store {
         )
         .bind(incident_id.to_string())
         .bind(company_id.to_string())
-        .fetch_one(&self.pool)
+        .fetch_one(conn)
         .await?;
         budget_incident_from(&row)
     }
@@ -16682,11 +16682,6 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(Some(("active".to_owned(), true)))
-    }
-
-    pub async fn set_company_budget(&self, id: Uuid, monthly_cents: i64) -> StoreResult<Company> {
-        self.update_company(id, None, None, None, Some(monthly_cents), None)
-            .await
     }
 
     /// Archive is the Phase-1 company delete: children keep FK integrity

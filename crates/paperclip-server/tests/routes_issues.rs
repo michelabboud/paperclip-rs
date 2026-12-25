@@ -873,7 +873,7 @@ async fn budget_policy_overview_patch_sidewrite_and_incident_resolve() {
             policy_id,
             "agent",
             &agent_id.to_string(),
-            "month",
+            "calendar_month_utc",
             now,
             now + time::Duration::days(30),
             "hard",
@@ -892,7 +892,7 @@ async fn budget_policy_overview_patch_sidewrite_and_incident_resolve() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resolved}");
-    assert_eq!(resolved["status"], "resolved");
+    assert_eq!(resolved["status"], "dismissed");
 }
 
 #[tokio::test]

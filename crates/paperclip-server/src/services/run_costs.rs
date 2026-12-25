@@ -361,6 +361,13 @@ pub(crate) fn complete(
             "version": PRICES_OF,
             "evidence": why,
         });
+    } else if usage["usageBasis"] == WHOLE_SESSION && reported_sub_cents(&usage).is_none() {
+        // That is known, so no budget waits for somebody to price it.
+        usage["pricingProvenance"] = json!({
+            "source": UNKNOWN,
+            "evidence": "The program told of its whole session, and what of it was used before \
+                         is not known",
+        });
     }
     usage["ledgerScope"] = json!({
         "issueId": issue.map(|issue| issue.id),
@@ -378,7 +385,40 @@ pub(crate) async fn book(store: &Store, run: Uuid) -> Result<bool, StoreError> {
             tracing::error!(%run, %err, "nor could it be noted");
         }
     }
+    if matches!(booked, Ok(true)) {
+        match store.company_of_run(run).await {
+            Ok(Some(company)) => judge(store, company).await,
+            Ok(None) => {}
+            Err(err) => tracing::error!(%run, %err, "whose budgets a run counts for is not known"),
+        }
+    }
     booked
+}
+
+/// Warn, pause and let go on by what the budgets of a company say now. What
+/// fails is done within a minute; no run begins past a limit until then.
+pub(crate) async fn judge(store: &Store, company: Uuid) {
+    if let Err(err) = store.judge_budgets(company, now()).await {
+        tracing::error!(%company, %err, "the budgets of a company could not be judged");
+    }
+}
+
+/// The same for all, as a month ends without anything being booked.
+async fn judge_all(store: &Store, shutdown: &CancellationToken) {
+    if let Err(err) = store.let_go_of_leftovers().await {
+        tracing::error!(%err, "what is held for runs that are over could not be freed");
+    }
+    match store.companies_with_budgets().await {
+        Ok(companies) => {
+            for company in companies {
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                judge(store, company).await;
+            }
+        }
+        Err(err) => tracing::error!(%err, "could not look who has a budget"),
+    }
 }
 
 /// Book a run that this server has ended, or tried to: others can have ended
@@ -404,7 +444,7 @@ pub(crate) async fn keep_and_book(store: &Store, run: Uuid, usage: &Value) {
     let _ = book(store, run).await;
 }
 
-/// Book what was left, until the server stops.
+/// Book what was left and judge the budgets, until the server stops.
 pub async fn watch(store: Store, shutdown: CancellationToken) {
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -413,13 +453,10 @@ pub async fn watch(store: Store, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
-        let runs = match store.runs_to_book(now()).await {
-            Ok(runs) => runs,
-            Err(err) => {
-                tracing::error!(%err, "could not look which runs are not booked");
-                continue;
-            }
-        };
+        let runs = store.runs_to_book(now()).await.unwrap_or_else(|err| {
+            tracing::error!(%err, "could not look which runs are not booked");
+            Vec::new()
+        });
         for run in runs {
             if shutdown.is_cancelled() {
                 return;
@@ -427,6 +464,7 @@ pub async fn watch(store: Store, shutdown: CancellationToken) {
             // Told already.
             let _ = book(&store, run).await;
         }
+        judge_all(&store, &shutdown).await;
     }
 }
 
@@ -608,6 +646,9 @@ mod tests {
             odd[key] = value;
             let told = complete(odd, ("codex_local", &paid), None);
             assert!(told["costUsdExact"].is_null(), "{key} {told}");
+            // Nobody has to price what cannot be known.
+            let is_known = key == "usageBasis";
+            assert_eq!(told["pricingProvenance"].is_object(), is_known, "{key}");
         }
         // A plan, a model without a price, and somebody between.
         let other = env(&[("OPENAI_API_KEY", "x"), ("OPENAI_BASE_URL", "http://mine")]);

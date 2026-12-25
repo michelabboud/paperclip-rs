@@ -196,7 +196,8 @@ pub(super) async fn add_spent_on(
 
 impl Store {
     /// Book what a run cost. False is one with nothing to book: it is not
-    /// over, or was booked before.
+    /// over, or was booked before. Whoever does this lets the budgets be judged
+    /// after.
     pub async fn book_run(&self, run: Uuid) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
         let sql = format!(
@@ -279,6 +280,7 @@ impl Store {
             }
         }
         add_spent_on(&mut tx, &company, Some(&agent), spent).await?;
+        super::budgets::let_go_on(&mut tx, &run.to_string(), "settled").await?;
         // Nothing was counted elsewhere before: earlier costs are booked, too.
         sqlx::query(
             "INSERT INTO accounting_runtime_baselines (agent_id, company_id, amount_sub_cents, \

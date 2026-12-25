@@ -10,7 +10,7 @@ agent for its timer. One on a project did nothing. Nobody was warned, raising a 
 1. *Admission.* A run that begins is looked at in one step with the money that is held for it, for the company, its agent and the project of its task. At a hard stop it is cancelled (`budget_exceeded`).
    When only what others hold is in the way, it waits and tries again.
 2. *Holding.* `reservationCents` of a budget is held while a run works. The booking of the run ends it; one that used nothing frees it.
-3. *Judging.* After each booking, each change of a budget and once a minute: at `warnPercent` there is a warning, at the limit a hard stop with an approval, and its agent is paused. When the month is over or the
+3. *Judging.* After each booked run, each cost that is sent in, each change of a budget and once a minute: at `warnPercent` there is a warning, at the limit a hard stop with an approval, and its agent is paused. When the month is over or the
    budget is raised, both are resolved and the agent goes on.
 4. *The pages.* Overview, budgets and incidents have the names of the original beside those from before. An incident is answered with `raise_budget_and_resume` or `keep_paused`.
 
@@ -29,8 +29,11 @@ agent for its timer. One on a project did nothing. Nobody was warned, raising a 
 - **BL-d** Usage without a price stops a scope, unless its budget allows it (`unpricedUsagePolicy`), as in TS. Budgets from before this change allow it, as nobody could say so until now. The first run that goes on with
   a session from before P90 does not count for it.
 - **BL-e** A budget of 0 is none, as in TS.
+- **BL-f** (differs from TS) The approval of a budget that was used up cannot simply be approved, as nobody says there how much more; it is refused with a hint. Rejecting it is the same as `keep_paused`. In TS both leave
+  the budget as it is, with its question gone.
 
 **Known limits.** What a run costs is not known while it works, only what is held for it. Runs that already work go on at a hard stop, and what was cancelled is not begun again by itself; both are P93. Browser use is
-not here yet.
+not here yet. A cost of something else than a run (a summary, a decision) leads to a warning or a pause within a minute, though nothing begins past a limit until then. The name of a project that a person may not see is
+hidden from them on the budget page, but that it has a budget is not.
 
-**Checks.** `paperclip-db/tests/budgets.rs`, `services/budgets.rs`, `tests/routes_issues.rs`.
+**Checks.** `routes_budgets.rs`, `services/agent_timers.rs`, `services/run_costs.rs`, `paperclip-db/src/budgets.rs` (also the change of what was set before).

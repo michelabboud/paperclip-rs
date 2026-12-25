@@ -627,6 +627,15 @@ impl Store {
         Ok(())
     }
 
+    pub async fn company_of_run(&self, run: Uuid) -> StoreResult<Option<Uuid>> {
+        let found: Option<String> =
+            sqlx::query_scalar("SELECT company_id FROM heartbeat_runs WHERE id = ?")
+                .bind(run.to_string())
+                .fetch_optional(self.pool())
+                .await?;
+        found.map(|id| super::parse_uuid("id", &id)).transpose()
+    }
+
     /// The companies that have a budget, or an agent that waits for one.
     pub async fn companies_with_budgets(&self) -> StoreResult<Vec<Uuid>> {
         let ids: Vec<String> = sqlx::query_scalar(
@@ -669,7 +678,11 @@ impl Store {
     }
 
     /// Whether a run may begin. If so, money is held for it until it is booked.
-    pub async fn admit_run(&self, run: &HeartbeatRun, at: OffsetDateTime) -> StoreResult<Admission> {
+    pub async fn admit_run(
+        &self,
+        run: &HeartbeatRun,
+        at: OffsetDateTime,
+    ) -> StoreResult<Admission> {
         let mut tx = self.begin_write().await?;
         let (company, agent) = (run.company_id.to_string(), run.agent_id.to_string());
         let project: Option<Option<String>> = match run.issue_id {
@@ -731,11 +744,7 @@ impl Store {
 
     /// End a run before it did anything, and have it begin again when others may
     /// have given back what they hold.
-    pub async fn wait_for_money(
-        &self,
-        run: Uuid,
-        at: OffsetDateTime,
-    ) -> StoreResult<HeartbeatRun> {
+    pub async fn wait_for_money(&self, run: Uuid, at: OffsetDateTime) -> StoreResult<HeartbeatRun> {
         let end = RunSettlement {
             error: Some("Available budget is reserved by unfinished runs. This run begins later."),
             ended: Some(Ended::ForMoney(at + WAIT)),
@@ -992,6 +1001,23 @@ impl Store {
         Ok(())
     }
 
+    /// What is open about a budget for which somebody was asked by this approval.
+    pub async fn incident_asked_by(
+        &self,
+        company: Uuid,
+        approval: Uuid,
+    ) -> StoreResult<Option<Uuid>> {
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM budget_incidents \
+             WHERE approval_id = ? AND company_id = ? AND status = 'open' LIMIT 1",
+        )
+        .bind(approval.to_string())
+        .bind(company.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        found.map(|id| super::parse_uuid("id", &id)).transpose()
+    }
+
     /// Which kind of thing an incident is about, and its id.
     pub async fn incident_scope(
         &self,
@@ -1181,5 +1207,69 @@ mod tests {
         // None at all.
         let none = budget(0);
         assert!(!none.is_over(&used(11, 9)) && !none.is_near(&used(11, 0)));
+    }
+
+    /// As it was before the change, with what people had set.
+    #[test]
+    fn two_names_for_a_month_become_one() {
+        sqlx::test_block_on(async {
+            let store = Store::connect_memory().await.unwrap();
+            let company = store.create_company("Company", "BUD").await.unwrap().id;
+            let before = "DROP INDEX budget_reservations_held_run_idx; \
+                ALTER TABLE budget_policies DROP COLUMN reservation_sub_cents; \
+                UPDATE companies SET budget_monthly_cents = 50;";
+            sqlx::raw_sql(before).execute(store.pool()).await.unwrap();
+            for (id, scope, of, kind, cents, at) in [
+                ("1", "company", None, "month", 100_i64, "2026-12-02"),
+                ("2", "company", None, MONTHLY, 70, "2026-12-03"),
+                ("3", "agent", Some("a"), "month", 9, "2026-12-03"),
+                ("4", "agent", Some("a"), LIFETIME, 8, "2026-12-03"),
+                ("5", "agent", Some("b"), "month", 9, "2026-12-03"),
+                ("6", "agent", Some("b"), MONTHLY, 8, "2026-12-03"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO budget_policies (id, company_id, scope_type, scope_id, \
+                       window_kind, amount_cents, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(id)
+                .bind(company.to_string())
+                .bind(scope)
+                .bind(of.map_or_else(|| company.to_string(), str::to_owned))
+                .bind(kind)
+                .bind(cents)
+                .bind(at)
+                .bind(at)
+                .execute(store.pool())
+                .await
+                .unwrap();
+            }
+            let change = include_str!("../migrations/0179_budgets_that_hold.sql");
+            sqlx::raw_sql(change).execute(store.pool()).await.unwrap();
+            let after: Vec<(String, i64, i64)> = sqlx::query_as(
+                "SELECT window_kind, amount_cents, CAST(is_active AS BIGINT) \
+                 FROM budget_policies ORDER BY id",
+            )
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+            let after: Vec<_> = after
+                .iter()
+                .map(|(kind, cents, on)| (kind.as_str(), *cents, *on))
+                .collect();
+            let gone = "replaced";
+            // The lower one of the company and its budget holds.
+            assert_eq!(
+                after,
+                [
+                    (gone, 100, 0),
+                    (MONTHLY, 50, 1),
+                    (MONTHLY, 9, 1),
+                    (LIFETIME, 8, 1),
+                    (gone, 9, 0),
+                    (MONTHLY, 8, 1),
+                ]
+            );
+        });
     }
 }

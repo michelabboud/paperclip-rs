@@ -4,15 +4,17 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use paperclip_domain::{HeartbeatRun, SUB_CENTS_PER_CENT, budget_exceeded};
+use paperclip_domain::{HeartbeatRun, SUB_CENTS_PER_CENT};
 use serde_json::{Value, json};
 use sqlx::AnyConnection;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
+use super::budgets::block_on;
+use super::run_retries::RESERVED;
 use super::used_up::WAITS;
 use super::{
-    Store, StoreError, StoreResult, WakeAdmission, WakeupInput, fmt_time, int, json_text, now,
+    Store, StoreError, StoreResult, WakeAdmission, WakeupInput, fmt_time, json_text, now,
     parse_uuid, text,
 };
 
@@ -101,122 +103,16 @@ pub fn timer_policy(adapter: &str, settings: &Value) -> Option<TimerPolicy> {
     (!is_off).then_some(policy)
 }
 
-/// Whose limit is reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Spent {
-    Agent,
-    /// Of the company.
-    Company {
-        limit_cents: i64,
-        /// Since the limit counts.
-        spent_sub_cents: i64,
-    },
-}
-
-/// The limit that an agent has reached: one of its company, else its own. Only
-/// those of the company count for what no agent does.
-pub(super) async fn spent_on(
-    conn: &mut AnyConnection,
-    company: Uuid,
-    agent: Option<Uuid>,
-    at: OffsetDateTime,
-) -> StoreResult<Option<Spent>> {
-    let day = at
-        .to_offset(UtcOffset::UTC)
-        .replace_time(time::Time::MIDNIGHT);
-    let month = fmt_time(day - Duration::days(i64::from(day.day()) - 1));
-    let agent = agent.map(|id| id.to_string());
-    let policies = sqlx::query(
-        "SELECT scope_type, window_kind, amount_cents, \
-           CAST(CASE WHEN is_active = 1 AND hard_stop_enabled = 1 THEN 1 ELSE 0 END AS BIGINT) \
-             AS stops \
-         FROM budget_policies WHERE company_id = ? AND metric = 'billed_cents' \
-           AND ((scope_type = 'agent' AND scope_id = ?) \
-             OR (scope_type = 'company' AND scope_id = company_id)) \
-         ORDER BY updated_at DESC, id DESC",
-    )
-    .bind(company.to_string())
-    .bind(agent.clone().unwrap_or_default())
-    .fetch_all(&mut *conn)
-    .await?;
-    // Two kinds of limit are for a month, and the one set last counts.
-    let mut seen = HashSet::new();
-    let mut limits = Vec::new();
-    for policy in &policies {
-        let is_own = text(policy, "scope_type")? == "agent";
-        let is_monthly = match text(policy, "window_kind")?.as_str() {
-            "month" | "calendar_month_utc" => true,
-            "lifetime" => false,
-            other => {
-                tracing::debug!(%company, kind = other, "a limit of an unknown kind is not kept");
-                continue;
-            }
-        };
-        if seen.insert((is_own, is_monthly)) && int(policy, "stops")? > 0 {
-            limits.push((is_own, is_monthly, int(policy, "amount_cents")?));
-        }
-    }
-    let whole: i64 = sqlx::query_scalar(
-        "SELECT CAST(budget_monthly_cents AS BIGINT) FROM companies WHERE id = ?",
-    )
-    .bind(company.to_string())
-    .fetch_one(&mut *conn)
-    .await?;
-    // An agent has a limit of its own without a policy only from before those.
-    if let Some(agent) = agent.clone().filter(|_| !seen.contains(&(true, true))) {
-        let own: i64 = sqlx::query_scalar(
-            "SELECT CAST(budget_monthly_cents AS BIGINT) FROM agents \
-             WHERE id = ? AND company_id = ?",
-        )
-        .bind(agent)
-        .bind(company.to_string())
-        .fetch_one(&mut *conn)
-        .await?;
-        limits.push((true, true, own));
-    }
-    limits.push((false, true, whole));
-    // Those of the company first.
-    limits.sort_unstable();
-    for (is_own, is_monthly, cents) in limits.into_iter().filter(|limit| limit.2 > 0) {
-        let sql = "SELECT CAST(COALESCE(SUM(amount_sub_cents), 0) AS BIGINT) FROM cost_events \
-             WHERE company_id = ? AND occurred_at >= ?";
-        let own = format!("{sql} AND agent_id = ?");
-        let sql = if is_own { own } else { sql.to_owned() };
-        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind(company.to_string())
-            .bind(if is_monthly {
-                month.clone()
-            } else {
-                String::new()
-            });
-        if is_own {
-            query = query.bind(agent.clone().unwrap_or_default());
-        }
-        let spent: i64 = query.fetch_one(&mut *conn).await?;
-        if budget_exceeded(cents, spent) {
-            let whose = if is_own {
-                Spent::Agent
-            } else {
-                Spent::Company {
-                    limit_cents: cents,
-                    spent_sub_cents: spent,
-                }
-            };
-            return Ok(Some(whose));
-        }
-    }
-    Ok(None)
-}
-
 /// Whether the budgets still allow a run, and there is something to do.
 async fn is_allowed_on(
     conn: &mut AnyConnection,
     timer: &AgentTimer,
     at: OffsetDateTime,
 ) -> StoreResult<bool> {
-    // At the limit of the company a run is still queued. When it starts, its
-    // agent is paused and somebody is asked.
-    if spent_on(conn, timer.company, Some(timer.agent), at).await? == Some(Spent::Agent) {
+    if block_on(conn, timer.company, Some(timer.agent), at)
+        .await?
+        .is_some()
+    {
         return Ok(false);
     }
     let (company, agent) = (timer.company.to_string(), timer.agent.to_string());
@@ -243,7 +139,7 @@ async fn is_allowed_on(
             "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
              AND started_at >= ? AND started_at < ? \
              AND status NOT IN ('queued', 'scheduled_retry') \
-             AND COALESCE(error_code, '') <> ?",
+             AND COALESCE(error_code, '') NOT IN (?, ?)",
         )
         .bind(company.clone())
         .bind(agent.clone())
@@ -251,6 +147,7 @@ async fn is_allowed_on(
         .bind(to.clone())
         // Those never began.
         .bind(WAITS)
+        .bind(RESERVED)
         .fetch_one(&mut *conn)
         .await?;
         if runs >= most {
@@ -276,12 +173,6 @@ async fn is_allowed_on(
 }
 
 impl Store {
-    /// The limit that an agent has reached, if any.
-    pub async fn agent_spent(&self, company: Uuid, agent: Uuid) -> StoreResult<Option<Spent>> {
-        let mut conn = self.pool().acquire().await?;
-        spent_on(&mut conn, company, Some(agent), now()).await
-    }
-
     /// The agents that wake up by themselves and take work, whether or not it
     /// is time.
     pub async fn agent_timers(&self) -> StoreResult<Vec<AgentTimer>> {

@@ -7,7 +7,7 @@ use sqlx::any::AnyRow;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::agent_timers::spent_on;
+use super::budgets::block_on;
 use super::fast_responses::{FastSettings, TABLE as CHOICE};
 use super::model_calls::{
     Booking, INTERRUPTED, Kind, Opened, Receipt, Settled, book_on, is_same_on, reserve_on, took,
@@ -83,7 +83,7 @@ impl Store {
             return Ok(Err(NotAdmitted::Changed));
         }
         let started_at = now();
-        let spent = spent_on(&mut tx, ask.company, None, started_at).await?;
+        let spent = block_on(&mut tx, ask.company, None, started_at).await?;
         if spent.is_some() {
             return Ok(Err(NotAdmitted::Blocked));
         }

@@ -19,6 +19,9 @@ use super::{
     parse_uuid, text,
 };
 
+/// What a run is told that waits for what others hold of a budget.
+pub(super) const RESERVED: &str = "budget_reserved";
+
 /// Why a run ended that can be tried again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
@@ -42,7 +45,7 @@ impl Ended {
             Self::Busy(code) | Self::Restarted(code) => code,
             Self::UsedUp(_) => USED_UP,
             Self::Held(_) => WAITS,
-            Self::ForMoney(_) => "budget_reserved",
+            Self::ForMoney(_) => RESERVED,
             Self::OutOfTurns => "max_turns_exhausted",
         }
     }
@@ -70,6 +73,11 @@ enum Lane {
 }
 
 impl Lane {
+    /// The run that ended for it never did anything.
+    fn never_began(self) -> bool {
+        matches!(self, Self::Wait | Self::Money)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Failure => "transient_failure",
@@ -278,7 +286,9 @@ async fn stopped_on(
     }
     // A run that never began is still the first one of whatever woke it, and
     // people can speak to an agent about any open task.
-    let is_first = lane == Lane::Wait.name();
+    let is_first = [Lane::Wait, Lane::Money]
+        .iter()
+        .any(|one| lane == one.name());
     let is_due = !is_first
         || goes_on(&json_text(&row, "context_snapshot").unwrap_or_default())
         || matches!(news_of_task(&mut *conn, run).await?, TaskNews::Given);
@@ -376,7 +386,7 @@ pub(super) async fn follow_on(
     // One that never began still has to do what it was woken for, comments that
     // came while it waited included.
     let from = match lane {
-        Lane::Wait => "context_snapshot",
+        lane if lane.never_began() => "context_snapshot",
         _ => "payload",
     };
     let mut why = json_text(&row, from).unwrap_or_default();
@@ -406,7 +416,7 @@ pub(super) async fn follow_on(
         note_on(conn, company, run, ("info", &word, more)).await?;
         return Ok(None);
     }
-    if let Some(fields) = why.as_object_mut().filter(|_| lane != Lane::Wait) {
+    if let Some(fields) = why.as_object_mut().filter(|_| !lane.never_began()) {
         // Those belong to the run that ended.
         for name in ["_paperclipWakeContext", "wakeCommentIds"] {
             fields.remove(name);
@@ -428,7 +438,7 @@ pub(super) async fn follow_on(
     let is_told = ["wakeReason", "reason"]
         .iter()
         .any(|name| why[*name].is_string());
-    if lane != Lane::Wait || !is_told {
+    if !lane.never_began() || !is_told {
         why["wakeReason"] = json!(lane.wake_reason());
     }
     why["retryOfRunId"] = json!(run);
@@ -483,6 +493,7 @@ pub(super) async fn follow_on(
     .await?;
     let word = match lane {
         Lane::Wait => format!("Waits for its AI account until {due}"),
+        Lane::Money => format!("Waits until {due} for what other runs hold of the budget"),
         _ => format!("Tried again at {due} ({} of {})", next.attempt, next.most),
     };
     let more = json!({

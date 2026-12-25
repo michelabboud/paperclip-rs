@@ -491,7 +491,7 @@ pub(crate) async fn cannot_work(
     ) {
         return Ok(Some("The agent of this task does not work at the moment."));
     }
-    let spent = state.store.agent_spent(company, agent).await?;
+    let spent = state.store.budget_block(company, agent).await?;
     Ok(spent.map(|_| "The agent of this task has reached its budget."))
 }
 

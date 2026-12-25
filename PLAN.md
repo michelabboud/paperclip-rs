@@ -57,7 +57,7 @@
 | [docs/plans/parity/p76-accounts-that-stop-working.md](docs/plans/parity/p76-accounts-that-stop-working.md) | An AI account that stops working is marked, and its person asked to sign in | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p77-used-up-accounts.md](docs/plans/parity/p77-used-up-accounts.md) | Work waits while an AI account is used up | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p78-accounts-of-new-agents.md](docs/plans/parity/p78-accounts-of-new-agents.md) | A new agent may use the AI account it is made with; renewed sign-ins survive a crash | landed 2026-12-25 (written 2026-12-25) |
-| [docs/plans/parity/p79-company-packages.md](docs/plans/parity/p79-company-packages.md) | A company can be brought in from a package of files, with the instructions of its agents | running (written 2026-12-25) |
+| [docs/plans/parity/p79-company-packages.md](docs/plans/parity/p79-company-packages.md) | A company can be brought in from a package of files, with the instructions of its agents | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p80-new-companies-from-packages.md](docs/plans/parity/p80-new-companies-from-packages.md) | A package becomes a new company, also as a zip file and while nobody waits for it | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p81-uploads-in-parts.md](docs/plans/parity/p81-uploads-in-parts.md) | A large package is uploaded in parts and goes on after a broken connection | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p82-tasks-with-all-they-have.md](docs/plans/parity/p82-tasks-with-all-they-have.md) | Tasks of a package bring labels, documents and results, and what repeats becomes a routine | landed 2026-12-25 (written 2026-12-25) |
@@ -70,6 +70,7 @@
 | [docs/plans/parity/p89-shared-accounts-in-tests.md](docs/plans/parity/p89-shared-accounts-in-tests.md) | A new agent can be tested with an account of the company | running (written 2026-12-25) |
 | [docs/plans/parity/p90-cost-reports.md](docs/plans/parity/p90-cost-reports.md) | Reports of costs say all that the pages read, and runs get list prices | running (written 2026-12-25) |
 | [docs/plans/parity/p91-costs-over-acp.md](docs/plans/parity/p91-costs-over-acp.md) | Agents over ACP work with their model, go on with sessions, and are booked with what they cost | running (written 2026-12-25) |
+| [docs/plans/parity/p92-budgets-that-hold.md](docs/plans/parity/p92-budgets-that-hold.md) | Budgets of a company, an agent and a project hold for all runs, warn, stop, and let go on after a raise | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |
