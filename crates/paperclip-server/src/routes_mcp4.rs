@@ -4834,7 +4834,7 @@ async fn log_resolution(
     .await;
 }
 
-async fn accept_interaction(
+pub(crate) async fn accept_interaction(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, interaction_id)): Path<(String, String)>,

@@ -285,23 +285,24 @@ impl Store {
         agent.map(|(id, _)| parse_uuid("id", &id)).transpose()
     }
 
-    /// The agent that a new conversation about a responsibility is with: who
-    /// runs it, when that takes work, else as for a dashboard.
-    pub async fn bar_talk_agent(
+    /// The agents that a new conversation about a responsibility may be with,
+    /// the best one first: who runs it, then the one that a conversation about
+    /// a dashboard is with, then the others by their age. All take work.
+    pub async fn bar_talk_agents(
         &self,
         company: Uuid,
         runs_it: Option<Uuid>,
-    ) -> StoreResult<Option<Uuid>> {
-        let workers = self.workers(company).await?;
-        let runs_it = runs_it.filter(|id| {
-            let id = id.to_string();
-            workers.iter().any(|worker| worker.id == id)
+    ) -> StoreResult<Vec<Uuid>> {
+        let mut workers = self.workers(company).await?;
+        let runs_it = runs_it.map(|id| id.to_string());
+        let usual = reporter(&[], &workers).map(|(id, _)| id);
+        // The order of those that are alike stays.
+        workers.sort_by_key(|worker| {
+            let is = |id: &Option<String>| id.as_ref() == Some(&worker.id);
+            (!is(&runs_it), !is(&usual))
         });
-        if runs_it.is_some() {
-            return Ok(runs_it);
-        }
-        let agent = reporter(&[], &workers);
-        agent.map(|(id, _)| parse_uuid("id", &id)).transpose()
+        let ids = workers.iter().map(|worker| parse_uuid("id", &worker.id));
+        ids.collect()
     }
 
     /// How responsibilities of a person stand, in their order.

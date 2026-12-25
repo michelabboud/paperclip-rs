@@ -2839,6 +2839,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Put a person's dashboard back to a saved version",
     ),
     (
+        "/api/responsibilities/{id}/bar-conversation",
+        &["get", "post"],
+        "The conversation about how a responsibility is measured",
+    ),
+    (
+        "/api/issues/{id}/bar-proposals",
+        &["post"],
+        "Propose how a responsibility is measured (the agent of the conversation)",
+    ),
+    (
+        "/api/issues/{id}/bar-proposals/{interactionId}/accept",
+        &["post"],
+        "Accept a proposed bar, with the metrics that are kept",
+    ),
+    (
+        "/api/issues/{id}/bar-proposals/{interactionId}/decline",
+        &["post"],
+        "Say that a proposed bar is not right",
+    ),
+    (
         "/api/responsibilities/{id}/file",
         &["post"],
         "File work under a responsibility, or move it there",
