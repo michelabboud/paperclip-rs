@@ -138,7 +138,7 @@ mod tests {
         let stop = CancellationToken::new();
         let watching = tokio::spawn(watch(store.clone(), drain.clone(), every, stop.clone()));
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(store.agents_with_queued_runs().await.unwrap(), []);
+        assert!(store.agents_with_queued_runs().await.unwrap().is_empty());
         drain.set(None);
         let woken = async {
             while store.agents_with_queued_runs().await.unwrap().is_empty() {
