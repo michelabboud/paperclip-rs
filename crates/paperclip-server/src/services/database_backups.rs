@@ -373,7 +373,8 @@ pub(crate) async fn copy(state: &AppState, trigger: Trigger) -> Result<Value, Ap
     })
     .await?;
     state.store.copy_database(&parts.plain).await?;
-    if let Err(why) = check_copy(&parts.plain).await? {
+    let whole_id = state.store.database_id().await?;
+    if let Err(why) = check_copy(&parts.plain, &whole_id).await? {
         return Err(failed("The copy of the database is damaged", &why));
     }
     let place = dir.clone();
@@ -585,7 +586,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_copy_has_all_and_is_only_for_this_user() {
-        let w = World::new().await;
+        let w = World::on_disk().await;
         let dir = w.state.config.backups.dir.clone();
         w.task("Remember me", "todo", &w.ann, false).await;
         let before = health(&w.state).await.unwrap();
@@ -608,7 +609,9 @@ mod tests {
         GzDecoder::new(packed).read_to_end(&mut plain).unwrap();
         let back = dir.join("back.db");
         std::fs::write(&back, plain).unwrap();
-        assert_eq!(check_copy(&back).await.unwrap(), Ok(()));
+        let id = w.state.store.database_id().await.unwrap();
+        assert_eq!(check_copy(&back, &id).await.unwrap(), Ok(()));
+        assert!(check_copy(&back, "another").await.unwrap().is_err());
         let url = format!("sqlite://{}", back.display());
         let store = paperclip_db::Store::connect(&url).await.unwrap();
         let title: String = sqlx::query_scalar("SELECT title FROM issues")
@@ -620,7 +623,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_who_runs_the_server_has_it_copied_and_one_at_a_time() {
-        let w = World::new().await;
+        let w = World::on_disk().await;
         let ann = w.limited_key(None, None).await;
         let at = "/api/instance/database-backups";
         let told = asks(&w, Some(&ann), ("POST", at), json!({})).await;
@@ -651,12 +654,23 @@ mod tests {
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
         let dir = &w.state.config.backups.dir;
         assert_eq!(names(dir).len(), 2);
+        assert_eq!(health(&w.state).await.unwrap()["status"], "ok");
         std::fs::write(dir.join(ALERT), "no").unwrap();
         assert_eq!(health(&w.state).await.unwrap()["status"], "ok");
         // It is looked again after a while.
         w.state.copies_seen.forget();
         let told = health(&w.state).await.unwrap();
         assert_eq!(told["warnings"][0]["code"], "database_backup_last_failure");
+    }
+
+    /// SQLite writes nothing when the database is only in memory, and says that
+    /// all went well.
+    #[tokio::test]
+    async fn an_empty_copy_does_not_count() {
+        let w = World::new().await;
+        let old = put(&w, now() - time::Duration::days(400)).await;
+        assert!(copy(&w.state, Trigger::Manual).await.is_err());
+        assert_eq!(names(&w.state.config.backups.dir), [old]);
     }
 
     /// Put a copy of this database there that was made then.
@@ -669,7 +683,7 @@ mod tests {
 
     #[tokio::test]
     async fn old_copies_go_and_others_stay() {
-        let w = World::new().await;
+        let w = World::on_disk().await;
         let dir = w.state.config.backups.dir.clone();
         let old = now() - time::Duration::days(400);
         let mut ours = Vec::new();
@@ -707,7 +721,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_clock_that_was_wrong_does_not_have_it_copied_again_and_again() {
-        let w = World::new().await;
+        let w = World::on_disk().await;
         let ahead = put(&w, now() + time::Duration::days(2)).await;
         let told = health(&w.state).await.unwrap();
         assert_eq!(told["warnings"][0]["code"], "database_backup_missing");
@@ -720,7 +734,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_database_has_its_own_copies_in_one_folder() {
-        let (one, other) = (World::new().await, World::new().await);
+        let (one, other) = (World::on_disk().await, World::on_disk().await);
         let mut other = other.state.clone();
         other.config.backups.dir = one.state.config.backups.dir.clone();
         assert!(copy_if_due(&one.state).await.unwrap());
