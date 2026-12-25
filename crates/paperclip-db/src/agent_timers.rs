@@ -163,6 +163,13 @@ impl Store {
         Ok(timers.iter().map(|timer| timer.agent).collect())
     }
 
+    /// How often this agent wakes up by itself, if it does.
+    pub async fn wakes_each(&self, company: Uuid, agent: Uuid) -> StoreResult<Option<Duration>> {
+        let timers = self.timers_in(Some(company)).await?;
+        let own = timers.iter().find(|timer| timer.agent == agent);
+        Ok(own.map(|timer| timer.policy.interval))
+    }
+
     async fn timers_in(&self, only: Option<Uuid>) -> StoreResult<Vec<AgentTimer>> {
         // Most agents have no timer, so the others are not looked at.
         let rows = sqlx::query(

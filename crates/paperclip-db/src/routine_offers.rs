@@ -8,6 +8,7 @@ use paperclip_domain::IssuePriority;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::AnyConnection;
+use sqlx::any::AnyRow;
 use uuid::Uuid;
 
 use super::dashboard_talks::{
@@ -118,7 +119,15 @@ pub struct Made {
     pub card: Option<Uuid>,
 }
 
-async fn task_on(
+impl Made {
+    /// The responsibilities that it is under.
+    pub fn under(&self) -> Vec<&str> {
+        let filed = self.filed.iter();
+        filed.map(|one| one.responsibility.as_str()).collect()
+    }
+}
+
+pub(super) async fn task_on(
     conn: &mut AnyConnection,
     company: Uuid,
     issue: Uuid,
@@ -165,6 +174,133 @@ async fn task_on(
         description: opt_text(&row, "description")?,
         is_private: int(&row, "is_private")? > 0,
         origins,
+    }))
+}
+
+/// A responsibility of a person that a task is under, itself or with its
+/// project.
+pub(super) struct Over {
+    pub id: String,
+    pub title: String,
+    pub run_by: Option<String>,
+}
+
+/// Those that are proposed or active, in their order.
+pub(super) async fn over_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    issue: Uuid,
+    user: &str,
+) -> StoreResult<Vec<Over>> {
+    let rows = sqlx::query(
+        "SELECT r.id, r.title, r.run_by_agent_id FROM responsibilities r \
+         WHERE r.company_id = ? AND r.owner_user_id = ? \
+         AND r.status IN ('proposed', 'active') AND r.id IN ( \
+           SELECT l.responsibility_id FROM responsibility_links l WHERE l.issue_id = ? \
+           UNION SELECT l.responsibility_id FROM issues i JOIN responsibility_links l \
+             ON l.project_id = i.project_id AND l.company_id = i.company_id WHERE i.id = ?) \
+         ORDER BY r.sort_order, r.created_at, r.id",
+    )
+    .bind(company.to_string())
+    .bind(user.to_owned())
+    .bind(issue.to_string())
+    .bind(issue.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    let over = |row: &AnyRow| {
+        Ok(Over {
+            id: text(row, "id")?,
+            title: text(row, "title")?,
+            run_by: opt_text(row, "run_by_agent_id")?,
+        })
+    };
+    rows.iter().map(over).collect()
+}
+
+/// The routine that was made of a task, unless it is archived.
+pub(super) async fn made_of_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    issue: Uuid,
+) -> StoreResult<Option<String>> {
+    let there = sqlx::query_scalar(
+        "SELECT id FROM routines WHERE company_id = ? AND origin_kind = ? AND origin_id = ? \
+         AND status <> 'archived' LIMIT 1",
+    )
+    .bind(company.to_string())
+    .bind(ORIGIN)
+    .bind(issue.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(there)
+}
+
+/// A routine to make of a task, and what starts it.
+pub(super) struct NewAutomated<'a> {
+    pub title: &'a str,
+    pub instructions: &'a str,
+    pub agent: Uuid,
+    pub project: Option<Uuid>,
+    pub trigger: &'a NewRoutineTrigger<'a>,
+}
+
+/// Make it, under the responsibilities of this person that the task is under.
+/// Answers with the routine that the task has already, if there is one. The
+/// caller checks the task.
+pub(super) async fn automate_on(
+    conn: &mut AnyConnection,
+    (company, issue): (Uuid, Uuid),
+    new: &NewAutomated<'_>,
+    (user, scope, by): (&str, &ReadScope, &IssueCreator),
+) -> StoreResult<Result<Made, String>> {
+    if let Some(there) = made_of_on(conn, company, issue).await? {
+        return Ok(Err(there));
+    }
+    let place = json!({ "projectId": new.project });
+    check_places_on(conn, company, scope, &place).await?;
+    let routine = NewRoutine {
+        company_id: company,
+        title: new.title,
+        description: Some(new.instructions),
+        project_id: new.project,
+        goal_id: None,
+        parent_issue_id: None,
+        assignee_agent_id: Some(new.agent),
+        priority: IssuePriority::Medium,
+        status: "active",
+        folder_id: None,
+        concurrency_policy: "coalesce_if_active",
+        catch_up_policy: "skip_missed",
+        activity_gate_policy: "always",
+        activity_gate_scope: "company",
+        variables: &[],
+        env: None,
+    };
+    let person = default_person_on(conn, company, None, by).await?;
+    let routine = insert_routine_on(conn, &routine, person, by).await?;
+    sqlx::query("UPDATE routines SET origin_kind = ?, origin_id = ? WHERE id = ?")
+        .bind(ORIGIN)
+        .bind(issue.to_string())
+        .bind(routine.to_string())
+        .execute(&mut *conn)
+        .await?;
+    let (trigger, revision) = add_trigger_on(conn, company, routine, new.trigger, by).await?;
+    let mut filed = Vec::new();
+    for over in over_on(conn, company, issue, user).await? {
+        let id = parse_uuid("id", &over.id)?;
+        let (link, is_new) = link_on(conn, company, id, WorkKind::Routine, routine).await?;
+        filed.push(Filed {
+            responsibility: over.id,
+            link: link["id"].as_str().unwrap_or_default().to_owned(),
+            is_new,
+        });
+    }
+    Ok(Ok(Made {
+        routine,
+        trigger,
+        revision,
+        filed,
+        card: None,
     }))
 }
 
@@ -309,49 +445,7 @@ impl Store {
         if task.is_private {
             return Ok(Err(Refused::Private));
         }
-        let there: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM routines WHERE company_id = ? AND origin_kind = ? AND origin_id = ? \
-             AND status <> 'archived' LIMIT 1",
-        )
-        .bind(company.to_string())
-        .bind(ORIGIN)
-        .bind(issue.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(there) = there {
-            return Ok(Err(Refused::Repeats(there)));
-        }
-        let place = json!({ "projectId": new.project });
-        check_places_on(&mut tx, company, scope, &place).await?;
-        let instructions = offered
-            .as_ref()
-            .map(|offered| offered.instructions.as_str());
-        let routine = NewRoutine {
-            company_id: company,
-            title: new.title,
-            description: Some(instructions.unwrap_or(new.instructions)),
-            project_id: new.project,
-            goal_id: None,
-            parent_issue_id: None,
-            assignee_agent_id: Some(new.agent),
-            priority: IssuePriority::Medium,
-            status: "active",
-            folder_id: None,
-            concurrency_policy: "coalesce_if_active",
-            catch_up_policy: "skip_missed",
-            activity_gate_policy: "always",
-            activity_gate_scope: "company",
-            variables: &[],
-            env: None,
-        };
-        let person = default_person_on(&mut tx, company, None, by).await?;
-        let routine = insert_routine_on(&mut tx, &routine, person, by).await?;
-        sqlx::query("UPDATE routines SET origin_kind = ?, origin_id = ? WHERE id = ?")
-            .bind(ORIGIN)
-            .bind(issue.to_string())
-            .bind(routine.to_string())
-            .execute(&mut *tx)
-            .await?;
+        let instructions = offered.as_ref().map(|offered| &offered.instructions);
         let schedule = NewRoutineTrigger {
             kind: "schedule",
             label: Some(new.label),
@@ -360,38 +454,22 @@ impl Store {
             next_run_at: Some(new.next_run_at),
             ..NewRoutineTrigger::default()
         };
-        let (trigger, revision) = add_trigger_on(&mut tx, company, routine, &schedule, by).await?;
-        let over: Vec<String> = sqlx::query_scalar(
-            "SELECT r.id FROM responsibilities r WHERE r.company_id = ? AND r.owner_user_id = ? \
-             AND r.status IN ('proposed', 'active') AND r.id IN ( \
-               SELECT l.responsibility_id FROM responsibility_links l WHERE l.issue_id = ? \
-               UNION SELECT l.responsibility_id FROM issues i JOIN responsibility_links l \
-                 ON l.project_id = i.project_id AND l.company_id = i.company_id WHERE i.id = ?) \
-             ORDER BY r.sort_order, r.created_at, r.id",
-        )
-        .bind(company.to_string())
-        .bind(user.to_owned())
-        .bind(issue.to_string())
-        .bind(issue.to_string())
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut filed = Vec::with_capacity(over.len());
-        for responsibility in over {
-            let id = parse_uuid("id", &responsibility)?;
-            let (link, is_new) = link_on(&mut tx, company, id, WorkKind::Routine, routine).await?;
-            filed.push(Filed {
-                responsibility,
-                link: link["id"].as_str().unwrap_or_default().to_owned(),
-                is_new,
-            });
-        }
+        let automated = NewAutomated {
+            title: new.title,
+            instructions: instructions.map_or(new.instructions, String::as_str),
+            agent: new.agent,
+            project: new.project,
+            trigger: &schedule,
+        };
+        let made = automate_on(&mut tx, (company, issue), &automated, (user, scope, by)).await?;
+        let made = match made {
+            Ok(made) => Made { card, ..made },
+            Err(there) => return Ok(Err(Refused::Repeats(there))),
+        };
         if let Some(card) = card {
-            let under: Vec<&str> = filed
-                .iter()
-                .map(|one| one.responsibility.as_str())
-                .collect();
+            let under = made.under();
             let result = json!({
-                "version": 1, "outcome": "accepted", "routineId": routine,
+                "version": 1, "outcome": "accepted", "routineId": made.routine,
                 "routineTitle": new.title, "cadenceLabel": new.label, "timezone": new.timezone,
                 "responsibilityIds": under,
             });
@@ -402,12 +480,6 @@ impl Store {
             touch_on(&mut tx, issue).await?;
         }
         tx.commit().await?;
-        Ok(Ok(Made {
-            routine,
-            trigger,
-            revision,
-            filed,
-            card,
-        }))
+        Ok(Ok(made))
     }
 }

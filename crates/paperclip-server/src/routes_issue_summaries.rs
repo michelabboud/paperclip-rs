@@ -961,7 +961,7 @@ async fn read_summary_signals(
             "SELECT issue_id FROM issue_thread_interactions \
              WHERE company_id = ? AND issue_id IN ({placeholders}) AND status = 'pending' \
                AND kind NOT IN ('suggest_routine', 'propose_responsibility_bar', \
-                 'propose_dashboard_changes')"
+                 'propose_automation', 'propose_dashboard_changes')"
         );
         let rows = bind_issue_ids(
             sqlx::query(sqlx::AssertSqlSafe(interaction_sql)).bind(&cid_text),

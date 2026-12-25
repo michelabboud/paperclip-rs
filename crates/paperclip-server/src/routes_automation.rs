@@ -30,6 +30,7 @@ use crate::routes_responsibility_metrics::words;
 use crate::routes_responsibility_work::sent;
 use crate::routes_routines::webhook_url;
 use crate::services::authorization::require_read_scope;
+use crate::services::trust_preset::agent_has_standard_trust;
 
 const MOST_NOTE: usize = 1000;
 
@@ -48,7 +49,7 @@ pub fn routes() -> axum::Router<AppState> {
 struct Facts<'a> {
     state: &'a AppState,
     work: &'a AutomationWork,
-    /// Who takes work, the oldest first.
+    /// Who takes work and could talk about a task, the oldest first.
     working: Vec<String>,
     /// Who wakes up by itself.
     waking: HashSet<String>,
@@ -295,12 +296,18 @@ async fn overview(
     let checks = work.routines.iter();
     let checks = checks.filter(|one| start_kind(one) == "standing_check");
     let checks: Vec<String> = checks.map(|one| one.id.clone()).collect();
-    let working = store.working_agents(company).await?;
+    // Who could hold the conversation about a task, as that needs trust.
+    let mut working = Vec::new();
+    for agent in store.working_agents(company).await? {
+        if agent_has_standard_trust(store, company, agent, None).await? {
+            working.push(agent.to_string());
+        }
+    }
     let waking = store.waking_agents(company).await?;
     let facts = Facts {
         state: &state,
         work: &work,
-        working: working.iter().map(Uuid::to_string).collect(),
+        working,
         waking: waking.iter().map(Uuid::to_string).collect(),
         checks: store.last_checks(company, &checks, &scope).await?,
     };

@@ -3947,6 +3947,7 @@ async fn read_interactions_for(
                 row.kind.as_str(),
                 paperclip_db::dashboard_talks::PROPOSAL
                     | paperclip_db::bar_talks::PROPOSAL
+                    | paperclip_db::automation::AUTOMATION_PROPOSAL
                     | paperclip_db::routine_offers::OFFER
             );
         out.push(row.to_value(terminal_presentation && !stays));

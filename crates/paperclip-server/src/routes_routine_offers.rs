@@ -32,8 +32,8 @@ use crate::services::routines::next_fire_after;
 type Answer = Result<Json<Value>, ApiError>;
 type Created = Result<(StatusCode, Json<Value>), ApiError>;
 
-const MOST_INSTRUCTIONS: usize = 10_000;
-const MOST_MESSAGE: usize = 500;
+pub(crate) const MOST_INSTRUCTIONS: usize = 10_000;
+pub(crate) const MOST_MESSAGE: usize = 500;
 /// Every month has this day.
 const LAST_DAY: u8 = 28;
 
@@ -180,7 +180,7 @@ impl Cadence {
 }
 
 /// Text without places to fill in, as nobody is asked when it runs.
-fn plain(key: &str, text: &str, most: usize) -> Result<String, ApiError> {
+pub(crate) fn plain(key: &str, text: &str, most: usize) -> Result<String, ApiError> {
     let text = words(key, text, most)?;
     if text.contains("{{") {
         return Err(ApiError::validation(
@@ -190,7 +190,7 @@ fn plain(key: &str, text: &str, most: usize) -> Result<String, ApiError> {
     Ok(text)
 }
 
-fn conflict(what: &str, code: &str, more: Value) -> ApiError {
+pub(crate) fn conflict(what: &str, code: &str, more: Value) -> ApiError {
     ApiError::detailed(StatusCode::CONFLICT, what, code, more)
 }
 
@@ -202,7 +202,7 @@ fn private() -> ApiError {
 }
 
 /// What came of an answer to an offer, or of making a routine unasked.
-fn refused(refusal: Refused) -> ApiError {
+pub(crate) fn refused(refusal: Refused) -> ApiError {
     match refusal {
         Refused::Missing => ApiError::not_found("Interaction not found"),
         Refused::Cancelled => conflict(
@@ -257,7 +257,7 @@ async fn task(state: &AppState, actor: &Actor, issue: &str) -> Result<(Issue, Re
 
 /// Refuse a task that is no work that comes back, or that is below such a one.
 /// Offers have some codes of their own.
-fn assert_repeatable(task: &Repeated, is_offered: bool) -> Result<(), ApiError> {
+pub(crate) fn assert_repeatable(task: &Repeated, is_offered: bool) -> Result<(), ApiError> {
     let kinds = [
         (
             "routine_execution",
@@ -395,7 +395,11 @@ async fn tell_card(
 }
 
 /// A person who may give work to agents.
-async fn person(state: &AppState, actor: &Actor, company: Uuid) -> Result<String, ApiError> {
+pub(crate) async fn person(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+) -> Result<String, ApiError> {
     is_board(actor)?;
     assert_company_permission(state, actor, company, "tasks:assign").await?;
     match actor {
@@ -405,7 +409,11 @@ async fn person(state: &AppState, actor: &Actor, company: Uuid) -> Result<String
 }
 
 /// The zone that is asked for, else the one that this person saved.
-async fn zone_of(store: &Store, asked: Option<&str>, user: &str) -> Result<String, ApiError> {
+pub(crate) async fn zone_of(
+    store: &Store,
+    asked: Option<&str>,
+    user: &str,
+) -> Result<String, ApiError> {
     if let Some(asked) = asked {
         return checked_zone(asked);
     }
@@ -449,9 +457,26 @@ async fn make(
         "sourceIssueId": issue.id,
         "routineSuggestionInteractionId": made.card,
     });
-    log_routine(state, actor, &routine, "routine.created", details).await?;
+    tell_made(state, actor, (&routine, &made), details).await?;
+    if let Some(card) = made.card {
+        let shown = interaction_shown(state, company, issue.id, card).await?;
+        let action = "issue.thread_interaction_accepted";
+        let more = json!({ "routineId": made.routine, "responsibilityIds": made.under() });
+        tell_card(state, actor, issue, (action, &shown), more).await;
+    }
+    Ok((made, routine))
+}
+
+/// Log a routine that was made of a task.
+pub(crate) async fn tell_made(
+    state: &AppState,
+    actor: &Actor,
+    (routine, made): (&Value, &Made),
+    details: Value,
+) -> Result<(), ApiError> {
+    log_routine(state, actor, routine, "routine.created", details).await?;
     log_trigger(state, actor, &made.trigger, "routine.trigger_created").await?;
-    log_revision(state, actor, &routine, Some(&made.revision)).await?;
+    log_revision(state, actor, routine, Some(&made.revision)).await?;
     for filed in made.filed.iter().filter(|filed| filed.is_new) {
         let Ok(id) = Uuid::parse_str(&filed.responsibility) else {
             continue;
@@ -459,21 +484,11 @@ async fn make(
         let details = json!({
             "linkId": filed.link, "targetType": "routine", "targetId": made.routine,
         });
-        let on = ("responsibility", id);
-        note_change(state, actor, company, "responsibility.linked", on, &details).await;
+        let (action, on) = ("responsibility.linked", ("responsibility", id));
+        let company = made.trigger.company_id;
+        note_change(state, actor, company, action, on, &details).await;
     }
-    if let Some(card) = made.card {
-        let shown = interaction_shown(state, company, issue.id, card).await?;
-        let action = "issue.thread_interaction_accepted";
-        let more = json!({ "routineId": made.routine, "responsibilityIds": under(&made) });
-        tell_card(state, actor, issue, (action, &shown), more).await;
-    }
-    Ok((made, routine))
-}
-
-fn under(made: &Made) -> Vec<&str> {
-    let filed = made.filed.iter();
-    filed.map(|one| one.responsibility.as_str()).collect()
+    Ok(())
 }
 
 struct Wanted<'a> {
@@ -624,7 +639,7 @@ async fn repeat(
         },
         "cadenceLabel": rhythm.label,
         "timezone": zone,
-        "responsibilityIds": under(&made),
+        "responsibilityIds": made.under(),
         "acceptedOfferId": made.card,
     });
     Ok((StatusCode::CREATED, Json(answer)))

@@ -21,6 +21,7 @@ pub mod agent_timers;
 pub mod ai_connections;
 pub mod attention;
 pub mod automation;
+pub mod automation_talks;
 pub mod bar_talks;
 pub mod built_in_agents;
 pub mod dashboard_talks;

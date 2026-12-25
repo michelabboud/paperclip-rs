@@ -38,6 +38,7 @@ use uuid::Uuid;
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
 use crate::routes_routine_offers;
 use crate::services::agent_file_copies;
+use crate::services::automation_guidance;
 use crate::services::bar_guidance;
 use crate::services::dashboard_guidance;
 use crate::services::project_checkout::RunHost;
@@ -545,6 +546,26 @@ fn resolve_injectable_token(
 const TIMER_PROMPT: &str = "Your heartbeat woke you, not a task. Continue your Paperclip work: \
      look at the tasks assigned to you and go on with the one that matters most. When nothing \
      needs you, say so in one sentence and stop.";
+
+/// What the agent of a task is told, when the task is a conversation or a
+/// report of a kind of its own.
+async fn task_guidance(
+    store: &Store,
+    run: &HeartbeatRun,
+    issue: &Issue,
+    is_local: bool,
+) -> Result<Option<String>, StoreError> {
+    if let Some(told) = dashboard_guidance::for_run(store, run.agent_id, issue.id).await? {
+        return Ok(Some(told));
+    }
+    if let Some(told) = bar_guidance::for_run(store, run, issue.id).await? {
+        return Ok(Some(told));
+    }
+    if let Some(told) = automation_guidance::for_run(store, run, issue.id).await? {
+        return Ok(Some(told));
+    }
+    status_guidance::for_run(store, run, issue, is_local).await
+}
 
 fn build_prompt(snapshot: Option<&Value>, issue: Option<&Issue>) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -1866,16 +1887,8 @@ async fn execute_heartbeat_run(
         }
         // Written anew for each run, as the dashboard changes in between.
         if let Some(issue) = &issue {
-            let guidance = match dashboard_guidance::for_run(store, run.agent_id, issue.id).await {
-                Ok(None) => match bar_guidance::for_run(store, run, issue.id).await {
-                    Ok(None) => {
-                        let is_local = host.is_some_and(RunHost::is_local_trusted);
-                        status_guidance::for_run(store, run, issue, is_local).await
-                    }
-                    told => told,
-                },
-                told => told,
-            };
+            let is_local = host.is_some_and(RunHost::is_local_trusted);
+            let guidance = task_guidance(store, run, issue, is_local).await;
             let offer = routes_routine_offers::guidance(store, run.agent_id, issue).await;
             for guidance in [guidance, offer] {
                 match guidance {

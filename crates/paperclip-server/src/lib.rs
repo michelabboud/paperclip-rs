@@ -34,6 +34,7 @@ pub mod routes_attention_actions;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
 pub mod routes_automation;
+pub mod routes_automation_talks;
 pub mod routes_bar_talks;
 pub mod routes_billing_invoices;
 pub mod routes_built_in_agents;
@@ -443,6 +444,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_responsibility::routes())
         .merge(routes_responsibility_metrics::routes())
         .merge(routes_automation::routes())
+        .merge(routes_automation_talks::routes())
         .merge(routes_bar_talks::routes())
         .merge(routes_dashboard_talks::routes())
         .merge(routes_responsibility_versions::routes())
@@ -2872,6 +2874,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/repeat-as-routine",
         &["post"],
         "Make a routine of a task",
+    ),
+    (
+        "/api/issues/{id}/automation-conversation",
+        &["get", "post"],
+        "The conversation about automating a task",
+    ),
+    (
+        "/api/issues/{id}/automation-proposals",
+        &["post"],
+        "Propose how a task is automated (the agent of the conversation)",
+    ),
+    (
+        "/api/issues/{id}/automation-proposals/{interactionId}/accept",
+        &["post"],
+        "Accept a proposed automation, which makes its routine",
+    ),
+    (
+        "/api/issues/{id}/automation-proposals/{interactionId}/decline",
+        &["post"],
+        "Say that a proposed automation is not right",
     ),
     (
         "/api/responsibilities/{id}/bar-conversation",

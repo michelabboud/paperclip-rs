@@ -208,7 +208,7 @@ pub(super) fn reader_of(owner: &str) -> String {
     owner.to_owned()
 }
 
-fn owner_of(reader: String) -> String {
+pub(super) fn owner_of(reader: String) -> String {
     if reader == LOCAL_BOARD {
         return Uuid::nil().to_string();
     }

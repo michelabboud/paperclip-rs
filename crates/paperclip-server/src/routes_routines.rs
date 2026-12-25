@@ -1238,7 +1238,7 @@ fn check_schedulable(routine: &Value) -> Result<(), ApiError> {
 }
 
 /// A random secret for one webhook: its value, and what is stored.
-fn new_trigger_secret(
+pub(crate) fn new_trigger_secret(
     state: &AppState,
     company_id: Uuid,
 ) -> Result<(String, SealedSecret), ApiError> {
@@ -1254,7 +1254,7 @@ fn new_trigger_secret(
 
 /// A new secret is saved and shown only once, so a feed that cannot be
 /// written must not keep the answer back.
-fn warn_unlogged(logged: Result<(), ApiError>) {
+pub(crate) fn warn_unlogged(logged: Result<(), ApiError>) {
     if let Err(err) = logged {
         tracing::error!(error = ?err, "routine activity could not be filed");
     }
@@ -1262,7 +1262,7 @@ fn warn_unlogged(logged: Result<(), ApiError>) {
 
 /// The rest of an answer that shows a new secret: left out when it cannot
 /// be read, for the same reason.
-fn or_null(part: Result<Value, ApiError>) -> Value {
+pub(crate) fn or_null(part: Result<Value, ApiError>) -> Value {
     part.unwrap_or_else(|err| {
         tracing::error!(error = ?err, "part of a routine answer could not be read");
         Value::Null

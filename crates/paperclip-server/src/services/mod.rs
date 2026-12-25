@@ -15,6 +15,7 @@ pub(crate) mod attention_receipts;
 pub(crate) mod attention_rules;
 pub mod attention_shelf;
 pub mod authorization;
+pub(crate) mod automation_guidance;
 pub(crate) mod bar_guidance;
 pub(crate) mod built_in_agents;
 pub mod built_in_setup;
