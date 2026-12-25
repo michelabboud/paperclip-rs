@@ -557,8 +557,8 @@ mod tests {
         }
         assert_eq!(puts(&server, &ids[1], 0, &large[1..]).await.0, 200);
         assert_eq!(puts(&server, &ids[0], 0, &large).await.0, 410);
-        let told = server.asks("GET", &format!("/transfers/{}", ids[0]), "", "");
-        let told = told.await.1;
+        let look = format!("/transfers/{}", ids[0]);
+        let told = server.asks("GET", &look, "", "").await.1;
         assert_eq!(told["status"], "cancelled");
         assert_eq!(told["missingParts"], json!([0]));
     }
