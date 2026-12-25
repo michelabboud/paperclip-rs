@@ -17,7 +17,7 @@ wake-up as the server keeps it (JSON with ids), the title and the description.
 
 **What a run gets.**
 - Who it is; the reason, in words where its name does not say it; the task with id, status and priority; that it is checked out already.
-- The comments it was woken for, up to 8, with who wrote them and when, and up to 20 files with where to get them.
+- The comments it was woken for and those others wrote since the agent last began on the task, up to 8, with who wrote them and when, and up to 20 files with where to get them.
 - The tasks it waited for or its parts, with their state and what was said last on each.
 - The answered card with its question and the answer.
 - The title and the description of the task, up to 20 000 bytes.

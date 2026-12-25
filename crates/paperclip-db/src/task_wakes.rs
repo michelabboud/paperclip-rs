@@ -204,6 +204,50 @@ impl Store {
         run.map(|run| parse_uuid("id", &run)).transpose()
     }
 
+    /// What others said on a task since this agent last began to work on it, the
+    /// oldest first: at most so many of the newest, and how many there are.
+    /// What still waits for a run of its own is not among them, as who said it
+    /// can still change it or take it back.
+    pub async fn comments_since_last_run(
+        &self,
+        (company, task): (Uuid, Uuid),
+        agent: Uuid,
+        run: Uuid,
+        most: i64,
+    ) -> StoreResult<(Vec<Uuid>, i64)> {
+        const NEW: &str = "FROM issue_comments c WHERE c.company_id = ? AND c.issue_id = ? \
+             AND c.deleted_at IS NULL AND COALESCE(c.author_agent_id, '') <> ? \
+             AND c.created_at > COALESCE((SELECT MAX(r.started_at) FROM heartbeat_runs r \
+               WHERE r.company_id = c.company_id AND r.issue_id = c.issue_id \
+                 AND r.agent_id = ? AND r.id <> ? AND r.started_at IS NOT NULL), '') \
+             AND NOT EXISTS (SELECT 1 FROM queued_comments q \
+               JOIN agent_wakeup_requests w ON w.id = q.queue_id \
+               WHERE q.comment_id = c.id AND w.status IN ('queued', 'deferred_issue_execution'))";
+        let (agent, run) = (agent.to_string(), run.to_string());
+        let (company, task) = (company.to_string(), task.to_string());
+        let all: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {NEW}")))
+            .bind(&company)
+            .bind(&task)
+            .bind(&agent)
+            .bind(&agent)
+            .bind(&run)
+            .fetch_one(self.pool())
+            .await?;
+        let sql = format!("SELECT c.id {NEW} ORDER BY c.created_at DESC, c.id DESC LIMIT ?");
+        let mut found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(&company)
+            .bind(&task)
+            .bind(&agent)
+            .bind(&agent)
+            .bind(&run)
+            .bind(most)
+            .fetch_all(self.pool())
+            .await?;
+        found.reverse();
+        let found = found.iter().map(|id| parse_uuid("id", id));
+        Ok((found.collect::<StoreResult<_>>()?, all))
+    }
+
     /// Put a task that was closed or blocked back to work, unless somebody
     /// changed that in the meantime.
     pub async fn take_up_again(

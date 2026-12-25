@@ -22,6 +22,8 @@ use crate::error::ApiError;
 /// Comments that are in the prompt itself: the newest, up to so many bytes
 /// each and together. All of them has to fit in one argument of a program.
 const MOST_COMMENTS: usize = 8;
+/// Comments that are counted, for what the prompt says is missing.
+const MOST_COUNTED: i64 = 200;
 const LONGEST_COMMENT: usize = 4_000;
 const LONGEST_COMMENTS: usize = 12_000;
 const LONGEST_DESCRIPTION: usize = 20_000;
@@ -313,15 +315,33 @@ async fn comments(
 ) -> Result<Comments, StoreError> {
     let queued = store.claimed_queued_comments(issue.company_id, issue.id, run.id);
     let mut all: Vec<Uuid> = queued.await?.iter().map(|one| one.id).collect();
-    if all.is_empty() {
-        let one = said(wake, &["wakeCommentId", "commentId"]);
-        all.extend(one.and_then(|id| id.parse::<Uuid>().ok()));
+    // What was said without a run for it: before the first one, by agents, or
+    // while the run waited.
+    let (of, most) = ((issue.company_id, issue.id), MOST_COUNTED);
+    let since = store.comments_since_last_run(of, run.agent_id, run.id, most);
+    let (since, count) = since.await?;
+    let named = said(wake, &["wakeCommentId", "commentId"]);
+    let named = named.and_then(|id| id.parse::<Uuid>().ok());
+    let is_told = !all.is_empty();
+    let mut others: Vec<Uuid> = since
+        .iter()
+        .copied()
+        .filter(|id| !all.contains(id))
+        .collect();
+    if let Some(named) = named.filter(|id| !is_told && !others.contains(id)) {
+        others.push(named);
     }
+    let unseen = usize::try_from(count)
+        .unwrap_or(0)
+        .saturating_sub(since.len());
+    // The ones it was woken for come last, as they count most.
+    others.append(&mut all);
+    let all = others;
     let mut found = Comments {
         shown: Vec::new(),
         last: all.last().copied(),
-        all: all.len(),
-        is_cut: false,
+        all: all.len() + unseen,
+        is_cut: unseen > 0,
     };
     if all.is_empty() {
         return Ok(found);
@@ -612,6 +632,37 @@ mod tests {
         assert!(text.contains("(done) Open part."), "{text}");
         assert!(text.contains("Said last: \"Sanded and done.\""), "{text}");
         assert!(!text.contains("Secret"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn what_was_said_before_the_run_is_told_too_and_only_once() {
+        let w = World::new().await;
+        let task = w.files_task(&w.ann, json!({ "title": "Paint" })).await;
+        let say = json!({ "body": "Use the big brush." });
+        w.speaks(&w.ben, task, say).await.unwrap();
+        w.alters(
+            &w.ann,
+            task,
+            json!({ "assigneeAgentId": w.writer, "status": "todo" }),
+        )
+        .await;
+        let (text, _) = next(&w).await;
+        assert!(text.contains("- pending comments: 1/1"), "{text}");
+        assert!(text.contains("Use the big brush."), "{text}");
+        w.end_runs().await;
+        w.run(
+            "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL",
+            &[],
+        )
+        .await;
+        let say = json!({ "body": "Two coats." });
+        w.speaks(&w.ann, task, say).await.unwrap();
+        let (text, _) = next(&w).await;
+        assert!(text.contains("- pending comments: 1/1"), "{text}");
+        assert!(
+            text.contains("Two coats.") && !text.contains("big brush"),
+            "{text}"
+        );
     }
 
     #[test]
