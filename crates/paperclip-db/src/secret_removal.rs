@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
+use super::agent_settings::{SettingsChange, settings_on};
 use super::{
     IssueCreator, SecretProposalRow, Store, StoreError, StoreResult, fmt_time, now, parse_uuid,
     routine_revisions, text,
@@ -341,10 +342,21 @@ impl Store {
         }
         let (mut cleared, mut routines) = (0, BTreeSet::new());
         for used in &now_used {
+            let agent = match used.kind.as_str() {
+                "agent" => match settings_on(&mut tx, used.target).await {
+                    Err(StoreError::NotFound(_)) => None,
+                    found => Some(found?),
+                },
+                _ => None,
+            };
             if clear_on(&mut tx, company_id, used, secret_id).await? {
                 cleared += 1;
                 if used.kind == "routine" {
                     routines.insert(used.target);
+                }
+                if let Some(before) = agent {
+                    let change = SettingsChange::of("secret_deleted", by);
+                    self.note_settings_on(&mut tx, &before, &change).await?;
                 }
             }
         }

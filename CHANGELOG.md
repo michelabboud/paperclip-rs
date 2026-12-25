@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Changes to an agent's settings are kept, without secrets, and an agent can
+  go back to earlier ones. A form opened on older settings does not undo
+  newer ones when it says which version it had.
+- What an agent is allowed can be changed, with its right to assign tasks.
+- The settings of an agent that waits for its approval stay as they are, and
+  agents cannot report to each other in a circle.
 - Making an agent, importing one, installing a team, and pausing, resuming,
   approving, ending or handing out keys for one need the right to make
   agents; changing its settings needs the right to configure them.

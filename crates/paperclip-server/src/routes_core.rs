@@ -16,6 +16,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
+use paperclip_db::agent_settings::SettingsChange;
 use paperclip_db::{AgentUpdate, IssueCreator, SecretRef, Store, UserSecretDeclarationRef};
 use paperclip_domain::{
     AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
@@ -29,11 +30,12 @@ use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
+use crate::routes_agent_settings::fingerprint;
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
 use crate::services::agent_config::{masked, unmasked};
 use crate::services::authorization::{
-    issue_readable, read_scope, redact_issue_references, require_readable_approval,
+    issue_creator, issue_readable, read_scope, redact_issue_references, require_readable_approval,
     require_readable_project, require_readable_run,
 };
 use crate::services::workspace_policy::{self, new_project_policy};
@@ -131,7 +133,7 @@ fn created(value: Value) -> JsonResult {
 }
 
 /// Path UUIDs: anything unparseable is 404 (no oracle about the shape).
-fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
 }
 
@@ -151,7 +153,7 @@ fn require_company_board(actor: &Actor, company_id: Uuid) -> Result<(), ApiError
 
 /// Who may start, stop, remove and hand out keys for a company's agents
 /// (TS `assertBoardCanManageAgentsForCompany`).
-async fn require_agent_manager(
+pub(crate) async fn require_agent_manager(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -204,7 +206,10 @@ fn unmask_settings(
     Ok(body)
 }
 
-fn agent_value(actor: &Actor, agent: &paperclip_domain::Agent) -> Result<Value, ApiError> {
+pub(crate) fn agent_value(
+    actor: &Actor,
+    agent: &paperclip_domain::Agent,
+) -> Result<Value, ApiError> {
     let mut value = to_json(agent)?;
     strip_agent_config(actor, &mut value);
     Ok(value)
@@ -312,7 +317,10 @@ async fn fetch_company(store: &Store, cid: Uuid) -> Result<paperclip_domain::Com
     Ok(store.get_company(cid).await?)
 }
 
-async fn fetch_agent(store: &Store, id: Uuid) -> Result<paperclip_domain::Agent, ApiError> {
+pub(crate) async fn fetch_agent(
+    store: &Store,
+    id: Uuid,
+) -> Result<paperclip_domain::Agent, ApiError> {
     Ok(store.get_agent(id).await?)
 }
 
@@ -1344,41 +1352,16 @@ async fn agent_inbox_lite(State(state): State<AppState>, actor: Actor) -> JsonRe
     ok(Value::Array(first))
 }
 
-async fn patch_agent(
-    State(state): State<AppState>,
-    actor: Actor,
-    Path(id): Path<String>,
-    Json(body): Json<Value>,
-) -> JsonResult {
-    let id = path_uuid(&id)?;
-    let agent = fetch_agent(&state.store, id).await?;
-    actor.require_company(agent.company_id)?;
-    object(&body)?;
-    match &actor {
-        // Whoever sets its command and environment has all its runs have.
-        Actor::Board { .. } => {
-            assert_company_permission(&state, &actor, agent.company_id, "agents:configure").await?;
-        }
-        Actor::Agent { agent_id: own, .. } if *own == id => {
-            const SELF_FIELDS: [&str; 3] = ["name", "title", "capabilities"];
-            if object(&body)?
-                .keys()
-                .any(|key| !SELF_FIELDS.contains(&key.as_str()))
-            {
-                return Err(ApiError::forbidden(
-                    "agents may only patch their own name, title, and capabilities",
-                ));
-            }
-        }
-        Actor::Agent { .. } => {
-            return Err(ApiError::forbidden("agent access required"));
-        }
-        Actor::None => {
-            return Err(ApiError::unauthorized("authentication required"));
-        }
-    }
-    let body = unmask_settings(body, Some(&agent))?;
-    let status: Option<AgentStatus> = opt_enum(&body, "status")?;
+/// Save settings that an agent is given, with the secrets they refer to.
+/// Whoever calls has checked the right to it, and put back what was masked.
+pub(crate) async fn save_settings(
+    state: &AppState,
+    agent: &paperclip_domain::Agent,
+    body: &Value,
+    change: SettingsChange,
+) -> Result<paperclip_domain::Agent, ApiError> {
+    let id = agent.id;
+    let status: Option<AgentStatus> = opt_enum(body, "status")?;
     // E: pending_approval is entered only via the hire gate, never PATCH.
     if status == Some(AgentStatus::PendingApproval) {
         return Err(ApiError::validation(
@@ -1420,16 +1403,18 @@ async fn patch_agent(
         ),
         None => None,
     };
+    let budget = opt_i64(body, "budgetMonthlyCents")?;
     let upd = AgentUpdate {
-        name: opt_str(&body, "name")?,
-        title: present_str(&body, "title")?,
-        role: opt_enum(&body, "role")?,
+        name: opt_str(body, "name")?,
+        title: present_str(body, "title")?,
+        role: opt_enum(body, "role")?,
         status,
-        reports_to: present_uuid(&body, "reportsTo")?,
-        capabilities: present_str(&body, "capabilities")?,
+        reports_to: present_uuid(body, "reportsTo")?,
+        capabilities: present_str(body, "capabilities")?,
         adapter_config: body.get("adapterConfig").cloned(),
         runtime_config: body.get("runtimeConfig").cloned(),
-        budget_monthly_cents: opt_i64(&body, "budgetMonthlyCents")?,
+        budget_monthly_cents: budget,
+        change,
     };
     // Phase 30 U1 (contract section 12 E30-6): present
     // `adapterConfig` => one composed transaction (row
@@ -1450,6 +1435,87 @@ async fn patch_agent(
         (None, None) => state.store.update_agent(id, upd).await?,
         _ => unreachable!("adapterConfig presence resolves both binding sets"),
     };
+    if let Some(cents) = budget.filter(|cents| *cents != agent.budget_monthly_cents) {
+        limit_spending(state, agent, cents).await?;
+    }
+    Ok(updated)
+}
+
+/// The limit that goes with an agent's monthly budget.
+async fn limit_spending(
+    state: &AppState,
+    agent: &paperclip_domain::Agent,
+    monthly_cents: i64,
+) -> Result<(), ApiError> {
+    state
+        .store
+        .upsert_budget_policy(
+            agent.company_id,
+            "agent",
+            &agent.id.to_string(),
+            "month",
+            monthly_cents,
+            80,
+            monthly_cents > 0,
+        )
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn patch_agent(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    actor.require_company(agent.company_id)?;
+    object(&body)?;
+    match &actor {
+        // Whoever sets its command and environment has all its runs have.
+        Actor::Board { .. } => {
+            assert_company_permission(&state, &actor, agent.company_id, "agents:configure").await?;
+        }
+        Actor::Agent { agent_id: own, .. } if *own == id => {
+            const SELF_FIELDS: [&str; 3] = ["name", "title", "capabilities"];
+            if object(&body)?
+                .keys()
+                .any(|key| !SELF_FIELDS.contains(&key.as_str()))
+            {
+                return Err(ApiError::forbidden(
+                    "agents may only patch their own name, title, and capabilities",
+                ));
+            }
+        }
+        Actor::Agent { .. } => {
+            return Err(ApiError::forbidden("agent access required"));
+        }
+        Actor::None => {
+            return Err(ApiError::unauthorized("authentication required"));
+        }
+    }
+    let mut body = body;
+    let mut change = SettingsChange {
+        by: issue_creator(&actor),
+        ..SettingsChange::default()
+    };
+    // The version the form was opened on.
+    if let Some(expected) = body
+        .as_object_mut()
+        .and_then(|fields| fields.remove("expectedConfigurationRevision"))
+    {
+        let now = state.store.agent_settings(id).await?;
+        if expected != fingerprint(&state, &now)? {
+            return Err(ApiError::conflict(
+                "Agent configuration changed while you were editing. Reload the saved \
+                 configuration and apply your changes again.",
+            ));
+        }
+        change.from = Some(now.settings);
+    }
+    let body = unmask_settings(body, Some(&agent))?;
+    let updated = save_settings(&state, &agent, &body, change).await?;
     let details = changed_keys(&body);
     let entity = ("agent", id);
     note_change(
@@ -1486,24 +1552,17 @@ async fn patch_agent_budget(
             id,
             AgentUpdate {
                 budget_monthly_cents: Some(monthly_cents),
+                change: SettingsChange {
+                    by: issue_creator(&actor),
+                    ..SettingsChange::default()
+                },
                 ..Default::default()
             },
         )
         .await?;
     // Phase 9 B1 additive side-write: also upsert the agent policy
     // row. Response is unchanged; a failed side-write is loud.
-    state
-        .store
-        .upsert_budget_policy(
-            agent.company_id,
-            "agent",
-            &id.to_string(),
-            "month",
-            monthly_cents,
-            80,
-            monthly_cents > 0,
-        )
-        .await?;
+    limit_spending(&state, &agent, monthly_cents).await?;
     let details = json!({ "changedKeys": ["budgetMonthlyCents"] });
     let entity = ("agent", id);
     note_change(

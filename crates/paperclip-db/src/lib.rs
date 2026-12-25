@@ -14,6 +14,7 @@
 // grouping them into param structs is deferred churn, not correctness.
 #![allow(clippy::too_many_arguments)]
 
+pub mod agent_settings;
 pub mod ai_connections;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
@@ -605,6 +606,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0130_repositories_of_people",
         include_str!("../migrations/0130_repositories_of_people.sql"),
     ),
+    (
+        "0131_agent_config_revisions",
+        include_str!("../migrations/0131_agent_config_revisions.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -1070,6 +1075,7 @@ pub struct Store {
     /// True when the URL named SQLite (embedded dev mode).
     pub sqlite: bool,
     watchdog_delayed_runs: Arc<Mutex<std::collections::HashSet<Uuid>>>,
+    settings_mask: agent_settings::SettingsMask,
 }
 
 const MAX_QUEUED_RUNS_PER_AGENT: i64 = 100;
@@ -1279,6 +1285,7 @@ impl Store {
             pool,
             sqlite,
             watchdog_delayed_runs: Default::default(),
+            settings_mask: agent_settings::hide_all,
         }
     }
 
@@ -16255,6 +16262,8 @@ pub struct AgentUpdate {
     pub adapter_config: Option<Value>,
     pub runtime_config: Option<Value>,
     pub budget_monthly_cents: Option<i64>,
+    /// How it goes into the history of the settings.
+    pub change: agent_settings::SettingsChange,
 }
 
 /// Fields an issue update may change.
@@ -16420,7 +16429,7 @@ impl Store {
             ));
         }
         let mut tx = self.begin_write().await?;
-        Self::update_agent_on(&mut tx, id, upd).await?;
+        self.update_agent_on(&mut tx, id, upd).await?;
         tx.commit().await?;
         self.get_agent(id).await
     }
@@ -16437,10 +16446,13 @@ impl Store {
     /// public `update_agent` wrapper also reserves the SQLite
     /// writer before reading so concurrent partial updates merge.
     async fn update_agent_on(
+        &self,
         conn: &mut sqlx::AnyConnection,
         id: Uuid,
         upd: AgentUpdate,
     ) -> StoreResult<()> {
+        let before = agent_settings::settings_on(conn, id).await?;
+        agent_settings::require_unchanged(&before, &upd.change)?;
         let cur = Self::get_agent_on(conn, id).await?;
         Self::validate_same_company_ref_tx(
             conn,
@@ -16450,6 +16462,9 @@ impl Store {
             cur.company_id,
         )
         .await?;
+        if let Some(manager) = upd.reports_to.flatten() {
+            agent_settings::require_no_cycle(conn, id, manager).await?;
+        }
         let status = upd.status.map(|status| status.as_str());
         sqlx::query(
             "UPDATE agents SET name = ?, title = ?, role = ?, status = COALESCE(?, status),
@@ -16474,6 +16489,14 @@ impl Store {
         .await?;
         if status == Some(AgentStatus::Terminated.as_str()) {
             Self::clear_primary_agent_on(conn, cur.company_id, id, None).await?;
+        }
+        let changed = self.note_settings_on(conn, &before, &upd.change).await?;
+        if changed && before.status == AgentStatus::PendingApproval.as_str() {
+            // Whoever approves it was asked about the settings it had.
+            return Err(StoreError::Conflict(
+                "Pending approval agent configuration cannot be changed before board approval"
+                    .to_owned(),
+            ));
         }
         Ok(())
     }
@@ -16551,7 +16574,7 @@ impl Store {
                 .await?;
         }
         let target_id = agent_id.to_string();
-        Self::update_agent_on(&mut tx, agent_id, upd).await?;
+        self.update_agent_on(&mut tx, agent_id, upd).await?;
         Self::sync_secret_refs_on(&mut tx, company_id, "agent", &target_id, plain_refs, true)
             .await?;
         Self::sync_user_secret_declarations_on(
@@ -52702,6 +52725,7 @@ impl Store {
             merged.insert(config_path.clone(), binding_value.clone());
         }
         let stamp = fmt_time(now());
+        let before = agent_settings::settings_on(conn, target_id).await?;
         let agent_updated = sqlx::query(
             "UPDATE agents SET adapter_config = ?, updated_at = ? \
              WHERE id = ? AND company_id = ?",
@@ -52715,6 +52739,9 @@ impl Store {
         if agent_updated.rows_affected() != 1 {
             return Err(StoreError::NotFound("Target agent not found".to_owned()));
         }
+        let by = IssueCreator::user(Some(resolved_by));
+        let change = agent_settings::SettingsChange::of("secret_proposal", &by);
+        self.note_settings_on(conn, &before, &change).await?;
         if let Some((definition_id, _)) = &user_definition {
             // Declaration arm (amendment B21-1): upsert the
             // declaration in-tx and write NO
@@ -56057,6 +56084,8 @@ impl Store {
             if !changed {
                 continue;
             }
+            let renamed_for = parse_uuid("id", &agent_id)?;
+            let before = agent_settings::settings_on(conn, renamed_for).await?;
             sqlx::query(
                 "UPDATE agents SET adapter_config = ?, updated_at = ? \
                  WHERE id = ? AND company_id = ?",
@@ -56067,6 +56096,9 @@ impl Store {
             .bind(company_id.to_string())
             .execute(&mut *conn)
             .await?;
+            let by = IssueCreator::default();
+            let change = agent_settings::SettingsChange::of("skill_renamed", &by);
+            self.note_settings_on(conn, &before, &change).await?;
             reassignments.push(serde_json::json!({
                 "agentId": agent_id,
                 "previousSkillKey": previous_key,
