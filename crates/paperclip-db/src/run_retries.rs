@@ -28,6 +28,8 @@ pub enum Ended {
     UsedUp(Option<OffsetDateTime>),
     /// It never began, as its account is used up until then.
     Held(OffsetDateTime),
+    /// It never began, as others hold what is left of a budget.
+    ForMoney(OffsetDateTime),
     /// It took as many turns as one run may.
     OutOfTurns,
     /// The server ended, under this name.
@@ -40,6 +42,7 @@ impl Ended {
             Self::Busy(code) | Self::Restarted(code) => code,
             Self::UsedUp(_) => USED_UP,
             Self::Held(_) => WAITS,
+            Self::ForMoney(_) => "budget_reserved",
             Self::OutOfTurns => "max_turns_exhausted",
         }
     }
@@ -48,6 +51,7 @@ impl Ended {
         match self {
             Self::Busy(_) | Self::UsedUp(_) => Lane::Failure,
             Self::Held(_) => Lane::Wait,
+            Self::ForMoney(_) => Lane::Money,
             Self::OutOfTurns => Lane::Turns,
             Self::Restarted(_) => Lane::Restart,
         }
@@ -60,6 +64,7 @@ impl Ended {
 enum Lane {
     Failure,
     Wait,
+    Money,
     Turns,
     Restart,
 }
@@ -69,6 +74,7 @@ impl Lane {
         match self {
             Self::Failure => "transient_failure",
             Self::Wait => "ai_connection_pool_wait",
+            Self::Money => "budget_wait",
             Self::Turns => "max_turns_continuation",
             Self::Restart => "server_restart",
         }
@@ -78,6 +84,7 @@ impl Lane {
         match self {
             Self::Failure => "transient_failure_retry",
             Self::Wait => "provider_limit_retry",
+            Self::Money => "budget_wait_retry",
             Self::Turns => "max_turns_continuation_retry",
             Self::Restart => "server_restart_retry",
         }
@@ -173,7 +180,7 @@ fn next(
             (counts.failures, MOST_FAILURES, at)
         }
         // Nothing was tried, so that nothing is counted.
-        Ended::Held(until) => (1, 1, until.max(now)),
+        Ended::Held(until) | Ended::ForMoney(until) => (1, 1, until.max(now)),
         Ended::OutOfTurns => {
             let asked = &settings["heartbeat"]["maxTurnContinuation"];
             if asked["enabled"] == json!(false) {

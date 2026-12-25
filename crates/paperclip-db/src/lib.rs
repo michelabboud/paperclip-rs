@@ -29,6 +29,7 @@ pub mod automation;
 pub mod automation_talks;
 pub mod bar_talks;
 pub mod board_events;
+pub mod budgets;
 pub mod built_in_agents;
 pub mod case_attachments;
 pub mod channel_pools;
@@ -875,6 +876,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0178_import_transfers",
         include_str!("../migrations/0178_import_transfers.sql"),
+    ),
+    (
+        "0179_budgets_that_hold",
+        include_str!("../migrations/0179_budgets_that_hold.sql"),
     ),
 ];
 
@@ -2000,6 +2005,10 @@ fn budget_incident_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "thresholdType": text(row, "threshold_type")?,
         "amountLimitCents": int(row, "amount_limit")?,
         "amountObservedSubCents": int(row, "amount_observed_sub_cents")?,
+        // As the original calls them.
+        "metric": text(row, "metric")?,
+        "amountLimit": int(row, "amount_limit")?,
+        "amountObserved": cost_spend_cents(int(row, "amount_observed_sub_cents")?),
         "status": text(row, "status")?,
         "approvalId": opt_text(row, "approval_id")?,
         "approvalStatus": opt_text(row, "approval_status")?,
@@ -16388,58 +16397,6 @@ impl Store {
 
     // -- budget policies & incidents -----------------------------------------
 
-    pub async fn upsert_budget_policy(
-        &self,
-        company_id: Uuid,
-        scope_type: &str,
-        scope_id: &str,
-        window_kind: &str,
-        amount_cents: i64,
-        warn_percent: i64,
-        hard_stop_enabled: bool,
-    ) -> StoreResult<Value> {
-        let id = new_id();
-        let stamp = fmt_time(now());
-        sqlx::query(
-            "INSERT INTO budget_policies (id, company_id, scope_type, scope_id, window_kind, amount_cents, warn_percent, hard_stop_enabled, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (company_id, scope_type, scope_id, metric, window_kind) DO UPDATE SET \
-               amount_cents = excluded.amount_cents, warn_percent = excluded.warn_percent, \
-               hard_stop_enabled = excluded.hard_stop_enabled, updated_at = excluded.updated_at",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(scope_type)
-        .bind(scope_id)
-        .bind(window_kind)
-        .bind(amount_cents)
-        .bind(warn_percent)
-        .bind(hard_stop_enabled as i64)
-        .bind(&stamp)
-        .bind(&stamp)
-        .execute(&self.pool)
-        .await?;
-        let row = sqlx::query(
-            "SELECT id,company_id,scope_type,scope_id,metric,window_kind,amount_cents,warn_percent,hard_stop_enabled,unpriced_usage_policy,notify_enabled,is_active,enforcement_version,created_by_user_id,updated_by_user_id,created_at,updated_at FROM budget_policies WHERE company_id = ? AND scope_type = ? AND scope_id = ? AND metric = 'billed_cents' AND window_kind = ?",
-        )
-        .bind(company_id.to_string())
-        .bind(scope_type)
-        .bind(scope_id)
-        .bind(window_kind)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(serde_json::json!({
-            "id": text(&row, "id")?,
-            "companyId": text(&row, "company_id")?,
-            "scopeType": text(&row, "scope_type")?,
-            "scopeId": text(&row, "scope_id")?,
-            "windowKind": text(&row, "window_kind")?,
-            "amountCents": int(&row, "amount_cents")?,
-            "warnPercent": int(&row, "warn_percent")?,
-            "hardStopEnabled": int(&row, "hard_stop_enabled")? != 0,
-        }))
-    }
-
     pub async fn list_budget_policies(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
             "SELECT id,company_id,scope_type,scope_id,metric,window_kind,amount_cents,warn_percent,hard_stop_enabled,unpriced_usage_policy,notify_enabled,is_active,enforcement_version,created_by_user_id,updated_by_user_id,created_at,updated_at FROM budget_policies WHERE company_id = ? ORDER BY created_at, id",
@@ -16518,6 +16475,14 @@ impl Store {
     /// contract section 8.3). `approvalStatus` is the joined
     /// approval's status (`null` with no approval).
     pub async fn list_open_budget_incidents(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::open_incidents_on(&mut conn, company_id).await
+    }
+
+    async fn open_incidents_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
             "SELECT bi.id, bi.company_id, bi.policy_id, bi.scope_type, bi.scope_id, bi.metric, bi.window_kind, bi.window_start, bi.window_end, bi.threshold_type, bi.amount_limit, bi.amount_observed_sub_cents, bi.status, bi.approval_id, bi.resolved_at, bi.created_at, bi.updated_at, a.status AS approval_status FROM budget_incidents bi \
              LEFT JOIN approvals a ON a.id = bi.approval_id \
@@ -16525,49 +16490,16 @@ impl Store {
              ORDER BY bi.created_at ASC, bi.id ASC",
         )
         .bind(company_id.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(conn)
         .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(budget_incident_from(row)?);
-        }
-        Ok(out)
+        rows.iter().map(budget_incident_from).collect()
     }
 
-    /// Resolve one open incident (status flip only; approval and
-    /// attention side-effects stay deferred, contract section
-    /// 8.3). Absent or cross-company → `NotFound`; present but not
-    /// open → `Conflict`.
-    pub async fn resolve_budget_incident(
-        &self,
+    async fn incident_on(
+        conn: &mut sqlx::AnyConnection,
         company_id: Uuid,
         incident_id: Uuid,
     ) -> StoreResult<Value> {
-        let stamp = fmt_time(now());
-        let result = sqlx::query(
-            "UPDATE budget_incidents SET status = 'resolved', resolved_at = ?, updated_at = ? \
-             WHERE id = ? AND company_id = ? AND status = 'open'",
-        )
-        .bind(&stamp)
-        .bind(&stamp)
-        .bind(incident_id.to_string())
-        .bind(company_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() == 0 {
-            let existing =
-                sqlx::query("SELECT status FROM budget_incidents WHERE id = ? AND company_id = ?")
-                    .bind(incident_id.to_string())
-                    .bind(company_id.to_string())
-                    .fetch_optional(&self.pool)
-                    .await?;
-            return Err(match existing {
-                Some(_) => {
-                    StoreError::Conflict(format!("budget incident {incident_id} is not open"))
-                }
-                None => StoreError::NotFound(format!("budget incident {incident_id}")),
-            });
-        }
         let row = sqlx::query(
             "SELECT bi.id, bi.company_id, bi.policy_id, bi.scope_type, bi.scope_id, bi.metric, bi.window_kind, bi.window_start, bi.window_end, bi.threshold_type, bi.amount_limit, bi.amount_observed_sub_cents, bi.status, bi.approval_id, bi.resolved_at, bi.created_at, bi.updated_at, a.status AS approval_status FROM budget_incidents bi \
              LEFT JOIN approvals a ON a.id = bi.approval_id \
@@ -16578,51 +16510,6 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
         budget_incident_from(&row)
-    }
-
-    /// Bounded overview (Phase 9 contract sections 2.5/8.3):
-    /// policies and open incidents verbatim, plus paused-scope
-    /// and pending-approval counts. Paused means the policy's
-    /// scope record is currently paused (agent `status='paused'`;
-    /// projects carry no pause substrate in Rust today, so that
-    /// join reads zero until a writer exists — never invented).
-    /// Budget enforcement evaluation itself stays deferred.
-    pub async fn budget_overview(&self, company_id: Uuid) -> StoreResult<Value> {
-        let company_text = company_id.to_string();
-        let policies = self.list_budget_policies(company_id).await?;
-        let active_incidents = self.list_open_budget_incidents(company_id).await?;
-        let paused_agents = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(DISTINCT bp.scope_id) FROM budget_policies bp \
-             JOIN agents a ON a.id = bp.scope_id AND a.company_id = bp.company_id \
-             WHERE bp.company_id = ? AND bp.scope_type = 'agent' AND a.status = 'paused'",
-        )
-        .bind(&company_text)
-        .fetch_one(&self.pool)
-        .await?;
-        let paused_projects = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(DISTINCT bp.scope_id) FROM budget_policies bp \
-             JOIN projects p ON p.id = bp.scope_id AND p.company_id = bp.company_id \
-             WHERE bp.company_id = ? AND bp.scope_type = 'project' AND p.status = 'paused'",
-        )
-        .bind(&company_text)
-        .fetch_one(&self.pool)
-        .await?;
-        let pending_approvals = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM budget_incidents bi \
-             JOIN approvals a ON a.id = bi.approval_id \
-             WHERE bi.company_id = ? AND bi.status = 'open' AND a.status = 'pending'",
-        )
-        .bind(&company_text)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(serde_json::json!({
-            "companyId": company_text,
-            "policies": policies,
-            "activeIncidents": active_incidents,
-            "pausedAgentCount": paused_agents,
-            "pausedProjectCount": paused_projects,
-            "pendingApprovalCount": pending_approvals,
-        }))
     }
 }
 
