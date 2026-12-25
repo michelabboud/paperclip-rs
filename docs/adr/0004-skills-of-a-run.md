@@ -27,5 +27,6 @@ themselves. Which skills a run sees is decided as for a request of that run.
 
 ## Consequences
 
-It is the same for every program, also for new ones. The list of skills costs some tokens in each run, at most 16 KiB of
+It is the same for every program, also for new ones. OpenCode asks before it reads outside the folder of the task, so there the
+agent needs `dangerouslySkipPermissions`; its Skills page and the log of the run say so. The list of skills costs some tokens in each run, at most 16 KiB of
 text. A session goes on only while the skills are the same, as it remembers what they said.

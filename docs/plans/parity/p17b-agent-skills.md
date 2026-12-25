@@ -32,3 +32,8 @@ skills that a task or comment names, skills of connectors (Slack, AgentMail).
 
 Tests: `services/agent_skills.rs`, `services/run_skills.rs`, `routes_agent_skills.rs`, `services/heartbeat.rs`
 (`a_run_has_the_skills_of_its_agent`).
+
+**After the review.** What runs leave behind is looked for at all agents every few minutes, not only when the agent runs again. The activity
+feed says how many skills were chosen, not which. A name that several skills have can be taken away. Who may not change an agent that reads
+files of the host may not choose its skills either. The skills of a run may have 256 MiB together. A skill that was imported from a folder has
+only its `SKILL.md`, so what it refers to is missing without a word. Only people may choose skills; in TS agents with the right may too.

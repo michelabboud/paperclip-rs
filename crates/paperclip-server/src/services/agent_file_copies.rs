@@ -24,6 +24,7 @@ use super::agent_files::{
 use super::agent_instructions::{Owner, Place};
 use super::authorization::agent_person;
 use super::project_checkout::RunHost;
+use super::run_skills;
 use super::trust_preset::agent_has_standard_trust;
 use crate::error::ApiError;
 use crate::routes_access::person_may;
@@ -680,6 +681,9 @@ pub async fn watch(store: Store, host: RunHost, shutdown: CancellationToken) {
         collect_left(&store, &host, None).await;
         if let Err(err) = tidy(&store, &host).await {
             tracing::error!(%err, "could not look for old copies of agents' files");
+        }
+        if let Err(err) = run_skills::tidy(&store, &host).await {
+            tracing::error!(%err, "could not look for skills of earlier runs");
         }
         tokio::select! {
             () = tokio::time::sleep(LOOK_EVERY) => {}

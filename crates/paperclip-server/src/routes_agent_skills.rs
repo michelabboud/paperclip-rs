@@ -17,6 +17,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
+use crate::routes_agent_instructions::{owner_of, require_host_right};
 use crate::routes_agent_settings::{require_reader, settings_as_read};
 use crate::routes_core::{fetch_agent, path_uuid, save_settings};
 use crate::routes_privacy::note_change;
@@ -26,6 +27,7 @@ use crate::services::agent_skills::{
     Choice, Library, Mode, asked, choices, chosen, field, has_skills, may_pin,
 };
 use crate::services::authorization::issue_creator;
+use crate::services::run_skills::cannot_read;
 
 type Answer = Result<Json<Value>, ApiError>;
 
@@ -90,11 +92,14 @@ async fn snapshot(state: &AppState, actor: &Actor, agent: &Agent) -> Result<Valu
         entries.push(of_library(state, agent.company_id, skill, choice, may_pin).await?);
     }
     let mut warnings = Vec::new();
+    if let Some(why) = cannot_read(agent).filter(|_| !desired.is_empty()) {
+        warnings.push(why.to_owned());
+    }
     for one in desired
         .iter()
         .filter(|one| library.of_key(&one.key).is_none())
     {
-        let why = "This skill is not in the library of the company, or you may not see it.";
+        let why = library.why_not(&one.key);
         warnings.push(format!("{}: {why}", one.key));
         entries.push(entry(
             &one.key,
@@ -219,6 +224,7 @@ async fn change(
     // its command does.
     actor.require_board()?;
     assert_company_permission(&state, &actor, company, "agents:configure").await?;
+    require_host_right(&actor, &owner_of(&state, &agent), &agent.adapter_config)?;
     let mode = body.mode.unwrap_or_default();
     let mode = serde_json::from_value::<Mode>(mode.clone()).map_err(|_| {
         ApiError::validation(
@@ -251,8 +257,8 @@ async fn change(
     };
     let details = json!({
         "adapterType": agent.adapter_type,
-        "desiredSkills": now.iter().map(|one| &one.key).collect::<Vec<_>>(),
-        "desiredSkillEntries": now.iter().map(pinned).collect::<Vec<_>>(),
+        // Not which: not everyone who reads the feed may see them.
+        "desiredCount": now.len(),
         "assignmentMode": mode,
         "mode": answer["mode"],
         "supported": answer["supported"],
@@ -396,6 +402,33 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(noted, 3);
+
+        // A name that several have by now can still be taken away.
+        let twice = json!({ "paperclipSkillSync": { "desiredSkills": ["same", "us/plan"] } });
+        for key in ["us/x/same", "us/y/same"] {
+            let made = w
+                .state
+                .store
+                .insert_company_skill(w.company, key, key, "# A");
+            made.await.unwrap();
+        }
+        w.run(
+            "UPDATE company_skills SET slug = 'same' WHERE slug LIKE '%/same'",
+            &[],
+        )
+        .await;
+        w.run(
+            "UPDATE agents SET adapter_config = ? WHERE id = ?",
+            &[&twice.to_string(), &id.to_string()],
+        )
+        .await;
+        let refused = w.skills(&w.ann, id, "add", json!(["same"])).await;
+        assert_eq!(status_of(refused), 422);
+        let seen = w.skilled(&w.ann, id).await.unwrap().0;
+        let warned = seen["warnings"][0].as_str().unwrap();
+        assert!(warned.contains("several skills"), "{warned}");
+        let left = w.skills(&w.ann, id, "remove", json!(["same"])).await;
+        assert_eq!(left.unwrap().0["desiredSkills"], json!(["us/plan"]));
     }
 
     #[tokio::test]

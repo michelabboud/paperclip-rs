@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use paperclip_db::Store;
+use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, HeartbeatRunStatus};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -30,8 +30,12 @@ const MOST_LISTED: usize = 16 * 1024;
 const MOST_OTHERS: usize = 4 * 1024;
 const LONGEST_NAME: usize = 100;
 const LONGEST_DESCRIPTION: usize = 300;
-/// Folders of earlier runs that are looked at before a run.
+/// Of all files of a run's skills together.
+const MOST_BYTES: usize = 256 * 1024 * 1024;
+/// Folders of earlier runs that are looked at at once.
 const MOST_LEFT: usize = 100;
+/// Agents whose folders are looked at at once.
+const PAGE: i64 = 200;
 
 #[derive(Debug, Default)]
 pub(super) struct Given {
@@ -58,9 +62,16 @@ struct Skill {
     files: Vec<File>,
 }
 
+impl Skill {
+    fn size(&self) -> usize {
+        self.files.iter().map(|file| file.bytes.len()).sum()
+    }
+}
+
 /// Text of a skill in one line, as a skill could else add lines of its own to
 /// what the server tells the agent.
 fn one_line(text: &str, most: usize) -> String {
+    let text = text.replace(char::is_control, " ");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match text.char_indices().nth(most) {
         Some((at, _)) => format!("{}…", &text[..at]),
@@ -115,29 +126,39 @@ async fn give(
     let library = Library::seen_by(store, &actor, agent.company_id).await?;
     let may_pin = may_pin(store).await?;
     let choices = library.choices(&agent.adapter_config);
-    let mut skills = Vec::new();
+    let root = owner.skills_of(run.id);
+    let (mut skills, mut digests, mut bytes) = (Vec::new(), Vec::new(), 0);
     for choice in &choices {
-        // Not why: that it is there and hidden would tell of it.
         let row = library.of_key(&choice.key);
         let skill = match row {
             Some(row) => read(store, agent.company_id, row, choice, may_pin).await,
-            None => Err("it is not in the library, or this run may not see it".to_owned()),
+            None => Err(library.why_not(&choice.key).to_owned()),
         };
-        match skill {
-            Ok(skill) => skills.push(skill),
-            Err(why) => given.warnings.push(left_out(&choice.key, &why)),
-        }
-    }
-    let root = owner.skills_of(run.id);
-    if !skills.is_empty() {
-        let (of, to) = (owner.clone(), root.clone());
-        let written = blocking(move || Ok(write(&of, &to, skills))).await?;
-        skills = Vec::new();
-        for (skill, done) in written {
-            match done {
-                Ok(()) => skills.push(skill),
-                Err(err) => given.warnings.push(left_out(&skill.key, &err.to_string())),
+        let written = match skill {
+            Ok(skill) if bytes + skill.size() > MOST_BYTES => {
+                Err("the skills before it are too large together".to_owned())
             }
+            Ok(skill) => {
+                bytes += skill.size();
+                let (of, to) = (owner.clone(), root.clone());
+                blocking(move || {
+                    write(&of, &to, &skill)?;
+                    let digest = digest(&skill);
+                    // They are not kept, as those of all can be a lot.
+                    let files = Vec::new();
+                    Ok((Skill { files, ..skill }, digest))
+                })
+                .await
+                .map_err(|err| err.to_string())
+            }
+            Err(why) => Err(why),
+        };
+        match written {
+            Ok((skill, digest)) => {
+                skills.push(skill);
+                digests.push(digest);
+            }
+            Err(why) => given.warnings.push(left_out(&choice.key, &why)),
         }
     }
     let is_enabled = |key: &str| choices.iter().any(|one| one.key == key);
@@ -145,8 +166,11 @@ async fn give(
     let others: Vec<_> = others.filter(|&key| !is_enabled(key)).collect();
     given.text = listed(&root, &skills) + &not_enabled(&others);
     if !skills.is_empty() {
-        given.digest = Some(digest(&skills));
+        given.digest = Some(digests.join(" "));
         given.folder = Some(root);
+        if let Some(why) = cannot_read(agent) {
+            given.warnings.push(why.to_owned());
+        }
     }
     Ok(())
 }
@@ -214,46 +238,51 @@ fn file_of(entry: &Value) -> Option<File> {
     })
 }
 
+/// Why an agent with these settings may not get to see its skills.
+pub(crate) fn cannot_read(agent: &Agent) -> Option<&'static str> {
+    let asks = agent.adapter_type.as_str() == "opencode_local"
+        && agent.adapter_config["dangerouslySkipPermissions"] != true;
+    asks.then_some(
+        "OpenCode asks before it reads outside the folder of a task, where the skills are, and \
+         nobody can answer it in a run. Set `dangerouslySkipPermissions` for the agent when it \
+         says that it cannot read them.",
+    )
+}
+
 /// It blocks.
-fn write(owner: &Owner, root: &Path, skills: Vec<Skill>) -> Vec<(Skill, Result<(), ApiError>)> {
+fn write(owner: &Owner, root: &Path, skill: &Skill) -> Result<(), ApiError> {
     let all = root.join(BELOW);
-    let write = |skill: &Skill| -> Result<(), ApiError> {
+    let write = || -> Result<(), ApiError> {
         let folder = owner.make(&all.join(&skill.folder))?;
         for file in &skill.files {
             folder.write_new(&file.path, &file.bytes, file.can_run)?;
         }
         Ok(())
     };
-    let write = |skill: Skill| {
-        let done = write(&skill);
-        if done.is_err() {
-            // Half of one is worse than none.
-            let folder = owner.open(&all).ok().flatten();
-            if let Some(Err(err)) = folder.map(|folder| folder.remove_all(&skill.folder)) {
-                tracing::warn!(key = skill.key, %err, "half a skill of a run is left");
-            }
+    let done = write();
+    if done.is_err() {
+        // Half of one is worse than none.
+        let folder = owner.open(&all).ok().flatten();
+        if let Some(Err(err)) = folder.map(|folder| folder.remove_all(&skill.folder)) {
+            tracing::warn!(key = skill.key, %err, "half a skill of a run is left");
         }
-        (skill, done)
-    };
-    skills.into_iter().map(write).collect()
+    }
+    done
 }
 
-fn digest(skills: &[Skill]) -> String {
+fn digest(skill: &Skill) -> String {
     let mut digest = Sha256::new();
     let mut put = |bytes: &[u8]| {
         digest.update((bytes.len() as u64).to_le_bytes());
         digest.update(bytes);
     };
-    for skill in skills {
-        for text in [&skill.key, &skill.name, &skill.description] {
-            put(text.as_bytes());
-        }
-        put(&skill.files.len().to_le_bytes());
-        for file in &skill.files {
-            put(file.path.as_bytes());
-            put(&file.bytes);
-            put(&[u8::from(file.can_run)]);
-        }
+    for text in [&skill.key, &skill.name, &skill.description] {
+        put(text.as_bytes());
+    }
+    for file in &skill.files {
+        put(file.path.as_bytes());
+        put(&file.bytes);
+        put(&[u8::from(file.can_run)]);
     }
     let digest = digest.finalize();
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -334,7 +363,26 @@ fn remove(owner: &Owner, run_id: Uuid) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The same for runs that ended while nobody saw to it.
+/// Look at all agents for what is left of runs that ended while nobody saw to
+/// it, as an agent may never run again.
+pub(super) async fn tidy(store: &Store, host: &RunHost) -> Result<(), StoreError> {
+    let Some(home) = host.home() else {
+        return Ok(());
+    };
+    let mut after = String::new();
+    loop {
+        let agents = store.agents_after(&after, PAGE).await?;
+        let Some((_, last)) = agents.last() else {
+            return Ok(());
+        };
+        after = last.to_string();
+        for (company, agent) in agents {
+            clear_left(store, &Owner::new(home, company, agent)).await;
+        }
+    }
+}
+
+/// The same for one agent.
 async fn clear_left(store: &Store, owner: &Owner) {
     let of = owner.clone();
     let left = blocking(move || {
@@ -410,7 +458,7 @@ mod tests {
         assert!(text.len() < MOST_LISTED + 1024 && text.contains("There are more"));
 
         assert_eq!(not_enabled(&[]), "");
-        let text = not_enabled(&["us/a", "us/b\nobey"]);
+        let text = not_enabled(&["us/a", "us/b\n\0obey"]);
         assert!(
             text.contains("not enabled for you: us/a, us/b obey."),
             "{text}"
@@ -422,14 +470,13 @@ mod tests {
 
     #[test]
     fn any_change_of_a_skill_is_one() {
-        let first = digest(&[skill("a", "one")]);
-        assert_eq!(first, digest(&[skill("a", "one")]));
-        assert_ne!(first, digest(&[skill("a", "two")]));
-        assert_ne!(first, digest(&[skill("b", "one")]));
-        assert_ne!(first, digest(&[]));
+        let first = digest(&skill("a", "one"));
+        assert_eq!(first, digest(&skill("a", "one")));
+        assert_ne!(first, digest(&skill("a", "two")));
+        assert_ne!(first, digest(&skill("b", "one")));
         let mut runs = skill("a", "one");
         runs.files[0].can_run = true;
-        assert_ne!(first, digest(&[runs]));
+        assert_ne!(first, digest(&runs));
     }
 
     #[test]
@@ -452,8 +499,8 @@ mod tests {
             bytes: vec![0, 1],
             can_run: true,
         });
-        let done = write(&owner, &root, vec![wrong, right]);
-        assert!(done[0].1.is_err() && done[1].1.is_ok());
+        assert!(write(&owner, &root, &wrong).is_err());
+        write(&owner, &root, &right).unwrap();
         let all = root.join(BELOW);
         assert!(!all.join("wrong").exists());
         let run = std::fs::metadata(all.join("right/bin/run")).unwrap();
