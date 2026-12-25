@@ -22,7 +22,9 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
-use crate::routes_company_search::{SavedSearch, resolve_search_scope, search_company};
+use crate::routes_company_search::{
+    SavedSearch, admit_search, resolve_search_scope, search_company,
+};
 use crate::routes_core::path_uuid;
 use crate::routes_privacy::note_change;
 use crate::routes_summary_slots::bounded;
@@ -31,7 +33,7 @@ use crate::services::authorization::{issue_creator, require_read_scope};
 use crate::services::status_card_rules::{Fingerprint, Policy};
 use crate::services::status_cards::{
     self as cards, Asked, Edit, MANUAL, Refresh, Searches, Text, are_enabled, start_of_day,
-    tokens_since, watched_by,
+    watched_by,
 };
 
 const MOST_PROMPT: usize = 20_000;
@@ -163,6 +165,28 @@ fn cents(sub_cents: i64) -> Value {
     }
 }
 
+/// The searches of a card, without the projects that this reader may not know
+/// of.
+async fn shown_queries(
+    state: &AppState,
+    scope: &ReadScope,
+    card: &StatusCard,
+) -> Result<Vec<Value>, ApiError> {
+    let project = |query: &Value| query["projectId"].as_str().and_then(|id| id.parse().ok());
+    let projects: BTreeSet<Uuid> = card.queries.iter().filter_map(project).collect();
+    let projects = state
+        .store
+        .readable_project_ids(card.company, scope, &projects)
+        .await?;
+    let mut queries = card.queries.clone();
+    for query in &mut queries {
+        if project(query).is_some_and(|id| !projects.contains(&id)) {
+            query["projectId"] = Value::Null;
+        }
+    }
+    Ok(queries)
+}
+
 /// A card as this reader may see it.
 async fn shown(state: &AppState, scope: &ReadScope, card: &StatusCard) -> Result<Value, ApiError> {
     let (store, company) = (&state.store, card.company);
@@ -185,25 +209,10 @@ async fn shown(state: &AppState, scope: &ReadScope, card: &StatusCard) -> Result
     let task: BTreeSet<Uuid> = card.generating.into_iter().collect();
     let task = store.readable_issue_ids(company, scope, &task).await?;
 
-    let project = |query: &Value| query["projectId"].as_str().and_then(|id| id.parse().ok());
-    let projects: BTreeSet<Uuid> = card.queries.iter().filter_map(project).collect();
-    let projects = store
-        .readable_project_ids(company, scope, &projects)
-        .await?;
-    let mut queries = card.queries.clone();
-    for query in &mut queries {
-        if project(query).is_some_and(|id| !projects.contains(&id)) {
-            query["projectId"] = Value::Null;
-        }
-    }
-
-    let updates = store.status_card_updates(card.id).await?;
+    let queries = shown_queries(state, scope, card).await?;
     let today = start_of_day(now());
-    let spent = updates.iter().filter(|update| update.started_at >= today);
-    let spent: i64 = spent.map(|update| update.cost.sub_cents).sum();
-    let prefix = store.get_company(company).await?.issue_prefix;
-    let href = (!prefix.trim().is_empty()).then(|| format!("/{prefix}/status/{}", card.id));
-    Ok(json!({
+    let spent = store.status_card_spent(card.id, &today).await?;
+    let mut shown = json!({
         "id": card.id,
         "companyId": company,
         "createdByUserId": card.created_by_user,
@@ -239,10 +248,14 @@ async fn shown(state: &AppState, scope: &ReadScope, card: &StatusCard) -> Result
         "summaryBody": text.map(|text| text["body"].clone()),
         "watchedIssueCount": watched.len() - hidden.len(),
         "privacyRedacted": redacted,
-        "todayTokens": tokens_since(&updates, &today),
-        "todayCostCents": cents(spent),
-        "href": href,
-    }))
+        "todayTokens": spent.input_tokens + spent.output_tokens,
+        "todayCostCents": cents(spent.sub_cents),
+    });
+    let prefix = store.get_company(company).await?.issue_prefix;
+    if !prefix.trim().is_empty() {
+        shown["href"] = json!(format!("/{prefix}/status/{}", card.id));
+    }
+    Ok(shown)
 }
 
 /// The company, when whoever asks belongs to it and there are cards.
@@ -530,10 +543,12 @@ async fn try_out(State(state): State<AppState>, actor: Actor, Path(id): Path<Str
     let (state, card, scope) = (&found.state, &found.card, &found.scope);
     resolve_search_scope(state, &found.actor, card.company).await?;
     let mut queries = Vec::with_capacity(card.queries.len());
-    for query in &card.queries {
+    let shown = shown_queries(state, scope, card).await?;
+    for (query, shown) in card.queries.iter().zip(shown) {
+        admit_search(card.company, &found.actor)?;
         let search = SavedSearch::parse(query)?;
         let result = search_company(state, &found.actor, card.company, &search).await?;
-        queries.push(json!({ "query": query, "result": result }));
+        queries.push(json!({ "query": shown, "result": result }));
     }
     let named = state
         .store
@@ -618,7 +633,15 @@ async fn refresh(
         answer["enqueued"] = json!(enqueued);
         if let Some(kind) = asked.kind {
             answer["kind"] = json!(kind);
-            answer["changes"] = json!(asked.changes);
+            let named = asked.changes.iter().map(|change| change.issue_id);
+            let hidden = found
+                .state
+                .store
+                .unreadable_issue_ids(found.card.company, &found.scope, &named.collect())
+                .await?;
+            let mut changes = asked.changes;
+            changes.retain(|change| !hidden.contains(&change.issue_id));
+            answer["changes"] = json!(changes);
         }
         let status = match enqueued {
             true => StatusCode::ACCEPTED,
@@ -659,12 +682,11 @@ async fn write_searches(
         change_summary: bounded(&body.change_summary, "changeSummary", MOST_CHANGE_SUMMARY)?,
     };
     to_the_end(async move {
-        let (task, said) = (new.task, new.change_summary.clone());
-        let card = cards::save_searches(&found.state, found.card.id, &found.actor, new).await?;
+        let work = cards::save_searches(&found.state, found.card.id, &found.actor, &new);
+        let card = Box::pin(work).await?;
         let details = json!({
             "queryVersion": card.query_version,
-            "generationIssueId": task,
-            "changeSummary": said,
+            "generationIssueId": new.task,
         });
         found.note("status_card.query_written", details).await;
         Ok(Json(found.shown(&card).await?))
@@ -808,6 +830,13 @@ mod tests {
             id
         }
 
+        /// Only Ann may read this task from now on.
+        async fn close(&self, task: Uuid) {
+            let private = "UPDATE issues SET visibility = 'private', \
+                           privacy_root_issue_id = id WHERE id = ?";
+            self.run(private, &[&task.to_string()]).await;
+        }
+
         async fn history(&self, by: &Actor, id: Uuid) -> Vec<Value> {
             let id = Path(id.to_string());
             let shown = updates(State(self.state.clone()), by.clone(), id).await;
@@ -914,12 +943,8 @@ mod tests {
         let engine = w.task("Fix the engine", "blocked", &w.ann, false).await;
         let id = w.written(json!({})).await;
         assert_eq!(w.bodies(&w.ben, id).await, ["First."]);
+        w.close(engine).await;
         let engine = engine.to_string();
-        w.run(
-            "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
-            &[&engine],
-        )
-        .await;
         let card = w.card(&w.ben, id).await;
         assert_eq!(card["privacyRedacted"], true);
         assert_eq!(card["summaryBody"], json!(null));
@@ -931,6 +956,239 @@ mod tests {
         }
         assert_eq!(w.card(&w.ann, id).await["summaryBody"], "First.");
         assert_eq!(w.bodies(&w.ann, id).await, ["First."]);
+    }
+
+    #[tokio::test]
+    async fn a_task_that_was_closed_is_not_told_again() {
+        let w = World::with_cards().await;
+        w.task("Fix the engine", "blocked", &w.ann, false).await;
+        let plan = w.task("Lay off team X", "blocked", &w.ann, false).await;
+        let id = w.written(json!({})).await;
+        w.close(plan).await;
+        let (_, asked) = w.ask(&w.ann, id).await.unwrap();
+        assert_eq!(asked["changes"][0]["changeKind"], "removed");
+        assert_eq!(id_in(&asked["changes"][0]["issueId"]), plan);
+        assert_eq!(asked["changes"][0]["from"], json!(null));
+        let task = id_in(&asked["generatingIssue"]["id"]);
+        let told = w.state.store.get_issue(task).await.unwrap();
+        let told = told.description.unwrap();
+        assert!(!told.contains("Lay off") && !told.contains(&plan.to_string()));
+        assert!(!told.contains("First."));
+        let works = w.on(task).await;
+        let _ = w.say(&works, id, task, "All is well.").await.unwrap();
+        w.end_runs().await;
+        assert_eq!(w.bodies(&w.ben, id).await, ["All is well."]);
+        let history = json!(w.history(&w.ben, id).await).to_string();
+        assert!(!history.contains(&plan.to_string()));
+
+        // Nobody else is told which task it was.
+        let other = w.task("Fire Joe", "blocked", &w.ann, false).await;
+        let (_, asked) = w.ask(&w.ann, id).await.unwrap();
+        let task = id_in(&asked["generatingIssue"]["id"]);
+        let works = w.on(task).await;
+        let _ = w.say(&works, id, task, "Joe.").await.unwrap();
+        w.end_runs().await;
+        w.close(other).await;
+        let (_, asked) = w.ask(&w.ben, id).await.unwrap();
+        assert_eq!(asked["changes"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_text_hides_with_each_task_that_its_writer_was_told_of() {
+        let w = World::with_cards().await;
+        w.task("Fix the engine", "blocked", &w.ann, false).await;
+        // Closed between the searches and the text.
+        let (_, made) = w.add(&w.ann, json!({})).await.unwrap();
+        let (id, task) = (id_in(&made["id"]), id_in(&made["generatingIssueId"]));
+        let plan = w.task("Lay off team X", "blocked", &w.ann, false).await;
+        let works = w.on(task).await;
+        let _ = w.search(&works, id, task).await.unwrap();
+        w.close(plan).await;
+        let _ = w.say(&works, id, task, "Team X goes.").await.unwrap();
+        assert_eq!(w.bodies(&w.ann, id).await, ["Team X goes."]);
+        assert!(w.bodies(&w.ben, id).await.is_empty());
+        w.end_runs().await;
+
+        // Told as a change, and closed after it left the list.
+        let late = w.task("Sell the plant", "blocked", &w.ann, false).await;
+        for text in ["Selling.", "Sold."] {
+            let (_, asked) = w.ask(&w.ann, id).await.unwrap();
+            let task = id_in(&asked["generatingIssue"]["id"]);
+            let works = w.on(task).await;
+            let _ = w.say(&works, id, task, text).await.unwrap();
+            w.end_runs().await;
+            let done = "UPDATE issues SET status = 'done' WHERE id = ?";
+            w.run(done, &[&late.to_string()]).await;
+        }
+        assert_eq!(w.bodies(&w.ben, id).await, ["Sold.", "Selling."]);
+        w.close(late).await;
+        assert!(w.bodies(&w.ben, id).await.is_empty());
+        assert_eq!(w.card(&w.ben, id).await["summaryBody"], json!(null));
+    }
+
+    #[tokio::test]
+    async fn the_task_that_wrote_is_there_only_while_it_is_worked_on() {
+        let w = World::with_cards().await;
+        w.task("Fix the engine", "blocked", &w.ann, false).await;
+        let (_, made) = w.add(&w.ann, json!({})).await.unwrap();
+        let (id, task) = (id_in(&made["id"]), id_in(&made["generatingIssueId"]));
+        let works = w.on(task).await;
+        let _ = w.search(&works, id, task).await.unwrap();
+        let _ = w.say(&works, id, task, "First.").await.unwrap();
+        let ids = BTreeSet::from([task]);
+        let (store, ben) = (&w.state.store, require_read_scope(&w.ben).unwrap());
+        let seen = store.readable_issue_ids(w.company, &ben, &ids);
+        assert!(seen.await.unwrap().contains(&task));
+        let entry = &w.history(&w.ben, id).await[0];
+        assert_eq!(id_in(&entry["generationIssueId"]), task);
+        let run = id_in(&entry["runId"]);
+
+        w.end_runs().await;
+        let seen = store.readable_issue_ids(w.company, &ben, &ids);
+        assert!(seen.await.unwrap().is_empty());
+        let run = BTreeSet::from([run]);
+        let runs = store.readable_run_ids(w.company, &ben, &run);
+        assert!(runs.await.unwrap().is_empty());
+        let entry = &w.history(&w.ben, id).await[0];
+        assert_eq!(entry["generationIssueId"], json!(null));
+        assert_eq!(entry["runId"], json!(null));
+        let admin = ReadScope::Admin("admin".to_owned());
+        let seen = store.readable_issue_ids(w.company, &admin, &ids);
+        assert!(seen.await.unwrap().contains(&task));
+    }
+
+    #[tokio::test]
+    async fn a_card_that_writes_itself_tries_again_after_a_failure() {
+        let w = World::with_cards().await;
+        w.task("Fix the engine", "blocked", &w.ann, false).await;
+        let policy = json!({ "mode": "interval", "intervalMinutes": 60 });
+        let id = w.written(json!({ "refreshPolicy": policy })).await;
+        let due = "UPDATE status_cards SET next_eval_at = '2026-01-01T00:00:00.000Z'";
+        let fail = "UPDATE heartbeat_runs SET status = 'failed'";
+        w.task("Fix the wheel", "blocked", &w.ann, false).await;
+        for again in [true, true, true, true, false] {
+            w.run(due, &[]).await;
+            assert_eq!(write_due(&w.state).await.unwrap(), 1);
+            w.run(fail, &[]).await;
+            let card = w.card(&w.ann, id).await;
+            assert_eq!(card["state"], "error");
+            assert_eq!(card["nextEvalAt"].is_string(), again);
+        }
+        assert_eq!(write_due(&w.state).await.unwrap(), 0);
+        let (_, asked) = w.ask(&w.ann, id).await.unwrap();
+        let task = id_in(&asked["generatingIssue"]["id"]);
+        let works = w.on(task).await;
+        let _ = w.say(&works, id, task, "Second.").await.unwrap();
+        let card = w.card(&w.ann, id).await;
+        assert_eq!(card["state"], "active");
+        assert!(card["nextEvalAt"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_card_keeps_to_its_tokens_of_the_day() {
+        let w = World::with_cards().await;
+        w.task("Fix the engine", "blocked", &w.ann, false).await;
+        let policy = json!({ "mode": "interval", "intervalMinutes": 60, "dailyTokenCap": 100 });
+        let id = w.written(json!({ "refreshPolicy": policy })).await;
+        w.run(
+            "INSERT INTO cost_events (id, company_id, agent_id, issue_id, provider, model, \
+             input_tokens, output_tokens, amount_sub_cents, occurred_at, created_at) \
+             SELECT 'cost', a.company_id, a.id, u.generation_issue_id, 'some', 'small', 60, 40, \
+             250, u.started_at, u.started_at FROM agents a, status_card_updates u \
+             WHERE u.kind = 'full' LIMIT 1",
+            &[],
+        )
+        .await;
+        w.task("Fix the wheel", "blocked", &w.ann, false).await;
+        w.run(
+            "UPDATE status_cards SET next_eval_at = '2026-01-01T00:00:00.000Z'",
+            &[],
+        )
+        .await;
+        assert_eq!(write_due(&w.state).await.unwrap(), 0);
+        let card = w.card(&w.ann, id).await;
+        assert_eq!(card["state"], "paused_budget");
+        assert_eq!(card["todayTokens"], 100);
+        assert!(card["nextEvalAt"].is_string());
+        // Who asks for it gets it.
+        let (status, _) = w.ask(&w.ann, id).await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn two_who_ask_at_once_get_one_text() {
+        let w = World::with_cards().await;
+        w.task("Fix the engine", "blocked", &w.ann, false).await;
+        let id = w.written(json!({})).await;
+        let (one, two) = tokio::join!(w.ask(&w.ann, id), w.ask(&w.ben, id));
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_eq!(
+            one.1["generatingIssue"]["id"],
+            two.1["generatingIssue"]["id"]
+        );
+        let began = [one.0, two.0];
+        let began = began.iter().filter(|one| **one == StatusCode::ACCEPTED);
+        assert_eq!(began.count(), 1);
+        assert_eq!(w.history(&w.ann, id).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn only_the_run_that_works_on_it_writes_a_card() {
+        let w = World::with_cards().await;
+        let (_, made) = w.add(&w.ann, json!({})).await.unwrap();
+        let (id, task) = (id_in(&made["id"]), id_in(&made["generatingIssueId"]));
+        let works = w.on(task).await;
+        let _ = w.search(&works, id, task).await.unwrap();
+        let as_other = |agent: Uuid, run: Option<Uuid>| Actor::Agent {
+            agent_id: agent,
+            company_id: w.company,
+            responsible_user_id: String::new(),
+            run_id: run,
+            relayed_human_user_id: None,
+        };
+        let run = works.run_id();
+        for who in [
+            as_other(Uuid::now_v7(), run),
+            as_other(w.writer, None),
+            as_other(w.writer, Some(Uuid::now_v7())),
+        ] {
+            assert_eq!(status_of(w.say(&who, id, task, "Mine.").await), 403);
+        }
+        // Its task went on to nobody.
+        w.end_runs().await;
+        assert_eq!(status_of(w.say(&works, id, task, "Late.").await), 403);
+        assert!(w.bodies(&w.ann, id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_agent_has_a_few_cards_and_only_its_own() {
+        let w = World::with_cards().await;
+        let grants = [("tasks:assign".to_owned(), None)];
+        let store = &w.state.store;
+        store
+            .set_principal_grants(w.company, "agent", &w.writer.to_string(), &grants, None)
+            .await
+            .unwrap();
+        let agent = Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: String::new(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let (_, anns) = w.add(&w.ann, json!({})).await.unwrap();
+        let title = json!({ "title": "Mine" });
+        let refused = w.edit(&agent, id_in(&anns["id"]), title.clone()).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("cards they authored"), "{refused}");
+        let mut last = Value::Null;
+        for _ in 0..20 {
+            last = w.add(&agent, json!({})).await.unwrap().1.0;
+        }
+        assert_eq!(status_of(w.add(&agent, json!({})).await), 422);
+        let changed = w.edit(&agent, id_in(&last["id"]), title).await.unwrap();
+        assert_eq!(changed["title"], "Mine");
+        assert_eq!(id_in(&changed["createdByAgentId"]), w.writer);
     }
 
     #[tokio::test]

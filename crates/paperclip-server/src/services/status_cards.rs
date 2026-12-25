@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::status_card_rules::{
-    Before, Change, Decision, Fingerprint, MOST_MENTIONED, Mode, Policy, Seen, Spent, changes,
-    changes_hash, mentions,
+    Before, Change, ChangeKind, Decision, Fingerprint, MOST_MENTIONED, Mode, Policy, Seen, Spent,
+    changes, changes_hash, mentions,
 };
 use crate::AppState;
 use crate::auth::{Actor, EVERYBODY};
@@ -85,15 +85,6 @@ pub(crate) fn watched_by(card: &StatusCard) -> Result<BTreeSet<Uuid>, ApiError> 
     Ok(ids)
 }
 
-/// What the entries of a card since the start of the day used up.
-pub(crate) fn tokens_since(updates: &[CardUpdate], start: &str) -> i64 {
-    updates
-        .iter()
-        .filter(|update| update.started_at.as_str() >= start)
-        .map(|update| update.cost.input_tokens + update.cost.output_tokens)
-        .sum()
-}
-
 pub(crate) fn start_of_day(at: OffsetDateTime) -> String {
     fmt_time(at.date().midnight().assume_utc())
 }
@@ -113,7 +104,8 @@ async fn look(state: &AppState, card: &StatusCard) -> Result<Vec<WatchedTask>, A
         let search = SavedSearch::parse(query)?;
         let found = search_company(state, &reader, card.company, &search).await?;
         let results = found["results"].as_array().into_iter().flatten();
-        ids.extend(results.filter_map(|one| one["issue"]["id"].as_str()?.parse::<Uuid>().ok()));
+        let tasks = results.filter(|one| one["type"] == "issue");
+        ids.extend(tasks.filter_map(|one| one["issue"]["id"].as_str()?.parse::<Uuid>().ok()));
     }
     let store = &state.store;
     let mut tasks = store
@@ -170,7 +162,7 @@ struct Order {
     writer: Uuid,
     title: String,
     description: String,
-    changes: Option<Value>,
+    changes: Value,
     reason: &'static str,
     mutation: &'static str,
 }
@@ -212,6 +204,7 @@ async fn order_searches(state: &AppState, card: &mut StatusCard) -> Result<Order
         trigger: MANUAL.to_owned(),
         prompt: Some(card.prompt.clone()),
         fingerprint: None,
+        told: BTreeSet::new(),
     });
     card.updated_at = fmt_time(now());
     Ok(Order {
@@ -219,7 +212,7 @@ async fn order_searches(state: &AppState, card: &mut StatusCard) -> Result<Order
         writer,
         title: format!("Compile status card: {}", name_of(card)),
         description: told_to_compile(card, id),
-        changes: None,
+        changes: json!([]),
         reason: "status_card_compile_assigned",
         mutation: "status_card.compile_requested",
     })
@@ -390,12 +383,30 @@ async fn try_refresh(
     let after = seen(&tasks);
     let before = fingerprint_of(card.fingerprint.as_ref())?;
     let mut changed = changes(&before, &after);
+    // What left the list because it was closed is not told. The history has
+    // its id, for those who may read it.
+    let gone = changed
+        .iter()
+        .filter(|change| change.change_kind == ChangeKind::Removed);
+    let gone: BTreeSet<Uuid> = gone.map(|change| change.issue_id).collect();
+    let open = store
+        .readable_issue_ids(card.company, &everybody(), &gone)
+        .await?;
+    let closed: BTreeSet<Uuid> = gone.difference(&open).copied().collect();
+    for change in &mut changed {
+        if closed.contains(&change.issue_id) {
+            change.identifier = change.issue_id.to_string();
+            change.title.clear();
+            change.from = None;
+        }
+    }
     changed.retain(|change| policy.triggers.count(change.change_kind));
     if changed.is_empty() && !asked.is_asked() {
         card.pending_changes = 0;
         card.pending_hash = None;
         card.changed_at = None;
         card.state = "active".to_owned();
+        card.failure_reason = None;
         let saved = store.save_status_card(&card, None).await?;
         return Ok(saved.then(|| Asked::waits(card)));
     }
@@ -413,8 +424,9 @@ async fn try_refresh(
         let hour_ago = at - Duration::hours(1);
         let finished = history.iter().filter(written);
         let finished = finished.filter_map(|update| moment(&update.started_at));
+        let used = store.status_card_spent(card.id, &start_of_day(at)).await?;
         let spent = Spent {
-            tokens_today: tokens_since(&history, &start_of_day(at)),
+            tokens_today: used.input_tokens + used.output_tokens,
             finished: finished.filter(|time| *time >= hour_ago).collect(),
             changed_at: since.unwrap_or(at),
         };
@@ -455,6 +467,15 @@ async fn try_refresh(
         true => "full",
         false => "incremental",
     };
+    // A text that is written anew begins without the last one, so that it
+    // does not depend on tasks that left long ago.
+    let last = last.filter(|_| kind == "incremental");
+    let mut told: BTreeSet<Uuid> = after.keys().copied().collect();
+    told.extend(changed.iter().map(|change| change.issue_id));
+    told.retain(|id| !closed.contains(id));
+    if last.is_some() {
+        told.extend(store.latest_sources(card.document).await?);
+    }
     let writer = writer_of(state, &card).await?;
     let id = Uuid::now_v7();
     card.generating = Some(id);
@@ -463,6 +484,7 @@ async fn try_refresh(
         trigger: asked.trigger.to_owned(),
         prompt: None,
         fingerprint: Some(json!(after)),
+        told,
     });
     card.state = "active".to_owned();
     card.failure_reason = None;
@@ -471,12 +493,16 @@ async fn try_refresh(
         _ => "Update",
     };
     let last = last.map_or(Value::Null, |mut last| last["body"].take());
+    let tell: Vec<&Change> = changed
+        .iter()
+        .filter(|change| !closed.contains(&change.issue_id))
+        .collect();
     let order = Order {
         id,
         writer,
         title: format!("{verb} status card: {}", name_of(&card)),
-        description: told_to_write(&card, id, kind, &last, &changed, &tasks),
-        changes: Some(json!(changed)),
+        description: told_to_write(&card, id, kind, &last, &tell, &tasks),
+        changes: json!(changed),
         reason: "status_card_update_assigned",
         mutation: "status_card.refresh_requested",
     };
@@ -547,29 +573,45 @@ pub(crate) async fn save_searches(
     state: &AppState,
     id: Uuid,
     actor: &Actor,
-    new: Searches,
+    new: &Searches,
 ) -> Result<StatusCard, ApiError> {
-    let mut card = card(state, id).await?;
-    let by = writer_to(state, &card, actor, new.task).await?;
+    for _ in 0..TRIES {
+        let card = card(state, id).await?;
+        let by = writer_to(state, &card, actor, new.task).await?;
+        if let Some(saved) = try_save_searches(state, card, &by, new).await? {
+            return Ok(saved);
+        }
+    }
+    Err(superseded())
+}
+
+/// None when somebody else changed the card meanwhile.
+async fn try_save_searches(
+    state: &AppState,
+    mut card: StatusCard,
+    by: &CardWriter,
+    new: &Searches,
+) -> Result<Option<StatusCard>, ApiError> {
     let stamp = fmt_time(now());
     card.queries = new.queries.iter().map(SavedSearch::to_json).collect();
     card.query_version += 1;
     card.query_compiled_at = Some(stamp.clone());
     card.query_compiled_by = Some(by.agent);
     if !card.title_pinned {
-        card.title = Some(new.title);
+        card.title = Some(new.title.clone());
     }
     card.state = "compiling".to_owned();
     card.failure_reason = None;
     card.updated_at = stamp;
-    let store = &state.store;
-    if !store
-        .save_status_card_queries(&card, &by, &new.change_summary)
-        .await?
-    {
-        return Err(superseded());
+    // The writer tries the searches next, and is told of these.
+    let there = seen(&look(state, &card).await?);
+    if let Some(work) = &mut card.work {
+        work.told = there.keys().copied().collect();
+        work.fingerprint = Some(json!(there));
     }
-    Ok(card)
+    let store = &state.store;
+    let saved = store.save_status_card_queries(&card, by, &new.change_summary);
+    Ok(saved.await?.then_some(card))
 }
 
 pub(crate) struct Text {
@@ -587,22 +629,40 @@ pub(crate) async fn save_text(
     actor: &Actor,
     new: &Text,
 ) -> Result<(StatusCard, Uuid), ApiError> {
+    for _ in 0..TRIES {
+        let card = card(state, id).await?;
+        let by = writer_to(state, &card, actor, new.task).await?;
+        if let Some(revision) = try_save_text(state, card, &by, new).await? {
+            return Ok((self::card(state, id).await?, revision));
+        }
+    }
+    Err(superseded())
+}
+
+/// None when somebody else changed the card meanwhile.
+async fn try_save_text(
+    state: &AppState,
+    mut card: StatusCard,
+    by: &CardWriter,
+    new: &Text,
+) -> Result<Option<Uuid>, ApiError> {
     let store = &state.store;
-    let mut card = card(state, id).await?;
-    let by = writer_to(state, &card, actor, new.task).await?;
     let work = card.work.take().ok_or_else(superseded)?;
-    if card.queries.is_empty() {
+    let Some(told) = work.fingerprint.as_ref() else {
         return Err(ApiError::conflict(
             "Compile the status-card query before writing its summary",
         ));
-    }
+    };
     let (names, linked) = mentions(&new.markdown);
     let mut named = store.issue_ids_named(card.company, &names).await?;
     named.extend(linked);
-    // A private task keeps the text from those who may not read it, and is
-    // not watched.
-    let private = store.unreadable_issue_ids(card.company, &everybody(), &named);
-    let private = private.await?;
+    // It is kept from whoever may not read one of the tasks that it names or
+    // that its writer was told of. Those closed to the company are not
+    // watched.
+    let mut sources = store
+        .readable_issue_ids(card.company, &ReadScope::System, &named)
+        .await?;
+    sources.extend(&work.told);
     let open = store
         .watched_tasks(card.company, &everybody(), &named)
         .await?;
@@ -614,33 +674,26 @@ pub(crate) async fn save_text(
             .collect(),
     );
     let there = seen(&look(state, &card).await?);
-    let told = work.fingerprint.as_ref();
-    let mut sources: BTreeSet<Uuid> = private;
-    let mut kept = match told {
-        // What changed since the text was asked for still counts as a change,
-        // except for the tasks that it names.
-        Some(_) => {
-            let mut told = fingerprint_of(told)?;
-            sources.extend(told.keys());
-            told.retain(|id, _| {
-                !before.contains(id) || card.mentioned.contains(id) || there.contains_key(id)
-            });
-            told
-        }
-        None => there.clone(),
-    };
+    // What changed since the text was asked for still counts as a change,
+    // except for the tasks that it names.
+    let mut kept = fingerprint_of(Some(told))?;
+    sources.extend(kept.keys());
+    kept.retain(|id, _| {
+        !before.contains(id) || card.mentioned.contains(id) || there.contains_key(id)
+    });
     for id in &card.mentioned {
         if let Some(now) = there.get(id) {
             kept.insert(*id, now.clone());
         }
     }
-    sources.extend(kept.keys());
+    sources.extend(there.keys());
 
     let (at, policy) = (now(), policy_of(&card)?);
     let stamp = fmt_time(at);
     card.state = "active".to_owned();
     card.generating = None;
     card.failure_reason = None;
+    card.failures = 0;
     let kind = match work.kind.as_str() {
         "incremental" => "incremental",
         _ => "full",
@@ -671,9 +724,7 @@ pub(crate) async fn save_text(
         work: &work,
         sources,
     };
-    let revision = store.save_status_card_text(&card, &by, &text).await?;
-    let revision = revision.ok_or_else(superseded)?;
-    Ok((self::card(state, id).await?, revision))
+    Ok(store.save_status_card_text(&card, by, &text).await?)
 }
 
 /// What of a card is changed.
@@ -904,7 +955,7 @@ fn told_to_write(
     task: Uuid,
     kind: &str,
     last: &Value,
-    changed: &[Change],
+    changed: &[&Change],
     tasks: &[WatchedTask],
 ) -> String {
     let id = card.id;
@@ -914,7 +965,7 @@ fn told_to_write(
     };
     let prompt = untrusted("card-prompt", &json!(card.prompt));
     let last = untrusted("previous-summary", last);
-    let told = |change: &Change| {
+    let told = |change: &&Change| {
         let mut told = json!(change);
         told["title"] = json!(change.title);
         told
