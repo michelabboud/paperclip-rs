@@ -159,6 +159,8 @@ impl Store {
 
     /// Save a sign-in that a program renewed, unless the account has another
     /// one by now, or none. `seen` is the secret and the version it renewed.
+    /// An account that was marked meanwhile works again: another run was refused
+    /// with the sign-in that this one replaces.
     pub async fn renew_ai_credential(
         &self,
         company: Uuid,
@@ -168,9 +170,11 @@ impl Store {
     ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
-            "SELECT g.credential_secret_refs, s.version FROM connection_grants g \
+            "SELECT g.credential_secret_refs, g.connection_id, g.status, s.version \
+             FROM connection_grants g \
              JOIN company_secrets s ON s.company_id = g.company_id AND s.id = ? \
-             WHERE g.company_id = ? AND g.id = ? AND g.status = 'active' \
+             WHERE g.company_id = ? AND g.id = ? \
+               AND g.status IN ('active', 'needs_reauthorization') \
                AND s.deleted_at IS NULL AND s.status = 'active'",
         )
         .bind(secret.to_string())
@@ -199,6 +203,27 @@ impl Store {
             None,
         )
         .await?;
+        if text(&row, "status")? != "active" {
+            let stamp = fmt_time(now());
+            sqlx::query(
+                "UPDATE connection_grants SET status = 'active', updated_at = ? \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(&stamp)
+            .bind(company.to_string())
+            .bind(grant.to_owned())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE tool_connections SET health_status = 'ok', health_message = NULL, \
+                 updated_at = ? WHERE company_id = ? AND id = ?",
+            )
+            .bind(&stamp)
+            .bind(company.to_string())
+            .bind(text(&row, "connection_id")?)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -206,12 +231,15 @@ impl Store {
     /// Mark an account whose sign-in the provider does not take any more, so
     /// that nothing works with it until somebody signs in again. False when it
     /// has another sign-in than the one that was `seen`, or does not work
-    /// already (TS `markAuthenticationFailed`).
+    /// already (TS `markAuthenticationFailed`). With `unless_lent` also when
+    /// another run works with it: that one may have renewed the sign-in, and
+    /// saves it when it ends.
     pub async fn refuse_ai_sign_in(
         &self,
         company: Uuid,
         (connection, grant): (&str, &str),
         (secret, version): (Uuid, i64),
+        unless_lent: bool,
         by: &AiActor<'_>,
     ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
@@ -238,6 +266,21 @@ impl Store {
         });
         if !is_its || row.try_get::<i64, _>("version")? != version {
             return Ok(false);
+        }
+        if unless_lent {
+            let others: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? \
+                 AND status = 'running' AND id <> ? \
+                 AND json_extract(context_snapshot, '$.aiConnection.grantId') = ?",
+            )
+            .bind(company.to_string())
+            .bind(by.run_id.map(|run| run.to_string()).unwrap_or_default())
+            .bind(grant.to_owned())
+            .fetch_one(&mut *tx)
+            .await?;
+            if others > 0 {
+                return Ok(false);
+            }
         }
         let config = stored_json("config", &text(&row, "config")?)?;
         let stamp = fmt_time(now());
@@ -287,7 +330,7 @@ impl Store {
         .bind(task.to_string())
         .fetch_optional(self.pool())
         .await?;
-        id.map(|id| parse_uuid("id", &id)).transpose()
+        id.map(|id| stored_uuid("id", &id)).transpose()
     }
 
     /// Keep with a run which account it works with.

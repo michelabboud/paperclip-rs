@@ -4295,11 +4295,13 @@ pub(crate) async fn adopt_handler(
     let managed = managed_by(&state, &loaded.issue, &loaded.interaction, &payload).await?;
     let managed = managed.filter(|managed| managed.is_new && payload["purpose"] == "ai");
     let managed = managed.ok_or_else(changed)?;
-    if loaded.issue.assignee_agent_id != Some(agent) {
-        return Err(ApiError::conflict(
+    let require_task = |loaded: &LoadedIntent| match loaded.issue.assignee_agent_id {
+        Some(assignee) if assignee == agent => Ok(()),
+        _ => Err(ApiError::conflict(
             "Connection request no longer belongs to an active task",
-        ));
-    }
+        )),
+    };
+    require_task(&loaded)?;
     let owner = owner_of(&state, &managed.agent);
     // Whoever may not change these settings gets none of what they hide.
     require_host_right(&actor, &owner, &managed.agent.adapter_config)?;
@@ -4311,10 +4313,26 @@ pub(crate) async fn adopt_handler(
         ));
     }
     let before = settings_as_read(&state, &managed.agent).await?;
+    // Filed first, as it starts a program.
+    let tested = json!({
+        "adapterType": managed.agent.adapter_type.as_str(),
+        "connectionIntentId": interaction_id,
+    });
+    let entity = ("agent", agent);
+    note_change(
+        &state,
+        &actor,
+        company,
+        "agent.setup_tested",
+        entity,
+        &tested,
+    )
+    .await;
     says_hello_with(&state, &actor, &managed, &user_id).await?;
     // That takes a while, in which everything can change.
     let (loaded, _) = addressed_intent(&state, &actor, &raw_id).await?;
     require_pending(&loaded)?;
+    require_task(&loaded)?;
     assert_company_permission(&state, &actor, company, "agents:configure").await?;
     assert_write_access(&state, company, &user_id, bypass).await?;
     let mut runtime = managed.agent.runtime_config.clone();
@@ -4332,7 +4350,6 @@ pub(crate) async fn adopt_handler(
     let body = json!({ "runtimeConfig": runtime });
     let updated = save_settings(&state, &managed.agent, &body, change).await?;
     let details = json!({ "connectionIntentId": interaction_id, "aiConnectionAdopted": true });
-    let entity = ("agent", agent);
     note_change(&state, &actor, company, "agent.updated", entity, &details).await;
     let managed = Managed {
         agent: updated,
@@ -5169,7 +5186,7 @@ pub(crate) async fn complete_handler(
     Ok(json_response(StatusCode::OK, interaction))
 }
 
-async fn decline_handler(
+pub(crate) async fn decline_handler(
     State(state): State<AppState>,
     actor: Actor,
     Path(raw_id): Path<String>,

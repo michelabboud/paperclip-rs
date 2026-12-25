@@ -230,6 +230,16 @@ pub(crate) mod tests {
     /// Run the agent once on a new task of this person.
     pub(crate) async fn works_for(w: &World, person: &crate::auth::Actor) -> HeartbeatRun {
         let task = w.task("Do it", "todo", person, false).await;
+        works_on(w, task, person, &json!({})).await
+    }
+
+    /// Run the agent once on this task, with what woke it.
+    pub(crate) async fn works_on(
+        w: &World,
+        task: Uuid,
+        person: &crate::auth::Actor,
+        why: &Value,
+    ) -> HeartbeatRun {
         let (agent, text) = (w.writer.to_string(), task.to_string());
         w.run(
             "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
@@ -237,14 +247,13 @@ pub(crate) mod tests {
         )
         .await;
         let store = &w.state.store;
-        let none = json!({});
         let run = wake(
             store,
             w.company,
             w.writer,
             Some(task),
             "test",
-            &none,
+            why,
             None,
             None,
             None,

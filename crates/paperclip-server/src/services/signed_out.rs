@@ -1,6 +1,7 @@
 //! Whether a program failed because its sign-in does not work (P76; TS
 //! `ai-auth-failure.ts` and the `parse.ts` of the adapters).
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -12,6 +13,23 @@ fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("a pattern that is written here")
 }
 
+/// How long an error is, at least, that is only the end of standard error. The
+/// ACP engine takes the last 500 characters, without the space around them.
+const CUT: usize = 400;
+
+/// What of `error` the program did not take from standard error. Some have no
+/// other word for why they failed (Hermes, the ACP engine), and tools write
+/// there as well.
+fn own_words(error: &str, rest: &str) -> String {
+    let is_cut = error.chars().count() >= CUT && rest.trim_end().ends_with(error.trim());
+    if is_cut {
+        return String::new();
+    }
+    let written: HashSet<&str> = rest.lines().map(str::trim).collect();
+    let own = error.lines().filter(|line| !written.contains(line.trim()));
+    own.collect::<Vec<_>>().join("\n")
+}
+
 /// The code of a run that ended so. `error` is why the program says it failed,
 /// and `rest` what it wrote beside its answer.
 pub(crate) fn code(adapter: &str, error: &str, rest: &str) -> Option<&'static str> {
@@ -19,7 +37,7 @@ pub(crate) fn code(adapter: &str, error: &str, rest: &str) -> Option<&'static st
     // in to themselves.
     static ASKS: LazyLock<Regex> = LazyLock::new(|| {
         pattern(
-            r"(?i)not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+(?:auth\s+)?login|/login)|run\s+`?codex\s+login|run\s+`?gemini\s+auth|login\s+required|requires\s+login|please\s+authenticate|invalid\s+api\s+key[\s\S]{0,120}(?:/login|claude\s+login|log\s+in)",
+            r"(?i)not\s+logged\s+in\b|please\s+log\s+in|please\s+run\s+(?:`?claude\s+(?:auth\s+)?login|/login)|run\s+`?codex\s+login|run\s+`?gemini\s+auth|login\s+required|requires\s+login|please\s+authenticate|invalid\s+api\s+key[\s\S]{0,120}(?:/login|claude\s+login|log\s+in)",
         )
     });
     static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
@@ -54,6 +72,7 @@ pub(crate) fn code(adapter: &str, error: &str, rest: &str) -> Option<&'static st
         _ => return None,
     };
     let asks = ASKS.is_match(error) || ASKS.is_match(rest);
+    let own = own_words(error, rest);
     if adapter == "codex_local" {
         for (pattern, code) in [
             (&REUSED, "refresh_token_reused"),
@@ -61,12 +80,12 @@ pub(crate) fn code(adapter: &str, error: &str, rest: &str) -> Option<&'static st
             (&INVALID, "refresh_token_invalidated"),
         ] {
             // Its tools have such tokens as well.
-            if pattern.is_match(error) || (asks && pattern.is_match(rest)) {
+            if pattern.is_match(&own) || (asks && pattern.is_match(rest)) {
                 return Some(code);
             }
         }
     }
-    (asks || REFUSED.is_match(error)).then_some(code)
+    (asks || REFUSED.is_match(&own)).then_some(code)
 }
 
 /// Whether a run with this code can work once somebody signs in.
@@ -152,11 +171,46 @@ mod tests {
                 None,
             ),
             ("claude_local", "exit code 1401", "", None),
+            // These have standard error for their error.
+            (
+                "hermes_local",
+                "github: error 401 Unauthorized\nTask failed",
+                "start\ngithub: error 401 Unauthorized\nTask failed\nbye",
+                None,
+            ),
+            (
+                "hermes_local",
+                "Error: please log in",
+                "Error: please log in",
+                Some("authentication_required"),
+            ),
+            (
+                "hermes_local",
+                "API error: 401 Unauthorized",
+                "bye",
+                Some("authentication_required"),
+            ),
+            (
+                "codex_local",
+                "tool: invalid_grant",
+                "tool: invalid_grant\n",
+                None,
+            ),
+            (
+                "claude_local",
+                "gh: You are not logged into any GitHub hosts",
+                "",
+                None,
+            ),
             ("process", "401 Unauthorized", "", None),
         ] {
             assert_eq!(code(adapter, error, rest), is, "{error} {rest}");
             assert!(is.is_none_or(is_repairable));
         }
+        // The first line of it is not whole.
+        let rest = format!("tool: {} 401 Unauthorized\nit ended\n", "x".repeat(600));
+        let cut = &rest.trim_end()[rest.trim_end().len() - 500..];
+        assert_eq!(code("gemini_local", cut, &rest), None);
         assert!(is_repairable(NO_ACCOUNT));
         assert!(!is_repairable("provider_quota"));
     }
