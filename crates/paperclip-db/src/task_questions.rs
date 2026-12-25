@@ -204,7 +204,8 @@ impl Store {
     }
 
     /// Tell that a question is answered, which is saved by then, and have its
-    /// task go on. The company is locked by then (`begin_tree_write`). Returns the last entry in the log, and whether it does.
+    /// task go on. The company is locked by then (`begin_tree_write`).
+    /// Returns the last entry in the log, and whether it does.
     pub async fn after_answer_on(
         conn: &mut AnyConnection,
         question: &Value,

@@ -127,6 +127,7 @@ pub mod routes_routine_offers;
 pub mod routes_routines;
 pub mod routes_runner;
 pub mod routes_scheduler_heartbeats;
+pub mod routes_schedules;
 pub mod routes_secret_addresses;
 pub mod routes_secrets;
 pub mod routes_setup_progress_read;
@@ -470,6 +471,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_task_claims::routes())
         .merge(routes_task_handling::routes())
         .merge(routes_task_questions::routes())
+        .merge(routes_schedules::routes())
         .merge(routes_program_posts::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
@@ -1787,6 +1789,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/tasks/claim",
         &["post"],
         "Take a task that is free for a while",
+    ),
+    (
+        "/api/companies/{companyId}/schedules",
+        &["get", "post"],
+        "What is posted later, once or again and again",
+    ),
+    (
+        "/api/companies/{companyId}/schedules/{id}",
+        &["delete"],
+        "Cancel what is posted later",
     ),
     (
         "/api/issues/{id}/claim/renew",

@@ -2357,7 +2357,7 @@ async fn answer(
         return Ok(json_response(StatusCode::OK, said));
     }
     body.client_request_id = key.clone();
-    body.only_says = !program.may("write");
+    body.only_says |= !program.may("write");
     body.program = Some(ProgramComment {
         actor: event_actor(&caller, &program),
         labels,
@@ -2377,6 +2377,30 @@ async fn answer(
     };
     let said = answer_view(&state, actor, &issue, said).await?;
     Ok(json_response(status, said))
+}
+
+/// Say what somebody asked for before, as if they came now. `key` is told only
+/// once. It does not take the task up again, and with `is_quiet` wakes nobody.
+pub(crate) async fn say_later(
+    state: &AppState,
+    caller: Caller,
+    task: Uuid,
+    (text, labels, key): (String, BTreeMap<String, String>, String),
+    is_quiet: bool,
+) -> Result<(), ApiError> {
+    let body = CommentBody {
+        more: ProgramWords {
+            labels: Some(labels),
+            idempotency_key: Some(key),
+            ..ProgramWords::default()
+        },
+        only_says: true,
+        is_quiet,
+        ..CommentBody::saying(text)
+    };
+    to_the_end(answer(state.clone(), caller, task.to_string(), body))
+        .await
+        .map(|_| ())
 }
 
 /// A task by its id or its name that a program may read and do this to.

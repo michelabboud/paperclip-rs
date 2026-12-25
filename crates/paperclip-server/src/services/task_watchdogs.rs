@@ -317,7 +317,8 @@ pub(crate) async fn may_ask(
         | [
             "companies",
             _,
-            "agents" | "agent-hires" | "built-in-agents" | "routines" | "status-cards",
+            "agents" | "agent-hires" | "built-in-agents" | "routines" | "status-cards"
+            | "schedules",
             ..,
         ] => ("", None),
         _ => return Ok(()),

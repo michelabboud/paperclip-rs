@@ -70,6 +70,7 @@ pub mod routine_revisions;
 pub mod routine_variables;
 pub mod run_logs;
 pub mod run_retries;
+pub mod scheduled_posts;
 pub mod secret_removal;
 pub mod sidebar_counts;
 pub mod standing_checks;
@@ -815,6 +816,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0168_task_claims",
         include_str!("../migrations/0168_task_claims.sql"),
+    ),
+    (
+        "0169_scheduled_posts",
+        include_str!("../migrations/0169_scheduled_posts.sql"),
     ),
 ];
 

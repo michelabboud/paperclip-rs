@@ -262,6 +262,7 @@ async fn main() -> Result<()> {
         ));
     }
     workspace_jobs.spawn(paperclip_server::routes_task_claims::watch(state.clone()));
+    workspace_jobs.spawn(paperclip_server::routes_schedules::watch(state.clone()));
     workspace_jobs.spawn(paperclip_server::services::run_retries::watch(
         state.store.clone(),
         shutdown.clone(),

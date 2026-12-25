@@ -71,13 +71,13 @@ pub fn routes() -> Router<AppState> {
 /// A time as a number of milliseconds or as `5m`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
-enum Span {
+pub(crate) enum Span {
     Millis(f64),
     Text(String),
 }
 
 impl Span {
-    fn seconds(&self) -> Result<f64, ApiError> {
+    pub(crate) fn seconds(&self) -> Result<f64, ApiError> {
         let millis = match self {
             Self::Millis(millis) => Some(*millis),
             Self::Text(text) => duration(text),
@@ -912,7 +912,7 @@ async fn may_move(state: &AppState, actor: &Actor, issue: &Issue) -> Result<(), 
 }
 
 /// The channel that somebody moves a task to.
-fn channel_to(
+pub(crate) fn channel_to(
     caller: &Caller,
     program: &Program,
     named: Option<&str>,

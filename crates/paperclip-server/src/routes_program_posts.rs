@@ -204,7 +204,16 @@ async fn file(
     Path(company): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let company = path_uuid(&company)?;
+    file_post(state, caller, path_uuid(&company)?, body).await
+}
+
+/// File what somebody says in a channel, now or as they asked for before.
+pub(crate) async fn file_post(
+    state: AppState,
+    caller: Caller,
+    company: Uuid,
+    body: Value,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let does = match body["status"].as_str() {
         Some("todo") => "tasks.create",
         _ => "post",

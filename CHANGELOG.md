@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Programs and people have something posted later, once or again and again, in a
+  channel or on a task. It ends when who asked for it could not do it any more.
 - Programs ask something on a task, which waits until a person or an agent has
   answered, and then goes on.
 - Programs hand tasks on, give them to agents, cancel and reopen them, and have
