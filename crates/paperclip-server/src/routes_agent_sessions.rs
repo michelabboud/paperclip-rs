@@ -256,6 +256,8 @@ mod tests {
             }
             w.run("UPDATE heartbeat_run_events SET log_end = NULL", &[])
                 .await;
+            w.run("UPDATE heartbeat_runs SET log_bytes = NULL", &[])
+                .await;
         }
         // The end of it, from the begin of a line.
         let near = (whole.len() - 3).to_string();
@@ -378,5 +380,70 @@ mod tests {
         let one = json!({ "taskKey": own });
         let done = w.forgets(ben, one).await.unwrap().0;
         assert_eq!(done["clearedTaskSessions"], 0);
+        // All are forgotten, but how many is not told.
+        let left = async || {
+            let store = &w.state.store;
+            let left = store.task_session(w.writer, own, "claude_local").await;
+            left.unwrap().is_some()
+        };
+        assert!(left().await);
+        let done = w.forgets(ben, json!({})).await.unwrap().0;
+        assert_eq!(done["clearedTaskSessions"], 0);
+        assert!(!left().await);
+    }
+
+    #[tokio::test]
+    async fn what_a_session_read_is_forgotten_under_each_of_its_ids() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        let task = w.task("Work", "todo", &w.ann, false).await;
+        let first = w.had_session(task, "s-1").await;
+        // Has a new run go on with the last session, and gives what it is to keep.
+        let goes_on = async |to: &'static str, from: &'static str| {
+            let run = w.failed_run(w.writer, Some(task)).await;
+            w.run(
+                "UPDATE heartbeat_runs SET status = 'running', finished_at = NULL WHERE id = ?",
+                &[&run],
+            )
+            .await;
+            let run = store.get_run(run.parse().unwrap()).await.unwrap();
+            let last = store.task_session(w.writer, task, "claude_local").await;
+            let last = last.unwrap().unwrap();
+            assert_eq!(last.session, from);
+            assert!(store.resume_session(run.id, &last).await.unwrap());
+            let ended = EndedSession {
+                task,
+                adapter: "claude_local",
+                session: to,
+                cwd: "/work",
+                digest: "digest",
+                resumed: Some(from),
+                error: None,
+            };
+            (run, last, ended)
+        };
+        let (second, _, ended) = goes_on("s-2", "s-1").await;
+        assert!(store.keep_session(&second, &ended).await.unwrap());
+        // The last one still works when the content of the first is deleted.
+        let (third, last, ended) = goes_on("s-3", "s-2").await;
+        let scrub = async || {
+            let at = "2026-12-25T00:00:00.000Z";
+            let done = store.finish_run_scrub(w.company, &first.to_string(), at);
+            done.await.unwrap()
+        };
+        assert!(scrub().await);
+        let left = store.task_session(w.writer, task, "claude_local").await;
+        assert!(left.unwrap().is_none());
+        assert!(!store.resume_session(first, &last).await.unwrap());
+        assert!(!store.keep_session(&third, &ended).await.unwrap());
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM heartbeat_runs WHERE \
+             COALESCE(session_id_before, session_id_after, session_root) IS NOT NULL",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+        assert!(!scrub().await);
     }
 }

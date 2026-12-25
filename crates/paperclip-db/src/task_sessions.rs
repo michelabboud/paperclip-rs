@@ -70,26 +70,88 @@ fn shown_session(row: &AnyRow) -> StoreResult<Value> {
     }))
 }
 
-/// Sessions with these ids are not gone on with, as what was in them is to be
-/// forgotten.
+/// Forget these sessions of an agent, and all that go on from the same first
+/// one: whatever their ids, they remember what was in it. In one transaction,
+/// or a run could go on with one of them meanwhile. Whether there was any.
 pub(super) async fn forget_sessions_on(
     conn: &mut AnyConnection,
     company: Uuid,
     agent: &str,
-    sessions: &[String],
+    mut sessions: Vec<String>,
+    root: Option<&str>,
 ) -> StoreResult<bool> {
-    let mut forgot = false;
-    for session in sessions {
-        let gone = sqlx::query(
-            "DELETE FROM agent_task_sessions \
-             WHERE company_id = ? AND agent_id = ? AND session_id = ?",
-        )
-        .bind(company.to_string())
-        .bind(agent.to_owned())
-        .bind(session.clone())
-        .execute(&mut *conn)
-        .await?;
-        forgot |= gone.rows_affected() > 0;
+    let whose = [company.to_string(), agent.to_owned()];
+    if let Some(root) = root {
+        let sql = "SELECT session_id_before, session_id_after FROM heartbeat_runs \
+                   WHERE company_id = ? AND agent_id = ? AND session_root = ?";
+        let values = whose.iter().cloned().chain([root.to_owned()]);
+        let rows = ask!(sql.to_owned(), values).fetch_all(&mut *conn).await?;
+        let mut found = vec![root.to_owned()];
+        for row in &rows {
+            found.extend(opt_text(row, "session_id_before")?);
+            found.extend(opt_text(row, "session_id_after")?);
+        }
+        for session in found {
+            if !sessions.contains(&session) {
+                sessions.push(session);
+            }
+        }
+    }
+    if sessions.is_empty() {
+        return Ok(false);
+    }
+    let marks = vec!["?"; sessions.len()].join(", ");
+    let with = |times: usize| {
+        let sessions = std::iter::repeat_n(&sessions, times).flatten();
+        sessions.cloned().collect::<Vec<_>>()
+    };
+    let sql = format!(
+        "DELETE FROM agent_task_sessions WHERE company_id = ? AND agent_id = ? \
+         AND (session_id IN ({marks}) OR session_root IN ({marks}))"
+    );
+    let values = whose.iter().cloned().chain(with(2));
+    let gone = ask!(sql, values).execute(&mut *conn).await?;
+    let mut forgot = gone.rows_affected() > 0;
+
+    let without = |column: &str| {
+        format!("{column} = CASE WHEN {column} IN ({marks}) THEN NULL ELSE {column} END")
+    };
+    let sql = format!(
+        "UPDATE heartbeat_runs SET {}, {}, {} WHERE company_id = ? AND agent_id = ? \
+         AND (session_id_before IN ({marks}) OR session_id_after IN ({marks}) \
+           OR session_root IN ({marks}))",
+        without("session_id_before"),
+        without("session_id_after"),
+        without("session_root"),
+    );
+    let values = with(3).into_iter().chain(whose.clone()).chain(with(3));
+    let gone = ask!(sql, values).execute(&mut *conn).await?;
+    forgot |= gone.rows_affected() > 0;
+
+    let sql = format!(
+        "SELECT id, result_json FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
+         AND (json_extract(result_json, '$.sessionId') IN ({marks}) \
+           OR json_extract(result_json, '$.session_id') IN ({marks}))"
+    );
+    let values = whose.iter().cloned().chain(with(2));
+    let rows = ask!(sql, values).fetch_all(&mut *conn).await?;
+    for row in rows {
+        let result = opt_text(&row, "result_json")?.unwrap_or_default();
+        let Ok(Value::Object(mut result)) = serde_json::from_str(&result) else {
+            continue;
+        };
+        for key in ["sessionId", "session_id"] {
+            let named = result.get(key).and_then(Value::as_str);
+            if named.is_some_and(|named| sessions.iter().any(|session| session == named)) {
+                result.remove(key);
+            }
+        }
+        sqlx::query("UPDATE heartbeat_runs SET result_json = ? WHERE id = ?")
+            .bind(Value::Object(result).to_string())
+            .bind(text(&row, "id")?)
+            .execute(&mut *conn)
+            .await?;
+        forgot = true;
     }
     Ok(forgot)
 }
@@ -124,11 +186,13 @@ impl Store {
     /// Has a run go on with a session, unless that was forgotten meanwhile.
     pub async fn resume_session(&self, run: Uuid, from: &TaskSession) -> StoreResult<bool> {
         let done = sqlx::query(
-            "UPDATE heartbeat_runs SET session_id_before = ? \
+            "UPDATE heartbeat_runs SET session_id_before = ?, session_root = \
+               (SELECT s.session_root FROM agent_task_sessions s WHERE s.id = ?) \
              WHERE id = ? AND status = 'running' AND EXISTS (SELECT 1 FROM agent_task_sessions s \
                WHERE s.id = ? AND s.session_id = ? AND s.agent_id = heartbeat_runs.agent_id)",
         )
         .bind(from.session.clone())
+        .bind(from.id.clone())
         .bind(run.to_string())
         .bind(from.id.clone())
         .bind(from.session.clone())
@@ -139,10 +203,12 @@ impl Store {
 
     /// The run does not go on with a session after all.
     pub async fn leave_session(&self, run: Uuid) -> StoreResult<()> {
-        sqlx::query("UPDATE heartbeat_runs SET session_id_before = NULL WHERE id = ?")
-            .bind(run.to_string())
-            .execute(self.pool())
-            .await?;
+        sqlx::query(
+            "UPDATE heartbeat_runs SET session_id_before = NULL, session_root = NULL WHERE id = ?",
+        )
+        .bind(run.to_string())
+        .execute(self.pool())
+        .await?;
         Ok(())
     }
 
@@ -157,13 +223,15 @@ impl Store {
         let mut tx = self.begin_write().await?;
         // What was forgotten left no trace on the runs that had it.
         let noted = sqlx::query(
-            "UPDATE heartbeat_runs SET session_id_after = ? \
+            "UPDATE heartbeat_runs SET session_id_after = ?, \
+               session_root = COALESCE(session_root, ?) \
              WHERE id = ? AND status IN ('running', 'cancelled') \
                AND COALESCE(session_id_before, '') = ? \
                AND NOT EXISTS (SELECT 1 FROM agent_session_resets x \
                  WHERE x.agent_id = heartbeat_runs.agent_id \
                    AND x.reset_at > COALESCE(heartbeat_runs.started_at, ''))",
         )
+        .bind(ended.session.to_owned())
         .bind(ended.session.to_owned())
         .bind(run.id.to_string())
         .bind(ended.resumed.unwrap_or_default().to_owned())
@@ -174,10 +242,13 @@ impl Store {
         }
         sqlx::query(
             "INSERT INTO agent_task_sessions (id, company_id, agent_id, issue_id, adapter_type, \
-               session_id, cwd, settings_digest, last_run_id, last_error, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+               session_id, session_root, cwd, settings_digest, last_run_id, last_error, \
+               created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, \
+               (SELECT r.session_root FROM heartbeat_runs r WHERE r.id = ?), ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (agent_id, issue_id, adapter_type) DO UPDATE SET \
-               session_id = excluded.session_id, cwd = excluded.cwd, \
+               session_id = excluded.session_id, session_root = excluded.session_root, \
+               cwd = excluded.cwd, \
                settings_digest = excluded.settings_digest, last_run_id = excluded.last_run_id, \
                last_error = excluded.last_error, updated_at = excluded.updated_at",
         )
@@ -187,6 +258,7 @@ impl Store {
         .bind(ended.task.to_string())
         .bind(ended.adapter.to_owned())
         .bind(ended.session.to_owned())
+        .bind(run.id.to_string())
         .bind(ended.cwd.to_owned())
         .bind(ended.digest.to_owned())
         .bind(run.id.to_string())
@@ -262,7 +334,8 @@ impl Store {
     }
 
     /// Have an agent forget its sessions, all or those of a task by its id or
-    /// number, if `scope` may read it. How many there were.
+    /// number, if `scope` may read it. How many there were on tasks that it
+    /// may read.
     pub async fn reset_sessions(
         &self,
         company: Uuid,
@@ -281,9 +354,18 @@ impl Store {
         .bind(fmt_time(now()))
         .execute(&mut *tx)
         .await?;
+        let readable = issue_read_condition("i", scope);
+        let sql = format!(
+            "SELECT s.id FROM agent_task_sessions s JOIN issues i ON i.id = s.issue_id \
+             WHERE s.company_id = ? AND s.agent_id = ? AND {}",
+            readable.sql
+        );
+        let whose = vec![company.to_string(), agent.to_string()];
+        let shown = ask!(sql, whose.clone().into_iter().chain(readable.binds));
+        let shown = shown.fetch_all(&mut *tx).await?.len();
         let mut sql =
             "DELETE FROM agent_task_sessions WHERE company_id = ? AND agent_id = ?".to_owned();
-        let mut values = vec![company.to_string(), agent.to_string()];
+        let mut values = whose;
         if let Some(task) = task {
             let readable = issue_read_condition("i", scope);
             sql.push_str(&format!(
@@ -307,7 +389,8 @@ impl Store {
         )
         .await?;
         tx.commit().await?;
-        Ok(gone.rows_affected() as i64)
+        // Of those on other tasks nothing is told.
+        Ok((shown as i64).min(gone.rows_affected() as i64))
     }
 
     /// How it stands with an agent at work: its last run and session, and what

@@ -6,6 +6,14 @@
 -- began before this have neither.
 ALTER TABLE heartbeat_runs ADD COLUMN log_bytes BIGINT;
 ALTER TABLE heartbeat_run_events ADD COLUMN log_end BIGINT;
+CREATE INDEX IF NOT EXISTS heartbeat_run_events_log_end_idx
+  ON heartbeat_run_events (run_id, log_end) WHERE log_end IS NOT NULL;
+
+-- The first of the sessions that a run goes on from. Some programs give a new
+-- id at each run, and all of them remember what the first one read.
+ALTER TABLE heartbeat_runs ADD COLUMN session_root TEXT;
+CREATE INDEX IF NOT EXISTS heartbeat_runs_session_root_idx
+  ON heartbeat_runs (session_root) WHERE session_root IS NOT NULL;
 
 -- The session an agent goes on with at its next run on a task. The digest
 -- stands for all that has to be the same for that.
@@ -16,6 +24,7 @@ CREATE TABLE IF NOT EXISTS agent_task_sessions (
   issue_id TEXT NOT NULL REFERENCES issues (id) ON DELETE CASCADE,
   adapter_type TEXT NOT NULL,
   session_id TEXT NOT NULL,
+  session_root TEXT NOT NULL,
   cwd TEXT NOT NULL,
   settings_digest TEXT NOT NULL,
   last_run_id TEXT REFERENCES heartbeat_runs (id) ON DELETE SET NULL,

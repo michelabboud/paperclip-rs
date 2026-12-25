@@ -194,6 +194,9 @@ fn names_in(text: &str, found: &mut BTreeSet<String>) {
                 found.insert(id.to_string());
             }
         }
+        // An id may also be written without its dashes.
+        let whole = parts.iter().filter(|part| part.len() == 32);
+        found.extend(whole.filter_map(|id| Uuid::parse_str(id).ok().map(|id| id.to_string())));
         for pair in parts.windows(2) {
             let is_number =
                 !pair[1].is_empty() && pair[1].bytes().all(|byte| byte.is_ascii_digit());
@@ -445,6 +448,16 @@ async fn export(
 mod tests {
     use super::*;
     use crate::routes_summary_slots::tests::{World, status_of};
+
+    #[test]
+    fn ids_are_found_however_they_are_written() {
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        for text in [format!("at {id}."), format!("x-{}", id.replace('-', ""))] {
+            let mut found = BTreeSet::new();
+            names_in(&text, &mut found);
+            assert!(found.contains(id), "{text}");
+        }
+    }
 
     impl World {
         async fn noted(&self, action: &str, about: (&str, &str), run: Option<Uuid>, more: Value) {
