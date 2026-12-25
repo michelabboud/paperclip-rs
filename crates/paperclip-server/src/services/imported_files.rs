@@ -139,9 +139,9 @@ pub(crate) struct ImportedFiles {
     types: Vec<String>,
     room: u64,
     left_out: usize,
-    /// SVG files that were cleaned, by their paths, as that takes a while. None
-    /// for those that cannot be.
-    cleaned: HashMap<String, Option<Arc<Vec<u8>>>>,
+    /// SVG files that were cleaned, by their paths, as that takes a while, or why
+    /// they are not taken. Only those that are taken stay in memory.
+    cleaned: HashMap<String, Result<Arc<Vec<u8>>, Option<String>>>,
     wanted: Vec<Wanted>,
     pictures: HashMap<String, Uuid>,
     pub logo: Option<Uuid>,
@@ -209,18 +209,31 @@ impl ImportedFiles {
             self.left_out += 1;
             return Err(None);
         }
-        let mut clean = None;
-        if what.kind == file_types::SVG {
-            let made = self.cleaned.entry(of.0.to_owned()).or_insert_with(|| {
-                let made = svg::clean(&bytes_of(of.1)?)?;
-                Some(Arc::new(made.into_bytes()))
-            });
-            clean = made.clone();
-            if clean.is_none() {
-                return Err(Some("its SVG cannot be shown safely".to_owned()));
-            }
+        if what.kind != file_types::SVG {
+            return self.want(of, None, what).map(|(id, _)| id);
         }
-        self.want(of, clean, what).map(|(id, _)| id)
+        let clean = match self.cleaned.get(of.0) {
+            Some(Err(None)) => {
+                self.left_out += 1;
+                Err(None)
+            }
+            Some(known) => known.clone(),
+            None => {
+                let made = bytes_of(of.1).and_then(|raw| svg::clean(&raw));
+                let made = made.map(|made| Arc::new(made.into_bytes()));
+                made.ok_or_else(|| Some("its SVG cannot be shown safely".to_owned()))
+            }
+        };
+        let taken = clean.and_then(|clean| {
+            let (id, _) = self.want(of, Some(clean.clone()), what)?;
+            Ok((id, clean))
+        });
+        let (id, known) = match taken {
+            Ok((id, clean)) => (Ok(id), Ok(clean)),
+            Err(why) => (Err(why.clone()), Err(why)),
+        };
+        self.cleaned.insert(of.0.to_owned(), known);
+        id
     }
 
     /// The logo of a new company.
@@ -296,6 +309,8 @@ impl ImportedFiles {
                 Err(None) => {}
             }
         }
+        // They are freed one after another as soon as they are kept.
+        self.cleaned.clear();
     }
 
     /// Have the texts of tasks and all that is text among the files show the
@@ -521,7 +536,9 @@ mod tests {
         let manifest = json!({ "embeddedAssets": all });
         let (mut own, mut warnings) = (ImportedFiles::of(&files, &config()), Vec::new());
         own.take_pictures(&files, &manifest, &mut warnings);
-        assert_eq!((own.cleaned.len(), own.left_out), (2, 5));
+        assert_eq!((own.cleaned.len(), own.left_out), (0, 5));
+        let clean = |at: usize| own.wanted[at].clean.as_ref().unwrap();
+        assert!(Arc::ptr_eq(clean(0), clean(MOST_FILES / 2 - 1)));
         assert_eq!(
             (own.wanted.len(), warnings.len()),
             (MOST_FILES / 2, MOST_FILES / 2)
@@ -535,6 +552,21 @@ mod tests {
             space: String::new(),
         }));
         assert_eq!(own.attach(&files, &good_hash, of_text("s")), Err(None));
+
+        // One for which there is no room does not stay in memory.
+        let mut own = ImportedFiles::of(&files, &config());
+        own.room = 1;
+        for left_out in 1..3 {
+            let what = Use {
+                name: None,
+                kind: file_types::SVG.to_owned(),
+                space: "s".to_owned(),
+            };
+            let path = blob(&good_hash);
+            let taken = own.want_picture((&path, &files[&path]), what);
+            assert_eq!((taken, own.left_out), (Err(None), left_out));
+            assert_eq!(own.cleaned[&path], Err(None));
+        }
     }
 
     #[test]
