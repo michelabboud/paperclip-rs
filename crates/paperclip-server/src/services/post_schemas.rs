@@ -6,13 +6,13 @@
 use std::collections::{HashMap, HashSet};
 use std::iter::Peekable;
 use std::str::Chars;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use axum::http::StatusCode;
 use paperclip_domain::redaction::redact_value;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -30,8 +30,9 @@ const LARGEST_DATA: usize = 64 * 1024;
 const MOST_BLOCKS: usize = 32;
 const MOST_CHOICES: usize = 1000;
 const LONGEST_PATTERN: usize = 512;
-/// Of a pattern once it is made ready, in bytes.
-const LARGEST_PATTERN: usize = 128 * 1024;
+/// Of a pattern once it is made ready, in bytes. Work grows with that and with
+/// the text, of which there is no more than data.
+const LARGEST_PATTERN: usize = 64 * 1024;
 /// Different ones in a schema.
 const MOST_PATTERNS: usize = 64;
 /// How much is looked at until data is refused: a value, a choice or a name
@@ -54,16 +55,52 @@ const TYPES: [&str; 7] = [
 ];
 
 /// So many schemas are looked at or used at once, so that the rest of the server
-/// goes on.
-static LOOKS: Semaphore = Semaphore::const_new(4);
+/// goes on, and so many of them for one company, so that others do too.
+const AT_ONCE: usize = 4;
+const AT_ONCE_FOR_ONE: usize = 2;
+/// So many of a company can be at it or wait for it.
+const MOST_IN_LINE: usize = 32;
+static LOOKS: Semaphore = Semaphore::const_new(AT_ONCE);
+static LINES: LazyLock<Mutex<HashMap<Uuid, Arc<Semaphore>>>> = LazyLock::new(Mutex::default);
+
+/// Somebody can look at schemas for as long as they have this.
+struct Place {
+    _own: OwnedSemaphorePermit,
+    _all: SemaphorePermit<'static>,
+}
+
+/// Wait for a place, before anything large is loaded.
+async fn place(company: Uuid) -> Result<Place, ApiError> {
+    let line = {
+        let mut lines = LINES.lock().unwrap_or_else(PoisonError::into_inner);
+        // Whoever is in a line holds on to it.
+        lines.retain(|_, line| Arc::strong_count(line) > 1);
+        let line = lines
+            .entry(company)
+            .or_insert_with(|| Arc::new(Semaphore::new(AT_ONCE_FOR_ONE)));
+        if Arc::strong_count(line) > MOST_IN_LINE {
+            return Err(ApiError::detailed(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too much data is compared to schemas right now. Try again in a moment",
+                "schemas_busy",
+                json!({}),
+            ));
+        }
+        line.clone()
+    };
+    let closed = |err: AcquireError| ApiError::internal(err.to_string());
+    Ok(Place {
+        _own: line.acquire_owned().await.map_err(closed)?,
+        _all: LOOKS.acquire().await.map_err(closed)?,
+    })
+}
 
 /// Do such work away from that of others. It keeps its place until it is done,
 /// also when whoever asked has gone.
 async fn aside<T: Send + 'static>(
+    place: Place,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApiError> {
-    let place = LOOKS.acquire().await;
-    let place = place.map_err(|err| ApiError::internal(err.to_string()))?;
     blocking(move || {
         let done = work();
         drop(place);
@@ -406,12 +443,17 @@ fn pattern(said: &str) -> Result<Regex, String> {
                         Some(':') => made.push(':'),
                         Some('<') if !matches!(all.peek(), Some('=' | '!')) => {
                             made.push('<');
-                            for c in all.by_ref() {
-                                made.push(c);
-                                if c == '>' {
-                                    break;
+                            for c in all.by_ref().take_while(|c| *c != '>') {
+                                if !(c.is_ascii_alphanumeric() || c == '_') {
+                                    return Err(
+                                        "the name of a group has only letters, digits and \
+                                                '_'"
+                                        .to_owned(),
+                                    );
                                 }
+                                made.push(c);
                             }
+                            made.push('>');
                         }
                         // Else it looks around, or is a flag.
                         _ => {
@@ -464,8 +506,8 @@ fn pattern(said: &str) -> Result<Regex, String> {
 }
 
 /// A new schema, if it can be used.
-pub(crate) async fn usable(schema: Value) -> Result<Value, ApiError> {
-    let (schema, why) = aside(move || {
+pub(crate) async fn usable(company: Uuid, schema: Value) -> Result<Value, ApiError> {
+    let (schema, why) = aside(place(company).await?, move || {
         let why = unusable(&schema);
         (schema, why)
     })
@@ -893,6 +935,7 @@ pub(crate) async fn checked_blocks(
             json!({}),
         ));
     }
+    let place = place(company).await?;
     let mut known: HashMap<String, Value> = HashMap::new();
     for block in blocks {
         let name = block.schema.to_string();
@@ -908,7 +951,7 @@ pub(crate) async fn checked_blocks(
         }
     }
     let blocks = blocks.to_vec();
-    let wrong = aside(move || {
+    let wrong = aside(place, move || {
         let mut checking = Checking::default();
         blocks.iter().find_map(|block| {
             let name = block.schema.to_string();
@@ -1137,6 +1180,9 @@ mod tests {
             r"*a",
             r"^*",
             r"(?P<a>b)",
+            r"(?<a.b>x)",
+            r"(?<1a>x)",
+            r"(?<>x)",
             r"(?<a",
             r"(?:(?:a{1000}){1000}){1000}",
         ] {
@@ -1179,6 +1225,24 @@ mod tests {
         let some = json!(vec![999; 700]);
         assert!(checking.mistakes(&schema, &some).is_empty());
         assert!(!checking.mistakes(&schema, &some).is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_company_does_not_keep_others_waiting() {
+        let company = Uuid::new_v4();
+        let mut held = Vec::new();
+        for _ in 0..AT_ONCE_FOR_ONE {
+            held.push(place(company).await.unwrap());
+        }
+        for _ in held.len()..MOST_IN_LINE {
+            tokio::spawn(place(company));
+        }
+        while Arc::strong_count(&LINES.lock().unwrap()[&company]) <= MOST_IN_LINE {
+            tokio::task::yield_now().await;
+        }
+        let refused = place(company).await.err().unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(place(Uuid::new_v4()).await.is_ok());
     }
 
     #[test]

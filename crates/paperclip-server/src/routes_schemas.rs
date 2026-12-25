@@ -213,7 +213,7 @@ async fn create(
             "description can have at most {LONGEST_DESCRIPTION} characters"
         )));
     }
-    body.json_schema = usable(body.json_schema.take()).await?;
+    body.json_schema = usable(company, body.json_schema.take()).await?;
     if let Some(built_in) = built_in(&at) {
         if !is_same(&built_in.schema, &body.json_schema) {
             return Err(is_another(&at));
