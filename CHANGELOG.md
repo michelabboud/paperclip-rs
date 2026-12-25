@@ -3,8 +3,8 @@
 ## Unreleased
 
 - Agents that work over ACP (`engine: "acp"`) use the model and effort of their
-  settings, which were passed over before. What they cost is booked, and sessions of
-  Codex go on.
+  settings, which were passed over before. What they cost is booked, also when they
+  are stopped. A Codex session that is named in the settings can go on.
 - The pages of costs show all they are made for: money, budget and tokens of each
   agent, model and provider, for a period. Without one, a report is of this month.
   `GET …/costs/by-agent` answers a list.

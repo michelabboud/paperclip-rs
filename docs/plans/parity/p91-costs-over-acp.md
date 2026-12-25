@@ -21,7 +21,7 @@ the program tells of the session, less what it told before the turn. A run of Co
 - **BK-c** `ANTHROPIC_MODEL` in the variables of an agent goes before its model, as in TS.
 - **BK-d** Grok is told nothing, as before. TS has no ACP for it.
 
-**Known limits.** Codex tells over ACP what its last request to the model used, not the whole turn (`codex-acp` 1.6, `buildPromptUsage`), so that its price is less than what is billed. The run says so
+**Known limits.** A session over ACP only goes on when the settings name it: the server does not keep its id yet (BACKLOG). Codex tells over ACP what its last request to the model used, not the whole turn (`codex-acp` 1.6, `buildPromptUsage`), so that its price is less than what is billed. The run says so
 (`usageBasis`), and so does its price. On the command line it is exact. The parts by model that Claude adds (`_meta.quota`) are not booked apart.
 
 **Checks.** `vendor/acp_choices.rs`, `vendor/acp_engine.rs`.
