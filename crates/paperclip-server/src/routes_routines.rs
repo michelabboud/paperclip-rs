@@ -732,9 +732,9 @@ pub(crate) async fn switch_schedule(
     let of_trigger = serde_json::from_value(json!({ "enabled": on })).map_err(unread)?;
     let at = |id: Uuid| (State(state.clone()), actor.clone(), Path(id.to_string()));
     let (to, by, path) = at(routine);
-    Box::pin(patch_routine(to, by, path, Json(of_routine))).await?;
+    let _ = Box::pin(patch_routine(to, by, path, Json(of_routine))).await?;
     let (to, by, path) = at(trigger);
-    Box::pin(patch_trigger(to, by, path, Json(of_trigger))).await?;
+    let _ = Box::pin(patch_trigger(to, by, path, Json(of_trigger))).await?;
     Ok(())
 }
 

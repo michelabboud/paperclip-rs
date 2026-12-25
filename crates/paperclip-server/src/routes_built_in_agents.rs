@@ -340,7 +340,7 @@ impl Controlled {
         if self.is_its_own && self.agent.status == AgentStatus::Paused {
             let (state, actor) = (State(self.wanted.state.clone()), self.wanted.actor.clone());
             let id = Path(self.agent.id.to_string());
-            Box::pin(agent_resume(state, actor, id)).await?;
+            let _ = Box::pin(agent_resume(state, actor, id)).await?;
         }
         Ok(())
     }
