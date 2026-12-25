@@ -17,6 +17,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
+use crate::routes_agent_file_candidates;
 use crate::routes_agent_file_edits;
 use crate::routes_agent_settings::{require_reader, settings_as_read};
 use crate::routes_core::{fetch_agent, path_uuid, save_settings};
@@ -55,6 +56,14 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/agents/{id}/instructions-bundle/restore",
             post(routes_agent_file_edits::restore),
+        )
+        .route(
+            "/api/agents/{id}/instructions-bundle/candidates",
+            get(routes_agent_file_candidates::list),
+        )
+        .route(
+            "/api/agents/{id}/instructions-bundle/candidates/{run}/resolve",
+            post(routes_agent_file_candidates::resolve),
         )
 }
 

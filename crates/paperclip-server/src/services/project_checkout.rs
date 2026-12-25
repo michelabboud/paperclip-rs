@@ -157,6 +157,7 @@ impl GitHubAccess {
 #[derive(Clone, Default)]
 pub struct RunHost {
     home: Option<PathBuf>,
+    is_local_trusted: bool,
     pub(super) github: Option<GitHubAccess>,
 }
 
@@ -165,6 +166,7 @@ impl RunHost {
     pub fn at(home: &Path) -> Self {
         Self {
             home: Some(home.to_owned()),
+            is_local_trusted: false,
             github: None,
         }
     }
@@ -172,6 +174,16 @@ impl RunHost {
     pub fn with_github(mut self, github: Option<GitHubAccess>) -> Self {
         self.github = github;
         self
+    }
+
+    /// Say that the installation has one user, who does not sign in.
+    pub fn trusting_all(mut self, is_local_trusted: bool) -> Self {
+        self.is_local_trusted = is_local_trusted;
+        self
+    }
+
+    pub(super) fn is_local_trusted(&self) -> bool {
+        self.is_local_trusted
     }
 
     pub fn home(&self) -> Option<&Path> {

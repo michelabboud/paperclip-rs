@@ -19,6 +19,7 @@ pub mod responsibility_bars;
 pub mod routes_access;
 pub mod routes_accounting_health;
 pub mod routes_adapters;
+pub mod routes_agent_file_candidates;
 pub mod routes_agent_file_edits;
 pub mod routes_agent_instructions;
 pub mod routes_agent_interactions;

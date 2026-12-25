@@ -8,6 +8,10 @@
 - Runs are told the instructions of their agent, and new agents begin with a
   first `AGENTS.md`. New agents take their instructions as files
   (`instructionsBundle`), no longer as `promptTemplate`.
+- An agent keeps files of its own between tasks: each run works in a copy of
+  them (`AGENT_HOME`), and what it changed there is saved when it ends.
+  Instructions that somebody else changed meanwhile are not overwritten; the
+  run's text waits for a person to settle it.
 - A change to `adapterConfig` keeps what it does not name, unless it says
   `replaceAdapterConfig`.
 - Changes to an agent's settings are kept, without secrets, and an agent can

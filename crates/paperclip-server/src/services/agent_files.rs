@@ -9,6 +9,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -257,9 +258,7 @@ impl Folder {
             return Err(FileError::Link);
         }
         if u64::try_from(about.st_size).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
-            return Err(FileError::Limit(format!(
-                "Agent file \"{path}\" exceeds the 256 MiB per-file limit"
-            )));
+            return Err(too_large(path));
         }
         Ok(Some(file))
     }
@@ -290,17 +289,11 @@ impl Folder {
             }
         }
         if size > MAX_FILE_BYTES {
-            return Err(FileError::Limit(format!(
-                "Agent file \"{path}\" exceeds the 256 MiB per-file limit"
-            )));
+            return Err(too_large(path));
         }
         Ok(Some(Inspected {
             size,
-            hash: digest
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            hash: hex(digest),
             bytes,
             modified: about.modified().ok(),
         }))
@@ -318,18 +311,52 @@ impl Folder {
     /// Put a file in its place at once: whoever reads it sees the one before
     /// or this one, and a link in its place is replaced, not followed.
     pub(crate) fn write(&self, path: &str, bytes: &[u8]) -> FileResult<()> {
+        self.place(path, false, |file| Ok(file.write_all(bytes)?))
+    }
+
+    /// Put a file of this folder at the same place in another one. Gives its
+    /// hash and size, or nothing when there is none.
+    pub(crate) fn copy_to(&self, path: &str, to: &Self) -> FileResult<Option<(String, u64)>> {
+        let Some(mut from) = self.open_file(path)? else {
+            return Ok(None);
+        };
+        let can_run = from.metadata()?.permissions().mode() & 0o100 != 0;
+        let (mut digest, mut size) = (Sha256::new(), 0);
+        to.place(path, can_run, |file| {
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let read = from.read(&mut buffer)?;
+                if read == 0 {
+                    return Ok(());
+                }
+                size += read as u64;
+                if size > MAX_FILE_BYTES {
+                    return Err(too_large(path));
+                }
+                digest.update(&buffer[..read]);
+                file.write_all(&buffer[..read])?;
+            }
+        })?;
+        Ok(Some((hex(digest), size)))
+    }
+
+    fn place(
+        &self,
+        path: &str,
+        can_run: bool,
+        fill: impl FnOnce(&mut File) -> FileResult<()>,
+    ) -> FileResult<()> {
         let (folder, name) = self.parent(path, true)?.ok_or(FileError::Path)?;
         // What is there may be a file, and nothing else.
         self.open_file(path)?;
         let new = format!(".instruction-{}.tmp", Uuid::new_v4());
         let flags =
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+        let mut mode = Mode::S_IRUSR | Mode::S_IWUSR;
+        mode.set(Mode::S_IXUSR, can_run);
         let mut file = File::from(openat(&folder, new.as_str(), flags, mode)?);
-        let written = file
-            .write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(FileError::from)
+        let written = fill(&mut file)
+            .and_then(|()| Ok(file.sync_all()?))
             .and_then(|()| Ok(renameat(&folder, new.as_str(), &folder, name)?));
         if written.is_err() {
             let _ = unlinkat(&folder, new.as_str(), UnlinkatFlags::NoRemoveDir);
@@ -349,21 +376,55 @@ impl Folder {
         }
     }
 
+    /// Remove the folders above a file that was removed, up to the first one
+    /// that something is in.
+    pub(crate) fn remove_empty_above(&self, path: &str) -> FileResult<()> {
+        let mut path = file_path(path)?;
+        while let Some((above, _)) = path.rsplit_once('/') {
+            if let Some((folder, name)) = self.parent(above, false)? {
+                match unlinkat(&folder, name, UnlinkatFlags::RemoveDir) {
+                    Ok(()) | Err(Errno::ENOENT) => {}
+                    // POSIX lets a folder that is not empty say either.
+                    Err(Errno::ENOTEMPTY | Errno::EEXIST) => return Ok(()),
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            path = above;
+        }
+        Ok(())
+    }
+
     /// The bytes and entries there are, with the limits held to what would
     /// be there with `more` bytes and entries.
     pub(crate) fn require_room(&self, more: u64, entries: usize) -> FileResult<()> {
         let files = self.list(Leaving::Nothing)?;
         let size: u64 = files.iter().map(|file| file.size).sum();
-        if size + more > MAX_FOLDER_BYTES {
-            return Err(FileError::Limit(
-                "Agent directory exceeds the 2 GiB total storage limit".to_owned(),
-            ));
-        }
-        if files.len() + entries > MAX_ENTRIES {
-            return Err(too_many());
-        }
-        Ok(())
+        require_limits(size + more, files.len() + entries)
     }
+}
+
+/// The limits of a folder.
+pub(crate) fn require_limits(size: u64, entries: usize) -> FileResult<()> {
+    if size > MAX_FOLDER_BYTES {
+        return Err(FileError::Limit(
+            "Agent directory exceeds the 2 GiB total storage limit".to_owned(),
+        ));
+    }
+    if entries > MAX_ENTRIES {
+        return Err(too_many());
+    }
+    Ok(())
+}
+
+fn hex(digest: Sha256) -> String {
+    let digest = digest.finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn too_large(path: &str) -> FileError {
+    FileError::Limit(format!(
+        "Agent file \"{path}\" exceeds the 256 MiB per-file limit"
+    ))
 }
 
 fn too_many() -> FileError {

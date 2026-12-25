@@ -1,6 +1,7 @@
 //! Background services: heartbeat execution, routine scheduling, cron translation.
 
 pub(crate) mod agent_config;
+pub mod agent_file_copies;
 pub(crate) mod agent_file_edits;
 pub(crate) mod agent_files;
 pub(crate) mod agent_first_files;

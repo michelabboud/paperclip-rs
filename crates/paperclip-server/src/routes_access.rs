@@ -631,15 +631,12 @@ pub(crate) async fn effective_grant_keys(
 /// grant without a scope. For an agent acting for them (TS
 /// `access.canUser`).
 pub(crate) async fn person_may(
-    state: &AppState,
+    store: &paperclip_db::Store,
     company_id: Uuid,
     user_id: &str,
     permission_key: &str,
 ) -> Result<bool, ApiError> {
-    let member = state
-        .store
-        .find_membership(company_id, "user", user_id)
-        .await?;
+    let member = store.find_membership(company_id, "user", user_id).await?;
     let Some(member) = member.filter(|row| row["status"] == "active") else {
         return Ok(false);
     };
@@ -648,8 +645,7 @@ pub(crate) async fn person_may(
     {
         return Ok(true);
     }
-    let grants = state
-        .store
+    let grants = store
         .list_principal_grants(company_id, "user", user_id)
         .await?;
     Ok(grants

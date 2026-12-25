@@ -14,6 +14,7 @@
 // grouping them into param structs is deferred churn, not correctness.
 #![allow(clippy::too_many_arguments)]
 
+pub mod agent_file_copies;
 pub mod agent_file_history;
 pub mod agent_settings;
 pub mod ai_connections;
@@ -610,6 +611,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0131_agent_config_revisions",
         include_str!("../migrations/0131_agent_config_revisions.sql"),
+    ),
+    (
+        "0132_agent_file_copies",
+        include_str!("../migrations/0132_agent_file_copies.sql"),
     ),
 ];
 

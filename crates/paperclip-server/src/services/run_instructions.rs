@@ -1,13 +1,16 @@
 //! What a run is told of the instructions of its agent (P16 step 3). TS has
 //! each adapter read the file. Here the server does, once for all of them.
 
+use std::path::{Path, PathBuf};
+
 use paperclip_db::Store;
 use paperclip_domain::Agent;
 use paperclip_domain::HeartbeatRun;
 use serde_json::{Value, json};
 
+use super::agent_file_copies::{self, guidance, may_save_own};
 use super::agent_files::{MAX_TEXT_BYTES, blocking};
-use super::agent_instructions::{Owner, PROMPT, Place, opened, text};
+use super::agent_instructions::{Owner, PROMPT, Place, text};
 use super::project_checkout::RunHost;
 use crate::error::ApiError;
 use crate::routes_agent_instructions::reads_instructions;
@@ -20,8 +23,16 @@ const MOST_TOLD: usize = 96 * 1024;
 pub(super) struct Told {
     /// What comes before the prompt.
     pub text: String,
+    /// The copy of the agent's files that the run works in.
+    pub home: Option<PathBuf>,
     /// For whoever reads of the run.
-    pub warning: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl Told {
+    fn warn(&mut self, warning: String) {
+        self.warnings.push(warning);
+    }
 }
 
 /// Whether an adapter runs an agent that can be told something. What
@@ -37,62 +48,93 @@ pub(super) async fn told(
     agent: &Agent,
     run: &HeartbeatRun,
 ) -> Told {
-    let Some(home) = host.and_then(RunHost::home) else {
+    let Some((host, home)) = host.and_then(|host| Some((host, host.home()?))) else {
         return Told::default();
     };
     if !is_told(agent.adapter_type.as_str()) {
         return Told::default();
     }
+    // What an earlier run saved late belongs in this one's copy.
+    agent_file_copies::collect_left(store, host, Some(agent.id)).await;
     let owner = Owner::new(home, agent.company_id, agent.id);
-    let read = async {
-        // Not between a file and the settings that say where it is.
-        let _turn = owner.turn().await;
-        let agent = store.get_agent(agent.id).await?;
-        let of = owner.clone();
-        let config = agent.adapter_config.clone();
-        let read = blocking(move || read(&of, &config)).await?;
-        Ok::<_, ApiError>(match read {
-            Some(text) => text,
-            None => text(&agent.adapter_config, PROMPT)
-                .map(|prompt| filled(prompt, &agent, run) + "\n\n")
-                .unwrap_or_default(),
-        })
-    };
-    match read.await {
-        Ok(text) => Told {
-            text,
-            warning: None,
-        },
-        Err(err) => Told {
-            text: String::new(),
-            warning: Some(format!(
-                "The instructions of the agent could not be read, so the run works without them: {}",
-                err
-            )),
-        },
+    let mut told = Told::default();
+    if let Err(err) = tell(store, host, &owner, run, &mut told).await {
+        told.warn(format!(
+            "The instructions of the agent could not be read, so the run works without them: {err}"
+        ));
     }
+    told
 }
 
-/// The instructions with where they are, unless the agent has none. It
-/// blocks.
-fn read(owner: &Owner, config: &Value) -> Result<Option<String>, ApiError> {
-    let place = Place::of(owner, config).found(owner, config)?;
-    let Some(root) = place.root else {
-        return Ok(None);
+async fn tell(
+    store: &Store,
+    host: &RunHost,
+    owner: &Owner,
+    run: &HeartbeatRun,
+    told: &mut Told,
+) -> Result<(), ApiError> {
+    // Not between a file and the settings that say where it is.
+    let _turn = owner.turn().await;
+    let agent = store.get_agent(owner.agent_id).await?;
+    let (of, config) = (owner.clone(), agent.adapter_config.clone());
+    let place = blocking(move || Ok(Place::of(&of, &config).found(&of, &config)?)).await?;
+    let Some(root) = place.root.clone() else {
+        if let Some(prompt) = text(&agent.adapter_config, PROMPT) {
+            told.text = filled(prompt, &agent, run) + "\n\n";
+        }
+        return Ok(());
     };
-    let (place, folder) = opened(owner, config).map(|(place, folder)| (place.entry, folder))?;
-    let path = root.join(&place);
+    let is_own = !place.is_external(owner);
+    if is_own {
+        match agent_file_copies::prepare(store, owner, run.id, &place.entry).await {
+            Ok(copy) => told.home = Some(copy),
+            Err(err) => told.warn(format!(
+                "The run has no copy of the agent's files, and cannot change them: {err}"
+            )),
+        }
+    }
+    let at = told.home.clone().unwrap_or(root);
+    let (of, from, entry) = (owner.clone(), at.clone(), place.entry.clone());
+    let read = blocking(move || read(&of, &from, &entry)).await;
+    // Of its files it hears also when its instructions cannot be read.
+    let guidance = match (&told.home, is_own) {
+        (Some(home), _) => {
+            let works_for = run.responsible_user_id.as_deref().unwrap_or_default();
+            let ids = (agent.company_id, agent.id);
+            let is_local = host.is_local_trusted();
+            let is_kept = may_save_own(store, is_local, ids, Some(run.id), works_for).await?;
+            guidance(&home.to_string_lossy(), &place.entry, is_kept)
+        }
+        (None, true) => {
+            "Do not change the files there. This run has no copy of its own.\n\n".to_owned()
+        }
+        (None, false) => String::new(),
+    };
+    match read {
+        Ok(text) => told.text = text + &guidance,
+        Err(err) => {
+            told.text = guidance;
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// The instructions with where they are. It blocks.
+fn read(owner: &Owner, root: &Path, entry: &str) -> Result<String, ApiError> {
+    let path = root.join(entry);
     let shown = path.display();
-    let found = folder.inspect(&place, MAX_TEXT_BYTES)?;
-    let found = found.ok_or_else(|| ApiError::not_found(format!("{shown} is not there")))?;
+    let missing = || ApiError::not_found(format!("{shown} is not there"));
+    let folder = owner.open(root)?.ok_or_else(missing)?;
+    let found = folder.inspect(entry, MAX_TEXT_BYTES)?.ok_or_else(missing)?;
     let text = found.bytes.and_then(|bytes| String::from_utf8(bytes).ok());
     let text = text
         .ok_or_else(|| ApiError::validation(format!("{shown} is no text, or larger than 1 MiB")))?;
-    let from = path.parent().unwrap_or(&root).display();
     if text.trim().is_empty() {
-        return Ok(Some(String::new()));
+        return Ok(String::new());
     }
-    Ok(Some(match text.len() > MOST_TOLD {
+    let from = path.parent().unwrap_or(root).display();
+    Ok(match text.len() > MOST_TOLD {
         true => format!(
             "Your agent instructions are in {shown}. Read all of that file before you do \
              anything else. Resolve any relative file references in it from {from}/.\n\n"
@@ -101,7 +143,7 @@ fn read(owner: &Owner, config: &Value) -> Result<Option<String>, ApiError> {
             "{text}\n\nThe above agent instructions were loaded from {shown}. Resolve any \
              relative file references from {from}/.\n\n"
         ),
-    }))
+    })
 }
 
 /// A text of before there were files, with what it asks for in `{{…}}` (TS
@@ -211,21 +253,27 @@ mod tests {
     #[tokio::test]
     async fn a_run_is_told_the_entry_file_and_where_it_is() {
         let w = World::new("codex_local", json!({ "promptTemplate": "Old." })).await;
-        let root = w.write("AGENTS.md", "Be kind.");
+        w.write("AGENTS.md", "Be kind.");
         w.write("other.md", "Other");
         let told = w.told().await;
-        assert_eq!(told.warning, None);
+        assert!(told.warnings.is_empty(), "{told:?}");
+        let home = told.home.unwrap();
+        assert!(home.starts_with(w.owner.copy_of(w.run.id)));
+        assert_eq!(std::fs::read(home.join("other.md")).unwrap(), b"Other");
+        let root = home.display();
         let expected = format!(
             "Be kind.\n\nThe above agent instructions were loaded from {root}/AGENTS.md. Resolve \
-             any relative file references from {root}/.\n\n"
+             any relative file references from {root}/.\n\nYour own files are in {root} "
         );
-        assert_eq!(told.text, expected);
+        assert!(told.text.starts_with(&expected), "{}", told.text);
+        // The run works for nobody.
+        assert!(told.text.contains("is not saved after this run"));
         // A long one is named, and an empty one says nothing.
         w.write("AGENTS.md", "x".repeat(MOST_TOLD + 1));
         let long = w.told().await.text;
-        assert!(long.starts_with("Your agent instructions are in") && long.len() < 1000);
+        assert!(long.starts_with("Your agent instructions are in") && long.len() < 3000);
         w.write("AGENTS.md", " \n");
-        assert_eq!(w.told().await, Told::default());
+        assert!(w.told().await.text.starts_with("Your own files"));
     }
 
     #[tokio::test]
@@ -233,7 +281,7 @@ mod tests {
         let w = World::new("claude_local", json!({})).await;
         assert_eq!(w.told().await, Told::default());
         w.write("AGENTS.md", [0xff, 0xfe]);
-        assert!(w.told().await.warning.unwrap().contains("is no text"));
+        assert!(w.told().await.warnings[0].contains("is no text"));
         // An agent may leave a link to something it should not have told.
         let file = w.owner.managed_root().join("AGENTS.md");
         std::fs::remove_file(&file).unwrap();
@@ -250,10 +298,11 @@ mod tests {
             .execute(w.store.pool())
             .await
             .unwrap();
-        assert!(w.told().await.warning.unwrap().contains("is not there"));
+        assert!(w.told().await.warnings[0].contains("is not there"));
         std::os::unix::fs::symlink(&key, &file).unwrap();
         let told = w.told().await;
-        assert!(told.warning.is_some() && !format!("{told:?}").contains("secret"));
+        assert!(!told.warnings.is_empty() && !format!("{told:?}").contains("secret"));
+        assert!(!told.home.unwrap().join("AGENTS.md").exists());
     }
 
     #[tokio::test]

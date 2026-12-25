@@ -21,13 +21,13 @@ use crate::routes_agent_instructions::{
 };
 use crate::routes_core::{fetch_agent, path_uuid};
 use crate::routes_privacy::note_change;
+use crate::services::agent_file_copies::may_save_own;
 use crate::services::agent_file_edits::{
     Before, difference, is_taken, own_path, put, require_text, token, told,
 };
 use crate::services::agent_files::{Folder, LEGACY_PROMPT, MAX_TEXT_BYTES, blocking, file_path};
 use crate::services::agent_instructions::{self as instructions, Mode, Move, Owner, Place};
-use crate::services::authorization::{agent_person, issue_creator};
-use crate::services::trust_preset::agent_has_standard_trust;
+use crate::services::authorization::issue_creator;
 
 type Answer = Result<Json<Value>, ApiError>;
 
@@ -60,15 +60,9 @@ async fn require_writer(
         let held = effective_grant_keys(state, actor, company_id).await?;
         held.contains(CONFIGURE)
     };
-    let person_can = match agent_person(responsible_user_id) {
-        Some(person) => person_may(state, company_id, &person, CONFIGURE).await?,
-        // The one user of an installation without sign-in.
-        None => state.config.is_local_trusted() && responsible_user_id == "local-board",
-    };
-    if may
-        && person_can
-        && agent_has_standard_trust(&state.store, company_id, *agent_id, *run_id).await?
-    {
+    let ids = (company_id, *agent_id);
+    let is_local = state.config.is_local_trusted();
+    if may && may_save_own(&state.store, is_local, ids, *run_id, responsible_user_id).await? {
         return Ok(());
     }
     Err(ApiError::forbidden(
@@ -1288,5 +1282,62 @@ mod tests {
         let refused = new(json!({ "budgetMonthlyCents": -1 }));
         assert_eq!(status(&hired(&w, refused).await), 409);
         assert_eq!(count(), before);
+    }
+
+    #[tokio::test]
+    async fn a_person_settles_what_a_run_wrote() {
+        use crate::routes_agent_file_candidates::{list, resolve};
+        use paperclip_db::agent_file_copies::{CopyEnd, CopyState};
+
+        let w = World::new().await;
+        let store = &w.state.store;
+        let none = json!({});
+        crate::services::heartbeat::wake(
+            store, w.company, w.agent, None, "test", &none, None, None, None,
+        )
+        .await
+        .unwrap();
+        let run = store.claim_next_run(w.agent).await.unwrap().unwrap().id;
+        let first = w.put(&w.ann, entry("Ann's", &Value::Null)).await.unwrap().0;
+        store
+            .begin_file_copy(run, w.company, w.agent, "AGENTS.md")
+            .await
+            .unwrap();
+        let copy = store.file_copy(run).await.unwrap().unwrap();
+        let end = CopyEnd {
+            state: CopyState::Conflict,
+            candidate: Some(("The run's".to_owned(), hash_of("The run's"))),
+            error: Some(("INSTRUCTION_REVISION_CONFLICT", "Changed".to_owned())),
+        };
+        assert!(store.end_file_copy(&copy, &end).await.unwrap());
+
+        let id = || Path(w.agent.to_string());
+        let all = list(State(w.state.clone()), w.viewer.clone(), id()).await;
+        let all = all.unwrap().0;
+        assert_eq!(all[0]["content"], "The run's");
+        assert_eq!(
+            (&all[0]["contract"], &all[0]["state"]),
+            (&json!("legacy"), &json!("conflict"))
+        );
+
+        let settle = |actor: &Actor, run: String, base: &Value| {
+            let ids = Path((w.agent.to_string(), run));
+            let body = json!({ "content": "Both", "baseRevisionId": base });
+            resolve(State(w.state.clone()), actor.clone(), ids, Json(body))
+        };
+        let base = &first["revision"]["id"];
+        let run = run.to_string();
+        assert_eq!(status(&settle(&w.ann, "x".into(), base).await), 422);
+        let other = Uuid::new_v4().to_string();
+        assert_eq!(status(&settle(&w.ann, other, base).await), 404);
+        assert_eq!(status(&settle(&w.viewer, run.clone(), base).await), 403);
+        let blind = settle(&w.ann, run.clone(), &Value::Null).await;
+        assert_eq!(code(blind), "INSTRUCTION_REVISION_CONFLICT");
+        let saved = settle(&w.ann, run.clone(), base).await.unwrap().0;
+        assert_eq!(saved["content"], "Both");
+        let again = settle(&w.ann, run, &saved["revision"]["id"]).await;
+        assert_eq!(code(again), "INSTRUCTION_CANDIDATE_SETTLED");
+        let all = list(State(w.state.clone()), w.ann.clone(), id()).await;
+        assert_eq!(all.unwrap().0, json!([]));
     }
 }

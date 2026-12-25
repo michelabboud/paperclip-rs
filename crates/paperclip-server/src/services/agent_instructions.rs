@@ -81,6 +81,14 @@ impl Owner {
         self.home.join(self.below_home())
     }
 
+    /// The folder of a run's copy of the agent's files. The files are in
+    /// `live` there, as in TS.
+    pub(crate) fn copy_of(&self, run_id: Uuid) -> PathBuf {
+        let files = self.managed_root();
+        let agent = files.parent().unwrap_or(&self.home);
+        agent.join("file-sync/runs").join(run_id.to_string())
+    }
+
     /// What may be reached through links: the way to the server's own files,
     /// and nothing of a folder of the host.
     fn base_of(&self, root: &Path) -> &Path {

@@ -50,3 +50,10 @@ Step 3 is therefore part of this plan.
   commands take the prompt as an argument, which has a limit.
 - **I-7. A new agent's files are written before the agent is saved**, under an id chosen before, so that its settings
   are right from the start. TS saves the agent, writes the files and changes the settings.
+- **I-8. A run works in a copy of the agent's files** (`AGENT_HOME`), as in TS, and what it changed is saved before the
+  run counts as over, so that the next one begins with it. Of two runs that change the same file the later one wins.
+  Instructions are different: when somebody changed them meanwhile, the run's text is kept as a candidate for a person
+  to settle, and the rest is saved. In TS the run overwrites them. A file that a run removed stays when somebody else
+  changed it meanwhile.
+- **I-9. What could not be saved stays known.** When whom the run worked for may not change the agent, the text of the
+  instructions is kept as a candidate too. When the disk fails, the copy is left and the run says where.
