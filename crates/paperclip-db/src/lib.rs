@@ -1876,10 +1876,14 @@ fn company_from(row: &sqlx::any::AnyRow) -> StoreResult<Company> {
     })
 }
 
-/// How the agent of a cost looks, if it said once.
+/// How the agent of a cost looks, if there is one.
 fn saved_appearance(row: &sqlx::any::AnyRow) -> StoreResult<Option<Appearance>> {
     let saved = opt_text(row, "appearance")?;
-    Ok(saved.and_then(|saved| serde_json::from_str(&saved).ok()))
+    let agent = opt_text(row, "agent_id")?;
+    let agent = agent
+        .map(|agent| parse_uuid("agent_id", &agent))
+        .transpose()?;
+    Ok(agent.map(|agent| Appearance::of(saved.as_deref(), agent)))
 }
 
 fn agent_from(row: &sqlx::any::AnyRow) -> StoreResult<Agent> {
@@ -13271,7 +13275,8 @@ impl Store {
     ) -> StoreResult<Vec<Value>> {
         let (from, to) = cost_range_bounds(from, to)?;
         let rows = sqlx::query(
-            "SELECT ce.agent_id AS agent_id, a.name AS agent_name, ce.provider AS provider, \
+            "SELECT ce.agent_id AS agent_id, a.name AS agent_name, a.appearance AS appearance, \
+             ce.provider AS provider, \
              ce.biller AS biller, ce.billing_type AS billing_type, ce.model AS model, \
              COUNT(*) AS event_count, \
              COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
@@ -13285,7 +13290,7 @@ impl Store {
              COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
              FROM cost_events ce LEFT JOIN agents a ON a.id = ce.agent_id \
              WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
-             GROUP BY ce.agent_id, a.name, ce.provider, ce.biller, ce.billing_type, ce.model \
+             GROUP BY ce.agent_id, a.name, a.appearance, ce.provider, ce.biller, ce.billing_type, ce.model \
              ORDER BY ce.provider ASC, ce.biller ASC, ce.billing_type ASC, ce.model ASC, ce.agent_id ASC",
         )
         .bind(company_id.to_string())
@@ -13298,9 +13303,12 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             let amount = int(row, "amount")?;
+            let appearance = saved_appearance(row)?;
             out.push(serde_json::json!({
                 "agentId": opt_text(row, "agent_id")?,
                 "agentName": opt_text(row, "agent_name")?,
+                "avatarUrl": appearance.as_ref().map(Appearance::avatar_url),
+                "agentAppearance": appearance,
                 "provider": text(row, "provider")?,
                 "biller": text(row, "biller")?,
                 "billingType": text(row, "billing_type")?,

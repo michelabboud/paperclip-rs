@@ -268,7 +268,7 @@ async fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes_assets::tests::told;
+    use crate::routes_assets::tests::{asked, told};
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
     use crate::services::agent_pictures::tests::two_colors;
     use image::ImageFormat;
@@ -357,6 +357,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nobody_signs_in_for_a_character() {
+        let home = std::env::temp_dir().join(format!("paperclip-avatars-{}", Uuid::new_v4()));
+        let config = crate::config::Config::from_getter(|key| match key {
+            "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+            "PAPERCLIP_DEPLOYMENT_MODE" => Some("authenticated".to_owned()),
+            "PAPERCLIP_SIGNING_SECRET" => Some("avatars-test-signing-secret-0123".to_owned()),
+            _ => None,
+        });
+        let store = paperclip_db::Store::connect_memory().await.unwrap();
+        let app = crate::app(AppState::new(store, config.unwrap()));
+        let path = "/api/agent-avatars/cap-v1/deep-tide/rest.png";
+        let shown = told(asked(app.clone(), "GET", path, Vec::new()).await).await;
+        assert_eq!((shown.0, shown.1["content-type"].to_str()), (200, Ok(PNG)));
+        let path = format!("/api/companies/{0}/agents/{0}/avatar", Uuid::new_v4());
+        let body = json!({ "imageBase64": null }).to_string().into_bytes();
+        assert_eq!(asked(app, "PUT", &path, body).await.status(), 401);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
     async fn an_agent_gets_a_picture_and_its_character_back() {
         let w = World::new().await;
         let before = w.looks_like().await;
@@ -390,6 +410,17 @@ mod tests {
         assert_eq!(w.looks_like().await, before);
         // Its settings can go back to the picture, so that is still there.
         assert_eq!(w.kept_pictures().await, 1);
+        let changes = w.state.store.agent_revisions(w.writer).await.unwrap();
+        let with = changes.iter().find(|change| {
+            change["afterConfig"]["appearance"]["customAvatarAssetId"] == json!(asset)
+        });
+        let revision = with.unwrap()["id"].as_str().unwrap().to_owned();
+        let at = Path((w.writer.to_string(), revision));
+        let back = crate::routes_agent_settings::roll_back;
+        let _ = back(State(w.state.clone()), w.ann.clone(), at)
+            .await
+            .unwrap();
+        assert_eq!(id_in(&w.looks_like().await["customAvatarAssetId"]), asset);
         w.clean_disk().await;
     }
 
@@ -404,6 +435,11 @@ mod tests {
             *agent_id = Uuid::new_v4();
         }
         assert_eq!(status_of(w.pictures(&other, Some(&red)).await), 403);
+        let mut foreign = w.agent_in(None);
+        if let Actor::Agent { company_id, .. } = &mut foreign {
+            *company_id = Uuid::new_v4();
+        }
+        assert!(w.pictures(&foreign, Some(&red)).await.is_err());
         let large = vec![0; MOST_UPLOADED + 1];
         for wrong in [b"".as_slice(), b"<svg></svg>", &large] {
             assert_eq!(status_of(w.pictures(&w.ann, Some(wrong)).await), 422);
@@ -460,6 +496,25 @@ mod tests {
             assert_eq!(status_of(patches(other).await), 422);
         }
         assert_eq!(status_of(patches(Value::Null).await), 422);
+        // Nor does an agent say it of itself, or somebody of a new agent.
+        let state = State(w.state.clone());
+        let at = Path(w.writer.to_string());
+        let body = Json(json!({ "appearance": plain }));
+        let by = w.agent_in(None);
+        let itself = crate::routes_core::patch_agent(state, by, at, body).await;
+        assert!(itself.is_err());
+        let hires = async |appearance: &Value| {
+            let body = json!({
+                "name": "New", "role": "general", "adapterType": "process",
+                "appearance": appearance,
+            });
+            let at = Path(w.company.to_string());
+            let state = State(w.state.clone());
+            crate::routes_core::create_agent(state, w.ann.clone(), at, Json(body)).await
+        };
+        assert_eq!(status_of(hires(&own).await), 422);
+        let hired = hires(&plain).await.unwrap();
+        assert_eq!(hired.1.0["appearance"], plain);
         assert_eq!(w.looks_like().await, own);
         w.clean_disk().await;
     }

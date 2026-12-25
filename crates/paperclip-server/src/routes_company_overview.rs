@@ -2151,7 +2151,7 @@ mod tests {
         };
         let ceo_actor = actor_of(format!("agent:{ceo}"));
         assert_eq!(ceo_actor["name"], "Ceo");
-        assert_eq!(ceo_actor["avatar"], Value::Null);
+        assert_eq!(ceo_actor["avatar"], ceo_actor["avatarUrl"]);
         let palette = ceo_actor["appearance"]["paletteId"].as_str().unwrap();
         let picture = ceo_actor["avatarUrl"].as_str().unwrap();
         assert!(

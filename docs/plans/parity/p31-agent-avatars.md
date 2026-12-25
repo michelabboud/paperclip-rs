@@ -37,4 +37,6 @@ A person who may configure the agent, or the agent itself, can put a picture the
 - **AV-f** Earlier pictures of an agent stay, so that its settings can go back to them.
 - **AV-g** A JPEG that is cut short is taken, and the missing part is gray. TS refuses it. A PNG or WebP is refused.
 
+- **AV-h** An import whose `appearance` is unknown gets another character and a warning. TS refuses the import.
+
 Tests: `appearance.rs`, `services/agent_pictures.rs`, `routes_agent_avatars.rs`.

@@ -162,3 +162,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Activity log · The rule who may read it uses `INSTR`, which PostgreSQL does not have (`resource_visibility.rs`). Source: review of W2-07. Status: open.
 - 2026-12-25 · Workspace files · Read the files of workspaces on other hosts and of saved ones (TS `createRemoteWorkspaceFiles`); they are only described now. Source: review of W2-10. Status: open.
 - 2026-12-25 · Workspace files · `availability` looks the workspaces of the task up again for each path. Source: review of W2-10. Status: open.
+- 2026-12-25 · Costs · `GET /companies/:id/costs/by-agent` answers only the id and the sum of each agent, as `{ byAgent }`. TS answers a list with names, looks, token counts and run counts, and takes a period. Source: review of P31. Status: open.

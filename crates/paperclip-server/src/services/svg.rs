@@ -139,6 +139,9 @@ fn write(node: Node<'_, '_>, space: Option<&str>, depth: usize, out: &mut String
     if depth == 0 {
         attribute("xmlns", SVG, out);
     }
+    // `has_attribute` would find the one of XLink too.
+    let is_own = |given: roxmltree::Attribute<'_, '_>| given.namespace().is_none();
+    let has_own_link = (node.attributes()).any(|given| given.name() == "href" && is_own(given));
     for given in node.attributes() {
         let (name, value) = (given.name(), given.value());
         match given.namespace() {
@@ -146,7 +149,7 @@ fn write(node: Node<'_, '_>, space: Option<&str>, depth: usize, out: &mut String
             None if is_safe_attribute(name) && is_safe_style(value) => {
                 attribute(name, value, out);
             }
-            Some(XLINK) if name == "href" && !node.has_attribute("href") => {
+            Some(XLINK) if name == "href" && !has_own_link => {
                 local_link(value, out);
             }
             Some(XML) if name == "space" => attribute("xml:space", value, out),
@@ -258,6 +261,10 @@ mod tests {
             (
                 "<linearGradient x:href=\"#a\"/>",
                 "<linearGradient href=\"#a\"></linearGradient>",
+            ),
+            (
+                "<linearGradient x:href=\"#a\" href=\"#b\"/>",
+                "<linearGradient href=\"#b\"></linearGradient>",
             ),
             ("<rect fill=\"url(#a)\"/>", "<rect fill=\"url(#a)\"></rect>"),
             ("<rect fill=\"url( 'https://x.test' )\"/>", "<rect></rect>"),

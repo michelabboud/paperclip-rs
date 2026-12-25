@@ -64,6 +64,8 @@ const COLORS: [(&str, [u32; 4]); 18] = [
 const MOST_PIXELS: u64 = 16_777_216;
 /// Four colors of 16 bits, and the same again for the decoder.
 const MOST_MEMORY: u64 = MOST_PIXELS * 16;
+/// Of an uploaded picture. A longer one takes much memory to make it smaller.
+const LONGEST: u32 = 16_384;
 const MOST_SIDE: u32 = 512;
 
 /// A picture of a character.
@@ -299,6 +301,9 @@ pub(crate) fn normalized(bytes: &[u8]) -> Option<Vec<u8>> {
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         decoded(JpegDecoder::new(read).ok()?, limits)
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        if !has_small_frames(bytes) {
+            return None;
+        }
         let decoder = WebPDecoder::new(read).ok()?;
         (!decoder.has_animation()).then(|| decoded(decoder, limits))?
     } else {
@@ -312,9 +317,45 @@ pub(crate) fn normalized(bytes: &[u8]) -> Option<Vec<u8>> {
     encoded(&picture.into_rgba8(), width, height)
 }
 
+fn is_huge(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) > MOST_PIXELS || width.max(height) > LONGEST
+}
+
+/// Whether each frame of a WebP is as small as it must be. The decoder tells
+/// only the size of the whole picture, and makes a frame before it compares.
+fn has_small_frames(webp: &[u8]) -> bool {
+    let mut rest = webp.get(12..).unwrap_or_default();
+    while let Some((head, data)) = rest.split_at_checked(8) {
+        let (kind, length) = head.split_at(4);
+        let size = match (kind, data) {
+            (b"VP8 ", [_, _, _, 0x9d, 0x01, 0x2a, w0, w1, h0, h1, ..]) => Some((
+                u32::from(u16::from_le_bytes([*w0, *w1]) & 0x3fff),
+                u32::from(u16::from_le_bytes([*h0, *h1]) & 0x3fff),
+            )),
+            (b"VP8L", [0x2f, a, b, c, d, ..]) => {
+                let both = u32::from_le_bytes([*a, *b, *c, *d]);
+                Some(((both & 0x3fff) + 1, ((both >> 14) & 0x3fff) + 1))
+            }
+            (b"VP8 " | b"VP8L", _) => return false,
+            _ => None,
+        };
+        if size.is_some_and(|(width, height)| is_huge(width, height)) {
+            return false;
+        }
+        let length = length.try_into().map_or(0, u32::from_le_bytes);
+        let next = usize::try_from(length).ok();
+        let next = next.and_then(|length| length.checked_add(length % 2));
+        let Some(next) = next.and_then(|next| data.get(next..)) else {
+            return true;
+        };
+        rest = next;
+    }
+    true
+}
+
 fn decoded(mut decoder: impl ImageDecoder, limits: Limits) -> Option<DynamicImage> {
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MOST_PIXELS {
+    if is_huge(width, height) {
         return None;
     }
     decoder.set_limits(limits).ok()?;
@@ -490,5 +531,52 @@ pub(crate) mod tests {
         header[8..10].copy_from_slice(&[8, 6]);
         let huge = [&png[..8], &chunk(b"IHDR", &header), rest].concat();
         assert_eq!(normalized(&huge), None);
+        // One pixel high, and too long.
+        header[..4].copy_from_slice(&(LONGEST + 1).to_be_bytes());
+        header[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        let long = [&png[..8], &chunk(b"IHDR", &header), rest].concat();
+        assert_eq!(normalized(&long), None);
+    }
+
+    /// A WebP of these chunks.
+    fn webp(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = b"WEBP".to_vec();
+        for (kind, data) in chunks {
+            body.extend(*kind);
+            body.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
+            body.extend(*data);
+            body.resize(body.len().next_multiple_of(2), 0);
+        }
+        let length = u32::try_from(body.len()).unwrap().to_le_bytes();
+        [b"RIFF".as_slice(), &length, &body].concat()
+    }
+
+    #[test]
+    fn a_frame_is_no_larger_than_its_picture_may_be() {
+        let small = two_colors(10, 10, ImageFormat::WebP);
+        assert!(has_small_frames(&small) && normalized(&small).is_some());
+        // The whole is one pixel, and the frame in it is 16383 on each side.
+        let whole = [0; 10];
+        let lossy = [0x10, 0, 0, 0x9d, 0x01, 0x2a, 0xff, 0x3f, 0xff, 0x3f];
+        let lossless = [0x2f, 0xff, 0xff, 0xff, 0x0f, 0, 0, 0];
+        for frame in [(b"VP8 ", lossy.as_slice()), (b"VP8L", &lossless)] {
+            for chunks in [
+                &[frame][..],
+                &[(b"VP8X", &whole), frame],
+                &[(b"VP8X", &whole), (b"ICCP", b"odd"), frame],
+            ] {
+                let file = webp(chunks);
+                assert!(!has_small_frames(&file));
+                assert_eq!(normalized(&file), None);
+            }
+        }
+        assert!(!has_small_frames(&webp(&[(b"VP8 ", b"short")])));
+        // With the bit that says that it moves.
+        let moving = [2, 0, 0, 0, 9, 0, 0, 9, 0, 0];
+        let frame = &small[20..];
+        assert_eq!(
+            normalized(&webp(&[(b"VP8X", &moving), (b"VP8L", frame)])),
+            None
+        );
     }
 }

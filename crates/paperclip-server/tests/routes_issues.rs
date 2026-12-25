@@ -1756,7 +1756,7 @@ async fn cost_data_quality_bounds_and_redacts_each_list() {
     assert_eq!(events[0]["provider"], "someprov");
     assert_eq!(events[0]["agentId"], agent_id.to_string());
     assert_eq!(events[0]["agentName"], "Worker");
-    assert_eq!(events[0]["agentAppearance"], Value::Null);
+    assert_eq!(events[0]["agentAppearance"]["characterVersion"], "cap-v1");
     assert!(
         events[1..].iter().all(|e| e["reason"] == "unknown_billing"),
         "remaining events unknown_billing: {events:?}"
