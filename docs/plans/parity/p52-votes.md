@@ -9,7 +9,8 @@ but nobody could vote.
 Paperclip. A member who does so decides that for everybody. Here nothing leaves the server.
 
 **How.** One vote for each person and text, which the next one replaces (`feedback_votes.rs`). Its record keeps where the text stands and the
-first 200 characters without secrets. A reason is kept only of a vote against it.
+first 200 characters without secrets, which now also finds keys of known services that nothing names (`redact_text`). They go when the comment is
+deleted. A reason is kept only of a vote against it.
 
 **Decisions.**
 - **FV-a** `allowSharing` is read, but nothing is sent or kept for sending: the answer says `sharedWithLabs: false`. Whether and where to send votes

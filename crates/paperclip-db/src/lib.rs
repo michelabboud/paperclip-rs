@@ -17281,6 +17281,7 @@ impl Store {
         .await?;
         let (comment, when) = (id.to_string(), fmt_time(now()));
         decision_training::forget_comment_on(&mut tx, &company, &comment, &when).await?;
+        feedback_votes::forget_comment_on(&mut tx, &company, &comment).await?;
         tx.commit().await?;
         Ok(())
     }

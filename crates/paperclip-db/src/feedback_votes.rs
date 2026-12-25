@@ -74,6 +74,23 @@ async fn row_on(
         .ok_or_else(|| StoreError::NotFound("Feedback target not found".to_owned()))
 }
 
+/// Keep nothing of what a deleted comment said.
+pub(super) async fn forget_comment_on(
+    conn: &mut AnyConnection,
+    company: &str,
+    comment: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE feedback_exports SET target_summary = json_set(target_summary, '$.excerpt', NULL) \
+         WHERE company_id = ? AND target_type = 'issue_comment' AND target_id = ?",
+    )
+    .bind(company.to_owned())
+    .bind(comment.to_owned())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// How a text begins, in one line and without secrets.
 fn beginning(body: &str) -> Option<String> {
     let line = redact_text(body);
