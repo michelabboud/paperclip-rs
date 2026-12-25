@@ -12,6 +12,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::task_wakes::waits_on;
+use super::used_up::{USED_UP, WAITS};
 use super::{
     RunSettlement, Store, StoreResult, fmt_time, json_text, new_id, opt_text, parse_time,
     parse_uuid, text,
@@ -24,6 +25,8 @@ pub enum Ended {
     Busy(&'static str),
     /// Its account is used up, until then if they said so.
     UsedUp(Option<OffsetDateTime>),
+    /// It never began, as its account is used up until then.
+    Held(OffsetDateTime),
     /// It took as many turns as one run may.
     OutOfTurns,
     /// The server ended, under this name.
@@ -34,7 +37,8 @@ impl Ended {
     pub fn code(self) -> &'static str {
         match self {
             Self::Busy(code) | Self::Restarted(code) => code,
-            Self::UsedUp(_) => "provider_quota",
+            Self::UsedUp(_) => USED_UP,
+            Self::Held(_) => WAITS,
             Self::OutOfTurns => "max_turns_exhausted",
         }
     }
@@ -42,6 +46,7 @@ impl Ended {
     fn lane(self) -> Lane {
         match self {
             Self::Busy(_) | Self::UsedUp(_) => Lane::Failure,
+            Self::Held(_) => Lane::Wait,
             Self::OutOfTurns => Lane::Turns,
             Self::Restarted(_) => Lane::Restart,
         }
@@ -53,6 +58,7 @@ impl Ended {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lane {
     Failure,
+    Wait,
     Turns,
     Restart,
 }
@@ -61,6 +67,7 @@ impl Lane {
     fn name(self) -> &'static str {
         match self {
             Self::Failure => "transient_failure",
+            Self::Wait => "ai_connection_pool_wait",
             Self::Turns => "max_turns_continuation",
             Self::Restart => "server_restart",
         }
@@ -69,6 +76,7 @@ impl Lane {
     fn wake_reason(self) -> &'static str {
         match self {
             Self::Failure => "transient_failure_retry",
+            Self::Wait => "provider_limit_retry",
             Self::Turns => "max_turns_continuation_retry",
             Self::Restart => "server_restart_retry",
         }
@@ -163,6 +171,8 @@ fn next(
             };
             (counts.failures, MOST_FAILURES, at)
         }
+        // Nothing was tried, so that nothing is counted.
+        Ended::Held(until) => (1, 1, until.max(now)),
         Ended::OutOfTurns => {
             let asked = &settings["heartbeat"]["maxTurnContinuation"];
             if asked["enabled"] == json!(false) {
@@ -361,7 +371,7 @@ pub(super) async fn follow_on(
         note_on(conn, company, run, ("info", &word, more)).await?;
         return Ok(None);
     }
-    if let Some(fields) = why.as_object_mut() {
+    if let Some(fields) = why.as_object_mut().filter(|_| lane != Lane::Wait) {
         // Those belong to the run that ended.
         for name in ["_paperclipWakeContext", "wakeCommentIds"] {
             fields.remove(name);
@@ -419,7 +429,10 @@ pub(super) async fn follow_on(
     .bind(lane.name())
     .execute(&mut *conn)
     .await?;
-    let word = format!("Tried again at {due} ({} of {})", next.attempt, next.most);
+    let word = match lane {
+        Lane::Wait => format!("Waits for its AI account until {due}"),
+        _ => format!("Tried again at {due} ({} of {})", next.attempt, next.most),
+    };
     let more = json!({
         "retryRunId": new,
         "retryReason": lane.name(),

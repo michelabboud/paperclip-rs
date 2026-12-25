@@ -11,6 +11,7 @@ use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
 use uuid::Uuid;
 
+use super::used_up::Waiting;
 use super::{
     IssueCreator, Store, StoreError, StoreResult, fmt_time, int, json_text, new_id, now, opt_json,
     opt_text, parse_uuid, text,
@@ -308,6 +309,19 @@ impl Store {
         .bind(fmt_time(now()))
         .execute(&mut *conn)
         .await?;
+        let account = |settings: &Value| settings["runtimeConfig"]["aiConnection"].clone();
+        if account(&before.settings) != account(&after.settings) {
+            // What waits for the account it had goes by the new one.
+            let agent = change.by.agent_id.map(|id| id.to_string());
+            let (kind, who) = match (&agent, change.by.user_id.as_deref()) {
+                (Some(agent), _) => ("agent", agent.as_str()),
+                (None, Some(user)) => ("user", user),
+                (None, None) => ("system", "provider-limit-wait"),
+            };
+            let by = (kind, who, "ai_connection_changed");
+            self.let_go_on(conn, before.company_id, Waiting::Of(before.id), by)
+                .await?;
+        }
         Ok(true)
     }
 

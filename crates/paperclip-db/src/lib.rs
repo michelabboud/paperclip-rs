@@ -102,6 +102,7 @@ pub mod task_watchdogs;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
+pub mod used_up;
 pub mod worded_answers;
 pub mod workflows;
 pub mod workspace_choice;
@@ -13197,6 +13198,13 @@ impl Store {
         preserve_terminal: bool,
     ) -> StoreResult<HeartbeatRun> {
         let stamp = fmt_time(now());
+        // Later runs with the same account go by that.
+        let free = match result.ended {
+            Some(run_retries::Ended::UsedUp(Some(at))) if result.result.is_none() => {
+                Some(json!({ "retryNotBefore": fmt_time(at) }))
+            }
+            _ => None,
+        };
         let settled = sqlx::query(
             "UPDATE heartbeat_runs SET status = ?, exit_code = COALESCE(?, exit_code), signal = COALESCE(?, signal), error = COALESCE(?, error), \
              usage_json = COALESCE(?, usage_json), result_json = COALESCE(?, result_json), \
@@ -13212,7 +13220,7 @@ impl Store {
         .bind(result.signal)
         .bind(result.error)
         .bind(result.usage.map(Value::to_string))
-        .bind(result.result.map(Value::to_string))
+        .bind(result.result.or(free.as_ref()).map(Value::to_string))
         .bind(result.stdout_excerpt)
         .bind(result.stderr_excerpt)
         .bind(result.session_after)
@@ -28296,6 +28304,7 @@ impl Store {
         revoked_by_agent_id: Option<&str>,
         now_rfc3339: &str,
     ) -> StoreResult<u64> {
+        let mut tx = self.begin_write().await?;
         let res = sqlx::query(
             "UPDATE connection_grants SET status = 'revoked', is_default = 0, \
              revoked_at = ?, revoked_by_user_id = ?, revoked_by_agent_id = ?, \
@@ -28308,8 +28317,11 @@ impl Store {
         .bind(now_rfc3339)
         .bind(company_id.to_string())
         .bind(connection_id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        self.let_go_of_connection(&mut tx, company_id, connection_id)
+            .await?;
+        tx.commit().await?;
         Ok(res.rows_affected())
     }
 
@@ -28680,6 +28692,8 @@ impl Store {
         .fetch_one(&mut *tx)
         .await?;
         let updated = tool_connection_from(&row)?;
+        self.let_go_of_connection(&mut tx, company_id, connection_id)
+            .await?;
         tx.commit().await?;
         Ok(Some((updated, application_archived)))
     }
@@ -30062,6 +30076,7 @@ impl Store {
         if result.rows_affected() == 0 {
             return Ok(None);
         }
+        self.let_go_of_connection(&mut tx, company_id, id).await?;
         let application_id: String = sqlx::query_scalar(
             "SELECT application_id FROM tool_connections \
              WHERE company_id = ? AND id = ?",

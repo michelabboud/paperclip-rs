@@ -64,6 +64,7 @@ use crate::services::signed_out;
 use crate::services::standing_checks;
 use crate::services::status_guidance;
 use crate::services::task_sessions::{self, SESSION, SessionEnd, SessionPlan, Terms};
+use crate::services::used_up_accounts;
 
 /// Signing context for minting per-run JWTs in [`run_once`].
 ///
@@ -1487,6 +1488,16 @@ async fn prepare_heartbeat_execution(
         return Ok(ControlFlow::Break(RunOutcome {
             run: settled,
             budget_blocked: true,
+        }));
+    }
+
+    // Before anything is taken or made for it.
+    let person = run_responsible_user_id_raw(store, run.id).await;
+    let held = used_up_accounts::hold(store, (&agent, run), person.as_deref(), host);
+    if let Some(held) = Box::pin(held).await {
+        return Ok(ControlFlow::Break(RunOutcome {
+            run: held,
+            budget_blocked: false,
         }));
     }
 

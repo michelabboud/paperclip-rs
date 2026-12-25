@@ -8,6 +8,7 @@ use sqlx::Row as _;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::used_up::Waiting;
 use crate::{
     NewSecret, SecretRef, Store, StoreError, StoreResult, constraint_conflict, fmt_time, new_id,
     now, opt_text, text,
@@ -355,7 +356,14 @@ impl Store {
         if ai.get("routing").is_some() {
             return Ok(AiDefaultOutcome::CustomEndpoint);
         }
-        Self::set_ai_provider_default_on(&mut tx, company_id, user_id, provider, &grant).await?;
+        let before =
+            Self::set_ai_provider_default_on(&mut tx, company_id, user_id, provider, &grant)
+                .await?;
+        if let Some(before) = before.filter(|before| *before != grant) {
+            let by = (actor.kind, actor.id, "ai_connection_changed");
+            self.let_go_on(&mut tx, company_id, Waiting::ForGrant(&before), by)
+                .await?;
+        }
         self.log_activity_on(
             &mut tx,
             company_id,
