@@ -7,13 +7,13 @@ use axum::extract::{Path, State};
 use axum::routing::{get, put};
 use paperclip_db::StoreError;
 use paperclip_db::project_repositories::ChosenRepository;
-use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
+use paperclip_db::project_workspaces::WorkspacePlace;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::Actor;
+use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_privacy::readable_project;
@@ -88,6 +88,24 @@ fn chosen(
     Ok(all)
 }
 
+/// What is chosen from the list is fetched with sign-ins people lend, so a
+/// key of somebody does not choose for them.
+fn require_person(actor: &Actor) -> Result<(), ApiError> {
+    let local = matches!(
+        actor,
+        Actor::Board {
+            source: BoardSource::LocalImplicit,
+            ..
+        }
+    );
+    if local || actor.browser_user_id().is_some() {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(
+        "Only people who are signed in choose from the list of GitHub repositories",
+    ))
+}
+
 fn check_ids(ids: &[String]) -> Result<(), ApiError> {
     let is_id =
         |id: &String| (1..=31).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
@@ -124,23 +142,26 @@ impl FirstRepositories {
     ) -> Result<Option<Self>, ApiError> {
         let sent: NewProjectBody = serde_json::from_value(body.clone())
             .map_err(|_| ApiError::validation("repositoryIds or repositoryUrls are not valid"))?;
-        if sent.repository_ids.is_none() && sent.repository_urls.is_none() {
-            return Ok(None);
-        }
-        if sent.workspace.is_some() {
+        let named = sent.repository_ids.is_some() || sent.repository_urls.is_some();
+        if named && sent.workspace.is_some() {
             return Err(ApiError::validation(
                 "Use either workspace or repositoryIds/repositoryUrls when creating a project",
             ));
         }
+        let ids = sent.repository_ids.unwrap_or_default();
+        let urls = sent.repository_urls.unwrap_or_default();
+        // The page of the original sends empty lists.
+        if ids.is_empty() && urls.is_empty() {
+            return Ok(None);
+        }
         may_change_workspaces(state, actor, company_id).await?;
         let mut found = Self::default();
-        if let Some(ids) = sent.repository_ids.filter(|ids| !ids.is_empty()) {
-            actor.require_board()?;
+        if !ids.is_empty() {
+            require_person(actor)?;
             check_ids(&ids)?;
             let catalog = load(state, actor, company_id).await?;
             found.chosen = chosen(&ids, &catalog, &[])?;
         }
-        let urls = sent.repository_urls.unwrap_or_default();
         if urls.len() > MAX_WRITTEN {
             return Err(ApiError::validation("Too many repositoryUrls"));
         }
@@ -159,6 +180,20 @@ impl FirstRepositories {
         Ok(Some(found))
     }
 
+    /// For the activity feed.
+    pub(crate) fn told(&self) -> Value {
+        let chosen = self.chosen.iter().map(|one| {
+            json!({
+                "id": one.id, "name": one.full_name, "url": one.url,
+            })
+        });
+        let written = self
+            .written
+            .iter()
+            .map(|url| json!({ "id": url, "url": url }));
+        chosen.chain(written).collect()
+    }
+
     /// Give them to the project. Its workspaces then.
     pub(crate) async fn give(
         &self,
@@ -171,24 +206,11 @@ impl FirstRepositories {
             project_id,
             may_name_folder: false,
         };
-        let store = &state.store;
-        // Whoever names commands for a new project had to have that right.
-        store
-            .replace_project_repositories(place, &self.chosen, false, true)
+        let all = state
+            .store
+            .add_first_repositories(place, &self.chosen, &self.written)
             .await
             .map_err(told)?;
-        for url in &self.written {
-            let new = WorkspaceChange {
-                name: url.strip_prefix("https://github.com/").map(str::to_owned),
-                repo_url: Some(Some(url.clone())),
-                ..WorkspaceChange::default()
-            };
-            store
-                .create_project_workspace(place, &new)
-                .await
-                .map_err(told)?;
-        }
-        let all = store.project_workspaces(place).await?;
         Ok(all.into_iter().map(shown).collect())
     }
 }
@@ -199,7 +221,7 @@ async fn choose_repositories(
     Path(id): Path<String>,
     Json(body): Json<ChoiceBody>,
 ) -> Result<Json<Value>, ApiError> {
-    actor.require_board()?;
+    require_person(&actor)?;
     let place = writable(&state, &actor, &id).await?;
     let ids = &body.repository_ids;
     check_ids(ids)?;
@@ -346,7 +368,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::auth::{BoardSource, sha256_hex};
+    use crate::auth::sha256_hex;
     use crate::services::project_checkout::{Checkouts, GitHubAccess, RunHost};
     use crate::services::secrets::global_provider;
     use crate::services::workspace_repositories::Fetching;
@@ -1044,6 +1066,15 @@ mod tests {
                 "{refused:?}"
             );
         }
+        // Nor does a key of hers choose.
+        let mut key = world.ann.clone();
+        if let Actor::Board { source, .. } = &mut key {
+            *source = BoardSource::BoardKey;
+        }
+        assert!(matches!(
+            world.choose(&key, &["11"]).await,
+            Err(ApiError::Forbidden(_))
+        ));
         let viewer = signed_in(world.member("vic", "viewer").await, world.company);
         assert!(matches!(
             world.choose(&viewer, &[]).await,
@@ -1069,6 +1100,16 @@ mod tests {
         let body = json!({ "repositoryIds": ["11"],
             "repositoryUrls": [site, "https://github.com/Acme/site.git", "https://github.com/ACME/secret"] });
         let found = sent(&world.ann, body.clone()).await.unwrap().unwrap();
+        let told = json!([
+            { "id": "11", "name": "acme/secret", "url": "https://github.com/acme/secret" },
+            { "id": site, "url": site },
+        ]);
+        assert_eq!(found.told(), told);
+        // Without any, no right is asked for.
+        let viewer = signed_in(world.member("vic", "viewer").await, world.company);
+        let none = json!({ "repositoryIds": [], "repositoryUrls": [] });
+        assert!(sent(&viewer, none).await.unwrap().is_none());
+        assert!(sent(&viewer, body.clone()).await.is_err());
         let all = found.give(&world.state, world.company, world.project).await;
         let all = all.unwrap();
         let of = |key: &str| all.iter().map(|one| one[key].clone()).collect::<Vec<_>>();
@@ -1086,7 +1127,7 @@ mod tests {
         assert!(sent(&actors[0], body).await.is_err());
         for odd in [
             json!({ "repositoryUrls": ["https://example.test/a/b"] }),
-            json!({ "repositoryUrls": [], "workspace": {} }),
+            json!({ "repositoryIds": [], "workspace": {} }),
             json!({ "repositoryIds": ["x"] }),
             json!({ "repositoryIds": "11" }),
         ] {

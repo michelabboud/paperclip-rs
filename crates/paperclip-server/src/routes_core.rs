@@ -2074,6 +2074,13 @@ async fn create_project(
         .store
         .create_project_by(cid, goal_id, &name, lead_agent_id, &by)
         .await?;
+    // Here already: it stays also when one of the next steps fails.
+    let mut details = json!({ "goalId": project.goal_id });
+    if let Some(repositories) = &repositories {
+        details["repositories"] = repositories.told();
+    }
+    let entity = ("project", project.id);
+    note_change(&state, &actor, cid, "project.created", entity, &details).await;
     let project = match description {
         Some(text) => {
             state
@@ -2100,9 +2107,6 @@ async fn create_project(
         Some(repositories) => Some(repositories.give(&state, cid, project.id).await?),
         None => None,
     };
-    let details = json!({ "goalId": project.goal_id });
-    let entity = ("project", project.id);
-    note_change(&state, &actor, cid, "project.created", entity, &details).await;
     let mut value = to_json(&project)?;
     if let Some(workspaces) = workspaces {
         value["workspaces"] = json!(workspaces);
