@@ -445,6 +445,14 @@ from the recorded one, `override` with a `reason` any other, and
 `quarantine_restore` saves what is not committed on a rescue branch and goes
 back to the recorded one. Stop its services first.
 
+## Fonts for pictures
+
+`GET /api/companies/{cid}/org.png` draws the names of agents with the fonts
+of the host. A slim container has none: the server then logs `no fonts are
+installed` at the first picture, and draws the chart without names. Install
+some, as `fonts-dejavu-core`, `fonts-noto-cjk` and `fonts-noto-color-emoji`,
+and restart: the fonts are read once.
+
 ## Services of workspaces
 
 A service that somebody started for a workspace (a development server, for

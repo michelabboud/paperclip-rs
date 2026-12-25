@@ -39,6 +39,7 @@ dotenvy.workspace = true
 sha2.workspace = true
 image.workspace = true
 resvg.workspace = true
+skrifa.workspace = true
 roxmltree.workspace = true
 tiny-skia.workspace = true
 dirs = "7"

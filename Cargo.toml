@@ -38,7 +38,9 @@ dotenvy = "0.15.7"
 base64 = "0.23.1"
 sha2 = "0.11.3"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
-resvg = { version = "0.50.0", default-features = false, features = ["system-fonts", "text"] }
+resvg = { version = "0.50.0", default-features = false, features = ["raster-images", "system-fonts", "text"] }
+# Reads which letters a font has, and is what resvg itself draws them with.
+skrifa = "0.49.0"
 roxmltree = "0.21.3"
 tiny-skia = { version = "0.12.0", default-features = false, features = ["simd", "std"] }
 hmac = "0.13.0"

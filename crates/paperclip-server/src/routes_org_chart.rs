@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_agent_avatars::{WAIT, busy};
 use crate::services::agent_files::blocking;
 use crate::services::org_picture::{Style, chart_png, chart_svg};
 
@@ -139,8 +140,9 @@ async fn get_org_png(
 ) -> HandlerResult {
     let agents = readable_agents(&state, &actor, &cid).await?;
     let svg = chart_svg(&agents, Style::named(wanted.style.as_deref()));
-    let turn = DRAWS.acquire().await;
-    let turn = turn.map_err(|err| ApiError::internal(err.to_string()))?;
+    let Ok(Ok(turn)) = tokio::time::timeout(WAIT, DRAWS.acquire()).await else {
+        return Ok(busy("Org chart temporarily unavailable"));
+    };
     let png = blocking(move || {
         let _turn = turn;
         chart_png(&svg).ok_or_else(|| ApiError::internal("the org chart was not drawn"))
