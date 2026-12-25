@@ -64,6 +64,7 @@
 | [docs/plans/parity/p83-files-of-packages.md](docs/plans/parity/p83-files-of-packages.md) | Attachments, pictures and the logo of a package come along | running (written 2026-12-25) |
 | [docs/plans/parity/p84-skills-of-packages.md](docs/plans/parity/p84-skills-of-packages.md) | Skills of a package come along, and its agents have them | running (written 2026-12-25) |
 | [docs/plans/parity/p85-exports-that-are-packages.md](docs/plans/parity/p85-exports-that-are-packages.md) | An export of a company is a package that can be brought in again | running (written 2026-12-25) |
+| [docs/plans/parity/p86-tasks-in-exports.md](docs/plans/parity/p86-tasks-in-exports.md) | Projects, tasks and routines in exports | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

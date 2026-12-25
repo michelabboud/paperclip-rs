@@ -297,7 +297,7 @@ mod tests {
             "/x",
             ".paperclip-runtime/y",
             "z.bin",
-            &"d/".repeat(MAX_DEPTH),
+            &format!("{}x", "d/".repeat(MAX_DEPTH)),
         ];
         let files = files.map(|path| (path.to_owned(), vec![0xff]));
         let (first, why) =

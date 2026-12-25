@@ -43,6 +43,7 @@ pub mod decision_queues;
 pub mod decision_training;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
+pub mod exported_tasks;
 pub mod external_objects;
 pub mod fast_responses;
 pub mod feedback_votes;

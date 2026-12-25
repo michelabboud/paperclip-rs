@@ -1,0 +1,926 @@
+//! Writes projects, tasks and routines of a company into its package (P86; TS
+//! `exportBundle` in `services/company-portability.ts`), as far as whoever
+//! exports may open them.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use paperclip_db::exported_tasks::{ExportedLinks, ExportedParts};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::authorization::require_read_scope;
+use super::company_export::{
+    Asked, Export, LONGEST_DESCRIPTION, LONGEST_NAME, LONGEST_TITLE, bytes_of, cut, plural, unique,
+};
+use super::company_package::{LARGEST_SETTINGS, MOST_TASKS, comment_metadata, presentation, text};
+use super::imported_files::asset_ids;
+use super::imported_tasks::schedule;
+use super::package_yaml::{markdown, without_empty};
+use super::skill_publish::normalize_agent_url_key as url_key;
+use crate::AppState;
+use crate::auth::Actor;
+use crate::error::ApiError;
+use crate::routes_portability::{extract_env_inputs, is_absolute_command, scrub_value};
+use crate::routes_routines::shown as shown_routines;
+
+/// Tasks whose texts are read at once.
+const AT_ONCE: usize = 200;
+
+/// Something of the company with the name that it has in the package.
+type Named = (Value, String);
+
+/// What is exported.
+#[derive(Default)]
+pub(super) struct Planned {
+    pub projects: Vec<Named>,
+    tasks: Vec<Named>,
+    routines: Vec<Named>,
+}
+
+/// What the settings of the package say of all that.
+#[derive(Default)]
+pub(super) struct Said {
+    pub projects: Map<String, Value>,
+    pub tasks: Map<String, Value>,
+    pub routines: Map<String, Value>,
+    pub labels: Vec<Value>,
+    /// Files that comments show.
+    pub shown: BTreeSet<Uuid>,
+}
+
+fn folder_name(name: &str, usual: &str, taken: &mut HashSet<String>) -> String {
+    let name = url_key(name).unwrap_or_default();
+    let name = cut(&name, LONGEST_NAME).trim_end_matches('-');
+    unique(if name.is_empty() { usual } else { name }, taken)
+}
+
+fn said<'v>(one: &'v Value, key: &str) -> &'v str {
+    one[key].as_str().unwrap_or_default()
+}
+
+/// Whether somebody means this one.
+fn is_it(one: &Value, want: &str) -> bool {
+    let want = want.trim();
+    let key = url_key(want);
+    let is_named = |key: &str| {
+        let name = said(one, key);
+        !name.is_empty() && (name == want || (key.is_some() && url_key(name) == key))
+    };
+    said(one, "id") == want || is_named("identifier") || is_named("name")
+}
+
+pub(super) fn task_file(slug: &str) -> String {
+    format!("tasks/{slug}/TASK.md")
+}
+
+pub(super) fn project_file(slug: &str) -> String {
+    format!("projects/{slug}/PROJECT.md")
+}
+
+/// Which projects, tasks and routines are wanted. A task brings its project.
+pub(super) async fn plan(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    asked: &Asked,
+    out: &mut Export,
+) -> Result<Planned, ApiError> {
+    if !asked.projects && !asked.issues {
+        return Ok(Planned::default());
+    }
+    let scope = require_read_scope(actor)?;
+    let mut projects = state.store.projects_to_export(company, &scope).await?;
+    let (mut tasks, mut routines) = (Vec::new(), Vec::new());
+    if asked.issues {
+        tasks = state.store.tasks_to_export(company, &scope).await?;
+        let built_in = state.store.built_in_routine_ids(company).await?;
+        let mut all = state.store.list_routines(company).await?;
+        let count = all.len();
+        all.retain(|one| !built_in.contains(said(one, "id")));
+        let own = count - all.len();
+        if own > 0 {
+            out.warn(format!(
+                "Skipped {own} built-in managed routine{} from export.",
+                plural(own)
+            ));
+        }
+        routines = shown_routines(state, actor, company, all).await?;
+    }
+
+    // Somebody who names some of them wants only those.
+    let names_projects = !asked.those_projects.is_empty() || !asked.tasks_of.is_empty();
+    let names_tasks = !asked.those_issues.is_empty() || !asked.tasks_of.is_empty();
+    let mut miss = |kind: &str, want: &str| {
+        out.warn(format!(
+            "{kind} selector \"{want}\" was not found and was skipped."
+        ));
+    };
+    let mut wanted: HashSet<String> = HashSet::new();
+    let mut with_tasks: HashSet<String> = HashSet::new();
+    for (all, kind, is_whole) in [
+        (&asked.those_projects, "Project", false),
+        (&asked.tasks_of, "Project-issues", true),
+    ] {
+        for want in all {
+            match projects.iter().find(|one| is_it(one, want)) {
+                Some(found) => {
+                    wanted.insert(said(found, "id").to_owned());
+                    if is_whole {
+                        with_tasks.insert(said(found, "id").to_owned());
+                    }
+                }
+                None => miss(kind, want),
+            }
+        }
+    }
+    if names_tasks {
+        for want in &asked.those_issues {
+            let mut all = tasks.iter().chain(&routines);
+            if !all.any(|one| is_it(one, want)) {
+                miss("Issue", want);
+            }
+        }
+        let is_wanted = |one: &Value| {
+            with_tasks.contains(said(one, "projectId"))
+                || asked.those_issues.iter().any(|want| is_it(one, want))
+        };
+        tasks.retain(is_wanted);
+        routines.retain(is_wanted);
+    }
+    if tasks.len() + routines.len() > MOST_TASKS {
+        return Err(ApiError::validation(format!(
+            "The company has more than {MOST_TASKS} tasks and routines, which is what one import \
+             takes. Choose some of its projects."
+        )));
+    }
+    let of_tasks = tasks.iter().chain(&routines);
+    wanted.extend(of_tasks.map(|one| said(one, "projectId").to_owned()));
+    let wants_all = asked.projects && !names_projects;
+    projects.retain(|one| wants_all || wanted.contains(said(one, "id")));
+
+    let mut taken = HashSet::new();
+    let named = |all: Vec<Value>, key: &str, usual: &str, taken: &mut HashSet<String>| {
+        let all = all.into_iter().map(|one| {
+            let name = match said(&one, key) {
+                "" => said(&one, "title"),
+                name => name,
+            };
+            let slug = folder_name(name, usual, taken);
+            (one, slug)
+        });
+        all.collect::<Vec<Named>>()
+    };
+    let mut planned = Planned {
+        projects: named(projects, "name", "project", &mut HashSet::new()),
+        tasks: named(tasks, "identifier", "task", &mut taken),
+        routines: named(routines, "title", "task", &mut taken),
+    };
+    // What is not chosen is not there for the others either.
+    planned
+        .projects
+        .retain(|(_, slug)| out.wants(&project_file(slug)));
+    planned
+        .tasks
+        .retain(|(_, slug)| out.wants(&task_file(slug)));
+    planned
+        .routines
+        .retain(|(_, slug)| out.wants(&task_file(slug)));
+    Ok(planned)
+}
+
+/// An address without who signs in there.
+fn without_login(address: &str) -> String {
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return address.to_owned();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, path) = rest.split_at(end);
+    let is_web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+    match host.rsplit_once('@') {
+        // For the others a name alone is part of the address.
+        Some((login, host)) if is_web || login.contains(':') => {
+            format!("{scheme}://{host}{path}")
+        }
+        _ => address.to_owned(),
+    }
+}
+
+/// Whether a command, or anything in settings, names a place on this host.
+fn names_place(value: &Value) -> bool {
+    match value {
+        Value::String(text) => {
+            let mut parts =
+                text.split(|sign: char| sign.is_whitespace() || "\"'=;(".contains(sign));
+            parts.any(is_absolute_command)
+        }
+        Value::Array(all) => all.iter().any(names_place),
+        Value::Object(all) => all.values().any(names_place),
+        _ => false,
+    }
+}
+
+/// Where the work of a project is, by a name for each. Also those names by the
+/// ids that they have here.
+fn places_of(
+    project: &Value,
+    slug: &str,
+    keys: &mut HashMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Value {
+    let (mut all, mut taken) = (Map::new(), HashSet::new());
+    for place in project["workspaces"].as_array().into_iter().flatten() {
+        let name = said(place, "name");
+        let Some(address) = text(&place["repoUrl"]) else {
+            warnings.push(format!(
+                "Project {slug} workspace {name} was omitted from export because it does not have a portable repoUrl."
+            ));
+            continue;
+        };
+        let key = folder_name(name, "workspace", &mut taken);
+        keys.insert(said(place, "id").to_owned(), key.clone());
+        let mut kept = place.clone();
+        kept["id"] = Value::Null;
+        kept["repoUrl"] = json!(without_login(&address));
+        kept["isPrimary"] = json!((place["isPrimary"] == true).then_some(true));
+        for part in ["setupCommand", "cleanupCommand", "metadata"] {
+            if names_place(&kept[part]) {
+                kept[part] = Value::Null;
+                warnings.push(format!(
+                    "Project {slug} workspace {key} {part} was omitted from export because it is system-dependent."
+                ));
+            }
+        }
+        let kept = scrub_value(&kept, &format!("Project {slug} workspace {key}"), warnings);
+        all.insert(key, kept);
+    }
+    Value::Object(all)
+}
+
+/// Whom and what tasks name, as the package calls them.
+pub(super) struct Names<'a> {
+    pub agents: &'a HashMap<String, &'a String>,
+    projects: HashMap<String, String>,
+    tasks: HashMap<String, String>,
+    places: HashMap<String, String>,
+}
+
+impl Names<'_> {
+    fn agent(&self, id: &Value) -> Option<&str> {
+        self.agents.get(id.as_str()?).map(|slug| slug.as_str())
+    }
+
+    fn project(&self, of: &Value) -> Option<&String> {
+        self.projects.get(said(of, "projectId"))
+    }
+}
+
+fn put_projects(
+    planned: &[Named],
+    names: &mut Names<'_>,
+    out: &mut Export,
+    inputs: &mut Vec<Value>,
+) -> Result<Map<String, Value>, ApiError> {
+    let mut all = Map::new();
+    for (project, slug) in planned {
+        let own = extract_env_inputs(Some(&project["env"]), ("Project", slug), &mut out.warnings);
+        let places = places_of(project, slug, &mut names.places, &mut out.warnings);
+        let mut policy = project["policy"].clone();
+        if let Some(policy) = policy.as_object_mut()
+            && let Some(usual) = policy.remove("defaultProjectWorkspaceId")
+            && let Some(id) = usual.as_str()
+        {
+            match names.places.get(id) {
+                Some(key) => {
+                    policy.insert("defaultProjectWorkspaceKey".to_owned(), json!(key));
+                }
+                None => out.warn(format!(
+                    "Project {slug} default workspace was omitted from export because that workspace is not portable."
+                )),
+            }
+        }
+        let of = format!("Project {slug} executionWorkspacePolicy");
+        let policy = scrub_value(&policy, &of, &mut out.warnings);
+        let words = said(project, "description");
+        if words.len() > LONGEST_DESCRIPTION {
+            out.warn(format!(
+                "The description of project {slug} is too long and was cut."
+            ));
+        }
+        let words = cut(words, LONGEST_DESCRIPTION);
+        let lead = names.agent(&project["leadAgentId"]);
+        let head = json!({
+            "name": cut(said(project, "name"), LONGEST_TITLE), "slug": slug,
+            "description": words, "owner": lead,
+        });
+        out.put(project_file(slug), Value::String(markdown(&head, words)))?;
+        let mut more = json!({
+            "leadAgentSlug": lead,
+            "targetDate": project["targetDate"],
+            "color": project["color"],
+            "icon": project["icon"],
+            "status": project["status"],
+            "executionWorkspacePolicy": policy,
+            "workspaces": places,
+        });
+        if !own.is_empty() {
+            more["inputs"] = json!({ "env": super::company_export::inputs_of(&own) });
+        }
+        inputs.extend(own);
+        all.insert(slug.clone(), without_empty(more).unwrap_or_default());
+    }
+    Ok(all)
+}
+
+/// What tasks lost on their way, to be told once for all.
+#[derive(Default)]
+struct Lost {
+    blockers: usize,
+    parents: usize,
+    files: usize,
+    settings: usize,
+    places: usize,
+}
+
+impl Lost {
+    fn tell(&self, out: &mut Export) {
+        for (count, what) in [
+            (
+                self.blockers,
+                "blocker relation{} to tasks outside this export",
+            ),
+            (
+                self.parents,
+                "parent relation{} to tasks outside this export",
+            ),
+            (
+                self.files,
+                "attachment{} that are too large or could not be read",
+            ),
+            (
+                self.settings,
+                "workspace setting{} of tasks, as no import takes them",
+            ),
+            (
+                self.places,
+                "workspace reference{} of tasks to places without a repository",
+            ),
+        ] {
+            if count > 0 {
+                let what = what.replace("{}", plural(count));
+                out.warn(format!("Skipped {count} {what}."));
+            }
+        }
+    }
+}
+
+struct Tasks<'a> {
+    state: &'a AppState,
+    names: &'a Names<'a>,
+    links: ExportedLinks,
+    lost: Lost,
+    /// Colors of labels by their names.
+    labels: BTreeMap<String, Value>,
+    shown: BTreeSet<Uuid>,
+    /// How much the settings of the package say.
+    size: usize,
+}
+
+impl Tasks<'_> {
+    /// The comments that a package can have, and where each one is among them.
+    fn comments(&mut self, all: Vec<Value>) -> (Vec<Value>, HashMap<String, usize>) {
+        let (mut kept, mut places) = (Vec::new(), HashMap::new());
+        for one in all {
+            let words = said(&one, "body");
+            // Whoever reads the package passes over one without words.
+            if words.trim().is_empty() {
+                continue;
+            }
+            self.shown.extend(asset_ids(words));
+            self.size += words.len();
+            let agent = &one["authorAgentId"];
+            let kind = one["authorType"].as_str();
+            let kind = kind.unwrap_or(if agent.is_null() { "user" } else { "agent" });
+            let is_fine = |fits: Option<Value>, raw: &Value| fits.map(|_| raw.clone());
+            let shown = is_fine(presentation(&one["presentation"]), &one["presentation"]);
+            let more = is_fine(comment_metadata(&one["metadata"]), &one["metadata"]);
+            places.insert(said(&one, "id").to_owned(), kept.len());
+            kept.push(json!({
+                "body": words, "authorType": kind, "authorAgentSlug": self.names.agent(agent),
+                "presentation": shown, "metadata": more, "createdAt": one["createdAt"],
+            }));
+        }
+        (kept, places)
+    }
+
+    async fn files(
+        &mut self,
+        id: &str,
+        comments: &HashMap<String, usize>,
+        out: &mut Export,
+    ) -> Result<Vec<Value>, ApiError> {
+        let mut all = Vec::new();
+        if !self.links.with_files.contains(id) {
+            return Ok(all);
+        }
+        let task = Uuid::parse_str(id).unwrap_or_default();
+        // The first one first.
+        for file in self.state.store.task_files(task).await?.iter().rev() {
+            let Some(bytes) = bytes_of(self.state, &file.file, out).await else {
+                self.lost.files += 1;
+                continue;
+            };
+            let at = file
+                .comment
+                .as_ref()
+                .and_then(|comment| comments.get(comment));
+            all.push(json!({
+                "sha256": out.add_blob(&bytes)?,
+                "contentType": file.file.content_type,
+                "originalFilename": file.file.original_filename,
+                "byteSize": bytes.len(),
+                "commentIndex": at,
+            }));
+        }
+        Ok(all)
+    }
+
+    async fn put(
+        &mut self,
+        (task, slug): &Named,
+        parts: &mut ExportedParts,
+        out: &mut Export,
+    ) -> Result<Value, ApiError> {
+        let (id, names) = (said(task, "id"), self.names);
+        let folder = format!("tasks/{slug}");
+        let (comments, places) = self.comments(parts.comments.remove(id).unwrap_or_default());
+        let mut documents = Vec::new();
+        for one in parts.documents.remove(id).unwrap_or_default() {
+            let name = format!("documents/{}.md", said(&one, "key"));
+            let path = format!("{folder}/{name}");
+            out.put_below(&folder, &name, one["body"].clone())?;
+            if out.files.contains_key(&path) {
+                documents.push(json!({
+                    "key": one["key"], "title": one["title"], "format": one["format"],
+                    "path": path,
+                }));
+            }
+        }
+        let files = self.files(id, &places, out).await?;
+        let mut products = parts.products.remove(id).unwrap_or_default();
+        for one in &mut products {
+            let of = format!("Task {slug} result");
+            one["metadata"] = scrub_value(&one["metadata"], &of, &mut out.warnings);
+        }
+        let waits = self.links.blockers.remove(id).unwrap_or_default();
+        let known = waits.iter().filter_map(|id| names.tasks.get(id));
+        let blocked: BTreeSet<_> = known.collect();
+        self.lost.blockers += waits.len() - blocked.len().min(waits.len());
+        let parent = task["parentId"].as_str();
+        let above = parent.and_then(|id| names.tasks.get(id));
+        self.lost.parents += usize::from(parent.is_some() && above.is_none());
+        let place = task["workspaceId"].as_str();
+        let at = place.and_then(|id| names.places.get(id));
+        self.lost.places += usize::from(place.is_some() && at.is_none());
+        self.lost.settings += usize::from(task["hasSettings"] == true);
+        let labels = self.links.labels.remove(id).unwrap_or_default();
+        for label in &labels {
+            let name = said(label, "name").to_owned();
+            self.labels.insert(name, label["color"].clone());
+        }
+        let labels: Vec<_> = labels.iter().map(|label| &label["name"]).collect();
+
+        let head = json!({
+            "name": cut(said(task, "title"), LONGEST_TITLE),
+            "project": names.project(task),
+            "assignee": names.agent(&task["assigneeAgentId"]),
+        });
+        let words = parts.descriptions.remove(id).unwrap_or_default();
+        out.put(task_file(slug), Value::String(markdown(&head, &words)))?;
+        let more = json!({
+            "identifier": task["identifier"], "status": task["status"],
+            "priority": task["priority"], "parent": above, "createdAt": task["createdAt"],
+            "updatedAt": task["updatedAt"], "startedAt": task["startedAt"],
+            "completedAt": task["completedAt"], "cancelledAt": task["cancelledAt"],
+            "labels": labels, "billingCode": task["billingCode"], "projectWorkspaceKey": at,
+            "comments": comments, "blockedBy": blocked, "documents": documents,
+            "workProducts": products, "attachments": files,
+            "monitor": self.links.monitors.remove(id),
+        });
+        Ok(without_empty(more).unwrap_or_default())
+    }
+}
+
+async fn put_routine(
+    state: &AppState,
+    (routine, slug): &Named,
+    names: &Names<'_>,
+    out: &mut Export,
+) -> Result<Value, ApiError> {
+    let head = json!({
+        "name": cut(said(routine, "title"), LONGEST_TITLE),
+        "project": names.project(routine),
+        "assignee": names.agent(&routine["assigneeAgentId"]),
+        "recurring": true,
+    });
+    let text = markdown(&head, said(routine, "description"));
+    out.put(task_file(slug), Value::String(text))?;
+    let id = Uuid::parse_str(said(routine, "id")).unwrap_or_default();
+    let (mut triggers, mut others) = (Vec::new(), 0);
+    for trigger in state.store.list_routine_triggers(id).await? {
+        // The address and secret of the others only mean something here, and no
+        // import would take the package with them.
+        if trigger["kind"] != "schedule" || schedule(&trigger).is_err() {
+            others += 1;
+            continue;
+        }
+        triggers.push(json!({
+            "kind": "schedule", "label": trigger["label"], "enabled": trigger["enabled"],
+            "cronExpression": trigger["cronExpression"], "timezone": trigger["timezone"],
+        }));
+    }
+    if others > 0 {
+        out.warn(format!(
+            "Routine {slug} lost {others} trigger{} that no import takes, such as webhooks.",
+            plural(others)
+        ));
+    }
+    if routine["env"]
+        .as_object()
+        .is_some_and(|env| !env.is_empty())
+    {
+        out.warn(format!("The variables of routine {slug} are not exported."));
+    }
+    let more = json!({
+        "status": routine["status"], "priority": routine["priority"],
+        "concurrencyPolicy": routine["concurrencyPolicy"],
+        "catchUpPolicy": routine["catchUpPolicy"],
+        "variables": routine["variables"], "triggers": triggers,
+    });
+    Ok(without_empty(more).unwrap_or_default())
+}
+
+/// Write all of it. Agents have the names that are given.
+pub(super) async fn put(
+    state: &AppState,
+    company: Uuid,
+    planned: &Planned,
+    agents: &HashMap<String, &String>,
+    out: &mut Export,
+    inputs: &mut Vec<Value>,
+) -> Result<Said, ApiError> {
+    let by_id = |all: &[Named]| -> HashMap<String, String> {
+        let all = all
+            .iter()
+            .map(|(one, slug)| (said(one, "id").to_owned(), slug.clone()));
+        all.collect()
+    };
+    let mut names = Names {
+        agents,
+        projects: by_id(&planned.projects),
+        tasks: by_id(&planned.tasks),
+        places: HashMap::new(),
+    };
+    let mut told = Said {
+        projects: put_projects(&planned.projects, &mut names, out, inputs)?,
+        ..Said::default()
+    };
+    if !planned.tasks.is_empty() {
+        let mut tasks = Tasks {
+            state,
+            names: &names,
+            links: state.store.links_to_export(company).await?,
+            lost: Lost::default(),
+            labels: BTreeMap::new(),
+            shown: BTreeSet::new(),
+            size: 0,
+        };
+        for some in planned.tasks.chunks(AT_ONCE) {
+            let ids: Vec<_> = some
+                .iter()
+                .map(|(one, _)| said(one, "id").to_owned())
+                .collect();
+            let mut parts = state.store.parts_to_export(company, &ids).await?;
+            for one in some {
+                let more = tasks.put(one, &mut parts, out).await?;
+                told.tasks.insert(one.1.clone(), more);
+            }
+            if tasks.size > LARGEST_SETTINGS {
+                return Err(ApiError::payload_too_large(
+                    "The comments of these tasks are too long for one package. Choose fewer tasks."
+                        .to_owned(),
+                ));
+            }
+        }
+        tasks.lost.tell(out);
+        let labels = tasks.labels.iter();
+        told.labels = labels
+            .map(|(name, color)| json!({ "name": name, "color": color }))
+            .collect();
+        told.shown = tasks.shown;
+    }
+    for one in &planned.routines {
+        let more = put_routine(state, one, &names, out).await?;
+        told.routines.insert(one.1.clone(), more);
+    }
+    Ok(told)
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::routes_company_import::hex;
+    use crate::routes_company_import::tests::Server;
+    use crate::services::company_export::export;
+    use crate::services::company_export::tests::{exported, imported};
+
+    #[test]
+    fn nobody_signs_in_with_an_exported_address() {
+        for (address, clean) in [
+            ("https://me:secret@github.com/a/b", "https://github.com/a/b"),
+            (
+                "https://token@github.com/a/b?x=y@z",
+                "https://github.com/a/b?x=y@z",
+            ),
+            ("https://github.com/@a/b", "https://github.com/@a/b"),
+            ("ssh://git@github.com/a/b", "ssh://git@github.com/a/b"),
+            ("ssh://git:secret@github.com/a", "ssh://github.com/a"),
+            ("git@github.com:a/b.git", "git@github.com:a/b.git"),
+        ] {
+            assert_eq!(without_login(address), clean);
+        }
+    }
+
+    #[test]
+    fn places_of_this_host_are_seen() {
+        for (value, is_place) in [
+            (json!("npm install"), false),
+            (json!("cd docs/a && make"), false),
+            (json!("PATH=/opt/x make"), true),
+            (json!({ "a": ["~/work"] }), true),
+            (json!("C:\\work\\run"), true),
+            (Value::Null, false),
+        ] {
+            assert_eq!(names_place(&value), is_place, "{value}");
+        }
+    }
+
+    const PICTURE: &str = "0190a000-0000-7000-8000-000000000001";
+
+    /// A company at work.
+    fn package() -> Value {
+        let file = hex(&Sha256::digest("file"));
+        let picture = hex(&Sha256::digest("picture"));
+        let more = format!(
+            "schema: paperclip/v1
+agents:
+  ada:
+    adapter:
+      type: claude_local
+labels:
+  - name: bug
+    color: \"#ff0000\"
+projects:
+  rocket:
+    leadAgentSlug: ada
+    color: \"#00ff00\"
+    workspaces:
+      main:
+        name: Main
+        sourceType: git_repo
+        repoUrl: https://github.com/o/r
+        isPrimary: true
+tasks:
+  fuel:
+    status: done
+    priority: high
+    labels: [bug]
+    completedAt: 2026-01-02T03:04:05Z
+    comments:
+      - body: It is full
+        authorType: agent
+        authorAgentSlug: ada
+      - body: \"See ![x](/api/assets/{PICTURE}/content)\"
+        authorType: user
+    documents:
+      - key: plan
+        title: The plan
+        path: tasks/fuel/plan.md
+    workProducts:
+      - type: pull_request
+        provider: github
+        title: A change
+        url: https://example.com/pull/1
+    attachments:
+      - sha256: {file}
+        contentType: text/plain
+        originalFilename: note.txt
+        byteSize: 4
+        commentIndex: 1
+  launch:
+    status: todo
+    parent: fuel
+    blockedBy: [fuel]
+routines:
+  daily:
+    status: active
+    triggers:
+      - kind: schedule
+        cronExpression: \"0 9 * * *\"
+        timezone: Europe/Berlin
+embeddedAssets:
+  - assetId: {PICTURE}
+    sha256: {picture}
+    contentType: image/png
+"
+        );
+        let task = |head: &str| json!(format!("---\n{head}\n---\nDo it."));
+        let mut files = json!({
+            "COMPANY.md": "---\nname: Moon\n---\n",
+            ".paperclip.yaml": more,
+            "agents/ada/AGENTS.md": "---\nname: Ada\n---\nBe kind.",
+            "projects/rocket/PROJECT.md": "---\nname: Rocket\ndescription: Goes up\n---\n",
+            "tasks/fuel/TASK.md": task("name: Fuel\nproject: rocket\nassignee: ada"),
+            "tasks/fuel/plan.md": "First\nthen",
+            "tasks/launch/TASK.md": task("name: Launch"),
+            "tasks/daily/TASK.md":
+                task("name: Daily\nproject: rocket\nassignee: ada\nrecurring: true"),
+        });
+        files[format!("blobs/{file}")] = json!("file");
+        files[format!("blobs/{picture}")] = json!("picture");
+        files
+    }
+
+    fn titled<'v>(told: &'v Value, title: &str) -> &'v Value {
+        let all = told["manifest"]["issues"].as_array().unwrap();
+        all.iter().find(|one| one["title"] == title).unwrap()
+    }
+
+    #[tokio::test]
+    async fn work_comes_back_as_it_was() {
+        let server = Server::new(&[]).await;
+        let first = imported(&server, &package()).await;
+        let all = || json!({ "include": { "projects": true, "issues": true } });
+        let told = exported(&server, &first, "export", all()).await;
+        assert_eq!(told["warnings"], json!([]), "{told}");
+        let second = imported(&server, &told["files"]).await;
+        let again = exported(&server, &second, "export", all()).await;
+        for told in [&told, &again] {
+            let project = &told["manifest"]["projects"][0];
+            assert_eq!(project["slug"], "rocket");
+            assert_eq!(project["description"], "Goes up");
+            assert_eq!(project["leadAgentSlug"], "ada");
+            assert_eq!(
+                project["workspaces"][0]["repoUrl"],
+                "https://github.com/o/r"
+            );
+            assert_eq!(told["manifest"]["sidebar"]["projects"], json!(["rocket"]));
+
+            let fuel = titled(told, "Fuel");
+            assert_eq!(fuel["projectSlug"], "rocket", "{fuel}");
+            assert_eq!(fuel["assigneeAgentSlug"], "ada");
+            assert_eq!(
+                (&fuel["status"], &fuel["priority"]),
+                (&json!("done"), &json!("high"))
+            );
+            assert_eq!(fuel["labelNames"], json!(["bug"]));
+            assert_eq!(fuel["description"], "Do it.");
+            let comments = fuel["comments"].as_array().unwrap();
+            assert_eq!(comments.len(), 2);
+            assert_eq!(comments[0]["authorAgentSlug"], "ada");
+            assert_eq!(comments[1]["authorType"], "user");
+            assert_eq!(fuel["workProducts"][0]["title"], "A change");
+            let file = &fuel["attachments"][0];
+            assert_eq!(
+                (&file["originalFilename"], &file["commentIndex"]),
+                (&json!("note.txt"), &json!(1))
+            );
+            let path = format!("blobs/{}", file["sha256"].as_str().unwrap());
+            assert_eq!(told["files"][path]["data"], "ZmlsZQ==");
+            let plan = fuel["documents"][0]["path"].as_str().unwrap();
+            assert_eq!(told["files"][plan], "First\nthen");
+            // The picture is only in a comment.
+            let picture = &told["manifest"]["embeddedAssets"][0];
+            assert_eq!(picture["ownedBy"], json!(["tasks"]), "{picture}");
+            let shown = comments[1]["body"].as_str().unwrap();
+            assert!(shown.contains(picture["assetId"].as_str().unwrap()));
+
+            let launch = titled(told, "Launch");
+            assert_eq!(launch["parentSlug"], fuel["slug"]);
+            assert_eq!(launch["blockedBy"], json!([fuel["slug"]]));
+            let daily = titled(told, "Daily");
+            assert_eq!(daily["recurring"], true);
+            assert_eq!(
+                daily["routine"]["triggers"][0]["cronExpression"],
+                "0 9 * * *"
+            );
+            let readme = told["files"]["README.md"].as_str().unwrap();
+            assert!(readme.contains("- **Rocket** — Goes up"), "{readme}");
+        }
+        assert_eq!(told["manifest"]["labels"], again["manifest"]["labels"]);
+    }
+
+    #[tokio::test]
+    async fn only_what_somebody_may_open_is_exported() {
+        let server = Server::new(&[]).await;
+        let company = imported(&server, &package()).await;
+        let id = Uuid::parse_str(company.as_str().unwrap()).unwrap();
+        let store = &server.state.store;
+        for sql in [
+            "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id, \
+             created_by_user_id = 'somebody', assignee_agent_id = NULL WHERE title = 'Fuel'",
+            "UPDATE projects SET env = '{\"API_TOKEN\":{\"type\":\"plain\",\"value\":\"hush-hush\"}}'",
+            "UPDATE project_workspaces SET repo_url = 'https://me:hush-hush@github.com/o/r'",
+        ] {
+            sqlx::query(sql).execute(store.pool()).await.unwrap();
+        }
+        let whole = store.get_company(id).await.unwrap();
+        let ada = store.list_agents(id).await.unwrap()[0].id;
+        let agent = Actor::Agent {
+            agent_id: ada,
+            company_id: id,
+            responsible_user_id: String::new(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let asked = Asked {
+            projects: true,
+            issues: true,
+            ..Asked::default()
+        };
+        let told = export(&server.state, &agent, &whole, &asked, true).await;
+        let told = told.unwrap();
+        let text = told.to_string();
+        for hidden in ["Fuel", "It is full", "hush-hush", "note.txt"] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+        let launch = titled(&told, "Launch");
+        assert_eq!(
+            (&launch["parentSlug"], &launch["blockedBy"]),
+            (&Value::Null, &json!([]))
+        );
+        assert!(text.contains("Skipped 1 blocker relation to tasks outside"));
+        let input = &told["manifest"]["envInputs"][0];
+        assert_eq!(
+            (&input["key"], &input["projectSlug"]),
+            (&json!("API_TOKEN"), &json!("rocket"))
+        );
+    }
+
+    #[tokio::test]
+    async fn some_of_the_work_can_be_chosen() {
+        let server = Server::new(&[]).await;
+        let company = imported(&server, &package()).await;
+        let titles = |told: &Value| {
+            let all = told["manifest"]["issues"].as_array().unwrap().iter();
+            let mut all: Vec<_> = all
+                .map(|one| one["title"].as_str().unwrap().to_owned())
+                .collect();
+            all.sort();
+            all
+        };
+        let count = |told: &Value| told["manifest"]["projects"].as_array().unwrap().len();
+        let told = exported(
+            &server,
+            &company,
+            "export",
+            json!({ "projectIssues": ["rocket"] }),
+        );
+        let told = told.await;
+        assert_eq!(
+            (titles(&told), count(&told)),
+            (vec!["Daily".to_owned(), "Fuel".to_owned()], 1)
+        );
+        let told = exported(
+            &server,
+            &company,
+            "export",
+            json!({ "projects": ["Rocket", "sea"] }),
+        );
+        let told = told.await;
+        assert_eq!((titles(&told), count(&told)), (vec![], 1));
+        let warnings = told["warnings"].to_string();
+        assert!(warnings.contains("\\\"sea\\\" was not found"), "{warnings}");
+
+        // One by its identifier, and then one file of it.
+        let all = json!({ "include": { "issues": true } });
+        let told = exported(&server, &company, "export", all).await;
+        let fuel = titled(&told, "Fuel");
+        let (name, path) = (fuel["identifier"].clone(), fuel["path"].clone());
+        let told = exported(&server, &company, "export", json!({ "issues": [name] })).await;
+        assert_eq!((titles(&told), count(&told)), (vec!["Fuel".to_owned()], 1));
+        let asked = json!({
+            "include": { "issues": true }, "selectedFiles": [".paperclip.yaml", path],
+        });
+        let told = exported(&server, &company, "export", asked).await;
+        assert_eq!((titles(&told), count(&told)), (vec!["Fuel".to_owned()], 0));
+        assert_eq!(titled(&told, "Fuel")["projectSlug"], Value::Null);
+    }
+
+    #[test]
+    fn names_without_letters_are_not_all_the_same() {
+        let one = json!({ "id": "1", "name": "月" });
+        assert!(is_it(&one, "月") && !is_it(&one, "火") && is_it(&one, "1"));
+    }
+}

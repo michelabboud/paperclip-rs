@@ -1,6 +1,7 @@
 //! Writes a company as a package that this server and the original can bring in
 //! (P85; TS `exportBundle` in `services/company-portability.ts`): the company,
-//! its agents with their instructions, and its skills. Secrets stay here.
+//! its agents with their instructions, and its skills. Secrets stay here. What
+//! it works on is in `exported_tasks`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -29,8 +30,9 @@ use crate::services::agent_instructions::{Owner, Place, text as setting};
 use crate::services::agent_skills;
 use crate::services::built_in_skills;
 use crate::services::company_package::{
-    self, LARGEST_HEAD, LONGEST_PATH, settings_of, text, text_below,
+    self, LARGEST_HEAD, LONGEST_PATH, MOST_SKILL_FILES, settings_of, text, text_below,
 };
+use crate::services::exported_tasks;
 use crate::services::imported_files::asset_ids;
 use crate::services::imported_skills::is_commit;
 use crate::services::package_yaml::{file, markdown, without_empty};
@@ -52,11 +54,11 @@ pub(crate) const LARGEST_ANSWER: usize = 384 * 1024 * 1024;
 /// Each one is asked for by itself.
 const MOST_PICTURES: usize = 5000;
 /// Of a name that becomes a folder.
-const LONGEST_NAME: usize = 100;
+pub(super) const LONGEST_NAME: usize = 100;
 const LONGEST_FOLDER: usize = 500;
 /// Of what stands at the head of a file.
-const LONGEST_TITLE: usize = 1000;
-const LONGEST_DESCRIPTION: usize = 100_000;
+pub(super) const LONGEST_TITLE: usize = 1000;
+pub(super) const LONGEST_DESCRIPTION: usize = 100_000;
 /// Files that begin something else when they are in a package.
 const BEGINNINGS: [&str; 7] = [
     COMPANY,
@@ -93,10 +95,17 @@ pub(crate) struct Asked {
     pub company: bool,
     pub agents: bool,
     pub skills: bool,
+    pub projects: bool,
+    pub issues: bool,
     /// Only these agents, by name or id.
     pub those_agents: Option<Vec<String>>,
     /// Only these skills, by key, name or id.
     pub those_skills: Vec<String>,
+    pub those_projects: Vec<String>,
+    /// Only these tasks and routines.
+    pub those_issues: Vec<String>,
+    /// Only the tasks and routines of these projects.
+    pub tasks_of: Vec<String>,
     /// Have the files of skills from elsewhere, not only where they are from.
     pub expands: bool,
     pub files: Option<BTreeSet<String>>,
@@ -104,12 +113,14 @@ pub(crate) struct Asked {
 }
 
 #[derive(Default)]
-struct Export {
-    files: Map<String, Value>,
+pub(super) struct Export {
+    pub files: Map<String, Value>,
     /// Only these are wanted, besides what goes with them.
     chosen: Option<BTreeSet<String>>,
     size: usize,
-    warnings: Vec<String>,
+    pub warnings: Vec<String>,
+    /// How large each file is that is named after what is in it.
+    blobs: BTreeMap<String, usize>,
 }
 
 fn binary(bytes: &[u8], kind: &str) -> Value {
@@ -127,15 +138,24 @@ fn entry_of(bytes: Vec<u8>) -> Value {
 impl Export {
     /// Add a file, if somebody wants it. The company is always there, as nobody
     /// could read the package without it.
-    fn put(&mut self, path: String, entry: Value) -> Result<(), ApiError> {
+    pub fn put(&mut self, path: String, entry: Value) -> Result<(), ApiError> {
         match path == COMPANY || self.wants(&path) {
             true => self.add(path, entry),
             false => Ok(()),
         }
     }
 
-    fn wants(&self, path: &str) -> bool {
+    pub fn wants(&self, path: &str) -> bool {
         self.chosen.as_ref().is_none_or(|all| all.contains(path))
+    }
+
+    /// Add a file under the hash of what is in it, which it gives.
+    pub fn add_blob(&mut self, bytes: &[u8]) -> Result<String, ApiError> {
+        let sha256 = hex(&Sha256::digest(bytes));
+        if self.blobs.insert(sha256.clone(), bytes.len()).is_none() {
+            self.add(format!("blobs/{sha256}"), binary(bytes, ANY_BYTES))?;
+        }
+        Ok(sha256)
     }
 
     fn add(&mut self, path: String, entry: Value) -> Result<(), ApiError> {
@@ -143,7 +163,7 @@ impl Export {
         self.size += size.map_or(0, str::len);
         if self.size > LARGEST {
             return Err(ApiError::payload_too_large(format!(
-                "The export is larger than {} MB. Choose fewer agents or skills.",
+                "The export is larger than {} MB. Choose fewer agents, skills or tasks.",
                 LARGEST / 1024 / 1024
             )));
         }
@@ -151,12 +171,12 @@ impl Export {
         Ok(())
     }
 
-    fn warn(&mut self, warning: String) {
+    pub fn warn(&mut self, warning: String) {
         self.warnings.push(warning);
     }
 
     /// One of the other files of an agent or a skill.
-    fn put_below(&mut self, folder: &str, name: &str, entry: Value) -> Result<(), ApiError> {
+    pub fn put_below(&mut self, folder: &str, name: &str, entry: Value) -> Result<(), ApiError> {
         let path = format!("{folder}/{name}");
         if file_path(name).is_err() {
             self.warn(format!("Skipped a file of {folder} with an odd name."));
@@ -181,16 +201,16 @@ impl Export {
 
 /// A text that is not longer than it may, as the whole package could not be read
 /// otherwise.
-fn cut(text: &str, most: usize) -> &str {
+pub(super) fn cut(text: &str, most: usize) -> &str {
     &text[..text.floor_char_boundary(most)]
 }
 
-fn plural(count: usize) -> &'static str {
+pub(super) fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
 /// The first of these that no other has.
-fn unique(base: &str, taken: &mut HashSet<String>) -> String {
+pub(super) fn unique(base: &str, taken: &mut HashSet<String>) -> String {
     let more = (2..).map(|number| format!("{base}-{number}"));
     let mut all = std::iter::once(base.to_owned()).chain(more);
     all.find(|name| taken.insert(name.clone()))
@@ -342,7 +362,7 @@ fn word<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or_default()
 }
 
-fn inputs_of(inputs: &[Value]) -> Value {
+pub(super) fn inputs_of(inputs: &[Value]) -> Value {
     let all = inputs.iter().filter_map(|input| {
         let mut said = json!({
             "kind": input["kind"], "requirement": input["requirement"],
@@ -369,7 +389,7 @@ impl Export {
         let of = |what: &str| format!("Agent {slug} {what}");
         let warnings = &mut self.warnings;
         warnings.extend(read.warnings);
-        let own = extract_env_inputs(agent.adapter_config.get("env"), slug, warnings);
+        let own = extract_env_inputs(agent.adapter_config.get("env"), ("Agent", slug), warnings);
         let config = drop_top_level_adapter_keys(&agent.adapter_config, slug, warnings);
         let config = scrub_value(&config, &of("adapterConfig"), warnings);
         let runtime = scrub_value(&agent.runtime_config, &of("runtimeConfig"), warnings);
@@ -511,6 +531,10 @@ impl Export {
                 "Skill {slug} has too many settings, so only its name and origin come along."
             ));
             head["metadata"] = json!({ "skillKey": skill["key"] });
+            // Signs that cannot be seen take more room when they are written.
+            if file(&head).len() > LARGEST_HEAD {
+                head["description"] = Value::Null;
+            }
             whole = head;
         }
         let content = Value::String(markdown(&whole, &text_below(main)));
@@ -653,7 +677,7 @@ fn in_order(agents: &[(Agent, String)]) -> Vec<&str> {
 }
 
 /// A file of the company, when it can be read and there is room for it.
-async fn bytes_of(
+pub(super) async fn bytes_of(
     state: &AppState,
     asset: &paperclip_db::assets::Asset,
     export: &Export,
@@ -705,14 +729,19 @@ async fn put_pictures(
     state: &AppState,
     actor: &Actor,
     company: Uuid,
+    said: &exported_tasks::Said,
     export: &mut Export,
 ) -> Result<Vec<Value>, ApiError> {
     let mut owners: BTreeMap<Uuid, BTreeSet<&str>> = BTreeMap::new();
     let mut missing = 0;
     for (path, content) in &export.files {
-        let owner = match path.split_once('/').map(|(first, _)| first) {
-            Some("agents") => "agents",
-            Some("skills") => "skills",
+        let mut parts = path.split('/');
+        let owner = match (parts.next(), parts.next()) {
+            (Some("agents"), _) => "agents",
+            (Some("skills"), _) => "skills",
+            (Some("projects"), _) => "projects",
+            (Some("tasks"), Some(slug)) if said.routines.contains_key(slug) => "routines",
+            (Some("tasks"), _) => "tasks",
             _ => "always",
         };
         for id in asset_ids(content.as_str().unwrap_or_default()) {
@@ -721,6 +750,13 @@ async fn put_pictures(
             } else {
                 missing += 1;
             }
+        }
+    }
+    for id in &said.shown {
+        if owners.len() < MOST_PICTURES || owners.contains_key(id) {
+            owners.entry(*id).or_default().insert("tasks");
+        } else {
+            missing += 1;
         }
     }
     let owners: Vec<(Uuid, Value)> = owners
@@ -743,11 +779,7 @@ async fn put_pictures(
             missing += 1;
             continue;
         };
-        let sha256 = hex(&Sha256::digest(&bytes));
-        let path = format!("blobs/{sha256}");
-        if !export.files.contains_key(&path) {
-            export.add(path, binary(&bytes, ANY_BYTES))?;
-        }
+        let sha256 = export.add_blob(&bytes)?;
         all.push(json!({
             "assetId": id, "sha256": sha256, "contentType": asset.content_type,
             "originalFilename": asset.original_filename, "ownedBy": owners,
@@ -804,7 +836,12 @@ fn readme(manifest: &Value, company: &Company, has_chart: bool, day: &str) -> St
          [Paperclip](https://paperclip.ing)"
             .to_owned(),
     ]);
-    let counts = [("Agents", "agents"), ("Skills", "skills")];
+    let counts = [
+        ("Agents", "agents"),
+        ("Projects", "projects"),
+        ("Skills", "skills"),
+        ("Tasks", "issues"),
+    ];
     let counts = counts.map(|(name, kind)| (name, list(kind).len()));
     let counts = counts.iter().filter(|(_, count)| *count > 0);
     let mut table = vec![
@@ -830,6 +867,15 @@ fn readme(manifest: &Value, company: &Company, has_chart: bool, day: &str) -> St
             )
         }));
         add(&table);
+    }
+    if !list("projects").is_empty() {
+        add(&["### Projects".to_owned()]);
+        let lines = list("projects").iter().map(|one| {
+            let about = text(&one["description"]);
+            let about = about.map(|about| format!(" — {}", cell(cut(&about, LONGEST_TITLE))));
+            format!("- **{}**{}", said(one, "name"), about.unwrap_or_default())
+        });
+        add(&lines.collect::<Vec<_>>());
     }
     if !list("skills").is_empty() {
         add(&["### Skills".to_owned()]);
@@ -871,6 +917,12 @@ fn choose(files: &Map<String, Value>, more: &mut Value) {
     if let Some(agents) = more["sidebar"]["agents"].as_array_mut() {
         agents.retain(|slug| slug.as_str().is_some_and(has));
     }
+    if let Some(projects) = more["sidebar"]["projects"].as_array_mut() {
+        projects.retain(|slug| {
+            let slug = slug.as_str().unwrap_or_default();
+            files.contains_key(&exported_tasks::project_file(slug))
+        });
+    }
     let logo = more["company"]["logoPath"].as_str();
     if logo.is_some_and(|logo| !files.contains_key(logo)) {
         more["company"]["logoPath"] = Value::Null;
@@ -892,6 +944,10 @@ pub(crate) async fn export(
     let agents = agents_of(state, company.id, asked, &mut out.warnings).await?;
     let slugs: HashMap<Uuid, &String> = agents.iter().map(|(one, slug)| (one.id, slug)).collect();
     let root = url_key(&company.name).unwrap_or_else(|| "company-package".to_owned());
+    let words = company.description.as_deref().unwrap_or_default();
+    if company.name.len() > LONGEST_TITLE || words.len() > LONGEST_DESCRIPTION {
+        out.warn("The name or description of the company is too long and was cut.".to_owned());
+    }
     let head = json!({
         "name": cut(&company.name, LONGEST_TITLE),
         "description": company.description.as_deref().map(|text| cut(text, LONGEST_DESCRIPTION)),
@@ -935,9 +991,26 @@ pub(crate) async fn export(
         }
         said.insert(slug.clone(), more);
     }
+    // As many as come back.
+    let files = out.files.keys().filter(|path| path.starts_with("agents/"));
+    if files.count() > MOST_SKILL_FILES {
+        out.warn(format!(
+            "The agents have more than {MOST_SKILL_FILES} files, which is more than one import brings back."
+        ));
+    }
+    let planned = exported_tasks::plan(state, actor, company.id, asked, &mut out).await?;
+    let names = agents.iter().filter(|(_, slug)| said.contains_key(slug));
+    let names = names
+        .map(|(one, slug)| (one.id.to_string(), slug))
+        .collect();
+    let work =
+        exported_tasks::put(state, company.id, &planned, &names, &mut out, &mut inputs).await?;
     let sidebar = match &asked.sidebar {
         Value::Object(_) => asked.sidebar.clone(),
-        _ => json!({ "agents": in_order(&agents) }),
+        _ => {
+            let projects = planned.projects.iter().map(|(_, slug)| slug);
+            json!({ "agents": in_order(&agents), "projects": projects.collect::<Vec<_>>() })
+        }
     };
     let mut more = json!({
         "schema": "paperclip/v1",
@@ -953,11 +1026,22 @@ pub(crate) async fn export(
     if asked.files.is_some() {
         choose(&out.files, &mut more);
         inputs.retain(|input| {
-            let slug = input["agentSlug"].as_str().unwrap_or_default();
-            out.files.contains_key(&format!("agents/{slug}/{AGENT}"))
+            input["agentSlug"].as_str().is_none_or(|slug| {
+                let path = format!("agents/{slug}/{AGENT}");
+                out.files.contains_key(&path)
+            })
         });
     }
-    more["embeddedAssets"] = json!(put_pictures(state, actor, company.id, &mut out).await?);
+    more["embeddedAssets"] = json!(put_pictures(state, actor, company.id, &work, &mut out).await?);
+    let blobs = out.blobs.iter();
+    let blobs = blobs.map(
+        |(sha256, size)| json!({ "sha256": sha256, "byteSize": size, "contentType": ANY_BYTES }),
+    );
+    more["blobs"] = blobs.collect();
+    more["labels"] = Value::Array(work.labels);
+    more["projects"] = Value::Object(work.projects);
+    more["tasks"] = Value::Object(work.tasks);
+    more["routines"] = Value::Object(work.routines);
     let more = without_empty(more).unwrap_or_default();
     out.put(SETTINGS.to_owned(), Value::String(file(&more)))?;
 
@@ -1013,7 +1097,7 @@ pub(crate) async fn export(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::net::SocketAddr;
 
     use axum::body::{Body, to_bytes};
@@ -1026,7 +1110,12 @@ mod tests {
 
     const OLD: &str = "0190a000-0000-7000-8000-000000000001";
 
-    async fn exported(server: &Server, company: &Value, path: &str, body: Value) -> Value {
+    pub(crate) async fn exported(
+        server: &Server,
+        company: &Value,
+        path: &str,
+        body: Value,
+    ) -> Value {
         let company = company.as_str().unwrap();
         let request = Request::post(format!("/api/companies/{company}/{path}"));
         let request = request.header("host", "localhost");
@@ -1071,7 +1160,7 @@ mod tests {
         files
     }
 
-    async fn imported(server: &Server, files: &Value) -> Value {
+    pub(crate) async fn imported(server: &Server, files: &Value) -> Value {
         let sent = json!({
             "source": { "type": "inline", "files": files }, "target": { "mode": "new_company" },
         });

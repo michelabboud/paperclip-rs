@@ -34,14 +34,14 @@ pub(crate) const LONGEST_PATH: usize = 1000;
 const MOST_AGENTS: usize = 1000;
 /// The same of projects, and of goals.
 const MOST_PROJECTS: usize = 1000;
-const MOST_TASKS: usize = 20_000;
+pub(crate) const MOST_TASKS: usize = 20_000;
 /// Comments, documents, workspaces and all else that settings have many of.
 /// Little of it becomes a lot, as what is not said is written down too.
 const MOST_PARTS: usize = 250_000;
 /// Those, and each single thing that settings say.
 const MOST_VALUES: usize = 2_000_000;
 /// Of all files together. Most of it is what comments say.
-const LARGEST_SETTINGS: usize = 64 * 1024 * 1024;
+pub(crate) const LARGEST_SETTINGS: usize = 64 * 1024 * 1024;
 /// Of what stands above the text of one Markdown file.
 pub(crate) const LARGEST_HEAD: usize = 256 * 1024;
 /// Of a list or an object that is written as JSON. It is read at once.
@@ -1019,7 +1019,7 @@ fn is_only_of(value: &Value, known: &[&str]) -> bool {
 }
 
 /// How a comment is shown, with all that is not said. `None` when it is wrong.
-fn presentation(value: &Value) -> Option<Value> {
+pub(crate) fn presentation(value: &Value) -> Option<Value> {
     const FIELDS: [&str; 5] = ["kind", "tone", "title", "detailsDefaultOpen", "density"];
     let one_of = |key: &str, all: &[&str]| match &value[key] {
         Value::Null => value.get(key).is_none(),
@@ -1046,7 +1046,7 @@ fn presentation(value: &Value) -> Option<Value> {
 }
 
 /// What a comment keeps besides its text. `None` when it is wrong.
-fn comment_metadata(value: &Value) -> Option<Value> {
+pub(crate) fn comment_metadata(value: &Value) -> Option<Value> {
     const FIELDS: [&str; 10] = [
         "version",
         "chatMessage",

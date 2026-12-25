@@ -563,7 +563,7 @@ fn find_secret_binding_type(value: &Value) -> Option<&'static str> {
     }
 }
 
-fn is_absolute_command(value: &str) -> bool {
+pub(crate) fn is_absolute_command(value: &str) -> bool {
     value.starts_with('/')
         || value.starts_with("~/")
         || (value.len() >= 3
@@ -572,19 +572,21 @@ fn is_absolute_command(value: &str) -> bool {
             && (value.as_bytes()[2] == b'\\' || value.as_bytes()[2] == b'/'))
 }
 
-/// Extract portable env inputs from one agent's `adapterConfig.env`
+/// Extract portable env inputs from one agent's `adapterConfig.env`, or from
+/// the variables of a project
 /// (upstream `extractPortableScopedEnvInputs` shape). Sensitive
 /// values never travel: the input records kind=secret with an empty
 /// default. The env object itself is dropped whole by the caller.
 pub(crate) fn extract_env_inputs(
     env_value: Option<&Value>,
-    slug: &str,
+    (kind_of, slug): (&str, &str),
     warnings: &mut Vec<String>,
 ) -> Vec<Value> {
     let Some(Value::Object(env)) = env_value else {
         return Vec::new();
     };
-    let scope = format!("Agent {slug}");
+    let scope = format!("{kind_of} {slug}");
+    let is_agent = kind_of == "Agent";
     let mut inputs = Vec::new();
     for (key, binding) in env {
         if key.to_uppercase() == "PATH" {
@@ -655,8 +657,8 @@ pub(crate) fn extract_env_inputs(
         inputs.push(json!({
             "key": key,
             "description": format!("Provide {key} for {scope}"),
-            "agentSlug": slug,
-            "projectSlug": null,
+            "agentSlug": is_agent.then_some(slug),
+            "projectSlug": (!is_agent).then_some(slug),
             "kind": kind,
             "requirement": "optional",
             "defaultValue": default_value,
@@ -816,8 +818,7 @@ fn names_of(body: &Value, key: &str) -> Result<Option<Vec<String>>, ApiError> {
 }
 
 /// What somebody wants of the company (TS `companyPortabilityExportSchema`).
-/// Projects, goals and tasks are not exported yet, which is said instead of
-/// leaving them out.
+/// Goals are not exported, which is said instead of leaving them out.
 fn parse_export_request(body: &Value) -> Result<Asked, ApiError> {
     let Some(object) = body.as_object() else {
         return Err(ApiError::validation("export body must be an object"));
@@ -844,21 +845,17 @@ fn parse_export_request(body: &Value) -> Result<Asked, ApiError> {
             "include.{key} export is deferred in the bounded portability slice"
         ))
     };
-    for (key, kind) in [
-        ("projects", "projects"),
-        ("goals", "goals"),
-        ("issues", "issues"),
-        ("projectIssues", "issues"),
-    ] {
-        if names_of(body, key)?.is_some() {
-            return Err(deferred(kind));
-        }
+    if names_of(body, "goals")?.is_some() {
+        return Err(deferred("goals"));
     }
     let mut asked = Asked {
         company: true,
         agents: true,
         those_agents: names_of(body, "agents")?,
         those_skills: names_of(body, "skills")?.unwrap_or_default(),
+        those_projects: names_of(body, "projects")?.unwrap_or_default(),
+        those_issues: names_of(body, "issues")?.unwrap_or_default(),
+        tasks_of: names_of(body, "projectIssues")?.unwrap_or_default(),
         files: names_of(body, "selectedFiles")?.map(|all| all.into_iter().collect()),
         ..Asked::default()
     };
@@ -875,8 +872,10 @@ fn parse_export_request(body: &Value) -> Result<Asked, ApiError> {
             "company" => asked.company = flag,
             "agents" => asked.agents = flag,
             "skills" => asked.skills = flag,
-            "projects" | "goals" | "issues" if flag => return Err(deferred(key)),
-            "projects" | "goals" | "issues" => {}
+            "projects" => asked.projects = flag,
+            "issues" => asked.issues = flag,
+            "goals" if flag => return Err(deferred(key)),
+            "goals" => {}
             other => {
                 return Err(ApiError::validation(format!(
                     "unknown include field \"{other}\""
@@ -887,6 +886,8 @@ fn parse_export_request(body: &Value) -> Result<Asked, ApiError> {
     // Whoever names some of them wants them.
     asked.agents |= asked.those_agents.is_some();
     asked.skills |= !asked.those_skills.is_empty();
+    asked.projects |= !asked.those_projects.is_empty();
+    asked.issues |= !asked.those_issues.is_empty() || !asked.tasks_of.is_empty();
     asked.expands = match &body["expandReferencedSkills"] {
         Value::Null => false,
         Value::Bool(expands) => *expands,
@@ -4172,11 +4173,9 @@ mod tests {
         let (router, store) = setup().await;
         let company = store.create_company("Acme", "ACM").await.expect("company");
         for body in [
-            json!({ "include": { "projects": true } }),
-            json!({ "include": { "issues": true } }),
             json!({ "include": { "goals": true } }),
-            json!({ "projects": ["some-project"] }),
-            json!({ "projectIssues": ["some-project"] }),
+            json!({ "goals": ["some-goal"] }),
+            json!({ "projects": "some-project" }),
             json!({ "skills": "some-skill" }),
             json!({ "agents": [1] }),
             json!({ "sidebarOrder": [] }),

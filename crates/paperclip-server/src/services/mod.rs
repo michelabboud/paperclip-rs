@@ -38,6 +38,7 @@ pub(crate) mod decision_history;
 pub mod decision_model;
 pub mod decision_provider;
 pub mod decision_signing;
+pub(crate) mod exported_tasks;
 pub mod external_object_refresh;
 pub mod fast_responses;
 pub(crate) mod file_types;

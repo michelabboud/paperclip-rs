@@ -4,7 +4,8 @@
 
 - An export of a company is a package now, with its agents, their instructions, its
   skills, logo and pictures, and can be brought in again here or in the original.
-  Projects and tasks are still missing in it.
+  Projects, tasks with all they have, and routines come along when they are
+  asked for, as far as whoever exports may open them.
 - Skills of a package come along when it is brought in, and its agents have those
   that the package gives them. The rules of the company for skills count here too.
 - Attachments, pictures in texts and the logo of a package come along when it is

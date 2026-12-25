@@ -1,6 +1,6 @@
 # P86 · Projects, tasks and routines in exports
 
-Status: draft. Written 2026-12-25. Mode: production. **Lane** `lane/p86-tasks-in-exports`, from P85 · **Next** packages from GitHub
+Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p86-tasks-in-exports`, from P85 · **Next** packages from GitHub
 
 **What it is.** An export (P85) has the company, its agents and skills. This adds projects, tasks with all they have, and routines, as our import (P79, P82, P83) reads them. TS:
 `exportBundle` in `services/company-portability.ts`.
@@ -15,7 +15,7 @@ Status: draft. Written 2026-12-25. Mode: production. **Lane** `lane/p86-tasks-in
 `projects`, `issues` and `projectIssues` choose some. A task brings its project along. Links to what is not exported are left out and counted in a warning.
 
 **Threats.** Tasks are what a company talks about in private.
-- Whoever exports gets private projects and tasks that they may not open. Only what they can read here is exported (`list_readable_issues`, and the same for projects). The original gives all.
+- Whoever exports gets private projects and tasks that they may not open. Only what they can read here is exported (`resource_visibility`, for tasks, projects and routines). The original gives all.
 - Variables of projects hold secrets. As for agents, only names leave.
 - A comment names the person who wrote it by an id. Only that it was a person leaves, as in the original.
 - Settings of a task for its agent and workspace hold secrets or paths of the host. They pass the same filter as those of agents.

@@ -381,7 +381,7 @@ impl Rules {
     }
 }
 
-fn schedule(trigger: &Value) -> Result<Value, String> {
+pub(crate) fn schedule(trigger: &Value) -> Result<Value, String> {
     let (cron, zone) = (text(&trigger["cronExpression"]), text(&trigger["timezone"]));
     let Some((cron, zone)) = cron.zip(zone) else {
         return Err("has a schedule trigger missing cronExpression/timezone.".to_owned());
