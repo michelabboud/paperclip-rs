@@ -354,9 +354,10 @@ pub(crate) async fn show(
     let (sends, comes) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
         let _shown = shown;
-        let mut rest = Bytes::from(text);
-        while !rest.is_empty() {
-            let part = rest.split_to(rest.len().min(AT_A_TIME));
+        for part in text.chunks(AT_A_TIME) {
+            // A copy, as a connection may hold a part for long after this, and
+            // a piece of the whole would keep all of it.
+            let part = Bytes::copy_from_slice(part);
             if sends.send_timeout(part, LONGEST_PAUSE).await.is_err() {
                 return;
             }
