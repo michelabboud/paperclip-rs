@@ -1,6 +1,6 @@
 # P24 The org chart as a picture
 
-Status: running, written 2026-12-25. Follows P31 and [P04](p04-org-chart-data.md). TS: `routes/org-chart-svg.ts`,
+Status: landed 2026-12-25 (b42bf85), written 2026-12-25. Follows P31 and [P04](p04-org-chart-data.md). TS: `routes/org-chart-svg.ts`,
 `routes/agents.ts` (`org.svg`, `org.png`).
 
 ## Goal
