@@ -504,6 +504,8 @@ mod tests {
 
         // The task is hers and its agent's.
         let task = w.requests().await[0];
+        let told = w.told_in(task).await.unwrap();
+        assert!(told.contains("- Title: Mail\n- What must be true: Every day\n"));
         let mut admin = w.ben.clone();
         if let Actor::Board { instance_admin, .. } = &mut admin {
             *instance_admin = true;
@@ -514,9 +516,6 @@ mod tests {
         }
         let issue = load_issue_by_ref(&w.state, &w.ann, &task.to_string()).await;
         assert_eq!(issue.unwrap().title, "Status update: Mail");
-        w.end_runs().await;
-        let told = w.told_in(task).await.unwrap();
-        assert!(told.contains("- Title: Mail\n- What must be true: Every day\n"));
 
         let agent = w.at_work(task, &w.ann).await;
         let (status, shown) = w.says(&agent, duty, "Slow this week").await.unwrap();
@@ -703,6 +702,27 @@ mod tests {
                 assert!(told.contains(&format!("\"Mail\" (id {duty})")), "{told}");
             }
         }
+        // Work that only falls to her, as it names nobody else, is not told.
+        let task = w.task("Fell to her", "todo", &w.ben, false).await;
+        let (writer, id) = (w.writer.to_string(), task.to_string());
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ?, responsible_user_id = ? WHERE id = ?",
+            &[&writer, &board_user_id(&w.ann), &id],
+        )
+        .await;
+        let item = json!({ "items": [{ "kind": "task", "id": task }] });
+        let _ = w.put_under(&w.ann, duty, item).await.unwrap();
+        let store = &w.state.store;
+        let issue = store.get_issue(task).await.unwrap();
+        wake_assigned(&w.state, &w.ben, &issue, "test").await;
+        let run = store.claim_next_run(w.writer).await.unwrap().unwrap();
+        w.run(
+            "UPDATE heartbeat_runs SET responsible_user_id = ? WHERE issue_id = ?",
+            &[&board_user_id(&w.ann), &id],
+        )
+        .await;
+        let told = status_guidance::for_run(store, &run, &issue, true).await;
+        assert_eq!(told.unwrap(), None);
         let all = w.stands_all(&w.ann).await.unwrap();
         assert_eq!(all["reports"][0]["reporterBasis"], "works_under");
         // Nobody takes work, so nobody can be asked.
