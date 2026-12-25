@@ -355,14 +355,12 @@ impl WorkspaceBody {
     }
 }
 
-/// The project, for someone who may change where its work happens.
-pub(crate) async fn writable(
+/// Whether they may change where the work of projects happens.
+pub(crate) async fn may_change_workspaces(
     state: &AppState,
     actor: &Actor,
-    project: &str,
-) -> Result<WorkspacePlace, ApiError> {
-    let project = readable_project(state, actor, project).await?;
-    let company_id = project.company_id;
+    company_id: Uuid,
+) -> Result<(), ApiError> {
     assert_company_permission(state, actor, company_id, "tasks:assign").await?;
     if let Actor::Agent {
         agent_id, run_id, ..
@@ -373,6 +371,18 @@ pub(crate) async fn writable(
             "Low-trust agents cannot modify project workspaces",
         ));
     }
+    Ok(())
+}
+
+/// The project, for someone who may change where its work happens.
+pub(crate) async fn writable(
+    state: &AppState,
+    actor: &Actor,
+    project: &str,
+) -> Result<WorkspacePlace, ApiError> {
+    let project = readable_project(state, actor, project).await?;
+    let company_id = project.company_id;
+    may_change_workspaces(state, actor, company_id).await?;
     Ok(WorkspacePlace {
         company_id,
         project_id: project.id,

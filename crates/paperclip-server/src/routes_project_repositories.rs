@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use axum::routing::{get, put};
 use paperclip_db::StoreError;
 use paperclip_db::project_repositories::ChosenRepository;
-use paperclip_db::project_workspaces::WorkspacePlace;
+use paperclip_db::project_workspaces::{WorkspaceChange, WorkspacePlace};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -17,11 +17,14 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_privacy::readable_project;
-use crate::routes_project_workspaces::{note, shown, told, writable};
+use crate::routes_project_workspaces::{may_change_workspaces, note, shown, told, writable};
 use crate::services::repository_catalog::{Catalog, load};
 use crate::services::workspace_policy::{self, has_commands};
+use crate::services::workspace_repositories::checked_address;
 
 const MAX_REPOSITORIES: usize = 200;
+/// Addresses sent with a new project.
+const MAX_WRITTEN: usize = 100;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -85,6 +88,111 @@ fn chosen(
     Ok(all)
 }
 
+fn check_ids(ids: &[String]) -> Result<(), ApiError> {
+    let is_id =
+        |id: &String| (1..=31).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+    if ids.len() > MAX_REPOSITORIES || !ids.iter().all(is_id) {
+        return Err(ApiError::validation("repositoryIds are not valid"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewProjectBody {
+    repository_ids: Option<Vec<String>>,
+    repository_urls: Option<Vec<String>>,
+    workspace: Option<Value>,
+}
+
+/// The repositories a new project begins with.
+#[derive(Debug, Default)]
+pub(crate) struct FirstRepositories {
+    chosen: Vec<ChosenRepository>,
+    /// Addresses somebody wrote.
+    written: Vec<String>,
+}
+
+impl FirstRepositories {
+    /// What was sent with a project that is to be created, looked at before
+    /// that. `None` when nothing was.
+    pub(crate) async fn sent(
+        state: &AppState,
+        actor: &Actor,
+        company_id: Uuid,
+        body: &Value,
+    ) -> Result<Option<Self>, ApiError> {
+        let sent: NewProjectBody = serde_json::from_value(body.clone())
+            .map_err(|_| ApiError::validation("repositoryIds or repositoryUrls are not valid"))?;
+        if sent.repository_ids.is_none() && sent.repository_urls.is_none() {
+            return Ok(None);
+        }
+        if sent.workspace.is_some() {
+            return Err(ApiError::validation(
+                "Use either workspace or repositoryIds/repositoryUrls when creating a project",
+            ));
+        }
+        may_change_workspaces(state, actor, company_id).await?;
+        let mut found = Self::default();
+        if let Some(ids) = sent.repository_ids.filter(|ids| !ids.is_empty()) {
+            actor.require_board()?;
+            check_ids(&ids)?;
+            let catalog = load(state, actor, company_id).await?;
+            found.chosen = chosen(&ids, &catalog, &[])?;
+        }
+        let urls = sent.repository_urls.unwrap_or_default();
+        if urls.len() > MAX_WRITTEN {
+            return Err(ApiError::validation("Too many repositoryUrls"));
+        }
+        for url in &urls {
+            let url = checked_address(url).map_err(|_| {
+                ApiError::validation(
+                    "repositoryUrls must be https://github.com/<owner>/<repository>",
+                )
+            })?;
+            let same = |other: &String| other.eq_ignore_ascii_case(&url);
+            let known = found.chosen.iter().map(|one| &one.url);
+            if !known.chain(&found.written).any(same) {
+                found.written.push(url);
+            }
+        }
+        Ok(Some(found))
+    }
+
+    /// Give them to the project. Its workspaces then.
+    pub(crate) async fn give(
+        &self,
+        state: &AppState,
+        company_id: Uuid,
+        project_id: Uuid,
+    ) -> Result<Vec<Value>, ApiError> {
+        let place = WorkspacePlace {
+            company_id,
+            project_id,
+            may_name_folder: false,
+        };
+        let store = &state.store;
+        // Whoever names commands for a new project had to have that right.
+        store
+            .replace_project_repositories(place, &self.chosen, false, true)
+            .await
+            .map_err(told)?;
+        for url in &self.written {
+            let new = WorkspaceChange {
+                name: url.strip_prefix("https://github.com/").map(str::to_owned),
+                repo_url: Some(Some(url.clone())),
+                ..WorkspaceChange::default()
+            };
+            store
+                .create_project_workspace(place, &new)
+                .await
+                .map_err(told)?;
+        }
+        let all = store.project_workspaces(place).await?;
+        Ok(all.into_iter().map(shown).collect())
+    }
+}
+
 async fn choose_repositories(
     State(state): State<AppState>,
     actor: Actor,
@@ -94,11 +202,7 @@ async fn choose_repositories(
     actor.require_board()?;
     let place = writable(&state, &actor, &id).await?;
     let ids = &body.repository_ids;
-    let is_id =
-        |id: &String| (1..=31).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
-    if ids.len() > MAX_REPOSITORIES || !ids.iter().all(is_id) {
-        return Err(ApiError::validation("repositoryIds are not valid"));
-    }
+    check_ids(ids)?;
     let store = &state.store;
     let catalog = if ids.is_empty() {
         Catalog::default()
@@ -947,6 +1051,48 @@ mod tests {
         ));
         let project = world.choose(&world.ann, &[]).await.unwrap();
         assert_eq!(project["workspaces"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_project_begins_with_repositories() {
+        let world = World::new("PRLG").await;
+        let sent = async |actor: &Actor, body: Value| {
+            FirstRepositories::sent(&world.state, actor, world.company, &body).await
+        };
+        assert!(
+            sent(&world.ann, json!({ "name": "x" }))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let site = "https://github.com/acme/site";
+        let body = json!({ "repositoryIds": ["11"],
+            "repositoryUrls": [site, "https://github.com/Acme/site.git", "https://github.com/ACME/secret"] });
+        let found = sent(&world.ann, body.clone()).await.unwrap().unwrap();
+        let all = found.give(&world.state, world.company, world.project).await;
+        let all = all.unwrap();
+        let of = |key: &str| all.iter().map(|one| one[key].clone()).collect::<Vec<_>>();
+        assert_eq!(of("name"), ["acme/secret", "acme/site"]);
+        assert_eq!(all[0]["metadata"]["githubRepositoryId"], "11");
+        // An address is no choice from the list.
+        assert_eq!(all[1]["metadata"], Value::Null);
+        assert_eq!(all[1]["repoUrl"], site);
+        // Nobody begins with one they do not reach, nor an agent from the list.
+        let (_, actors) = world.runs_for(&world.ann).await;
+        assert!(matches!(
+            sent(&world.ben, body.clone()).await,
+            Err(ApiError::Validation(_))
+        ));
+        assert!(sent(&actors[0], body).await.is_err());
+        for odd in [
+            json!({ "repositoryUrls": ["https://example.test/a/b"] }),
+            json!({ "repositoryUrls": [], "workspace": {} }),
+            json!({ "repositoryIds": ["x"] }),
+            json!({ "repositoryIds": "11" }),
+        ] {
+            let refused = sent(&world.ann, odd).await;
+            assert!(matches!(refused, Err(ApiError::Validation(_))));
+        }
     }
 
     #[tokio::test]
