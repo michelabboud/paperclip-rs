@@ -1349,8 +1349,9 @@ mod tests {
             sqlx::raw_sql(before).execute(store.pool()).await.unwrap();
             let mut companies = Vec::new();
             for (at, (limit, budget, _)) in cases.iter().enumerate() {
-                let company = store.create_company("Company", &format!("BU{at}"));
-                let id = company.await.unwrap().id.to_string();
+                let prefix = format!("BU{at}");
+                let company = store.create_company("Company", &prefix).await.unwrap();
+                let id = company.id.to_string();
                 sqlx::query("UPDATE companies SET budget_monthly_cents = ? WHERE id = ?")
                     .bind(*limit)
                     .bind(id.clone())
