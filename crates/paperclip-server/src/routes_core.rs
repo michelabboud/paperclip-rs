@@ -1841,7 +1841,7 @@ async fn agent_approve(
     actor: Actor,
     Path(id): Path<String>,
 ) -> JsonResult {
-    transition_agent(
+    let approved = transition_agent(
         &state,
         &actor,
         &id,
@@ -1849,7 +1849,9 @@ async fn agent_approve(
         AgentStatus::Idle,
         "agent.approved",
     )
-    .await
+    .await?;
+    deliver_to_new(&state, path_uuid(&id)?).await;
+    Ok(approved)
 }
 
 async fn agent_terminate(
@@ -2669,7 +2671,14 @@ async fn apply_hire_hook(state: &AppState, approval: &paperclip_domain::Approval
         tracing::error!(%err, %agent_id, "hire approval decided but agent activation failed");
         return;
     }
-    if approved && let Err(err) = built_in_setup::finish_hire(state, agent_id).await {
+    if approved {
+        deliver_to_new(state, agent_id).await;
+    }
+}
+
+/// Bring a built-in agent what comes with it, once it may work.
+async fn deliver_to_new(state: &AppState, agent_id: Uuid) {
+    if let Err(err) = Box::pin(built_in_setup::finish_hire(state, agent_id)).await {
         tracing::error!(?err, %agent_id, "what comes with a built-in agent was not delivered");
     }
 }

@@ -120,3 +120,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · P16 · open · Copying an agent's files for a run is not cut short when the run is cancelled, and takes a while for a large folder.
 - 2026-12-25 · P16 · open · When the file of an agent's instructions was changed for another during a run, and the run and somebody else changed both, only the run's text of the new one is kept to settle, and it is shown under the name of the old one.
 - 2026-12-25 · P16 · open · Old copies of agents' files are removed 200 at a time, the oldest first. Should 200 of them be impossible to remove, no other is.
+- 2026-12-25 · W4-19 · open · When the server stops while it brings the routine of a built-in agent up to date, between its text and its schedule, the routine counts as changed by somebody from then on. `reset` settles it. TS has the same.
+- 2026-12-25 · W4-19 · open · `POST /agents/:id/approve` lets an agent work, but leaves its open hire approval open.

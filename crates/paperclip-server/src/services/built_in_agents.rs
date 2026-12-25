@@ -440,7 +440,7 @@ fn id_of(row: &Value) -> Option<Uuid> {
 }
 
 /// What the instructions of an agent are compared by, as they are now.
-pub(crate) async fn instructions_now(state: &AppState, agent: &Agent) -> Option<String> {
+async fn instructions_now(state: &AppState, agent: &Agent) -> Option<String> {
     let owner = owner_of(state, agent);
     let config = agent.adapter_config.clone();
     let file = blocking(move || instructions::file(&owner, &config, ENTRY)).await;
@@ -485,13 +485,15 @@ pub(crate) async fn belongings(
 
     let key = &bundle.skill.skill_key;
     let delivered_skill = last(SKILL, key);
-    let skill = match &delivered_skill {
+    let mut skill = match &delivered_skill {
         Some(last) => if_there(store.get_company_skill(company, last.resource_id).await)?,
-        None => {
-            let key = &bundle.skill.canonical_key;
-            store.get_company_skill_by_key(company, key).await?
-        }
+        None => None,
     };
+    if skill.is_none() {
+        // Somebody may have installed it, or installed it again.
+        let key = &bundle.skill.canonical_key;
+        skill = store.get_company_skill_by_key(company, key).await?;
+    }
     let skill = skill.as_ref();
     let skill = Compared {
         kind: SKILL,

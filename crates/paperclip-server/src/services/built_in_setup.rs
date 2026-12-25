@@ -32,7 +32,7 @@ use crate::services::agent_instructions::{self as instructions, Mode, Place, syn
 use crate::services::authorization::issue_creator;
 use crate::services::built_in_agents::{
     Belongings, Bundle, Compared, Definition, ENTRY, SETUP_REQUIRED, Stock, belongings, definition,
-    definitions, instructions_now, is_complete, is_set_up, routine_origin,
+    definitions, instructions_hash, is_complete, is_set_up, routine_origin,
 };
 use crate::services::routines::next_fire_after;
 
@@ -376,7 +376,21 @@ pub(crate) async fn finish_hire(state: &AppState, agent: Uuid) -> Result<(), Api
         return Ok(());
     };
     let definition = definition(&key)?;
+    let Some(bundle) = &definition.bundle else {
+        return Ok(());
+    };
     let _turn = TURN.lock().await;
+    let found = fetch_agent(&state.store, agent).await?;
+    if matches!(
+        found.status,
+        AgentStatus::PendingApproval | AgentStatus::Terminated
+    ) {
+        return Ok(());
+    }
+    // An approval can be given again. What was removed since stays removed.
+    if !belongings(state, definition, bundle, &found).await?.is_new {
+        return Ok(());
+    }
     deliver(state, None, definition, agent, How::Complete, Parts::ALL).await
 }
 
@@ -566,6 +580,26 @@ impl Work<'_> {
         Ok(())
     }
 
+    /// File what is there now, if that is not what is filed.
+    async fn keep_up(&self, one: &Compared, id: Uuid, defaults: Value) -> Result<(), ApiError> {
+        let mut now = one.delivery_to(id);
+        if let Some(last) = &one.delivered {
+            if one.stock() == Stock::Changed && !self.how.writes(one) {
+                // Somebody's own, which was not delivered.
+                now.version.clone_from(&last.version);
+                now.hash.clone_from(&last.hash);
+            }
+            if now == *last {
+                return Ok(());
+            }
+        }
+        let (store, key) = (&self.state.store, &self.definition.key);
+        store
+            .note_built_in_delivery(self.company, key, &now, &defaults)
+            .await?;
+        Ok(())
+    }
+
     async fn instructions(&self, one: &Compared) -> Result<(), ApiError> {
         let state = self.state;
         let files = json!({ "entryFile": ENTRY, "files": [ENTRY] });
@@ -587,31 +621,35 @@ impl Work<'_> {
         let config = agent.adapter_config.clone();
         let at = owner.clone();
         let place = blocking(move || Ok(Place::of(&at, &config).found(&at, &config)?)).await?;
-        if self.how != How::Reset {
-            // Somebody has them elsewhere, or changed them just now.
-            let is_elsewhere = place.is_external(&owner) || place.entry != ENTRY;
-            let now = instructions_now(state, &agent).await;
-            let as_delivered = one.delivered.as_ref().map(|last| &last.hash);
-            if is_elsewhere || (now.is_some() && now.as_ref() != as_delivered) {
-                return Ok(());
-            }
+        let resets = self.how == How::Reset;
+        // Somebody has them elsewhere.
+        if !resets && (place.is_external(&owner) || place.entry != ENTRY) {
+            return Ok(());
         }
 
         let root = owner.managed_root();
         let text = self.definition.default_instructions.as_bytes();
         let (at, to) = (owner.clone(), root.clone());
-        let before = blocking(move || {
+        let as_delivered = one.delivered.as_ref().map(|last| last.hash.clone());
+        let written = blocking(move || {
             let folder = at.make(&to)?;
             let before = Before::read(&folder, ENTRY)?;
+            let now = before.bytes.as_deref().map(String::from_utf8_lossy);
+            let now = now.map(|text| instructions_hash(&text));
+            // There, but changed just now, or not to be read before.
+            if !resets && before.hash.is_some() && (now.is_none() || now != as_delivered) {
+                return Ok(None);
+            }
             if before.hash.is_none() && is_taken(&folder, ENTRY)? {
                 return Err(ApiError::conflict(format!(
                     "The agent has another file whose name differs from {ENTRY} only in case"
                 )));
             }
             put(&folder, ENTRY, text, &before)?;
-            Ok(before)
+            Ok(Some(before))
         })
         .await?;
+        let Some(before) = written else { return Ok(()) };
         let config = instructions::without_prompt(&agent.adapter_config);
         let config = instructions::placed(&config, Mode::Managed, &root, ENTRY);
         let saved = if config == agent.adapter_config {
@@ -637,6 +675,7 @@ impl Work<'_> {
             run_id: by.run_id,
             responsible_user_id: by.responsible_user_id.or_else(|| by.user_id.clone()),
             user_id: by.user_id,
+            is_server: self.actor.is_none(),
         };
         let saved = FileSaved {
             company_id: self.company,
@@ -661,6 +700,7 @@ impl Work<'_> {
             "files": [format!("{}/SKILL.md", skill.slug)],
         });
         let is_first = self.is_new || one.delivered.is_none();
+        let was_missing = one.stock() == Stock::Missing;
         let id = if self.how.writes(one) {
             let key = &skill.canonical_key;
             let saved = match deliver_catalog_skill(self.state, self.company, key).await {
@@ -676,17 +716,14 @@ impl Work<'_> {
             id.ok_or_else(|| ApiError::internal("The skill has no id"))?
         } else {
             match one.id {
-                Some(id) if is_first => id,
-                _ => return Ok(()),
+                Some(id) => id,
+                None => return Ok(()),
             }
         };
-        if is_first || self.how != How::Update {
+        if is_first || was_missing || self.how == How::Reset {
             self.assign_skill().await?;
         }
-        if self.how.writes(one) || one.delivered.is_none() {
-            self.note(one, id, defaults).await?;
-        }
-        Ok(())
+        self.keep_up(one, id, defaults).await
     }
 
     /// Let the agent have its skill.
@@ -721,9 +758,7 @@ impl Work<'_> {
         let is_half = one.delivered.is_none() && has.triggers.is_empty();
         let id = match one.id {
             Some(id) if !self.how.writes(one) && !is_half => {
-                if one.delivered.is_none() {
-                    self.note(one, id, defaults).await?;
-                }
+                self.keep_up(one, id, defaults).await?;
                 if self.is_new {
                     let change = RoutineChange {
                         assignee_agent_id: Some(Some(self.agent)),

@@ -79,6 +79,7 @@ fn writer_of(actor: &Actor) -> FileWriter {
         run_id: by.run_id,
         responsible_user_id: by.responsible_user_id.or_else(|| by.user_id.clone()),
         user_id: by.user_id,
+        is_server: false,
     }
 }
 

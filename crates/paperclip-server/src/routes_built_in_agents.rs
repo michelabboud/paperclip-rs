@@ -289,6 +289,7 @@ struct Controlled {
     schedule: Option<Uuid>,
     /// Whether it is this agent that does its work.
     is_its_own: bool,
+    is_archived: bool,
 }
 
 type At = (String, String, String);
@@ -323,6 +324,7 @@ impl Controlled {
         Ok(Self {
             schedule: schedules.next(),
             routine: has.routine.id.ok_or_else(missing)?,
+            is_archived: saved["status"] == "archived",
             is_its_own: saved["assigneeAgentId"] == json!(found.agent.id),
             agent: found.agent,
             routine_key,
@@ -337,10 +339,19 @@ impl Controlled {
 
     /// Let the agent work, if it is paused. That takes the right to it.
     async fn wake(&self) -> Result<(), ApiError> {
+        if self.is_archived {
+            return Err(ApiError::conflict("Routine is archived"));
+        }
         if self.is_its_own && self.agent.status == AgentStatus::Paused {
             let (state, actor) = (State(self.wanted.state.clone()), self.wanted.actor.clone());
             let id = Path(self.agent.id.to_string());
-            let _ = Box::pin(agent_resume(state, actor, id)).await?;
+            if let Err(err) = Box::pin(agent_resume(state, actor, id)).await {
+                // Somebody may have been faster.
+                let now = self.wanted.state.store.get_agent(self.agent.id).await?;
+                if now.status == AgentStatus::Paused {
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -1085,6 +1096,73 @@ mod tests {
     const REFLECT: &str = "recent-agent-reflection";
 
     #[tokio::test]
+    async fn an_approval_given_again_brings_nothing_back() {
+        let w = World::new().await;
+        w.approve_new_agents().await;
+        let (_, first) = w.post("summarizer", "provision", json!({})).await;
+        let approval = first["approval"]["id"].as_str().unwrap().to_owned();
+        let approve = || {
+            let (state, ann) = (State(w.state.clone()), w.ann.clone());
+            Box::pin(approve_approval(state, ann, Path(approval.clone())))
+        };
+        approve().await.unwrap();
+        w.run("DELETE FROM routines", &[]).await.unwrap();
+        approve().await.unwrap();
+        let shown = w.status("summarizer").await;
+        assert_eq!(stock_of(&shown)[2], "missing");
+
+        // Nor does it give anything to one that left.
+        w.run("UPDATE agents SET status = 'terminated'", &[])
+            .await
+            .unwrap();
+        w.run(
+            "UPDATE companies SET require_board_approval_for_new_agents = 0",
+            &[],
+        )
+        .await
+        .unwrap();
+        let second = w.done("summarizer", "provision", json!({})).await;
+        approve().await.unwrap();
+        let whose: Vec<String> = sqlx::query_scalar("SELECT assignee_agent_id FROM routines")
+            .fetch_all(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(whose, [second["agentId"].as_str().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn a_skill_installed_again_is_somebodys_own() {
+        let w = World::new().await;
+        w.done(COACH, "provision", json!({})).await;
+        w.run("DELETE FROM company_skills", &[]).await.unwrap();
+        w.state
+            .store
+            .import_legacy_company_skill(
+                w.company,
+                SKILL_KEY,
+                COACH,
+                "Coach",
+                None,
+                "catalog",
+                None,
+                None,
+                "Do as you like.",
+                None,
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let shown = w.done(COACH, "reconcile", json!({})).await;
+            assert_eq!(stock_of(&shown)[1], "operator_modified");
+        }
+        let text: String = sqlx::query_scalar("SELECT markdown FROM company_skills")
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(text, "Do as you like.");
+    }
+
+    #[tokio::test]
     async fn its_routine_is_turned_on_and_off_and_run() {
         let w = World::new().await;
         let (status, _) = w.control(&w.ann, REFLECT, "enable").await;
@@ -1124,6 +1202,17 @@ mod tests {
         let (status, run) = w.control(&w.ann, REFLECT, "run").await;
         assert_eq!(status, 202, "{run}");
         assert!(run["issueId"].is_string(), "{run}");
+
+        // One that cannot run does not wake its agent.
+        for sql in [
+            "UPDATE routines SET status = 'archived'",
+            "UPDATE agents SET status = 'paused'",
+        ] {
+            w.run(sql, &[]).await.unwrap();
+        }
+        let (status, _) = w.control(&w.ann, REFLECT, "run").await;
+        assert_eq!(status, 409);
+        assert_eq!(w.status(COACH).await["status"], "paused");
     }
 
     #[tokio::test]
