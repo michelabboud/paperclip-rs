@@ -118,3 +118,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · P16 · open · Exporting a company leaves out the instruction files of its agents, and agents that are imported or come with a team get no first file (TS `company-portability.ts`, `materializeManagedBundle`). Belongs to the portability slice.
 - 2026-12-25 · P16 · open · Adapters that take the prompt as an argument fail when it is over 128 KiB: instructions of up to 96 KiB with a long task, or an old `promptTemplate` of any length. TS has the same limit.
 - 2026-12-25 · P16 · open · Copying an agent's files for a run is not cut short when the run is cancelled, and takes a while for a large folder.
+- 2026-12-25 · P16 · open · When the file of an agent's instructions was changed for another during a run, and the run and somebody else changed both, only the run's text of the new one is kept to settle, and it is shown under the name of the old one.

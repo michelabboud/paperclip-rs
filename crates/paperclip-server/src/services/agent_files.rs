@@ -6,6 +6,7 @@
 //!
 //! All of it blocks: call it with [`blocking`].
 
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -16,7 +17,7 @@ use std::time::SystemTime;
 use nix::dir::Dir;
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, openat, renameat};
-use nix::sys::stat::{Mode, SFlag, mkdirat};
+use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -31,6 +32,8 @@ const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 /// Folders in folders. Each one is a file held open while it is read.
 const MAX_DEPTH: usize = 64;
+/// The same for what is removed, which may be deeper than what is kept.
+const MAX_REMOVED_DEPTH: usize = 256;
 const MAX_PATH_LENGTH: usize = 512;
 
 /// What a settings page has always shown for text kept in the settings.
@@ -402,6 +405,22 @@ impl Folder {
         }
     }
 
+    /// Remove what has this name here, with all that is in it. A link goes,
+    /// and what it leads to stays.
+    pub(crate) fn remove_all(&self, name: &str) -> FileResult<()> {
+        let name = CString::new(name).map_err(|_| FileError::Path)?;
+        remove_tree(&self.top, &name, 0)
+    }
+
+    /// Have all that was written here on the disk before what comes next.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settle(&self) -> FileResult<()> {
+        // Not a handle that only names it.
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+        let top = openat(&self.top, ".", flags, Mode::empty())?;
+        Ok(nix::unistd::syncfs(&top)?)
+    }
+
     /// Remove the folders above a file that was removed, up to the first one
     /// that something is in.
     pub(crate) fn remove_empty_above(&self, path: &str) -> FileResult<()> {
@@ -426,6 +445,44 @@ impl Folder {
         let files = self.list(Leaving::Nothing)?;
         let size: u64 = files.iter().map(|file| file.size).sum();
         require_limits(size + more, files.len() + entries)
+    }
+}
+
+fn remove_tree(folder: &OwnedFd, name: &CStr, depth: usize) -> FileResult<()> {
+    match unlinkat(folder, name, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => return Ok(()),
+        // It is a folder. POSIX lets a system say either.
+        Err(Errno::EISDIR | Errno::EPERM) => {}
+        Err(err) => return Err(err.into()),
+    }
+    if depth > MAX_REMOVED_DEPTH {
+        return Err(FileError::Limit(
+            "Agent directory has too many folders in folders".to_owned(),
+        ));
+    }
+    // Some tools leave folders that nothing can be removed from. Should this
+    // fail, so does what follows.
+    let _ = fchmodat(folder, name, Mode::S_IRWXU, FchmodatFlags::NoFollowSymlink);
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let inner = match openat(folder, name, flags, Mode::empty()) {
+        Ok(inner) => inner,
+        Err(Errno::ENOENT) => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut names = Vec::new();
+    for entry in Dir::openat(&inner, ".", flags, Mode::empty())?.iter() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            names.push(name.to_owned());
+        }
+    }
+    for name in names {
+        remove_tree(&inner, &name, depth + 1)?;
+    }
+    match unlinkat(folder, name, UnlinkatFlags::RemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => Ok(()),
+        Err(err) => Err(err.into()),
     }
 }
 

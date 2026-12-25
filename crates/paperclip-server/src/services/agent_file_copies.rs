@@ -7,10 +7,7 @@
 //! worked are not overwritten. The run's text is kept for a person to settle.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::Permissions;
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,6 +33,9 @@ const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 const TRIES: usize = 3;
 /// How long a copy stays that could not be saved.
 const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Whether each file of a copy is on the disk before the next one. Where all
+/// can be at once, they are at the end.
+const LASTING: bool = !cfg!(target_os = "linux");
 const SAVE_FAILED: &str = "AGENT_FILES_SAVE_FAILED";
 /// Files with an entry of their own in the feed for one run.
 const MOST_NOTED: usize = 200;
@@ -97,7 +97,7 @@ pub(super) async fn prepare(
         let to = of.make(&root)?;
         let mut base = FileHashes::new();
         for file in from.list(Leaving::Nothing)? {
-            match from.copy_to(&file.path, &to, false) {
+            match from.copy_to(&file.path, &to, LASTING) {
                 Ok(Some((hash, _))) => {
                     base.insert(file.path, hash);
                 }
@@ -106,6 +106,10 @@ pub(super) async fn prepare(
                 Err(err) => return Err(err.into()),
             }
         }
+        // Else a power loss could leave empty files, which look like changes
+        // of the run.
+        #[cfg(target_os = "linux")]
+        to.settle()?;
         Ok(base)
     });
     let made = match made.await {
@@ -114,47 +118,26 @@ pub(super) async fn prepare(
     };
     if let Err(err) = made {
         let of = owner.clone();
-        if let Err(err) = blocking(move || discard(&of, run_id)).await {
-            tracing::warn!(%run_id, %err, "a copy of an agent's files that failed is left");
+        match blocking(move || discard(&of, run_id)).await {
+            Ok(()) => store.forget_file_copy(run_id).await?,
+            // With its row it is seen to later.
+            Err(err) => {
+                tracing::warn!(%run_id, %err, "a copy of an agent's files that failed is left");
+            }
         }
-        store.forget_file_copy(run_id).await?;
         set_working(run_id, false);
         return Err(err);
     }
     Ok(to)
 }
 
+/// Remove the copy of a run, if it is there. The way to it is as little to
+/// be trusted as what is in it. It blocks.
 fn discard(owner: &Owner, run_id: Uuid) -> Result<(), ApiError> {
-    Ok(remove_all(&owner.copy_of(run_id)).map_err(FileError::Io)?)
-}
-
-/// Remove a folder with all that is in it, if it is there.
-fn remove_all(folder: &Path) -> std::io::Result<()> {
-    let gone = |done: std::io::Result<()>| match done {
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        done => done,
-    };
-    match gone(std::fs::remove_dir_all(folder)) {
-        // Some tools leave folders that nothing can be removed from.
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            unlock(folder)?;
-            gone(std::fs::remove_dir_all(folder))
-        }
-        done => done,
-    }
-}
-
-fn unlock(folder: &Path) -> std::io::Result<()> {
-    let mut left = vec![folder.to_owned()];
-    while let Some(folder) = left.pop() {
-        std::fs::set_permissions(&folder, Permissions::from_mode(0o700))?;
-        for entry in std::fs::read_dir(&folder)? {
-            let entry = entry?;
-            // That of a link is not that of what it leads to.
-            if entry.file_type()?.is_dir() {
-                left.push(entry.path());
-            }
-        }
+    let copy = owner.copy_of(run_id);
+    let runs = copy.parent().ok_or(FileError::Path)?;
+    if let Some(runs) = owner.open(runs)? {
+        runs.remove_all(&run_id.to_string())?;
     }
     Ok(())
 }
@@ -194,7 +177,9 @@ pub(super) async fn collect(
     run_id: Uuid,
 ) -> Option<Collected> {
     let host = host?;
-    let ended = try_collect(store, host, run_id).await;
+    // The run may have written until the machine stopped.
+    let was_left = !is_working(run_id);
+    let ended = try_collect(store, host, run_id, was_left).await;
     set_working(run_id, false);
     ended.unwrap_or_else(|err| {
         // Its row is still there, so that it is tried again.
@@ -210,6 +195,7 @@ async fn try_collect(
     store: &Store,
     host: &RunHost,
     run_id: Uuid,
+    was_left: bool,
 ) -> Result<Option<Collected>, ApiError> {
     let Some(home) = host.home() else {
         return Ok(None);
@@ -239,8 +225,7 @@ async fn try_collect(
     let mut tries = 0;
     let end = loop {
         tries += 1;
-        let is_again = tries > 1 || copy.state == CopyState::Saving;
-        match save(store, host, &owner, &copy, is_again).await {
+        match save(store, host, &owner, &copy, was_left).await {
             Err(err) if tries < TRIES => {
                 tracing::warn!(%run_id, %err, "the files of a run are not saved yet");
             }
@@ -256,10 +241,11 @@ async fn try_collect(
         }
     };
     store.end_file_copy(&copy, &end.how).await?;
-    if !end.leaves_copy
-        && let Err(err) = blocking(move || discard(&owner, run_id)).await
-    {
-        tracing::warn!(%run_id, %err, "the copy of a run's files is left");
+    if !end.leaves_copy {
+        match blocking(move || discard(&owner, run_id)).await {
+            Ok(()) => store.file_copy_is_gone(run_id).await?,
+            Err(err) => tracing::warn!(%run_id, %err, "the copy of a run's files is left"),
+        }
     }
     Ok(end.said)
 }
@@ -314,6 +300,11 @@ struct Left {
     removed: Vec<String>,
 }
 
+/// The folders that a file is in.
+fn above(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(at, _)| &path[..at])
+}
+
 /// Compare the copy with what the run began with. It blocks.
 fn look(owner: &Owner, copy: &FileCopy) -> Result<Left, FileError> {
     // An agent that removes the whole folder did not mean each file.
@@ -333,11 +324,17 @@ fn look(owner: &Owner, copy: &FileCopy) -> Result<Left, FileError> {
             left.written.insert(file.path, (read.hash, read.size));
         }
     }
+    let folders: HashSet<&str> = found.iter().flat_map(|path| above(path)).collect();
     for path in copy.base.keys().filter(|path| !found.contains(*path)) {
         // One that is there as something else, or cannot be reached, was not
-        // removed, unless a file has the place of its folder.
-        let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
-        if above.any(|above| found.contains(above)) || matches!(folder.open_file(path), Ok(None)) {
+        // removed, unless a file has the place of its folder, or a folder
+        // with files its own.
+        let mut above = above(path);
+        let is_folder = folders.contains(path.as_str());
+        if is_folder
+            || above.any(|above| found.contains(above))
+            || matches!(folder.open_file(path), Ok(None))
+        {
             left.removed.push(path.clone());
         }
     }
@@ -363,8 +360,11 @@ async fn save(
     host: &RunHost,
     owner: &Owner,
     copy: &FileCopy,
-    is_again: bool,
+    was_left: bool,
 ) -> Result<Saved, ApiError> {
+    // A try before this one in the same process is no matter, as nobody else
+    // had the turn meanwhile.
+    let is_again = copy.state == CopyState::Saving;
     let (of, from) = (owner.clone(), copy.clone());
     let (left, text) = blocking(move || {
         let left = match look(&of, &from) {
@@ -381,6 +381,12 @@ async fn save(
         Ok(left) => left,
         Err(why) => return Ok(Saved::too_much(&why, text)),
     };
+    if was_left {
+        // What a machine that stopped had not written yet is empty or gone.
+        left.removed.clear();
+        left.written
+            .retain(|path, (_, size)| *size > 0 || !copy.base.contains_key(path));
+    }
     if left.written.is_empty() && left.removed.is_empty() {
         return Ok(Saved {
             how: CopyEnd {
@@ -470,11 +476,11 @@ async fn save(
     })
     .await?;
     note(store, copy, &works_for, &done).await;
-    match applied {
-        Ok(()) => {}
+    let skipped = match applied {
+        Ok(skipped) => skipped,
         Err(FileError::Limit(why)) => return Ok(Saved::too_much(&why, text)),
         Err(err) => return Err(err.into()),
-    }
+    };
     if let Some((code, message, text)) = trouble {
         return Ok(Saved::refused(code, message.to_owned(), text));
     }
@@ -484,9 +490,19 @@ async fn save(
             candidate: None,
             error: None,
         },
-        said: Some(Collected {
-            is_fine: true,
-            message: "The files of the agent that the run changed are saved.".to_owned(),
+        said: Some(match skipped.as_slice() {
+            [] => Collected {
+                is_fine: true,
+                message: "The files of the agent that the run changed are saved.".to_owned(),
+            },
+            [first, more @ ..] => Collected {
+                is_fine: false,
+                message: format!(
+                    "The files of the agent that the run changed are saved, but for {first} and \
+                     {} more, which somebody changed after the server had stopped.",
+                    more.len()
+                ),
+            },
         }),
         leaves_copy: false,
     })
@@ -517,14 +533,15 @@ struct Done {
 
 /// Bring what a run changed to the files of the agent. When it is done
 /// again, what is neither from before the run nor its own stays, as somebody
-/// may have saved it on top of what the first time brought. It blocks.
+/// may have saved it on top of what the first time brought. Gives the files
+/// that stay so. It blocks.
 fn apply(
     owner: &Owner,
     copy: &FileCopy,
     left: &Left,
     is_again: bool,
     done: &mut Vec<Done>,
-) -> Result<(), FileError> {
+) -> Result<Vec<String>, FileError> {
     let from = owner.open(&owner.copy_of(copy.run_id).join("live"))?;
     let from = from.ok_or(FileError::Path)?;
     let to: Folder = owner.make(&owner.managed_root())?;
@@ -541,9 +558,7 @@ fn apply(
         }
     }
     sizes.extend((left.written.iter()).map(|(path, (_, size))| (path.clone(), *size)));
-    let folders: HashSet<&str> = (sizes.keys())
-        .flat_map(|path| path.match_indices('/').map(|(at, _)| &path[..at]))
-        .collect();
+    let folders: HashSet<&str> = (sizes.keys()).flat_map(|path| above(path)).collect();
     require_limits(sizes.values().sum(), sizes.len() + folders.len())?;
 
     for path in removed {
@@ -556,10 +571,12 @@ fn apply(
             created: false,
         });
     }
+    let mut skipped = Vec::new();
     for (path, (hash, _)) in &left.written {
         file_path(path)?;
         let before = to.inspect(path, 0)?.map(|read| read.hash);
         if is_again && before.as_ref() != copy.base.get(path) && before.as_ref() != Some(hash) {
+            skipped.push(path.clone());
             continue;
         }
         // What is saved is what is read now, should it still change.
@@ -575,7 +592,7 @@ fn apply(
             });
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 /// File what was saved. The files are what counts, so that they stay when
@@ -630,56 +647,23 @@ pub(super) async fn collect_left(store: &Store, host: &RunHost, agent_id: Option
 
 /// Remove copies that are of no use any more: those that could not be
 /// removed when their runs ended, and after a while those that could not be
-/// saved.
+/// saved. What no row knows stays, as it may be another server's.
 async fn tidy(store: &Store, host: &RunHost) -> Result<(), ApiError> {
-    let Some(home) = host.home().map(Path::to_owned) else {
+    let Some(home) = host.home() else {
         return Ok(());
     };
-    for (run_id, folder) in blocking(move || Ok(copies_in(&home).map_err(FileError::Io)?)).await? {
-        let copy = store.file_copy(run_id).await?;
-        let stays = copy.is_some_and(|copy| {
-            let failed = copy.error_code.as_deref() == Some(SAVE_FAILED);
-            copy.state.is_open() || (failed && !is_old(&folder))
-        });
-        if stays || is_working(run_id) {
-            continue;
-        }
-        let removed = blocking(move || Ok(remove_all(&folder).map_err(FileError::Io)?));
-        if let Err(err) = removed.await {
-            tracing::warn!(%run_id, %err, "the copy of a run's files cannot be removed");
+    let before = paperclip_domain::now() - KEPT_FOR;
+    for copy in store.file_copies_to_remove(SAVE_FAILED, before).await? {
+        let run_id = copy.run_id;
+        let owner = Owner::new(home, copy.company_id, copy.agent_id);
+        match blocking(move || discard(&owner, run_id)).await {
+            Ok(()) => store.file_copy_is_gone(run_id).await?,
+            Err(err) => {
+                tracing::warn!(%run_id, %err, "the copy of a run's files cannot be removed");
+            }
         }
     }
     Ok(())
-}
-
-fn is_old(folder: &Path) -> bool {
-    let changed = std::fs::metadata(folder).and_then(|about| about.modified());
-    changed.is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago > KEPT_FOR))
-}
-
-/// Every copy below the server's folder, whoever's it is. It blocks.
-fn copies_in(home: &Path) -> std::io::Result<Vec<(Uuid, PathBuf)>> {
-    let below = |folder: &Path| -> std::io::Result<Vec<PathBuf>> {
-        match std::fs::read_dir(folder) {
-            Ok(all) => all.map(|entry| Ok(entry?.path())).collect(),
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                Ok(Vec::new())
-            }
-            Err(err) => Err(err),
-        }
-    };
-    let mut found = Vec::new();
-    for company in below(&home.join("companies"))? {
-        for agent in below(&company.join("agents"))? {
-            for run in below(&agent.join("file-sync/runs"))? {
-                let id = run.file_name().and_then(|name| name.to_str());
-                if let Some(Ok(id)) = id.map(Uuid::parse_str) {
-                    found.push((id, run));
-                }
-            }
-        }
-    }
-    Ok(found)
 }
 
 /// Look for them from time to time, until the server stops.
@@ -698,6 +682,9 @@ pub async fn watch(store: Store, host: RunHost, shutdown: CancellationToken) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
     use paperclip_domain::{AdapterType, AgentRole};
     use serde_json::json;
 
@@ -960,13 +947,64 @@ mod tests {
         std::fs::set_permissions(&locked, Permissions::from_mode(0o555)).unwrap();
         assert_eq!(w.end(run).await.0, CopyState::Saved);
 
-        // One of a run that is over, and one that is not.
+        // One of a run that is over, one that is not, and one of nobody.
         let old = w.owner.copy_of(run);
         std::fs::create_dir_all(old.join("live")).unwrap();
+        sqlx::query("UPDATE agent_file_copies SET is_on_disk = 1")
+            .execute(w.store.pool())
+            .await
+            .unwrap();
         let (run, _) = w.run().await;
         set_working(run, false);
+        let other = w.owner.copy_of(Uuid::new_v4());
+        std::fs::create_dir(&other).unwrap();
         tidy(&w.store, &w.host).await.unwrap();
-        assert!(!old.exists() && w.owner.copy_of(run).exists());
+        assert!(!old.exists() && w.owner.copy_of(run).exists() && other.exists());
+    }
+
+    #[tokio::test]
+    async fn removing_a_copy_removes_nothing_that_a_link_leads_to() {
+        let w = World::new().await;
+        let (run, copy) = w.run().await;
+        let there = w.home.join("there");
+        std::fs::create_dir_all(there.join(run.to_string())).unwrap();
+        std::fs::write(there.join("file"), "x").unwrap();
+        std::fs::set_permissions(&there, Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink(&there, copy.join("link")).unwrap();
+        assert_eq!(w.end(run).await.0, CopyState::Unchanged);
+        let runs = w.owner.copy_of(run).parent().unwrap().to_owned();
+        std::fs::remove_dir(&runs).unwrap();
+        std::os::unix::fs::symlink(&there, &runs).unwrap();
+        assert!(discard(&w.owner, run).is_err());
+        assert!(there.join("file").exists() && there.join(run.to_string()).exists());
+        let mode = std::fs::metadata(&there).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
+    }
+
+    #[tokio::test]
+    async fn what_a_machine_that_stopped_had_not_written_is_no_change() {
+        let w = World::new().await;
+        w.write("notes/c.md", "c");
+        let (run, copy) = w.run().await;
+        std::fs::write(copy.join("AGENTS.md"), "").unwrap();
+        std::fs::remove_file(copy.join("notes/a.md")).unwrap();
+        std::fs::write(copy.join("notes/b.md"), "more").unwrap();
+        set_working(run, false);
+        assert_eq!(w.end(run).await.0, CopyState::Saved);
+        let has = ["AGENTS.md", "notes/a.md", "notes/b.md"].map(|one| w.has(one));
+        assert_eq!(has, ["One", "a", "more"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_takes_the_place_of_a_file() {
+        let w = World::new().await;
+        w.write("life", "file");
+        let (run, copy) = w.run().await;
+        std::fs::remove_file(copy.join("life")).unwrap();
+        std::fs::create_dir(copy.join("life")).unwrap();
+        std::fs::write(copy.join("life/a.md"), "a").unwrap();
+        assert_eq!(w.end(run).await.0, CopyState::Saved);
+        assert_eq!(w.has("life/a.md"), "a");
     }
 
     #[tokio::test]

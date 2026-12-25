@@ -35,7 +35,7 @@ use crate::routes_agent_settings::{fingerprint, settings_as_read};
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
 use crate::services::agent_config::{masked, unmasked};
-use crate::services::agent_files::blocking;
+use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::{self as instructions, Owner, synced};
 use crate::services::authorization::{
@@ -1238,6 +1238,15 @@ fn first_files(
 }
 
 pub(crate) async fn create_agent(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    to_the_end(do_create_agent(State(state), actor, Path(cid), Json(body))).await
+}
+
+async fn do_create_agent(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,

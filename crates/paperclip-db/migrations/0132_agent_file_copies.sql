@@ -12,8 +12,12 @@ CREATE TABLE agent_file_copies (
   candidate_hash TEXT,
   error_code TEXT,
   error_message TEXT,
+  -- 1 until its folder is removed.
+  is_on_disk INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 CREATE INDEX agent_file_copies_agent_idx
   ON agent_file_copies (agent_id, state, created_at);
+CREATE INDEX agent_file_copies_disk_idx
+  ON agent_file_copies (is_on_disk, updated_at);

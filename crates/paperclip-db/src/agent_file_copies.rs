@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use sqlx::any::AnyRow;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{Store, StoreError, StoreResult, fmt_time, now, opt_text, parse_uuid, text};
@@ -132,6 +133,7 @@ impl Store {
              created_at, updated_at) VALUES (?, ?, ?, ?, 'preparing', ?, ?) \
              ON CONFLICT (run_id) DO UPDATE SET entry_file = excluded.entry_file, \
              entry_hash = NULL, base = NULL, state = 'preparing', candidate = NULL, \
+             is_on_disk = 1, \
              candidate_hash = NULL, error_code = NULL, error_message = NULL, \
              updated_at = excluded.updated_at",
         )
@@ -244,6 +246,35 @@ impl Store {
         rows.iter()
             .map(|row| parse_uuid("run_id", &text(row, "run_id")?))
             .collect()
+    }
+
+    /// Its folder is removed.
+    pub async fn file_copy_is_gone(&self, run_id: Uuid) -> StoreResult<()> {
+        sqlx::query("UPDATE agent_file_copies SET is_on_disk = 0 WHERE run_id = ?")
+            .bind(run_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Copies that ended and are still on the disk, though they should not
+    /// be. Those that ended with `failure` may stay until `failed_before`.
+    pub async fn file_copies_to_remove(
+        &self,
+        failure: &str,
+        failed_before: OffsetDateTime,
+    ) -> StoreResult<Vec<FileCopy>> {
+        let rows = sqlx::query(
+            "SELECT * FROM agent_file_copies WHERE is_on_disk = 1 \
+             AND state NOT IN ('preparing', 'prepared', 'saving') \
+             AND (COALESCE(error_code, '') <> ? OR updated_at < ?) \
+             ORDER BY updated_at, run_id LIMIT 200",
+        )
+        .bind(failure)
+        .bind(fmt_time(failed_before))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(copy_from).collect()
     }
 
     /// Whom a run works for, as its row says.
