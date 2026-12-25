@@ -1204,7 +1204,7 @@ async fn resolve_secret_refs(
     Ok(refs)
 }
 
-async fn create_agent(
+pub(crate) async fn create_agent(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,

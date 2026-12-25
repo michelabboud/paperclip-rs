@@ -354,7 +354,7 @@ mod tests {
 
     use super::*;
     use crate::auth::BoardSource;
-    use crate::routes_core::patch_agent;
+    use crate::routes_core::{create_agent, patch_agent};
 
     struct World {
         state: AppState,
@@ -662,6 +662,18 @@ mod tests {
         assert_eq!(saved.adapter_config["command"], "run");
         let allow = json!({ "canCreateAgents": true, "canAssignTasks": true });
         assert_eq!(status(w.allow(&w.ann, new.id, allow).await), 409);
+        // It can wait in the place it is to have.
+        let boss = w.agent.id;
+        sqlx::query("UPDATE companies SET require_board_approval_for_new_agents = 1")
+            .execute(w.state.store.pool())
+            .await
+            .unwrap();
+        let body = json!({ "name": "Placed", "title": "Writer", "reportsTo": boss });
+        let company = Path(w.company.to_string());
+        let hired = create_agent(State(w.state.clone()), w.ann.clone(), company, Json(body)).await;
+        let hired = hired.unwrap().1.0;
+        assert_eq!(hired["status"], "pending_approval");
+        assert_eq!(hired["title"], "Writer");
     }
 
     #[tokio::test]

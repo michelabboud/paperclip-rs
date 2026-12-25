@@ -10369,6 +10369,7 @@ impl Store {
         let role = trim_or_none(agent_role);
         let agent_id = match (name, target) {
             (Some(name), Some(id)) => {
+                let before = agent_settings::settings_on(&mut tx, id).await?;
                 Self::update_agent_on(
                     &mut tx,
                     id,
@@ -10379,6 +10380,9 @@ impl Store {
                     },
                 )
                 .await?;
+                let by = IssueCreator::default();
+                let change = agent_settings::SettingsChange::of("onboarding", &by);
+                self.note_settings_on(&mut tx, &before, &change).await?;
                 Some(id)
             }
             (Some(name), None) => {
@@ -16429,7 +16433,7 @@ impl Store {
             ));
         }
         let mut tx = self.begin_write().await?;
-        self.update_agent_on(&mut tx, id, upd).await?;
+        self.change_agent_on(&mut tx, id, upd).await?;
         tx.commit().await?;
         self.get_agent(id).await
     }
@@ -16446,13 +16450,10 @@ impl Store {
     /// public `update_agent` wrapper also reserves the SQLite
     /// writer before reading so concurrent partial updates merge.
     async fn update_agent_on(
-        &self,
         conn: &mut sqlx::AnyConnection,
         id: Uuid,
         upd: AgentUpdate,
     ) -> StoreResult<()> {
-        let before = agent_settings::settings_on(conn, id).await?;
-        agent_settings::require_unchanged(&before, &upd.change)?;
         let cur = Self::get_agent_on(conn, id).await?;
         Self::validate_same_company_ref_tx(
             conn,
@@ -16490,7 +16491,21 @@ impl Store {
         if status == Some(AgentStatus::Terminated.as_str()) {
             Self::clear_primary_agent_on(conn, cur.company_id, id, None).await?;
         }
-        let changed = self.note_settings_on(conn, &before, &upd.change).await?;
+        Ok(())
+    }
+
+    /// Update an agent that was made before, with its history.
+    async fn change_agent_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        id: Uuid,
+        mut upd: AgentUpdate,
+    ) -> StoreResult<()> {
+        let change = std::mem::take(&mut upd.change);
+        let before = agent_settings::settings_on(conn, id).await?;
+        agent_settings::require_unchanged(&before, &change)?;
+        Self::update_agent_on(conn, id, upd).await?;
+        let changed = self.note_settings_on(conn, &before, &change).await?;
         if changed && before.status == AgentStatus::PendingApproval.as_str() {
             // Whoever approves it was asked about the settings it had.
             return Err(StoreError::Conflict(
@@ -16574,7 +16589,7 @@ impl Store {
                 .await?;
         }
         let target_id = agent_id.to_string();
-        self.update_agent_on(&mut tx, agent_id, upd).await?;
+        self.change_agent_on(&mut tx, agent_id, upd).await?;
         Self::sync_secret_refs_on(&mut tx, company_id, "agent", &target_id, plain_refs, true)
             .await?;
         Self::sync_user_secret_declarations_on(
