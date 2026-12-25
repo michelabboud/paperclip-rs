@@ -819,7 +819,7 @@ impl Store {
     }
 
     /// Whether the task or case this document is in may be read. A summary
-    /// is read only where it belongs, which checks what it was written from.
+    /// or a status card is read only where it belongs, which checks what it was written from.
     pub async fn document_readable(
         &self,
         company_id: Uuid,
@@ -834,7 +834,8 @@ impl Store {
                  WHERE x.document_id = d.id AND NOT {}) \
                  AND NOT EXISTS (SELECT 1 FROM case_documents x JOIN cases c ON c.id = x.case_id \
                  WHERE x.document_id = d.id AND NOT {}) \
-                 AND NOT EXISTS (SELECT 1 FROM summary_slots x WHERE x.document_id = d.id)",
+                 AND NOT EXISTS (SELECT 1 FROM summary_slots x WHERE x.document_id = d.id) \
+                 AND NOT EXISTS (SELECT 1 FROM status_cards x WHERE x.document_id = d.id)",
                 issue.sql, case.sql
             ),
             binds: issue.binds.into_iter().chain(case.binds).collect(),

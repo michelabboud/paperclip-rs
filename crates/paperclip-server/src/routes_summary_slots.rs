@@ -887,6 +887,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_project_with_a_summary_can_be_closed_again() {
+        let w = World::new().await;
+        let (task, works) = w.started_by(&w.ann).await;
+        let _ = w.write_as(&works, task, json!({})).await.unwrap();
+        w.end_runs().await;
+        let by = issue_creator(&w.ann);
+        for private in [true, false, true] {
+            let store = &w.state.store;
+            let set = store.set_project_privacy(w.company, w.project, private, &by);
+            set.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn only_the_run_on_the_task_writes() {
         let w = World::new().await;
         let (task, works) = w.started_by(&w.ann).await;

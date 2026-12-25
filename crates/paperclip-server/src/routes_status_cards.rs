@@ -1027,6 +1027,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_text_outlives_the_tasks_that_are_deleted() {
+        let w = World::with_cards().await;
+        w.task("Fix the engine", "blocked", &w.ann, false).await;
+        let gone = w.task("Fix the wheel", "blocked", &w.ann, false).await;
+        let id = w.written(json!({})).await;
+        w.state.store.delete_issue(gone).await.unwrap();
+        assert_eq!(w.bodies(&w.ben, id).await, ["First."]);
+        let (_, asked) = w.ask(&w.ann, id).await.unwrap();
+        assert_eq!(asked["kind"], "incremental");
+        let task = id_in(&asked["generatingIssue"]["id"]);
+        let works = w.on(task).await;
+        // It names the task that it writes in, too.
+        let own = w.state.store.get_issue(task).await.unwrap().identifier;
+        let text = format!("Second, by {}.", own.unwrap());
+        let _ = w.say(&works, id, task, &text).await.unwrap();
+        w.end_runs().await;
+        assert_eq!(w.bodies(&w.ben, id).await, [text, "First.".to_owned()]);
+
+        // Nobody gets to it as an ordinary document.
+        let document = id_in(&w.card(&w.ann, id).await["documentId"]);
+        let scope = require_read_scope(&w.ann).unwrap();
+        let store = &w.state.store;
+        let readable = store.document_readable(w.company, &scope, document).await;
+        assert!(!readable.unwrap());
+    }
+
+    #[tokio::test]
     async fn the_task_that_wrote_is_there_only_while_it_is_worked_on() {
         let w = World::with_cards().await;
         w.task("Fix the engine", "blocked", &w.ann, false).await;

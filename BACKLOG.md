@@ -122,3 +122,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · P16 · open · Old copies of agents' files are removed 200 at a time, the oldest first. Should 200 of them be impossible to remove, no other is.
 - 2026-12-25 · W4-19 · open · When the server stops while it brings the routine of a built-in agent up to date, between its text and its schedule, the routine counts as changed by somebody from then on. `reset` settles it. TS has the same.
 - 2026-12-25 · W4-19 · open · `POST /agents/:id/approve` lets an agent work, but leaves its open hire approval open.
+- 2026-12-25 · W4-16 · open · The searches of a reactive status card go through all tasks of the company, at most once a minute for each card while something changes. One pass for all cards of a company would cost less.

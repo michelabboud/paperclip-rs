@@ -398,6 +398,32 @@ async fn works_on(conn: &mut AnyConnection, company: Uuid, by: &CardWriter) -> S
     Ok(found.is_some())
 }
 
+/// Those of these tasks that a text can depend on: neither deleted, nor a task
+/// that itself was to write one, which closes when it ends.
+async fn lasting_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    ids: &BTreeSet<Uuid>,
+) -> StoreResult<BTreeSet<Uuid>> {
+    let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    let mut found = BTreeSet::new();
+    for chunk in ids.chunks(CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM issues WHERE company_id = ? AND reads_open_only = 0 \
+             AND id IN ({marks})"
+        )))
+        .bind(company.to_string());
+        for id in chunk {
+            query = query.bind(id.clone());
+        }
+        for id in query.fetch_all(&mut *conn).await? {
+            found.insert(parse_uuid("id", &id)?);
+        }
+    }
+    Ok(found)
+}
+
 /// Cards that wait for a task that will not write anything any more, as `c`.
 const STALLED: &str = "c.generating_for IS NOT NULL AND NOT EXISTS (SELECT 1 FROM issues i \
      JOIN heartbeat_runs r ON r.issue_id = i.id \
@@ -704,8 +730,9 @@ impl Store {
             return Ok(None);
         }
         let everybody = ReadScope::User(String::new());
-        let open = readable_issue_ids_on(&mut tx, card.company, &everybody, &new.sources).await?;
-        note_sources_on(&mut tx, revision, &new.sources, &open).await?;
+        let sources = lasting_on(&mut tx, card.company, &new.sources).await?;
+        let open = readable_issue_ids_on(&mut tx, card.company, &everybody, &sources).await?;
+        note_sources_on(&mut tx, revision, &sources, &open).await?;
         let id = match step_on(&mut tx, by.task, false).await? {
             Some(id) => id,
             None => {
