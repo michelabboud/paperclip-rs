@@ -942,7 +942,90 @@ mod tests {
             .record_bar_reading(w.company, duty, &bar, 3.0, &by)
             .await;
         assert!(matches!(done, Err(paperclip_db::StoreError::Conflict(_))));
+        // Nor by the older way.
+        let set = json!({ "metricCurrent": 3.0 });
+        let done = store
+            .update_responsibility(w.company, duty, &set, &by, Some(&row))
+            .await;
+        assert!(matches!(done, Err(paperclip_db::StoreError::Conflict(_))));
         assert_eq!(w.reads(duty).await, Value::Null);
+        // What does not touch the bar is stored.
+        let set = json!({ "title": "Post" });
+        let done = store
+            .update_responsibility(w.company, duty, &set, &by, Some(&row))
+            .await;
+        assert_eq!(done.unwrap()["title"], "Post");
+    }
+
+    #[tokio::test]
+    async fn a_correction_changes_what_the_bar_reads_only_when_it_reads_it() {
+        let w = World::new().await;
+        let duty = w.gauge("active").await;
+        let _ = w.took(&w.ann, duty, PRIMARY, json!({ "value": 4 })).await;
+        let shown = w.measured(&w.ann, duty).await.unwrap();
+        let newest = shown["metrics"][0]["latest"]["id"].clone();
+        let none = json!({ "metricCurrent": null });
+        assert_eq!(w.reported(&w.ann, duty, none).await, 200);
+        let past = json!({ "value": 9, "recordedAt": "2020-01-01T00:00:00Z" });
+        let _ = w.took(&w.ann, duty, PRIMARY, past).await.unwrap();
+        assert_eq!(w.reads(duty).await, json!(9.0));
+        let body = json!({ "value": 5, "readingId": newest });
+        let _ = w.took(&w.ann, duty, PRIMARY, body).await.unwrap();
+        assert_eq!(w.reads(duty).await, json!(9.0));
+    }
+
+    #[tokio::test]
+    async fn a_newer_reading_stays() {
+        let w = World::new().await;
+        let duty = w.gauge("active").await;
+        // A clock that is a little ahead.
+        let soon = fmt_time(paperclip_domain::now() + Duration::seconds(30));
+        let ahead = json!({ "value": 7, "recordedAt": soon });
+        let _ = w.took(&w.ann, duty, PRIMARY, ahead).await.unwrap();
+        let status = w
+            .reported(&w.ann, duty, json!({ "metricCurrent": 1 }))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(w.reads(duty).await, json!(7.0));
+        let shown = w.measured(&w.ann, duty).await.unwrap();
+        assert_eq!(values(&shown["metrics"][0]), [1.0, 7.0]);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_runs_it_reports_without_seeing_it() {
+        let w = World::new().await;
+        let duty = w.gauge("active").await;
+        let body = json!({ "metrics": [definition("Letters")] });
+        let shown = w.measure(&w.ann, duty, body).await.unwrap();
+        let letters = shown["metrics"][1]["id"].as_str().unwrap().to_owned();
+        let key = |person: &str| Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: person.to_owned(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let value = || json!({ "metricCurrent": 1 });
+        assert_eq!(w.reported(&key("unknown"), duty, value()).await, 403);
+        w.run(
+            "UPDATE responsibilities SET run_by_agent_id = ?",
+            &[&w.writer.to_string()],
+        )
+        .await;
+        for person in ["unknown", crate::auth::EVERYBODY] {
+            let agent = key(person);
+            let (state, path) = (State(w.state.clone()), Path(duty.to_string()));
+            let made = patch_responsibility(state, agent.clone(), path, Json(value())).await;
+            let body = axum::body::to_bytes(made.unwrap().into_body(), usize::MAX).await;
+            let told: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+            assert_eq!(told["metricCurrent"], json!(1.0));
+            assert_eq!(told.as_object().unwrap().len(), 4);
+            let took = w.took(&agent, duty, &letters, json!({ "value": 5 })).await;
+            assert_eq!(took.unwrap()["value"], json!(5.0));
+            assert_eq!(status_of(w.measured(&agent, duty).await), 403);
+        }
+        // Not when it works for the local operator, whose this is not.
+        assert_eq!(w.reported(&key("local-board"), duty, value()).await, 403);
     }
 
     #[tokio::test]

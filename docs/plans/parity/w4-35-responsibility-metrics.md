@@ -28,11 +28,13 @@ reports readings.
 - **M-b** An agent may report through `PATCH /responsibilities/:id` as well, with `metricCurrent` and nothing else, as
   in TS. All other changes by agents wait for W4-22.
 - **M-c** A value was checked against the bar as it was. When the bar measures something else by the time it is
-  stored, the answer is 409. TS stores it.
+  stored, the answer is 409. TS checks a change of the bar again, and stores a reading.
 - **M-d** Correcting the newest reading changes what the bar reads only when the bar reads that one. In TS it also
   replaces a newer value from before there was a history, and brings back one that was cleared.
 - **M-e** The share of the work that runs on routines is not among the metrics from the work yet. It needs W4-21, and
   comes with it. TS leaves it out too when it is not known.
 - **M-f** Work totals, the status sentence and the work summary of a responsibility are not part of this. They come with
   W4-26, which shows them.
+- **M-h** An agent that may report but not see the dashboard gets only the reading back from `PATCH`. TS answers with
+  the whole responsibility.
 - **M-g** The log names the metric that carries the history of the bar in every entry. TS leaves it out for some.

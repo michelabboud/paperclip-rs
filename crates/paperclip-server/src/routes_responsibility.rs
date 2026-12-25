@@ -1846,7 +1846,13 @@ pub(crate) async fn patch_responsibility(
     };
     let updated = state
         .store
-        .update_responsibility(loaded.company_id, resp_id, &Value::Object(set), &by)
+        .update_responsibility(
+            loaded.company_id,
+            resp_id,
+            &Value::Object(set),
+            &by,
+            Some(row),
+        )
         .await?;
     activate_area_for(&state, &loaded.owner, &updated).await?;
 
@@ -1925,6 +1931,16 @@ pub(crate) async fn patch_responsibility(
             }),
         )
         .await;
+    }
+    // Who may report does not see the dashboard by that.
+    if agent.is_some()
+        && dashboard_owner(&state, &actor, loaded.company_id, Some(&loaded.owner))
+            .await
+            .is_err()
+    {
+        let keys = ["id", "metricName", "metricCurrent", "metricUpdatedAt"];
+        let shown = keys.map(|key| (key.to_owned(), updated[key].clone()));
+        return json_response(StatusCode::OK, Value::Object(shown.into_iter().collect()));
     }
     json_response(StatusCode::OK, responsibility_json(&updated))
 }

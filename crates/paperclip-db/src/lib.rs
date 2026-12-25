@@ -47925,12 +47925,15 @@ impl Store {
         self.get_responsibility(id).await
     }
 
+    /// `loaded` is the row that `set` was made from. When its bar changed
+    /// meanwhile, nothing of the bar or its reading is stored.
     pub async fn update_responsibility(
         &self,
         company_id: Uuid,
         id: Uuid,
         set: &Value,
         by: &responsibility_metrics::ReadBy,
+        loaded: Option<&Value>,
     ) -> StoreResult<Value> {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query("SELECT id,company_id,owner_user_id,area_id,title,description,standard,metric_kind,metric_name,metric_unit,metric_target,metric_low,metric_high,metric_current,metric_direction,metric_updated_at,run_by_agent_id,status,source,evidence,health_override,health_note,sort_order,proposed_by_agent_id,confirmed_at,created_at,updated_at FROM responsibilities WHERE id = ?")
@@ -47981,6 +47984,9 @@ impl Store {
         let metric_low = pick_f64("metricLow", "metric_low")?;
         let metric_high = pick_f64("metricHigh", "metric_high")?;
         let was = responsibility_from(&row)?;
+        if let Some(loaded) = loaded {
+            responsibility_metrics::assert_same_bar(loaded, &was, set)?;
+        }
         let stamp = fmt_time(now());
         let read_at = by.at.map_or_else(|| stamp.clone(), fmt_time);
         let reading = p10_f64(set, "metricCurrent")?;

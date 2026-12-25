@@ -450,6 +450,7 @@ fn responsibilities_area_owner_and_crud() {
                 resp_id,
                 &json!({ "status": "active", "metricCurrent": 100.0 }),
                 &Default::default(),
+                None,
             )
             .await
             .expect("update responsibility");
@@ -463,6 +464,7 @@ fn responsibilities_area_owner_and_crud() {
                 resp_id,
                 &json!({ "status": "let_go" }),
                 &Default::default(),
+                None,
             )
             .await
             .expect("let go");
