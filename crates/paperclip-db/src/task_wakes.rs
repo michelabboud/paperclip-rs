@@ -1,0 +1,204 @@
+//! What a change of one task means for others: which tasks it frees, and
+//! whether it was the last part of the task above it.
+
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::{Store, StoreResult, fmt_time, now, parse_uuid, text};
+use paperclip_domain::IssueStatus;
+
+/// A task of an agent that nothing blocks any more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreedTask {
+    pub id: Uuid,
+    pub agent: Uuid,
+    /// What it had to wait for, all of it done.
+    pub blockers: Vec<Uuid>,
+    /// When the last of them was done.
+    since: String,
+}
+
+impl FreedTask {
+    /// The same for as long as the same tasks are done, so that two that
+    /// end at once wake its agent once. Another one after it was blocked
+    /// again, for which `blocked_at` says when.
+    pub fn key(&self, blocked_at: Option<&str>) -> String {
+        let mut digest = Sha256::new();
+        for blocker in &self.blockers {
+            digest.update(blocker.as_bytes());
+        }
+        digest.update(self.since.as_bytes());
+        digest.update(blocked_at.unwrap_or_default().as_bytes());
+        let digest: String = digest.finalize()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("issue_blockers_resolved:{}:{digest}", self.id)
+    }
+}
+
+/// The parts of a task, all of them closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedParts {
+    /// Who works on the task they are parts of.
+    pub agent: Uuid,
+    pub parts: Vec<Uuid>,
+}
+
+/// Tasks of agents that wait for others, all of which are done. A cancelled
+/// one leaves them waiting: somebody has to say what happens instead.
+const FREED: &str = "SELECT i.id AS id, i.assignee_agent_id AS agent FROM issues i \
+     WHERE i.company_id = ? AND i.assignee_agent_id IS NOT NULL \
+       AND i.conversation_agent_id IS NULL AND i.status NOT IN ('backlog', 'done', 'cancelled') \
+       AND EXISTS (SELECT 1 FROM issue_relations r WHERE r.company_id = i.company_id \
+         AND r.type = 'blocks' AND r.related_issue_id = i.id) \
+       AND NOT EXISTS (SELECT 1 FROM issue_relations r \
+         JOIN issues b ON b.id = r.issue_id AND b.company_id = r.company_id \
+         WHERE r.company_id = i.company_id AND r.type = 'blocks' \
+           AND r.related_issue_id = i.id AND b.status <> 'done')";
+
+impl Store {
+    /// Whether a task waits for another that is not done.
+    pub async fn waits_for_tasks(&self, company: Uuid, task: Uuid) -> StoreResult<bool> {
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM issue_relations r \
+             JOIN issues b ON b.id = r.issue_id AND b.company_id = r.company_id \
+             WHERE r.company_id = ? AND r.type = 'blocks' AND r.related_issue_id = ? \
+               AND b.status <> 'done'",
+        )
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .fetch_one(self.pool())
+        .await?;
+        Ok(open > 0)
+    }
+
+    /// The tasks that waited for this one and now for no other.
+    pub async fn tasks_freed_by(&self, company: Uuid, done: Uuid) -> StoreResult<Vec<FreedTask>> {
+        let sql = format!(
+            "{FREED} AND EXISTS (SELECT 1 FROM issue_relations r \
+               WHERE r.company_id = i.company_id AND r.type = 'blocks' \
+                 AND r.related_issue_id = i.id AND r.issue_id = ?) ORDER BY i.id"
+        );
+        self.freed(company, sql, done).await
+    }
+
+    /// This task, if it has waited for others and all of them are done.
+    pub async fn freed_task(&self, company: Uuid, task: Uuid) -> StoreResult<Option<FreedTask>> {
+        let sql = format!("{FREED} AND i.id = ?");
+        Ok(self.freed(company, sql, task).await?.pop())
+    }
+
+    async fn freed(&self, company: Uuid, sql: String, id: Uuid) -> StoreResult<Vec<FreedTask>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(company.to_string())
+            .bind(id.to_string())
+            .fetch_all(self.pool())
+            .await?;
+        let mut freed = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let task = text(row, "id")?;
+            let done = sqlx::query(
+                "SELECT b.id AS id, COALESCE(b.completed_at, '') AS at FROM issue_relations r \
+                 JOIN issues b ON b.id = r.issue_id AND b.company_id = r.company_id \
+                 WHERE r.company_id = ? AND r.type = 'blocks' AND r.related_issue_id = ? \
+                 ORDER BY b.id",
+            )
+            .bind(company.to_string())
+            .bind(&task)
+            .fetch_all(self.pool())
+            .await?;
+            let (mut blockers, mut since) = (Vec::new(), String::new());
+            for row in &done {
+                blockers.push(parse_uuid("id", &text(row, "id")?)?);
+                since = since.max(text(row, "at")?);
+            }
+            blockers.dedup();
+            freed.push(FreedTask {
+                id: parse_uuid("id", &task)?,
+                agent: parse_uuid("assignee_agent_id", &text(row, "agent")?)?,
+                blockers,
+                since,
+            });
+        }
+        Ok(freed)
+    }
+
+    /// The parts of a task that an agent works on, once none is open.
+    pub async fn closed_parts(
+        &self,
+        company: Uuid,
+        task: Uuid,
+    ) -> StoreResult<Option<ClosedParts>> {
+        let agent: Option<String> = sqlx::query_scalar(
+            "SELECT assignee_agent_id FROM issues WHERE company_id = ? AND id = ? \
+             AND assignee_agent_id IS NOT NULL AND conversation_agent_id IS NULL \
+             AND status NOT IN ('backlog', 'done', 'cancelled')",
+        )
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(agent) = agent else {
+            return Ok(None);
+        };
+        let rows = sqlx::query(
+            "SELECT id, status FROM issues WHERE company_id = ? AND parent_id = ? \
+             ORDER BY issue_number, id",
+        )
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        let mut parts = Vec::with_capacity(rows.len());
+        for row in &rows {
+            if !["done", "cancelled"].contains(&text(row, "status")?.as_str()) {
+                return Ok(None);
+            }
+            parts.push(parse_uuid("id", &text(row, "id")?)?);
+        }
+        let agent = parse_uuid("assignee_agent_id", &agent)?;
+        Ok((!parts.is_empty()).then_some(ClosedParts { agent, parts }))
+    }
+
+    /// The run of an agent for this task that has not begun, which will see
+    /// the task as it is by then.
+    pub async fn queued_run_for(
+        &self,
+        company: Uuid,
+        agent: Uuid,
+        task: Uuid,
+    ) -> StoreResult<Option<Uuid>> {
+        let run: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
+             AND issue_id = ? AND status = 'queued' ORDER BY created_at, id LIMIT 1",
+        )
+        .bind(company.to_string())
+        .bind(agent.to_string())
+        .bind(task.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        run.map(|run| parse_uuid("id", &run)).transpose()
+    }
+
+    /// Put a task that was closed or blocked back to work, unless somebody
+    /// changed that in the meantime.
+    pub async fn take_up_again(
+        &self,
+        company: Uuid,
+        task: Uuid,
+        from: IssueStatus,
+    ) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "UPDATE issues SET status = 'todo', completed_at = NULL, cancelled_at = NULL, \
+             updated_at = ? WHERE company_id = ? AND id = ? AND status = ?",
+        )
+        .bind(fmt_time(now()))
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .bind(from.as_str())
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+}

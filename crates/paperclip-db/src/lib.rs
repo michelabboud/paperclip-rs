@@ -72,6 +72,7 @@ pub mod summary_calls;
 pub mod summary_slots;
 pub mod task_documents;
 pub mod task_sessions;
+pub mod task_wakes;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
@@ -1650,6 +1651,9 @@ pub struct IssueCreator {
     /// They asked for it to be private. What it is placed under can make
     /// it private without that.
     pub private: bool,
+    /// Else it waits in the backlog, or is to be done when it has an
+    /// assignee.
+    pub status: Option<IssueStatus>,
     /// Where they want it to be worked on.
     pub workspace: task_workspace::TaskWorkspaceChange,
 }
@@ -4668,12 +4672,18 @@ impl Store {
             }
         }
         let private = privacy.root.is_some();
+        let has_assignee = new.assignee_agent_id.is_some() || new.assignee_user_id.is_some();
+        let status = creator.status.unwrap_or(match has_assignee {
+            true => IssueStatus::Todo,
+            false => IssueStatus::Backlog,
+        });
         sqlx::query(
             "INSERT INTO issues (id, company_id, project_id, goal_id, parent_id, title, description, \
              priority, assignee_agent_id, assignee_user_id, issue_number, identifier, source_trust, created_at, updated_at, \
              visibility, privacy_root_issue_id, privacy_parent_issue_id, \
-             created_by_user_id, created_by_agent_id, responsible_user_id, made_by_operator) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             created_by_user_id, created_by_agent_id, responsible_user_id, made_by_operator, \
+             status, completed_at, cancelled_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -4697,6 +4707,9 @@ impl Store {
         .bind(creator.agent_id.map(|u| u.to_string()))
         .bind(responsible)
         .bind(i64::from(creator.is_operator))
+        .bind(status.as_str())
+        .bind((status == IssueStatus::Done).then_some(&stamp))
+        .bind((status == IssueStatus::Cancelled).then_some(&stamp))
         .execute(&mut *conn)
         .await
         .map_err(|e| match e {
@@ -5137,7 +5150,8 @@ impl Store {
             && issue.assignee_agent_id == Some(agent_id)
             && issue.assignee_user_id.is_none()
             && !issue.is_locked()
-            && tree_control::is_tree_continuation(conn, run).await?;
+            && (tree_control::is_tree_continuation(conn, run).await?
+                || tree_control::is_told_of_task(conn, run).await?);
         if !review_continuation && !issue.may_checkout_by(agent_id) {
             return Err(StoreError::Conflict(format!(
                 "issue {issue_id} cannot be checked out by agent {agent_id} now"
@@ -12440,7 +12454,11 @@ impl Store {
                         .unwrap_or("")
                         .trim()
                         .to_owned();
-                    if reason == "issue_commented" && pair_source == "issue.comment" {
+                    if matches!(
+                        (reason.as_str(), pair_source.as_str()),
+                        ("issue_commented", "issue.comment")
+                            | ("issue_reopened_via_comment", "issue.comment.reopen")
+                    ) {
                         tree_control::verified_queue_comment(
                             conn, company_id, iid, payload, actor_type, actor_id,
                         )
@@ -12794,8 +12812,22 @@ impl Store {
                 if workspace_choice::held_on(&mut tx, issue_id, run.id).await? {
                     continue;
                 }
-                // W2-12 queued-comment runs: another running holder
-                // fences this run, and a verified legacy receipt is
+                // Nor do two runs work on one task: this one is next.
+                let held: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM issues i JOIN heartbeat_runs r \
+                       ON r.id IN (i.execution_run_id, i.checkout_run_id) \
+                     WHERE i.company_id = ? AND i.id = ? AND r.id <> ? \
+                       AND r.status = 'running' AND r.company_id = i.company_id",
+                )
+                .bind(company_id.to_string())
+                .bind(issue_id.to_string())
+                .bind(run.id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+                if held > 0 {
+                    continue;
+                }
+                // W2-12 queued-comment runs: a verified legacy receipt is
                 // indexed before the claim starts it.
                 let wake_id: Option<String> =
                     sqlx::query_scalar("SELECT wakeup_request_id FROM heartbeat_runs WHERE id = ?")
@@ -12848,31 +12880,18 @@ impl Store {
                             None => None,
                         }
                     };
-                    if has_rows || legacy_wake.is_some() {
-                        let held: i64 = sqlx::query_scalar(
-                            "SELECT COUNT(*) FROM issues i                              JOIN heartbeat_runs r                                ON r.id IN (i.execution_run_id, i.checkout_run_id)                              WHERE i.company_id = ? AND i.id = ? AND r.id <> ?                                AND r.status = 'running' AND r.company_id = i.company_id",
+                    if let Some((payload, atype, aid)) = legacy_wake {
+                        queued_comments::materialize_legacy_queue_on(
+                            &mut tx,
+                            company_id,
+                            issue_id,
+                            &wake_id,
+                            &payload,
+                            atype.as_deref(),
+                            aid.as_deref(),
+                            &fmt_time(now()),
                         )
-                        .bind(company_id.to_string())
-                        .bind(issue_id.to_string())
-                        .bind(run.id.to_string())
-                        .fetch_one(&mut *tx)
                         .await?;
-                        if held > 0 {
-                            continue;
-                        }
-                        if let Some((payload, atype, aid)) = legacy_wake {
-                            queued_comments::materialize_legacy_queue_on(
-                                &mut tx,
-                                company_id,
-                                issue_id,
-                                &wake_id,
-                                &payload,
-                                atype.as_deref(),
-                                aid.as_deref(),
-                                &fmt_time(now()),
-                            )
-                            .await?;
-                        }
                     }
                 }
             }

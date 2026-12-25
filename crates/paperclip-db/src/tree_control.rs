@@ -779,6 +779,36 @@ pub(super) async fn is_tree_continuation(
     .is_some())
 }
 
+/// Whether a run was asked for by something that happened to its task. That
+/// has to reach the agent also while the task is in review.
+pub(super) async fn is_told_of_task(
+    conn: &mut AnyConnection,
+    run: &HeartbeatRun,
+) -> StoreResult<bool> {
+    let context: Option<String> =
+        sqlx::query_scalar("SELECT context_snapshot FROM heartbeat_runs WHERE id = ?")
+            .bind(run.id.to_string())
+            .fetch_optional(conn)
+            .await?
+            .flatten();
+    let context = context.and_then(|context| serde_json::from_str::<Value>(&context).ok());
+    let reason = context.as_ref().and_then(|context| {
+        let reason = context.get("wakeReason").or_else(|| context.get("reason"));
+        reason.and_then(Value::as_str)
+    });
+    Ok(matches!(
+        reason,
+        Some(
+            "issue_commented"
+                | "issue_reopened_via_comment"
+                | "issue_assigned"
+                | "issue_status_changed"
+                | "issue_blockers_resolved"
+                | "issue_children_completed"
+        )
+    ))
+}
+
 pub(super) async fn run_pause_gate(
     conn: &mut AnyConnection,
     run: &HeartbeatRun,

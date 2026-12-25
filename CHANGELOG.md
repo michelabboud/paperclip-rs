@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- What happens to a task starts its agent: being given the task, a comment, its
+  leaving the backlog or being reopened, the last task it waited for being done
+  and the last of its parts being closed. Before, somebody had to wake it.
+- A comment of a person takes up a closed or blocked task of an agent again, and
+  a task can be created with a `status`.
 - One can choose which skills of the library an agent has, and its runs have them.
   Before, the choice was kept but no run got a skill.
 - The board shows a card with news of the maker of Paperclip, read from

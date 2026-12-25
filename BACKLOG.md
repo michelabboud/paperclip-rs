@@ -167,3 +167,8 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Link previews · A GitHub sign-in that GitHub ended before its time is not renewed when a link preview is refused, as the list of repositories does (`github_renewal::Refused`). Source: review of P30. Status: open.
 - 2026-12-25 · Skills · The skills that come with Paperclip (`skills/` in TS: how to use the server, hiring, planning and others) are not put in the library of a company, so agents do not have them. Source: P17 b. Status: next.
 - 2026-12-25 · Skills · Runs do not have the approved skills of connected apps (`applyMcpConnectionSkills`), those that a task or comment names, nor those of connectors. Source: P17 b. Status: open.
+- 2026-12-25 · Tasks · `PATCH /issues/:id` takes no `comment`, `reopen`, `resume`, `interrupt` or `blockedByIssueIds`, and `POST` no `blockedByIssueIds` or `labelIds`; they are left out without a word. Source: P37. Status: open.
+- 2026-12-25 · Tasks · An agent can give tasks only to itself, so that a manager cannot hand work on. TS allows it with `tasks:assign`. Source: P37. Status: open.
+- 2026-12-25 · Tasks · A task stays `todo` while a run works on it. TS moves it to `in_progress` when it is checked out, and back when it is released. Source: P37. Status: open.
+- 2026-12-25 · Tasks · A mention of an agent in a comment does not wake it (`issue_comment_mentioned`), and the task above is not told when a part is stopped. Source: P37. Status: open.
+- 2026-12-25 · Heartbeats · No pause between runs on one task that change nothing (TS `issue-rewake-throttle.ts`). Source: P37. Status: open.
