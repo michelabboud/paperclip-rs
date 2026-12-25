@@ -6,7 +6,8 @@
 //! `authorType`/`onBehalfOfUserId` attribution with the four
 //! widened projection keys, and the recent-comments
 //! conversation branch (live but untaken — seeded by raw
-//! UPDATE, no creator). Resolve-from-comment stays loud 404.
+//! UPDATE, no creator). Resolve-from-comment is only for
+//! the run of an agent.
 //!
 //! Oneshot against in-memory SQLite the test itself creates;
 //! no ports bound, no real CLIs. Board via the loopback
@@ -730,7 +731,7 @@ async fn unverified_run_resolver_stamps_quarantined() {
 }
 
 #[tokio::test]
-async fn resolve_from_comment_stays_loud_404() {
+async fn resolve_from_comment_refuses_the_board() {
     let (router, _store, seed) = setup().await;
     let uri = format!(
         "/api/issues/{}/interactions/{}/resolve-from-comment",
@@ -738,5 +739,5 @@ async fn resolve_from_comment_stays_loud_404() {
         Uuid::new_v4()
     );
     let (status, body) = send(router, "POST", &uri, None, Some(json!({}))).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }

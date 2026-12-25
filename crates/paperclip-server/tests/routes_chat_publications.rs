@@ -282,6 +282,22 @@ async fn r3_board_arm_creates_comment_and_is_idempotent() {
         .expect("comments")
         .len();
 
+    let question = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, status, \
+         continuation_policy, requested_resolver_policy, effective_resolver_policy, \
+         effective_resolver_policy_source, title, payload, created_at, updated_at) \
+         VALUES (?, ?, ?, 'request_confirmation', 'pending', 'none', 'anyone', 'anyone', \
+         'requested', 'Blue?', '{\"supersedeOnUserComment\":true}', \
+         '2026-12-25T00:00:00.000Z', '2026-12-25T00:00:00.000Z')",
+    )
+    .bind(question.to_string())
+    .bind(company_id.to_string())
+    .bind(fx.issue_id.to_string())
+    .execute(store.pool())
+    .await
+    .expect("question");
+
     let payload = json!({ "body": "board hello", "idempotencyKey": "board-key-0123456789" });
     let (status, first) = send_json(
         app_router.clone(),
@@ -305,6 +321,14 @@ async fn r3_board_arm_creates_comment_and_is_idempotent() {
         first["commentId"],
         comments_after.last().expect("new comment")["id"]
     );
+    // It ends a question as any comment of a person does.
+    let question = store
+        .get_interaction(company_id, fx.issue_id, question)
+        .await
+        .expect("question")
+        .expect("still there");
+    assert_eq!(question["status"], "expired", "{question}");
+    assert_eq!(question["result"]["commentId"], first["commentId"]);
 
     let (status, second) = send_json(app_router.clone(), "POST", &create_uri(&fx), payload).await;
     assert_eq!(status, StatusCode::CREATED, "{second}");

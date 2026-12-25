@@ -4554,12 +4554,10 @@ fn evaluate_resolver_audience(
     }
 }
 
-/// Governed payloads (`toolAction` / `secretProposal`) have no Rust
+/// Governed payloads (such as `toolAction`) have no Rust
 /// tables this phase: accept/reject on them stay loud 422s.
 fn governed_payload(row: &InteractionRow) -> bool {
-    ["toolAction", "secretProposal"]
-        .iter()
-        .any(|field| row.payload.get(*field).is_some_and(|v| !v.is_null()))
+    is_governed(&row.payload)
 }
 
 async fn load_interaction_for_resolve(
@@ -5639,8 +5637,7 @@ async fn wake_after_verdicts(
 /// partial item verdicts merge in ONE store tx; the response is
 /// the interaction projection. Wrong kind / unknown item / bad
 /// shape → 422; closed issue → 409; answered replay returns the
-/// current row with no wake. Resolve-from-comment stays absent
-/// (ADJ-2 deferred 404 — no such route is registered).
+/// current row with no wake.
 async fn submit_interaction_verdicts(
     State(state): State<AppState>,
     actor: Actor,

@@ -4114,9 +4114,7 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     // user-secret definitions + me values (Lane S), issue
     // diagnostics/activity/presence and interaction verdicts
     // (Lane I), invite onboarding and CLI-auth challenges
-    // (Lane A). Chat (Lane C) adds no new route or method;
-    // resolve-from-comment stays unregistered (deferred loud
-    // 404), so it has no catalog row.
+    // (Lane A). Chat (Lane C) adds no new route or method.
     (
         "/api/companies/{cid}/secret-providers",
         &["get"],

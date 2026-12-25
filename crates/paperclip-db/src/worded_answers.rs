@@ -132,7 +132,7 @@ impl Store {
             }
             let result = outdated(&question, comment);
             let stamp = fmt_time(now());
-            sqlx::query(
+            let done = sqlx::query(
                 "UPDATE issue_thread_interactions SET status = 'expired', result = ?, \
                      resolved_by_user_id = ?, resolved_at = ?, updated_at = ? \
                  WHERE id = ? AND status = 'pending'",
@@ -144,6 +144,10 @@ impl Store {
             .bind(text(row, "id")?)
             .execute(&mut *tx)
             .await?;
+            // Somebody has answered it in the meantime.
+            if done.rows_affected() == 0 {
+                continue;
+            }
             question["status"] = json!("expired");
             question["result"] = result;
             ended.push(question);
