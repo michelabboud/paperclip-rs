@@ -296,8 +296,31 @@ mod tests {
         assert_eq!(rows[0]["execution"]["phase"], "working");
         assert_eq!(rows[0]["lastOutputSeq"], 1);
         assert_eq!(rows[0]["outputSilence"]["level"], "ok");
-        assert_eq!(active, rows[0]);
+        assert_eq!(active["id"], json!(run));
+        assert_eq!(active["execution"], rows[0]["execution"]);
         assert_eq!(w.standing_of(&w.ann, task).await["runId"], json!(run));
+
+        // What has to be done first is told on its own task only.
+        let other = w.task("Other", "todo", &w.ann, false).await;
+        for (of, cause) in [(other, "elsewhere"), (task, "lost")] {
+            w.run(
+                "INSERT INTO issue_recovery_actions (id, company_id, source_issue_id, kind, \
+                 cause, fingerprint, evidence, next_action, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'k', ?, 'f', json_object('runId', ?), 'Look', 'x', 'x')",
+                &[
+                    &Uuid::now_v7().to_string(),
+                    &w.company.to_string(),
+                    &of.to_string(),
+                    cause,
+                    &run,
+                ],
+            )
+            .await;
+            let shown = w.standing_of(&w.ann, task).await;
+            let told = &shown["execution"]["cause"];
+            assert_eq!(*told == "lost", cause == "lost", "{told}");
+            assert_ne!(*told, "elsewhere");
+        }
 
         // Who may not read the task finds none.
         for by in [&w.ben, &w.viewer()] {

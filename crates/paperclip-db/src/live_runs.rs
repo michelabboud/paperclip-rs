@@ -17,7 +17,7 @@ use super::{Store, StoreResult, opt_text, text};
 const CHUNK: usize = 200;
 /// So many runs of each kind are looked at for the cards of a dashboard.
 const MOST_CANDIDATES: i64 = 1000;
-/// Of a run with more events than this none is kept.
+/// Events of a run after this many are not kept.
 pub(super) const MOST_EVENTS: i64 = 10_000;
 
 /// Why a run that waits cannot start yet.
@@ -140,8 +140,8 @@ fn shown_from(row: &AnyRow) -> StoreResult<ShownRun> {
     })
 }
 
-/// A run `r` that waits though the one before it on its task has ended, or
-/// that a stop of the task still has to let go.
+/// A run `r` that waits until another on its task, which may still work, or a
+/// stop of the task has let go.
 const FENCED: &str = "EXISTS (SELECT 1 FROM issues i \
      WHERE i.id = r.issue_id AND i.company_id = r.company_id AND ( \
        i.tree_released_execution_run_id IS NOT NULL OR EXISTS ( \
@@ -285,7 +285,7 @@ impl Store {
         let mut by_run = HashMap::new();
         for tasks in tasks.chunks(CHUNK) {
             let sql = format!(
-                "SELECT cause, next_action, evidence FROM issue_recovery_actions \
+                "SELECT source_issue_id, cause, next_action, evidence FROM issue_recovery_actions \
                  WHERE company_id = ? AND source_issue_id IN ({}) \
                    AND status IN ('active', 'escalated') ORDER BY updated_at, id",
                 vec!["?"; tasks.len()].join(", ")
@@ -299,13 +299,15 @@ impl Store {
                             cause: text(&row, "cause")?,
                             next_action: text(&row, "next_action")?,
                         };
-                        by_run.insert(run.to_owned(), recovery);
+                        by_run.insert((text(&row, "source_issue_id")?, run.to_owned()), recovery);
                     }
                 }
             }
         }
         for run in runs {
-            run.recovery = by_run.remove(&run.id);
+            // One of another task is nothing for the readers of this one.
+            let task = run.task.clone().unwrap_or_default();
+            run.recovery = by_run.remove(&(task, run.id.clone()));
         }
         Ok(())
     }
