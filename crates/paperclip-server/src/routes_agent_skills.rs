@@ -343,7 +343,7 @@ mod tests {
         let w = World::new().await;
         let agent = w.learns("claude_local", &["us/plan", "us/review"]).await;
         let id = agent.id;
-        let before = w.skilled(&w.viewer(), id).await.unwrap().0;
+        let before = w.skilled(&w.ben, id).await.unwrap().0;
         assert_eq!(before["mode"], "ephemeral");
         assert_eq!(before["desiredSkills"], json!([]));
         let state = |key: &str, state: &str, on| (key.to_owned(), state.to_owned(), on);
