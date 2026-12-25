@@ -44,3 +44,9 @@ Step 3 is therefore part of this plan.
   running several servers, which the port does not do.
 - **I-4. A folder of the host is for administrators**, to name, to read and to change, as in TS.
 - **I-5. Limits as in TS**: 1 MiB for what is edited, 256 MiB for one file, 2 GiB and 100 000 entries for a folder.
+- **I-6. The server tells runs their instructions, not each adapter.** They come before the prompt, for every adapter
+  that TS gives them to. TS gives Claude its instructions as a system prompt; here they are part of the prompt, which
+  goes through stdin and does not show in the list of processes. Instructions over 96 KiB are named, not told, as some
+  commands take the prompt as an argument, which has a limit.
+- **I-7. A new agent's files are written before the agent is saved**, under an id chosen before, so that its settings
+  are right from the start. TS saves the agent, writes the files and changes the settings.

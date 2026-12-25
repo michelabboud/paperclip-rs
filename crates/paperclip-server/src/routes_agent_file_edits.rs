@@ -1228,4 +1228,65 @@ mod tests {
         assert_eq!(status(&w.put(&w.ann, more).await), 422);
         assert!(!w.at("AGENTS.md").exists());
     }
+
+    async fn hired(w: &World, body: Value) -> Answer {
+        let company = Path(w.company.to_string());
+        let state = State(w.state.clone());
+        crate::routes_core::create_agent(state, w.admin.clone(), company, Json(body))
+            .await
+            .map(|(_, agent)| agent)
+    }
+
+    #[tokio::test]
+    async fn a_new_agent_has_its_first_files() {
+        let w = World::new().await;
+        let new = |more: Value| {
+            let mut body = json!({ "name": "Bob", "adapterType": "codex_local" });
+            for (key, value) in more.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            body
+        };
+        let written = |agent: &Value| {
+            let path = agent["adapterConfig"]["instructionsFilePath"].as_str();
+            let path = path.unwrap().to_owned();
+            assert!(path.starts_with(w.home.to_str().unwrap()), "{path}");
+            assert!(path.contains(agent["id"].as_str().unwrap()), "{path}");
+            std::fs::read_to_string(path).unwrap()
+        };
+        let plain = hired(&w, new(json!({}))).await.unwrap().0;
+        assert!(written(&plain).starts_with("You are an agent"));
+        assert_eq!(plain["adapterConfig"]["instructionsBundleMode"], "managed");
+        let ceo = hired(&w, new(json!({ "role": "ceo" }))).await.unwrap().0;
+        assert!(written(&ceo).starts_with("You are the CEO"));
+        let first = new(json!({ "onboardingFirstAgent": true }));
+        let first = hired(&w, first).await.unwrap().0;
+        assert!(written(&first).starts_with("You are Bob, chief of staff for Company."));
+        let given = json!({ "files": { "G.md": "Go.", "b.md": "b" }, "entryFile": "G.md" });
+        let given = new(json!({ "instructionsBundle": given }));
+        let given = hired(&w, given).await.unwrap().0;
+        assert_eq!(written(&given), "Go.");
+
+        let old = new(json!({ "adapterConfig": { "promptTemplate": "Old." } }));
+        assert_eq!(status(&hired(&w, old).await), 422);
+        // What starts something else has no such files.
+        let other = new(json!({ "adapterType": "process" }));
+        let other = hired(&w, other).await.unwrap().0;
+        assert_eq!(other["adapterConfig"].get("instructionsFilePath"), None);
+
+        // Files of an agent that is not made do not stay.
+        let agents = w.home.join("companies").join(w.company.to_string());
+        let agents = agents.join("agents");
+        let count = || {
+            let folders = std::fs::read_dir(&agents).unwrap();
+            let entry = |folder: std::io::Result<std::fs::DirEntry>| {
+                folder.unwrap().path().join("instructions/AGENTS.md")
+            };
+            folders.map(entry).filter(|path| path.exists()).count()
+        };
+        let before = count();
+        let refused = new(json!({ "budgetMonthlyCents": -1 }));
+        assert_eq!(status(&hired(&w, refused).await), 409);
+        assert_eq!(count(), before);
+    }
 }

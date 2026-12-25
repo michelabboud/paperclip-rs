@@ -30,12 +30,14 @@ use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
-use crate::routes_agent_instructions::{owner_of, require_host_right};
+use crate::routes_agent_instructions::{owner_of, reads_instructions, require_host_right};
 use crate::routes_agent_settings::{fingerprint, settings_as_read};
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
 use crate::services::agent_config::{masked, unmasked};
-use crate::services::agent_instructions::{Owner, synced};
+use crate::services::agent_files::blocking;
+use crate::services::agent_first_files::FirstFiles;
+use crate::services::agent_instructions::{self as instructions, Owner, synced};
 use crate::services::authorization::{
     issue_creator, issue_readable, read_scope, redact_issue_references, require_readable_approval,
     require_readable_project, require_readable_run,
@@ -1206,6 +1208,35 @@ async fn resolve_secret_refs(
     Ok(refs)
 }
 
+/// The files a new agent begins with, if its adapter reads them (TS
+/// `materializeDefaultInstructionsBundleForNewAgent`).
+fn first_files(
+    actor: &Actor,
+    body: &Value,
+    company: &paperclip_domain::Company,
+    role: &AgentRole,
+    adapter_type: &AdapterType,
+) -> Result<Option<FirstFiles>, ApiError> {
+    let asked = FirstFiles::asked(&body["instructionsBundle"])?;
+    let is_first = opt_bool(body, "onboardingFirstAgent")? == Some(true);
+    if !reads_instructions(adapter_type.as_str()) {
+        return Ok(None);
+    }
+    let config = &body["adapterConfig"];
+    if config.get("promptTemplate").is_some() || config.get("bootstrapPromptTemplate").is_some() {
+        return Err(ApiError::validation(
+            "New agents must use instructionsBundle/AGENTS.md instead of \
+             adapterConfig.promptTemplate or bootstrapPromptTemplate",
+        ));
+    }
+    // Only a person sets up a company.
+    if is_first && matches!(actor, Actor::Board { .. }) {
+        let name = body["name"].as_str().unwrap_or_default();
+        return Ok(Some(FirstFiles::of_first_agent(name, &company.name)));
+    }
+    Ok(Some(asked.unwrap_or_else(|| FirstFiles::of_role(role))))
+}
+
 pub(crate) async fn create_agent(
     State(state): State<AppState>,
     actor: Actor,
@@ -1233,6 +1264,8 @@ pub(crate) async fn create_agent(
     let nobody = Owner::new(&state.config.paperclip_home, cid, Uuid::nil());
     let adapter_config = synced(&nobody, &json!({}), &adapter_config)?;
     require_host_right(&actor, &nobody, &adapter_config)?;
+    let role = role.unwrap_or(AgentRole::General);
+    let first_files = first_files(&actor, &body, &company, &role, &adapter_type)?;
     // W1 (Phase 24 §12-W): collect + resolve every
     // `user_secret_ref` BEFORE any agent write, so an unknown
     // definition key fails pre-commit with zero writes. The
@@ -1290,12 +1323,24 @@ pub(crate) async fn create_agent(
     } else {
         None
     };
-    let agent = state
+    // Its files come first, so that its settings are right from the start.
+    let id = Uuid::new_v4();
+    let owner = Owner::new(&state.config.paperclip_home, cid, id);
+    let first_files = first_files.filter(|_| !instructions::is_named(&adapter_config));
+    let adapter_config = match first_files.clone() {
+        Some(first) => {
+            let owner = owner.clone();
+            blocking(move || first.write(&owner, &adapter_config)).await?
+        }
+        None => adapter_config,
+    };
+    let made = state
         .store
-        .create_agent_with_bindings(
+        .create_agent_as(
+            id,
             cid,
             &name,
-            role.unwrap_or(AgentRole::General),
+            role,
             &adapter_type,
             &adapter_config,
             Some(&created_by),
@@ -1305,7 +1350,21 @@ pub(crate) async fn create_agent(
             &plain_refs,
             &resolved_refs,
         )
-        .await?;
+        .await;
+    let agent = match made {
+        Ok(agent) => agent,
+        Err(err) => {
+            // Only when it is certain that nobody has them.
+            let nobody = state.store.get_agent(id).await;
+            let nobody = matches!(nobody, Err(paperclip_db::StoreError::NotFound(_)));
+            if let Some(first) = first_files.filter(|_| nobody)
+                && let Err(err) = blocking(move || first.take_back(&owner)).await
+            {
+                tracing::warn!(agent_id = %id, %err, "files of an agent that was not made are left");
+            }
+            return Err(err.into());
+        }
+    };
     let entity = ("agent", agent.id);
     note_change(&state, &actor, cid, "agent.created", entity, &json!({})).await;
     created(agent_value(&actor, &agent)?)

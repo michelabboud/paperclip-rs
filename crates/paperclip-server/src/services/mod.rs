@@ -3,6 +3,7 @@
 pub(crate) mod agent_config;
 pub(crate) mod agent_file_edits;
 pub(crate) mod agent_files;
+pub(crate) mod agent_first_files;
 pub(crate) mod agent_instructions;
 pub mod ai_account_probe;
 pub mod ai_api_key;
@@ -21,6 +22,7 @@ pub mod repository_catalog;
 pub(crate) mod routine_env;
 pub mod routines;
 pub mod run_folder;
+pub(crate) mod run_instructions;
 pub mod run_services;
 pub mod run_token;
 pub mod runtime_tools_token;

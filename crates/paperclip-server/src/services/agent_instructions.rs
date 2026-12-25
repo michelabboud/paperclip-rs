@@ -281,6 +281,14 @@ pub(crate) fn is_said(config: &Value) -> bool {
     text(config, ROOT).is_some() && Mode::of(&config[MODE]).is_some()
 }
 
+/// Whether the settings of a new agent say something of where instructions
+/// are.
+pub(crate) fn is_named(config: &Value) -> bool {
+    [MODE, ROOT, ENTRY, FILE, "agentsMdPath"]
+        .iter()
+        .any(|key| text(config, key).is_some())
+}
+
 /// Whether these settings read files of the host.
 pub(crate) fn reads_host(owner: &Owner, config: &Value) -> bool {
     Place::of(owner, config).is_external(owner)

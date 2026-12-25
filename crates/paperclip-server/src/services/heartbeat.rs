@@ -38,6 +38,7 @@ use uuid::Uuid;
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
 use crate::services::project_checkout::RunHost;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
+use crate::services::run_instructions;
 use crate::services::run_services;
 use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
@@ -1314,6 +1315,8 @@ struct PreparedHeartbeatExecution {
     snapshot: Option<Value>,
     admitted: HeartbeatRun,
     interaction_comment: Option<VerifiedComment>,
+    /// What the prompt begins with.
+    instructions: String,
     admitted_at: Instant,
 }
 
@@ -1513,7 +1516,8 @@ async fn prepare_heartbeat_execution(
             }));
         }
     };
-    for warning in &folder.warnings {
+    let told = run_instructions::told(store, host, &agent, run).await;
+    for warning in folder.warnings.iter().chain(&told.warning) {
         let said = (Some("system"), Some("warn"), Some(warning.as_str()));
         let (stream, level, message) = said;
         let filed = store.append_run_event(run.id, "log", stream, level, message, None);
@@ -1706,6 +1710,7 @@ async fn prepare_heartbeat_execution(
         snapshot,
         admitted,
         interaction_comment,
+        instructions: told.text,
         admitted_at,
     }))
 }
@@ -1723,6 +1728,7 @@ async fn execute_heartbeat_run(
         snapshot,
         admitted,
         interaction_comment,
+        instructions,
         admitted_at,
     } = prepared;
     let cancellation = ctx.cancellation.clone();
@@ -1791,6 +1797,7 @@ async fn execute_heartbeat_run(
             None => base_prompt,
         };
     }
+    ctx.prompt.insert_str(0, &instructions);
     let launched = Arc::new(Notify::new());
     let (panic_children, mut abandoned_children) = mpsc::unbounded_channel();
     ctx.local_spawn_guard = Some(Arc::new(HeartbeatSpawnGuard {
@@ -2746,6 +2753,50 @@ mod tests {
         assert!(
             captured.contains("AUTH_OK"),
             "auth file not visible under server HOME: {captured:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_begins_with_the_instructions_of_its_agent() {
+        let base = grok_test_base("instructions");
+        let command = base.join("told");
+        let capture = base.join("capture.txt");
+        let script = format!("#!/bin/sh\nprintf '%s' \"$*\" > '{}'\n", capture.display());
+        std::fs::write(&command, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&command, mode).unwrap();
+        let config = json!({ "command": command.to_str(), "cwd": base.to_str() });
+        let (store, company, agent) = seeded_typed("grok_local", config).await;
+        let root = (base.join("companies").join(company.to_string()))
+            .join(format!("agents/{agent}/instructions"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "Be kind.").unwrap();
+        let task = store.create_issue(company, issue_for(agent)).await.unwrap();
+        let none = json!({});
+        wake(
+            &store,
+            company,
+            agent,
+            Some(task.id),
+            "test",
+            &none,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let (types, host) = (Registry::new(), RunHost::at(&base));
+        let on = CancellationToken::new();
+        let done = run_once_with_shutdown(&store, &types, agent, None, None, Some(&host), &on);
+        done.await.unwrap().expect("one queued run");
+        let told = std::fs::read_to_string(&capture).unwrap();
+        let (instructions, task) = told.split_once("Resolve any").unwrap();
+        assert!(
+            instructions.contains("Be kind.") && task.contains("Say hello"),
+            "{told}"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
