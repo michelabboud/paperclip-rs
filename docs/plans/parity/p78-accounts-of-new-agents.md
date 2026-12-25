@@ -1,6 +1,6 @@
 # P78 · Accounts of new agents, and sign-ins that are left
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p78-accounts-of-new-agents`, from P77 · **Next** P79 (bringing a company in, P25)
+Status: landed 2026-12-25 (8e1e1f2). Written 2026-12-25. Mode: production. **Lane** `lane/p78-accounts-of-new-agents`, from P77 · **Next** P79 (bringing a company in, P25)
 
 **What it is.** An agent that is made with an AI account in its settings may use it from the start; until now somebody had to let it use the account first. And
 a sign-in of a plan that a program renewed while the server was killed is saved when the server finds the folder of that run. TS:

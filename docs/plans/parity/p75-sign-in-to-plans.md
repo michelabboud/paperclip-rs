@@ -1,6 +1,6 @@
 # P75 · Sign in to a plan of Claude, ChatGPT or Grok
 
-Status: running. Written 2026-12-25. Mode: production. TS: `services/local-ai-login.ts`, `local-ai-browser-login.ts`, `local-ai-credentials.ts`,
+Status: landed 2026-12-25 (eee758e). Written 2026-12-25. Mode: production. TS: `services/local-ai-login.ts`, `local-ai-browser-login.ts`, `local-ai-credentials.ts`,
 `local-ai-login-policy.ts`, `setup-token-parse.ts`, `device-login-parse.ts`, `browser-login.ts`, and `/ai-connections/local…` and `/ai-connections/login…`
 of `routes/ai-connections.ts`.
 

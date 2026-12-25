@@ -53,10 +53,10 @@
 | [docs/plans/parity/p72-provider-costs.md](docs/plans/parity/p72-provider-costs.md) | What OpenAI or Anthropic say that projects cost is read and booked | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p73-subscriptions.md](docs/plans/parity/p73-subscriptions.md) | What plans cost by the month, whose they are, and how much of them is used up | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p74-accounts-of-runs.md](docs/plans/parity/p74-accounts-of-runs.md) | Agents work with the AI accounts of the company | landed 2026-12-25 (written 2026-12-25) |
-| [docs/plans/parity/p75-sign-in-to-plans.md](docs/plans/parity/p75-sign-in-to-plans.md) | Sign in to a plan of Claude, ChatGPT or Grok | running (written 2026-12-25) |
-| [docs/plans/parity/p76-accounts-that-stop-working.md](docs/plans/parity/p76-accounts-that-stop-working.md) | An AI account that stops working is marked, and its person asked to sign in | running (written 2026-12-25) |
-| [docs/plans/parity/p77-used-up-accounts.md](docs/plans/parity/p77-used-up-accounts.md) | Work waits while an AI account is used up | running (written 2026-12-25) |
-| [docs/plans/parity/p78-accounts-of-new-agents.md](docs/plans/parity/p78-accounts-of-new-agents.md) | A new agent may use the AI account it is made with; renewed sign-ins survive a crash | running (written 2026-12-25) |
+| [docs/plans/parity/p75-sign-in-to-plans.md](docs/plans/parity/p75-sign-in-to-plans.md) | Sign in to a plan of Claude, ChatGPT or Grok | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p76-accounts-that-stop-working.md](docs/plans/parity/p76-accounts-that-stop-working.md) | An AI account that stops working is marked, and its person asked to sign in | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p77-used-up-accounts.md](docs/plans/parity/p77-used-up-accounts.md) | Work waits while an AI account is used up | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p78-accounts-of-new-agents.md](docs/plans/parity/p78-accounts-of-new-agents.md) | A new agent may use the AI account it is made with; renewed sign-ins survive a crash | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p79-company-packages.md](docs/plans/parity/p79-company-packages.md) | A company can be brought in from a package of files, with the instructions of its agents | running (written 2026-12-25) |
 | [docs/plans/parity/p80-new-companies-from-packages.md](docs/plans/parity/p80-new-companies-from-packages.md) | A package becomes a new company, also as a zip file and while nobody waits for it | running (written 2026-12-25) |
 | [docs/plans/parity/p81-uploads-in-parts.md](docs/plans/parity/p81-uploads-in-parts.md) | A large package is uploaded in parts and goes on after a broken connection | running (written 2026-12-25) |
