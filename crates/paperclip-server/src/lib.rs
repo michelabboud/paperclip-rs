@@ -77,6 +77,7 @@ pub mod routes_feedback_reads;
 pub mod routes_feedback_votes;
 pub mod routes_folders;
 pub mod routes_github_oauth;
+pub mod routes_import_transfers;
 pub mod routes_inbox_agent_policy;
 pub mod routes_inbox_mine;
 pub mod routes_instance_lifecycle;
@@ -577,6 +578,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_case_annotations::routes())
         .merge(routes_portability::routes())
         .merge(routes_company_import::routes())
+        .merge(routes_import_transfers::routes())
         .merge(routes_skills::routes())
         .merge(routes_skill_policy::routes())
         .merge(routes_skill_sources::routes())
@@ -3637,6 +3639,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/import/jobs/{jobId}",
         &["get"],
         "See what became of an import",
+    ),
+    (
+        "/api/companies/import/transfers",
+        &["post"],
+        "Begin to upload a package in parts, or go on with it",
+    ),
+    (
+        "/api/companies/import/transfers/{id}",
+        &["get"],
+        "See which parts of a package are still missing",
+    ),
+    (
+        "/api/companies/import/transfers/{id}/parts/{position}",
+        &["put"],
+        "Upload one part of a package",
+    ),
+    (
+        "/api/companies/import/transfers/{id}/preview",
+        &["post"],
+        "Show what an uploaded package would bring in",
+    ),
+    (
+        "/api/companies/import/transfers/{id}/apply",
+        &["post"],
+        "Bring in an uploaded package",
     ),
     (
         "/api/companies/{cid}/imports/preview",

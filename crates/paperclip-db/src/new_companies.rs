@@ -33,6 +33,8 @@ pub struct Brought<'a> {
     pub goals: &'a [Value],
     pub issues: &'a [Value],
     pub ciphertexts: &'a std::collections::BTreeMap<String, String>,
+    /// The upload that all of it came in. It is over in the same change.
+    pub transfer: Option<Uuid>,
 }
 
 /// The first letters of a name (TS `deriveIssuePrefixBase`).
@@ -55,6 +57,16 @@ impl Store {
         brought: &Brought<'_>,
     ) -> StoreResult<Value> {
         self.import_all(new.id, Some(new), scope, brought).await
+    }
+
+    /// Bring all of this into a company that is there, or nothing of it.
+    pub async fn import_into(
+        &self,
+        company: Uuid,
+        scope: &ReadScope,
+        brought: &Brought<'_>,
+    ) -> StoreResult<Value> {
+        self.import_all(company, None, scope, brought).await
     }
 
     pub(crate) async fn insert_new_company_on(
@@ -167,6 +179,7 @@ mod tests {
                 goals: &[],
                 issues: &[],
                 ciphertexts: &none,
+                transfer: None,
             };
             let scope = ReadScope::System;
             store.import_new_company(&new, &scope, &brought).await

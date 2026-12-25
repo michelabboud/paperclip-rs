@@ -47,6 +47,7 @@ pub mod external_objects;
 pub mod fast_responses;
 pub mod feedback_votes;
 pub mod grant_renewal;
+pub mod import_transfers;
 pub mod inbox_agents;
 mod instance_log;
 pub mod issue_privacy;
@@ -866,6 +867,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0177_plan_sign_ins",
         include_str!("../migrations/0177_plan_sign_ins.sql"),
+    ),
+    (
+        "0178_import_transfers",
+        include_str!("../migrations/0178_import_transfers.sql"),
     ),
 ];
 
@@ -2670,6 +2675,7 @@ impl Store {
             goals: goal_inputs,
             issues: issue_inputs,
             ciphertexts: secret_ciphertexts,
+            transfer: None,
         };
         self.import_all(company_id, None, scope, &brought).await
     }
@@ -2688,6 +2694,7 @@ impl Store {
             goals: goal_inputs,
             issues: issue_inputs,
             ciphertexts: secret_ciphertexts,
+            transfer,
         } = brought;
         fn slugify(input: &str) -> String {
             let mut slug = String::with_capacity(input.len());
@@ -4253,6 +4260,9 @@ impl Store {
                 &serde_json::json!({"agentId": agent_id}),
             )
             .await?;
+        }
+        if let Some(transfer) = transfer {
+            import_transfers::complete_on(&mut tx, transfer, company_id).await?;
         }
         tx.commit().await?;
         Ok(serde_json::json!({

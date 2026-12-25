@@ -3607,7 +3607,7 @@ async fn post_import_apply(
     }
     require_own_target(&body, company_id)?;
     let target = Target::Existing(Box::new(company));
-    let work = async move { bring_in(&state, &actor, target, &mut body).await };
+    let work = async move { bring_in(&state, &actor, target, &mut body, None).await };
     match to_the_end(work).await? {
         Ok(told) => ok(told),
         Err(errors) => Ok(refused(&errors)),
@@ -3633,12 +3633,14 @@ fn sent_map(body: &Value, key: &str) -> Result<Map<String, Value>, ApiError> {
 
 /// Bring a package into a company, or make one with it. Whoever calls this saw
 /// that the actor may do it. Gives back what is wrong with the package when
-/// something is; then nothing was written.
+/// something is; then nothing was written. The upload that it came in is over
+/// when this is done.
 pub(crate) async fn bring_in(
     state: &AppState,
     actor: &Actor,
     target: Target,
     body: &mut Value,
+    transfer: Option<Uuid>,
 ) -> Result<Result<Value, Vec<String>>, ApiError> {
     let created_by = match actor {
         Actor::Board { user_id, .. } => user_id.to_string(),
@@ -3703,29 +3705,10 @@ pub(crate) async fn bring_in(
         goals: &prepared.goal_inputs,
         issues: &prepared.issue_inputs,
         ciphertexts: &prepared.ciphertexts,
+        transfer,
     };
     let applied = match &target {
-        Target::Existing(_) => {
-            let Brought {
-                agents,
-                projects,
-                goals,
-                issues,
-                ciphertexts,
-            } = brought;
-            state
-                .store
-                .import_apply_atomic(
-                    company_id,
-                    &scope,
-                    agents,
-                    projects,
-                    goals,
-                    issues,
-                    ciphertexts,
-                )
-                .await
-        }
+        Target::Existing(_) => state.store.import_into(company_id, &scope, &brought).await,
         Target::New { .. } => {
             let brings_company = validation.include["company"] == true;
             let company = &validation.manifest["company"];

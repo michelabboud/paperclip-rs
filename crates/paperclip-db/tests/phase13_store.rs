@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 177);
+        assert_eq!(versions.len(), 178);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -423,6 +423,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[174], "0175_provider_costs");
         assert_eq!(versions[175], "0176_subscriptions");
         assert_eq!(versions[176], "0177_plan_sign_ins");
+        assert_eq!(versions[177], "0178_import_transfers");
     });
 }
 

@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::OwnedSemaphorePermit;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
@@ -28,18 +29,19 @@ use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
 use crate::routes_portability::{Target, bring_in, preview_of, refused, target_of};
 use crate::services::agent_files::{blocking, to_the_end};
+use crate::services::import_transfers;
 use crate::services::package_zip::{Limits, unpack};
 
 /// Of a package that is sent as JSON, as in TS.
 const LARGEST_JSON: usize = 64 * 1024 * 1024;
 /// Of what is said beside a zip file.
-const LARGEST_META: usize = 10 * 1024 * 1024;
+pub(crate) const LARGEST_META: usize = 10 * 1024 * 1024;
 /// Of one file in a zip file.
 const LARGEST_FILE: usize = 512 * 1024 * 1024;
 /// How many times as much may come out of a zip file as may be sent.
 const GROWS: usize = 4;
 /// Somebody who sends nothing any more must not keep others from it.
-const LONGEST_UPLOAD: Duration = Duration::from_secs(15 * 60);
+pub(crate) const LONGEST_UPLOAD: Duration = Duration::from_secs(15 * 60);
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -67,21 +69,30 @@ pub(crate) fn require_open(config: &Config) -> Result<(), ApiError> {
 }
 
 /// What somebody sent, with the room it takes.
-struct Sent {
-    body: Value,
-    signature: String,
-    room: OwnedSemaphorePermit,
+pub(crate) struct Sent {
+    pub body: Value,
+    pub signature: String,
+    pub room: OwnedSemaphorePermit,
+    /// When it came in parts. Whoever has this holds it for the import.
+    pub transfer: Option<Uuid>,
 }
 
-fn hex(digest: &[u8]) -> String {
+pub(crate) fn hex(digest: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[derive(Deserialize)]
-struct Asked {
+pub(crate) struct Asked {
     #[serde(rename = "async")]
     later: Option<String>,
     meta: Option<String>,
+}
+
+impl Asked {
+    /// Whether the request is answered before the work is done.
+    pub(crate) fn is_later(&self) -> bool {
+        self.later.as_deref() == Some("1")
+    }
 }
 
 /// How much memory a JSON text may take. Small things take far more there than
@@ -174,10 +185,11 @@ async fn receive(
         body,
         signature,
         room,
+        transfer: None,
     })
 }
 
-fn too_large(most: usize) -> ApiError {
+pub(crate) fn too_large(most: usize) -> ApiError {
     let most = most / (1024 * 1024);
     ApiError::validation(format!("Import package exceeds the {most} MB upload limit"))
 }
@@ -219,7 +231,7 @@ async fn read_field(mut field: Field<'_>, most: usize) -> Result<Vec<u8>, ApiErr
 }
 
 /// All that is asked for beside the package itself.
-fn said_beside(meta: &str) -> Result<Value, ApiError> {
+pub(crate) fn said_beside(meta: &str) -> Result<Value, ApiError> {
     if meta.trim().is_empty() {
         return Ok(json!({}));
     }
@@ -232,7 +244,7 @@ fn said_beside(meta: &str) -> Result<Value, ApiError> {
     Ok(meta)
 }
 
-fn with_zip(mut body: Value, zip: &[u8], most: usize) -> Result<Value, ApiError> {
+pub(crate) fn with_zip(mut body: Value, zip: &[u8], most: usize) -> Result<Value, ApiError> {
     if zip.is_empty() {
         return Err(ApiError::bad_request("Import package upload was empty."));
     }
@@ -276,46 +288,85 @@ async fn import(
 ) -> Result<Response, ApiError> {
     require_open(&state.config)?;
     actor.require_board()?;
+    let is_later = asked.is_later();
     let mut sent = receive(&state, asked.meta, request).await?;
     let target = target_of(&state, &actor, &mut sent.body, true).await?;
-    if asked.later.as_deref() != Some("1") {
-        return to_the_end(bring_in_all(state, actor, target, sent))
-            .await?
-            .map_or_else(
-                |errors| Ok(refused(&errors).into_response()),
-                |told| Ok(Json(told).into_response()),
-            );
+    go_on(state, actor, target, sent, is_later).await
+}
+
+/// Bring in what was sent, now or after the request was answered.
+pub(crate) async fn go_on(
+    state: AppState,
+    actor: Actor,
+    target: Target,
+    sent: Sent,
+    is_later: bool,
+) -> Result<Response, ApiError> {
+    if !is_later {
+        return match to_the_end(bring_in_all(state, actor, target, sent)).await? {
+            Ok(told) => Ok(Json(told).into_response()),
+            Err(errors) => Ok(refused(&errors).into_response()),
+        };
     }
     let begun = state.imports.begin(&board_user_id(&actor), &sent.signature);
     let (id, told) = match begun {
         Ok(begun) => begun,
-        Err(told) => return Ok((StatusCode::CONFLICT, Json(told)).into_response()),
+        Err(told) => {
+            if let Some(transfer) = sent.transfer {
+                let why = "another import of the same person was running";
+                state.store.release_import_transfer(transfer, why).await?;
+            }
+            return Ok((StatusCode::CONFLICT, Json(told)).into_response());
+        }
     };
     let jobs = Arc::clone(&state.imports);
     tokio::spawn(async move {
-        let ended = match to_the_end(bring_in_all(state, actor, target, sent)).await {
+        let ended = match bring_in_all(state, actor, target, sent).await {
             Ok(Ok(told)) => Ok(told),
             Ok(Err(errors)) => Err(errors.join("; ")),
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(told_why(&err)),
         };
         jobs.end(&id, ended);
     });
     Ok((StatusCode::ACCEPTED, Json(told)).into_response())
 }
 
-/// The room is free again when it is done.
+/// Why something did not work, as whoever asked for it may know it.
+pub(crate) fn told_why(err: &ApiError) -> String {
+    if err.status().is_server_error() {
+        tracing::error!(%err, "an import did not work");
+        return "Something went wrong on the server".to_owned();
+    }
+    err.to_string()
+}
+
+/// The room is free again when it is done, and so is the upload.
 async fn bring_in_all(
     state: AppState,
     actor: Actor,
     target: Target,
     sent: Sent,
 ) -> Result<Result<Value, Vec<String>>, ApiError> {
-    let Sent {
-        mut body,
-        room: _room,
-        ..
-    } = sent;
-    bring_in(&state, &actor, target, &mut body).await
+    let transfer = sent.transfer;
+    let with = state.clone();
+    let brings = async move {
+        let Sent {
+            mut body,
+            room: _room,
+            ..
+        } = sent;
+        bring_in(&with, &actor, target, &mut body, transfer).await
+    };
+    let ended = to_the_end(brings).await;
+    if let Some(transfer) = transfer {
+        let why = match &ended {
+            Ok(Ok(_)) => None,
+            Ok(Err(errors)) => Some(errors.join("; ")),
+            Err(err) => Some(told_why(err)),
+        };
+        import_transfers::settle(&state, transfer, why.as_deref()).await;
+    }
+    ended
 }
 
 async fn job(
@@ -338,7 +389,6 @@ mod tests {
     use axum::extract::ConnectInfo;
     use axum::http::Request;
     use tower::ServiceExt;
-    use uuid::Uuid;
 
     use super::*;
     use crate::auth::BoardSource;
