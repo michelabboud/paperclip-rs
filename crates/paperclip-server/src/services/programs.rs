@@ -284,6 +284,17 @@ pub(crate) async fn agent_named(
 }
 
 impl Caller {
+    /// Somebody who comes without anything that only programs say.
+    pub(crate) fn of(actor: Actor) -> Self {
+        Self {
+            actor,
+            limits: KeyLimits::default(),
+            profile: None,
+            asks: None,
+            base: String::new(),
+        }
+    }
+
     /// Whether it may do only some of what programs do. Then only the
     /// addresses that know these limits may answer it.
     pub(crate) fn is_limited(&self) -> bool {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On the board, too, tasks have labels with values, data, a channel and what
+  their result has to be like. Data can be written into a description or a
+  comment. An agent ends a task that asks for a result only with one.
 - Programs make a task of what was said in a channel, and change labels, agent,
   project and what the result of a task has to be like.
 - Programs list the tasks they may read by channel, state, labels, project and

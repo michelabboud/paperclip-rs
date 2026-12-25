@@ -26,6 +26,9 @@ use super::{
 /// A label that is made by using it.
 const LABEL_COLOR: &str = "#64748b";
 
+/// So many answers are looked at for the result of a task.
+const MOST_WITH_DATA: usize = 50;
+
 /// Where a new task is filed, and with what.
 #[derive(Debug, Clone)]
 pub struct NewPost {
@@ -120,8 +123,8 @@ pub(crate) async fn file_on(
     }
     let tags = tag_on(conn, company, id, &post.tags, &stamp).await?;
 
-    let is_task = status == IssueStatus::Todo;
-    let is_ready = is_task && is_ready_on(&mut *conn, id).await?;
+    let is_task = status != IssueStatus::Backlog;
+    let is_ready = status == IssueStatus::Todo && is_ready_on(&mut *conn, id).await?;
     let labels = redact_value(&json!(post.labels));
     let tags: BTreeSet<String> = tags.iter().map(|tag| redact_text(tag)).collect();
     let mut payload = json!({
@@ -609,6 +612,77 @@ impl Store {
         let mut all = self.program_tasks(sql, binds).await?;
         all.pop()
             .ok_or_else(|| StoreError::NotFound(format!("issue {task}")))
+    }
+
+    /// What was said on a task that can have data in it, the last first.
+    pub async fn replies_with_data(&self, task: Uuid) -> StoreResult<Vec<Reply>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{REPLY} WHERE m.issue_id = ? AND m.deleted_at IS NULL \
+             AND (m.schema_blocks <> '[]' OR LOWER(m.body) LIKE '%schema=%') \
+             ORDER BY m.created_at DESC, m.id DESC LIMIT {MOST_WITH_DATA}"
+        )))
+        .bind(task.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(reply).collect()
+    }
+
+    /// Where these tasks are filed, and the labels and the data that they have,
+    /// by their ids.
+    pub async fn data_of_tasks(&self, tasks: &[Uuid]) -> StoreResult<BTreeMap<Uuid, Value>> {
+        let tasks: Vec<String> = tasks.iter().map(Uuid::to_string).collect();
+        let mut all = BTreeMap::new();
+        for some in tasks.chunks(ID_CHUNK) {
+            let sql = format!(
+                "SELECT i.id, i.scope, i.channel_id, c.path, i.kv_labels, i.schema_blocks, \
+                   i.result_schema_ref \
+                 FROM issues i LEFT JOIN channels c ON c.id = i.channel_id WHERE i.id IN ({})",
+                vec!["?"; some.len()].join(", ")
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for id in some {
+                query = query.bind(id.clone());
+            }
+            for row in query.fetch_all(self.pool()).await? {
+                let data = json!({
+                    "scope": text(&row, "scope")?,
+                    "channelId": opt_text(&row, "channel_id")?,
+                    "channelPath": opt_text(&row, "path")?,
+                    "kvLabels": redact_value(&json_text(&row, "kv_labels")?),
+                    "schemaBlocks": redact_value(&json_text(&row, "schema_blocks")?),
+                    "resultSchemaRef": opt_text(&row, "result_schema_ref")?,
+                });
+                all.insert(parse_uuid("id", &text(&row, "id")?)?, data);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Which tasks are in one of these channels, or anywhere, and have these
+    /// labels. Who may read them is asked elsewhere.
+    pub async fn tasks_with(
+        &self,
+        company: Uuid,
+        channels: Option<&[Uuid]>,
+        labels: &[LabelFilter],
+    ) -> StoreResult<BTreeSet<Uuid>> {
+        let mut sql = "SELECT i.id FROM issues i WHERE i.company_id = ?".to_owned();
+        let mut binds = vec![company.to_string()];
+        if let Some(channels) = channels {
+            if channels.is_empty() {
+                return Ok(BTreeSet::new());
+            }
+            let marks = vec!["?"; channels.len()].join(", ");
+            sql.push_str(&format!(" AND i.channel_id IN ({marks})"));
+            binds.extend(channels.iter().map(Uuid::to_string));
+        }
+        label_conditions(labels, &mut sql, &mut binds);
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
+        for bind in binds {
+            query = query.bind(bind);
+        }
+        let ids = query.fetch_all(self.pool()).await?;
+        ids.iter().map(|id| parse_uuid("id", id)).collect()
     }
 
     /// The paths of the channels in which these tasks are. One that is in none

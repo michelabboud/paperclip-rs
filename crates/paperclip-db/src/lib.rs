@@ -5402,16 +5402,16 @@ impl Store {
 
     /// An issue PATCH to cancelled stops the target's active run. The caller
     /// signals the executor after the status and run stop commit together.
-    /// With `claims`, not if somebody took the task since these were so many.
+    /// Not if the task is another than `expected` by now.
     pub async fn cancel_issue_from_patch(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
         previous_assignee: Option<Uuid>,
-        claims: Option<i64>,
+        expected: &task_claims::Expected,
     ) -> StoreResult<Option<Uuid>> {
         let mut tx = self.begin_tree_write(company_id).await?;
-        task_claims::refuse_new_claim_on(&mut tx, issue_id, claims).await?;
+        task_claims::refuse_other_on(&mut tx, issue_id, expected, false).await?;
         let issue = Self::get_issue_on(&mut *tx, issue_id).await?;
         if issue.company_id != company_id {
             return Err(StoreError::NotFound(format!("issue {issue_id}")));
@@ -5631,7 +5631,7 @@ impl Store {
                     author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, \
                     origin, fast_response_request_id, \
                     (SELECT f.source_comment_id FROM fast_response_requests f \
-                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, created_at \
+                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, created_at \
              FROM issue_comments WHERE issue_id = ? AND deleted_at IS NULL ORDER BY created_at, id",
         )
         .bind(issue_id.to_string())
@@ -5658,7 +5658,7 @@ impl Store {
                     author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, \
                     origin, fast_response_request_id, \
                     (SELECT f.source_comment_id FROM fast_response_requests f \
-                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, created_at \
+                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, created_at \
              FROM issue_comments WHERE id = ? AND deleted_at IS NULL \
              AND EXISTS (SELECT 1 FROM issues \
                          WHERE issues.id = issue_comments.issue_id \
@@ -21669,6 +21669,8 @@ fn comment_value_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "onBehalfOfUserId": opt_text(row, "on_behalf_of_user_id")?,
         "origin": text(row, "origin")?,
         "fastResponseRequestId": acknowledgement,
+        "kvLabels": opt_json_or_null(row, "kv_labels")?,
+        "schemaBlocks": opt_json_or_null(row, "schema_blocks")?,
         "createdAt": text(row, "created_at")?,
     });
     if is_one {
@@ -33320,7 +33322,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        created_at \
+                        kv_labels, schema_blocks, created_at \
                  FROM issue_comments \
                  WHERE id = ? AND company_id = ? AND issue_id = ? AND deleted_at IS NULL",
             )
@@ -33820,7 +33822,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        created_at \
+                        kv_labels, schema_blocks, created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
                    AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \
@@ -33840,7 +33842,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        created_at \
+                        kv_labels, schema_blocks, created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
                    AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \

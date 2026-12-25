@@ -453,7 +453,7 @@ pub(crate) async fn tell_ready_on(
 
 /// Put a task into another channel. `None` in the end is that it may not leave
 /// where it is.
-async fn move_on(
+pub(crate) async fn move_on(
     conn: &mut AnyConnection,
     (company, task): (Uuid, Uuid),
     (who, path): &(ChannelUser, String),

@@ -28,7 +28,7 @@ const LAST_VERSION: i64 = i32::MAX as i64;
 pub(crate) const LARGEST_SCHEMA: usize = 64 * 1024;
 /// Of all data that comes with one post, as JSON.
 const LARGEST_DATA: usize = 64 * 1024;
-const MOST_BLOCKS: usize = 32;
+pub(crate) const MOST_BLOCKS: usize = 32;
 const MOST_CHOICES: usize = 1000;
 const LONGEST_PATTERN: usize = 512;
 /// Of a pattern once it is made ready, in bytes. Work grows with that and with
@@ -161,7 +161,7 @@ impl SchemaRef {
     }
 }
 
-fn invalid_ref(said: &str) -> String {
+pub(crate) fn invalid_ref(said: &str) -> String {
     let said: String = said.chars().take(LONGEST_NAME * 2).collect();
     format!("Invalid schema reference \"{said}\": say its name and version, such as finding@1")
 }
@@ -902,7 +902,7 @@ pub(crate) fn said_blocks(
     Ok(all)
 }
 
-fn refuse(why: String, details: Value) -> ApiError {
+pub(crate) fn refuse(why: String, details: Value) -> ApiError {
     ApiError::detailed(StatusCode::UNPROCESSABLE_ENTITY, why, NOT_VALID, details)
 }
 
@@ -970,6 +970,31 @@ pub(crate) async fn checked_blocks(
             json!({ "schema": name, "errors": mistakes }),
         )),
     }
+}
+
+/// What is wrong with the first of these, unless any of them is as the schema
+/// says: then nothing.
+pub(crate) async fn none_is_right(
+    company: Uuid,
+    schema: Value,
+    all: Vec<Value>,
+) -> Result<Vec<String>, ApiError> {
+    let place = place(company).await?;
+    aside(place, move || {
+        let mut checking = Checking::default();
+        let mut first = Vec::new();
+        for data in &all {
+            let mistakes = checking.mistakes(&schema, data);
+            if mistakes.is_empty() {
+                return mistakes;
+            }
+            if first.is_empty() {
+                first = mistakes;
+            }
+        }
+        first
+    })
+    .await
 }
 
 /// The schema of a result that somebody names, if the company has it.

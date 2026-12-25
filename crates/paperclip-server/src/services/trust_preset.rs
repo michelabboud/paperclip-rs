@@ -703,6 +703,15 @@ pub fn sanitize_quarantined_comment(value: &Value) -> Value {
         );
         map.insert("presentation".to_owned(), Value::Null);
         map.insert("metadata".to_owned(), Value::Null);
+        // What was said with it is the same in other words.
+        for (name, nothing) in [
+            ("kvLabels", serde_json::json!({})),
+            ("schemaBlocks", serde_json::json!([])),
+        ] {
+            if let Some(value) = map.get_mut(name) {
+                *value = nothing;
+            }
+        }
     }
     out
 }

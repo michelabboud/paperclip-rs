@@ -595,7 +595,11 @@ struct ChangeBody {
 }
 
 /// Whether a task is shown among all of the company from now on.
-fn scope_change(is_agent: bool, now: &str, said: Option<&str>) -> Result<Option<bool>, ApiError> {
+pub(crate) fn scope_change(
+    is_agent: bool,
+    now: &str,
+    said: Option<&str>,
+) -> Result<Option<bool>, ApiError> {
     let on_board = match said {
         None => return Ok(None),
         Some("board") => true,
@@ -635,7 +639,8 @@ pub(crate) async fn change(
     if issue.status != before.status {
         return Err(ApiError::conflict("Somebody changed this task meanwhile"));
     }
-    if let Some(IssueStatus::InProgress | IssueStatus::Done) = body.status {
+    let next = body.status.filter(|status| *status != issue.status);
+    if let Some(IssueStatus::InProgress | IssueStatus::Done) = next {
         let paused = store.active_issue_tree_pause(company, issue.id);
         if paused.await?.is_some() {
             return Err(task_paused());
@@ -706,6 +711,7 @@ pub(crate) async fn change(
         }),
         on_board: scope_change(is_agent, &now.scope, body.scope.as_deref())?,
         project,
+        ..ProgramChange::default()
     };
     let mut change = json!({});
     if let Some(status) = body.status {

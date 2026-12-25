@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use paperclip_db::channel_posts::{NewPost, Posted};
+use paperclip_db::channels::ChannelRef;
 use paperclip_db::program_changes::ProgramChange;
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_batches::{BatchMade, BatchOnce, BatchTasks};
@@ -36,7 +37,7 @@ use crate::routes_agent_instructions::{parsed, said};
 use crate::routes_attachments::{files_in, forget_files};
 use crate::routes_inbox_agent_policy::inbox_target;
 use crate::routes_privacy::note_change;
-use crate::routes_program_posts::{answer_view, event_actor};
+use crate::routes_program_posts::{answer_view, asked, event_actor};
 use crate::routes_program_tasks;
 use crate::routes_task_handling;
 use crate::services::agent_files::to_the_end;
@@ -49,6 +50,7 @@ use crate::services::post_schemas::{checked_blocks, in_words, said_blocks};
 use crate::services::program_labels;
 use crate::services::programs::{Caller, Program, scope_denied};
 use crate::services::task_blockers::{self, Blockers};
+use crate::services::task_data::{self, ChangedData, NewData};
 use crate::services::task_giving::Given;
 use crate::services::task_watchdogs::WatchdogBody;
 use crate::services::trust_preset::{
@@ -211,6 +213,13 @@ async fn issue_response(
     ))
 }
 
+/// Show where a task is filed and what data it has.
+fn show_data(value: &mut Value, data: Option<&Value>) {
+    for (name, one) in data.and_then(Value::as_object).into_iter().flatten() {
+        value[name] = one.clone();
+    }
+}
+
 pub(crate) async fn issue_value(
     state: &AppState,
     actor: &Actor,
@@ -220,6 +229,8 @@ pub(crate) async fn issue_value(
         .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
     let workspace = state.store.task_workspace(issue.id).await?;
     workspace_policy::show_on(&mut value, &workspace);
+    let data = state.store.data_of_tasks(&[issue.id]).await?;
+    show_data(&mut value, data.get(&issue.id));
     let monitor = state.store.task_monitor(issue.id).await?;
     if monitor.as_ref().is_some_and(|monitor| monitor.is_scheduled) {
         // Whoever sends back what they see is to lose nothing of it.
@@ -365,6 +376,8 @@ pub(crate) struct CreateIssueBody {
     #[serde(default)]
     block_parent_until_done: bool,
     watchdog: Option<WatchdogBody>,
+    #[serde(flatten)]
+    data: NewData,
 }
 
 /// A description with what has to be fulfilled (TS
@@ -435,6 +448,8 @@ struct PatchIssueBody {
     execution_workspace_id: Option<Value>,
     workspace_selection: Option<Value>,
     inherit_execution_workspace_from_issue_id: Option<Value>,
+    #[serde(flatten)]
+    data: ChangedData,
     /// Only if the task is still so.
     #[serde(skip)]
     expected: Expected,
@@ -512,6 +527,11 @@ pub(crate) struct CommentBody {
     /// Stop what its agent does now, so that it hears this at once.
     #[serde(default)]
     interrupt: bool,
+    /// Data that comes with it.
+    schema_blocks: Option<Vec<Value>>,
+    /// Labels, where a comment comes with a change.
+    #[serde(skip)]
+    labels: Option<BTreeMap<String, String>>,
     #[serde(flatten)]
     more: ProgramWords,
     /// Of `more`, once it is known who says it.
@@ -592,9 +612,15 @@ impl PatchIssueBody {
     fn take_comment(&mut self) -> Result<Option<CommentBody>, ApiError> {
         let (files, asked) = (self.attachment_ids.take(), self.on_behalf_of_user_id.take());
         let id = self.comment_client_request_id.take();
+        let labels = self.data.comment_kv_labels.take();
+        let schema_blocks = self.data.comment_schema_blocks.take();
         let Some(text) = self.comment.take().filter(|text| !text.trim().is_empty()) else {
             for (is_there, why) in [
                 (files.is_some(), "Attachment ids require a comment"),
+                (
+                    labels.is_some() || schema_blocks.is_some(),
+                    "commentKvLabels and commentSchemaBlocks require a comment",
+                ),
                 (self.resume, "Follow-up intent requires a comment"),
                 (
                     self.interrupt,
@@ -616,6 +642,8 @@ impl PatchIssueBody {
             reopen: self.reopen,
             resume: self.resume,
             interrupt: self.interrupt,
+            labels,
+            schema_blocks,
             ..CommentBody::default()
         }))
     }
@@ -632,6 +660,7 @@ impl PatchIssueBody {
             && self.blocked_by_issue_ids.is_none()
             && self.execution_policy.is_none()
             && self.program.is_none()
+            && self.data.is_empty()
             && !self.changes_workspace()
     }
 
@@ -694,8 +723,9 @@ async fn list_issues(
         let told = routes_program_tasks::list(&state, &caller, cid, query).await?;
         return Ok(json_response(StatusCode::OK, told));
     }
+    caller.actor.require_company(cid)?;
+    let chosen = task_data::chosen(&state, &caller, cid, &asked(query.clone())).await?;
     let actor = caller.actor;
-    actor.require_company(cid)?;
     let query: HashMap<String, String> = query.into_iter().collect();
     let status = match query.get("status") {
         Some(raw) => Some(
@@ -713,17 +743,22 @@ async fn list_issues(
     };
     let scope =
         read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
-    let issues = state
+    let mut issues = state
         .store
         .list_readable_issues(cid, &scope, status, assignee, None)
         .await
         .map_err(ApiError::from)?;
+    if let Some(chosen) = chosen {
+        issues.retain(|issue| chosen.contains(&issue.id));
+    }
+    let ids: Vec<Uuid> = issues.iter().map(|issue| issue.id).collect();
+    let data = state.store.data_of_tasks(&ids).await?;
     let mut values = Vec::with_capacity(issues.len());
     for issue in &issues {
-        values.push(
-            serde_json::to_value(issue)
-                .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?,
-        );
+        let mut value = serde_json::to_value(issue)
+            .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
+        show_data(&mut value, data.get(&issue.id));
+        values.push(value);
     }
     redact_issue_references(&state.store, &actor, cid, &mut values).await?;
     Ok(json_response(StatusCode::OK, Value::Array(values)))
@@ -853,10 +888,39 @@ async fn create_issue_inner(
     actor: &Actor,
     company_id: Uuid,
     parent_override: Option<Uuid>,
-    body: CreateIssueBody,
+    mut body: CreateIssueBody,
 ) -> Result<Issue, ApiError> {
+    let data = std::mem::take(&mut body.data);
+    let words = body.description.clone();
     let ready = ready_issue(state, actor, company_id, parent_override, body).await?;
-    save_issue(state, actor, ready).await
+    let post = task_data::of_new(state, actor, company_id, data, words.as_deref()).await?;
+    let Some(post) = post else {
+        return save_issue(state, actor, ready).await;
+    };
+    let is_there = match &post.channel {
+        Some(path) => {
+            let at = ChannelRef::Path(path.clone());
+            let there = state.store.channel(company_id, &at, &post.scope);
+            there.await?.is_some()
+        }
+        None => true,
+    };
+    let issue = save_issue(state, actor, ready.posted(post)).await?;
+    if !is_there {
+        tell_of_channel(state, actor, &issue).await?;
+    }
+    Ok(issue)
+}
+
+/// Tell that the channel of a task was just made for it.
+async fn tell_of_channel(state: &AppState, actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
+    let company = issue.company_id;
+    let task = state.store.program_task(company, issue.id).await?;
+    if let Some((id, path)) = task.channel {
+        let (on, details) = (("channel", id), json!({ "path": path }));
+        note_change(state, actor, company, "channel.created", on, &details).await;
+    }
+    Ok(())
 }
 
 /// A new task that may be made.
@@ -1202,7 +1266,8 @@ async fn tell_of_new(state: &AppState, actor: &Actor, issue: &Issue, ready: &Rea
         ..
     } = ready;
     let company_id = *company_id;
-    let is_mere_post = creator.post.is_some() && issue.status == IssueStatus::Backlog;
+    let is_in_channel = (creator.post.as_ref()).is_some_and(|post| post.channel.is_some());
+    let is_mere_post = is_in_channel && issue.status == IssueStatus::Backlog;
     let action = match is_child {
         true => "issue.child_created",
         false if is_mere_post => "channel.post_created",
@@ -1356,6 +1421,7 @@ async fn change_issue(
         && let Some(comment) = comment
     {
         // That is allowed on more tasks than changing them.
+        let comment = with_data(&state, &actor, issue.company_id, comment).await?;
         let said = speak(&state, &actor, &issue, comment).await?;
         let now = state.store.get_issue(id).await?;
         let mut value = issue_value(&state, &actor, &now).await?;
@@ -1412,6 +1478,17 @@ async fn change_issue(
         return Err(validation("issue can only have one assignee"));
     }
     task_giving::may_change(&state, &actor, &issue).await?;
+    let data = std::mem::take(&mut body.data);
+    let words = body.description.as_ref();
+    let data = task_data::of_change(&state, &actor, &issue, data, words).await?;
+    body.program = match (body.program.take(), data) {
+        // Programs say all else in their own way.
+        (Some(program), Some(data)) => Some(ProgramChange {
+            blocks: data.blocks,
+            ..program
+        }),
+        (program, data) => program.or(data),
+    };
     let private = parse_private(body.visibility.as_deref())?;
     // The agent on a task may close it to others, never open it.
     let is_own = require_assignee_actor(&actor, &issue).is_ok();
@@ -1533,6 +1610,7 @@ async fn change_issue(
     }
     let said = match comment {
         Some(comment) => {
+            let comment = with_data(&state, &actor, issue.company_id, comment).await?;
             let ready = ready_comment(&state, &actor, &issue, comment).await?;
             // An agent is asked about the task it has, not the one it hands on.
             let of = match actor {
@@ -1553,6 +1631,29 @@ async fn change_issue(
         }
         None => None,
     };
+    let ends = status == Some(IssueStatus::Done) && issue.status != IssueStatus::Done;
+    if ends && matches!(actor, Actor::Agent { .. }) {
+        let changed = body.program.as_ref();
+        let asked = match changed.and_then(|change| change.demand.as_ref()) {
+            Some(demand) => demand.schema.clone(),
+            None => {
+                let task = state.store.program_task(issue.company_id, id).await?;
+                task.result_schema
+            }
+        };
+        if let Some(asked) = &asked {
+            let mut given = Vec::new();
+            if let Some(blocks) = changed.and_then(|change| change.blocks.as_ref()) {
+                given.extend_from_slice(blocks.new());
+            }
+            if let Some(words) = said.as_ref().and_then(|(ready, _)| ready.program.as_ref()) {
+                given.extend_from_slice(&words.blocks);
+            }
+            task_data::require_result(&state, &actor, &issue, asked, &given).await?;
+        }
+        // Nobody asks for something else until it is saved.
+        body.expected.demand = Some(asked);
+    }
     let has_other_fields = body.title.is_some()
         || body.description.is_some()
         || priority.is_some()
@@ -1620,12 +1721,7 @@ async fn change_issue(
             // The outgoing assignee can still be running after releasing checkout.
             if let Some(run_id) = state
                 .store
-                .cancel_issue_from_patch(
-                    issue.company_id,
-                    id,
-                    issue.assignee_agent_id,
-                    expected.claims,
-                )
+                .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id, expected)
                 .await?
             {
                 heartbeat::signal_cancel(&run_id);
@@ -2415,8 +2511,22 @@ async fn say(state: AppState, caller: Caller, id: String, body: CommentBody) -> 
     let actor = caller.actor;
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
+    let body = with_data(&state, &actor, issue.company_id, body).await?;
     let said = speak(&state, &actor, &issue, body).await?;
     Ok(json_response(StatusCode::CREATED, said))
+}
+
+/// A comment of the board with the data that is in it.
+async fn with_data(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    mut body: CommentBody,
+) -> Result<CommentBody, ApiError> {
+    let said = (body.labels.take(), body.schema_blocks.take());
+    let text = body.body.as_deref().unwrap_or_default();
+    body.program = task_data::of_comment(state, actor, company, said, text).await?;
+    Ok(body)
 }
 
 /// A program answers on a task, and is told so in its own way.
@@ -2433,7 +2543,8 @@ async fn answer(
         return Err(scope_denied("Scoped credentials can only say something"));
     }
     let more = std::mem::take(&mut body.more);
-    let blocks = said_blocks(more.blocks, more.schema)?;
+    let blocks = more.blocks.or(body.schema_blocks.take());
+    let blocks = said_blocks(blocks, more.schema)?;
     let blocks = checked_blocks(&state, issue.company_id, &blocks).await?;
     let mut labels = more.labels.unwrap_or_default();
     labels.extend(more.kv_labels.unwrap_or_default());
