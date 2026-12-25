@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 141);
+        assert_eq!(versions.len(), 142);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -386,7 +386,8 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[137], "0138_managed_agent_profiles");
         assert_eq!(versions[138], "0139_decision_queues");
         assert_eq!(versions[139], "0140_decision_training");
-        assert_eq!(versions[140], "0141_responsibility_metrics");
+        assert_eq!(versions[140], "0141_routine_runs_by_task");
+        assert_eq!(versions[141], "0142_responsibility_metrics");
     });
 }
 

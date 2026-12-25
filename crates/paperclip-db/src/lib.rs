@@ -661,8 +661,12 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0140_decision_training.sql"),
     ),
     (
-        "0141_responsibility_metrics",
-        include_str!("../migrations/0141_responsibility_metrics.sql"),
+        "0141_routine_runs_by_task",
+        include_str!("../migrations/0141_routine_runs_by_task.sql"),
+    ),
+    (
+        "0142_responsibility_metrics",
+        include_str!("../migrations/0142_responsibility_metrics.sql"),
     ),
 ];
 

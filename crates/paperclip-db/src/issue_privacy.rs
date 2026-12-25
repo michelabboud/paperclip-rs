@@ -370,7 +370,7 @@ async fn closing_on(
     );
     let company = company_id.to_string();
     let closing: Vec<Closing> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{below} SELECT i.id, i.parent_id FROM below b CROSS JOIN issues i ON i.id = b.id"
+        "{below} SELECT i.id, i.parent_id FROM below b CROSS JOIN issues i WHERE i.id = b.id"
     )))
     .bind(company.clone())
     .bind(value.to_string())
@@ -379,9 +379,9 @@ async fn closing_on(
     .fetch_all(&mut *conn)
     .await?;
     let apart: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "{below} SELECT c.id FROM below b CROSS JOIN issues p ON p.id = b.id \
-         CROSS JOIN issues c ON c.company_id = ? AND c.privacy_parent_issue_id = p.id \
-         WHERE {} AND NOT {}",
+        "{below} SELECT c.id FROM below b CROSS JOIN issues p CROSS JOIN issues c \
+         WHERE p.id = b.id AND c.company_id = ? AND c.privacy_parent_issue_id = p.id \
+           AND {} AND NOT {}",
         unrestricted("p"),
         unrestricted("c")
     )))

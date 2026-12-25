@@ -21,10 +21,15 @@ a responsibility or moved to another one, an agent gets a task under it, and its
 ## Decisions
 
 - **R-a** Agents read a dashboard only in a run that its person directed, as in TS. Until now every agent of the
-  company could read all of them.
+  company could read all of them. The local operator has no account: a run is theirs when they wrote what woke it, or
+  made its task by hand.
 - **R-b** Agents change nothing here yet. In TS each of their changes for a person is saved as a version that the
-  person can take back. Those versions come with W4-22, and the right to file comes with them.
+  person can take back. Those versions come with W4-22, and the right to file comes with them. Until
+  then an agent that takes a responsibility over is not told to file its routine; it tells the person.
 - **R-c** A responsibility that stopped being active while somebody gives work to an agent answers 409, and no task is
   made. TS makes it.
 - **R-d** When several routines made the same task, a run on it names the one that did so last. TS names any.
 - **R-e** Whether an agent can be given work goes by its own status. TS looks at those it reports to as well.
+- **R-f** In the activity feed an agent sees no entry about a dashboard, as in TS.
+- **R-g** On these routes the responsibility of somebody else is not found. The older routes that change one still
+  answer 403.
