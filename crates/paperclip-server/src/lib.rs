@@ -101,7 +101,11 @@ pub mod routes_plugins;
 pub mod routes_portability;
 pub mod routes_primary_agent;
 pub mod routes_privacy;
+pub mod routes_program_channels;
+pub mod routes_program_events;
 pub mod routes_program_identity;
+pub mod routes_program_labels;
+pub mod routes_program_posts;
 pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
 pub mod routes_project_workspaces;
@@ -252,6 +256,8 @@ pub struct AppState {
     /// chain: PAPERCLIP_AGENT_JWT_SECRET → BETTER_AUTH_SECRET →
     /// config signing secret); None disables mint/verify.
     pub runtime_tools_secret: Option<String>,
+    /// Rung when something was added to the log of what happens in channels.
+    pub(crate) log_bell: std::sync::Arc<services::program_followers::LogBell>,
     /// Cancelled when the server stops.
     pub shutdown: tokio_util::sync::CancellationToken,
     /// Jobs of workspaces, which outlive the requests that start them.
@@ -353,6 +359,7 @@ impl AppState {
                 })
                 .unwrap_or_else(|| "local-host".to_owned()),
             trusted_runtime_host,
+            log_bell: std::sync::Arc::default(),
             shutdown: Default::default(),
             workspace_jobs: Default::default(),
             runtime_tools_secret,
@@ -453,7 +460,11 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_plan_splits::routes())
         .merge(routes_task_moves::routes())
         .merge(routes_task_watchdogs::routes())
+        .merge(routes_program_channels::routes())
         .merge(routes_program_identity::routes())
+        .merge(routes_program_events::routes())
+        .merge(routes_program_labels::routes())
+        .merge(routes_program_posts::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
         .merge(routes_secret_addresses::routes())
@@ -1730,6 +1741,41 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/agent-identity-policy",
         &["patch"],
         "By which names programs may work in a company",
+    ),
+    (
+        "/api/companies/{companyId}/channels",
+        &["get", "post", "patch"],
+        "The channels of a company, and make or change one",
+    ),
+    (
+        "/api/companies/{companyId}/channels/members",
+        &["get", "post", "delete"],
+        "Who may read a private channel",
+    ),
+    (
+        "/api/companies/{companyId}/channels/posts",
+        &["post"],
+        "File something in a channel",
+    ),
+    (
+        "/api/companies/{companyId}/channels/threads",
+        &["get"],
+        "What is filed in a channel",
+    ),
+    (
+        "/api/companies/{companyId}/events/wait",
+        &["get"],
+        "Wait for the next thing that happens in channels",
+    ),
+    (
+        "/api/companies/{companyId}/events/stream",
+        &["get"],
+        "Follow what happens in channels",
+    ),
+    (
+        "/api/issues/{id}/kv-labels",
+        &["patch"],
+        "Change the labels of a task that have values",
     ),
     (
         "/api/issues/{id}/watchdog",

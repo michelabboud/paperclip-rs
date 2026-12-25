@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Programs answer on tasks, also only if nothing was said since, and change
+  labels of tasks, also only from what they expect.
+- Programs can wait for what happens in channels, or follow it as a stream, and
+  go on where they were.
+- Programs and people file posts and tasks in channels, which can be closed to
+  all but their members.
+- A program that nobody here starts can become an agent with a key of its own,
+  and keys can be limited to some actions and channels.
+- You can vote on what agents write, and say why.
+- An agent can watch a task and what is below it, and looks once nothing goes on
+  there.
 - A run that ended because the model was busy, the account was used up for a
   while, no turns were left or the server stopped is tried again by itself, a few
   times. You can have it begin at once.

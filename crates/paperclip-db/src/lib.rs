@@ -28,8 +28,11 @@ pub mod attention;
 pub mod automation;
 pub mod automation_talks;
 pub mod bar_talks;
+pub mod board_events;
 pub mod built_in_agents;
 pub mod case_attachments;
+pub mod channel_posts;
+pub mod channels;
 pub mod dashboard_talks;
 pub mod decision_history;
 pub mod decision_model;
@@ -794,6 +797,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0164_agent_identity_policy",
         include_str!("../migrations/0164_agent_identity_policy.sql"),
+    ),
+    (
+        "0165_channels",
+        include_str!("../migrations/0165_channels.sql"),
+    ),
+    (
+        "0166_board_events",
+        include_str!("../migrations/0166_board_events.sql"),
+    ),
+    (
+        "0167_program_answers",
+        include_str!("../migrations/0167_program_answers.sql"),
     ),
 ];
 
@@ -1673,6 +1688,8 @@ pub struct NewComment<'a> {
     pub on_behalf_of: Option<&'a str>,
     /// Attachments of the task that belong to the comment.
     pub files: &'a [Uuid],
+    /// What a program says with it.
+    pub program: Option<&'a board_events::ProgramComment>,
 }
 
 /// Who makes a task, from verified credentials (W2-17). People act for
@@ -1705,6 +1722,8 @@ pub struct IssueCreator {
     pub part_of: Option<plan_splits::PlanPart>,
     /// Who watches it from the start.
     pub watchdog: Option<task_watchdogs::NewWatchdog>,
+    /// The channel in which it is filed.
+    pub post: Option<channel_posts::NewPost>,
 }
 
 impl IssueCreator {
@@ -4769,6 +4788,10 @@ impl Store {
         if let Some(watchdog) = &creator.watchdog {
             Self::set_watchdog_on(conn, (company_id, id), watchdog).await?;
         }
+        if let Some(post) = &creator.post {
+            let named = (id, identifier.as_str());
+            channel_posts::file_on(conn, company_id, named, status, new, creator, post).await?;
+        }
         Ok(id)
     }
 
@@ -5084,7 +5107,8 @@ impl Store {
     }
 
     /// [`Self::list_issues`] for one reader: private tasks they may not
-    /// open are left out before anything is counted or cut.
+    /// open are left out before anything is counted or cut. What is filed in
+    /// channels only is there for whoever asks for one agent's tasks.
     pub async fn list_readable_issues(
         &self,
         company_id: Uuid,
@@ -5098,12 +5122,14 @@ impl Store {
             "SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE company_id = ? \
              AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) \
              AND (CAST(? AS TEXT) IS NULL OR assignee_agent_id = CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NOT NULL OR scope <> 'channel') \
              AND hidden_at IS NULL AND {} ORDER BY created_at, id LIMIT ?",
             condition.sql
         )))
         .bind(company_id.to_string())
         .bind(status.map(|s| s.as_str().to_owned()))
         .bind(status.map(|s| s.as_str().to_owned()))
+        .bind(assignee_agent_id.map(|u| u.to_string()))
         .bind(assignee_agent_id.map(|u| u.to_string()))
         .bind(assignee_agent_id.map(|u| u.to_string()));
         for value in condition.binds {
@@ -5421,13 +5447,21 @@ impl Store {
             (None, Some(_)) => "user",
             (None, None) => "system",
         };
+        if let Some(after) = new.program.and_then(|program| program.after) {
+            board_events::nothing_since_on(conn, new.issue, after).await?;
+        }
+        let labels = new.program.map_or_else(
+            || "{}".to_owned(),
+            |program| serde_json::json!(program.labels).to_string(),
+        );
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
              author_type, created_by_run_id, client_request_id, body, source_trust, \
-             on_behalf_of_user_id, conversation_session_generation, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+             on_behalf_of_user_id, conversation_session_generation, created_at, updated_at, \
+             kv_labels, actor_profile, no_sync) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(new.company.to_string())
@@ -5442,6 +5476,9 @@ impl Store {
         .bind(new.on_behalf_of)
         .bind(&stamp)
         .bind(&stamp)
+        .bind(labels)
+        .bind(new.program.and_then(|program| program.actor.profile.clone()))
+        .bind(i64::from(new.program.is_some_and(|program| program.is_internal)))
         .execute(&mut *conn)
         .await
         .map_err(|e| match e {
@@ -5458,6 +5495,8 @@ impl Store {
         };
         let place = (new.company, new.issue, id);
         attachments::give_to_comment_on(conn, place, new.files, &by).await?;
+        let by = new.program.map(|program| &program.actor);
+        board_events::tell_comment_on(conn, place, by).await?;
         Ok(id)
     }
 
@@ -5532,6 +5571,7 @@ impl Store {
             source_trust,
             on_behalf_of: on_behalf_of_user_id,
             files: &[],
+            program: None,
         })
         .await
     }
@@ -17287,6 +17327,7 @@ impl Store {
         let (comment, when) = (id.to_string(), fmt_time(now()));
         decision_training::forget_comment_on(&mut tx, &company, &comment, &when).await?;
         feedback_votes::forget_comment_on(&mut tx, &company, &comment).await?;
+        board_events::retell_comment_on(&mut tx, id, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -22204,7 +22245,7 @@ impl Store {
         token_hash: &str,
     ) -> StoreResult<Option<(Uuid, User, OffsetDateTime)>> {
         let row = sqlx::query(
-            "SELECT id, user_id, expires_at FROM sessions \
+            "SELECT id, user_id, expires_at, last_used_at FROM sessions \
              WHERE token_hash = ? AND expires_at > ?",
         )
         .bind(token_hash)
@@ -22215,11 +22256,15 @@ impl Store {
         let session_id = parse_uuid("id", &text(&row, "id")?)?;
         let user_id = parse_uuid("user_id", &text(&row, "user_id")?)?;
         let expires_at = parse_time("expires_at", &text(&row, "expires_at")?)?;
-        let _ = sqlx::query("UPDATE sessions SET last_used_at = ? WHERE id = ?")
-            .bind(fmt_time(now()))
-            .bind(session_id.to_string())
-            .execute(&self.pool)
-            .await;
+        // Not each time, as who follows something is asked for often.
+        let recently = fmt_time(now() - time::Duration::minutes(1));
+        if opt_text(&row, "last_used_at")?.is_none_or(|last| last < recently) {
+            let _ = sqlx::query("UPDATE sessions SET last_used_at = ? WHERE id = ?")
+                .bind(fmt_time(now()))
+                .bind(session_id.to_string())
+                .execute(&self.pool)
+                .await;
+        }
         let user = match self.get_user(user_id).await {
             Ok(user) => user,
             Err(StoreError::NotFound(_)) => return Ok(None),
@@ -49227,7 +49272,11 @@ impl Store {
         .execute(&mut *conn)
         .await;
         match inserted {
-            Ok(_) => Ok(id.to_string()),
+            Ok(_) => {
+                let place = (company_id, issue_id, id);
+                board_events::tell_comment_on(conn, place, None).await?;
+                Ok(id.to_string())
+            }
             Err(e) => {
                 let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
                 if !unique {

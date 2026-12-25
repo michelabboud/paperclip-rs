@@ -852,6 +852,7 @@ impl Store {
                 .bind(issue_id.to_string())
                 .execute(&mut *tx)
                 .await?;
+                super::board_events::retell_comment_on(&mut tx, comment_id, Some(&body)).await?;
                 sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ? AND company_id = ?")
                     .bind(&stamp)
                     .bind(issue_id.to_string())
@@ -1032,6 +1033,7 @@ impl Store {
                 let (company, comment) = (cid.to_string(), comment_id.to_string());
                 super::decision_training::forget_comment_on(&mut tx, &company, &comment, &stamp)
                     .await?;
+                super::board_events::retell_comment_on(&mut tx, comment_id, None).await?;
                 sqlx::query(
                     "DELETE FROM queued_comments \
                      WHERE company_id = ? AND queue_id = ? AND comment_id = ?",

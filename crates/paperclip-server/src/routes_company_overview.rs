@@ -19,6 +19,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use paperclip_db::task_giving::TASK_MADE;
 use paperclip_db::{TimelineActivityRow, TimelineIssueRow, TimelineRunRow};
 use paperclip_domain::appearance::Appearance;
 use serde_json::{Value, json};
@@ -304,6 +305,7 @@ fn receipt_facts(
     let creation_agent = string_value(details.get("assigneeAgentId"));
     let creation_user = string_value(details.get("assigneeUserId"));
     let action_cond = row.action == "issue.created"
+        || row.action == "channel.post_created"
         || (row.action == "issue.child_created"
             && details.get("createdByRequest") == Some(&Value::Bool(true)));
     let type_ok = |value: Option<&Value>| -> bool {
@@ -677,7 +679,7 @@ async fn get_company_timeline(
     // recorded assignment changes as assigned/unassigned.
     let mut creation_first: HashMap<Uuid, Uuid> = HashMap::new();
     for row in &details.activities {
-        if row.action == "issue.created" || row.action == "issue.child_created" {
+        if TASK_MADE.contains(&row.action.as_str()) {
             creation_first.entry(row.issue_id).or_insert(row.id);
         }
     }
@@ -690,7 +692,7 @@ async fn get_company_timeline(
         };
         let from_actor = format!("{log_actor_type}:{}", row.actor_id);
         let facts = receipt_facts(row, &agent_ids, &user_ids);
-        if row.action == "issue.created" || row.action == "issue.child_created" {
+        if TASK_MADE.contains(&row.action.as_str()) {
             let Some(issue) = issue_by_id.get(&row.issue_id) else {
                 continue;
             };

@@ -7,6 +7,19 @@ use uuid::Uuid;
 
 use super::{Store, StoreResult, fmt_time, identity_stampable, opt_text};
 
+/// What the feed calls it when a task was made: alone, below another, or as a
+/// post. All of them count where it matters how many an agent makes.
+pub const TASK_MADE: [&str; 3] = [
+    "issue.created",
+    "issue.child_created",
+    "channel.post_created",
+];
+
+/// The same as a list in SQL.
+pub fn task_made_sql() -> String {
+    format!("('{}')", TASK_MADE.join("', '"))
+}
+
 /// Who a task belongs to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskPeople {
@@ -119,9 +132,10 @@ impl Store {
         const OTHERS: &str = "SELECT COUNT(*) FROM activity_log a \
              LEFT JOIN issues i ON i.id = a.entity_id \
              WHERE a.company_id = ? AND a.entity_type = 'issue' \
-             AND a.action IN ('issue.updated', 'issue.comment_added', 'issue.blockers_updated')";
+             AND a.action IN ('issue.updated', 'issue.comment_added', 'issue.blockers_updated', \
+               'issue.kv_labels_updated')";
         const MADE: &str = "SELECT COUNT(*) FROM activity_log a WHERE a.company_id = ? \
-             AND a.entity_type = 'issue' AND a.action IN ('issue.created', 'issue.child_created')";
+             AND a.entity_type = 'issue' AND a.action IN";
         let (whose, not_own) = match run {
             Some(_) => (
                 "a.run_id = ?",
@@ -140,7 +154,7 @@ impl Store {
         let mut counts = [0i64; 2];
         let sqls = [
             format!("{OTHERS} AND {whose} AND {not_own}"),
-            format!("{MADE} AND {whose}"),
+            format!("{MADE} {} AND {whose}", task_made_sql()),
         ];
         for (count, sql) in counts.iter_mut().zip(sqls) {
             let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -198,19 +212,20 @@ impl Store {
     /// Counts no further than `most`.
     pub async fn handed_on(&self, company: Uuid, run: Uuid, most: i64) -> StoreResult<i64> {
         let mut run = run.to_string();
+        let made = task_made_sql();
         for count in 0..most {
             // The entry of the server is the first one there is about a task.
-            let above: Option<Option<String>> = sqlx::query_scalar(
+            let above: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT a.run_id FROM heartbeat_runs r JOIN activity_log a \
                    ON a.company_id = r.company_id AND a.entity_type = 'issue' \
                    AND a.entity_id = r.issue_id \
                  WHERE r.id = ? AND r.company_id = ? \
-                   AND a.action IN ('issue.created', 'issue.child_created') \
+                   AND a.action IN {made} \
                    AND NOT EXISTS (SELECT 1 FROM activity_log p \
                      WHERE p.company_id = a.company_id AND p.entity_type = 'issue' \
                        AND p.entity_id = a.entity_id AND p.actor_type = 'user') \
-                 ORDER BY a.created_at, a.id LIMIT 1",
-            )
+                 ORDER BY a.created_at, a.id LIMIT 1"
+            )))
             .bind(&run)
             .bind(company.to_string())
             .fetch_optional(self.pool())

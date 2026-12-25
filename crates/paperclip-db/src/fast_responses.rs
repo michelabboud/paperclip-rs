@@ -418,6 +418,8 @@ impl Store {
         .bind(fmt_time(at))
         .execute(&mut *tx)
         .await?;
+        let place = (request.company, issue, comment);
+        super::board_events::tell_comment_on(&mut tx, place, None).await?;
         let details = json!({ "commentId": comment, "origin": "fast_response" });
         self.log_activity_on(
             &mut tx,

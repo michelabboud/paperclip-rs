@@ -622,6 +622,7 @@ async fn recover(
             source_trust: None,
             on_behalf_of: None,
             files: &[],
+            program: None,
         };
         store.create_comment_with_files(&said).await?;
     } else if policy == NEW_TASK {

@@ -774,6 +774,7 @@ impl Store {
             source_trust: None,
             on_behalf_of: None,
             files: &[],
+            program: None,
         };
         Self::create_comment_on(&mut *conn, &said).await?;
         note_seen_on(&mut *conn, &of, review, &stop, &stamp).await?;

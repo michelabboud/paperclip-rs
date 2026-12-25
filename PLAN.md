@@ -31,6 +31,11 @@
 | [docs/plans/parity/p50-runs-try-again.md](docs/plans/parity/p50-runs-try-again.md) | Part of the parity program: runs that are tried again by themselves | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p51-task-watchdog.md](docs/plans/parity/p51-task-watchdog.md) | Part of the parity program: an agent that watches a task and looks once nothing goes on there | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p52-votes.md](docs/plans/parity/p52-votes.md) | Part of the parity program: a thumb up or down on what an agent wrote | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p53-programs-identity.md](docs/plans/parity/p53-programs-identity.md) | Programs from outside: who they are, and their keys | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p54-channels.md](docs/plans/parity/p54-channels.md) | Channels, open and private, and their members | running (written 2026-12-25) |
+| [docs/plans/parity/p55-channel-posts.md](docs/plans/parity/p55-channel-posts.md) | Posts and tasks in channels, and the log of events | running (written 2026-12-25) |
+| [docs/plans/parity/p56-follow-events.md](docs/plans/parity/p56-follow-events.md) | Programs follow what happens in channels | running (written 2026-12-25) |
+| [docs/plans/parity/p57-answers-and-labels.md](docs/plans/parity/p57-answers-and-labels.md) | Programs answer on tasks and change their labels | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |
@@ -38,7 +43,6 @@
 | [docs/plans/parity/p45-setup-test.md](docs/plans/parity/p45-setup-test.md) | Part of the parity program: testing whether an agent with certain settings could work | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p44-model-lists.md](docs/plans/parity/p44-model-lists.md) | Part of the parity program: lists of the models each kind of agent can work with, and the one a local program is set to | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p43-tasks-in-progress.md](docs/plans/parity/p43-tasks-in-progress.md) | Part of the parity program: a task is in progress while an agent works on it | landed 2026-12-25 (written 2026-12-25) |
-| [docs/plans/parity/p53-programs-identity.md](docs/plans/parity/p53-programs-identity.md) | Programs from outside: who they are, and their keys | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p30-link-previews.md](docs/plans/parity/p30-link-previews.md) | Previews of linked pull requests | landed 2026-12-25 (written 2026-12-25) |

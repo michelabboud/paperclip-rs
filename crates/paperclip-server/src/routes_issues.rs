@@ -4,7 +4,7 @@
 //! paths fetch first, then answer 404 to a cross-company agent (never a
 //! 403 existence oracle).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 
 use axum::Json;
@@ -13,6 +13,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
+use paperclip_db::channel_posts::{NewPost, Posted};
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_blockers::TaskStop;
 use paperclip_db::task_workspace::TaskWorkspaceChange;
@@ -31,12 +32,15 @@ use crate::error::ApiError;
 use crate::routes_attachments::{files_in, forget_files};
 use crate::routes_inbox_agent_policy::inbox_target;
 use crate::routes_privacy::note_change;
+use crate::routes_program_posts::{answer_view, event_actor};
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{
     blank_hidden_references, blank_hidden_runs, issue_readable, read_scope,
     redact_issue_references, require_read_scope, require_readable_issue, require_readable_run,
     retain_readable_issues,
 };
+use crate::services::program_labels;
+use crate::services::programs::{Caller, Program, scope_denied};
 use crate::services::task_blockers::{self, Blockers};
 use crate::services::task_giving::Given;
 use crate::services::task_watchdogs::WatchdogBody;
@@ -45,6 +49,7 @@ use crate::services::trust_preset::{
 };
 use crate::services::workspace_policy::{self, SentWorkspace, task_workspace_change};
 use crate::services::{heartbeat, task_giving, task_monitors, task_wakes, task_watchdogs};
+use paperclip_db::board_events::{ANSWERED_SINCE, ProgramComment};
 
 type HandlerResult = Result<Response, ApiError>;
 
@@ -490,6 +495,44 @@ pub(crate) struct CommentBody {
     /// Stop what its agent does now, so that it hears this at once.
     #[serde(default)]
     interrupt: bool,
+    #[serde(flatten)]
+    more: ProgramWords,
+    /// Of `more`, once it is known who says it.
+    #[serde(skip)]
+    program: Option<ProgramComment>,
+    /// Whoever says it may do nothing else, so the task stays as it is.
+    #[serde(skip)]
+    only_says: bool,
+}
+
+/// What programs can say with a comment (P57).
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgramWords {
+    text: Option<String>,
+    labels: Option<BTreeMap<String, String>>,
+    kv_labels: Option<BTreeMap<String, String>>,
+    /// The last comment they have seen, or `none`.
+    after: Option<String>,
+    after_comment_id: Option<String>,
+    idempotency_key: Option<String>,
+    internal: Option<bool>,
+    blocks: Option<Vec<Value>>,
+    schema: Option<Value>,
+}
+
+impl ProgramWords {
+    fn is_there(&self) -> bool {
+        self.text.is_some()
+            || self.labels.is_some()
+            || self.kv_labels.is_some()
+            || self.after.is_some()
+            || self.after_comment_id.is_some()
+            || self.idempotency_key.is_some()
+            || self.internal.is_some()
+            || self.blocks.is_some()
+            || self.schema.is_some()
+    }
 }
 
 impl CommentBody {
@@ -530,6 +573,7 @@ impl PatchIssueBody {
             reopen: self.reopen,
             resume: self.resume,
             interrupt: self.interrupt,
+            ..CommentBody::default()
         }))
     }
 
@@ -790,6 +834,12 @@ impl ReadyIssue {
         self.creator.part_of = Some(part);
         self
     }
+
+    /// The same, filed in a channel.
+    pub(crate) fn posted(mut self, post: NewPost) -> Self {
+        self.creator.post = Some(post);
+        self
+    }
 }
 
 /// Whether this task may be made. With `parent_override` it is one below that,
@@ -978,6 +1028,31 @@ pub(crate) async fn save_issue(
     actor: &Actor,
     ready: ReadyIssue,
 ) -> Result<Issue, ApiError> {
+    save_new_issue(state, actor, ready)
+        .await
+        .map(|(issue, _)| issue)
+}
+
+/// What was filed in a channel, and whether that is new.
+pub(crate) fn posted(posted: Posted) -> Result<(Issue, bool), ApiError> {
+    match posted {
+        Posted::New(issue) => Ok((issue, true)),
+        Posted::Before(issue) => Ok((issue, false)),
+        Posted::KeyIsUsed => Err(ApiError::detailed(
+            StatusCode::CONFLICT,
+            "Idempotency key has already been used for something else",
+            "idempotency_conflict",
+            json!({}),
+        )),
+    }
+}
+
+/// The same, and whether it is new: a post can be there from before.
+pub(crate) async fn save_new_issue(
+    state: &AppState,
+    actor: &Actor,
+    ready: ReadyIssue,
+) -> Result<(Issue, bool), ApiError> {
     let ReadyIssue {
         id,
         company: company_id,
@@ -987,15 +1062,30 @@ pub(crate) async fn save_issue(
         is_child,
     } = ready;
     let trust = creator.trust.as_ref();
-    let saved = state
-        .store
-        .create_issue_stamped(company_id, id, trust, &new, &creator);
-    let issue = saved.await?;
+    let store = &state.store;
+    let issue = match &creator.post {
+        None => {
+            let saved = store.create_issue_stamped(company_id, id, trust, &new, &creator);
+            saved.await?
+        }
+        Some(_) => {
+            let saved = store.create_post(company_id, id, &new, &creator);
+            match posted(saved.await?)? {
+                (issue, true) => {
+                    state.log_bell.ring(company_id);
+                    issue
+                }
+                before => return Ok(before),
+            }
+        }
+    };
+    let is_mere_post = creator.post.is_some() && issue.status == IssueStatus::Backlog;
     let action = match is_child {
         true => "issue.child_created",
+        false if is_mere_post => "channel.post_created",
         false => "issue.created",
     };
-    let details = json!({
+    let mut details = json!({
         "identifier": issue.identifier,
         "status": issue.status,
         "projectId": issue.project_id,
@@ -1004,6 +1094,9 @@ pub(crate) async fn save_issue(
         "assigneeUserId": issue.assignee_user_id,
         "createdByRequest": true,
     });
+    if let Some(post) = &creator.post {
+        details["channel"] = json!(post.channel);
+    }
     let entity = ("issue", issue.id);
     note_change(state, actor, company_id, action, entity, &details).await;
     if !blockers.named.is_empty() {
@@ -1019,7 +1112,7 @@ pub(crate) async fn save_issue(
         task_watchdogs::note_new(state, actor, &issue).await;
     }
     synced?;
-    Ok(issue)
+    Ok((issue, true))
 }
 
 /// What of a task is different, for the feed: from what to what, and only
@@ -1849,6 +1942,20 @@ async fn comment_exposure(
         .map_err(|deny| ApiError::forbidden(deny.detail))
 }
 
+/// Whether what an agent without trust said on a task is shown to somebody as
+/// it is. If that is not known it is not.
+pub(crate) async fn shows_quarantined(state: &AppState, actor: &Actor, task: Uuid) -> bool {
+    use crate::services::trust_preset::Exposure;
+    if matches!(actor, Actor::Board { .. }) {
+        return true;
+    }
+    let Ok(issue) = state.store.get_issue(task).await else {
+        return false;
+    };
+    let exposure = comment_exposure(state, actor, &issue).await;
+    exposure.is_ok_and(|exposure| exposure == Exposure::Raw)
+}
+
 fn redact_comment_values(
     comments: Vec<Value>,
     exposure: crate::services::trust_preset::Exposure,
@@ -2135,18 +2242,109 @@ async fn take_up_again(state: &AppState, actor: &Actor, issue: &Issue) -> Option
 
 async fn create_comment(
     State(state): State<AppState>,
-    actor: Actor,
+    caller: Caller,
     Path(id): Path<String>,
     Json(body): Json<CommentBody>,
 ) -> HandlerResult {
-    to_the_end(say(state, actor, id, body)).await
+    to_the_end(say(state, caller, id, body)).await
 }
 
-async fn say(state: AppState, actor: Actor, id: String, body: CommentBody) -> HandlerResult {
+async fn say(state: AppState, caller: Caller, id: String, body: CommentBody) -> HandlerResult {
+    if body.more.is_there() || caller.is_program() {
+        return answer(state, caller, id, body).await;
+    }
+    let actor = caller.actor;
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
     let said = speak(&state, &actor, &issue, body).await?;
     Ok(json_response(StatusCode::CREATED, said))
+}
+
+/// A program answers on a task, and is told so in its own way.
+async fn answer(
+    state: AppState,
+    caller: Caller,
+    id: String,
+    mut body: CommentBody,
+) -> HandlerResult {
+    let actor = &caller.actor;
+    let (issue, program) = program_task(&state, &caller, &id, "post").await?;
+    let changes = body.reopen || body.resume || body.interrupt || body.attachment_ids.is_some();
+    if changes && !program.may("write") {
+        return Err(scope_denied("Scoped credentials can only say something"));
+    }
+    let more = std::mem::take(&mut body.more);
+    if more.schema.is_some() || more.blocks.is_some_and(|blocks| !blocks.is_empty()) {
+        return Err(validation("This server has no schemas for posts yet"));
+    }
+    let mut labels = more.labels.unwrap_or_default();
+    labels.extend(more.kv_labels.unwrap_or_default());
+    program_labels::checked(&labels)?;
+    let after = more.after_comment_id.or(more.after);
+    let after = match after.as_deref().map(str::trim) {
+        None => None,
+        Some("none") => Some(None),
+        Some(id) => Some(Some(Uuid::parse_str(id).map_err(|_| {
+            ApiError::bad_request("after must be the id of a comment, or none")
+        })?)),
+    };
+    let filled = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+    body.body = filled(body.body).or(filled(more.text));
+    let key = filled(more.idempotency_key).or(filled(body.client_request_id));
+    let user = matches!(actor, Actor::Board { .. }).then(|| board_user_id(actor));
+    let who = (program.agent.as_ref().map(|agent| agent.0), user.as_deref());
+    let before = async || match &key {
+        Some(key) => state.store.said_before(issue.id, who, key).await,
+        None => Ok(None),
+    };
+    if let Some(before) = before().await? {
+        let said = answer_view(&state, actor, &issue, before).await?;
+        return Ok(json_response(StatusCode::OK, said));
+    }
+    body.client_request_id = key.clone();
+    body.only_says = !program.may("write");
+    body.program = Some(ProgramComment {
+        actor: event_actor(&caller, &program),
+        labels,
+        is_internal: more.internal.unwrap_or_default(),
+        after,
+    });
+    let (status, said) = match speak(&state, actor, &issue, body).await {
+        Ok(said) => {
+            let said = path_uuid(said["id"].as_str().unwrap_or_default())?;
+            (StatusCode::CREATED, said)
+        }
+        // The same can have been under way, and be what came since.
+        Err(err) if err.status() == StatusCode::CONFLICT => {
+            (StatusCode::OK, before().await?.ok_or(err)?)
+        }
+        Err(err) => return Err(err),
+    };
+    let said = answer_view(&state, actor, &issue, said).await?;
+    Ok(json_response(status, said))
+}
+
+/// A task by its id or its name that a program may read and do this to.
+pub(crate) async fn program_task(
+    state: &AppState,
+    caller: &Caller,
+    named: &str,
+    action: &str,
+) -> Result<(Issue, Program), ApiError> {
+    let issue = load_issue_by_ref(state, &caller.actor, named.trim()).await?;
+    let company = issue.company_id;
+    let program = caller.known(state, company, Some(action)).await?;
+    let task = state.store.program_task(company, issue.id).await?;
+    match &task.channel {
+        Some((_, channel)) => program.require_channel(channel)?,
+        None if !program.is_everywhere() => {
+            return Err(scope_denied(
+                "Caller scopes do not allow tasks that are in no channel",
+            ));
+        }
+        None => {}
+    }
+    Ok((issue, program))
 }
 
 /// Say something on a task and change nothing else.
@@ -2156,10 +2354,11 @@ async fn speak(
     issue: &Issue,
     body: CommentBody,
 ) -> Result<Value, ApiError> {
+    let only_says = body.only_says;
     let ready = ready_comment(state, actor, issue, body).await?;
     let store = &state.store;
     let is_waiting = store.waits_for_tasks(issue.company_id, issue.id).await?;
-    let takes_up = ready.takes_up(state, actor, issue, is_waiting).await?;
+    let takes_up = !only_says && ready.takes_up(state, actor, issue, is_waiting).await?;
     if takes_up {
         task_watchdogs::may_change(state, actor, issue).await?;
     }
@@ -2175,6 +2374,15 @@ async fn speak(
 pub(crate) fn comment_refused(err: StoreError) -> ApiError {
     match err {
         StoreError::InvalidData(field, why) if field == "attachment" => validation(why),
+        StoreError::InvalidData(field, last) if field == ANSWERED_SINCE => {
+            let last = Some(last).filter(|last| !last.is_empty());
+            ApiError::detailed(
+                StatusCode::CONFLICT,
+                "Something was said since. Read the task before you answer.",
+                "stale_reply_cursor",
+                json!({ "latestCommentId": last }),
+            )
+        }
         err => err.into(),
     }
 }
@@ -2192,6 +2400,7 @@ pub(crate) struct ReadyComment {
     reopen: bool,
     resume: bool,
     interrupt: bool,
+    program: Option<ProgramComment>,
 }
 
 impl ReadyComment {
@@ -2229,6 +2438,7 @@ impl ReadyComment {
             source_trust: self.trust.source_trust.as_ref(),
             on_behalf_of: self.on_behalf_of.as_deref(),
             files: &self.files,
+            program: self.program.as_ref(),
         }
     }
 }
@@ -2376,6 +2586,7 @@ pub(crate) async fn ready_comment(
         reopen: body.reopen,
         resume: body.resume,
         interrupt: body.interrupt,
+        program: body.program,
     })
 }
 
@@ -2404,7 +2615,12 @@ pub(crate) async fn tell_of_comment(
     (comment_id, ready): (Uuid, ReadyComment),
     takes_up: bool,
 ) -> Result<Value, ApiError> {
-    let details = json!({ "commentId": comment_id, "identifier": issue.identifier });
+    state.log_bell.ring(issue.company_id);
+    let mut details = json!({ "commentId": comment_id, "identifier": issue.identifier });
+    if let Some(program) = &ready.program {
+        details["actorProfile"] = json!(program.actor.profile);
+        details["internal"] = json!(program.is_internal);
+    }
     let entity = ("issue", issue.id);
     let (company_id, action) = (issue.company_id, "issue.comment_added");
     note_change(state, actor, company_id, action, entity, &details).await;
@@ -5706,6 +5922,7 @@ mod issue_visibility_tests {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::routes_program_identity::tests::plain;
     use crate::routes_summary_slots::tests::{World, status_of};
 
     impl World {
@@ -5758,7 +5975,7 @@ pub(crate) mod tests {
                 Path(task.to_string()),
                 serde_json::from_value(body).unwrap(),
             );
-            create_comment(State(self.state.clone()), by.clone(), task, Json(body)).await
+            create_comment(State(self.state.clone()), plain(by), task, Json(body)).await
         }
 
         /// Why the runs that wait were asked for, for each task.
@@ -6274,6 +6491,13 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(store.handed_on(w.company, run, 10).await.unwrap(), 10);
+        // A post for somebody can become a task later, so it counts as one.
+        let sql = "UPDATE activity_log SET action = 'channel.post_created' \
+                   WHERE entity_id = ? AND action = 'issue.created'";
+        w.run(sql, &[&next.to_string()]).await;
+        assert_eq!(store.handed_on(w.company, run, 10).await.unwrap(), 10);
+        let made = store.reach_of(w.company, w.writer, Some(run)).await;
+        assert_eq!(made.unwrap().created, 1);
         let new = || serde_json::from_value(new.clone()).unwrap();
         let more = create_issue_inner(&w.state, &agent, w.company, None, new()).await;
         assert_eq!(status_of(more), 429);
