@@ -57,6 +57,8 @@ type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
 /// How long a name may be that a slug is made of.
 const LONGEST_NAME: usize = 1000;
+/// How much new agents of one import begin with, all together.
+const MOST_FIRST_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -1231,11 +1233,11 @@ fn is_valid_rfc3339(text: &str) -> bool {
 fn require_names(manifest: &Value) -> Result<(), ApiError> {
     for kind in ["agents", "projects", "goals", "issues"] {
         for one in manifest[kind].as_array().into_iter().flatten() {
-            let all = [&one["slug"], &one["title"], &one["name"]];
-            let slug = all.into_iter().find_map(Value::as_str);
-            if one["slug"].is_string() {
-                company_package::require_slug(slug.unwrap_or_default(), kind)?;
-            } else if slug.is_some_and(|name| name.len() > LONGEST_NAME) {
+            let slug = one["slug"].as_str().unwrap_or_default();
+            company_package::require_slug(slug, kind)?;
+            let names = [&one["title"], &one["name"]].map(|name| name.as_str());
+            let is_long = |name: &Option<&str>| name.is_some_and(|name| name.len() > LONGEST_NAME);
+            if slug.trim().is_empty() && names.iter().any(is_long) {
                 return Err(ApiError::validation(format!(
                     "One of the {kind} has a name of more than {LONGEST_NAME} bytes and no slug"
                 )));
@@ -1709,6 +1711,7 @@ async fn validate_import(
         })
         .unwrap_or_default();
     let mut agent_plans: Vec<Value> = Vec::new();
+    let mut first_bytes = 0;
     let mut selected_slugs: Vec<String> = Vec::new();
     for agent in &manifest_agents {
         let slug = agent
@@ -1748,12 +1751,18 @@ async fn validate_import(
             ),
             None => ("create", Value::Null, Value::Null),
         };
-        if action == "create"
-            && let Err(err) = first_files_of(agent, (&files, &texts))
-        {
-            errors.push(format!(
-                "Agent \"{slug}\" cannot begin with its files: {err}"
-            ));
+        if action == "create" {
+            match first_files_of(agent, (&files, &texts)) {
+                Ok(first) => first_bytes += first.map_or(0, |first| first.size()),
+                Err(err) => errors.push(format!(
+                    "Agent \"{slug}\" cannot begin with its files: {err}"
+                )),
+            }
+            if first_bytes > MOST_FIRST_BYTES {
+                return Err(ApiError::validation(format!(
+                    "The files that agents begin with have more than {MOST_FIRST_BYTES} bytes"
+                )));
+            }
         }
         agent_plans.push(json!({
             "slug": slug,
@@ -4406,6 +4415,17 @@ mod tests {
         two["acme/agents/bob/AGENTS.md"] = json!("---\nslug: ada\n---\n");
         let (status, _) = sends("preview", &two).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // In a manifest that is sent as such, a name takes the place of a slug.
+        let long = "x".repeat(LONGEST_NAME + 1);
+        for (names, is_fine) in [
+            (json!([{ "slug": "a" }, { "slug": "a" }]), false),
+            (json!([{ "slug": " ", "title": long }]), false),
+            (json!([{ "slug": "a", "title": long }]), true),
+            (json!([{ "slug": "a/b" }]), false),
+        ] {
+            let named = require_names(&json!({ "agents": names }));
+            assert_eq!(named.is_ok(), is_fine, "{names:.60}");
+        }
         // Nothing is left of an import that does not work.
         let mut bad = files.clone();
         bad["acme/agents/bob/x.md"] = json!("x".repeat(1024 * 1024 + 1));

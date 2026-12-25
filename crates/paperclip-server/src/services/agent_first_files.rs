@@ -129,6 +129,11 @@ impl FirstFiles {
         ))
     }
 
+    /// How many bytes they have.
+    pub(crate) fn size(&self) -> usize {
+        self.files.values().map(String::len).sum()
+    }
+
     /// Only which files they are, for taking them back.
     pub(crate) fn names(&self) -> Self {
         let names = self.files.keys().map(|name| (name.clone(), String::new()));

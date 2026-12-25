@@ -35,6 +35,8 @@ pub(crate) const MOST_AGENTS: usize = 1000;
 const MOST_INPUTS: usize = 10_000;
 /// All files of all skills. One is of each skill that it is below.
 const MOST_SKILL_FILES: usize = 100_000;
+/// How many files the company may name. Each is looked for.
+const MOST_INCLUDES: usize = 10_000;
 const MOST_WARNINGS: usize = 500;
 /// Up to here a number of JavaScript is exact.
 const LARGEST_WHOLE: f64 = 9_007_199_254_740_992.0;
@@ -97,21 +99,31 @@ pub(crate) fn require_slug(slug: &str, of: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// See that these are known by names of their own. Without that nobody could
-/// say which one is meant.
-fn require_own_slugs(kind: &str, all: &[Value]) -> Result<(), ApiError> {
-    let mut seen = BTreeMap::new();
-    for one in all {
-        let slug = one["slug"].as_str().unwrap_or_default();
-        let path = one["path"].as_str().unwrap_or_default();
+/// Which slugs of one kind there are, and of which files.
+struct Slugs {
+    kind: &'static str,
+    seen: BTreeMap<String, String>,
+}
+
+impl Slugs {
+    fn of(kind: &'static str) -> Self {
+        let seen = BTreeMap::new();
+        Self { kind, seen }
+    }
+
+    /// See that this one is new, as nobody could say otherwise which is meant.
+    /// It comes before the settings of a slug are read: those may be large, and
+    /// would be read for each file that has it.
+    fn take(&mut self, slug: &str, path: &str) -> Result<(), ApiError> {
         require_slug(slug, path)?;
-        if let Some(other) = seen.insert(slug, path) {
-            return Err(invalid(format!(
-                "{other} and {path} are both the {kind} \"{slug}\". Give one of them another slug."
-            )));
+        match self.seen.insert(slug.to_owned(), path.to_owned()) {
+            None => Ok(()),
+            Some(other) => Err(invalid(format!(
+                "{other} and {path} are both the {} \"{slug}\". Give one of them another slug.",
+                self.kind
+            ))),
         }
     }
-    Ok(())
 }
 
 /// A path inside of the package. It never leads out of it.
@@ -487,11 +499,12 @@ fn once_each(inputs: Vec<Value>) -> Vec<Value> {
 fn agent(
     (path, head): (&str, &Value),
     all: &Value,
+    slugs: &mut Slugs,
     warnings: &mut Warnings,
 ) -> Result<(Value, Vec<Value>), ApiError> {
     let usual = key_or(None, name_of(folder_of(path)), "agent");
     let slug = text(&head["slug"]).unwrap_or(usual);
-    require_slug(&slug, path)?;
+    slugs.take(&slug, path)?;
     let more = &all[&slug];
     let adapter = &more["adapter"];
     let runner = &adapter["runner"];
@@ -785,14 +798,18 @@ fn project_env(value: &Value) -> Value {
     }
 }
 
-fn project((path, head): (&str, &Value), all: &Value) -> Result<(Value, Vec<Value>), ApiError> {
+fn project(
+    (path, head): (&str, &Value),
+    all: &Value,
+    slugs: &mut Slugs,
+) -> Result<(Value, Vec<Value>), ApiError> {
     let name = text(&head["name"]);
     let usual = || {
         let name = name.as_deref().unwrap_or_else(|| name_of(folder_of(path)));
         key_or(Some(name), path, "project")
     };
     let slug = text(&head["slug"]).unwrap_or_else(usual);
-    require_slug(&slug, path)?;
+    slugs.take(&slug, path)?;
     let more = &all[&slug];
     let workspaces = entries(&more["workspaces"]).filter(|(_, one)| one.is_object());
     let workspaces = workspaces.filter_map(|(key, one)| {
@@ -1078,11 +1095,12 @@ fn monitor(value: &Value) -> Value {
 fn task(
     (path, head, body): (&str, &Value, String),
     (all, routines): (&Value, &Value),
+    slugs: &mut Slugs,
     warnings: &mut Warnings,
 ) -> Result<Value, ApiError> {
     let usual = || key_or(None, name_of(folder_of(path)), "task");
     let slug = text(&head["slug"]).unwrap_or_else(usual);
-    require_slug(&slug, path)?;
+    slugs.take(&slug, path)?;
     let of = format!("Task {slug}");
     let (more, repeated) = (&all[&slug], &routines[&slug]);
     let routine = routine(repeated);
@@ -1191,6 +1209,11 @@ pub(crate) fn read(
         )));
     }
 
+    if items(&head["includes"]).count() > MOST_INCLUDES {
+        return Err(invalid(format!(
+            "The company names more than {MOST_INCLUDES} files"
+        )));
+    }
     let named = items(&head["includes"]).filter_map(|one| {
         let path = one.as_str().map(str::to_owned);
         path.or_else(|| text(&one["path"]))
@@ -1246,9 +1269,10 @@ pub(crate) fn read(
         Ok(())
     };
     let mut agents = Vec::new();
+    let mut slugs = Slugs::of("agent");
     for path in agent_paths.iter().copied() {
         if let Some((head, _)) = open(path, "agent", &mut warnings)? {
-            let (made, more) = agent((path, &head), &more["agents"], &mut warnings)?;
+            let (made, more) = agent((path, &head), &more["agents"], &mut slugs, &mut warnings)?;
             agents.push(made);
             take_inputs(more)?;
             check_kind(&head, path, "agent", &mut warnings);
@@ -1269,25 +1293,24 @@ pub(crate) fn read(
         }
     }
     let mut projects = Vec::new();
+    let mut slugs = Slugs::of("project");
     for path in project_paths.iter().copied() {
         if let Some((head, _)) = open(path, "project", &mut warnings)? {
-            let (made, more) = project((path, &head), &more["projects"])?;
+            let (made, more) = project((path, &head), &more["projects"], &mut slugs)?;
             projects.push(made);
             take_inputs(more)?;
             check_kind(&head, path, "project", &mut warnings);
         }
     }
     let mut tasks = Vec::new();
+    let mut slugs = Slugs::of("task");
     for path in task_paths.iter().copied() {
         if let Some((head, body)) = open(path, "task", &mut warnings)? {
             let more = (&more["tasks"], &more["routines"]);
-            tasks.push(task((path, &head, body), more, &mut warnings)?);
+            tasks.push(task((path, &head, body), more, &mut slugs, &mut warnings)?);
             check_kind(&head, path, "task", &mut warnings);
         }
     }
-    require_own_slugs("agent", &agents)?;
-    require_own_slugs("project", &projects)?;
-    require_own_slugs("task", &tasks)?;
     if version < VERSION && !tasks.is_empty() {
         let lacks = if version < 6 {
             "label, blocker, document, work product, monitor, attachment, embedded image, \
@@ -1749,6 +1772,28 @@ routines:
             ("teams/sales/lead/AGENTS.md", "x"),
         ]);
         assert!(told.contains("teams/ops/lead/AGENTS.md and teams/sales/lead/AGENTS.md"));
+        // It is seen before what belongs to the slug is read once more.
+        let odd = |of: &str, more: &str| format!("schemaVersion: 7\n{of}:\n  a:\n{more}");
+        let odd_agent = odd("agents", "    adapter:\n      runner: mine\n");
+        for (name, of) in [(AGENT, "agent"), (PROJECT, "project"), (TASK, "task")] {
+            let (one, two) = (format!("one/a/{name}"), format!("two/a/{name}"));
+            let told = refused(&[company, (&one, "x"), (&two, "x")]);
+            assert!(told.contains(&format!("both the {of} \"a\"")), "{told}");
+        }
+        let mut slugs = Slugs::of("agent");
+        slugs.take("a", "one").unwrap();
+        let more = settings(&odd_agent).unwrap();
+        let (head, mut warnings) = (json!({}), Warnings::default());
+        let twice = agent(
+            ("a/AGENTS.md", &head),
+            &more["agents"],
+            &mut slugs,
+            &mut warnings,
+        );
+        assert!(twice.unwrap_err().to_string().contains("both the agent"));
+        let names = "  - x\n".repeat(MOST_INCLUDES + 1);
+        let names = format!("---\nincludes:\n{names}\n---\n");
+        refused(&[("COMPANY.md", &names)]);
         let long = format!("---\nslug: {}\n---\n", "a".repeat(LONGEST_SLUG + 1));
         for name in [AGENT, PROJECT, TASK] {
             let path = format!("all/a/{name}");
