@@ -577,13 +577,24 @@ pub(crate) mod tests {
 
     impl World {
         pub(crate) async fn new() -> Self {
+            Self::with(Store::connect_memory().await.unwrap()).await
+        }
+
+        /// One with a file, for what needs a real one.
+        pub(crate) async fn on_disk() -> Self {
+            let file = format!("paperclip-w428-{}.db", Uuid::new_v4());
+            let file = std::env::temp_dir().join(file);
+            let url = format!("sqlite://{}?mode=rwc", file.display());
+            Self::with(Store::connect(&url).await.unwrap()).await
+        }
+
+        async fn with(store: Store) -> Self {
             let home = std::env::temp_dir().join(format!("paperclip-w428-{}", Uuid::new_v4()));
             let config = crate::config::Config::from_getter(move |key| match key {
                 "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
                 "PAPERCLIP_SIGNING_SECRET" => Some(SECRET.to_owned()),
                 _ => None,
             });
-            let store = Store::connect_memory().await.unwrap();
             let on = json!({ "enableSummaries": true });
             store.set_instance_experimental(&on).await.unwrap();
             let company = store.create_company("Company", "SUM").await.unwrap().id;
