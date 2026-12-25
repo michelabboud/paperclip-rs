@@ -259,6 +259,7 @@ impl About {
         let reader = SourceReader {
             scope: viewer.scope.clone(),
             agent: None,
+            sees_joins: viewer.sees_joins,
         };
         if !store.source_readable(company, &source, &reader).await? {
             return Ok(None);

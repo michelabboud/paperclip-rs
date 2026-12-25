@@ -12,6 +12,7 @@ use serde_json::Value;
 use sqlx::AnyConnection;
 use uuid::Uuid;
 
+use super::decision_queues::{SourceReader, source_read_condition};
 use super::{NewIssue, Store, StoreResult, fmt_time, new_id, now, parse_uuid};
 
 /// SQLite's bind limit is far above this, with room for the rule's own.
@@ -523,6 +524,26 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
         ));
         binds.extend(condition.binds);
     }
+    // What waits for somebody is named by its kind and its id.
+    kinds.push("'attention_source'".to_owned());
+    let reader = SourceReader {
+        scope: scope.clone(),
+        agent: match scope {
+            ReadScope::Agent { agent_id, .. } => Some(*agent_id),
+            _ => None,
+        },
+        sees_joins: matches!(scope, ReadScope::Admin(_)),
+    };
+    let source = source_read_condition("named", &reader);
+    let colon = format!("INSTR({alias}.entity_id, ':')");
+    sql.push_str(&format!(
+        " OR ({alias}.entity_type = 'attention_source' AND EXISTS (SELECT 1 FROM (\
+           SELECT {alias}.company_id AS company_id, \
+             SUBSTR({alias}.entity_id, 1, {colon} - 1) AS source_kind, \
+             SUBSTR({alias}.entity_id, {colon} + 1) AS source_id) named WHERE {}))",
+        source.sql
+    ));
+    binds.extend(source.binds);
     ReadCondition {
         sql: format!("({alias}.entity_type NOT IN ({}){sql})", kinds.join(", ")),
         binds,

@@ -186,6 +186,7 @@ impl Card {
         let reader = SourceReader {
             scope: self.viewer.scope.clone(),
             agent: None,
+            sees_joins: self.viewer.sees_joins,
         };
         let text = |row: &Value, key: &str| row[key].as_str().map(str::to_owned);
         Ok(match self.kind {
