@@ -1297,9 +1297,7 @@ pub async fn assert_skill_import_authorized(
             agent_id.to_string(),
             // D1 filter aligned with `http_actor` (blank /
             // `local-board` / `unknown` = no person).
-            Some(responsible_user_id.trim())
-                .filter(|id| !id.is_empty() && *id != "local-board" && *id != "unknown")
-                .map(ToOwned::to_owned),
+            crate::routes_issues::d1_person(responsible_user_id),
         ),
         Actor::None => return Err(ApiError::unauthorized("Authentication required")),
     };

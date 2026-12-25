@@ -1618,7 +1618,7 @@ async fn create_comment(
         } => {
             let trimmed = responsible_user_id.trim();
             // Run-identity step 1 (D1): `"unknown"` is not a person.
-            if trimmed.is_empty() || trimmed == "unknown" {
+            if ["", "unknown", crate::auth::EVERYBODY].contains(&trimmed) {
                 None
             } else {
                 Some(trimmed)

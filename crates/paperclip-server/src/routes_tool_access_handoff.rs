@@ -943,7 +943,9 @@ async fn load_run_context(
             Actor::Agent {
                 responsible_user_id,
                 ..
-            } if responsible_user_id != "unknown" && !responsible_user_id.is_empty() => {
+            } if !["", "unknown", crate::auth::EVERYBODY]
+                .contains(&responsible_user_id.as_str()) =>
+            {
                 Some(responsible_user_id.clone())
             }
             _ => None,

@@ -39,3 +39,6 @@ CREATE TABLE document_revision_sources (
 -- A run on such a task reads only what is open to everybody, whatever its
 -- agent may read elsewhere.
 ALTER TABLE issues ADD COLUMN reads_open_only INTEGER NOT NULL DEFAULT 0;
+-- What a run on such a task leaves in the files of its agent is not saved, as
+-- the next one may write for others.
+ALTER TABLE issues ADD COLUMN keeps_agent_files INTEGER NOT NULL DEFAULT 1;

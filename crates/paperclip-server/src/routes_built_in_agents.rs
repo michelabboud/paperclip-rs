@@ -648,7 +648,7 @@ mod tests {
 
         let store = &w.state.store;
         let other = store.create_company("Other", "OTH").await.unwrap().id;
-        assert_eq!(status_of(w.list_as(&w.ann, other).await), 403);
+        assert_eq!(status_of(w.list_as(&w.ann, other).await), 404);
         let path = Path((w.company.to_string(), "nobody".to_owned()));
         let unknown = read_status(State(w.state.clone()), w.ann.clone(), path).await;
         assert_eq!(status_of(unknown), 404);

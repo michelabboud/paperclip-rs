@@ -129,6 +129,15 @@ pub struct Told {
     pub done: Vec<ToldTask>,
 }
 
+/// What the task of a run says about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunRules {
+    /// It reads only what is open to everybody.
+    pub reads_open_only: bool,
+    /// What it changes in the files of its agent is saved.
+    pub keeps_agent_files: bool,
+}
+
 /// A task for an agent that writes something for the pages. It is not in the
 /// lists of tasks.
 pub struct HiddenTask<'a> {
@@ -298,6 +307,26 @@ impl Told {
 }
 
 impl Store {
+    pub async fn rules_of_run(&self, run: Uuid) -> StoreResult<RunRules> {
+        let row = sqlx::query(
+            "SELECT i.reads_open_only, i.keeps_agent_files FROM heartbeat_runs r \
+             JOIN issues i ON i.id = r.issue_id WHERE r.id = ?",
+        )
+        .bind(run.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(match &row {
+            Some(row) => RunRules {
+                reads_open_only: int(row, "reads_open_only")? != 0,
+                keeps_agent_files: int(row, "keeps_agent_files")? != 0,
+            },
+            None => RunRules {
+                reads_open_only: false,
+                keeps_agent_files: true,
+            },
+        })
+    }
+
     pub async fn summary_slot(&self, place: &SummaryPlace) -> StoreResult<Option<SummarySlot>> {
         let mut conn = self.pool().acquire().await?;
         slot_on(&mut conn, place).await
@@ -581,7 +610,8 @@ impl Store {
         };
         Self::create_issue_in_tx(conn, company, new.id, &issue, &by, None).await?;
         sqlx::query(
-            "UPDATE issues SET status = 'todo', hidden_at = ?, reads_open_only = ? WHERE id = ?",
+            "UPDATE issues SET status = 'todo', hidden_at = ?, reads_open_only = ?, \
+             keeps_agent_files = 0 WHERE id = ?",
         )
         .bind(fmt_time(now()))
         .bind(i64::from(new.reads_open_only))
@@ -647,6 +677,19 @@ impl Store {
                 "Summary was updated by someone else".to_owned(),
             ));
         }
+        // It may repeat what the last one was told, as far as that was open.
+        let repeated: Vec<String> = sqlx::query_scalar(
+            "SELECT s.issue_id FROM document_revision_sources s \
+             JOIN documents d ON d.latest_revision_id = s.revision_id \
+             JOIN issues i ON i.id = s.issue_id WHERE d.id = ? AND s.was_private = 0",
+        )
+        .bind(slot.document.map(|id| id.to_string()))
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut told = slot.told.clone();
+        for id in &repeated {
+            told.insert(parse_uuid("issue_id", id)?);
+        }
         let text = NewText {
             writer: new.writer,
             run: new.run,
@@ -656,12 +699,12 @@ impl Store {
         };
         let (document, revision) = save_text_on(&mut tx, company, slot.document, &text).await?;
 
-        let mut sources: BTreeSet<Uuid> = known.union(&slot.told).copied().collect();
+        let mut sources: BTreeSet<Uuid> = known.union(&told).copied().collect();
         // Its own task holds no more than what it was told.
         sources.remove(&new.task);
         let everybody = ReadScope::User(String::new());
         let open = readable_issue_ids_on(&mut tx, company, &everybody, &sources).await?;
-        sources.retain(|id| !open.contains(id) || slot.told.contains(id));
+        sources.retain(|id| !open.contains(id) || told.contains(id));
         note_sources_on(&mut tx, revision, &sources, &open).await?;
 
         let stamp = fmt_time(now());
