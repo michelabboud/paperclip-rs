@@ -2,14 +2,14 @@
 //! `materializeDefaultInstructionsBundleForNewAgent` in `routes/agents.ts`,
 //! `default-agent-instructions.ts` and `onboarding-first-task-assets.ts`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use paperclip_domain::AgentRole;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::agent_file_edits::{Before, own_path, put, require_text};
-use super::agent_files::FileError;
+use super::agent_file_edits::{own_path, require_text};
+use super::agent_files::{FileError, MAX_DEPTH};
 use super::agent_instructions::{DEFAULT_ENTRY, Mode, Owner, placed, without_prompt};
 use crate::error::ApiError;
 
@@ -20,12 +20,24 @@ const CHIEF_OF_STAFF: &str = include_str!("../../assets/agent-files/chief-of-sta
 /// An agent may have more once it is there. Each one takes a moment here.
 const MOST_FILES: usize = 500;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// Of one that comes with a package. It may have worked for years.
+const MOST_BROUGHT: usize = 5000;
+/// How many files that stay behind are named.
+const MOST_NAMED: usize = 5;
+
+/// What somebody says of them.
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct FirstFiles {
+struct Said {
     #[serde(default = "default_entry")]
     entry_file: String,
     files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FirstFiles {
+    entry_file: String,
+    files: BTreeMap<String, Vec<u8>>,
 }
 
 fn default_entry() -> String {
@@ -36,7 +48,7 @@ impl FirstFiles {
     fn of(entry: String) -> Self {
         Self {
             entry_file: default_entry(),
-            files: BTreeMap::from([(default_entry(), entry)]),
+            files: BTreeMap::from([(default_entry(), entry.into_bytes())]),
         }
     }
 
@@ -77,7 +89,7 @@ impl FirstFiles {
         if said.is_null() {
             return Ok(None);
         }
-        let mut first: Self = serde_json::from_value(said.clone())
+        let mut first: Said = serde_json::from_value(said.clone())
             .map_err(|err| ApiError::validation(format!("field instructionsBundle: {err}")))?;
         if first.files.is_empty() {
             return Err(ApiError::validation(
@@ -103,7 +115,66 @@ impl FirstFiles {
         }
         // An entry file is always there, if only to be written.
         first.files.entry(first.entry_file.clone()).or_default();
-        Ok(Some(first))
+        let files = first.files.into_iter();
+        Ok(Some(Self {
+            entry_file: first.entry_file,
+            files: files
+                .map(|(path, text)| (path, text.into_bytes()))
+                .collect(),
+        }))
+    }
+
+    /// The files that an agent of a package has, of which the entry file is one.
+    /// What cannot be kept here stays behind, and the second part says so, also of
+    /// what is `left` already.
+    pub(crate) fn brought(
+        files: BTreeMap<String, Vec<u8>>,
+        mut left: Vec<String>,
+    ) -> (Self, Option<String>) {
+        let mut kept = BTreeMap::new();
+        // In small letters, as some hosts do not tell `A` from `a`.
+        let mut taken: HashSet<String> = HashSet::new();
+        let mut folders: HashSet<String> = HashSet::new();
+        let (entry, others): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|(path, _)| path == DEFAULT_ENTRY);
+        for (path, bytes) in entry.into_iter().chain(others) {
+            let small = path.to_lowercase();
+            let above: Vec<_> = small
+                .match_indices('/')
+                .map(|(at, _)| &small[..at])
+                .collect();
+            let is_free = !taken.contains(&small)
+                && !folders.contains(&small)
+                && !above.iter().any(|above| taken.contains(*above));
+            let is_deep = above.len() >= MAX_DEPTH;
+            if !is_free || is_deep || own_path(&path).is_err() || kept.len() >= MOST_BROUGHT {
+                left.push(path);
+                continue;
+            }
+            folders.extend(above.into_iter().map(str::to_owned));
+            taken.insert(small);
+            kept.insert(path, bytes);
+        }
+        let why = (!left.is_empty()).then(|| {
+            let named = left.iter().take(MOST_NAMED);
+            let named: Vec<_> = named
+                .map(|path| path.chars().take(200).collect::<String>())
+                .collect();
+            format!(
+                "{} of its files stay behind, as their names or contents cannot be used here or there \
+                 are more than {MOST_BROUGHT}: {}{}",
+                left.len(),
+                named.join(", "),
+                if left.len() > MOST_NAMED { ", …" } else { "" },
+            )
+        });
+        kept.entry(default_entry()).or_default();
+        let first = Self {
+            entry_file: default_entry(),
+            files: kept,
+        };
+        (first, why)
     }
 
     /// Write them for an agent that is about to be, and give its settings
@@ -112,9 +183,20 @@ impl FirstFiles {
         let root = owner.managed_root();
         let folder = owner.make(&root)?;
         let put_all = || -> Result<(), ApiError> {
+            // Asking for each one would look at all of them again.
+            let size = self.files.values().map(|bytes| bytes.len() as u64).sum();
+            let entries = self.files.keys().map(|path| path.split('/').count());
+            folder.require_room(size, entries.sum())?;
+            // They are on the disk before the agent is there, all at once where a
+            // host can do that.
             for (path, content) in &self.files {
-                put(&folder, path, content.as_bytes(), &Before::default())?;
+                match cfg!(target_os = "linux") {
+                    true => folder.write_new(path, content, false)?,
+                    false => folder.write(path, content)?,
+                }
             }
+            #[cfg(target_os = "linux")]
+            folder.settle()?;
             Ok(())
         };
         if let Err(err) = put_all() {
@@ -131,7 +213,7 @@ impl FirstFiles {
 
     /// Only which files they are, for taking them back.
     pub(crate) fn names(&self) -> Self {
-        let names = self.files.keys().map(|name| (name.clone(), String::new()));
+        let names = self.files.keys().map(|name| (name.clone(), Vec::new()));
         Self {
             entry_file: self.entry_file.clone(),
             files: names.collect(),
@@ -170,7 +252,8 @@ mod tests {
 
     #[test]
     fn a_new_agent_begins_with_what_fits_it() {
-        let entry = |first: FirstFiles| first.files[DEFAULT_ENTRY].clone();
+        let entry =
+            |first: FirstFiles| String::from_utf8(first.files[DEFAULT_ENTRY].clone()).unwrap();
         assert!(entry(FirstFiles::of_role(&AgentRole::Ceo)).contains("CEO"));
         let other = entry(FirstFiles::of_role(&AgentRole::Engineer));
         assert!(other.starts_with("You are an agent"));
@@ -198,7 +281,35 @@ mod tests {
         }
         let one = asked(json!({ "files": { "docs/a.md": "x" } })).unwrap();
         let one = one.unwrap();
-        assert_eq!(one.files[DEFAULT_ENTRY], "");
+        assert!(one.files[DEFAULT_ENTRY].is_empty());
+    }
+
+    #[test]
+    fn what_a_package_brings_stays_behind_only_where_it_must() {
+        let files = [
+            "AGENTS.md",
+            "agents.md",
+            "a",
+            "a/b",
+            "C/d",
+            "c",
+            "../x",
+            "/x",
+            ".paperclip-runtime/y",
+            "z.bin",
+            &"d/".repeat(MAX_DEPTH),
+        ];
+        let files = files.map(|path| (path.to_owned(), vec![0xff]));
+        let (first, why) =
+            FirstFiles::brought(files.into_iter().collect(), vec!["broken".to_owned()]);
+        let kept: Vec<_> = first.files.keys().map(String::as_str).collect();
+        assert_eq!(kept, ["AGENTS.md", "C/d", "a", "z.bin"]);
+        assert!(why.unwrap().starts_with("8 of its files"));
+        let many = (0..=MOST_BROUGHT).map(|at| (format!("{at}"), Vec::new()));
+        let (first, why) = FirstFiles::brought(many.collect(), Vec::new());
+        // The entry file is there too.
+        assert_eq!(first.files.len(), MOST_BROUGHT + 1);
+        assert!(why.unwrap().starts_with("1 of its files"));
     }
 
     #[test]

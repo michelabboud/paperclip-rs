@@ -43,7 +43,7 @@ const MOST_VALUES: usize = 2_000_000;
 /// Of all files together. Most of it is what comments say.
 const LARGEST_SETTINGS: usize = 64 * 1024 * 1024;
 /// Of what stands above the text of one Markdown file.
-const LARGEST_HEAD: usize = 256 * 1024;
+pub(crate) const LARGEST_HEAD: usize = 256 * 1024;
 /// Of a list or an object that is written as JSON. It is read at once.
 const LARGEST_INLINE: usize = 1024 * 1024;
 const MOST_INPUTS: usize = 10_000;

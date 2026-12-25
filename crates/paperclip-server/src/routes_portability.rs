@@ -55,7 +55,7 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::{assert_company_permission, grants_for_human_role};
 use crate::routes_agent_instructions::reads_instructions;
-use crate::routes_company_import::{read_json, require_open, show};
+use crate::routes_company_import::{answered, read_json, require_open, show, whole, written};
 use crate::routes_issues::board_user_id;
 use crate::services::agent_accounts::{self, Named};
 use crate::services::agent_files::{blocking, to_the_end};
@@ -65,7 +65,7 @@ use crate::services::authorization::{issue_creator, skill_rules};
 use crate::services::built_in_skills;
 use crate::services::company_export::{self, Asked};
 use crate::services::company_package::{self, MOST_WARNINGS, clean_path};
-use crate::services::imported_files::{ImportedFiles, take_back, wrong_blobs};
+use crate::services::imported_files::{ImportedFiles, bytes_of, size_of, take_back, wrong_blobs};
 use crate::services::imported_skills::{self, Has, ImportedSkills, Library};
 use crate::services::imported_tasks::{Reads, Rules, colors, repeats};
 use crate::services::skill_access::{skill_visibility, skill_visible};
@@ -86,7 +86,9 @@ const USUAL_NAME: &str = "Imported Company";
 /// How often a number is tried after a name that is taken.
 const TRIES: usize = 10_000;
 /// How much new agents of one import begin with, all together.
-const MOST_FIRST_BYTES: usize = 64 * 1024 * 1024;
+const MOST_FIRST_BYTES: usize = 256 * 1024 * 1024;
+/// How many files that are. Each is written by itself.
+const MOST_FIRST_FILES: usize = 100_000;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -911,12 +913,21 @@ async fn post_export(
     actor: Actor,
     Path(cid): Path<String>,
     Json(body): Json<Value>,
-) -> JsonResult {
+) -> Result<Response, ApiError> {
     let company_id = path_uuid(&cid)?;
     let company =
         require_board_or_company_ceo(&state, &actor, company_id, "company exports").await?;
     let request = parse_export_request(&body)?;
-    ok(company_export::export(&state, &actor, &company, &request, false).await?)
+    let (room, sent) = state.imports.room_to_export()?;
+    // The room stays taken for as long as something is done, also when whoever
+    // asked has gone.
+    let makes = async move {
+        let _room = room;
+        let told = company_export::export(&state, &actor, &company, &request, false).await?;
+        let text = blocking(move || whole(&told, company_export::LARGEST_ANSWER)).await?;
+        Ok(answered(text, sent))
+    };
+    to_the_end(makes).await
 }
 
 fn classify_portable_file(path: &str) -> &'static str {
@@ -944,12 +955,23 @@ async fn post_export_preview(
     actor: Actor,
     Path(cid): Path<String>,
     Json(body): Json<Value>,
-) -> JsonResult {
+) -> Result<Response, ApiError> {
     let company_id = path_uuid(&cid)?;
     let company =
         require_board_or_company_ceo(&state, &actor, company_id, "company exports").await?;
     let request = parse_export_request(&body)?;
-    let mut result = company_export::export(&state, &actor, &company, &request, true).await?;
+    let (room, sent) = state.imports.room_to_export()?;
+    let makes = async move {
+        let _room = room;
+        let told = company_export::export(&state, &actor, &company, &request, true).await?;
+        let text = blocking(move || written(with_counts(told))).await?;
+        Ok(answered(text, sent))
+    };
+    to_the_end(makes).await
+}
+
+/// A preview also lists the files, and says how many there are of each kind.
+fn with_counts(mut result: Value) -> Value {
     let mut inventory: Vec<Value> = Vec::new();
     let mut counts = json!({
         "files": 0,
@@ -974,7 +996,7 @@ async fn post_export_preview(
         object.insert("fileInventory".to_owned(), Value::Array(inventory));
         object.insert("counts".to_owned(), counts);
     }
-    ok(result)
+    result
 }
 
 // -- import preview (agent-safe, dry) ----------------------------------------
@@ -1144,12 +1166,12 @@ fn require_names(manifest: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The texts in the folders of agents, by the slugs of those.
+/// The files in the folders of agents, by the slugs of those.
 type AgentTexts<'f> = HashMap<&'f str, Vec<(&'f str, &'f Value)>>;
 
 fn agent_texts(files: &Map<String, Value>) -> AgentTexts<'_> {
     let mut all = AgentTexts::new();
-    for (path, content) in files.iter().filter(|(_, content)| content.is_string()) {
+    for (path, content) in files {
         let below = path.strip_prefix("agents/");
         if let Some((slug, name)) = below.and_then(|below| below.split_once('/')) {
             all.entry(slug).or_default().push((name, content));
@@ -1159,64 +1181,74 @@ fn agent_texts(files: &Map<String, Value>) -> AgentTexts<'_> {
 }
 
 /// What an agent of a package begins with: its Markdown file without the
-/// settings at the head of it, and what else is in its folder.
+/// settings at the head of it, and what else is in its folder. Also why some of
+/// it stays behind.
 fn first_files_of(
     agent: &Value,
     (files, texts): (&Map<String, Value>, &AgentTexts<'_>),
-) -> Result<Option<FirstFiles>, ApiError> {
+) -> Option<(FirstFiles, Option<String>)> {
     const ENTRY: &str = "AGENTS.md";
     let slug = agent["slug"].as_str().unwrap_or_default();
     let folder = format!("agents/{slug}/");
-    let own = texts.get(slug).into_iter().flatten();
-    let own = own.map(|(name, content)| ((*name).to_owned(), (*content).clone()));
-    let mut own: Map<String, Value> = own.collect();
     let path = clean_path(agent["path"].as_str().unwrap_or_default());
-    let main = own.get(ENTRY).or_else(|| files.get(&path));
-    if let Some(main) = main.and_then(Value::as_str) {
-        let text = company_package::text_below(main);
-        if let Some(name) = path.strip_prefix(folder.as_str()) {
-            own.insert(name.to_owned(), json!(text));
+    let main = files.get(&format!("{folder}{ENTRY}"));
+    let main = main.filter(|main| main.is_string());
+    let main = main.or_else(|| files.get(&path)).and_then(Value::as_str);
+    let (mut own, mut left) = (BTreeMap::new(), Vec::new());
+    for (name, content) in texts.get(slug).into_iter().flatten() {
+        match bytes_of(content) {
+            Some(bytes) => {
+                own.insert((*name).to_owned(), bytes);
+            }
+            None => left.push((*name).to_owned()),
         }
-        own.insert(ENTRY.to_owned(), json!(text));
     }
-    if own.is_empty() {
-        return Ok(None);
+    if let Some(main) = main {
+        let text = company_package::text_below(main).into_bytes();
+        if let Some(name) = path.strip_prefix(folder.as_str()) {
+            own.insert(name.to_owned(), text.clone());
+        }
+        own.insert(ENTRY.to_owned(), text);
     }
-    FirstFiles::asked(&json!({ "files": own }))
+    (!own.is_empty()).then(|| FirstFiles::brought(own, left))
 }
 
-/// See what new agents begin with. Gives back the files, and why some of the
-/// agents cannot begin with theirs.
+/// See what new agents begin with. Gives back the files, and what of them stays
+/// behind.
 fn check_first_files(
     files: Map<String, Value>,
     new_agents: &[Value],
 ) -> Result<(Map<String, Value>, Vec<String>), ApiError> {
     let texts = agent_texts(&files);
-    let mut refused = Vec::new();
-    let mut bytes = 0;
+    let mut left = Vec::new();
+    let (mut bytes, mut count) = (0, 0);
     for agent in new_agents {
         // Many agents can name one file. It counts for each of them, also when
         // it is only settings, or nothing that an agent may have.
         let slug = agent["slug"].as_str().unwrap_or_default();
         let own = texts.get(slug).into_iter().flatten();
         let own = own.map(|(_, content)| *content);
+        count += texts.get(slug).map_or(0, Vec::len);
+        if count > MOST_FIRST_FILES {
+            return Err(ApiError::validation(format!(
+                "Agents begin with more than {MOST_FIRST_FILES} files"
+            )));
+        }
         let main = clean_path(agent["path"].as_str().unwrap_or_default());
         let is_own = main.starts_with(&format!("agents/{slug}/"));
         let all = own.chain(files.get(&main).filter(|_| !is_own));
-        bytes += all.filter_map(Value::as_str).map(str::len).sum::<usize>();
-        if bytes > MOST_FIRST_BYTES {
+        bytes += all.map(size_of).sum::<u64>();
+        if bytes > MOST_FIRST_BYTES as u64 {
             return Err(ApiError::validation(format!(
                 "The files that agents begin with have more than {MOST_FIRST_BYTES} bytes"
             )));
         }
-        if let Err(err) = first_files_of(agent, (&files, &texts)) {
-            refused.push(format!(
-                "Agent \"{slug}\" cannot begin with its files: {err}"
-            ));
+        if let Some((_, Some(why))) = first_files_of(agent, (&files, &texts)) {
+            left.push(format!("Agent {slug}: {why}"));
         }
     }
     drop(texts);
-    Ok((files, refused))
+    Ok((files, left))
 }
 
 /// The settings of runs that an agent brings along. It does nothing by itself
@@ -1274,15 +1306,8 @@ async fn write_first_files(
             .into_iter()
             .flatten();
         let agent = agents.find(|agent| agent["slug"] == slug);
-        let first = agent.map(|agent| first_files_of(agent, (&validation.files, &texts)));
-        let first = match first.transpose() {
-            Ok(first) => first.flatten(),
-            Err(err) => {
-                take_unused_back(state, written).await;
-                return Err(err);
-            }
-        };
-        let Some(first) = first else {
+        let first = agent.and_then(|agent| first_files_of(agent, (&validation.files, &texts)));
+        let Some((first, _)) = first else {
             let slug = slug.as_str().unwrap_or_default();
             prepared.warnings.push(format!(
                 "Agent {slug} has no instructions in the package, so it begins without any."
@@ -1812,8 +1837,8 @@ async fn validate_import(
         }));
     }
     let checks = move || check_first_files(files, &new_agents);
-    let (files, refused) = blocking(checks).await?;
-    errors.extend(refused);
+    let (files, left) = blocking(checks).await?;
+    warnings.extend(left);
     // Project plans (Phase 12 S5 wave 2): agent-safe NEVER
     // updates (update exists only upstream board_full+replace,
     // and replace is refused on this route). Collision is by
@@ -4603,7 +4628,10 @@ mod tests {
         assert!(shares(MOST_FIRST_BYTES / 1_000_000 + 1).is_err());
         // Nothing is left of an import that does not work.
         let mut bad = files.clone();
-        bad["acme/agents/bob/x.md"] = json!("x".repeat(1024 * 1024 + 1));
+        bad["acme/skills/x/SKILL.md"] = json!(
+            "---\nname: X\nmetadata:\n  sources:\n    - kind: github-dir\n      repo: a/b\n      \
+             path: x\n---\nDo it."
+        );
         let (_, told) = sends("preview", &bad).await;
         assert_eq!(
             told["errors"].as_array().unwrap().len(),

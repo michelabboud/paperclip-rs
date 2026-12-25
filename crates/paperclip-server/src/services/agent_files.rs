@@ -32,7 +32,7 @@ pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 /// Folders in folders. Each one is a file held open while it is read.
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DEPTH: usize = 64;
 /// The same for what is removed, which may be deeper than what is kept.
 const MAX_REMOVED_DEPTH: usize = 256;
 const MAX_PATH_LENGTH: usize = 512;
