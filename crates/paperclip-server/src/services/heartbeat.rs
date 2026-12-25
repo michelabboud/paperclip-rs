@@ -3286,7 +3286,7 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
         std::fs::set_permissions(&command, mode).unwrap();
         let config = json!({
             "command": command.to_str(), "cwd": base.to_str(),
-            "paperclipSkillSync": { "desiredSkills": ["review", "gone"] },
+            "paperclipSkillSync": { "desiredSkills": ["review", "gone", "secret"] },
         });
         let (store, company, agent) = seeded_typed("grok_local", config).await;
         for (key, text) in [("review", "Look twice."), ("plan", "Think.")] {
@@ -3295,6 +3295,13 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
                 .await
                 .unwrap();
         }
+        // One from a place the run may not look at.
+        let secret = store.insert_company_skill(company, "secret", "secret", "Psst.");
+        secret.await.unwrap();
+        sqlx::query("UPDATE company_skills SET access_source_id = '' WHERE slug = 'secret'")
+            .execute(store.pool())
+            .await
+            .unwrap();
         // What an earlier run left, as the server stopped.
         let all = (base.join("companies").join(company.to_string()))
             .join(format!("agents/{agent}/run-skills"));
@@ -3333,6 +3340,10 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
             told.contains("Say hello") && !told.contains("gone"),
             "{told}"
         );
+        assert!(!told.contains("secret"), "{told}");
+        // The agent may never run again.
+        std::fs::create_dir_all(all.join(before.unwrap().to_string()).join("a")).unwrap();
+        run_skills::tidy(&store, &host).await.unwrap();
         let left: Vec<_> = std::fs::read_dir(&all).unwrap().collect();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].as_ref().unwrap().file_name(), "other");

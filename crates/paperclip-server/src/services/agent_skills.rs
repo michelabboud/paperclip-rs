@@ -219,6 +219,14 @@ impl Library {
         unique(always.into_iter().chain(own.iter().cloned()).collect())
     }
 
+    /// Why this one cannot be had. Whether it is there and hidden is not said.
+    pub fn why_not(&self, name: &str) -> &'static str {
+        match self.find(name) {
+            Found::Several => "several skills have this name, so one of them has to be chosen",
+            _ => "it is not in the library of the company, or may not be seen",
+        }
+    }
+
     pub fn of_key(&self, key: &str) -> Option<&Value> {
         self.0.iter().find(|one| field(one, "key") == key)
     }
@@ -238,7 +246,8 @@ pub(crate) async fn chosen(
 ) -> Result<(Value, Vec<Choice>), ApiError> {
     let library = Library::seen_by(store, by, company).await?;
     let (mut several, mut missing) = (Vec::new(), Vec::new());
-    for one in all {
+    // What cannot be told apart can still be taken away as it was written.
+    for one in all.iter().filter(|_| mode != Mode::Remove) {
         match library.find(&one.key) {
             Found::One(skill) => pinned_one(store, company, skill, one).await?,
             Found::Several => several.push(one.key.as_str()),
