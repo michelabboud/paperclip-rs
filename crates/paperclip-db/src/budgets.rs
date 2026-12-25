@@ -846,22 +846,28 @@ impl Store {
     }
 
     /// The runs that are over for long, said what they cost, and were never
-    /// booked, as when the server broke off. With that cost, in sub-cents.
-    pub async fn costs_left_behind(&self, at: OffsetDateTime) -> StoreResult<Vec<(Uuid, i64)>> {
+    /// booked, as when the server broke off. With that cost, in sub-cents, and
+    /// where they worked, as it is said for the books.
+    pub async fn costs_left_behind(
+        &self,
+        at: OffsetDateTime,
+    ) -> StoreResult<Vec<(Uuid, i64, Value)>> {
         let sql = format!(
-            "SELECT r.id, b.observed_sub_cents FROM budget_reservations b \
-             JOIN heartbeat_runs r ON r.id = b.run_id \
+            "SELECT r.id, b.observed_sub_cents, r.issue_id, b.project_id \
+             FROM budget_reservations b JOIN heartbeat_runs r ON r.id = b.run_id \
              WHERE b.state = 'held' AND b.observed_sub_cents > 0 AND r.status IN {OVER} \
                AND r.cost_accounting_pending = 0 AND r.finished_at < ? ORDER BY r.id LIMIT 100"
         );
-        let found: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(fmt_time(at - LEFT_BEHIND))
-            .fetch_all(self.pool())
-            .await?;
-        let found = found.iter();
-        found
-            .map(|(run, sum)| Ok((super::parse_uuid("id", run)?, *sum)))
-            .collect()
+        let found: Vec<(String, i64, Option<String>, Option<String>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(fmt_time(at - LEFT_BEHIND))
+                .fetch_all(self.pool())
+                .await?;
+        let read = |(run, sum, issue, project): (String, i64, Option<String>, Option<String>)| {
+            let place = json!({ "issueId": issue, "projectId": project });
+            Ok((super::parse_uuid("id", &run)?, sum, place))
+        };
+        found.into_iter().map(read).collect()
     }
 
     /// Why an agent may not begin with anything, as far as its budgets go.

@@ -437,9 +437,10 @@ async fn judge_all(store: &Store, shutdown: &CancellationToken) {
     }
     match store.costs_left_behind(now()).await {
         Ok(left) => {
-            for (run, sum) in left {
+            for (run, sum, place) in left {
                 let usage = json!({
                     "billingType": METERED, "costUsdExact": dollars(sum), "complete": false,
+                    "ledgerScope": place,
                 });
                 keep_and_book(store, run, &usage).await;
             }

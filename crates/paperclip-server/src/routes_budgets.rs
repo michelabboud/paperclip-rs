@@ -825,7 +825,8 @@ mod tests {
         assert!(store.costs_left_behind(now()).await.unwrap().is_empty());
         let later = now() + time::Duration::hours(1);
         let left = store.costs_left_behind(later).await.unwrap();
-        assert_eq!(left, [(run.id, 10 * SUB_CENTS_PER_CENT)]);
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].0, left[0].1), (run.id, 10 * SUB_CENTS_PER_CENT));
         let usage = json!({ "costUsd": 0.1, "billingType": "metered_api" });
         run_costs::keep_and_book(store, run.id, &usage).await;
         let all = w.all_budgets().await;
