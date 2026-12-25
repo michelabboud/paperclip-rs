@@ -388,6 +388,8 @@ impl Config {
                 value.to_owned()
             }
         };
+        let instance = paperclip_home.join("instances").join(&instance_id);
+        let storage_dir = storage_dir(&get, file, instance.join("data").join("storage"));
         let secrets_master_key = get("PAPERCLIP_SECRETS_MASTER_KEY");
         if let Some(value) = &secrets_master_key {
             let trimmed = value.trim();
@@ -499,10 +501,7 @@ impl Config {
             secrets_strict_mode,
             cloud_managed: get("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN").is_some()
                 || get("PAPERCLIP_MANAGED_CONFIG").is_some(),
-            storage_dir: {
-                let instance = paperclip_home.join("instances").join(&instance_id);
-                storage_dir(&get, file, instance.join("data").join("storage"))
-            },
+            storage_dir,
             attachment_max_bytes: get(ATTACHMENT_MAX).map_or(MOST_ATTACHMENT, |most| {
                 let most = most.trim().parse().ok().filter(|most| *most > 0);
                 most.unwrap_or_else(|| {
