@@ -357,10 +357,8 @@ async fn shown(doing: &Doing, ids: Vec<Uuid>) -> Result<Vec<Value>, ApiError> {
     let mut views = Vec::new();
     for id in ids.into_iter().filter(|id| readable.contains(id)) {
         let task = store.program_task(company, id).await?;
-        if is_in_reach(
-            &doing.program,
-            task.channel.as_ref().map(|(_, path)| path.as_str()),
-        ) {
+        let channel = task.channel.as_ref().map(|(_, path)| path.as_str());
+        if doing.program.reaches(channel) {
             views.push(json!({
                 "id": task.id,
                 "identifier": task.identifier.unwrap_or_else(|| task.id.to_string()),
@@ -370,14 +368,6 @@ async fn shown(doing: &Doing, ids: Vec<Uuid>) -> Result<Vec<Value>, ApiError> {
         }
     }
     Ok(views)
-}
-
-/// Whether the key of a program is for tasks in this channel, or in none.
-fn is_in_reach(program: &Program, channel: Option<&str>) -> bool {
-    match channel {
-        Some(channel) => program.may_use(channel),
-        None => program.is_everywhere(),
-    }
 }
 
 async fn dependencies_view(doing: &Doing) -> Result<Json<Value>, ApiError> {
@@ -439,10 +429,8 @@ async fn meant(doing: &Doing, names: &[String]) -> Result<BTreeSet<Uuid>, ApiErr
         }
         let store = &doing.state.store;
         let place = store.program_task(task.company_id, task.id).await?.channel;
-        if !is_in_reach(
-            &doing.program,
-            place.as_ref().map(|(_, path)| path.as_str()),
-        ) {
+        let place = place.as_ref().map(|(_, path)| path.as_str());
+        if !doing.program.reaches(place) {
             return Err(missing());
         }
         ids.insert(task.id);

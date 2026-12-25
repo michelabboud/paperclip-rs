@@ -205,7 +205,12 @@ impl Program {
         (self.scopes.as_ref()).is_none_or(|all| all.allows_channel(channel))
     }
 
-    /// The same, or why not.
+    /// Whether its key is for tasks in this channel, or in none.
+    pub(crate) fn reaches(&self, channel: Option<&str>) -> bool {
+        channel.map_or_else(|| self.is_everywhere(), |channel| self.may_use(channel))
+    }
+
+    /// The same as `may_use`, or why not.
     pub(crate) fn require_channel(&self, channel: &str) -> Result<(), ApiError> {
         if self.may_use(channel) {
             return Ok(());
@@ -266,15 +271,20 @@ pub(crate) async fn agent_named(
 }
 
 impl Caller {
-    /// Whether it may do only some of what programs do.
+    /// Whether it may do only some of what programs do. Then only the
+    /// addresses that know these limits may answer it.
     pub(crate) fn is_limited(&self) -> bool {
-        let limits = &self.limits;
-        self.asks.is_some() || limits.profile.is_some() || limits.scopes.is_some()
+        let all = [&self.asks, &self.limits.scopes];
+        all.into_iter().flatten().any(Scopes::is_narrow)
     }
 
     /// Whether it says or is limited to something that only programs are.
     pub(crate) fn is_program(&self) -> bool {
-        self.profile.is_some() || self.is_limited()
+        let limits = &self.limits;
+        self.profile.is_some()
+            || self.asks.is_some()
+            || limits.profile.is_some()
+            || limits.scopes.is_some()
     }
 
     /// Who this is in a company, if it may do this there. None is only to be

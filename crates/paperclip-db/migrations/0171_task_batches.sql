@@ -17,3 +17,6 @@ CREATE TABLE IF NOT EXISTS task_batches (
 -- What a task waits for is looked up from the task, and now for many at once.
 CREATE INDEX IF NOT EXISTS issue_relations_waiting_idx
   ON issue_relations (company_id, related_issue_id, type);
+
+-- Programs list the newest tasks of a company, or those after one (P64).
+CREATE INDEX IF NOT EXISTS issues_company_number_idx ON issues (company_id, issue_number);

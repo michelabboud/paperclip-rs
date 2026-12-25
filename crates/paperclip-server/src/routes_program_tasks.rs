@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::ApiError;
-use crate::routes_issues::{program_task, shows_quarantined};
+use crate::routes_issues::{comment_exposure, program_task};
 use crate::routes_mcp4::read_issue_interactions;
 use crate::routes_program_channels::{channel_path, project_meant};
 use crate::routes_program_posts::{
@@ -21,7 +21,7 @@ use crate::routes_program_posts::{
 use crate::routes_task_questions::shown;
 use crate::services::authorization::require_read_scope;
 use crate::services::programs::{Caller, agent_named};
-use crate::services::trust_preset::LOW_TRUST_QUARANTINED_BODY;
+use crate::services::trust_preset::{Exposure, LOW_TRUST_QUARANTINED_BODY};
 
 type Pairs = [(String, String)];
 
@@ -130,11 +130,12 @@ pub(crate) async fn thread(
 ) -> Result<Value, ApiError> {
     let (issue, _) = program_task(state, caller, named, "read").await?;
     let (store, company) = (&state.store, issue.company_id);
+    // An agent without trust reads only what is on its own tasks.
+    let sees_all = comment_exposure(state, &caller.actor, &issue).await? == Exposure::Raw;
     let last = store.last_event(company).await?;
     let task = store.program_task(company, issue.id).await?;
     let replies = store.task_replies(issue.id).await?;
     let questions = read_issue_interactions(state, &issue).await?;
-    let sees_all = shows_quarantined(state, &caller.actor, issue.id).await;
     let is_shown = |reply: &Reply| sees_all || !reply.is_quarantined;
     let comments: Vec<Value> = replies
         .iter()
@@ -297,6 +298,116 @@ mod tests {
         let key = d.w.limited_key(Some(scopes), None).await;
         assert_eq!(d.lists(&key, "").await.0, 403);
         assert_eq!(d.reads(&key, mine, "").await.0, 403);
+    }
+
+    #[tokio::test]
+    async fn a_key_that_may_do_everything_keeps_the_answer_of_the_board() {
+        let d = Desk::new().await;
+        let task = json!({ "channel": "team", "title": "One", "status": "todo" });
+        let task = d.posts(task).await;
+        // The company lets nobody work under a name that is not an agent's.
+        let named = d.w.limited_key(None, Some("tool-x")).await;
+        let all = json!({ "actions": ["*"] });
+        let all = d.w.limited_key(Some(all), None).await;
+        let plain = d.w.limited_key(Some(json!(["read"])), None).await;
+        for key in [named, all, plain] {
+            let (status, told) = d.lists(&key, "").await;
+            assert_eq!((status, told.is_array()), (200, true), "{told}");
+            let (status, told) = d.reads(&key, task, "").await;
+            assert_eq!(status, 200, "{told}");
+            assert!(told.get("kind").is_none() && told["id"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limited_key_learns_nothing_of_other_channels() {
+        let d = Desk::new().await;
+        let other = json!({ "channel": "hush", "title": "Other", "status": "todo" });
+        let other = d.posts(other).await;
+        let near = json!({ "channel": "team/a", "title": "Near", "status": "todo" });
+        let near = d.posts(near).await;
+        let board = d.w.files_task(&d.w.ann, json!({ "title": "Board" })).await;
+        let mine = json!({ "channel": "team/a", "title": "Mine", "status": "todo" });
+        let mine = d.posts(mine).await;
+        let waits = json!({ "blockedByIssueIds": [other, near, board] });
+        d.w.alters(&d.w.ann, mine, waits).await;
+
+        let scopes = json!({ "actions": ["read"], "channels": ["team/*"] });
+        let key = d.w.limited_key(Some(scopes), None).await;
+        let told = d.reads(&key, mine, "").await.1;
+        assert_eq!(told["issue"]["blockedByIssueIds"], json!([near]));
+        let told = d.lists(&key, "").await.1;
+        assert_eq!(told["items"][0]["blockedByIssueIds"], json!([near]));
+        assert_eq!(d.titles(&key, "").await, ["Mine", "Near"]);
+        let told = d.reads(&d.ann, mine, "?view=thread").await.1;
+        let blockers = told["issue"]["blockedByIssueIds"].as_array().unwrap();
+        assert_eq!(blockers.len(), 3);
+        let refused = d.reads(&key, other, "").await;
+        assert_eq!(refused.0, 403);
+        assert!(!refused.1.to_string().contains("hush"), "{}", refused.1);
+    }
+
+    #[tokio::test]
+    async fn a_list_begins_after_a_task_or_a_time() {
+        let d = Desk::new().await;
+        let task = |title: &str| json!({ "channel": "team", "title": title, "status": "todo" });
+        let first = d.posts(task("First")).await;
+        let second = d.posts(task("Second")).await;
+        let old = "2020-01-01T00:00:00.000Z";
+        let sql = "UPDATE issues SET updated_at = ? WHERE id = ?";
+        d.w.run(sql, &[old, &first.to_string()]).await;
+        assert_eq!(
+            d.titles(&d.ann, &format!("after={first}")).await,
+            ["Second"]
+        );
+        let since = "after=2021-01-01T00:00:00Z";
+        assert_eq!(d.titles(&d.ann, since).await, ["Second"]);
+        d.w.run(sql, &[old, &second.to_string()]).await;
+        assert!(d.titles(&d.ann, since).await.is_empty());
+        // What was said since counts.
+        let at = format!("/api/issues/{first}/comments");
+        let said = asks(&d.w, Some(&d.ann), ("POST", &at), json!({ "text": "Hi" })).await;
+        assert!((200..300).contains(&said.0), "{}", said.1);
+        d.w.run(sql, &[old, &first.to_string()]).await;
+        assert_eq!(d.titles(&d.ann, since).await, ["First"]);
+    }
+
+    #[tokio::test]
+    async fn a_private_channel_is_not_there_for_others() {
+        let d = Desk::new().await;
+        let at = format!("/api/companies/{}/channels", d.w.company);
+        let new = json!({ "path": "secret", "visibility": "private" });
+        let made = asks(&d.w, Some(&d.ann), ("POST", &at), new).await;
+        assert!((200..300).contains(&made.0), "{}", made.1);
+        let task = json!({ "channel": "secret", "title": "Hidden", "status": "todo" });
+        let task = d.posts(task).await;
+        assert_eq!(d.titles(&d.ann, "headless=1").await, ["Hidden"]);
+        let ben = d.w.key_of_ben().await;
+        for query in ["headless=1", "headless=1&channel=secret", "ready=1"] {
+            assert!(d.titles(&ben, query).await.is_empty(), "{query}");
+        }
+        assert_eq!(d.reads(&ben, task, "?view=thread").await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn keys_in_what_was_said_are_not_told() {
+        let d = Desk::new().await;
+        let task = json!({ "channel": "team", "title": "One", "status": "todo" });
+        let task = d.posts(task).await;
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let at = format!("/api/issues/{task}/comments");
+        let body = json!({ "text": format!("Use {secret} there") });
+        let said = asks(&d.w, Some(&d.ann), ("POST", &at), body).await;
+        assert!((200..300).contains(&said.0), "{}", said.1);
+        assert!(!said.1.to_string().contains(&secret), "{}", said.1);
+        let told = d.reads(&d.ann, task, "?view=thread").await.1;
+        assert!(
+            told["comments"][0]["body"]
+                .as_str()
+                .unwrap()
+                .contains("there")
+        );
+        assert!(!told.to_string().contains(&secret), "{told}");
     }
 
     #[tokio::test]
