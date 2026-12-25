@@ -259,6 +259,13 @@ fn bound<'q>(
 }
 
 impl Store {
+    /// The agents of a company that take work.
+    pub(super) async fn working_agents(&self, company: Uuid) -> StoreResult<HashSet<Uuid>> {
+        let workers = self.workers(company).await?;
+        let ids = workers.iter().map(|worker| parse_uuid("id", &worker.id));
+        ids.collect()
+    }
+
     async fn workers(&self, company: Uuid) -> StoreResult<Vec<Worker>> {
         let rows = sqlx::query(
             "SELECT id, status, role, reports_to FROM agents WHERE company_id = ? \

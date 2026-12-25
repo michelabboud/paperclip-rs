@@ -540,6 +540,11 @@ fn resolve_injectable_token(
 }
 
 /// Prompt = context-snapshot JSON, then issue title/description if any.
+/// What an agent is told that its timer woke, as it has no task to read.
+const TIMER_PROMPT: &str = "Your heartbeat woke you, not a task. Continue your Paperclip work: \
+     look at the tasks assigned to you and go on with the one that matters most. When nothing \
+     needs you, say so in one sentence and stop.";
+
 fn build_prompt(snapshot: Option<&Value>, issue: Option<&Issue>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(snap) = snapshot
@@ -1844,6 +1849,10 @@ async fn execute_heartbeat_run(
             },
             None => base_prompt,
         };
+        if issue.is_none() && run.invocation_source == "timer" {
+            ctx.prompt.push_str("\n\n");
+            ctx.prompt.push_str(TIMER_PROMPT);
+        }
         // Written anew for each run, as the dashboard changes in between.
         if let Some(issue) = &issue {
             let guidance = match dashboard_guidance::for_run(store, run.agent_id, issue.id).await {

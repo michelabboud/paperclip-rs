@@ -17,6 +17,7 @@
 pub mod agent_file_copies;
 pub mod agent_file_history;
 pub mod agent_settings;
+pub mod agent_timers;
 pub mod ai_connections;
 pub mod attention;
 pub mod bar_talks;
@@ -12883,6 +12884,7 @@ impl Store {
         }
 
         tree_control::clear_stopped_run_locks(conn, company_id, run_id, &stamp).await?;
+        agent_timers::beat_on(conn, run_id).await?;
         let wake_status = match status {
             HeartbeatRunStatus::Succeeded => "completed",
             HeartbeatRunStatus::Cancelled => "cancelled",

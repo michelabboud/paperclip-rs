@@ -223,6 +223,14 @@ async fn main() -> Result<()> {
         state.clone(),
         shutdown.clone(),
     ));
+    let get = |key: &str| std::env::var(key).ok();
+    if let Some(every) = paperclip_server::services::agent_timers::interval_from(get) {
+        workspace_jobs.spawn(paperclip_server::services::agent_timers::watch(
+            state.store.clone(),
+            every,
+            shutdown.clone(),
+        ));
+    }
     workspace_jobs.spawn(paperclip_server::services::attention_shelf::watch(
         state.clone(),
         shutdown.clone(),

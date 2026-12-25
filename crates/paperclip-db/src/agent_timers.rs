@@ -1,0 +1,313 @@
+//! Agents that wake up by themselves, each at its own interval (W4-21; TS
+//! `services/heartbeat/scheduling.ts` and `timer-policy.ts`). Plan:
+//! `docs/plans/parity/w4-21-agent-timers.md`.
+
+use std::collections::BTreeMap;
+
+use paperclip_domain::{HeartbeatRun, SUB_CENTS_PER_CENT};
+use serde_json::{Value, json};
+use sqlx::AnyConnection;
+use time::{Duration, OffsetDateTime, UtcOffset};
+use uuid::Uuid;
+
+use super::{
+    Store, StoreError, StoreResult, WakeAdmission, WakeupInput, fmt_time, json_text, now,
+    parse_uuid, text,
+};
+
+/// Why such a run woke, as its context says it.
+pub const TIMER_WAKE: &str = "heartbeat_timer";
+
+/// An interval beyond this never comes round. It keeps the dates in range.
+const LONGEST_SECS: f64 = 100.0 * 365.0 * 24.0 * 3600.0;
+
+/// How an agent wakes up by itself, from `heartbeat` in its settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimerPolicy {
+    pub interval: Duration,
+    /// Only while it has a task to do or in progress.
+    only_with_work: bool,
+    /// The most runs that may start in a day, by UTC.
+    most_runs: Option<i64>,
+    /// The most that a day may cost, by UTC.
+    most_cents: Option<i64>,
+}
+
+/// An agent whose timer runs.
+#[derive(Debug, Clone)]
+pub struct AgentTimer {
+    pub company: Uuid,
+    pub agent: Uuid,
+    pub policy: TimerPolicy,
+}
+
+/// The first of these settings that is there, under any of its names.
+fn set<'a>(heartbeat: &'a Value, names: &[&str]) -> Option<&'a Value> {
+    names
+        .iter()
+        .map(|name| &heartbeat[*name])
+        .find(|value| !value.is_null())
+}
+
+/// A limit. What is no number counts as none allowed, as in TS.
+fn limit(heartbeat: &Value, names: &[&str]) -> Option<i64> {
+    let value = set(heartbeat, names).filter(|value| *value != "")?;
+    let value = value.as_f64().unwrap_or(0.0).floor();
+    (value >= 0.0).then_some(value as i64)
+}
+
+/// `None` when an agent does not wake up by itself: a native runner does
+/// nothing without a task.
+pub fn timer_policy(adapter: &str, settings: &Value) -> Option<TimerPolicy> {
+    let heartbeat = &settings["heartbeat"];
+    let interval = heartbeat["intervalSec"].as_f64().unwrap_or(0.0);
+    if adapter == "paperclip_runner" || heartbeat["enabled"] != true || interval <= 0.0 {
+        return None;
+    }
+    let only_with_work = [
+        "skipTimerWhenNoActionableWork",
+        "requireActionableTimerWork",
+        "issueOnlyTimer",
+    ];
+    let runs = [
+        "maxDailyRuns",
+        "dailyRunLimit",
+        "dailyRunCap",
+        "maxRunsPerDay",
+    ];
+    let cents = [
+        "maxDailyCostCents",
+        "dailyCostCentsLimit",
+        "dailySpendCentsLimit",
+        "dailyBudgetCents",
+    ];
+    let policy = TimerPolicy {
+        interval: Duration::seconds_f64(interval.min(LONGEST_SECS)),
+        only_with_work: set(heartbeat, &only_with_work) == Some(&Value::Bool(true)),
+        most_runs: limit(heartbeat, &runs),
+        most_cents: limit(heartbeat, &cents),
+    };
+    let is_off = policy.most_runs == Some(0) || policy.most_cents == Some(0);
+    (!is_off).then_some(policy)
+}
+
+/// Whether the day still allows a run, and there is something to do.
+async fn is_allowed_on(
+    conn: &mut AnyConnection,
+    timer: &AgentTimer,
+    at: OffsetDateTime,
+) -> StoreResult<bool> {
+    let (company, agent) = (timer.company.to_string(), timer.agent.to_string());
+    let day = at
+        .to_offset(UtcOffset::UTC)
+        .replace_time(time::Time::MIDNIGHT);
+    let (from, to) = (fmt_time(day), fmt_time(day + Duration::DAY));
+    if timer.policy.only_with_work {
+        let work: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM issues WHERE company_id = ? AND assignee_agent_id = ? \
+             AND assignee_user_id IS NULL AND hidden_at IS NULL \
+             AND conversation_agent_id IS NULL AND status IN ('todo', 'in_progress') LIMIT 1",
+        )
+        .bind(company.clone())
+        .bind(agent.clone())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if work.is_none() {
+            return Ok(false);
+        }
+    }
+    if let Some(most) = timer.policy.most_runs {
+        let runs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
+             AND started_at >= ? AND started_at < ? \
+             AND status NOT IN ('queued', 'scheduled_retry')",
+        )
+        .bind(company.clone())
+        .bind(agent.clone())
+        .bind(from.clone())
+        .bind(to.clone())
+        .fetch_one(&mut *conn)
+        .await?;
+        if runs >= most {
+            return Ok(false);
+        }
+    }
+    if let Some(most) = timer.policy.most_cents {
+        let spent: i64 = sqlx::query_scalar(
+            "SELECT CAST(COALESCE(SUM(amount_sub_cents), 0) AS BIGINT) FROM cost_events \
+             WHERE company_id = ? AND agent_id = ? AND occurred_at >= ? AND occurred_at < ?",
+        )
+        .bind(company)
+        .bind(agent)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut *conn)
+        .await?;
+        if spent >= most.saturating_mul(SUB_CENTS_PER_CENT) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl Store {
+    /// The agents that wake up by themselves and take work, whether or not it
+    /// is time.
+    pub async fn agent_timers(&self) -> StoreResult<Vec<AgentTimer>> {
+        // Most agents have no timer, so the others are not looked at.
+        let rows = sqlx::query(
+            "SELECT a.id, a.company_id, a.adapter_type, a.runtime_config FROM agents a \
+             JOIN companies c ON c.id = a.company_id \
+             WHERE c.status = 'active' AND a.lifecycle_state = 'ready' \
+             AND a.runtime_config LIKE '%intervalSec%' ORDER BY a.company_id, a.created_at, a.id",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        let mut by_company: BTreeMap<Uuid, Vec<AgentTimer>> = BTreeMap::new();
+        for row in &rows {
+            // Settings that cannot be read are not to stop the timers of others.
+            let settings = json_text(row, "runtime_config").unwrap_or_default();
+            let Some(policy) = timer_policy(&text(row, "adapter_type")?, &settings) else {
+                continue;
+            };
+            let company = parse_uuid("company_id", &text(row, "company_id")?)?;
+            by_company.entry(company).or_default().push(AgentTimer {
+                company,
+                agent: parse_uuid("id", &text(row, "id")?)?,
+                policy,
+            });
+        }
+        let mut found = Vec::new();
+        for (company, timers) in by_company {
+            let working = self.working_agents(company).await?;
+            let working = timers
+                .into_iter()
+                .filter(|timer| working.contains(&timer.agent));
+            found.extend(working);
+        }
+        Ok(found)
+    }
+
+    /// Wake an agent when its time has come. The time counts from its last
+    /// heartbeat, which is the last wake by the timer or the end of any run,
+    /// else from when it was made. `None` when it is not time, the day allows
+    /// no more, there is nothing to do, or a run by the timer is not over.
+    pub async fn wake_by_timer(
+        &self,
+        timer: &AgentTimer,
+        at: OffsetDateTime,
+    ) -> StoreResult<Option<HeartbeatRun>> {
+        let (company, agent) = (timer.company, timer.agent);
+        let mut tx = self.begin_tree_write(company).await?;
+        if !is_allowed_on(&mut tx, timer, at).await? {
+            return Ok(None);
+        }
+        let claimed = sqlx::query(
+            "UPDATE agents SET last_heartbeat_at = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ? AND COALESCE(last_heartbeat_at, created_at) <= ?",
+        )
+        .bind(fmt_time(at))
+        .bind(fmt_time(at))
+        .bind(agent.to_string())
+        .bind(company.to_string())
+        .bind(fmt_time(at - timer.policy.interval))
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let there: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
+             AND invocation_source = 'timer' AND issue_id IS NULL \
+             AND status IN ('queued', 'running', 'scheduled_retry') LIMIT 1",
+        )
+        .bind(company.to_string())
+        .bind(agent.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut run = None;
+        if there.is_none() {
+            let payload = json!({
+                "wakeReason": TIMER_WAKE, "source": "scheduler", "reason": "interval_elapsed",
+                "now": fmt_time(at),
+            });
+            let wake = WakeupInput {
+                company_id: company,
+                agent_id: agent,
+                issue_id: None,
+                source: "timer",
+                trigger_detail: Some("system"),
+                payload: &payload,
+                idempotency_key: None,
+                actor_type: Some("system"),
+                actor_id: Some("heartbeat_scheduler"),
+            };
+            run = match self
+                .enqueue_wakeup_inner(&mut tx, &wake, WakeAdmission::Normal)
+                .await
+            {
+                Ok(run) => Some(run),
+                // Too much waits for it already. It is asked again after the
+                // next interval, not at each look.
+                Err(StoreError::Conflict(_)) => None,
+                Err(err) => return Err(err),
+            };
+        }
+        tx.commit().await?;
+        Ok(run)
+    }
+}
+
+/// A run that began is over, which is a heartbeat of its agent.
+pub(super) async fn beat_on(conn: &mut AnyConnection, run: Uuid) -> StoreResult<()> {
+    let at = fmt_time(now());
+    sqlx::query(
+        "UPDATE agents SET last_heartbeat_at = ? WHERE id IN ( \
+           SELECT r.agent_id FROM heartbeat_runs r WHERE r.id = ? AND r.started_at IS NOT NULL)",
+    )
+    .bind(at)
+    .bind(run.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_clear_policy_wakes_an_agent() {
+        let policy =
+            |heartbeat: Value| timer_policy("claude_local", &json!({ "heartbeat": heartbeat }));
+        let found = policy(json!({
+            "enabled": true, "intervalSec": 600, "issueOnlyTimer": true,
+            "dailyRunCap": 3.9, "maxDailyCostCents": "",
+        }));
+        let expected = TimerPolicy {
+            interval: Duration::minutes(10),
+            only_with_work: true,
+            most_runs: Some(3),
+            most_cents: None,
+        };
+        assert_eq!(found, Some(expected));
+        for off in [
+            json!(null),
+            json!({ "enabled": true }),
+            json!({ "enabled": false, "intervalSec": 600 }),
+            json!({ "enabled": "true", "intervalSec": 600 }),
+            json!({ "enabled": true, "intervalSec": 0 }),
+            json!({ "enabled": true, "intervalSec": "600" }),
+            json!({ "enabled": true, "intervalSec": 600, "maxDailyRuns": 0 }),
+            json!({ "enabled": true, "intervalSec": 600, "dailyBudgetCents": "much" }),
+        ] {
+            assert_eq!(policy(off.clone()), None, "{off}");
+        }
+        let on = json!({ "heartbeat": { "enabled": true, "intervalSec": 600 } });
+        assert_eq!(timer_policy("paperclip_runner", &on), None);
+        // The longest interval there may be does not break the dates.
+        let never = json!({ "enabled": true, "intervalSec": 1e300 });
+        let never = policy(never).unwrap().interval;
+        assert!(now().checked_sub(never).is_some());
+    }
+}
