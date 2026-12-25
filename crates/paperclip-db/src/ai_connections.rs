@@ -130,6 +130,101 @@ impl Store {
         }
     }
 
+    /// Whether an agent may work with a connection. None is one that is not
+    /// made yet, for which only the whole company counts.
+    pub async fn is_connection_installed(
+        &self,
+        company: Uuid,
+        connection: &str,
+        agent: Option<&str>,
+    ) -> StoreResult<bool> {
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM tool_connection_installs \
+             WHERE company_id = ? AND connection_id = ? \
+               AND ((target_type = 'company' AND target_id = ?) \
+                 OR (target_type = 'agent' AND target_id = ?)) LIMIT 1",
+        )
+        .bind(company.to_string())
+        .bind(connection.to_owned())
+        .bind(company.to_string())
+        .bind(agent.map(str::to_owned))
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// Save a sign-in that a program renewed, unless the account has another
+    /// one by now, or none. `seen` is the secret and the version it renewed.
+    pub async fn renew_ai_credential(
+        &self,
+        company: Uuid,
+        grant: &str,
+        (secret, version): (Uuid, i64),
+        material: &AiCredentialMaterial,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT g.credential_secret_refs, s.version FROM connection_grants g \
+             JOIN company_secrets s ON s.company_id = g.company_id AND s.id = ? \
+             WHERE g.company_id = ? AND g.id = ? AND g.status = 'active' \
+               AND s.deleted_at IS NULL AND s.status = 'active'",
+        )
+        .bind(secret.to_string())
+        .bind(company.to_string())
+        .bind(grant.to_owned())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else { return Ok(false) };
+        let refs = stored_json(
+            "credential_secret_refs",
+            &text(&row, "credential_secret_refs")?,
+        )?;
+        let is_its = refs.as_array().into_iter().flatten().any(|one| {
+            one["configPath"] == CREDENTIAL_PATH && one["secretId"] == secret.to_string()
+        });
+        if !is_its || row.try_get::<i64, _>("version")? != version {
+            return Ok(false);
+        }
+        Self::rotate_secret_on(
+            &mut tx,
+            secret,
+            &material.ciphertext,
+            &material.value_sha256,
+            &material.fingerprint_sha256,
+            None,
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Keep with a run which account it works with.
+    pub async fn note_run_account(&self, run: Uuid, about: &Value) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        let found: Option<Option<String>> =
+            sqlx::query_scalar("SELECT context_snapshot FROM heartbeat_runs WHERE id = ?")
+                .bind(run.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(context) = found else {
+            return Err(StoreError::NotFound(format!("run {run}")));
+        };
+        let context = context.as_deref().unwrap_or("{}");
+        let mut context: Value = serde_json::from_str(context).unwrap_or_default();
+        if !context.is_object() {
+            context = json!({});
+        }
+        context["aiConnection"] = about.clone();
+        sqlx::query("UPDATE heartbeat_runs SET context_snapshot = ? WHERE id = ?")
+            .bind(context.to_string())
+            .bind(run.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// TS setDefault: `user_id` chooses one of their own accounts
     /// for its provider. The check, the change and the activity row
     /// commit together.

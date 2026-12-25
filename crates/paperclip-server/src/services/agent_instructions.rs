@@ -96,6 +96,20 @@ impl Owner {
         agent.join("run-skills").join(run_id.to_string())
     }
 
+    /// The folder with the account of a run.
+    pub(crate) fn account_of(&self, run_id: Uuid) -> PathBuf {
+        let files = self.managed_root();
+        let agent = files.parent().unwrap_or(&self.home);
+        agent.join("run-accounts").join(run_id.to_string())
+    }
+
+    /// The folder where the talks stay that the agent had with an account.
+    pub(crate) fn talks_of(&self, account: &str) -> PathBuf {
+        let files = self.managed_root();
+        let agent = files.parent().unwrap_or(&self.home);
+        agent.join("account-talks").join(account)
+    }
+
     /// What may be reached through links: the way to the server's own files,
     /// and nothing of a folder of the host.
     fn base_of(&self, root: &Path) -> &Path {

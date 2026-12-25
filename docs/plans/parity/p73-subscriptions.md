@@ -27,6 +27,6 @@ most every six hours.
 - **SP-h** While a server is held for an update nothing is looked up, and that is not told.
 
 **Known limits.** Signing in to a plan is not here yet (`ai-connections/login`, `/local`), so that there are no such connections but those that an older
-database has. Runs do not work with connections yet, so that no cost names its subscription: they are counted as not attributed.
+database has. Runs work with connections since P74.
 
 **Checks.** Tests in `routes_subscriptions.rs`, `services/subscriptions.rs` and `services/plan_limits.rs`. No real provider was asked.

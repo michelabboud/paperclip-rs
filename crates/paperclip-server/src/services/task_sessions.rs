@@ -146,6 +146,8 @@ pub(super) struct Terms<'a> {
     /// The boundary of an agent that is not trusted.
     pub policy: Option<&'a Value>,
     pub reads_open_only: bool,
+    /// The account of a provider that it works with, and for whom.
+    pub account: Option<String>,
 }
 
 impl Terms<'_> {
@@ -169,6 +171,9 @@ impl Terms<'_> {
         // Sessions of before go on where there are none.
         if let (Some(skills), Some(all)) = (self.skills, all.as_array_mut()) {
             all.push(json!(skills));
+        }
+        if let (Some(account), Some(all)) = (&self.account, all.as_array_mut()) {
+            all.push(json!({ "account": account }));
         }
         let digest = Sha256::digest(all.to_string().as_bytes());
         digest.iter().map(|byte| format!("{byte:02x}")).collect()

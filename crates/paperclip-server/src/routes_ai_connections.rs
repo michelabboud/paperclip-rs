@@ -17,6 +17,7 @@
 //! or holds that permission by grant or owner/admin default.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -35,7 +36,9 @@ use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::services::ai_account_probe as probe;
-use crate::services::secrets::{global_provider, record_secret_access_event};
+use crate::services::secrets::{
+    SecretProvider, SecretResult, global_provider, record_secret_access_event,
+};
 use crate::services::trust_preset::agent_has_standard_trust;
 
 type HandlerResult = Result<Response, ApiError>;
@@ -1352,12 +1355,17 @@ struct ReadableAccount {
 
 impl ReadableAccount {
     fn connected(&self) -> bool {
-        self.row.grant_status == "active"
-            && self.row.enabled
-            && self.row.status == "active"
-            && self.row.health_status == "ok"
-            && !needs_isolated_login(&self.row.config_json, &self.provider, &self.method)
+        is_connected(&self.row, &self.provider, &self.method)
     }
+}
+
+/// Whether an account works, as far as is known.
+pub(crate) fn is_connected(row: &AiConnectionRow, provider: &str, method: &str) -> bool {
+    row.grant_status == "active"
+        && row.enabled
+        && row.status == "active"
+        && row.health_status == "ok"
+        && !needs_isolated_login(&row.config_json, provider, method)
 }
 
 /// A plan that somebody signed in to.
@@ -1551,6 +1559,18 @@ async fn credential_refusal(
     Ok((!bound).then_some(BINDING_MISSING))
 }
 
+/// Who opens a credential, for the list of who did.
+pub(crate) struct Opener {
+    pub(crate) kind: &'static str,
+    pub(crate) id: String,
+    pub(crate) run: Option<Uuid>,
+}
+
+pub(crate) fn opener_of(actor: &Actor, person: &str) -> Opener {
+    let (kind, id, _, run) = audit_actor(actor, person);
+    Opener { kind, id, run }
+}
+
 /// Open the account's credential. Once its secret is known, success,
 /// refusal and decrypt failure each leave an audit event; a failed
 /// audit write does not fail the read (as in TS).
@@ -1561,14 +1581,29 @@ pub(crate) async fn open_credential(
     person: &str,
     row: &AiConnectionRow,
 ) -> Result<String, ApiError> {
-    let secret = account_secret(&state.store, company_id, row).await?;
-    let (actor_type, actor_id, _, run_id) = audit_actor(actor, person);
+    let who = opener_of(actor, person);
+    let provider = global_provider(&state.config);
+    let opened = open_for(&state.store, provider, &who, company_id, person, row);
+    Ok(opened.await?.0)
+}
+
+/// The same for a run. Tells also which secret it is.
+pub(crate) async fn open_for(
+    store: &Store,
+    provider: SecretResult<Arc<dyn SecretProvider>>,
+    who: &Opener,
+    company_id: Uuid,
+    person: &str,
+    row: &AiConnectionRow,
+) -> Result<(String, Uuid), ApiError> {
+    let secret = account_secret(store, company_id, row).await?;
+    let secret_id = secret.id;
     let personal = secret.scope == "user";
-    let refusal = credential_refusal(&state.store, company_id, &secret, &row.connection_id).await?;
+    let refusal = credential_refusal(store, company_id, &secret, &row.connection_id).await?;
     let opened = match refusal {
         Some(BINDING_MISSING) => Err((BINDING_MISSING, reconnect_error(BINDING_MISSING))),
         Some(code) => Err((code, reconnect_error(CREDENTIAL_MISSING))),
-        None => global_provider(&state.config)
+        None => provider
             .and_then(|provider| provider.decrypt(&company_id.to_string(), &secret.ciphertext))
             .map_err(|err| ("provider_error", ApiError::internal(err.to_string()))),
     };
@@ -1583,19 +1618,21 @@ pub(crate) async fn open_credential(
         credential_subject_type: personal.then(|| "user".to_owned()),
         credential_subject_id: secret.owner_user_id.clone(),
         credential_owner_user_id: secret.owner_user_id,
-        actor_type: actor_type.to_owned(),
-        actor_id: Some(actor_id),
+        actor_type: who.kind.to_owned(),
+        actor_id: Some(who.id.clone()),
         consumer_type: "tool_connection".to_owned(),
         consumer_id: row.connection_id.clone(),
         config_path: Some(AI_CREDENTIAL_PATH.to_owned()),
         issue_id: None,
-        heartbeat_run_id: run_id,
+        heartbeat_run_id: who.run,
         plugin_id: None,
         outcome: if opened.is_ok() { "success" } else { "failure" }.to_owned(),
         error_code: opened.as_ref().err().map(|(code, _)| (*code).to_owned()),
     };
-    record_secret_access_event(&state.store, event).await;
-    opened.map_err(|(_, err)| err)
+    record_secret_access_event(store, event).await;
+    opened
+        .map(|value| (value, secret_id))
+        .map_err(|(_, err)| err)
 }
 
 /// Shared front half of both checks: guard, ids, account.
@@ -2523,6 +2560,14 @@ pub(crate) mod tests {
         (state, fake, company.id)
     }
 
+    /// Have every key be a good one.
+    pub(crate) fn accept_all(state: &mut AppState) {
+        state.ai_key_verifier = Arc::new(FakeVerifier {
+            outcome: Ok(()),
+            seen: Mutex::default(),
+        });
+    }
+
     pub(crate) async fn person(
         state: &AppState,
         company_id: Uuid,
@@ -2588,7 +2633,11 @@ pub(crate) mod tests {
             .expect("count")
     }
 
-    async fn stored_key(state: &AppState, company_id: Uuid, grant_id: &str) -> (String, String) {
+    pub(crate) async fn stored_key(
+        state: &AppState,
+        company_id: Uuid,
+        grant_id: &str,
+    ) -> (String, String) {
         let refs: String =
             sqlx::query_scalar("SELECT credential_secret_refs FROM connection_grants WHERE id = ?")
                 .bind(grant_id)

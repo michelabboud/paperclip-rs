@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
 use crate::routes_routine_offers;
+use crate::services::agent_accounts::Ready;
 use crate::services::agent_file_copies;
 use crate::services::automation_guidance;
 use crate::services::bar_guidance;
@@ -47,6 +48,7 @@ use crate::services::dashboard_guidance;
 use crate::services::fast_responses;
 use crate::services::project_checkout::RunHost;
 use crate::services::routine_env::{SecretUser, add_agent_secrets, add_routine_env, refuse_shown};
+use crate::services::run_accounts;
 use crate::services::run_costs;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
@@ -1236,6 +1238,7 @@ async fn one_run(
     host: Option<&RunHost>,
     shutdown: &CancellationToken,
 ) -> Result<Option<RunOutcome>, ServiceError> {
+    let own_provider = provider.clone();
     let prepared =
         prepare_heartbeat_execution(store, registry, run, run_auth, provider, host, shutdown);
     let prepared = Box::pin(prepared).await;
@@ -1246,7 +1249,8 @@ async fn one_run(
     }
     match prepared {
         Ok(ControlFlow::Continue(prepared)) => {
-            let done = execute_heartbeat_run(store, run, prepared, host, shutdown);
+            let provider = own_provider.as_ref();
+            let done = execute_heartbeat_run(store, run, prepared, (host, provider), shutdown);
             Box::pin(done).await.map(Some)
         }
         Ok(ControlFlow::Break(outcome)) => {
@@ -1278,6 +1282,31 @@ async fn one_run(
     }
 }
 
+/// End a run that cannot begin, and say why.
+async fn not_prepared(
+    store: &Store,
+    run: &HeartbeatRun,
+    why: &str,
+) -> Result<ControlFlow<RunOutcome, PreparedHeartbeatExecution>, ServiceError> {
+    let status = HeartbeatRunStatus::Failed;
+    let settled = store.settle_run(
+        run.id,
+        status,
+        None,
+        None,
+        Some(why),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    Ok(ControlFlow::Break(RunOutcome {
+        run: settled.await?,
+        budget_blocked: false,
+    }))
+}
+
 struct PreparedHeartbeatExecution {
     adapter: Arc<dyn Adapter>,
     ctx: ExecCtx,
@@ -1285,6 +1314,7 @@ struct PreparedHeartbeatExecution {
     admitted: HeartbeatRun,
     interaction_comment: Option<VerifiedComment>,
     session: Option<SessionPlan>,
+    account: Option<Ready>,
     /// What the prompt begins with.
     instructions: String,
     /// Up to when `wake` says what was said, if it does.
@@ -1625,6 +1655,12 @@ async fn prepare_heartbeat_execution(
         minted_token = resolve_injectable_token(token, persist_ok, self_verified);
     }
 
+    let responsible_raw = run_responsible_user_id_raw(store, run.id).await;
+    let person = responsible_raw.as_deref();
+    let chosen = match run_accounts::chosen(store, &agent, person, host).await {
+        Ok(chosen) => chosen,
+        Err(err) => return not_prepared(store, run, &err.to_string()).await,
+    };
     let snapshot = context_snapshot_json(store, run.id).await;
     let mut ctx = ExecCtx::new(
         run.id,
@@ -1644,6 +1680,7 @@ async fn prepare_heartbeat_execution(
         skills: skills.digest.as_deref(),
         policy: retain_outcome.execution_policy.as_ref(),
         reads_open_only,
+        account: chosen.as_ref().map(|chosen| chosen.key()),
     };
     let task = issue.as_ref();
     let session = task_sessions::plan(store, &agent, run, task, &terms, snapshot.as_ref()).await?;
@@ -1664,12 +1701,14 @@ async fn prepare_heartbeat_execution(
     // insertion). A required-ref failure settles the claimed run
     // Failed with the guard message and returns Err — the adapter
     // never executes. Optional failures omit the env var.
-    let responsible_raw = run_responsible_user_id_raw(store, run.id).await;
-    let env_config = agent
+    let mut env_config = agent
         .adapter_config
         .get("env")
         .cloned()
         .unwrap_or(Value::Null);
+    if let Some(chosen) = &chosen {
+        chosen.without_others(&mut env_config);
+    }
     let mut resolved = resolve_user_secret_env(
         store,
         provider.as_ref(),
@@ -1740,6 +1779,23 @@ async fn prepare_heartbeat_execution(
             None => ctx.env.remove(key),
         };
     }
+    let mut account = None;
+    if let Some(chosen) = chosen {
+        let is_trusted = retain_outcome.execution_policy.is_none();
+        let lent = run_accounts::lend(
+            store,
+            provider.as_ref(),
+            host,
+            (&agent, run),
+            chosen,
+            is_trusted,
+            &mut ctx,
+        );
+        match Box::pin(lent).await {
+            Ok(ready) => account = Some(ready),
+            Err(err) => return not_prepared(store, run, &err.to_string()).await,
+        }
+    }
     let task = issue.as_ref().map(|issue| issue.id);
     run_wake::set(store, &mut ctx.env, snapshot.as_ref(), task).await?;
     if let Some(home) = &told.home {
@@ -1793,6 +1849,7 @@ async fn prepare_heartbeat_execution(
         admitted,
         interaction_comment,
         session,
+        account,
         instructions: told.text + &skills.text,
         told_at,
         wake,
@@ -1968,7 +2025,7 @@ async fn execute_heartbeat_run(
     store: &Store,
     run: &HeartbeatRun,
     prepared: PreparedHeartbeatExecution,
-    host: Option<&RunHost>,
+    (host, provider): (Option<&RunHost>, Option<&Arc<dyn SecretProvider>>),
     shutdown: &CancellationToken,
 ) -> Result<RunOutcome, ServiceError> {
     let PreparedHeartbeatExecution {
@@ -1978,6 +2035,7 @@ async fn execute_heartbeat_run(
         admitted,
         interaction_comment,
         mut session,
+        account,
         instructions,
         told_at,
         wake,
@@ -2138,7 +2196,13 @@ async fn execute_heartbeat_run(
         session: own_session,
     } = done_with;
     let billed_to = (adapter.type_id(), &ctx.env);
-    let usage = usage.map(|usage| run_costs::complete(usage, billed_to, issue.as_ref()));
+    let usage = usage.map(|mut usage| {
+        run_accounts::bill(account.as_ref(), &mut usage);
+        run_costs::complete(usage, billed_to, issue.as_ref())
+    });
+    if let Some(account) = &account {
+        run_accounts::give_back(store, provider, run, account).await;
+    }
     Box::pin(run_skills::clear(host, run)).await;
     // Before the run is over, as the next one of the agent begins with it.
     if let Some(files) = Box::pin(agent_file_copies::collect(store, host, run_id)).await {

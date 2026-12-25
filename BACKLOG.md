@@ -213,3 +213,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Costs · What Claude says it cost when it runs over ACP is not read (`usage_event` puts it under `cost`), so such a run is booked without a price. Source: P70 review. Status: open.
 - 2026-12-25 · Costs · Anthropic calls the address its costs are read from an old one and has `/v1/organizations/analytics/cost` for new programs. Source: P72 review. Status: open.
 - 2026-12-25 · Secrets · Two changes of a secret at the same time can bring back what the first one took away, as all of it is read and written again (`update_secret_metadata`). Source: P72 review. Status: open.
+- 2026-12-25 · AI accounts · A sign-in that a program renewed while the server was killed is lost with the folder of the run; it could be saved when the folder is found. Comes with signing in to plans. Source: P74. Status: open.
+- 2026-12-25 · AI accounts · A run without a usable account asks nobody for one (TS `connectionIntentService.request` with the purpose `ai`), and a new agent is not given the account it names (TS installs it). Source: P74. Status: open.

@@ -1,0 +1,518 @@
+//! A run and the account it works with (P74): it is looked for before the run
+//! begins, lent to it, and taken back when it ends.
+
+use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
+use std::sync::Arc;
+
+use paperclip_adapters::ExecCtx;
+use paperclip_db::Store;
+use paperclip_domain::{Agent, HeartbeatRun};
+use serde_json::{Value, json};
+
+use super::agent_accounts::{
+    Asking, Chosen, Named, Places, Ready, SETTING, choose, get_ready, in_the_way,
+};
+use super::agent_files::blocking;
+use super::agent_instructions::Owner;
+use super::project_checkout::RunHost;
+use super::secrets::{SecretError, SecretProvider};
+use crate::error::ApiError;
+use crate::routes_ai_connections::Opener;
+
+fn own_home() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    home.map(Into::into)
+}
+
+/// The account the agent names, when this run may work with it.
+pub(super) async fn chosen(
+    store: &Store,
+    agent: &Agent,
+    person: Option<&str>,
+    host: Option<&RunHost>,
+) -> Result<Option<Chosen>, ApiError> {
+    let Some(named) = Named::read(&agent.runtime_config[SETTING])? else {
+        return Ok(None);
+    };
+    let asking = Asking {
+        company: agent.company_id,
+        agent: Some(agent.id),
+        person,
+        is_local: host.is_some_and(RunHost::is_local_trusted),
+        adapter: agent.adapter_type.as_str(),
+        model: agent.adapter_config["model"].as_str(),
+    };
+    Ok(Some(choose(store, &named, &asking).await?))
+}
+
+/// Have the run work with it. When this fails, what is there of it goes with
+/// all else that the run had.
+pub(super) async fn lend(
+    store: &Store,
+    provider: Option<&Arc<dyn SecretProvider>>,
+    host: Option<&RunHost>,
+    (agent, run): (&Agent, &HeartbeatRun),
+    chosen: Chosen,
+    is_trusted: bool,
+    ctx: &mut ExecCtx,
+) -> Result<Ready, ApiError> {
+    let adapter = agent.adapter_type.as_str().to_owned();
+    let home = host.and_then(RunHost::home);
+    let home = home.ok_or_else(|| {
+        ApiError::validation("There is no folder where an AI account could be put for this run")
+    })?;
+    let owner = Owner::new(home, run.company_id, run.agent_id);
+    let folder = owner.account_of(run.id);
+    let (env, config, cwd) = (ctx.env.clone(), ctx.config.clone(), ctx.cwd.clone());
+    let (kind, to) = (adapter.clone(), folder.clone());
+    blocking(move || {
+        if let Some(why) = in_the_way(&env, &config, &kind, &cwd, own_home().as_deref()) {
+            return Err(why);
+        }
+        make_folder(&to).map_err(|err| {
+            ApiError::internal(format!("There is no folder for the AI account: {err}"))
+        })
+    })
+    .await?;
+    let who = Opener {
+        kind: "agent",
+        id: run.agent_id.to_string(),
+        run: Some(run.id),
+    };
+    let model = agent.adapter_config["model"].as_str();
+    let talks = owner.talks_of(&chosen.key());
+    let own = own_home();
+    let places = Places {
+        home: &folder,
+        talks: Some(&talks),
+        own_home: own.as_deref(),
+        is_trusted,
+    };
+    let provider = provider.cloned();
+    let provider =
+        provider.ok_or_else(|| SecretError::Io("The server has no key for secrets".to_owned()));
+    let company = run.company_id;
+    let ready = get_ready(
+        store,
+        provider,
+        &who,
+        company,
+        chosen,
+        (&adapter, model),
+        &places,
+    );
+    let ready = ready.await?;
+    let about = ready.chosen.about(ready.plan.as_deref());
+    store.note_run_account(run.id, &about).await?;
+    ready.lend(&mut ctx.env, &mut ctx.config, &adapter);
+    let word = format!(
+        "The run works with the AI account {:?}.",
+        ready.chosen.name()
+    );
+    let filed = store.append_run_event(
+        run.id,
+        "log",
+        Some("system"),
+        Some("info"),
+        Some(&word),
+        None,
+    );
+    if let Err(err) = filed.await {
+        tracing::error!(run_id = %run.id, ?err, "it was not filed which account a run works with");
+    }
+    Ok(ready)
+}
+
+/// The folder itself must be new, as nobody else may have put anything there.
+fn make_folder(path: &Path) -> std::io::Result<()> {
+    let mut folder = std::fs::DirBuilder::new();
+    folder.mode(0o700);
+    if let Some(above) = path.parent() {
+        std::fs::create_dir_all(above)?;
+    }
+    folder.create(path)
+}
+
+/// Say who pays for a run, as far as its account tells.
+pub(super) fn bill(account: Option<&Ready>, usage: &mut Value) {
+    match account {
+        Some(account) => account.chosen.bill(usage, account.plan.as_deref()),
+        // Only the server says that.
+        None if usage.is_object() => usage["subscriptionId"] = json!(null),
+        None => {}
+    }
+}
+
+/// Save what the program renewed. Its folder goes after this.
+pub(super) async fn give_back(
+    store: &Store,
+    provider: Option<&Arc<dyn SecretProvider>>,
+    run: &HeartbeatRun,
+    account: &Ready,
+) {
+    match account.keep_renewed(store, provider, run.company_id).await {
+        Ok(false) => {}
+        Ok(true) => tracing::info!(run_id = %run.id, "a renewed sign-in was saved"),
+        Err(err) => {
+            tracing::error!(run_id = %run.id, %err, "a renewed sign-in is lost");
+            let word = "The program renewed the sign-in of its AI account, and that could not be \
+                        saved. Sign in to the account again if it does not work any more.";
+            let (stream, level) = (Some("system"), Some("error"));
+            let filed = store.append_run_event(run.id, "log", stream, level, Some(word), None);
+            if let Err(err) = filed.await {
+                tracing::error!(run_id = %run.id, ?err, "nor was that filed");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use paperclip_adapters::Registry;
+    use paperclip_domain::HeartbeatRunStatus;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    use super::super::heartbeat::{run_once_with_shutdown, wake};
+    use super::super::secrets::global_provider;
+    use super::*;
+    use crate::routes_ai_connections::tests::{accept_all, post, stored_key};
+    use crate::routes_issues::board_user_id;
+    use crate::routes_summary_slots::tests::World;
+
+    /// A world with an agent whose program writes down what it was given.
+    async fn world(kind: &str, does: &str) -> (World, PathBuf) {
+        let mut w = World::new().await;
+        accept_all(&mut w.state);
+        w.run(
+            "UPDATE company_memberships SET membership_role = 'admin'",
+            &[],
+        )
+        .await;
+        let base = w.state.config.paperclip_home.join("work");
+        std::fs::create_dir_all(&base).unwrap();
+        let (command, told) = (base.join("program"), base.join("told.txt"));
+        let script = format!(
+            "#!/bin/sh\ncat > /dev/null\nenv > '{0}'\necho \"args $*\" >> '{0}'\n{does}\n",
+            told.display()
+        );
+        std::fs::write(&command, script).unwrap();
+        std::fs::set_permissions(&command, PermissionsExt::from_mode(0o755)).unwrap();
+        let config = json!({
+            "command": command, "cwd": base,
+            "env": { "ANTHROPIC_AUTH_TOKEN": "of-before", "TOOL": "hammer", "AWS_PROFILE": "tool" },
+        });
+        let (config, id) = (config.to_string(), w.writer.to_string());
+        w.run(
+            "UPDATE agents SET adapter_type = ?, adapter_config = ? WHERE id = ?",
+            &[kind, &config, &id],
+        )
+        .await;
+        (w, told)
+    }
+
+    async fn names(w: &World, account: Value) {
+        let settings = json!({ SETTING: account }).to_string();
+        w.run("UPDATE agents SET runtime_config = ?", &[&settings])
+            .await;
+    }
+
+    fn own(provider: &str) -> Value {
+        json!({ "provider": provider, "method": "api_key", "mode": "responsible_user" })
+    }
+
+    /// Run the agent once on a new task of this person.
+    async fn works_for(w: &World, person: &crate::auth::Actor) -> HeartbeatRun {
+        let task = w.task("Do it", "todo", person, false).await;
+        let (agent, text) = (w.writer.to_string(), task.to_string());
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&agent, &text],
+        )
+        .await;
+        let store = &w.state.store;
+        let none = json!({});
+        let run = wake(
+            store,
+            w.company,
+            w.writer,
+            Some(task),
+            "test",
+            &none,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let (person, id) = (board_user_id(person), run.id.to_string());
+        w.run(
+            "UPDATE heartbeat_runs SET responsible_user_id = ? WHERE id = ?",
+            &[&person, &id],
+        )
+        .await;
+        let host = RunHost::at(&w.state.config.paperclip_home);
+        let provider = global_provider(&w.state.config).ok();
+        let (types, on) = (Registry::new(), CancellationToken::new());
+        let done =
+            run_once_with_shutdown(store, &types, w.writer, None, provider, Some(&host), &on);
+        let done = done.await.unwrap().expect("one queued run");
+        assert_eq!(done.run.id, run.id);
+        done.run
+    }
+
+    fn folder(w: &World, name: &str) -> PathBuf {
+        let owner = Owner::new(&w.state.config.paperclip_home, w.company, w.writer);
+        let files = owner.managed_root();
+        files.parent().unwrap().join(name)
+    }
+
+    const TALKS: &str = "echo said >> \"$CLAUDE_CONFIG_DIR/projects/talk\"\n\
+        echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\
+        \"session_id\":\"s1\",\"total_cost_usd\":0.5,\
+        \"usage\":{\"input_tokens\":10,\"output_tokens\":5}}'";
+
+    #[tokio::test]
+    async fn a_run_works_with_the_account_of_its_person_and_leaves_no_key() {
+        let (w, told) = world("claude_local", TALKS).await;
+        names(&w, own("anthropic")).await;
+        let body = json!({
+            "provider": "anthropic", "method": "api_key", "name": "Mine",
+            "ownership": "personal", "apiKey": "key-of-ann", "allAgents": true,
+        });
+        let account = post(&w.state, w.ann.clone(), w.company, body)
+            .await
+            .unwrap();
+        for times in 1..3 {
+            let run = works_for(&w, &w.ann).await;
+            let said = std::fs::read_to_string(&told).unwrap();
+            assert_eq!(run.status, HeartbeatRunStatus::Succeeded, "{:?}", run.error);
+            assert!(said.contains("ANTHROPIC_API_KEY=key-of-ann\n"), "{said}");
+            assert!(!said.contains("of-before"), "{said}");
+            // What its tools need stays.
+            assert!(said.contains("TOOL=hammer\n") && said.contains("AWS_PROFILE=tool\n"));
+            assert!(said.contains("--setting-sources user"), "{said}");
+            assert!(said.contains(&format!("run-accounts/{}/provider", run.id)));
+            // The key is gone, and the talks are still there.
+            assert_eq!(
+                std::fs::read_dir(folder(&w, "run-accounts"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+            let mut talks = std::fs::read_dir(folder(&w, "account-talks")).unwrap();
+            let talk = talks.next().unwrap().unwrap().path().join("talk");
+            assert!(talks.next().is_none());
+            assert_eq!(
+                std::fs::read_to_string(talk).unwrap().lines().count(),
+                times
+            );
+            let context: String =
+                sqlx::query_scalar("SELECT context_snapshot FROM heartbeat_runs WHERE id = ?")
+                    .bind(run.id.to_string())
+                    .fetch_one(w.state.store.pool())
+                    .await
+                    .unwrap();
+            let context: Value = serde_json::from_str(&context).unwrap();
+            let about = &context[SETTING];
+            assert_eq!(about["connectionId"], account["connectionId"]);
+            assert_eq!(about["mode"], "responsible_user");
+            assert!(!context.to_string().contains("key-of-ann"));
+        }
+        let billed: Vec<(String, String)> =
+            sqlx::query_as("SELECT biller, billing_type FROM cost_events")
+                .fetch_all(w.state.store.pool())
+                .await
+                .unwrap();
+        let paid = ("anthropic".to_owned(), "metered_api".to_owned());
+        assert_eq!(billed, [paid.clone(), paid]);
+
+        // Ben has none, and gets that of nobody else.
+        std::fs::remove_file(&told).unwrap();
+        let run = works_for(&w, &w.ben).await;
+        assert_eq!(run.status, HeartbeatRunStatus::Failed);
+        let why = run.error.unwrap();
+        assert!(why.contains("choose your personal default"), "{why}");
+        assert!(!told.exists());
+    }
+
+    #[tokio::test]
+    async fn a_key_does_not_go_where_the_settings_of_a_project_say() {
+        let (w, told) = world("claude_local", TALKS).await;
+        names(&w, own("anthropic")).await;
+        let body = json!({
+            "provider": "anthropic", "method": "api_key", "name": "Mine",
+            "ownership": "personal", "apiKey": "key-of-ann", "allAgents": true,
+        });
+        post(&w.state, w.ann.clone(), w.company, body)
+            .await
+            .unwrap();
+        let project = told.parent().unwrap().join(".claude");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join("settings.json"),
+            "{\"env\":{\"ANTHROPIC_AUTH_TOKEN\":\"x\"}}",
+        )
+        .unwrap();
+        let run = works_for(&w, &w.ann).await;
+        assert_eq!(run.status, HeartbeatRunStatus::Failed);
+        assert!(run.error.unwrap().contains("settings.json"));
+        assert!(!told.exists());
+        assert!(!folder(&w, "run-accounts").exists());
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_a_program_renews_is_kept() {
+        let auth = |token: &str, at: &str| {
+            json!({ "tokens": { "account_id": "acc", "refresh_token": token }, "last_refresh": at })
+                .to_string()
+        };
+        let old = auth("first", "2026-01-01T00:00:00Z");
+        let new = auth("second", "2026-01-02T00:00:00Z");
+        let does = format!("printf '%s' '{new}' > \"$CODEX_HOME/auth.json\"");
+        let (w, told) = world("codex_local", &does).await;
+        names(&w, own("openai")).await;
+        let body = json!({
+            "provider": "openai", "method": "api_key", "name": "Plan",
+            "ownership": "personal", "apiKey": old, "allAgents": true,
+        });
+        let account = post(&w.state, w.ann.clone(), w.company, body)
+            .await
+            .unwrap();
+        // Nobody can sign in to a plan here yet.
+        let config = json!({
+            "ai": { "provider": "openai", "method": "subscription" },
+            "aiIsolatedSubscription": true,
+        });
+        let config = config.to_string();
+        w.run("UPDATE tool_connections SET config = ?", &[&config])
+            .await;
+        works_for(&w, &w.ann).await;
+        let said = std::fs::read_to_string(&told).unwrap();
+        assert!(!said.contains("OPENAI_API_KEY"), "{said}");
+        let grant = account["grantId"].as_str().unwrap();
+        let (_, kept) = stored_key(&w.state, w.company, grant).await;
+        assert_eq!(kept, new);
+        // The same again is no change.
+        works_for(&w, &w.ann).await;
+        let version: i64 = sqlx::query_scalar("SELECT version FROM company_secrets")
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(version, 2);
+        let plans: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_subscriptions")
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert!(plans >= 1);
+    }
+
+    #[tokio::test]
+    async fn an_account_is_only_for_whom_it_is_shared_with() {
+        let (w, _) = world("claude_local", "true").await;
+        let of = |ownership: &str, key: &str| {
+            json!({
+                "provider": "anthropic", "method": "api_key", "name": key,
+                "ownership": ownership, "apiKey": key, "agentIds": [w.writer],
+            })
+        };
+        let save = async |body: Value| {
+            let saved = post(&w.state, w.ann.clone(), w.company, body)
+                .await
+                .unwrap();
+            let named = |mode: &str| {
+                Named::read(&json!({
+                    "provider": "anthropic", "method": "api_key", "mode": mode,
+                    "connectionId": saved["connectionId"], "grantId": saved["grantId"],
+                }))
+                .unwrap()
+                .unwrap()
+            };
+            (named("shared"), named("delegated"))
+        };
+        let (ann, ben) = (board_user_id(&w.ann), board_user_id(&w.ben));
+        let nobody = Uuid::new_v4().to_string();
+        let tries = async |named: &Named, person: Option<&str>, agent: Uuid| {
+            let asking = Asking {
+                company: w.company,
+                agent: Some(agent),
+                person,
+                is_local: false,
+                adapter: "claude_local",
+                model: None,
+            };
+            let tried = choose(&w.state.store, named, &asking).await;
+            tried.map_or_else(|err| err.status().as_u16(), |_| 200)
+        };
+        let (shared, wrong) = save(of("shared", "for-all")).await;
+        for (person, status) in [
+            (Some(&*ann), 200),
+            (Some(&*ben), 200),
+            (Some(&*nobody), 403),
+            // It is not the one of whoever has a server for themselves.
+            (Some("local-board"), 403),
+            (None, 422),
+        ] {
+            assert_eq!(tries(&shared, person, w.writer).await, status, "{person:?}");
+        }
+        // Said to be somebody's own, and for an agent that does not have it.
+        assert_eq!(tries(&wrong, Some(&ann), w.writer).await, 403);
+        assert_eq!(tries(&shared, Some(&ann), Uuid::new_v4()).await, 403);
+
+        let (wrong, own) = save(of("personal", "of-ann")).await;
+        assert_eq!(tries(&own, Some(&ann), w.writer).await, 200);
+        assert_eq!(tries(&own, Some(&ben), w.writer).await, 403);
+        assert_eq!(tries(&wrong, Some(&ann), w.writer).await, 403);
+        w.run("UPDATE connection_grants SET status = 'revoked'", &[])
+            .await;
+        assert_eq!(tries(&own, Some(&ann), w.writer).await, 422);
+        w.run("UPDATE connection_grants SET status = 'active'", &[])
+            .await;
+        w.run(
+            "UPDATE company_memberships SET status = 'archived' WHERE principal_id = ?",
+            &[&ann],
+        )
+        .await;
+        assert_eq!(tries(&own, Some(&ann), w.writer).await, 403);
+        assert_eq!(tries(&shared, Some(&ben), w.writer).await, 200);
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_not_given_the_account_of_somebody_else() {
+        let (w, _) = world("claude_local", "true").await;
+        let body = json!({
+            "provider": "anthropic", "method": "api_key", "name": "Mine",
+            "ownership": "personal", "apiKey": "of-ann", "agentIds": [w.writer],
+        });
+        let saved = post(&w.state, w.ann.clone(), w.company, body)
+            .await
+            .unwrap();
+        let one = json!({
+            "provider": "anthropic", "method": "api_key", "mode": "delegated",
+            "connectionId": saved["connectionId"], "grantId": saved["grantId"],
+        });
+        let agent = w.state.store.get_agent(w.writer).await.unwrap();
+        let tries = async |actor: &crate::auth::Actor, account: Value| {
+            let body = json!({ "runtimeConfig": { SETTING: account } });
+            let checked = crate::routes_core::check_account(&w.state, actor, &agent, &body).await;
+            checked.map_or_else(|err| err.status().as_u16(), |()| 200)
+        };
+        assert_eq!(tries(&w.ann, one.clone()).await, 200);
+        assert_eq!(tries(&w.ben, one.clone()).await, 403);
+        assert_eq!(tries(&w.ben, own("anthropic")).await, 200);
+        assert_eq!(tries(&w.ben, own("openai")).await, 422);
+        assert_eq!(tries(&w.ben, json!({ "mode": "shared" })).await, 422);
+        // It is there from the start, with all else that a run goes by.
+        let company = w.state.store.get_company(w.company).await.unwrap();
+        let runtime = json!({ SETTING: own("anthropic"), "heartbeat": { "intervalSec": 60 } });
+        let body = json!({
+            "name": "New", "adapterType": "claude_local", "runtimeConfig": runtime,
+        });
+        let new = crate::routes_core::hire(&w.state, &w.ann, &company, body, None);
+        assert_eq!(new.await.unwrap().runtime_config, runtime);
+    }
+}

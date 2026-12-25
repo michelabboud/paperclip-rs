@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine;
+use paperclip_db::AiConnectionRow;
 use paperclip_db::subscriptions::{PlanConnection, PlanIdentity};
 use serde_json::{Value, json};
 use time::Duration;
@@ -173,6 +174,22 @@ pub(crate) async fn identify(
     })
 }
 
+/// What a subscription is found by.
+pub(crate) fn plan_connection(
+    company: Uuid,
+    row: &AiConnectionRow,
+    provider: &str,
+    credential: &str,
+) -> PlanConnection {
+    PlanConnection {
+        company,
+        connection: row.connection_id.clone(),
+        grant: row.grant_id.clone(),
+        provider: provider.to_owned(),
+        credential_key: digest(company, provider, &["credential", credential]),
+    }
+}
+
 async fn look_at(
     state: &AppState,
     actor: &Actor,
@@ -180,13 +197,7 @@ async fn look_at(
     of: &PlanAccount,
 ) -> Result<(), ApiError> {
     let credential = open_credential(state, actor, company, person, &of.row).await?;
-    let connection = PlanConnection {
-        company,
-        connection: of.row.connection_id.clone(),
-        grant: of.row.grant_id.clone(),
-        provider: of.provider.clone(),
-        credential_key: digest(company, &of.provider, &["credential", &credential]),
-    };
+    let connection = plan_connection(company, &of.row, &of.provider, &credential);
     let store = &state.store;
     let plan = store.register_plan(&connection, None).await?;
     let asking = state.plan_looks.asking.acquire().await;
