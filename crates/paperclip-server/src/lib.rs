@@ -148,6 +148,7 @@ pub mod routes_summary_slots;
 pub mod routes_task_batches;
 pub mod routes_task_claims;
 pub mod routes_task_documents;
+pub mod routes_task_drain;
 pub mod routes_task_handling;
 pub mod routes_task_moves;
 pub mod routes_task_questions;
@@ -264,6 +265,8 @@ pub struct AppState {
     /// chain: PAPERCLIP_AGENT_JWT_SECRET → BETTER_AUTH_SECRET →
     /// config signing secret); None disables mint/verify.
     pub runtime_tools_secret: Option<String>,
+    /// Whether new work of agents is held back.
+    pub drain: services::task_drain::TaskDrain,
     /// Held while the database is copied.
     pub(crate) copying: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// How it was with the copies when it was last looked.
@@ -371,6 +374,7 @@ impl AppState {
                 })
                 .unwrap_or_else(|| "local-host".to_owned()),
             trusted_runtime_host,
+            drain: Default::default(),
             copying: std::sync::Arc::default(),
             copies_seen: std::sync::Arc::default(),
             log_bell: std::sync::Arc::default(),
@@ -484,6 +488,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_task_questions::routes())
         .merge(routes_schedules::routes())
         .merge(routes_database_backups::routes())
+        .merge(routes_task_drain::routes())
         .merge(routes_schemas::routes())
         .merge(routes_program_posts::routes())
         .merge(routes_sign_in::routes())
@@ -2429,6 +2434,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/instance/database-backups",
         &["post"],
         "Copy the database now",
+    ),
+    (
+        "/api/instance/task-drain",
+        &["get", "post", "delete"],
+        "See, begin and end that new work of agents is held back",
+    ),
+    (
+        "/api/instance/task-drain/status",
+        &["post"],
+        "The same for the cloud, which signs what it asks",
     ),
     (
         "/api/instance/lifecycle",

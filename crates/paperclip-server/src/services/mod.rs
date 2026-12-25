@@ -91,6 +91,7 @@ pub(crate) mod summary_text;
 pub(crate) mod svg;
 pub(crate) mod task_blockers;
 pub(crate) mod task_data;
+pub mod task_drain;
 pub(crate) mod task_giving;
 pub mod task_monitors;
 pub(crate) mod task_sessions;

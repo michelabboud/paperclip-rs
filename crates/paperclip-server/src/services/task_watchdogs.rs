@@ -487,6 +487,9 @@ pub async fn watch(state: AppState, every: Duration, shutdown: CancellationToken
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
+        let Some(_under_way) = state.drain.wake() else {
+            continue;
+        };
         match look_at_all(&state, now()).await {
             Ok(0) => {}
             Ok(count) => tracing::info!(count, "watchdogs look at what stands still"),

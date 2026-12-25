@@ -90,6 +90,11 @@ fn phase_of(run: &ShownRun, now: OffsetDateTime) -> Phase {
                 "Another run works in the same workspace. \
                  This turn starts automatically when that one finishes.",
             ),
+            Some(WaitsFor::Maintenance) => waits(
+                "Waiting for maintenance",
+                "task_drain",
+                "This turn will start automatically when maintenance finishes.",
+            ),
         },
         _ => phase("failed", "Failed"),
     }
@@ -378,6 +383,8 @@ mod tests {
         );
         one.waits_for = Some(WaitsFor::Workspace);
         assert_eq!(at(&one), "queued|Waiting for workspace|workspace_busy");
+        one.waits_for = Some(WaitsFor::Maintenance);
+        assert_eq!(at(&one), "queued|Waiting for maintenance|task_drain");
         let mut one = run("running");
         one.is_confirmed = true;
         assert_eq!(at(&one), "working|Working|-");

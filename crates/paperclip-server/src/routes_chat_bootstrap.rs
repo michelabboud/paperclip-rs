@@ -526,7 +526,8 @@ async fn read_chat_bootstrap_item(
     let ids = store.live_run_ids_of(issue.company_id, issue.id);
     let ids = ids.await.map_err(|_| internal_error())?;
     let runs = store.shown_runs(issue.company_id, &ids);
-    let runs = runs.await.map_err(|_| internal_error())?;
+    let mut runs = runs.await.map_err(|_| internal_error())?;
+    state.drain.tell(&mut runs);
     let (now, with_wakeup) = (paperclip_domain::now(), exposure != Exposure::Redact);
     let live_runs = runs.iter().map(|run| on_task(run, now, with_wakeup));
     let live_runs: Vec<Value> = live_runs.collect();

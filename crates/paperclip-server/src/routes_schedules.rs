@@ -560,6 +560,9 @@ pub async fn watch(state: AppState) {
             () = state.shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
+        let Some(_under_way) = state.drain.planned() else {
+            continue;
+        };
         while !state.shutdown.is_cancelled() {
             match post_one(&state).await {
                 Ok(true) => {}

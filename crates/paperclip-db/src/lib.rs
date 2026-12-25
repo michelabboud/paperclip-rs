@@ -47,6 +47,7 @@ pub mod fast_responses;
 pub mod feedback_votes;
 pub mod grant_renewal;
 pub mod inbox_agents;
+mod instance_log;
 pub mod issue_privacy;
 pub mod link_previews;
 pub mod live_runs;

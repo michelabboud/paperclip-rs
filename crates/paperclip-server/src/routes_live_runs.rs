@@ -94,7 +94,8 @@ async fn of_company(
         }
         ids
     };
-    let runs = store.shown_runs(company, &ids).await?;
+    let mut runs = store.shown_runs(company, &ids).await?;
+    state.drain.tell(&mut runs);
     let ids: BTreeSet<Uuid> = runs.iter().filter_map(|run| run.id.parse().ok()).collect();
     let scope = require_read_scope(&actor)?;
     let readable = store.readable_run_ids(company, &scope, &ids).await?;
@@ -114,7 +115,8 @@ async fn of_task(State(state): State<AppState>, actor: Actor, Path(task): Path<S
     let task = load_issue_by_ref(&state, &actor, &task).await?;
     let store = &state.store;
     let ids = store.live_run_ids_of(task.company_id, task.id).await?;
-    let runs = store.shown_runs(task.company_id, &ids).await?;
+    let mut runs = store.shown_runs(task.company_id, &ids).await?;
+    state.drain.tell(&mut runs);
     let is_person = matches!(actor, Actor::Board { .. });
     let now = paperclip_domain::now();
     let rows = runs.iter().map(|run| on_task(run, now, is_person));
@@ -129,7 +131,8 @@ async fn active_of_task(
     let task = load_issue_by_ref(&state, &actor, &task).await?;
     let store = &state.store;
     let ids = store.live_run_ids_of(task.company_id, task.id).await?;
-    let runs = store.shown_runs(task.company_id, &ids).await?;
+    let mut runs = store.shown_runs(task.company_id, &ids).await?;
+    state.drain.tell(&mut runs);
     let is_person = matches!(actor, Actor::Board { .. });
     let run = active(&task, &runs).map(|run| on_task(run, paperclip_domain::now(), is_person));
     Ok(Json(run.unwrap_or_default()))
@@ -143,7 +146,8 @@ async fn standing(State(state): State<AppState>, actor: Actor, Path(task): Path<
     let Some(id) = id.await? else {
         return Ok(Json(Value::Null));
     };
-    let runs = store.shown_runs(company, &[id]).await?;
+    let mut runs = store.shown_runs(company, &[id]).await?;
+    state.drain.tell(&mut runs);
     let Some(run) = runs.first() else {
         return Ok(Json(Value::Null));
     };

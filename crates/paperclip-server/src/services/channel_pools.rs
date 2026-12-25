@@ -326,6 +326,9 @@ pub async fn watch(state: AppState) {
             _ = tick.tick() => None,
             companies = rung(&mut rings) => companies,
         };
+        let Some(_under_way) = state.drain.wake() else {
+            continue;
+        };
         let each: Vec<_> = match companies {
             None => vec![None],
             Some(some) => some.into_iter().map(Some).collect(),

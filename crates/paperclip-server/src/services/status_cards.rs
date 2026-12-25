@@ -887,6 +887,9 @@ pub async fn watch(state: AppState, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
+        let Some(_under_way) = state.drain.planned() else {
+            continue;
+        };
         if let Err(err) = write_due(&state).await {
             tracing::error!(?err, "the status cards could not be looked through");
         }

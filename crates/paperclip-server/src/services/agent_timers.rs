@@ -43,7 +43,7 @@ pub(crate) async fn wake_due(store: &Store, at: OffsetDateTime) -> Result<usize,
     Ok(woken)
 }
 
-pub async fn watch(store: Store, every: Duration, shutdown: CancellationToken) {
+pub async fn watch(store: Store, drain: TaskDrain, every: Duration, shutdown: CancellationToken) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -51,6 +51,9 @@ pub async fn watch(store: Store, every: Duration, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
+        let Some(_under_way) = drain.wake() else {
+            continue;
+        };
         match wake_due(&store, paperclip_domain::now()).await {
             Ok(0) => {}
             Ok(count) => tracing::info!(count, "agents woken by their timers"),
