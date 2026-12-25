@@ -277,3 +277,284 @@ pub async fn watch(state: AppState) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::routes_issues::board_user_id;
+    use crate::routes_program_identity::tests::asks;
+    use crate::routes_summary_slots::tests::World;
+
+    /// A company with a key of Ann, whose channel `jobs` goes to an agent.
+    struct Shop {
+        w: World,
+        ann: String,
+        jobs: String,
+    }
+
+    impl Shop {
+        async fn new(most: u32) -> Self {
+            let w = World::new().await;
+            let ann = w.limited_key(None, None).await;
+            let mut shop = Self {
+                w,
+                ann,
+                jobs: String::new(),
+            };
+            let pool = json!({ "agentId": shop.w.writer, "maxConcurrency": most });
+            let new = json!({ "path": "jobs", "queueConfig": { "managedPool": pool } });
+            let made = shop.asks("POST", "", new).await;
+            assert_eq!(made.0, 201, "{}", made.1);
+            assert_eq!(made.1["queueConfig"]["managedPool"], pool);
+            shop.jobs = made.1["id"].as_str().unwrap().to_owned();
+            shop
+        }
+
+        async fn asks(&self, how: &str, more: &str, body: Value) -> (u16, Value) {
+            let at = format!("/api/companies/{}/channels{more}", self.w.company);
+            asks(&self.w, Some(&self.ann), (how, &at), body).await
+        }
+
+        async fn sets(&self, mut change: Value) -> (u16, Value) {
+            change["channel"] = json!("jobs");
+            self.asks("PATCH", "", change).await
+        }
+
+        /// A task that is ready in the channel.
+        async fn files(&self, title: &str, by: &Actor) -> Uuid {
+            let task = self.w.task(title, "todo", by, false).await;
+            let sql = "UPDATE issues SET channel_id = ? WHERE id = ?";
+            self.w.run(sql, &[&self.jobs, &task.to_string()]).await;
+            task
+        }
+
+        async fn hands_out(&self) -> usize {
+            let mut held = Held::new();
+            let company = Some(self.w.company);
+            hand_out(&self.w.state, company, &mut held).await.unwrap()
+        }
+
+        async fn has(&self, task: Uuid) -> bool {
+            let issue = self.w.state.store.get_issue(task).await.unwrap();
+            issue.assignee_agent_id == Some(self.w.writer)
+        }
+
+        async fn set(&self, sql: &'static str, task: Uuid) {
+            self.w.run(sql, &[&task.to_string()]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_tasks_go_to_the_agent_as_far_as_it_has_room() {
+        let s = Shop::new(1).await;
+        let first = s.files("First", &s.w.ann).await;
+        let urgent = s.files("Urgent", &s.w.ben).await;
+        s.set(
+            "UPDATE issues SET priority = 'critical' WHERE id = ?",
+            urgent,
+        )
+        .await;
+        assert_eq!(s.hands_out().await, 1);
+        assert!(s.has(urgent).await && !s.has(first).await);
+        // The run speaks for Ben, who wrote what it is told.
+        let person: Option<String> = sqlx::query_scalar(
+            "SELECT responsible_user_id FROM heartbeat_runs WHERE issue_id = ? AND status = 'queued'",
+        )
+        .bind(urgent.to_string())
+        .fetch_one(s.w.state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(person, Some(board_user_id(&s.w.ben)));
+        let last: String =
+            sqlx::query_scalar("SELECT type FROM board_events ORDER BY seq DESC LIMIT 1")
+                .fetch_one(s.w.state.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(last, "task.assigned");
+
+        assert_eq!(s.hands_out().await, 0);
+        s.set("UPDATE issues SET status = 'done' WHERE id = ?", urgent)
+            .await;
+        assert_eq!(s.hands_out().await, 1);
+        assert!(s.has(first).await);
+
+        let more = [
+            s.files("Third", &s.w.ann).await,
+            s.files("Fourth", &s.w.ann).await,
+        ];
+        let pool = json!({ "agent": "@Summarizer", "maxConcurrency": 3 });
+        let told = s.sets(json!({ "managedPool": pool })).await;
+        assert_eq!(told.0, 200, "{}", told.1);
+        assert_eq!(s.hands_out().await, 2);
+        assert!(s.has(more[0]).await && s.has(more[1]).await);
+    }
+
+    #[tokio::test]
+    async fn some_tasks_are_passed_over() {
+        let s = Shop::new(100).await;
+        let ann = &s.w.ann;
+        for spoil in [
+            "UPDATE issues SET source_trust = '{\"level\":\"untrusted\"}' WHERE id = ?",
+            "UPDATE issues SET status = 'backlog' WHERE id = ?",
+            "UPDATE issues SET channel_id = NULL WHERE id = ?",
+            "UPDATE issues SET hidden_at = '2026-01-01T00:00:00.000Z' WHERE id = ?",
+            "UPDATE issues SET execution_policy = \
+             '{\"authorizationPolicy\":{\"assignmentPolicy\":{\"mode\":\"protected\"}}}' WHERE id = ?",
+        ] {
+            let task = s.files("Not this", ann).await;
+            s.set(spoil, task).await;
+            assert_eq!(s.hands_out().await, 0, "{spoil}");
+        }
+        // Neither Ann nor the agent could read it.
+        let private = s.w.task("Private", "todo", &s.w.ben, true).await;
+        let sql = "UPDATE issues SET channel_id = ? WHERE id = ?";
+        s.w.run(sql, &[&s.jobs, &private.to_string()]).await;
+        assert_eq!(s.hands_out().await, 0);
+
+        // What it gives back each time does not go round for ever.
+        let task = s.files("Hard", ann).await;
+        let mut count = 0;
+        while s.hands_out().await == 1 {
+            count += 1;
+            assert!(count <= MOST_AMONG_AGENTS);
+            s.w.end_runs().await;
+            s.set(
+                "UPDATE issues SET assignee_agent_id = NULL WHERE id = ?",
+                task,
+            )
+            .await;
+        }
+        assert_eq!(count, MOST_AMONG_AGENTS);
+    }
+
+    #[tokio::test]
+    async fn it_ends_with_the_right_to_give_tasks() {
+        let s = Shop::new(100).await;
+        let task = s.files("One", &s.w.ann).await;
+        for (stop, go) in [
+            (
+                "UPDATE agents SET status = 'paused'",
+                "UPDATE agents SET status = 'idle'",
+            ),
+            (
+                "UPDATE channels SET archived_at = '2026-01-01T00:00:00.000Z'",
+                "UPDATE channels SET archived_at = NULL",
+            ),
+            (
+                "UPDATE channels SET visibility = 'private'",
+                "UPDATE channels SET visibility = 'open'",
+            ),
+            (
+                "UPDATE company_memberships SET status = 'archived' WHERE principal_type = 'user'",
+                "UPDATE company_memberships SET status = 'active' WHERE principal_type = 'user'",
+            ),
+            (
+                "UPDATE board_api_keys SET revoked_at = '2026-01-01T00:00:00.000Z'",
+                "UPDATE board_api_keys SET revoked_at = NULL",
+            ),
+        ] {
+            s.w.run(stop, &[]).await;
+            assert_eq!(s.hands_out().await, 0, "{stop}");
+            s.w.run(go, &[]).await;
+        }
+        for rules in [
+            json!({ "allowedRoles": ["designer"] }),
+            json!({ "allowedRoles": [], "allowedAgentIds": [Uuid::new_v4()] }),
+        ] {
+            let told = s.sets(json!({ "queueConfig": rules })).await;
+            assert_eq!(told.0, 200, "{}", told.1);
+            assert!(told.1["queueConfig"]["managedPool"].is_object());
+            assert_eq!(s.hands_out().await, 0, "{rules}");
+        }
+        let told = s.sets(json!({ "queueConfig": { "allowedAgentIds": [] } }));
+        assert_eq!(told.await.0, 200);
+        assert_eq!(s.hands_out().await, 1);
+        assert!(s.has(task).await);
+
+        for none in [
+            json!({ "managedPool": null }),
+            json!({ "queueConfig": null }),
+        ] {
+            let told = s.sets(none).await;
+            assert_eq!(told.0, 200, "{}", told.1);
+            assert!(told.1["queueConfig"].get("managedPool").is_none());
+            s.files("More", &s.w.ann).await;
+            assert_eq!(s.hands_out().await, 0);
+            let pool = json!({ "agent": s.w.writer, "maxConcurrency": 100 });
+            assert_eq!(s.sets(json!({ "managedPool": pool })).await.0, 200);
+            assert_eq!(s.hands_out().await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn who_can_have_tasks_handed_out_to_whom() {
+        let s = Shop::new(1).await;
+        let pool = json!({ "managedPool": { "agent": s.w.writer } });
+        for (wrong, status) in [
+            (json!({ "agent": s.w.writer, "maxConcurrency": 0 }), 422),
+            (json!({ "agent": s.w.writer, "maxConcurrency": 101 }), 422),
+            (json!({ "agent": s.w.writer, "more": 1 }), 422),
+            (json!({ "agent": "nobody" }), 404),
+            (json!({ "agent": Uuid::new_v4() }), 404),
+        ] {
+            let told = s.sets(json!({ "managedPool": wrong })).await;
+            assert_eq!(told.0, status, "{wrong}: {}", told.1);
+        }
+        let policy = |policy: Value| json!({ "authorizationPolicy": policy }).to_string();
+        let writer = s.w.writer.to_string();
+        let sql = "UPDATE agents SET permissions = ? WHERE id = ?";
+        let closed = policy(json!({ "protectedAgent": { "blockAssignment": true } }));
+        s.w.run(sql, &[&closed, &writer]).await;
+        assert_eq!(s.sets(pool.clone()).await.0, 403);
+        s.w.run(sql, &["{}", &writer]).await;
+        assert_eq!(s.sets(pool.clone()).await.0, 200);
+
+        // Whoever may only file cannot have an agent work on it.
+        let limits = json!({ "actions": ["post", "read"] });
+        let poster = s.w.limited_key(Some(limits), None).await;
+        let at = format!("/api/companies/{}/channels", s.w.company);
+        let queue = json!({ "managedPool": { "agentId": s.w.writer, "maxConcurrency": 1 } });
+        let new = json!({ "path": "mine", "queueConfig": queue });
+        let told = asks(&s.w, Some(&poster), ("POST", &at), new).await;
+        assert_eq!(told.0, 403, "{}", told.1);
+
+        // Its agent has to be in a private channel.
+        let new = json!({ "path": "closed", "visibility": "private", "queueConfig": queue });
+        assert_eq!(s.asks("POST", "", new.clone()).await.0, 403);
+        let bare = json!({ "path": "closed", "visibility": "private" });
+        assert_eq!(s.asks("POST", "", bare).await.0, 201);
+        let member = json!({ "channel": "closed", "agent": s.w.writer });
+        assert_eq!(s.asks("POST", "/members", member).await.0, 201);
+        let told = s.asks("POST", "", new).await;
+        assert_eq!(told.0, 201, "{}", told.1);
+    }
+
+    #[test]
+    fn a_policy_can_keep_work_away() {
+        for (policy, takes) in [
+            (json!({}), true),
+            (json!({ "assignmentPolicy": {} }), true),
+            (
+                json!({ "agentVisibility": { "mode": "discoverable" } }),
+                true,
+            ),
+            (json!({ "agentVisibility": { "mode": "private" } }), false),
+            (json!({ "agentVisibility": { "mode": "new" } }), false),
+            (
+                json!({ "assignmentPolicy": { "mode": "protected" } }),
+                false,
+            ),
+            (
+                json!({ "protectedAgent": { "requiresApproval": true } }),
+                false,
+            ),
+            (json!({ "managedBy": "x" }), false),
+            (json!({ "assignmentPolicy": {}, "more": 1 }), false),
+            (json!("all"), false),
+        ] {
+            assert_eq!(takes_any_work(&policy), takes, "{policy}");
+        }
+    }
+}

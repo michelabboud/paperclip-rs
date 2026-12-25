@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A channel can hand its ready tasks to an agent, so many at a time. The agent
+  works for the person whose task it is.
 - On the board, too, tasks have labels with values, data, a channel and what
   their result has to be like. Data can be written into a description or a
   comment. An agent ends a task that asks for a result only with one.
