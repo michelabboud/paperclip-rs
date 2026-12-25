@@ -40,7 +40,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Who runs the instance chooses the model, not the company.
-fn is_operators(config: &Config) -> bool {
+pub(crate) fn is_operators(config: &Config) -> bool {
     config.cloud_managed || config.general_hidden_fields.contains(FAST_RESPONSES_HIDDEN)
 }
 
@@ -279,7 +279,7 @@ async fn history(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::routes_ai_connections::tests::{create_state, person, post, session_board, shared};
     use crate::services::model_http::tests::Canned;
@@ -290,17 +290,17 @@ mod tests {
 
     const ACK: &str = "I will look at the border around the settings panel.";
 
-    struct Office {
-        state: AppState,
-        fake: Arc<Canned>,
-        company: Uuid,
-        owner: Actor,
+    pub(crate) struct Office {
+        pub state: AppState,
+        pub fake: Arc<Canned>,
+        pub company: Uuid,
+        pub owner: Actor,
         connection: String,
         grant: String,
     }
 
     impl Office {
-        async fn new(reply: Result<Reply, Lost>) -> Self {
+        pub(crate) async fn new(reply: Result<Reply, Lost>) -> Self {
             let (mut state, _keys, company) = create_state(Ok(())).await;
             let fake = Canned::new(reply);
             state.model_http = fake.clone();
@@ -323,7 +323,7 @@ mod tests {
             office
         }
 
-        async fn flag(&self, on: bool) {
+        pub(crate) async fn flag(&self, on: bool) {
             let on = json!({ "enableFastResponses": on });
             let _ = self
                 .state
@@ -337,7 +337,7 @@ mod tests {
             (State(self.state.clone()), Path(self.company.to_string()))
         }
 
-        fn chosen(&self, enabled: bool) -> Value {
+        pub(crate) fn chosen(&self, enabled: bool) -> Value {
             json!({ "enabled": enabled, "connectionId": self.connection, "grantId": self.grant,
                     "model": " gpt-6-luna " })
         }
@@ -347,7 +347,7 @@ mod tests {
             settings(state, actor.clone(), path).await.unwrap().0
         }
 
-        async fn set(&self, actor: &Actor, body: Value) -> Result<Value, ApiError> {
+        pub(crate) async fn set(&self, actor: &Actor, body: Value) -> Result<Value, ApiError> {
             let (state, path) = self.at();
             let done = configure(state, actor.clone(), path, Json(body)).await;
             done.map(|Json(found)| found)
@@ -446,14 +446,14 @@ mod tests {
             all
         }
 
-        async fn sql(&self, sql: &'static str) {
+        pub(crate) async fn sql(&self, sql: &'static str) {
             sqlx::query(sql)
                 .execute(self.state.store.pool())
                 .await
                 .unwrap();
         }
 
-        async fn one(&self, sql: &'static str) -> String {
+        pub(crate) async fn one(&self, sql: &'static str) -> String {
             sqlx::query_scalar(sql)
                 .fetch_one(self.state.store.pool())
                 .await
@@ -477,7 +477,7 @@ mod tests {
         }
     }
 
-    fn says(text: &str) -> Result<Reply, Lost> {
+    pub(crate) fn says(text: &str) -> Result<Reply, Lost> {
         Ok(Reply {
             status: 200,
             request_id: None,

@@ -23,7 +23,8 @@ use super::{
 
 /// So many are closed at a time.
 const CHUNK: i64 = 50;
-const TABLE: &str = "company_fast_responses";
+/// What a company chose. The summaries are written with the same.
+pub(super) const TABLE: &str = "company_fast_responses";
 const KIND: Kind = Kind {
     usage: "fast_response",
     key: "fast-response",

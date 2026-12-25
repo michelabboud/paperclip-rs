@@ -13,6 +13,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::responsibility_summaries as summaries;
 use super::shared_account::{self, Fits, NotUsable, booked, opened, usage_json};
 use super::text_provider::{Route, TextOutcome, TextRequest, write};
 use super::trust_preset::redact_quarantined_body;
@@ -35,7 +36,7 @@ const MOST_CHARACTERS: usize = 320;
 /// A message is not made shorter than this.
 const LEAST_BYTES: usize = 32;
 
-const FEATURE: &str = "enableFastResponses";
+pub(crate) const FEATURE: &str = "enableFastResponses";
 const DISABLED: &str = "disabled";
 const NO_CONNECTION: &str = "connection_unavailable";
 const NOT_ADMITTED: &str = "not_admitted";
@@ -162,14 +163,14 @@ pub(crate) async fn usable(
     shared_account::usable(store, whose, account, FITS).await
 }
 
-struct Chosen {
-    settings: FastSettings,
-    account: AiConnectionRow,
-    route: Route,
+pub(crate) struct Chosen {
+    pub settings: FastSettings,
+    pub account: AiConnectionRow,
+    pub route: Route,
 }
 
 /// `agent` is in whose name something is written, if any.
-async fn chosen(
+pub(crate) async fn chosen(
     state: &AppState,
     (company, person): (Uuid, &str),
     agent: Option<Uuid>,
@@ -409,6 +410,7 @@ pub(crate) async fn close_forgotten(
     store.close_forgotten_fast(older).await
 }
 
+/// Look for them, and for summaries, which the same model writes.
 pub async fn watch(store: Store, shutdown: CancellationToken) {
     let mut tick = tokio::time::interval(LOOK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -421,6 +423,11 @@ pub async fn watch(store: Store, shutdown: CancellationToken) {
             Ok(0) => {}
             Ok(count) => tracing::warn!(count, "fast responses were cut off, cost unknown"),
             Err(err) => tracing::error!(%err, "could not look for fast responses cut off"),
+        }
+        match store.close_forgotten_summaries(summaries::FORGOTTEN).await {
+            Ok(0) => {}
+            Ok(count) => tracing::warn!(count, "summaries were cut off, cost unknown"),
+            Err(err) => tracing::error!(%err, "could not look for summaries cut off"),
         }
     }
 }
