@@ -56,12 +56,13 @@ const LONGEST_SIGN_IN: u64 = 64 * 1024;
 const SKEW: time::Duration = time::Duration::minutes(5);
 /// A sign-in that says it holds for longer has it wrong.
 const LONGEST_VALID: time::Duration = time::Duration::days(400);
+const SHORTEST_TOKEN: usize = 32;
 /// How often a renewed sign-in is saved again when somebody else saved one.
 const TRIES: usize = 3;
 
 /// With what a program signs in, or finds a sign-in. Those of the agent are
 /// left out when it works with an account.
-const SIGN_INS: [&str; 38] = [
+const SIGN_INS: [&str; 39] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BEDROCK_BASE_URL",
@@ -99,18 +100,21 @@ const SIGN_INS: [&str; 38] = [
     "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
     "PAPERCLIP_OPENROUTER_PROXY_URL",
     "PAPERCLIP_PI_PROVIDERS",
+    "PI_CODING_AGENT_DIR",
     "XAI_API_KEY",
 ];
 
 /// Those of clouds, which tools of an agent need too. They only go when the
 /// account is one of that cloud.
-const OF_AWS: [&str; 12] = [
+const OF_AWS: [&str; 14] = [
     "AWS_ACCESS_KEY_ID",
     "AWS_BEARER_TOKEN_BEDROCK",
     "AWS_CONFIG_FILE",
     "AWS_CONTAINER_CREDENTIALS_FULL_URI",
     "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
     "AWS_DEFAULT_PROFILE",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
     "AWS_PROFILE",
     "AWS_ROLE_ARN",
     "AWS_SECRET_ACCESS_KEY",
@@ -125,7 +129,7 @@ const OF_GOOGLE: [&str; 2] = [
 
 /// What sends a program to somebody else. A key must not go there, so that a
 /// run with an account does not start with any of them.
-const ELSEWHERE: [&str; 16] = [
+const ELSEWHERE: [&str; 19] = [
     "ANTHROPIC_BASE_URL",
     "CLAUDE_CODE_USE_ANTHROPIC_AWS",
     "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
@@ -134,14 +138,31 @@ const ELSEWHERE: [&str; 16] = [
     "CLAUDE_CODE_USE_GATEWAY",
     "CLAUDE_CODE_USE_MANTLE",
     "CLAUDE_CODE_USE_VERTEX",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
     "GOOGLE_GEMINI_BASE_URL",
+    "GOOGLE_VERTEX_BASE_URL",
     "GROK_BASE_URL",
+    "GROK_CLI_CHAT_PROXY_BASE_URL",
     "OPENAI_API_BASE",
     "OPENAI_API_BASE_URL",
     "OPENAI_BASE_URL",
     "OPENROUTER_BASE_URL",
     "PAPERCLIP_OPENCODE_PROVIDERS",
     "XAI_BASE_URL",
+];
+
+/// What has a program trust or ask somebody in between. Those of the server are
+/// fine, but not those that a project brings along.
+const IN_BETWEEN: [&str; 9] = [
+    "ALL_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_OPTIONS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "REQUESTS_CA_BUNDLE",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
 ];
 
 /// Who asks, for OpenRouter (TS `openrouter-attribution.ts`).
@@ -693,6 +714,11 @@ fn private_file(path: &Path, text: &str) -> std::io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
+/// Whether what an agent says with an account is still there for its next run.
+pub(crate) fn keeps_talks(adapter: &str) -> bool {
+    talks_of(adapter).is_some()
+}
+
 /// The folder below its own where a program keeps its talks.
 fn talks_of(adapter: &str) -> Option<&'static str> {
     match adapter {
@@ -791,13 +817,34 @@ impl Ready {
                 if provider == "google" {
                     self.set("GOOGLE_GENERATIVE_AI_API_KEY", key);
                 }
+                // Where it asks by itself. It is said all the same, as it would
+                // take another address from a file of the project.
+                let address = match provider.as_str() {
+                    "anthropic" => "https://api.anthropic.com/v1",
+                    "openai" => "https://api.openai.com/v1",
+                    "openrouter" => "https://openrouter.ai/api/v1",
+                    "xai" => "https://api.x.ai/v1",
+                    _ => "https://generativelanguage.googleapis.com/v1beta",
+                };
+                let mut options = json!({ "baseURL": address });
                 if provider == "openrouter" {
-                    let options = json!({ "apiKey": key, "headers": openrouter_headers() });
-                    let config = json!({ "provider": { "openrouter": { "options": options } } });
-                    self.set("OPENCODE_CONFIG_CONTENT", config.to_string());
+                    options["apiKey"] = json!(key);
+                    options["headers"] = openrouter_headers();
                 }
+                let mut config = json!({ "provider": {} });
+                config["provider"][&provider] = json!({ "options": options });
+                self.set("OPENCODE_CONFIG_CONTENT", config.to_string());
             }
             ("gemini_local", _) => {
+                // Files of a project only set what is not set yet. With an
+                // address, even its own, it would sign in in another way.
+                for name in [
+                    "GOOGLE_GEMINI_BASE_URL",
+                    "GOOGLE_GENAI_USE_GCA",
+                    "GOOGLE_GENAI_USE_VERTEXAI",
+                ] {
+                    self.set(name, "");
+                }
                 // It asks how to sign in even when it has a key.
                 let folder = self.home.join(".gemini");
                 private_folder(&folder)?;
@@ -982,14 +1029,44 @@ impl Ready {
             env.insert("ANTHROPIC_CUSTOM_HEADERS".to_owned(), lines.join("\n"));
         }
         if let Some(config) = config.as_object_mut() {
-            if adapter == "claude_local" {
-                // It does not read the settings of the project.
+            if ["claude_local", "opencode_local"].contains(&adapter) {
+                // They do not read the settings of the project.
                 config.insert("managedAiConnection".to_owned(), json!(true));
+            }
+            if adapter == "hermes_local" {
+                // Else it goes to whom the settings of before name.
+                let is_openrouter = self
+                    .chosen
+                    .routing
+                    .as_ref()
+                    .is_some_and(|routing| routing["kind"] == "openrouter");
+                let provider = if is_openrouter { "openrouter" } else { "auto" };
+                config.insert("provider".to_owned(), json!(provider));
             }
             if let Some(model) = &self.model {
                 config.insert("model".to_owned(), json!(model));
             }
         }
+    }
+
+    /// What must not be in the output of the program. It finds a sign-in with a
+    /// plan in a file, where nobody else would know of it.
+    pub(crate) fn hidden(&self) -> Vec<String> {
+        fn collect(value: &Value, all: &mut Vec<String>) {
+            match value {
+                // Shorter ones are names and dates.
+                Value::String(text) if text.len() >= SHORTEST_TOKEN => all.push(text.clone()),
+                Value::Array(values) => values.iter().for_each(|value| collect(value, all)),
+                Value::Object(values) => values.values().for_each(|value| collect(value, all)),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        if self.chosen.has_file() {
+            let file = serde_json::from_str(&self.credential).unwrap_or_default();
+            collect(&file, &mut all);
+        }
+        all
     }
 
     /// Save a sign-in that the program renewed. The old one may not work any
@@ -1040,7 +1117,7 @@ impl Ready {
                 return Ok(true);
             }
         }
-        Ok(false)
+        Err(cannot(&"the account changed again and again"))
     }
 }
 
@@ -1139,23 +1216,42 @@ pub(crate) fn in_the_way(
         "--api-key",
         "--auth-token",
     ];
-    if args.any(|arg| OTHERS.contains(&arg.split('=').next().unwrap_or_default())) {
+    let is_other = |arg: &str| {
+        let has_it_attached = adapter == "codex_local" && arg.starts_with("-c");
+        has_it_attached || OTHERS.contains(&arg.split('=').next().unwrap_or_default())
+    };
+    if args.any(is_other) {
         return Some(wrong(
             INCOMPATIBLE,
             "Remove authentication/configuration overrides before selecting a managed AI connection",
         ));
     }
+    if adapter == "claude_local" && config["engine"] == "acp" {
+        // It cannot be kept from reading the settings of the project.
+        return Some(wrong(
+            INCOMPATIBLE,
+            "An AI connection only goes with the CLI engine of Claude",
+        ));
+    }
     let files: &[&str] = match adapter {
         "claude_local" => &[".claude/settings.json", ".claude/settings.local.json"],
         "codex_local" => &[".codex/config.toml"],
-        _ => &[],
+        // A project can only set commands and rules for it.
+        "grok_local" => &[],
+        "gemini_local" => &[".env", ".gemini/.env", ".gemini/settings.json"],
+        // These read it, or are made with something that does.
+        _ => &[".env", ".env.local", ".env.development", ".env.production"],
     };
     // Those of the server's user are not read by a run with an account.
     let folders = cwd.ancestors().filter(|folder| Some(*folder) != own_home);
     for path in folders.flat_map(|folder| files.iter().map(move |file| folder.join(file))) {
+        let is_fine = |text: &str| match path.file_name().and_then(|name| name.to_str()) {
+            Some(name) if name.starts_with(".env") => !leads_elsewhere(text),
+            _ => !signs_in(text, adapter),
+        };
         let told = match read_small(&path, LONGEST_SETTINGS) {
             Ok(None) => continue,
-            Ok(Some(text)) if !signs_in(&text, adapter == "codex_local") => continue,
+            Ok(Some(text)) if is_fine(&text) => continue,
             Ok(Some(_)) => "has sign-in or provider settings of its own",
             Err(err) => {
                 tracing::warn!(path = %path.display(), %err, "settings of a project cannot be read");
@@ -1171,9 +1267,41 @@ pub(crate) fn in_the_way(
     None
 }
 
-/// Whether settings of a project say how to sign in.
-fn signs_in(text: &str, is_toml: bool) -> bool {
-    const WORDS: [&str; 7] = [
+/// Whether the variables of a project send a program to somebody else.
+fn leads_elsewhere(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let name = line.split(['=', ':']).next().unwrap_or_default().trim();
+        let mut all = ELSEWHERE.iter().chain(&IN_BETWEEN);
+        all.any(|other| other.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Whether settings of a project say how to sign in, or where.
+fn signs_in(text: &str, adapter: &str) -> bool {
+    let is_toml = adapter == "codex_local";
+    if is_toml && text.contains("model_providers") && text.contains("paperclip") {
+        // It would be mixed with the one that a run is given.
+        return true;
+    }
+    if adapter != "claude_local" && ["\\u", "\\U", "\\x"].iter().any(|sign| text.contains(sign)) {
+        // Whatever it says, it is not to be read here.
+        return true;
+    }
+    if adapter == "gemini_local" {
+        const OF_GEMINI: [&str; 5] = [
+            "\"auth\"",
+            "\"proxy\"",
+            "selectedAuthType",
+            "selectedType",
+            "baseUrl",
+        ];
+        return OF_GEMINI.iter().any(|word| text.contains(word));
+    }
+    const WORDS: [&str; 9] = [
+        "chatgpt_base_url",
+        "openai_base_url",
         "apiKeyHelper",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -1362,7 +1490,129 @@ mod tests {
         );
         assert_eq!(env["HOME"], home.to_string_lossy());
         assert_eq!(env["GIT_CONFIG_GLOBAL"], "/home/server/.gitconfig");
+        assert_eq!(config["managedAiConnection"], true);
         std::fs::remove_dir_all(home).unwrap();
+
+        let open = json!({ "kind": "openrouter", "protocol": "chat", "auth": "bearer" });
+        let (_, config, home) = given(chosen("openrouter", open.clone()), "hermes_local", None);
+        assert_eq!(config["provider"], "openrouter");
+        std::fs::remove_dir_all(home).unwrap();
+        let (_, config, home) = given(
+            chosen("openrouter", open),
+            "opencode_local",
+            Some("maker/big"),
+        );
+        assert_eq!(config["model"], "openrouter/maker/big");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_address_of_a_provider_is_not_left_open() {
+        for (provider, address) in [
+            ("anthropic", "https://api.anthropic.com/v1"),
+            ("openrouter", "https://openrouter.ai/api/v1"),
+        ] {
+            let model = format!("{provider}/big");
+            let of = chosen(provider, Value::Null);
+            let (env, _, home) = given(of, "opencode_local", Some(&model));
+            let told: Value = serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+            assert_eq!(told["provider"][provider]["options"]["baseURL"], address);
+            std::fs::remove_dir_all(home).unwrap();
+        }
+        let (env, _, home) = given(chosen("google", Value::Null), "gemini_local", None);
+        assert_eq!(env["GEMINI_API_KEY"], "the-key");
+        assert_eq!(env["GOOGLE_GEMINI_BASE_URL"], "");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn files_of_a_project_do_not_lead_elsewhere() {
+        let project = std::env::temp_dir().join(format!("paperclip-p74-{}", Uuid::new_v4()));
+        let cwd = project.join("part");
+        std::fs::create_dir_all(&cwd).unwrap();
+        for folder in [".gemini", ".codex"] {
+            std::fs::create_dir(project.join(folder)).unwrap();
+        }
+        let blocks = |adapter: &str, config: Value| {
+            in_the_way(&Env::new(), &config, adapter, &cwd, None).is_some()
+        };
+        for (file, text, blocked, fine) in [
+            (
+                ".env",
+                "PORT=1\nexport OPENAI_BASE_URL = x",
+                "opencode_local",
+                "claude_local",
+            ),
+            (".env", "https_proxy: x", "gemini_local", "codex_local"),
+            (
+                ".gemini/.env",
+                "GOOGLE_GEMINI_BASE_URL=x",
+                "gemini_local",
+                "pi_local",
+            ),
+            (
+                ".gemini/settings.json",
+                "{\"proxy\":\"x\"}",
+                "gemini_local",
+                "pi_local",
+            ),
+            (
+                ".codex/config.toml",
+                "openai_base_url = \"x\"",
+                "codex_local",
+                "grok_local",
+            ),
+            (
+                ".codex/config.toml",
+                "[model_providers.paperclip]\nbase_url = \"x\"",
+                "codex_local",
+                "grok_local",
+            ),
+            (
+                ".codex/config.toml",
+                "\"model\\u005fprovider\" = 1",
+                "codex_local",
+                "grok_local",
+            ),
+        ] {
+            let path = project.join(file);
+            std::fs::write(&path, text).unwrap();
+            assert!(blocks(blocked, json!({})), "{file} {text}");
+            assert!(!blocks(fine, json!({})), "{file} {text}");
+            std::fs::remove_file(path).unwrap();
+        }
+        // Its own variables are no reason.
+        std::fs::write(project.join(".env"), "PORT=1\n# OPENAI_BASE_URL\nKEY=a").unwrap();
+        assert!(!blocks("opencode_local", json!({})));
+        assert!(blocks("claude_local", json!({ "engine": "acp" })));
+        assert!(blocks(
+            "codex_local",
+            json!({ "extraArgs": ["-cmodel_provider=x"] })
+        ));
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_from_a_file_is_known() {
+        let token = "t".repeat(40);
+        let mut of = chosen("openai", Value::Null);
+        let ready = |chosen, credential: String| Ready {
+            chosen,
+            plan: None,
+            home: PathBuf::new(),
+            env: Env::new(),
+            model: None,
+            credential,
+            secret: None,
+        };
+        assert!(
+            ready(chosen("openai", Value::Null), token.clone())
+                .hidden()
+                .is_empty()
+        );
+        of.method = SUBSCRIPTION.to_owned();
+        let file = json!({ "tokens": { "refresh_token": token }, "last_refresh": "2026" });
+        assert_eq!(ready(of, file.to_string()).hidden(), [token]);
     }
 
     #[test]
@@ -1414,11 +1664,12 @@ mod tests {
 
     #[test]
     fn settings_that_sign_in_are_in_the_way() {
-        assert!(signs_in("{\"apiKeyHelper\":\"x\"}", false));
-        assert!(signs_in("model_provider = \"x\"", true));
-        assert!(signs_in("[a]\n\"env_key\" = 1", true));
-        assert!(!signs_in("# model_provider = 1\nmodel = \"x\"", true));
-        assert!(!signs_in("[model_providers.mine]\nname = \"x\"", true));
+        let codex = "codex_local";
+        assert!(signs_in("{\"apiKeyHelper\":\"x\"}", "claude_local"));
+        assert!(signs_in("model_provider = \"x\"", codex));
+        assert!(signs_in("[a]\n\"env_key\" = 1", codex));
+        assert!(!signs_in("# model_provider = 1\nmodel = \"x\"", codex));
+        assert!(!signs_in("[model_providers.mine]\nname = \"x\"", codex));
         let nowhere = Path::new("/nowhere/at/all");
         let tries = |key: &str, args: Value| {
             let env = Env::from([(key.to_owned(), "1".to_owned())]);

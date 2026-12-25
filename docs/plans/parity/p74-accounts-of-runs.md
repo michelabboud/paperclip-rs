@@ -24,10 +24,12 @@ variables, or files in a folder of this run alone. Other sign-ins of the setting
   the host begins anew.
 - **AR-d** Variables of AWS and Google that tools need stay, unless the account is one of that cloud. TS leaves out all of them.
 - **AR-e** A run does not begin when its settings, or those of the project, send the program to another address or sign in otherwise (as in TS). Settings in
-  the home of the server's user are no reason, as the program does not read them then.
+  the home of the server's user are no reason, as the program does not read them then. More files are looked at than in TS, for the programs that read them,
+  the addresses of the providers are always said, and Claude has to use its CLI engine.
 - **AR-f** A sign-in that a program renewed is saved before the folder goes, if it is of the same account and later than the one that is saved.
 - **AR-g** `runtimeConfig` counts when an agent is made, too. It was left out without a word before.
 - **AR-h** An account of somebody is given to an agent only by whoever may use it. The choice "whoever it works for" needs no account yet.
+- **AR-j** Programs that keep their talks with their account's folder (all but Claude, Codex and Grok) begin anew at each run with an account.
 - **AR-i** The test of a setup works with the account, and an agent that tests one with those of its person.
 
 **Known limits.** Pools of accounts, signing in to plans, GitHub Copilot and Antigravity are not here. When the server is killed during a run, a sign-in that

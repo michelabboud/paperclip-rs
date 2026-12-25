@@ -26,7 +26,7 @@ use super::cli_common::{
     get_string_array, get_trimmed_string, meta_value, output_session_id, run_child, token_count,
     truncate_error, usage_value, validate_id, validate_session_id,
 };
-use super::runtime_config::prepare_runtime_config;
+use super::runtime_config::{allow_all, prepare_runtime_config};
 
 const TYPE_ID: &str = "opencode_local";
 const DEFAULT_COMMAND: &str = "opencode";
@@ -53,18 +53,25 @@ struct OpenCodeConfig {
     session_id: Option<String>,
 }
 
-/// Validate a `provider/model` model string: exactly one `/`
-/// separating two non-empty parts, each a section-5 id
-/// (`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, no whitespace).
+/// Validate a `provider/model` model string. What comes after the provider can
+/// have more parts, as those who pass requests on name the maker of a model too
+/// (`openrouter/anthropic/claude:free`).
 fn validate_opencode_model(model: &str) -> Result<(), AdapterError> {
-    let parts: Vec<&str> = model.split('/').collect();
-    if parts.len() != 2 {
+    let Some((provider, rest)) = model.split_once('/') else {
         return Err(AdapterError::Config(
-            "model must contain exactly one '/' separating provider and model".into(),
+            "model must be given as provider/model".into(),
         ));
-    }
-    for part in parts {
-        validate_id(part, "model")?;
+    };
+    validate_id(provider, "model")?;
+    for part in rest.split('/') {
+        // A colon says which variant, and an at sign who offers it.
+        let part = part.strip_prefix('@').unwrap_or(part);
+        if part.contains("::") || part.ends_with(':') {
+            return Err(AdapterError::Config("model has invalid format".into()));
+        }
+        for word in part.split(':') {
+            validate_id(word, "model")?;
+        }
     }
     Ok(())
 }
@@ -280,13 +287,17 @@ impl Adapter for OpenCodeAdapter {
         // Runtime permission config (contract 6.4): written only under
         // the resolved cwd and only when the gate is open; failure is
         // a Config error before spawn.
-        let config_dir = cwd.join(".paperclip-opencode");
-        let prepared_dir = prepare_runtime_config(&config_dir, cfg.dangerously_skip_permissions)?;
         let mut vendor_env: Vec<(String, String)> = vec![(
             "OPENCODE_DISABLE_PROJECT_CONFIG".to_owned(),
             "true".to_owned(),
         )];
-        if cfg.dangerously_skip_permissions {
+        if cfg.dangerously_skip_permissions && ctx.config["managedAiConnection"] == true {
+            const CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
+            let content = allow_all(ctx.env.get(CONTENT).map(String::as_str))?;
+            vendor_env.push((CONTENT.to_owned(), content));
+        } else if cfg.dangerously_skip_permissions {
+            let config_dir = cwd.join(".paperclip-opencode");
+            let prepared_dir = prepare_runtime_config(&config_dir, true)?;
             vendor_env.push((
                 "OPENCODE_CONFIG_DIR".to_owned(),
                 prepared_dir.to_string_lossy().into_owned(),
@@ -760,9 +771,14 @@ mod tests {
             OpenCodeConfig::parse(&json!({ "model": 3 })),
             Err(AdapterError::Config(_))
         ));
-        // Model must be exactly provider/model.
+        // Model must be provider/model, where a model can have parts.
         assert!(OpenCodeConfig::parse(&json!({ "model": "noslash" })).is_err());
-        assert!(OpenCodeConfig::parse(&json!({ "model": "a/b/c" })).is_err());
+        for model in ["a/b/c", "openrouter/a-b/c-1.5:free", "gate/@cf/meta/big"] {
+            assert!(OpenCodeConfig::parse(&json!({ "model": model })).is_ok());
+        }
+        for model in ["a//c", "a/b/", "a/b:", "a/b::c", "a/-b", "a/b c"] {
+            assert!(OpenCodeConfig::parse(&json!({ "model": model })).is_err());
+        }
         assert!(OpenCodeConfig::parse(&json!({ "model": "/model" })).is_err());
         assert!(OpenCodeConfig::parse(&json!({ "model": "provider/" })).is_err());
         assert!(OpenCodeConfig::parse(&json!({ "model": "pro vider/model" })).is_err());

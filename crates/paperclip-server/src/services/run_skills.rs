@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::agent_files::{blocking, file_path};
 use super::agent_instructions::Owner;
 use super::agent_skills::{Choice, Library, field, has_skills, may_pin};
+use super::heartbeat::is_seen_to;
 use super::project_checkout::RunHost;
 use crate::auth::{Actor, EVERYBODY};
 use crate::error::ApiError;
@@ -422,6 +423,11 @@ async fn clear_left(store: &Store, owner: &Owner) {
         let Ok(run_id) = name.parse::<Uuid>() else {
             continue;
         };
+        // It is called off, but its program has not ended yet, or its sign-in is
+        // not saved.
+        if is_seen_to(run_id) {
+            continue;
+        }
         // What no run is known of may be another server's.
         let is_over = store.get_run(run_id).await;
         if !is_over.is_ok_and(|run| run.agent_id == owner.agent_id && !works.contains(&run.status))

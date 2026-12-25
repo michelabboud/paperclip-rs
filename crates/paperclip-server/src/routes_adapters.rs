@@ -343,7 +343,13 @@ async fn test_setup(
     let stop = state.shutdown.child_token();
     // Whoever goes away does not wait for it, so it need not go on.
     let _stops = stop.clone().drop_guard();
-    Ok(Json(setup_test::run(&state, trial, stop).await))
+    // It still has to end well, as its account may have a new sign-in to save.
+    let test = tokio::spawn(async move { setup_test::run(&state, trial, stop).await });
+    let told = test.await.map_err(|err| {
+        tracing::error!(%err, "the test of a setup broke off");
+        ApiError::internal("The test broke off")
+    })?;
+    Ok(Json(told))
 }
 
 /// `GET /api/adapters/{type}/config-schema`: `{ "fields": [...] }`

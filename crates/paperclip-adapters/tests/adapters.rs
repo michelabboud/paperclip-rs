@@ -22,6 +22,7 @@ fn ctx_with(config: Value) -> ExecCtx {
         env: BTreeMap::new(),
         timeout: Duration::from_secs(30),
         skills: None,
+        hidden: Vec::new(),
         prompt: String::new(),
         cancellation: CancellationToken::new(),
         local_spawn_guard: None,

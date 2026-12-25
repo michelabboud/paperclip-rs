@@ -405,6 +405,7 @@ async fn lend(
     let store = &state.store;
     let ready = get_ready(store, provider, who, trial.company, chosen, of, &places).await?;
     ready.lend(&mut ctx.env, &mut ctx.config, trial.kind);
+    ctx.hidden = ready.hidden();
     Ok((folder, ready))
 }
 

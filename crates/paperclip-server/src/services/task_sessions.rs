@@ -15,6 +15,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use super::agent_accounts::keeps_talks;
+
 /// The setting that has a program go on with a session, and the name under
 /// which the program tells of its own.
 pub(super) const SESSION: &str = "sessionId";
@@ -226,6 +228,10 @@ pub(super) async fn plan(
     let Some(task) = task.filter(|_| SESSIONED.contains(&adapter) && !is_set) else {
         return Ok(None);
     };
+    if terms.account.is_some() && !keeps_talks(adapter) {
+        // What it said is gone with the folder of its account.
+        return Ok(None);
+    }
     let mut plan = SessionPlan {
         task: task.id,
         adapter: adapter.to_owned(),

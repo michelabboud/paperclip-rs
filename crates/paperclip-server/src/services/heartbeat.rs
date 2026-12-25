@@ -138,6 +138,14 @@ fn unregister_cancellation(run_id: Uuid) {
         .remove(&run_id);
 }
 
+/// Whether this server still sees to a run, also when it is over for others.
+pub(super) fn is_seen_to(run_id: Uuid) -> bool {
+    cancellation_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&run_id)
+}
+
 /// Run IDs with locally registered cancellation tokens, for shutdown diagnostics.
 pub fn try_registered_run_ids() -> Option<Vec<Uuid>> {
     let registry = CANCELLATION_REGISTRY.get()?;
