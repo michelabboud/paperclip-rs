@@ -12646,15 +12646,22 @@ impl Store {
         };
         let company_id = parse_uuid("company_id", &company)?;
         let mut tx = self.begin_tree_write(company_id).await?;
+        // What somebody asked for comes before a run by the timer.
+        let mut after_timer = 0_i64;
         let (mut after_time, mut after_id) = (String::new(), String::new());
         loop {
-            let candidate = sqlx::query_as::<_, (String, String)>(
-                "SELECT created_at, id FROM heartbeat_runs \
-                 WHERE company_id = ? AND agent_id = ? AND status = 'queued' \
-                 AND (created_at, id) > (?, ?) ORDER BY created_at, id LIMIT 1",
+            let candidate = sqlx::query_as::<_, (i64, String, String)>(
+                "SELECT by_timer, created_at, id FROM (SELECT created_at, id, \
+                   CAST(CASE WHEN invocation_source = 'timer' THEN 1 ELSE 0 END AS BIGINT) \
+                     AS by_timer \
+                   FROM heartbeat_runs \
+                   WHERE company_id = ? AND agent_id = ? AND status = 'queued') q \
+                 WHERE (by_timer, created_at, id) > (?, ?, ?) \
+                 ORDER BY by_timer, created_at, id LIMIT 1",
             )
             .bind(&company)
             .bind(agent_id.to_string())
+            .bind(after_timer)
             .bind(&after_time)
             .bind(&after_id)
             .fetch_optional(&mut *tx)
@@ -12663,7 +12670,7 @@ impl Store {
                 tx.commit().await?;
                 return Ok(None);
             };
-            (after_time, after_id) = candidate;
+            (after_timer, after_time, after_id) = candidate;
             let run = Self::get_run_on(&mut *tx, parse_uuid("id", &after_id)?).await?;
             let issue_id = tree_control::run_issue_id(&mut tx, &run).await?;
             if let Some(issue_id) = issue_id {

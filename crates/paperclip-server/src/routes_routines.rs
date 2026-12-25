@@ -52,7 +52,7 @@ use paperclip_db::routine_revisions::{
     NewRoutineTrigger, RoutineRestore, RoutineTrigger, RoutineTriggerUpdate, SealedSecret,
     TriggerSecret,
 };
-use paperclip_db::standing_checks::STANDING_CHECK;
+use paperclip_db::standing_checks::{ABOUT_TASK, STANDING_CHECK};
 use paperclip_db::{IssueCreator, NewSecretAccessEvent, SecretRow, routine_variables};
 
 use crate::services::authorization::issue_creator;
@@ -1165,7 +1165,10 @@ pub(crate) async fn list_runs(
     state.store.add_routine_payloads(&mut runs).await?;
     // That a check found something is for all, what it says of a task is not.
     for (run, named) in runs.iter_mut().zip(named) {
-        if named && run["linkedIssueId"].is_null() && run["triggerPayload"].is_object() {
+        let payload = &run["triggerPayload"];
+        // A task that was deleted is not linked any more.
+        let named = named || payload[ABOUT_TASK] == true;
+        if named && run["linkedIssueId"].is_null() && payload.is_object() {
             run["triggerPayload"]["note"] = Value::Null;
         }
     }

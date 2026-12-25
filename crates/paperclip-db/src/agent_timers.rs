@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use paperclip_domain::{HeartbeatRun, SUB_CENTS_PER_CENT};
+use paperclip_domain::{HeartbeatRun, SUB_CENTS_PER_CENT, budget_exceeded};
 use serde_json::{Value, json};
 use sqlx::AnyConnection;
 use time::{Duration, OffsetDateTime, UtcOffset};
@@ -100,60 +100,96 @@ pub fn timer_policy(adapter: &str, settings: &Value) -> Option<TimerPolicy> {
     (!is_off).then_some(policy)
 }
 
-/// Whether an agent spent what it may in this month: its own limit, or one of
-/// its company, that stops it.
-async fn is_spent_on(
+/// Whose limit is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spent {
+    Agent,
+    /// Of the company, with the limit in cents.
+    Company(i64),
+}
+
+/// The limit that an agent has reached: one of its company, else its own.
+async fn spent_on(
     conn: &mut AnyConnection,
     company: Uuid,
     agent: Uuid,
     at: OffsetDateTime,
-) -> StoreResult<bool> {
+) -> StoreResult<Option<Spent>> {
     let day = at
         .to_offset(UtcOffset::UTC)
         .replace_time(time::Time::MIDNIGHT);
-    let month = day - Duration::days(i64::from(day.day()) - 1);
-    // An agent has a limit of its own without a policy only from before those.
-    let limits = sqlx::query(
-        "SELECT p.scope_type, p.amount_cents FROM budget_policies p \
-         WHERE p.company_id = ? AND p.metric = 'billed_cents' AND p.window_kind = 'month' \
-           AND p.is_active = 1 AND p.hard_stop_enabled = 1 AND p.amount_cents > 0 \
-           AND ((p.scope_type = 'agent' AND p.scope_id = ?) \
-             OR (p.scope_type = 'company' AND p.scope_id = p.company_id)) \
-         UNION ALL SELECT 'agent', a.budget_monthly_cents FROM agents a \
-         WHERE a.id = ? AND a.budget_monthly_cents > 0 AND NOT EXISTS ( \
-           SELECT 1 FROM budget_policies o WHERE o.company_id = a.company_id \
-             AND o.scope_type = 'agent' AND o.scope_id = a.id \
-             AND o.metric = 'billed_cents' AND o.window_kind = 'month') \
-         UNION ALL SELECT 'company', c.budget_monthly_cents FROM companies c \
-         WHERE c.id = ? AND c.budget_monthly_cents > 0",
+    let month = fmt_time(day - Duration::days(i64::from(day.day()) - 1));
+    let policies = sqlx::query(
+        "SELECT scope_type, window_kind, amount_cents, \
+           CAST(CASE WHEN is_active = 1 AND hard_stop_enabled = 1 THEN 1 ELSE 0 END AS BIGINT) \
+             AS stops \
+         FROM budget_policies WHERE company_id = ? AND metric = 'billed_cents' \
+           AND ((scope_type = 'agent' AND scope_id = ?) \
+             OR (scope_type = 'company' AND scope_id = company_id)) \
+         ORDER BY updated_at DESC, id DESC",
     )
     .bind(company.to_string())
     .bind(agent.to_string())
-    .bind(agent.to_string())
-    .bind(company.to_string())
     .fetch_all(&mut *conn)
     .await?;
-    for limit in &limits {
+    // Two kinds of limit are for a month, and the one set last counts.
+    let mut seen = HashSet::new();
+    let mut limits = Vec::new();
+    for policy in &policies {
+        let is_own = text(policy, "scope_type")? == "agent";
+        let is_monthly = match text(policy, "window_kind")?.as_str() {
+            "month" | "calendar_month_utc" => true,
+            "lifetime" => false,
+            other => {
+                tracing::warn!(%company, kind = other, "a limit of an unknown kind is not kept");
+                continue;
+            }
+        };
+        if seen.insert((is_own, is_monthly)) && int(policy, "stops")? > 0 {
+            limits.push((is_own, is_monthly, int(policy, "amount_cents")?));
+        }
+    }
+    // An agent has a limit of its own without a policy only from before those.
+    let (own, whole): (i64, i64) = sqlx::query_as(
+        "SELECT CAST(a.budget_monthly_cents AS BIGINT), CAST(c.budget_monthly_cents AS BIGINT) \
+         FROM agents a JOIN companies c ON c.id = a.company_id WHERE a.id = ? AND c.id = ?",
+    )
+    .bind(agent.to_string())
+    .bind(company.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    if !seen.contains(&(true, true)) {
+        limits.push((true, true, own));
+    }
+    limits.push((false, true, whole));
+    // Those of the company first.
+    limits.sort_unstable();
+    for (is_own, is_monthly, cents) in limits.into_iter().filter(|limit| limit.2 > 0) {
         let sql = "SELECT CAST(COALESCE(SUM(amount_sub_cents), 0) AS BIGINT) FROM cost_events \
              WHERE company_id = ? AND occurred_at >= ?";
         let own = format!("{sql} AND agent_id = ?");
-        let is_own = text(limit, "scope_type")? == "agent";
-        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(if is_own {
-            own
-        } else {
-            sql.to_owned()
-        }))
-        .bind(company.to_string())
-        .bind(fmt_time(month));
+        let sql = if is_own { own } else { sql.to_owned() };
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(company.to_string())
+            .bind(if is_monthly {
+                month.clone()
+            } else {
+                String::new()
+            });
         if is_own {
             query = query.bind(agent.to_string());
         }
         let spent: i64 = query.fetch_one(&mut *conn).await?;
-        if spent >= int(limit, "amount_cents")?.saturating_mul(SUB_CENTS_PER_CENT) {
-            return Ok(true);
+        if budget_exceeded(cents, spent) {
+            let whose = if is_own {
+                Spent::Agent
+            } else {
+                Spent::Company(cents)
+            };
+            return Ok(Some(whose));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Whether the budgets still allow a run, and there is something to do.
@@ -162,7 +198,9 @@ async fn is_allowed_on(
     timer: &AgentTimer,
     at: OffsetDateTime,
 ) -> StoreResult<bool> {
-    if is_spent_on(conn, timer.company, timer.agent, at).await? {
+    // At the limit of the company a run is still queued. When it starts, its
+    // agent is paused and somebody is asked.
+    if spent_on(conn, timer.company, timer.agent, at).await? == Some(Spent::Agent) {
         return Ok(false);
     }
     let (company, agent) = (timer.company.to_string(), timer.agent.to_string());
@@ -219,10 +257,10 @@ async fn is_allowed_on(
 }
 
 impl Store {
-    /// Whether an agent spent what it may in this month.
-    pub async fn agent_is_spent(&self, company: Uuid, agent: Uuid) -> StoreResult<bool> {
+    /// The limit that an agent has reached, if any.
+    pub async fn agent_spent(&self, company: Uuid, agent: Uuid) -> StoreResult<Option<Spent>> {
         let mut conn = self.pool().acquire().await?;
-        is_spent_on(&mut conn, company, agent, now()).await
+        spent_on(&mut conn, company, agent, now()).await
     }
 
     /// The agents that wake up by themselves and take work, whether or not it
@@ -301,6 +339,14 @@ impl Store {
         at: OffsetDateTime,
     ) -> StoreResult<Option<HeartbeatRun>> {
         let (company, agent) = (timer.company, timer.agent);
+        // One that may not wake is looked at each time, so others do not wait
+        // for that.
+        let mut conn = self.pool().acquire().await?;
+        let may = is_allowed_on(&mut conn, timer, at).await?;
+        drop(conn);
+        if !may {
+            return Ok(None);
+        }
         let mut tx = self.begin_tree_write(company).await?;
         if !is_allowed_on(&mut tx, timer, at).await? {
             return Ok(None);

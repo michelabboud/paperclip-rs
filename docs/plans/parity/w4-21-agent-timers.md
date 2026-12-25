@@ -29,10 +29,16 @@ that much time went by since its last heartbeat.
 - **T-e** `HEARTBEAT_SCHEDULER_ENABLED=false` turns the timers off, `HEARTBEAT_SCHEDULER_INTERVAL_MS` says how often to
   look. In TS the first one stops other work of the scheduler too.
 - **T-f** In TS everybody in the company reads the output of a run without a task. Here a run by the timer is for the
-  person that it works for, administrators and the agent, as the agent looks at all of its tasks in it.
+  person that it works for, administrators and the agent while it works for the same person, as the agent looks at all
+  of its tasks in it.
 - **T-g** At most three runs by timers go on at once, so that one place is left for what somebody asks for. Those that
-  were asked for come first, and who waits longest.
+  were asked for come first, also in the queue of one agent, and who waits longest.
 - **T-h** The timers do not run in an instance for a worktree, as in TS.
+- **T-i** A limit counts however it was set: `month` (the short routes) and `calendar_month_utc` (the policy route, the
+  CLI, TS) are both for a month, and the one set last counts. `lifetime` counts from the start. The policy route refuses
+  other kinds, as in TS.
+- **T-j** At the limit of the company one run is still queued. When it starts it is cancelled, its agent is paused and an
+  approval is asked for, like for any other run. At the limit of the agent its timer is silent (see the backlog).
 
 An instance whose agents have an interval set begins to wake them with this version.
 

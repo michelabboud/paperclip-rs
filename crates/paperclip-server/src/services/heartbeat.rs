@@ -3,7 +3,8 @@
 //! Phase-1 budget admission evaluates the **company axis only**
 //! (`company.budget_monthly_cents` vs `Store::spent_this_month`). There is
 //! deliberately no policy-scope budget evaluation here yet — agent/policy
-//! scopes are a later phase (see the modular phases plan, §2.4).
+//! scopes are a later phase (see the modular phases plan, §2.4). Runs by a
+//! timer, that nobody asked for, keep to all of them (`Store::agent_spent`).
 //!
 //! Two store/domain gaps shape this module (noted, not patched here):
 //! - `HeartbeatRun` has no `context_snapshot` field, so the wakeup payload
@@ -23,6 +24,7 @@ use paperclip_adapters::{
     AGENT_HOME_ENV, API_URL_ENV, Adapter, AdapterError, AdapterEvent, ExecCtx, LocalChild,
     LocalChildSpawn, LocalSpawnGuard, Registry, terminate_group,
 };
+use paperclip_db::agent_timers::Spent;
 use paperclip_db::tree_control::{EXECUTION_LEASE_DURATION, VerifiedComment};
 use paperclip_db::{NewSecretAccessEvent, RunSettlement, Store, StoreError};
 use paperclip_domain::{
@@ -1449,13 +1451,15 @@ async fn prepare_heartbeat_execution(
     // Nobody asked for a run by the timer, so it does not go on when the
     // company or the agent may not since it was queued.
     let is_timer = run.invocation_source == "timer";
-    let why = match company.status {
-        paperclip_domain::CompanyStatus::Active if !is_timer => None,
-        paperclip_domain::CompanyStatus::Active => {
-            let is_spent = store.agent_is_spent(run.company_id, agent_id).await?;
-            is_spent.then_some("budget_exceeded")
-        }
-        _ => is_timer.then_some("company_not_active"),
+    let is_active = company.status == paperclip_domain::CompanyStatus::Active;
+    let reached = match is_timer && is_active {
+        true => store.agent_spent(run.company_id, agent_id).await?,
+        false => None,
+    };
+    let why = match reached {
+        _ if is_timer && !is_active => Some("company_not_active"),
+        Some(Spent::Agent) => Some("budget_exceeded"),
+        _ => None,
     };
     if let Some(why) = why {
         let settled = settle_cancelled(store, run.id, why).await?;
@@ -1465,7 +1469,12 @@ async fn prepare_heartbeat_execution(
         }));
     }
     let spent = store.spent_this_month(run.company_id).await?;
-    if budget_exceeded(company.budget_monthly_cents, spent) {
+    let limit = match reached {
+        Some(Spent::Company(cents)) => Some(cents),
+        _ => budget_exceeded(company.budget_monthly_cents, spent)
+            .then_some(company.budget_monthly_cents),
+    };
+    if let Some(limit) = limit {
         let settled = settle_cancelled(store, run.id, "budget_exceeded").await?;
         store
             .pause_agent_for_budget(run.company_id, agent_id)
@@ -1492,7 +1501,7 @@ async fn prepare_heartbeat_execution(
                     None,
                     &json!({
                         "runId": run.id.to_string(),
-                        "budgetMonthlyCents": company.budget_monthly_cents,
+                        "budgetMonthlyCents": limit,
                         "spentSubCents": spent,
                     }),
                 )

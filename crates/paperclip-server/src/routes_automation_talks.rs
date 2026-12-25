@@ -329,10 +329,11 @@ async fn tell_of(state: &AppState, actor: &Actor, talk: &Talk) -> Result<(), Api
     let on = ("issue", talk.id);
     note_change(state, actor, company, "issue.created", on, &details).await;
     let details = json!({
-        "conversationIssueId": talk.id, "identifier": talk.identifier, "agentId": talk.agent,
+        "sourceIssueId": about, "agentId": talk.agent,
     });
+    // Not at the task, as only its person and its agent read the conversation.
     let action = "issue.automation_conversation_started";
-    note_change(state, actor, company, action, ("issue", about), &details).await;
+    note_change(state, actor, company, action, on, &details).await;
     wake_assigned(
         state,
         actor,

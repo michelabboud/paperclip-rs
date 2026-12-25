@@ -2606,7 +2606,12 @@ async fn budget_overview(
     Ok(json_response(StatusCode::OK, overview))
 }
 
-async fn upsert_budget_policy(
+/// How long a limit is for when nothing is said.
+const MONTHLY: &str = "calendar_month_utc";
+/// `month` is what the short routes for a budget write.
+const WINDOW_KINDS: [&str; 3] = [MONTHLY, "month", "lifetime"];
+
+pub(crate) async fn upsert_budget_policy(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
@@ -2643,7 +2648,12 @@ async fn upsert_budget_policy(
         .get("windowKind")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("calendar_month_utc");
+        .unwrap_or(MONTHLY);
+    if !WINDOW_KINDS.contains(&window_kind) {
+        return Err(validation(format!(
+            "invalid windowKind {window_kind:?} (expected {MONTHLY} or lifetime)"
+        )));
+    }
     let amount_cents = body
         .get("amountCents")
         .or_else(|| body.get("amount"))

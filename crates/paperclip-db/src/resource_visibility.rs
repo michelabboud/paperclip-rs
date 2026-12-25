@@ -287,7 +287,7 @@ pub fn project_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCon
 /// read its task. A run of the company itself is open; one whose task
 /// is gone is not. In a run by its timer an agent looks at all of its tasks,
 /// private ones too, so that is for the person it works for, administrators
-/// and the agent.
+/// and the agent while it works for the same person.
 pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     if *scope == ReadScope::System {
         return ReadCondition {
@@ -296,16 +296,28 @@ pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> Read
         };
     }
     let issue = issue_read_condition("i", scope);
-    let (own, whose) = match scope {
-        ReadScope::System | ReadScope::Admin(_) => ("TRUE".to_owned(), None),
-        ReadScope::User(person) => {
-            let own = format!("COALESCE({alias}.responsible_user_id, '') = ?");
-            (own, Some(person.clone()))
-        }
-        ReadScope::Agent { agent_id, .. } => {
-            (format!("{alias}.agent_id = ?"), Some(agent_id.to_string()))
+    // Never null, as this is asked with NOT too.
+    let person =
+        format!("({alias}.responsible_user_id IS NOT NULL AND {alias}.responsible_user_id = ?)");
+    let (own, mut binds) = match scope {
+        ReadScope::System | ReadScope::Admin(_) => ("TRUE".to_owned(), Vec::new()),
+        ReadScope::User(id) => (person, vec![id.clone()]),
+        ReadScope::Agent {
+            agent_id,
+            on_behalf_of,
+        } => {
+            let agent = format!("{alias}.agent_id = ?");
+            match on_behalf_of {
+                None => (agent, vec![agent_id.to_string()]),
+                // Not what it did for somebody else.
+                Some(id) => (
+                    format!("({agent} AND {person})"),
+                    vec![agent_id.to_string(), id.clone()],
+                ),
+            }
         }
     };
+    binds.extend(issue.binds);
     ReadCondition {
         sql: format!(
             "(({alias}.scope_kind = 'company' \
@@ -314,7 +326,7 @@ pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> Read
              WHERE i.id = {alias}.issue_id AND i.company_id = {alias}.company_id AND {}))",
             issue.sql
         ),
-        binds: whose.into_iter().chain(issue.binds).collect(),
+        binds,
     }
 }
 

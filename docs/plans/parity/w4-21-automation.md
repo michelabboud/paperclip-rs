@@ -28,7 +28,7 @@ up by itself; it says what it found.
 - **A-d** A routine with several such triggers, some turned off, is active while one is on. TS looks at the oldest.
 - **A-e** Which run of the agent reported is in the activity log, not at the run of the routine.
 - **A-g** Unlike TS, the note of a check is shown only to who may read the task that it names. Others see that the agent
-  acted.
+  acted, also when the task is deleted or becomes private later.
 - **A-h** Unlike TS, a check that found nothing does not start routines that wait for something to happen, nor does any
   report of the same routine.
 - **A-f** Telemetry is not sent, as elsewhere in the port.

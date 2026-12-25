@@ -12,11 +12,13 @@ use sqlx::any::AnyRow;
 use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
-use super::routine_offers::is_open_on;
 use super::{Store, StoreResult, fmt_time, new_id, now, opt_text, text};
 
 /// The kind of the trigger, and the source of the runs.
 pub const STANDING_CHECK: &str = "heartbeat";
+
+/// In what is kept of a report: it named a task.
+pub const ABOUT_TASK: &str = "aboutTask";
 
 /// So many ids are named in one query.
 const CHUNK: usize = 400;
@@ -120,7 +122,10 @@ impl Store {
                 let acted = payload["outcome"] == "acted";
                 let issue = opt_text(&row, "issue_id")?;
                 // What it says of a task is for who may read that.
-                let is_hidden = issue.is_none() && opt_text(&row, "linked_issue_id")?.is_some();
+                // A task that was deleted is not linked any more.
+                let named = payload[ABOUT_TASK] == true;
+                let named = named || opt_text(&row, "linked_issue_id")?.is_some();
+                let is_hidden = issue.is_none() && named;
                 let task = json!({
                     "id": issue,
                     "identifier": opt_text(&row, "identifier")?,
@@ -191,7 +196,10 @@ impl Store {
         } else {
             "nothing_needed"
         };
-        let payload = json!({ "outcome": outcome, "note": report.note });
+        let mut payload = json!({ "outcome": outcome, "note": report.note });
+        if report.issue.is_some() {
+            payload[ABOUT_TASK] = json!(true);
+        }
         sqlx::query(
             "INSERT INTO routine_runs (id, company_id, routine_id, trigger_id, source, status, \
              triggered_at, completed_at, trigger_payload, linked_issue_id, created_at, updated_at) \
@@ -210,13 +218,10 @@ impl Store {
         .bind(at.clone())
         .execute(&mut *tx)
         .await?;
-        // Everybody in the company reads this at the routine.
-        let is_open = match report.issue {
-            Some(issue) => is_open_on(&mut tx, company, issue).await?,
-            None => true,
-        };
+        // Everybody in the company reads this at the routine, and a task can
+        // become private later.
         let result = match (report.acted, report.note) {
-            (true, Some(note)) if is_open => format!("Acted: {note}"),
+            (true, Some(note)) if report.issue.is_none() => format!("Acted: {note}"),
             (true, _) => "Acted".to_owned(),
             (false, _) => "Nothing needed".to_owned(),
         };

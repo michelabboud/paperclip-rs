@@ -825,6 +825,15 @@ mod tests {
             assert_eq!(runs[0]["triggerPayload"]["outcome"], "acted");
             assert_eq!(runs[0]["triggerPayload"]["note"], note);
         }
+        // Nor does it open up when the task is deleted.
+        w.run("UPDATE routine_runs SET linked_issue_id = NULL", &[])
+            .await;
+        let scope = require_read_scope(&w.ben).unwrap();
+        let last = store.last_checks(w.company, &ids, &scope).await.unwrap();
+        assert_eq!(last[&ids[0]]["note"], Value::Null);
+        let (state, path) = (State(w.state.clone()), Path(ids[0].clone()));
+        let runs = list_runs(state, w.ben.clone(), path, Query(HashMap::new())).await;
+        assert_eq!(runs.unwrap().0[0]["triggerPayload"]["note"], Value::Null);
     }
 
     #[tokio::test]

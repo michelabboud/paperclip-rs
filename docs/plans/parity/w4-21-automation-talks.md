@@ -18,8 +18,8 @@ routine is there, under the responsibilities that the task is under.
   the words of a private task shown to the whole company.
 - Way in: the ids of the conversation and the card, the proposal, a task that is made private after the conversation began.
 - Answer: only its person and its agent read the conversation. Only the agent proposes, with standard trust, and nothing is
-  made by it. Only the person accepts, with the right to assign tasks. A private task is refused at each step and is not
-  told to the agent any more. The secret is in one answer, which may not be cached; only its encrypted form is kept.
+  made by it. Only the person accepts, with the right to assign tasks. A private task is refused at each step and the
+  agent is not told of it again. Its title stays in the conversation, which only the two read. The secret is in one answer, which may not be cached; only its encrypted form is kept.
 
 ## Decisions
 
@@ -33,6 +33,8 @@ routine is there, under the responsibilities that the task is under.
   others that the task is under.
 - **C-e** What fails after the routine is made is logged, and the answer goes out, as a secret is shown only there.
 - **C-f** An offer to repeat the task (W4-29) that waits stays as it is, as in TS. It cannot be accepted any more.
+- **C-h** Unlike TS, that a conversation began is in the activity of the conversation, not of the task, where everybody
+  who reads the task would see who talks with which agent.
 - **C-g** Telemetry is not sent, as elsewhere in the port.
 
 Tests: `routes_automation_talks.rs`, `automation_guidance.rs`.

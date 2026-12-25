@@ -132,11 +132,7 @@ impl Made {
 }
 
 /// Whether everybody in the company can read a task.
-pub(super) async fn is_open_on(
-    conn: &mut AnyConnection,
-    company: Uuid,
-    issue: Uuid,
-) -> StoreResult<bool> {
+async fn is_open_on(conn: &mut AnyConnection, company: Uuid, issue: Uuid) -> StoreResult<bool> {
     let task = task_on(conn, company, issue).await?;
     Ok(task.is_some_and(|task| !task.is_private))
 }

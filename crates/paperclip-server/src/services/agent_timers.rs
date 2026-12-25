@@ -62,8 +62,16 @@ pub async fn watch(store: Store, every: Duration, shutdown: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes_issues::upsert_budget_policy;
     use crate::routes_summary_slots::tests::World;
+    use crate::services::heartbeat::run_once;
+    use axum::Json;
+    use axum::extract::{Path, State};
+    use axum::response::IntoResponse;
+    use paperclip_adapters::Registry;
+    use paperclip_db::agent_timers::Spent;
     use paperclip_domain::{HeartbeatRunStatus, now};
+    use serde_json::{Value, json};
 
     impl World {
         /// Set the timer of the agent. It was made long ago.
@@ -74,6 +82,16 @@ mod tests {
                 &[settings],
             )
             .await;
+        }
+
+        /// Set a limit as the CLI does.
+        async fn limited(&self, body: Value) -> u16 {
+            let (state, path) = (State(self.state.clone()), Path(self.company.to_string()));
+            let done = upsert_budget_policy(state, self.ann.clone(), path, Json(body)).await;
+            match done {
+                Ok(done) => done.status().as_u16(),
+                Err(err) => err.into_response().status().as_u16(),
+            }
         }
 
         async fn woken(&self) -> usize {
@@ -168,8 +186,7 @@ mod tests {
         assert_eq!(wake_due(store, tomorrow).await.unwrap(), 1);
         w.end_runs().await;
 
-        // What the agent may spend in a month stops it, and so does what the
-        // company may.
+        // What the agent may spend in a month stops it.
         let at = paperclip_db::fmt_time(now());
         w.run(
             "INSERT INTO cost_events (id, company_id, agent_id, provider, model, \
@@ -177,28 +194,34 @@ mod tests {
             &[&w.company.to_string(), &w.writer.to_string(), &at, &at],
         )
         .await;
-        for (limit, none) in [
-            (
-                "UPDATE agents SET budget_monthly_cents = 1",
-                "UPDATE agents SET budget_monthly_cents = 0",
-            ),
-            (
-                "UPDATE companies SET budget_monthly_cents = 1",
-                "UPDATE companies SET budget_monthly_cents = 0",
-            ),
-        ] {
-            w.run(limit, &[]).await;
-            w.set_timer(TEN_MINUTES).await;
-            assert_eq!(w.woken().await, 0, "{limit}");
-            w.run(none, &[]).await;
-        }
-        let id = w.writer.to_string();
-        let policy = store.upsert_budget_policy(w.company, "agent", &id, "month", 1, 80, true);
-        policy.await.unwrap();
+        w.set_timer(TEN_MINUTES).await;
+        w.run("UPDATE agents SET budget_monthly_cents = 1", &[])
+            .await;
         assert_eq!(w.woken().await, 0);
-        assert!(store.agent_is_spent(w.company, w.writer).await.unwrap());
-        let policy = store.upsert_budget_policy(w.company, "agent", &id, "month", 1, 80, false);
-        policy.await.unwrap();
+        w.run("UPDATE agents SET budget_monthly_cents = 0", &[])
+            .await;
+        // So does a limit that is set by itself, of each kind.
+        let id = w.writer.to_string();
+        let own = |more: Value| {
+            let mut body = json!({ "scopeType": "agent", "scopeId": id, "amountCents": 1 });
+            let more = more.as_object().cloned().unwrap();
+            body.as_object_mut().unwrap().extend(more);
+            body
+        };
+        for kind in [
+            json!({}),
+            json!({ "windowKind": "month" }),
+            json!({ "windowKind": "lifetime" }),
+        ] {
+            assert_eq!(w.limited(own(kind.clone())).await, 200);
+            assert_eq!(w.woken().await, 0, "{kind}");
+            let spent = store.agent_spent(w.company, w.writer).await.unwrap();
+            assert_eq!(spent, Some(Spent::Agent));
+            let mut off = own(kind);
+            off["hardStopEnabled"] = json!(false);
+            assert_eq!(w.limited(off).await, 200);
+        }
+        assert_eq!(w.limited(own(json!({ "windowKind": "week" }))).await, 422);
         assert_eq!(w.woken().await, 1);
         w.end_runs().await;
 
@@ -209,8 +232,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn somebody_is_asked_when_the_company_reached_its_limit() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        let at = paperclip_db::fmt_time(now());
+        w.run(
+            "INSERT INTO cost_events (id, company_id, provider, model, amount_sub_cents, \
+             occurred_at, created_at) VALUES ('c', ?, 'p', 'm', 10000000, ?, ?)",
+            &[&w.company.to_string(), &at, &at],
+        )
+        .await;
+        let limit = json!({ "scopeType": "company", "scopeId": w.company, "amountCents": 1 });
+        assert_eq!(w.limited(limit).await, 200);
+        w.set_timer(TEN_MINUTES).await;
+        assert_eq!(w.woken().await, 1);
+        let done = run_once(store, &Registry::new(), w.writer, None, None).await;
+        let done = done.unwrap().unwrap();
+        assert!(done.budget_blocked);
+        assert_eq!(done.run.status, HeartbeatRunStatus::Cancelled);
+        let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approvals")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(asked, 1);
+        // Its agent is paused, so it is not asked again and again.
+        w.set_timer(TEN_MINUTES).await;
+        assert_eq!(w.woken().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_by_the_timer_that_waits_is_dropped_when_the_company_stops() {
+        let w = World::new().await;
+        w.set_timer(TEN_MINUTES).await;
+        assert_eq!(w.woken().await, 1);
+        w.run("UPDATE companies SET status = 'paused'", &[]).await;
+        let done = run_once(&w.state.store, &Registry::new(), w.writer, None, None).await;
+        let run = done.unwrap().unwrap().run;
+        assert_eq!(run.status, HeartbeatRunStatus::Cancelled);
+    }
+
+    #[tokio::test]
     async fn a_run_by_the_timer_comes_after_others_and_is_not_for_all() {
         use crate::services::authorization::require_read_scope;
+        use paperclip_db::resource_visibility::ReadScope;
         use std::collections::BTreeSet;
 
         let w = World::new().await;
@@ -233,5 +297,39 @@ mod tests {
             let found = store.readable_run_ids(w.company, &scope, &ids).await;
             assert_eq!(found.unwrap().len(), usize::from(may));
         }
+        // The agent does not tell one person what it did for another.
+        let ben = crate::routes_issues::board_user_id(&w.ben);
+        for (person, may) in [
+            (None, true),
+            (ann.clone().into(), true),
+            (ben.into(), false),
+        ] {
+            let scope = ReadScope::Agent {
+                agent_id: w.writer,
+                on_behalf_of: person,
+            };
+            let found = store.readable_run_ids(w.company, &scope, &ids).await;
+            assert_eq!(found.unwrap().len(), usize::from(may));
+        }
+        // What somebody asks for is taken first, also when it is newer.
+        w.end_runs().await;
+        w.set_timer(TEN_MINUTES).await;
+        assert_eq!(w.woken().await, 1);
+        let task = w.task("Sort", "todo", &w.ann, false).await;
+        let (source, more) = ("on_demand", json!({}));
+        let asked = store.enqueue_wakeup(
+            w.company,
+            w.writer,
+            Some(task),
+            source,
+            None,
+            &more,
+            None,
+            None,
+            None,
+        );
+        let asked = asked.await.unwrap();
+        let first = store.claim_next_run(w.writer).await.unwrap().unwrap();
+        assert_eq!(first.id, asked.id);
     }
 }
