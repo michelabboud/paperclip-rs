@@ -16,12 +16,16 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::agent_accounts::{Asking, Chosen, Named, Places, Ready, choose, get_ready, in_the_way};
+use super::agent_files::blocking;
 use super::heartbeat::{
     config_env, ensure_home_env, env_key_skipped, resolve_user_secret_env_for, signs_in_at_home,
 };
 use super::routine_env::{SecretUser, add_agent_secrets};
 use super::secrets::{SecretProvider, global_provider};
 use crate::AppState;
+use crate::error::ApiError;
+use crate::routes_ai_connections::Opener;
 
 const HELLO: &str = "Respond with hello.";
 const HELLO_TIMEOUT: f64 = 45.0;
@@ -154,6 +158,15 @@ pub(crate) struct Trial {
     pub(crate) person: String,
     /// Keys only for this test.
     pub(crate) keys: BTreeMap<String, String>,
+    pub(crate) account: Option<Account>,
+}
+
+/// The account of a provider that a test is to work with.
+pub(crate) struct Account {
+    pub(crate) named: Named,
+    /// Who may use it.
+    pub(crate) person: String,
+    pub(crate) who: Opener,
 }
 
 /// A folder of its own for a test, which goes with it.
@@ -307,7 +320,7 @@ async fn add_secrets(
 }
 
 /// Try these settings. What is wrong with them is in the answer.
-pub(crate) async fn run(state: &AppState, trial: Trial, stop: CancellationToken) -> Value {
+pub(crate) async fn run(state: &AppState, mut trial: Trial, stop: CancellationToken) -> Value {
     let known = program(trial.kind);
     let mut report = Report {
         prefix: match &known {
@@ -321,7 +334,13 @@ pub(crate) async fn run(state: &AppState, trial: Trial, stop: CancellationToken)
         "environment_target",
         "Probing on the Paperclip host.",
     );
-    look(state, &trial, known.as_ref(), &mut report, stop).await;
+    match account_of(state, &mut trial).await {
+        Ok(account) => look(state, &trial, known.as_ref(), account, &mut report, stop).await,
+        Err(why) => {
+            let why = short(&why.to_string());
+            report.add(Level::Error, "ai_connection_unavailable", why);
+        }
+    }
     let status = match report.worst() {
         Level::Info => "pass",
         Level::Warn => "warn",
@@ -335,10 +354,67 @@ pub(crate) async fn run(state: &AppState, trial: Trial, stop: CancellationToken)
     })
 }
 
+/// The account it is to work with, which takes the place of its other keys.
+async fn account_of(state: &AppState, trial: &mut Trial) -> Result<Option<Chosen>, ApiError> {
+    let Some(Account { named, person, .. }) = &trial.account else {
+        return Ok(None);
+    };
+    let asking = Asking {
+        company: trial.company,
+        agent: trial.agent,
+        person: Some(person),
+        is_local: state.config.is_local_trusted(),
+        adapter: trial.kind,
+        model: trial.config["model"].as_str(),
+    };
+    let chosen = choose(&state.store, named, &asking).await?;
+    if let Some(env) = trial.config.get_mut("env") {
+        chosen.without_others(env);
+    }
+    trial.keys.clear();
+    Ok(Some(chosen))
+}
+
+/// Have the test work with an account, from a folder that goes with the test.
+async fn lend(
+    state: &AppState,
+    trial: &Trial,
+    (chosen, who): (Chosen, &Opener),
+    ctx: &mut ExecCtx,
+) -> Result<(Scratch, Ready), ApiError> {
+    let own = std::env::var_os("HOME").map(PathBuf::from);
+    let (env, config, cwd) = (ctx.env.clone(), ctx.config.clone(), ctx.cwd.clone());
+    let (kind, home) = (trial.kind, own.clone());
+    let folder = blocking(
+        move || match in_the_way(&env, &config, kind, &cwd, home.as_deref()) {
+            Some(why) => Err(why),
+            None => Scratch::new().map_err(|err| {
+                ApiError::internal(format!("There is no folder for the AI account: {err}"))
+            }),
+        },
+    );
+    let folder = folder.await?;
+    let places = Places {
+        home: &folder.0,
+        talks: None,
+        own_home: own.as_deref(),
+        is_trusted: true,
+    };
+    let of = (trial.kind, trial.config["model"].as_str());
+    let provider = global_provider(&state.config);
+    let store = &state.store;
+    let ready = get_ready(store, provider, who, trial.company, chosen, of, &places).await?;
+    ready.lend(&mut ctx.env, &mut ctx.config, trial.kind);
+    ctx.hidden = ready.hidden();
+    ctx.plain = ready.plain();
+    Ok((folder, ready))
+}
+
 async fn look(
     state: &AppState,
     trial: &Trial,
     known: Option<&Program>,
+    account: Option<Chosen>,
     report: &mut Report,
     stop: CancellationToken,
 ) {
@@ -376,6 +452,17 @@ async fn look(
         Some(_) => variables(state, trial, report).await,
         None => form_of_variables(trial),
     };
+    let mut lent = None;
+    if let (Some(chosen), Some(Account { who, .. })) = (account, &trial.account) {
+        match lend(state, trial, (chosen, who), &mut ctx).await {
+            Ok(ready) => lent = Some(ready),
+            Err(why) => {
+                let why = short(&why.to_string());
+                report.add(Level::Error, "ai_connection_unavailable", why);
+                return;
+            }
+        }
+    }
     ctx.cancellation = stop;
     HELLO.clone_into(&mut ctx.prompt);
 
@@ -426,7 +513,13 @@ async fn look(
         check.hint = Some("Give the agent a small task to see it work.");
         return;
     };
-    match known.keys.iter().find(|key| ctx.env.contains_key(**key)) {
+    let key = known.keys.iter().find(|key| ctx.env.contains_key(**key));
+    match key {
+        _ if lent.is_some() => report.add(
+            Level::Info,
+            "credentials_configured",
+            "The agent works with the selected AI connection.",
+        ),
         Some(key) => report.add(
             Level::Info,
             "credentials_configured",
@@ -451,6 +544,13 @@ async fn look(
     let (ended, ()) = tokio::join!(adapter.execute(&ctx, sender), async {
         while events.recv().await.is_some() {}
     });
+    if let Some((_, ready)) = &lent {
+        let provider = global_provider(&state.config).ok();
+        let kept = ready.keep_renewed(&state.store, provider.as_ref(), trial.company);
+        if let Err(err) = kept.await {
+            tracing::error!(company = %trial.company, %err, "a renewed sign-in is lost");
+        }
+    }
     tell(known, ended, report);
 }
 
@@ -613,6 +713,7 @@ mod tests {
                 agent: None,
                 person: String::new(),
                 keys: BTreeMap::new(),
+                account: None,
             };
             let config = settings_of(&trial);
             (

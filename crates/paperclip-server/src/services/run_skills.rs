@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::agent_files::{blocking, file_path};
 use super::agent_instructions::Owner;
 use super::agent_skills::{Choice, Library, field, has_skills, may_pin};
+use super::heartbeat::is_seen_to;
 use super::project_checkout::RunHost;
 use crate::auth::{Actor, EVERYBODY};
 use crate::error::ApiError;
@@ -348,7 +349,7 @@ fn not_enabled(keys: &[&str]) -> String {
     )
 }
 
-/// Take away what a run had. It has ended.
+/// Take away what a run had, its account too. It has ended.
 pub(super) async fn clear(host: Option<&RunHost>, run: &HeartbeatRun) {
     let Some(home) = host.and_then(RunHost::home) else {
         return;
@@ -363,11 +364,13 @@ pub(super) async fn clear(host: Option<&RunHost>, run: &HeartbeatRun) {
 
 /// It blocks.
 fn remove(owner: &Owner, run_id: Uuid) -> Result<(), ApiError> {
-    let of_run = owner.skills_of(run_id);
-    if let Some(all) = of_run.parent()
-        && let Some(all) = owner.open(all)?
-    {
-        all.remove_all(&run_id.to_string())?;
+    // The account first, as it has a key in it.
+    for of_run in [owner.account_of(run_id), owner.skills_of(run_id)] {
+        if let Some(all) = of_run.parent()
+            && let Some(all) = owner.open(all)?
+        {
+            all.remove_all(&run_id.to_string())?;
+        }
     }
     Ok(())
 }
@@ -395,17 +398,19 @@ pub(super) async fn tidy(store: &Store, host: &RunHost) -> Result<(), StoreError
 async fn clear_left(store: &Store, owner: &Owner) {
     let of = owner.clone();
     let left = blocking(move || {
-        let of_run = of.skills_of(Uuid::nil());
-        let all = of_run.parent().map(|all| of.open(all)).transpose()?;
-        let Some(all) = all.flatten() else {
-            return Ok(Vec::new());
-        };
-        Ok(all.entries(MOST_LEFT)?)
+        let mut left = Vec::new();
+        for of_run in [of.account_of(Uuid::nil()), of.skills_of(Uuid::nil())] {
+            let all = of_run.parent().map(|all| of.open(all)).transpose()?;
+            if let Some(all) = all.flatten() {
+                left.extend(all.entries(MOST_LEFT)?);
+            }
+        }
+        Ok(left)
     });
     let left = match left.await {
         Ok(left) => left,
         Err(err) => {
-            tracing::warn!(%err, "could not look for skills of earlier runs");
+            tracing::warn!(%err, "could not look for what earlier runs left");
             return;
         }
     };
@@ -418,6 +423,11 @@ async fn clear_left(store: &Store, owner: &Owner) {
         let Ok(run_id) = name.parse::<Uuid>() else {
             continue;
         };
+        // It is called off, but its program has not ended yet, or its sign-in is
+        // not saved.
+        if is_seen_to(run_id) {
+            continue;
+        }
         // What no run is known of may be another server's.
         let is_over = store.get_run(run_id).await;
         if !is_over.is_ok_and(|run| run.agent_id == owner.agent_id && !works.contains(&run.status))
@@ -426,7 +436,7 @@ async fn clear_left(store: &Store, owner: &Owner) {
         }
         let of = owner.clone();
         if let Err(err) = blocking(move || remove(&of, run_id)).await {
-            tracing::warn!(%run_id, %err, "the skills of an earlier run are left");
+            tracing::warn!(%run_id, %err, "what an earlier run had is left");
         }
     }
 }

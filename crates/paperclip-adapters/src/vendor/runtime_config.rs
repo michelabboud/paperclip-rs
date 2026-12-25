@@ -86,6 +86,21 @@ pub(crate) fn prepare_runtime_config(
     Ok(config_dir.to_path_buf())
 }
 
+/// The settings that OpenCode is given in a variable, with everything
+/// allowed. A run with an account of the company gets it this way: what is in
+/// a folder of the project could send the key of the account elsewhere.
+pub(crate) fn allow_all(content: Option<&str>) -> Result<String, AdapterError> {
+    let content = content.filter(|content| !content.trim().is_empty());
+    let mut content: Map<String, Value> = match content {
+        Some(content) => serde_json::from_str(content).map_err(|err| {
+            AdapterError::Config(format!("OPENCODE_CONFIG_CONTENT is no JSON object: {err}"))
+        })?,
+        None => Map::new(),
+    };
+    content.insert("permission".to_owned(), Value::String("allow".to_owned()));
+    Ok(Value::Object(content).to_string())
+}
+
 /// Refuse when `path` exists as a symlink. Missing paths pass (they
 /// will be created as real files/dirs). TOCTOU races remain, but the
 /// planted-by-a-prior-run case — the realistic threat — is refused.
@@ -111,6 +126,18 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn all_is_allowed_beside_what_else_is_set() {
+        let told = allow_all(Some(r#"{"provider":{"x":{}}}"#)).unwrap();
+        let told: Value = serde_json::from_str(&told).unwrap();
+        assert_eq!(
+            told,
+            json!({ "provider": { "x": {} }, "permission": "allow" })
+        );
+        assert_eq!(allow_all(None).unwrap(), r#"{"permission":"allow"}"#);
+        assert!(allow_all(Some("[]")).is_err());
     }
 
     #[test]

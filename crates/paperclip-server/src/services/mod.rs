@@ -1,6 +1,7 @@
 //! Background services: heartbeat execution, routine scheduling, cron translation.
 
 pub mod adapter_models;
+pub(crate) mod agent_accounts;
 pub(crate) mod agent_config;
 pub mod agent_file_copies;
 pub(crate) mod agent_file_edits;
@@ -61,6 +62,7 @@ pub(crate) mod responsibility_rollup;
 pub(crate) mod responsibility_summaries;
 pub(crate) mod routine_env;
 pub mod routines;
+pub(crate) mod run_accounts;
 pub mod run_costs;
 pub mod run_folder;
 pub(crate) mod run_instructions;

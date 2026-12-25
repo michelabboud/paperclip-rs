@@ -233,10 +233,11 @@ impl Store {
                    heartbeat_run_id, idempotency_key, receipt_hash, provider, biller, billing_type, \
                    cost_status, model, input_tokens, cached_input_tokens, output_tokens, \
                    amount_sub_cents, reported_amount_sub_cents, provider_request_id, occurred_at, \
-                   created_at) \
+                   created_at, subscription_id) \
                  VALUES (?, ?, ?, (SELECT id FROM issues WHERE id = ? AND company_id = ?), \
                    (SELECT id FROM projects WHERE id = ? AND company_id = ?), \
-                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                   (SELECT id FROM ai_subscriptions WHERE id = ? AND company_id = ?)) \
                  ON CONFLICT (company_id, idempotency_key) DO NOTHING",
             )
             .bind(new_id().to_string())
@@ -262,6 +263,8 @@ impl Store {
             .bind(word(&usage["providerRequestId"]))
             .bind(at.clone())
             .bind(fmt_time(now()))
+            .bind(word(&usage["subscriptionId"]))
+            .bind(company.clone())
             .execute(&mut *tx)
             .await?;
             if booked.rows_affected() > 0 {

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Agents can work with an AI connection of the company: the one that whoever
+  they work for chose, a shared one, or one of a person
+  (`runtimeConfig.aiConnection`). The key is only there during the run, and the
+  costs say which account it was. `runtimeConfig` also counts when an agent is
+  made.
 - Costs tell what is paid by use from what a plan covers, what plans cost by the
   month and whose they are, and how much of each is used up. Owners can set the
   price of a plan and say that two are one.

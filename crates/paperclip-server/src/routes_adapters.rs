@@ -27,12 +27,14 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_agent_instructions::{owner_of, require_host_right};
+use crate::routes_ai_connections::opener_of;
 use crate::routes_core::{
     fetch_agent, path_uuid, reject_credential_adapter_config, require_agent_manager,
 };
 use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
 use crate::services::adapter_models::{self, AdapterModels, Model};
+use crate::services::agent_accounts::{Named, SETTING, person_of};
 use crate::services::agent_config::unmasked;
 use crate::services::agent_instructions::Owner;
 use crate::services::setup_test;
@@ -282,11 +284,12 @@ async fn test_setup(
         reject_credential_adapter_config(&config)?;
     }
     require_host_right(&actor, &owner, &config)?;
-    if body.ai_connection.is_some_and(|one| !one.is_null()) {
-        return Err(ApiError::validation(
-            "Agents do not work with saved AI connections here yet",
-        ));
-    }
+    // What is not said is as the agent has it.
+    let account = match (body.ai_connection, &agent) {
+        (Some(named), _) => Named::read(&named)?,
+        (None, Some(agent)) => Named::read(&agent.runtime_config[SETTING])?,
+        (None, None) => None,
+    };
     if let Some(id) = body.environment_id.filter(|id| !id.trim().is_empty()) {
         let found = match id.trim().parse() {
             Ok(id) => state.store.get_environment(id).await?,
@@ -315,6 +318,11 @@ async fn test_setup(
         agent: agent.as_ref().map(|agent| agent.id),
         person: board_user_id(&actor),
         keys,
+        account: account.map(|named| setup_test::Account {
+            named,
+            who: opener_of(&actor, &person_of(&actor)),
+            person: person_of(&actor),
+        }),
     };
     // Filed before anything is started, as whoever asked can go away while it
     // runs.
@@ -335,7 +343,13 @@ async fn test_setup(
     let stop = state.shutdown.child_token();
     // Whoever goes away does not wait for it, so it need not go on.
     let _stops = stop.clone().drop_guard();
-    Ok(Json(setup_test::run(&state, trial, stop).await))
+    // It still has to end well, as its account may have a new sign-in to save.
+    let test = tokio::spawn(async move { setup_test::run(&state, trial, stop).await });
+    let told = test.await.map_err(|err| {
+        tracing::error!(%err, "the test of a setup broke off");
+        ApiError::internal("The test broke off")
+    })?;
+    Ok(Json(told))
 }
 
 /// `GET /api/adapters/{type}/config-schema`: `{ "fields": [...] }`

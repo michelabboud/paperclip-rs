@@ -122,6 +122,9 @@ pub const WAKE_ENV: [&str; 7] = [
     "PAPERCLIP_LINKED_ISSUE_IDS",
 ];
 
+/// Words of JSON itself: without them, nothing a program writes can be read.
+const PLAIN_WORDS: [&str; 3] = ["true", "false", "null"];
+
 /// Whether the value of this variable stays in what a run writes. The server
 /// sets these itself, and the home of its user is in the path of most files.
 pub fn is_shown(name: &str) -> bool {
@@ -150,6 +153,12 @@ pub struct ExecCtx {
     /// The folder with the skills of the agent, in `.claude/skills`, for
     /// programs that can be given one. All others are told of it.
     pub skills: Option<PathBuf>,
+    /// Secrets that the program finds in files, which must not be in its
+    /// output either.
+    pub hidden: Vec<String>,
+    /// Variables with no secret in them, though nobody else could know: those
+    /// that the server set beside the key of an account.
+    pub plain: Vec<String>,
     /// Execute timeout; a `timeoutSec` in config takes precedence.
     /// `Duration::ZERO` means "no ctx timeout".
     pub timeout: Duration,
@@ -174,6 +183,8 @@ impl ExecCtx {
             cwd,
             env: BTreeMap::new(),
             skills: None,
+            hidden: Vec::new(),
+            plain: Vec::new(),
             timeout: Duration::ZERO,
             prompt: String::new(),
             cancellation: CancellationToken::new(),
@@ -212,9 +223,14 @@ impl ExecCtx {
         let mut secrets: Vec<String> = self
             .env
             .iter()
-            .filter(|(key, v)| v.len() >= 4 && !is_shown(key))
+            .filter(|(key, v)| {
+                let is_plain = is_shown(key) || self.plain.contains(key);
+                v.len() >= 4 && !is_plain && !PLAIN_WORDS.contains(&v.as_str())
+            })
             .map(|(_, v)| v.clone())
             .collect();
+        let hidden = self.hidden.iter().filter(|value| value.len() >= 4);
+        secrets.extend(hidden.cloned());
         collect_config_secrets(&self.config, &mut secrets);
         sort_secrets(&mut secrets);
         secrets
@@ -1660,6 +1676,14 @@ mod tests {
         }
         ctx.env.insert("MY_KEY".to_owned(), "k3y-value".to_owned());
         assert_eq!(ctx.secret_values(), ["k3y-value"]);
+        for (key, value) in [("SWITCH", "true"), ("AWS_REGION", "eu-west-1")] {
+            ctx.env.insert(key.to_owned(), value.to_owned());
+        }
+        // It can be a secret of the agent.
+        assert!(ctx.secret_values().contains(&"eu-west-1".to_owned()));
+        ctx.plain = vec!["AWS_REGION".to_owned()];
+        ctx.hidden = vec!["in-a-file-too".to_owned()];
+        assert_eq!(ctx.secret_values(), ["in-a-file-too", "k3y-value"]);
     }
 
     #[cfg(target_os = "linux")]

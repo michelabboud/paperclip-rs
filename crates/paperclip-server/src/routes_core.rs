@@ -41,6 +41,7 @@ use crate::routes_agent_settings::{fingerprint, settings_as_read};
 use crate::routes_assets::{change_branding, company_with_logo, logo_id, require_logo, with_logo};
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
+use crate::services::agent_accounts;
 use crate::services::agent_config::{masked, unmasked};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
@@ -1347,6 +1348,17 @@ pub(crate) async fn hire(
     let owner = Owner::new(&state.config.paperclip_home, cid, id);
     let adapter_config = synced(&owner, &json!({}), &adapter_config)?;
     require_host_right(actor, &owner, &adapter_config)?;
+    let runtime_config = body.get("runtimeConfig").filter(|said| !said.is_null());
+    if let Some(said) = runtime_config {
+        if !said.is_object() {
+            return Err(ApiError::validation("runtimeConfig must be an object"));
+        }
+        let account = (&Value::Null, &said[agent_accounts::SETTING]);
+        let kind = adapter_type.as_str();
+        agent_accounts::check_named(state, actor, (cid, id), kind, &adapter_config, account)
+            .await?;
+    }
+    let runtime_config = runtime_config.cloned();
     let first_files = first_files(actor, &body, company, &role, &adapter_type)?;
     // W1 (Phase 24 §12-W): collect + resolve every
     // `user_secret_ref` BEFORE any agent write, so an unknown
@@ -1401,12 +1413,14 @@ pub(crate) async fn hire(
         || reports_to.is_some()
         || capabilities.is_some()
         || appearance.is_some()
+        || runtime_config.is_some()
         || budget.is_some();
     let org_update = has_more.then(|| AgentUpdate {
         title,
         reports_to,
         capabilities,
         appearance,
+        runtime_config,
         budget_monthly_cents: budget,
         ..Default::default()
     });
@@ -1506,6 +1520,31 @@ async fn agent_inbox_lite(State(state): State<AppState>, actor: Actor) -> JsonRe
     }
     redact_issue_references(&state.store, &actor, company_id, &mut first).await?;
     ok(Value::Array(first))
+}
+
+/// See that these settings go with the account that the agent will name.
+pub(crate) async fn check_account(
+    state: &AppState,
+    actor: &Actor,
+    agent: &paperclip_domain::Agent,
+    body: &Value,
+) -> Result<(), ApiError> {
+    let next = |field: &str| body.get(field).filter(|next| !next.is_null());
+    let (config, runtime) = (next("adapterConfig"), next("runtimeConfig"));
+    if config.is_none() && runtime.is_none() {
+        return Ok(());
+    }
+    let before = &agent.runtime_config[agent_accounts::SETTING];
+    let said = runtime.map_or(before, |next| &next[agent_accounts::SETTING]);
+    agent_accounts::check_named(
+        state,
+        actor,
+        (agent.company_id, agent.id),
+        agent.adapter_type.as_str(),
+        config.unwrap_or(&agent.adapter_config),
+        (before, said),
+    )
+    .await
 }
 
 /// Save settings that an agent is given, with the secrets they refer to.
@@ -1740,6 +1779,7 @@ pub(crate) async fn patch_agent(
         }
         body["adapterConfig"] = next;
     }
+    check_account(&state, &actor, &agent, &body).await?;
     let updated = save_settings(&state, &agent, &body, change).await?;
     let details = changed_keys(&body);
     let entity = ("agent", id);

@@ -364,7 +364,10 @@ mod tests {
         for name in ["PAPERCLIP_API_URL", "AGENT_HOME", "PAPERCLIP_TASK_ID"] {
             assert!(refuse_shown(name).is_err(), "{name}");
         }
-        assert!(refuse_shown("GH_TOKEN").is_ok());
+        // An account can set the region itself, but an agent can have it as one.
+        for name in ["GH_TOKEN", "AWS_REGION", "ANTHROPIC_MODEL"] {
+            assert!(refuse_shown(name).is_ok(), "{name}");
+        }
     }
 
     #[test]

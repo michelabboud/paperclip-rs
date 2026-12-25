@@ -15,6 +15,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use super::agent_accounts::keeps_talks;
+
 /// The setting that has a program go on with a session, and the name under
 /// which the program tells of its own.
 pub(super) const SESSION: &str = "sessionId";
@@ -146,6 +148,8 @@ pub(super) struct Terms<'a> {
     /// The boundary of an agent that is not trusted.
     pub policy: Option<&'a Value>,
     pub reads_open_only: bool,
+    /// The account of a provider that it works with, and for whom.
+    pub account: Option<String>,
 }
 
 impl Terms<'_> {
@@ -169,6 +173,9 @@ impl Terms<'_> {
         // Sessions of before go on where there are none.
         if let (Some(skills), Some(all)) = (self.skills, all.as_array_mut()) {
             all.push(json!(skills));
+        }
+        if let (Some(account), Some(all)) = (&self.account, all.as_array_mut()) {
+            all.push(json!({ "account": account }));
         }
         let digest = Sha256::digest(all.to_string().as_bytes());
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -221,6 +228,10 @@ pub(super) async fn plan(
     let Some(task) = task.filter(|_| SESSIONED.contains(&adapter) && !is_set) else {
         return Ok(None);
     };
+    if terms.account.is_some() && !keeps_talks(adapter) {
+        // What it said is gone with the folder of its account.
+        return Ok(None);
+    }
     let mut plan = SessionPlan {
         task: task.id,
         adapter: adapter.to_owned(),
