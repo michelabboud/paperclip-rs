@@ -307,14 +307,30 @@ pub(crate) async fn may_ask(
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return Ok(());
     }
-    let Some(rest) = path.strip_prefix("/api/issues/") else {
-        return Ok(());
+    let parts: Vec<_> = path.split('/').skip(2).collect();
+    let (name, what) = match parts.as_slice() {
+        ["issues", name, rest @ ..] => (*name, rest.first()),
+        // Agents and routines would begin something outside of the tree. What
+        // the run asks for itself is under `me`.
+        ["agents", who, ..] if *who != "me" => ("", None),
+        ["routines" | "routine-triggers", ..]
+        | [
+            "companies",
+            _,
+            "agents" | "agent-hires" | "built-in-agents" | "routines",
+            ..,
+        ] => ("", None),
+        _ => return Ok(()),
     };
     let Some(watch) = state.store.watch_of_run(run).await? else {
         return Ok(());
     };
-    let mut parts = rest.split('/');
-    let name = parts.next().unwrap_or_default();
+    if name.is_empty() {
+        return Err(ApiError::forbidden(
+            "Task-watchdog runs cannot start or change agents and routines. Restore a live path \
+             on the tasks of the watched issue subtree.",
+        ));
+    }
     let (task, company) = match state.store.get_issue_by_ref(name).await {
         Ok(task) => (task.id, task.company_id),
         // It is not told whether that is there.
@@ -324,7 +340,7 @@ pub(crate) async fn may_ask(
     if task == watch.review {
         return Ok(());
     }
-    let changes = !parts.next().is_some_and(|what| ALWAYS.contains(&what));
+    let changes = !what.is_some_and(|what| ALWAYS.contains(what));
     stays_in(state, company, &watch, task, changes).await
 }
 

@@ -320,6 +320,24 @@ mod tests {
             assert_eq!(asks(review, Method::POST, what).await, 200, "{what}");
         }
         assert_eq!(asks(other, Method::GET, "").await, 200);
+        let (company, writer) = (w.company, w.writer);
+        for (path, expected) in [
+            (format!("/api/agents/{writer}/wakeup"), 403),
+            (format!("/api/agents/{writer}/heartbeat/invoke"), 403),
+            ("/api/agents/me/secrets/KEY/value".to_owned(), 200),
+            (format!("/api/routines/{task}/run"), 403),
+            (format!("/api/companies/{company}/routines"), 403),
+            (format!("/api/companies/{company}/issues"), 200),
+        ] {
+            let asked = task_watchdogs::may_ask(&w.state, run, &Method::POST, &path).await;
+            assert_eq!(status_of(asked), expected, "{path}");
+        }
+        // Files and work products have addresses of their own.
+        for (of, expected) in [(other, 403), (part, 200), (review, 200)] {
+            let of = w.state.store.get_issue(of).await.unwrap();
+            let may = crate::routes_work_products::write_gates(&w.state, &agent, &of).await;
+            assert_eq!(status_of(may), expected);
+        }
         // Once it is not as it was, only what is said can still be left there.
         w.alters(&w.ann, part, json!({ "status": "blocked" })).await;
         assert_eq!(asks(part, Method::POST, "/checkout").await, 409);
@@ -365,17 +383,18 @@ mod tests {
     async fn what_agents_file_does_not_keep_a_watchdog_from_looking() {
         let w = World::new().await;
         let (task, _) = w.watched().await;
+        let (writer, entity, details) = (w.writer.to_string(), task.to_string(), json!({}));
         for _ in 0..24 {
             let filed = w.state.store.log_activity(
                 w.company,
                 "agent",
-                &w.writer.to_string(),
+                &writer,
                 "issue.task_watchdog_triggered",
                 "issue",
-                &task.to_string(),
+                &entity,
                 Some(w.writer),
                 None,
-                &json!({}),
+                &details,
             );
             filed.await.unwrap();
         }
