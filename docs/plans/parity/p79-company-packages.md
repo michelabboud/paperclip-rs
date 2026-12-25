@@ -1,6 +1,6 @@
 # P79 · Reading a company that comes as a package
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p79-company-packages`, from P78 · **Next** P80 (new companies from a package, zip files, P25)
+Status: landed 2026-12-25 (398ad90). Written 2026-12-25. Mode: production. **Lane** `lane/p79-company-packages`, from P78 · **Next** P80 (new companies from a package, zip files, P25)
 
 **What it is.** The original gives a company away as files: Markdown for people (`COMPANY.md`, `agents/…/AGENTS.md`, `projects/…/PROJECT.md`, `tasks/…/TASK.md`,
 `skills/…/SKILL.md`) and `.paperclip.yaml` for the rest. Until now only a `manifest.json` could be brought in here, which nothing but this server writes. The same
