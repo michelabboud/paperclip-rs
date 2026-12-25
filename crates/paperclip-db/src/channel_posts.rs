@@ -614,14 +614,19 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("issue {task}")))
     }
 
-    /// What was said on a task that can have data in it, the last first.
-    pub async fn replies_with_data(&self, task: Uuid) -> StoreResult<Vec<Reply>> {
+    /// What was said on a task that can have data in it, first what names this
+    /// schema, and of that the last.
+    pub async fn replies_with_data(&self, task: Uuid, schema: &str) -> StoreResult<Vec<Reply>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{REPLY} WHERE m.issue_id = ? AND m.deleted_at IS NULL \
              AND (m.schema_blocks <> '[]' OR LOWER(m.body) LIKE '%schema=%') \
-             ORDER BY m.created_at DESC, m.id DESC LIMIT {MOST_WITH_DATA}"
+             ORDER BY CASE WHEN m.schema_blocks LIKE ? THEN 0 \
+               WHEN LOWER(m.body) LIKE ? THEN 1 ELSE 2 END, \
+               m.created_at DESC, m.id DESC LIMIT {MOST_WITH_DATA}"
         )))
         .bind(task.to_string())
+        .bind(format!("%\"schema\":\"{schema}\"%"))
+        .bind(format!("%schema={schema}%"))
         .fetch_all(self.pool())
         .await?;
         rows.iter().map(reply).collect()

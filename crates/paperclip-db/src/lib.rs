@@ -5136,21 +5136,22 @@ impl Store {
 
     /// [`Self::list_issues`] for one reader: private tasks they may not
     /// open are left out before anything is counted or cut. What is filed in
-    /// channels only is there for whoever asks for one agent's tasks.
+    /// channels only is there for whoever asks for one agent's tasks, or for
+    /// those too.
     pub async fn list_readable_issues(
         &self,
         company_id: Uuid,
         scope: &resource_visibility::ReadScope,
         status: Option<IssueStatus>,
         assignee_agent_id: Option<Uuid>,
-        limit: Option<i64>,
+        (limit, with_channels): (Option<i64>, bool),
     ) -> StoreResult<Vec<Issue>> {
         let condition = resource_visibility::issue_read_condition("issues", scope);
         let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE company_id = ? \
              AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) \
              AND (CAST(? AS TEXT) IS NULL OR assignee_agent_id = CAST(? AS TEXT)) \
-             AND (CAST(? AS TEXT) IS NOT NULL OR scope <> 'channel') \
+             AND (CAST(? AS INTEGER) = 1 OR scope <> 'channel') \
              AND hidden_at IS NULL AND {} ORDER BY created_at, id LIMIT ?",
             condition.sql
         )))
@@ -5159,7 +5160,7 @@ impl Store {
         .bind(status.map(|s| s.as_str().to_owned()))
         .bind(assignee_agent_id.map(|u| u.to_string()))
         .bind(assignee_agent_id.map(|u| u.to_string()))
-        .bind(assignee_agent_id.map(|u| u.to_string()));
+        .bind(i64::from(with_channels || assignee_agent_id.is_some()));
         for value in condition.binds {
             query = query.bind(value);
         }
