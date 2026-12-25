@@ -33,6 +33,9 @@ const TYPE_ID: &str = "claude_local";
 const DEFAULT_COMMAND: &str = "claude";
 const BYPASS_FLAG: &str = "--dangerously-skip-permissions";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Whose key it uses, as Claude says it, when that is one that is paid by use.
+/// It says "none" for a plan, but also for other ways to sign in.
+const KEYS: [&str; 3] = ["ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key"];
 /// More models than this in one run are booked as one.
 const MOST_MODELS: usize = 50;
 
@@ -554,6 +557,7 @@ struct ClaudeParser {
     configured_session: Option<String>,
     session_id: Option<String>,
     init_model: Option<String>,
+    key_source: Option<&'static str>,
     /// Per `message.id` max usage `(input, cached, output)` (upstream
     /// dedupes repeated assistant events for the same message by max).
     message_usage: HashMap<String, (u64, u64, u64)>,
@@ -577,6 +581,7 @@ impl ClaudeParser {
             configured_session,
             session_id: None,
             init_model: None,
+            key_source: None,
             message_usage: HashMap::new(),
             observed: (0, 0, 0),
             anonymous: 0,
@@ -609,6 +614,10 @@ impl LineParser for ClaudeParser {
                 capture_session(&mut self.session_id, event);
                 if let Some(m) = output_model(str_field(event, "model")) {
                     self.init_model = Some(m);
+                }
+                let source = str_field(event, "apiKeySource");
+                if let Some(key) = KEYS.into_iter().find(|key| *key == source) {
+                    self.key_source = Some(key);
                 }
             }
             "assistant" => {
@@ -667,7 +676,10 @@ impl LineParser for ClaudeParser {
             .final_result
             .as_ref()
             .and_then(|summary| summary.error.clone());
-        let usage = self.build_usage();
+        let mut usage = self.build_usage();
+        if let (Some(usage), Some(key)) = (&mut usage, self.key_source) {
+            usage["apiKeySource"] = json!(key);
+        }
         let meta = meta_value(
             TYPE_ID,
             &self.command,
@@ -954,6 +966,21 @@ mod tests {
         assert_eq!(usage["costUsd"], json!(0.25));
         assert_eq!(usage["amountSubCents"], json!(250_000_000));
         assert_eq!(usage["complete"], json!(true));
+    }
+
+    #[test]
+    fn the_key_that_was_used_is_told() {
+        for (said, told) in [
+            ("/login managed key", json!("/login managed key")),
+            ("none", Value::Null),
+            ("something new", Value::Null),
+        ] {
+            let mut p = parser();
+            let begin = json!({ "type": "system", "subtype": "init", "apiKeySource": said });
+            let end = json!({ "type": "result", "is_error": false, "total_cost_usd": 0.5 });
+            feed_all(&mut p, &[&begin.to_string(), &end.to_string()]);
+            assert_eq!(p.finish().usage.unwrap()["apiKeySource"], told, "{said}");
+        }
     }
 
     #[test]

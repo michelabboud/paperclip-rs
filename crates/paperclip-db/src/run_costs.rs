@@ -23,6 +23,11 @@ const MOST: i64 = 100;
 const AGAIN_AFTER: Duration = Duration::minutes(1);
 /// The longest word that an adapter reports, as the name of a model.
 const LONGEST_WORD: usize = 250;
+/// More tokens than this are booked as so many. It is what the column holds.
+const MOST_TOKENS: i64 = i32::MAX as i64;
+/// A run does not cost more than 100,000 dollars. Sums of more could not be
+/// added up any more.
+const MOST_SUB_CENTS: i64 = 100_000_000_000_000;
 /// Paid with the plan: it costs nothing more, whatever a program says.
 pub const INCLUDED: &str = "subscription_included";
 
@@ -57,12 +62,16 @@ fn tokens(value: &Value) -> i64 {
         let number = value.as_f64()?;
         Some(number.round() as i64)
     });
-    whole.unwrap_or(0).max(0)
+    whole.unwrap_or(0).clamp(0, MOST_TOKENS)
 }
 
 /// The money that a run reported, in sub-cents. None is a price that nobody
-/// knows.
+/// knows, or that cannot be.
 pub fn reported_sub_cents(usage: &Value) -> Option<i64> {
+    said_sub_cents(usage).filter(|sum| *sum <= MOST_SUB_CENTS)
+}
+
+fn said_sub_cents(usage: &Value) -> Option<i64> {
     let dollars = ["costUsdExact", "costUsd"];
     let dollars = dollars.iter().map(|key| &usage[*key]);
     if let Some(dollars) = dollars.into_iter().find(|value| !value.is_null()) {
@@ -141,8 +150,8 @@ fn bill(usage: &Value, is_model: bool) -> Bill {
     }
 }
 
-/// Whether a cost was booked for a run under this key, now or by an earlier
-/// version. Nobody else may use such a key.
+/// Whether a cost with this key is one of a run. Nobody else may use those:
+/// the run could not be booked any more.
 pub fn is_of_run(key: &str) -> bool {
     ["heartbeat:", "run:"].iter().any(|of| key.starts_with(of))
 }
@@ -369,6 +378,9 @@ mod tests {
             (json!({ "costUsd": null, "amountSubCents": 42 }), Some(42)),
             (json!({ "costCents": 150 }), Some(1_500_000_000)),
             (json!({ "costUsd": -1.0 }), None),
+            (json!({ "costUsd": 100_000 }), Some(MOST_SUB_CENTS)),
+            (json!({ "costUsd": 100_001 }), None),
+            (json!({ "amountSubCents": i64::MAX }), None),
             (json!({ "costUsd": null }), None),
             (json!({}), None),
         ] {
@@ -391,6 +403,17 @@ mod tests {
         let made = bill(&included, true);
         assert_eq!(made.status, "reported");
         assert_eq!(made.parts[0].1, part("m", [5, 0, 0], 0));
+    }
+
+    #[test]
+    fn odd_numbers_are_made_even() {
+        let odd =
+            json!({ "inputTokens": 1e300, "cachedInputTokens": -4, "outputTokens": u64::MAX });
+        let made = bill(&odd, true);
+        assert_eq!(
+            made.parts[0].1,
+            part("unknown", [MOST_TOKENS, 0, MOST_TOKENS], 0)
+        );
     }
 
     #[test]

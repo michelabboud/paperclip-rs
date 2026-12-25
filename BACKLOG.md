@@ -210,3 +210,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Backups · A server that stops while it compresses a copy ends only when that step is done, which can take longer than a supervisor waits. Source: P68 review. Status: open.
 - 2026-12-25 · Costs · Runs without a price could be estimated from lists of prices, as TS does for Claude and Codex (`anthropic-pricing.ts`, `codex-pricing.ts`). Source: P70. Status: open.
 - 2026-12-25 · Costs · No money is held back while a run works, so that several runs at once can go over a budget. TS has reservations for runs. Source: P70. Status: open.
+- 2026-12-25 · Costs · What Claude says it cost when it runs over ACP is not read (`usage_event` puts it under `cost`), so such a run is booked without a price. Source: P70 review. Status: open.

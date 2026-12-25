@@ -3260,6 +3260,12 @@ async fn create_cost_event(
         Actor::Board { .. } => body_agent_id,
         Actor::None => return Err(ApiError::unauthorized("authentication required")),
     };
+    let key = body.idempotency_key.as_deref().unwrap_or_default();
+    if paperclip_db::run_costs::is_of_run(key) {
+        return Err(validation(
+            "The heartbeat idempotency namespace is reserved for run receipts",
+        ));
+    }
     // M9: caps. amountCents <= 10_000_000 ($100k); amountSubCents <= 1e14.
     const MAX_AMOUNT_CENTS: f64 = 10_000_000.0;
     const MAX_AMOUNT_SUB_CENTS: i64 = 100_000_000_000_000;

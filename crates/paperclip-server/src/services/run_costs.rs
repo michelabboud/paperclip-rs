@@ -16,6 +16,10 @@ use uuid::Uuid;
 /// How often it is looked for runs that could not be booked, or were left so by
 /// a server that stopped.
 const EVERY: Duration = Duration::from_secs(60);
+/// How often it is tried to keep what a run used: for about half a minute.
+const TRIES: u32 = 20;
+const FIRST_WAIT: Duration = Duration::from_millis(50);
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
 /// Paid by what is used.
 const METERED: &str = "metered_api";
 const UNKNOWN: &str = "unknown";
@@ -27,8 +31,71 @@ fn has(env: &Env, key: &str) -> bool {
 }
 
 fn is_on(env: &Env, key: &str) -> bool {
-    env.get(key)
-        .is_some_and(|value| ["1", "true"].contains(&value.trim()))
+    let is_yes = |value: &String| {
+        let yes = ["1", "true", "yes", "on"];
+        yes.iter().any(|yes| value.trim().eq_ignore_ascii_case(yes))
+    };
+    env.get(key).is_some_and(is_yes)
+}
+
+/// Clouds that Claude works through, each paid by use, and who sends the bill.
+const CLOUDS: [(&str, &str); 7] = [
+    ("CLAUDE_CODE_USE_BEDROCK", "aws_bedrock"),
+    ("CLAUDE_CODE_USE_MANTLE", "aws_bedrock"),
+    ("CLAUDE_CODE_USE_ANTHROPIC_AWS", "aws"),
+    ("CLAUDE_CODE_USE_VERTEX", "google"),
+    ("CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "google"),
+    ("CLAUDE_CODE_USE_FOUNDRY", "azure"),
+    ("CLAUDE_CODE_USE_GATEWAY", UNKNOWN),
+];
+
+/// Whether Claude is sent to somebody else than Anthropic.
+fn is_elsewhere(env: &Env) -> bool {
+    let address = env.get("ANTHROPIC_BASE_URL").map(|address| address.trim());
+    let Some(address) = address.filter(|address| !address.is_empty()) else {
+        return false;
+    };
+    let address = reqwest::Url::parse(address).ok();
+    address.as_ref().and_then(reqwest::Url::host_str) != Some("api.anthropic.com")
+}
+
+/// Whether requests of Claude are signed in by a header of their own.
+fn has_own_header(env: &Env) -> bool {
+    let headers = env.get("ANTHROPIC_CUSTOM_HEADERS");
+    let headers = headers.map(|headers| headers.to_ascii_lowercase());
+    headers.is_some_and(|headers| {
+        ["authorization", "x-api-key"]
+            .iter()
+            .any(|name| headers.contains(name))
+    })
+}
+
+/// How Claude is paid. It is the plan only when nothing says otherwise: a run
+/// that is taken for one costs nothing, so that no budget ever stops it.
+fn billed_for_claude(env: &Env) -> (&'static str, &'static str) {
+    if let Some((_, who)) = CLOUDS.iter().find(|(key, _)| is_on(env, key)) {
+        return (METERED, *who);
+    }
+    if has(env, "ANTHROPIC_BEDROCK_BASE_URL") {
+        return (METERED, "aws_bedrock");
+    }
+    // Somebody between, who can want money for it.
+    let is_elsewhere = is_elsewhere(env);
+    if has(env, "ANTHROPIC_AUTH_TOKEN") || has_own_header(env) {
+        return (UNKNOWN, UNKNOWN);
+    }
+    if has(env, "ANTHROPIC_API_KEY") {
+        return (METERED, if is_elsewhere { UNKNOWN } else { "anthropic" });
+    }
+    if is_elsewhere {
+        return (UNKNOWN, UNKNOWN);
+    }
+    let accounts = ["ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID"];
+    let has_account = accounts.iter().any(|key| has(env, key));
+    if has_account && !has(env, "CLAUDE_CODE_OAUTH_TOKEN") {
+        return (METERED, "anthropic");
+    }
+    (INCLUDED, "anthropic")
 }
 
 /// Who bills for a program that speaks as OpenAI does, unless that is OpenAI
@@ -72,18 +139,7 @@ fn billed(adapter: &str, env: &Env, provider: &str) -> (&'static str, String) {
         false => INCLUDED,
     };
     let (how, who) = match adapter {
-        "claude_local" => {
-            if is_on(env, "CLAUDE_CODE_USE_BEDROCK") || has(env, "ANTHROPIC_BEDROCK_BASE_URL") {
-                (METERED, "aws_bedrock")
-            } else if is_on(env, "CLAUDE_CODE_USE_VERTEX") {
-                (METERED, "google")
-            } else if has(env, "ANTHROPIC_AUTH_TOKEN") {
-                // Somebody between, who can want money for it.
-                (UNKNOWN, UNKNOWN)
-            } else {
-                (by_key(&["ANTHROPIC_API_KEY"]), "anthropic")
-            }
-        }
+        "claude_local" => billed_for_claude(env),
         "codex_local" => {
             let how = by_key(&["OPENAI_API_KEY", "CODEX_API_KEY"]);
             match other_than_openai(env) {
@@ -146,7 +202,11 @@ pub(crate) fn complete(
         word.filter(|word| !word.is_empty()).map(str::to_owned)
     };
     let provider = word(&usage, "provider").unwrap_or_else(|| UNKNOWN.to_owned());
-    let (how, who) = billed(adapter, env, &provider);
+    let (mut how, who) = billed(adapter, env, &provider);
+    // A key that is not in the environment, as from signing in to the console.
+    if how == INCLUDED && word(&usage, "apiKeySource").is_some() {
+        how = METERED;
+    }
     let how = word(&usage, "billingType").map_or(how, |said| in_books(&said));
     usage["billingType"] = json!(how);
     if word(&usage, "biller").is_none() {
@@ -185,8 +245,21 @@ pub(crate) async fn book(store: &Store, run: Uuid) -> Result<bool, StoreError> {
 /// Book a run that this server has ended, or tried to: others can have ended
 /// it before, who did not know what it cost.
 pub(crate) async fn keep_and_book(store: &Store, run: Uuid, usage: &Value) {
-    if let Err(err) = store.keep_usage(run, usage).await {
-        tracing::error!(%run, %err, "what a run used could not be saved");
+    let mut wait = FIRST_WAIT;
+    for left in (0..TRIES).rev() {
+        match store.keep_usage(run, usage).await {
+            Ok(()) => break,
+            // Nobody else knows what it used.
+            Err(StoreError::Database(err)) if left > 0 => {
+                tracing::warn!(%run, %err, ?wait, "what a run used is saved again");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(LONGEST_WAIT);
+            }
+            Err(err) => {
+                tracing::error!(%run, %err, "what a run used could not be saved");
+                break;
+            }
+        }
     }
     // What fails is told there.
     let _ = book(store, run).await;
@@ -286,6 +359,77 @@ mod tests {
             let told = billed(adapter, &env(&said), "openai");
             assert_eq!(told, (how, who.to_owned()), "{adapter} {said:?}");
         }
+    }
+
+    #[test]
+    fn claude_is_on_a_plan_only_when_nothing_says_otherwise() {
+        for (said, how, who) in [
+            (vec![("CLAUDE_CODE_USE_FOUNDRY", "1")], METERED, "azure"),
+            (vec![("CLAUDE_CODE_USE_VERTEX", " Yes ")], METERED, "google"),
+            (
+                vec![("CLAUDE_CODE_USE_MANTLE", "ON")],
+                METERED,
+                "aws_bedrock",
+            ),
+            (
+                vec![("CLAUDE_CODE_USE_ANTHROPIC_AWS", "TRUE")],
+                METERED,
+                "aws",
+            ),
+            (vec![("CLAUDE_CODE_USE_GATEWAY", "1")], METERED, UNKNOWN),
+            (
+                vec![("CLAUDE_CODE_USE_FOUNDRY", "0")],
+                INCLUDED,
+                "anthropic",
+            ),
+            (
+                vec![("ANTHROPIC_BASE_URL", "http://mine")],
+                UNKNOWN,
+                UNKNOWN,
+            ),
+            (vec![("ANTHROPIC_BASE_URL", "mine")], UNKNOWN, UNKNOWN),
+            (
+                vec![
+                    ("ANTHROPIC_BASE_URL", "http://mine"),
+                    ("ANTHROPIC_API_KEY", "x"),
+                ],
+                METERED,
+                UNKNOWN,
+            ),
+            (
+                vec![("ANTHROPIC_BASE_URL", "https://api.anthropic.com/")],
+                INCLUDED,
+                "anthropic",
+            ),
+            (
+                vec![("ANTHROPIC_CUSTOM_HEADERS", "X-Api-Key: x")],
+                UNKNOWN,
+                UNKNOWN,
+            ),
+            (
+                vec![("ANTHROPIC_CUSTOM_HEADERS", "X-Team: a")],
+                INCLUDED,
+                "anthropic",
+            ),
+            (vec![("ANTHROPIC_PROFILE", "work")], METERED, "anthropic"),
+            (
+                vec![
+                    ("ANTHROPIC_PROFILE", "work"),
+                    ("CLAUDE_CODE_OAUTH_TOKEN", "x"),
+                ],
+                INCLUDED,
+                "anthropic",
+            ),
+        ] {
+            assert_eq!(billed_for_claude(&env(&said)), (how, who), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_only_the_program_knows_is_paid_by_use() {
+        let said = json!({ "provider": "anthropic", "costUsd": 1, "apiKeySource": "apiKeyHelper" });
+        let told = complete(said, ("claude_local", &env(&[])), None);
+        assert_eq!(told["billingType"], METERED);
     }
 
     #[test]

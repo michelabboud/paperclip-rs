@@ -127,6 +127,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_who_book_a_run_book_it_once() {
+        let w = World::new().await;
+        let usage = json!({ "costUsd": 1, "billingType": "metered_api" });
+        let run = w.used(None, &usage).await;
+        let (one, two) = tokio::join!(w.books(run), w.books(run));
+        assert_ne!(one, two);
+        assert_eq!(w.costs(run).await.len(), 1);
+        assert_eq!(w.number(SPENT).await, 1_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_somebody_else_ended_is_booked() {
+        let w = World::new().await;
+        let run = w.failed_run(w.writer, None).await.parse().unwrap();
+        w.run("UPDATE heartbeat_runs SET status = 'cancelled'", &[])
+            .await;
+        let usage = json!({ "costUsd": 1, "billingType": "metered_api" });
+        run_costs::keep_and_book(&w.state.store, run, &usage).await;
+        assert_eq!(w.costs(run).await.len(), 1);
+        run_costs::keep_and_book(&w.state.store, run, &usage).await;
+        assert_eq!(w.number(SPENT).await, 1_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn what_was_left_is_booked_by_itself() {
+        let w = World::new().await;
+        let run = w.used(None, &json!({ "costUsd": 1 })).await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let watch = tokio::spawn(run_costs::watch(w.state.store.clone(), stop.clone()));
+        let booked = async {
+            while w.costs(run).await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, booked).await.unwrap();
+        stop.cancel();
+        watch.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_who_may_write_in_the_company_books_again() {
+        let w = World::new().await;
+        let run = w.used(None, &json!({ "costUsd": 1 })).await;
+        let again = |actor: Actor, company: Uuid| {
+            let state = State(w.state.clone());
+            let body = Json(json!({ "runId": run }));
+            book_again(state, actor, Path(company), body)
+        };
+        let agent = Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: "unknown".to_owned(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        for actor in [w.viewer(), agent] {
+            let refused = again(actor, w.company).await.unwrap_err();
+            assert_eq!(refused.status(), 403);
+        }
+        // Of another company it is not known, though the run is there.
+        let other = w.state.store.create_company("Other", "OTH").await.unwrap();
+        assert!(!w.state.store.has_run(other.id, run).await.unwrap());
+        assert!(again(w.ann.clone(), other.id).await.is_err());
+        assert!(w.costs(run).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nobody_takes_the_key_of_a_run() {
+        let w = World::new().await;
+        let ann = w.limited_key(None, None).await;
+        let run = w.used(None, &json!({ "costUsd": 1 })).await;
+        let at = format!("/api/companies/{}/cost-events", w.company);
+        for key in [format!("heartbeat:{run}:final"), format!("run:{run}")] {
+            let cost = json!({ "amountCents": 1, "idempotencyKey": key });
+            assert_eq!(asks(&w, Some(&ann), ("POST", &at), cost).await.0, 422);
+        }
+        assert!(w.books(run).await);
+        assert_eq!(w.costs(run).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_plan_costs_nothing_and_what_is_gone_takes_no_cost_with_it() {
         let w = World::new().await;
         let gone = Uuid::new_v4();
