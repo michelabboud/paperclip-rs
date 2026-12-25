@@ -850,7 +850,7 @@ mod tests {
         );
         // The one before goes with its file.
         let next = json!({ "logoAssetId": second["assetId"] });
-        w.brands(&w.ann, next).await.unwrap();
+        assert!(w.brands(&w.ann, next).await.is_ok());
         assert_eq!(status_of(w.fetches(&w.ann, &first, None).await), 404);
         let folder = w.state.config.storage_dir.clone().unwrap();
         assert!(!folder.join(first["objectKey"].as_str().unwrap()).exists());

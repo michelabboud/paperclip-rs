@@ -456,7 +456,7 @@ async fn patch_company(
             ..Branding::default()
         };
         let details = json!({ "logoAssetId": logo });
-        change_branding(&state, &actor, cid, &change, &details).await?;
+        let _ = change_branding(&state, &actor, cid, &change, &details).await?;
     }
     let updated = state
         .store
