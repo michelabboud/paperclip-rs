@@ -24,7 +24,8 @@ const MAX_NAMES: usize = 100;
 const MAX_VALUE: usize = 32 * 1024;
 
 /// Names that change how a run's shell or the server's own tools start.
-const RESERVED: [&str; 6] = [
+const RESERVED: [&str; 7] = [
+    "AGENT_HOME",
     "BASH_ENV",
     "BASHOPTS",
     "SHELLOPTS",
@@ -255,6 +256,7 @@ pub(crate) async fn company_secret(
     user: &SecretUser<'_>,
     (name, binding): (&str, &Value),
 ) -> Result<String, String> {
+    refuse_shown(name)?;
     let (company_id, owner) = (user.company, user.owner);
     let mut event = NewSecretAccessEvent {
         company_id,
@@ -346,7 +348,6 @@ pub(crate) async fn add_agent_secrets(
 ) -> Result<(), String> {
     for (name, binding) in env.as_object().into_iter().flatten() {
         if binding["type"] == "secret_ref" && !env_key_skipped(name) {
-            refuse_shown(name)?;
             let value = company_secret(store, provider, user, (name, binding)).await?;
             out.insert(name.clone(), value);
         }

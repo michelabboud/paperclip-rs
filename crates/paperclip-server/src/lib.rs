@@ -2135,6 +2135,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Test whether an agent with these settings could work",
     ),
     (
+        "/api/companies/{cid}/adapters/{type}/auth-signal",
+        &["get"],
+        "Tell whether a local program is signed in",
+    ),
+    (
+        "/api/companies/{cid}/claude-oauth-token-status",
+        &["get"],
+        "Show which personal secret holds your sign-in to Claude",
+    ),
+    (
+        "/api/agents/{id}/claude-login",
+        &["post"],
+        "Sign in to Claude Code on this machine",
+    ),
+    (
         "/api/companies/{cid}/adapters/{type}/detect-model",
         &["get"],
         "Show the model a local program is set to",

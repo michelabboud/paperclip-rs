@@ -1654,7 +1654,7 @@ async fn checkout_issue(
         } if body.run_id.is_none() => match state.store.get_run(*run).await {
             Ok(run) => {
                 let is_here = run.issue_id == Some(id) && run.agent_id == agent_id;
-                Some(run.id).filter(|_| is_here && run.status == HeartbeatRunStatus::Running)
+                (is_here && run.status == HeartbeatRunStatus::Running).then_some(run.id)
             }
             Err(StoreError::NotFound(_)) => None,
             Err(err) => return Err(err.into()),

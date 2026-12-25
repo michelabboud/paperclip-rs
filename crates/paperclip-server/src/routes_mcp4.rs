@@ -7743,11 +7743,9 @@ mod tests {
         talk.change(sql, "{}").await;
 
         // Only the run that works on the task now.
-        talk.change(
-            "UPDATE issues SET execution_run_id = ? WHERE id = ?",
-            "other",
-        )
-        .await;
+        let other = Uuid::new_v4().to_string();
+        let sql = "UPDATE issues SET execution_run_id = ? WHERE id = ?";
+        talk.change(sql, &other).await;
         let (status, body) = talk.records_yes(card, yes).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         let run = talk.run.to_string();

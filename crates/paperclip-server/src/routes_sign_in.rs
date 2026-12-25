@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use paperclip_adapters::shell_job::{ProgramJob, run_program_job};
 use paperclip_db::{StoreError, UserSecretDefinitionRow};
-use paperclip_domain::redaction::redact_text;
+use paperclip_domain::redaction::{REDACTED, redact_text};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -185,7 +185,7 @@ async fn claude_login(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let agent = fetch_agent(&state.store, path_uuid(&id)?).await?;
     actor.require_company(agent.company_id)?;
     actor.require_instance_admin()?;
@@ -201,7 +201,7 @@ async fn claude_login(
     };
     let command = agent.adapter_config["command"].as_str().map(str::trim);
     let command = command.filter(|command| !command.is_empty());
-    // Where its runs look for it. They need none of the secrets for that.
+    // Where its runs look for it (`signs_in_at_home`). It needs none of the secrets for that.
     let mut env = config_env(&agent.adapter_config);
     let home = state.adapter_models.home();
     if let Some(home) = &home {
@@ -221,6 +221,17 @@ async fn claude_login(
         &json!({}),
     )
     .await;
+    let hidden: Vec<String> = env
+        .iter()
+        .filter(|(name, value)| value.len() >= 4 && !["HOME", "PATH"].contains(&name.as_str()))
+        .map(|(_, value)| value.clone())
+        .collect();
+    let told = |said: &str| {
+        let said = hidden
+            .iter()
+            .fold(said.to_owned(), |said, value| said.replace(value, REDACTED));
+        redact_text(&said)
+    };
     let done = run_program_job(ProgramJob {
         program: command.unwrap_or("claude").to_owned(),
         args: vec!["login".to_owned()],
@@ -234,14 +245,14 @@ async fn claude_login(
         ApiError::validation("Claude Code could not be started on this machine")
     })?;
     let said = format!("{}\n{}", done.stdout.text, done.stderr.text);
-    Ok(Json(json!({
+    Ok(fresh(Json(json!({
         "exitCode": done.exit_code,
         "signal": null,
         "timedOut": done.timed_out,
         "loginUrl": address_in(&said),
-        "stdout": redact_text(&done.stdout.text),
-        "stderr": redact_text(&done.stderr.text),
-    })))
+        "stdout": told(&done.stdout.text),
+        "stderr": told(&done.stderr.text),
+    }))))
 }
 
 /// The address to sign in at (TS `extractClaudeLoginUrl`, which loses all that
@@ -417,18 +428,18 @@ mod tests {
         w.run("UPDATE agents SET adapter_type = 'process'", &[])
             .await;
         assert_eq!(status_of(login(&admin).await), 400);
-        let config = json!({ "command": program, "env": { "PLAIN": "yes" } });
+        let config = json!({ "command": program, "env": { "PLAIN": "hidden" } });
         w.run(
             "UPDATE agents SET adapter_type = 'claude_local', adapter_config = ?",
             &[&config.to_string()],
         )
         .await;
         assert_eq!(status_of(login(&w.ann).await), 403);
-        let Json(told) = login(&admin).await.unwrap();
+        let told = told(login(&admin).await.unwrap()).await;
         assert_eq!(told["exitCode"], 3, "{told}");
         assert_eq!(told["timedOut"], false);
         assert_eq!(told["loginUrl"], "https://claude.ai/oauth?state=1");
-        let said = format!("login {} yes\n", home.display());
+        let said = format!("login {} {REDACTED}\n", home.display());
         assert_eq!(told["stdout"], said);
         std::fs::remove_file(&program).unwrap();
         assert_eq!(status_of(login(&admin).await), 422);
