@@ -1,6 +1,6 @@
 # P62 · Data with schemas
 
-Status: running. Written 2026-12-25. Mode: production. Tenth part of what programs from outside need. TS: `services/headless-schemas.ts`,
+Status: landed 2026-12-25 (2d7c828). Written 2026-12-25. Mode: production. Tenth part of what programs from outside need. TS: `services/headless-schemas.ts`,
 `packages/shared/src/headless/schemas.ts`, and the use of both in `headless-channels.ts`, `headless-task-queue.ts` and
 `headless-task-workflows.ts`.
 

@@ -1,6 +1,6 @@
 # P60 · Programs ask on tasks, and answer
 
-Status: running. Written 2026-12-25. Mode: production. Eighth part of what programs from outside need. TS: `askOnIssue`, `confirmOnIssue` and
+Status: landed 2026-12-25 (2d7c828). Written 2026-12-25. Mode: production. Eighth part of what programs from outside need. TS: `askOnIssue`, `confirmOnIssue` and
 `resolveInteractionOnIssue` in `services/headless-events-schedules-interactions.ts`, and `requeuePoolTaskOnResolve` in
 `services/issue-thread-interactions.ts`.
 

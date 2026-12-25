@@ -780,3 +780,7 @@
   while, complete, fail or release them, hand them on, assign, cancel and reopen
   them, and have them wait for others. Accepted in review. All tests pass but the
   7 old ledger pins.
+- 2026-12-25 — P60 to P62 landed (2d7c828; migrations 0169 and 0170): programs ask on
+  tasks and wait for the answer, have something posted later, and send data that
+  is as a schema says. Each accepted in review. All tests pass but the 7 old
+  ledger pins; one test of P62 expected too much and is corrected.

@@ -38,9 +38,9 @@
 | [docs/plans/parity/p57-answers-and-labels.md](docs/plans/parity/p57-answers-and-labels.md) | Programs answer on tasks and change their labels | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p58-claims.md](docs/plans/parity/p58-claims.md) | Programs take tasks for a while, and complete, fail or release them | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p59-moving-tasks.md](docs/plans/parity/p59-moving-tasks.md) | Programs hand tasks on, assign, cancel and reopen them, and have them wait for others | landed 2026-12-25 (written 2026-12-25) |
-| [docs/plans/parity/p60-questions.md](docs/plans/parity/p60-questions.md) | Programs ask on tasks, which wait for the answer, and answer | running (written 2026-12-25) |
-| [docs/plans/parity/p61-schedules.md](docs/plans/parity/p61-schedules.md) | Programs and people have something posted later, once or again and again | running (written 2026-12-25) |
-| [docs/plans/parity/p62-schemas.md](docs/plans/parity/p62-schemas.md) | Programs send data along that has to be as a schema says, also as the result of a task | running (written 2026-12-25) |
+| [docs/plans/parity/p60-questions.md](docs/plans/parity/p60-questions.md) | Programs ask on tasks, which wait for the answer, and answer | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p61-schedules.md](docs/plans/parity/p61-schedules.md) | Programs and people have something posted later, once or again and again | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p62-schemas.md](docs/plans/parity/p62-schemas.md) | Programs send data along that has to be as a schema says, also as the result of a task | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |
