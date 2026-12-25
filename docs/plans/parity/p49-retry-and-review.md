@@ -1,6 +1,6 @@
 # P49 · Trying a task again, and deciding on a review nobody looks at
 
-Status: running. Written 2026-12-25. Mode: production. TS: `POST /issues/:id/stalled-review-decision` and `POST /issues/:id/retry` in
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. TS: `POST /issues/:id/stalled-review-decision` and `POST /issues/:id/retry` in
 `routes/issues.ts`, `services/stalled-review-decisions.ts`, `services/task-retry.ts`, `services/issue-review-attention.ts`.
 
 **Goal.** People can move on a task that stands still. When its last run failed they have the agent go on with one press. When it is in review

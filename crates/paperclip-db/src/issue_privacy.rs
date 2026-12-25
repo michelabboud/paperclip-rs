@@ -789,7 +789,8 @@ async fn refuse_unshared_on(
     }
     invalid(&format!(
         "Private tasks in this project that not all of its members can open: {}. \
-         Share them with the members before making the project private",
+         Share them with the members, or let the members into their private channels, \
+         before making the project private",
         unshared.len()
     ))
 }
@@ -833,25 +834,31 @@ async fn in_private_channel_on(conn: &mut AnyConnection, issue: Uuid) -> StoreRe
     Ok(found.is_some())
 }
 
-/// A channel was made private: so are the tasks in it with all below them. Its
-/// members may read those, but none that was private before.
+/// Channels were made private: so are the tasks in them with all below those.
+/// Members may read what is private by that, but nothing that was before.
 pub(crate) async fn close_channel_tasks_on(
     conn: &mut AnyConnection,
     company: Uuid,
-    channel: Uuid,
+    channels: &[Uuid],
     by: &IssueCreator,
 ) -> StoreResult<()> {
-    let first = ("i.channel_id = ? AND i.visibility = 'open'", channel);
-    let closing = closing_on(conn, company, first).await?;
-    sqlx::query(
-        "UPDATE issues SET closed_by_channel = 1 WHERE company_id = ? AND channel_id = ? \
-         AND visibility = 'open'",
-    )
-    .bind(company.to_string())
-    .bind(channel.to_string())
-    .execute(&mut *conn)
-    .await?;
-    protect_on(conn, &closing, None, by).await
+    // All of them first, as one can be below another.
+    for channel in channels {
+        sqlx::query(
+            "UPDATE issues SET closed_by_channel = 1 WHERE company_id = ? AND channel_id = ? \
+             AND visibility = 'open'",
+        )
+        .bind(company.to_string())
+        .bind(channel.to_string())
+        .execute(&mut *conn)
+        .await?;
+    }
+    for channel in channels {
+        let first = ("i.channel_id = ? AND i.visibility = 'open'", *channel);
+        let closing = closing_on(conn, company, first).await?;
+        protect_on(conn, &closing, None, by).await?;
+    }
+    Ok(())
 }
 
 /// A new task is filed in a private channel. One that is private for another
@@ -895,6 +902,12 @@ pub(crate) async fn open_channel_tasks_on(
         let had = readable_issue_ids_on(conn, company, &scope, &tasks).await?;
         kept.push((reader.clone(), had));
     }
+    // From now on nothing is private by this channel.
+    sqlx::query("UPDATE issues SET closed_by_channel = 0 WHERE company_id = ? AND channel_id = ?")
+        .bind(company.to_string())
+        .bind(channel.to_string())
+        .execute(&mut *conn)
+        .await?;
     Ok(KeptReadable(kept))
 }
 
@@ -1030,8 +1043,11 @@ impl Store {
         Ok(IssuePrivacyConstraints {
             public_blocked_by: if project.is_some() && !personal {
                 Some("project")
+            } else if above.is_some() {
+                Some("parent")
             } else {
-                above.map(|_| "parent")
+                let is_in = in_private_channel_on(&mut conn, issue_id).await?;
+                is_in.then_some("channel")
             },
             leaves_personal_project: personal,
         })

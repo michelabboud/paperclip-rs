@@ -1,6 +1,6 @@
 # P45 · Whether an agent could work
 
-Status: running. Written 2026-12-25. Mode: production. TS: `POST /companies/:companyId/adapters/:type/test-environment` in
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. TS: `POST /companies/:companyId/adapters/:type/test-environment` in
 `routes/agents.ts` and `testEnvironment` of each adapter. It is the second part of the adapter checks (P21).
 
 **Goal.** Before somebody saves an agent, or when one does not work, they press "Test" and see what is wrong.

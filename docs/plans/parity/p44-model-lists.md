@@ -1,6 +1,6 @@
 # P44 · Which models an agent can work with
 
-Status: running. Written 2026-12-25. Mode: production. TS: `GET /companies/:companyId/adapters/:type/models` and `…/detect-model` in
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. TS: `GET /companies/:companyId/adapters/:type/models` and `…/detect-model` in
 `routes/agents.ts`, `listAdapterModels` in `adapters/registry.ts`, `services/openrouter-models.ts` and the `models.ts` of the local adapters.
 It is the first part of the adapter checks (P21); the test of an environment comes next.
 

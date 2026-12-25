@@ -58,64 +58,70 @@ pub(super) fn private_project(alias: &str) -> String {
     )
 }
 
-/// Rule for one principal. Two-valued, so it is safe under `NOT`.
-fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<String>) -> String {
-    let own = |node: &str| {
-        if kind == "agent" {
-            format!("COALESCE({node}.assignee_agent_id = ?, FALSE)")
-        } else {
-            format!(
-                "(COALESCE({node}.responsible_user_id = ?, FALSE) \
-                  OR COALESCE({node}.created_by_user_id = ?, FALSE) \
-                  OR COALESCE({node}.assignee_user_id = ?, FALSE))"
-            )
-        }
-    };
-    let own_binds = if kind == "agent" { 1 } else { 3 };
-    // Own rights on the row, then on a visited node, then its grant and
-    // its private project's member row.
-    // Then twice whether they are in a private channel.
-    out.extend(std::iter::repeat_n(id.to_owned(), own_binds * 2 + 6));
-    let row_private = private_project(alias);
-    let next_private = private_project("p");
-    let node_private = private_project("r");
-    let (own_row, own_node) = (own(alias), own("n"));
-    let walk = format!(
-        "WITH RECURSIVE walk (id) AS (\
-           SELECT {alias}.id \
+/// How far up the rule looks for what is private above a task.
+const DEEPEST: usize = 1000;
+
+/// A task and what is private above it, as `walk` with how far up each is.
+fn walk_up(from: &str) -> String {
+    let private = private_project("p");
+    format!(
+        "WITH RECURSIVE walk (id, up) AS (\
+           {from} \
            UNION \
-           SELECT p.id FROM walk w JOIN issues c ON c.id = w.id \
+           SELECT p.id, w.up + 1 FROM walk w JOIN issues c ON c.id = w.id \
              JOIN issues p ON p.id = c.privacy_parent_issue_id \
                AND p.company_id = c.company_id \
-           WHERE p.visibility <> 'open' OR {next_private})"
-    );
-    let (above_private, member) = (private_project("u"), in_channel("ch", kind));
-    // Members of a private channel read what is private only because it is in
-    // there, with what is below.
-    let by_channel = format!(
-        "(EXISTS ({walk} \
-           SELECT 1 FROM walk JOIN issues n ON n.id = walk.id \
-             JOIN channels ch ON ch.id = n.channel_id AND ch.company_id = n.company_id \
-           WHERE n.closed_by_channel = 1 AND ch.visibility = 'private' AND {member} \
-             AND NOT EXISTS (SELECT 1 FROM issues u WHERE u.id = n.privacy_parent_issue_id \
-               AND u.company_id = n.company_id AND (u.visibility <> 'open' OR {above_private}))) \
-          AND NOT EXISTS ({walk} \
-           SELECT 1 FROM walk JOIN issues r ON r.id = walk.id WHERE {node_private}))"
-    );
-    // Whoever is not in it reads nothing there, whatever else they have.
-    let let_in = format!(
-        "({alias}.channel_id IS NULL OR NOT EXISTS (SELECT 1 FROM channels ch \
-           WHERE ch.id = {alias}.channel_id AND ch.visibility = 'private' AND NOT {member}))"
-    );
-    // Walks side by side: one inside the other would be rebuilt for
-    // every ancestor, which is quadratic on a deep private tree.
+           WHERE w.up < {DEEPEST} AND (p.visibility <> 'open' OR {private}))"
+    )
+}
+
+/// The walked task `n` is in a private channel in which somebody, bound twice,
+/// is not.
+fn shut_out(kind: &'static str) -> String {
     format!(
-        "((({alias}.visibility = 'open' AND {alias}.privacy_parent_issue_id IS NULL \
-           AND NOT {row_private}) \
-         OR {own_row} \
-         OR EXISTS ({walk} \
-           SELECT 1 FROM walk JOIN issues n ON n.id = walk.id \
-           WHERE {own_node} \
+        "EXISTS (SELECT 1 FROM channels ch WHERE ch.id = n.channel_id \
+           AND ch.visibility = 'private' AND NOT {})",
+        in_channel("ch", kind)
+    )
+}
+
+/// Rule for one principal. Two-valued, so it is safe under `NOT`.
+///
+/// Whoever is not in the private channel of a task reads neither that nor what
+/// is below it, whatever else they have. Else they read what is theirs, shared
+/// with them or in their private project, with what is below; what nothing
+/// makes private; and what is private only by a channel, which is so when the
+/// topmost private task is (`closed_by_channel`) and no private project is on
+/// the way.
+fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<String>) -> String {
+    let (own, own_binds) = if kind == "agent" {
+        ("COALESCE(n.assignee_agent_id = ?, FALSE)", 1)
+    } else {
+        (
+            "COALESCE(n.responsible_user_id = ?, FALSE) \
+             OR COALESCE(n.created_by_user_id = ?, FALSE) \
+             OR COALESCE(n.assignee_user_id = ?, FALSE)",
+            3,
+        )
+    };
+    // Twice for the channel, then their own rights, a grant and the member row
+    // of a private project.
+    out.extend(std::iter::repeat_n(id.to_owned(), own_binds + 4));
+    let row_private = private_project(alias);
+    let node_private = private_project("n");
+    let shut = shut_out(kind);
+    let walk = walk_up(&format!("SELECT {alias}.id, 1"));
+    // 2 for a private project, 1 for a private task.
+    let closed = format!(
+        "MAX(CASE WHEN {node_private} THEN 2 WHEN n.visibility <> 'open' THEN 1 ELSE 0 END)"
+    );
+    // One walk that answers all: several would be more tables than a rule for
+    // many kinds of things can have.
+    format!(
+        "(({alias}.visibility = 'open' AND {alias}.privacy_parent_issue_id IS NULL \
+           AND {alias}.channel_id IS NULL AND NOT {row_private}) \
+         OR ({walk} \
+           SELECT MAX({shut}) = 0 AND (MAX({own} \
              OR EXISTS (SELECT 1 FROM issue_access_grants g \
                   WHERE g.issue_id = n.id AND g.subject_type = '{kind}' \
                     AND g.subject_id = ? AND g.revoked_at IS NULL) \
@@ -123,11 +129,10 @@ fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<
                   JOIN projects mp ON mp.id = m.project_id AND mp.company_id = m.company_id \
                   WHERE mp.id = n.project_id AND mp.company_id = n.company_id \
                     AND mp.visibility <> 'open' \
-                    AND m.subject_type = '{kind}' AND m.subject_id = ?)) \
-         OR NOT EXISTS ({walk} \
-           SELECT 1 FROM walk JOIN issues r ON r.id = walk.id \
-           WHERE r.visibility <> 'open' OR {node_private}) \
-         OR {by_channel}) AND {let_in})"
+                    AND m.subject_type = '{kind}' AND m.subject_id = ?)) = 1 \
+             OR {closed} = 0 \
+             OR ({closed} = 1 AND MAX(walk.up * n.closed_by_channel) = MAX(walk.up))) \
+           FROM walk JOIN issues n ON n.id = walk.id))"
     )
 }
 
@@ -1014,6 +1019,29 @@ pub(crate) async fn inherit_privacy_on(
 }
 
 impl Store {
+    /// Whether this person or agent is not in a private channel that a task, or
+    /// one above it, is in.
+    pub async fn is_shut_out(
+        &self,
+        company: Uuid,
+        task: Uuid,
+        (kind, subject): (&'static str, &str),
+    ) -> StoreResult<bool> {
+        let walk = walk_up("SELECT i.id, 1 FROM issues i WHERE i.id = ? AND i.company_id = ?");
+        let shut = shut_out(kind);
+        let sql = format!(
+            "{walk} SELECT COALESCE(MAX({shut}), 0) FROM walk JOIN issues n ON n.id = walk.id"
+        );
+        let found: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(task.to_string())
+            .bind(company.to_string())
+            .bind(subject.to_owned())
+            .bind(subject.to_owned())
+            .fetch_one(self.pool())
+            .await?;
+        Ok(found != 0)
+    }
+
     /// The subset of `ids` in this company that `scope` may read.
     /// Missing, foreign and private tasks are all simply absent.
     pub async fn readable_issue_ids(

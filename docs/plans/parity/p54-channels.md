@@ -7,7 +7,7 @@ Status: running. Written 2026-12-25. Mode: production. Second part of what progr
 it are there for its members only.
 
 **Threat sketch.** Somebody without access must not learn of a private channel or its tasks: not by a list, a search, the feed of changes, a guess
-at its name for a new one, or a channel below it. Letting somebody in must not show them tasks that were private for other reasons. A key that
+at its name for a new one (but see CH-k), or a channel below it. Letting somebody in must not show them tasks that were private for other reasons. A key that
 is limited to channels must not name others. A name of a project that one may not read must not be confirmed.
 
 **How.** Tables `channels` and `channel_access_members`, and `issues.channel_id` (migration 0165). `channel_read_condition` says who may read a
@@ -24,6 +24,11 @@ channel; the one rule for tasks (`principal_condition`) asks it too, so every re
 - **CH-e** Opening a channel leaves its tasks private, as in TS, and its members keep them.
 - **CH-f** Counts are of the tasks that one may read, and the project of a channel is shown to those who may read that.
 - **CH-g** Only people of the company can be members, by TS anybody's id. Notes about a channel are shown to those who may read it.
+- **CH-i** Whoever is not in the private channel of a task reads neither that nor what is below it, not even as its assignee. So a task there is
+  not given to anybody who is not in it. In TS an assignee keeps the tasks below.
+- **CH-j** To close a channel one has to manage every open one below it, and a key has to cover them all. In TS neither is asked.
+- **CH-k** A name that is taken by a hidden channel is refused as "not found", so whoever tries names learns that one is taken. Names are one per
+  company, so this cannot be hidden, only the rest of it.
 - **CH-h** Managed pools are refused until something here works on them.
 
 **Not here.** Filing tasks in channels, their threads, events and claims come next. Until then the settings for handing out tasks are kept only.

@@ -1,6 +1,6 @@
 # P40 · Agents that give work to agents
 
-Status: running. Written 2026-12-25. Mode: production. Follows P37 to P39.
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. Follows P37 to P39.
 
 **Goal.** A leading agent hands parts of its work to others, as the skills of Paperclip tell it to: it makes tasks for them, gives them tasks
 that nobody has, and changes what it handed out.

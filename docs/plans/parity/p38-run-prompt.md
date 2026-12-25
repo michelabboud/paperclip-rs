@@ -1,6 +1,6 @@
 # P38 · What a run is told
 
-Status: running. Written 2026-12-25. Mode: production.
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production.
 
 **Goal.** An agent that is woken knows at once why, for which task, and what was said, in words, as in the original. Before, it got the
 wake-up as the server keeps it (JSON with ids), the title and the description.

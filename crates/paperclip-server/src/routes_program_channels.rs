@@ -112,6 +112,10 @@ fn refused(why: ChannelRefused) -> ApiError {
             "Only the channel creator or a company admin can change a channel or its members",
             "channel_manage_denied",
         ),
+        ChannelRefused::BelowNotYours => (
+            "A channel below this one is not yours to close",
+            "channel_manage_denied",
+        ),
         ChannelRefused::KeyIsLimited => (
             "Caller scopes do not allow action 'channels.manage'",
             "scope_denied",
@@ -136,9 +140,10 @@ pub(crate) async fn known_channel(
         .store
         .channel(program.company.id, which, &scope)
         .await?;
-    let channel = found.ok_or_else(not_found)?;
-    program.require_channel(&channel.path)?;
-    Ok(channel)
+    // By its id a limited key does not learn the name.
+    found
+        .filter(|channel| program.may_use(&channel.path))
+        .ok_or_else(not_found)
 }
 
 async fn user_of(
@@ -390,6 +395,10 @@ async fn put(
     let body: PutBody = parsed(body)?;
     let path = one_channel(&body.path)?;
     program.require_channel(&path)?;
+    if body.visibility == Some(Visibility::Private) {
+        // It closes what is below as well.
+        program.require_channel(&format!("{path}/*"))?;
+    }
     let actor = &caller.actor;
     let project = checked_project(&state, actor, company, body.default_project_id).await?;
     let words = ChannelWords {
@@ -766,10 +775,11 @@ mod tests {
         let look = "/members?channel=secret";
         assert_eq!(p.does(ben, "GET", look, json!({})).await.0, 404);
         let at = format!("/api/companies/{}/activity", p.w.company);
+        let id = made["id"].as_str().unwrap();
         let feed = async |key: &str| {
             let told = asks(&p.w, Some(key), ("GET", &at), json!({})).await;
-            assert_eq!(told.0, 200);
-            told.1.to_string().contains("\"secret\"")
+            assert_eq!(told.0, 200, "{}", told.1);
+            told.1.to_string().contains(id)
         };
         assert!(feed(ann).await);
         assert!(!feed(ben).await);
@@ -816,6 +826,56 @@ mod tests {
         // To say what is so already changes nothing.
         let same = make(close).await;
         assert_eq!(same.0, 201);
+
+        // One that is made above others closes them, if they are Ann's.
+        for (key, path) in [(ann, "a/b"), (ann, "c/d"), (p.ben.as_str(), "c/e")] {
+            let new = json!({ "path": path });
+            assert_eq!(p.does(key, "POST", "", new).await.0, 201);
+        }
+        let above = json!({ "path": "a", "visibility": "private" });
+        assert_eq!(make(above).await.0, 201);
+        let above = json!({ "path": "c", "visibility": "private" });
+        assert_eq!(make(above).await.0, 403);
+        assert_eq!(p.names(&p.ben).await, ["c/d", "c/e", "teams"]);
+    }
+
+    #[tokio::test]
+    async fn whoever_is_not_in_a_private_channel_gets_none_of_its_tasks() {
+        let p = Place::new().await;
+        let (ann, ben) = (p.ann.as_str(), p.ben.as_str());
+        let made = p.does(ann, "POST", "", json!({ "path": "team" })).await.1;
+        let task = p.files("One", &made["id"], false).await;
+        let person = board_user_id(&p.w.ben);
+        let (above, sql) = (
+            task.to_string(),
+            "UPDATE issues SET assignee_user_id = ? WHERE id = ?",
+        );
+        p.w.run(sql, &[&person, &above]).await;
+        let part = p.w.task("A part", "todo", &p.w.ben, false).await;
+        let below = part.to_string();
+        let sql = "UPDATE issues SET parent_id = ? WHERE id = ?";
+        p.w.run(sql, &[&above, &below]).await;
+        let close = json!({ "path": "team", "visibility": "private" });
+        assert_eq!(p.does(ann, "POST", "", close).await.0, 201);
+        // Neither what is his own nor what is shared with him helps.
+        assert!(!p.reads(ben, task).await && !p.reads(ben, part).await);
+        let give = json!({ "assigneeAgentId": p.w.writer, "assigneeUserId": null });
+        let at = format!("/api/issues/{task}");
+        let given = asks(&p.w, Some(ann), ("PATCH", &at), give.clone()).await;
+        assert_eq!(given.0, 422, "{}", given.1);
+        let new = json!({ "title": "Another part", "assigneeAgentId": p.w.writer });
+        let children = format!("/api/issues/{task}/children");
+        let made = asks(&p.w, Some(ann), ("POST", &children), new.clone()).await;
+        assert_eq!(made.0, 422, "{}", made.1);
+        let member = json!({ "channel": "team", "userId": person });
+        assert_eq!(p.does(ann, "POST", "/members", member).await.0, 201);
+        assert!(p.reads(ben, task).await && p.reads(ben, part).await);
+        let member = json!({ "channel": "team", "agent": "Summarizer" });
+        assert_eq!(p.does(ann, "POST", "/members", member).await.0, 201);
+        let given = asks(&p.w, Some(ann), ("PATCH", &at), give).await;
+        assert_eq!(given.0, 200, "{}", given.1);
+        let made = asks(&p.w, Some(ann), ("POST", &children), new).await;
+        assert_eq!(made.0, 201, "{}", made.1);
     }
 
     #[tokio::test]
@@ -924,6 +984,12 @@ mod tests {
         for (method, path, body, status) in [
             ("POST", "", json!({ "path": "team/new" }), 201),
             ("POST", "", json!({ "path": "sales" }), 403),
+            (
+                "PATCH",
+                "",
+                json!({ "channel": "ops", "archived": true }),
+                403,
+            ),
             // It may not change one, though Ann may.
             (
                 "POST",

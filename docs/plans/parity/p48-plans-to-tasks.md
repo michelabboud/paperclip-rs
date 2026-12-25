@@ -1,6 +1,6 @@
 # P48 · Tasks of an accepted plan
 
-Status: running. Written 2026-12-25. Mode: production. TS: `GET` and `POST /issues/:id/accepted-plan-decompositions` in `routes/issues.ts`,
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. TS: `GET` and `POST /issues/:id/accepted-plan-decompositions` in `routes/issues.ts`,
 `decomposeAcceptedPlan` and `createChild` in `services/issues.ts` (W2-25).
 
 **Goal.** Once somebody accepts the plan of a task, its agent makes the tasks of it in one call. If it is interrupted and asks again, it gets

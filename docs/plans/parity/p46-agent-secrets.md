@@ -1,6 +1,6 @@
 # P46 · Company secrets for agents
 
-Status: running. Written 2026-12-25. Mode: production. TS: `resolveAdapterConfigForRuntime` in `services/secrets.ts`.
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. TS: `resolveAdapterConfigForRuntime` in `services/secrets.ts`.
 
 **Goal.** A variable of an agent can stand for a company secret (`secret_ref`). It was saved, and no run ever got it.
 

@@ -1,6 +1,6 @@
 # P17 b — The skills of an agent
 
-Status: running, written 2026-12-25. TS: `routes/agents.ts` (`/agents/:id/skills`, `/skills/sync`),
+Status: landed 2026-12-25 (867f8a2)., written 2026-12-25. TS: `routes/agents.ts` (`/agents/:id/skills`, `/skills/sync`),
 `adapter-utils/src/server-utils.ts`, `services/company-skills.ts` (runtime entries). Mode: production.
 
 Threat sketch: who may choose the skills of an agent can have it run anything, as with its command → the same right,
