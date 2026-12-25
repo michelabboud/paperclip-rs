@@ -368,7 +368,7 @@ impl<'a> Feed<'a> {
                 "isActive": hidden.is_active,
             })
         });
-        let (about, lead) = card.joined.as_ref().unzip();
+        let joined = card.joined.as_ref();
         let more = json!({
             "id": card.id(),
             "companyId": self.company,
@@ -386,8 +386,8 @@ impl<'a> Feed<'a> {
             "changeFingerprint": card.fingerprint,
             "closeModes": card.close_modes(),
             "dismissal": hidden,
-            "obligationKey": about,
-            "obligationLeadId": lead,
+            "obligationKey": joined.map(|(about, _)| about),
+            "obligationLeadId": joined.map(|(_, lead)| lead),
             "queues": queues,
             "shelf": at(&card.activity).is_some_and(|activity| activity <= shelf_from),
             "retentionDays": marks.shelf_days,
