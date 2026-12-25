@@ -22,6 +22,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::agent_files::blocking;
+use super::plan_renewal::turn_of;
 use super::secrets::{SecretProvider, SecretResult};
 use super::subscriptions::plan_connection;
 use crate::AppState;
@@ -816,6 +817,8 @@ pub(crate) async fn get_ready(
     let (credential, secret) = if is_open {
         (String::new(), None)
     } else {
+        // A sign-in that is renewed just now does not work any more soon.
+        let _turn = turn_of(&chosen.row.grant_id).await;
         let opened = open_for(store, provider, who, company, &chosen.person, &chosen.row);
         let (credential, secret) = opened.await?;
         (credential, Some(secret))

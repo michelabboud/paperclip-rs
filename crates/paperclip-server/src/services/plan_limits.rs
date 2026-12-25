@@ -18,10 +18,13 @@ use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_ai_connections::{PlanAccount, open_credential, plan_accounts};
 use crate::services::ai_account_probe::{ProbeFailure, iso_millis, raw_usage};
+use crate::services::plan_renewal;
 
 /// An answer is told again for so long, as pages ask often.
 const FRESH: Duration = Duration::from_secs(30);
 const MOST_KEPT: usize = 500;
+/// So long a page waits for a sign-in to be renewed.
+const LONGEST_WAIT: Duration = Duration::from_secs(20);
 /// So many accounts are asked about at once.
 const AT_ONCE: usize = 4;
 const AWAY: &str = "Subscription quota is currently unavailable. Check usage with your provider.";
@@ -32,6 +35,11 @@ const NOBODY: &str = "Connect a subscription account in AI connections to view i
 pub struct KeptLimits(Mutex<HashMap<String, (Instant, Value)>>);
 
 impl KeptLimits {
+    #[cfg(test)]
+    pub(crate) fn forget(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
     fn get(&self, key: &str) -> Option<Value> {
         let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let (at, told) = kept.get(key)?;
@@ -177,8 +185,8 @@ fn why(failure: ProbeFailure) -> &'static str {
     }
 }
 
-async fn ask(state: &AppState, actor: &Actor, who: (Uuid, &str), of: &PlanAccount) -> Value {
-    let (company, person) = who;
+/// What an account and its sign-in are known by.
+fn key_of(company: Uuid, of: &PlanAccount) -> String {
     let key = json!([
         company,
         of.row.connection_id,
@@ -187,7 +195,36 @@ async fn ask(state: &AppState, actor: &Actor, who: (Uuid, &str), of: &PlanAccoun
         of.row.credential_refs_json,
         of.secret,
     ]);
-    let key = sha256_hex(&key.to_string());
+    sha256_hex(&key.to_string())
+}
+
+/// What the provider says of an account whose sign-in ran out, after that was
+/// renewed, and what the account is known by then.
+async fn ask_again(
+    state: &AppState,
+    actor: &Actor,
+    (company, person): (Uuid, &str),
+    of: &PlanAccount,
+    refused: String,
+) -> Result<(String, Value), ProbeFailure> {
+    let later = ProbeFailure::ProviderUnavailable;
+    let renews = plan_renewal::renew(state, actor, (company, person), &of.row, refused);
+    // The page does not wait for ever. What was begun goes on.
+    let new = tokio::time::timeout(LONGEST_WAIT, renews).await;
+    let new = new.map_err(|_| later)??;
+    let accounts = plan_accounts(&state.store, company, person).await;
+    let accounts = accounts.map_err(|_| later)?;
+    let is_it = |one: &&PlanAccount| {
+        one.row.connection_id == of.row.connection_id && one.row.grant_id == of.row.grant_id
+    };
+    let account = accounts.iter().find(is_it).ok_or(later)?;
+    let body = raw_usage(&state.ai_account_reader, &of.provider, &new).await?;
+    Ok((key_of(company, account), body))
+}
+
+async fn ask(state: &AppState, actor: &Actor, who: (Uuid, &str), of: &PlanAccount) -> Value {
+    let (company, person) = who;
+    let key = key_of(company, of);
     let mut told = json!({
         "provider": of.provider, "accountKey": key, "accountLabel": of.row.name,
         "source": "managed-connection", "ok": false, "windows": [],
@@ -200,7 +237,7 @@ async fn ask(state: &AppState, actor: &Actor, who: (Uuid, &str), of: &PlanAccoun
     if !of.is_connected || of.secret.is_none() {
         return failed(told, "credentials_unavailable");
     }
-    let kept = format!("{person}:{key}");
+    let mut kept = format!("{person}:{key}");
     if let Some(told) = state.plan_limits.get(&kept) {
         return told;
     }
@@ -208,7 +245,17 @@ async fn ask(state: &AppState, actor: &Actor, who: (Uuid, &str), of: &PlanAccoun
         // Why is in the log of who opened which secret.
         Err(_) => failed(told, "credentials_unavailable"),
         Ok(credential) => {
-            let body = raw_usage(&state.ai_account_reader, &of.provider, &credential).await;
+            let mut body = raw_usage(&state.ai_account_reader, &of.provider, &credential).await;
+            if body == Err(ProbeFailure::AuthenticationRequired) && of.provider == "openai" {
+                body = match ask_again(state, actor, who, of, credential).await {
+                    Ok((key, body)) => {
+                        told["accountKey"] = json!(key);
+                        kept = format!("{person}:{key}");
+                        Ok(body)
+                    }
+                    Err(failure) => Err(failure),
+                };
+            }
             match body {
                 Ok(body) => {
                     let is_codex = of.provider == "openai";

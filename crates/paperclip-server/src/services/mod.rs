@@ -61,6 +61,7 @@ pub(crate) mod package_from_github;
 pub(crate) mod package_yaml;
 pub(crate) mod package_zip;
 pub mod plan_limits;
+mod plan_renewal;
 pub mod plan_sign_ins;
 pub mod post_schemas;
 pub(crate) mod program_followers;
