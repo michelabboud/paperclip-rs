@@ -224,7 +224,7 @@ fn day_matches(cron: &ParsedCron, candidate: OffsetDateTime) -> bool {
 }
 
 /// The data of an IANA time zone: the system's own, else the copy built in.
-fn time_zone(name: &str) -> Option<jiff::tz::TimeZone> {
+pub(crate) fn time_zone(name: &str) -> Option<jiff::tz::TimeZone> {
     static BUILT_IN: LazyLock<TimeZoneDatabase> = LazyLock::new(TimeZoneDatabase::bundled);
     // Placeholders for a clock that was never set, not places.
     if ["Etc/Unknown", "Factory"]
@@ -244,7 +244,7 @@ pub fn is_time_zone(name: &str) -> bool {
 }
 
 /// The clock on the wall in this zone at this moment.
-fn local(zone: &jiff::tz::TimeZone, at: OffsetDateTime) -> Option<OffsetDateTime> {
+pub(crate) fn local(zone: &jiff::tz::TimeZone, at: OffsetDateTime) -> Option<OffsetDateTime> {
     let moment = jiff::Timestamp::from_second(at.unix_timestamp()).ok()?;
     let offset = zone.to_offset(moment).seconds();
     Some(at.to_offset(time::UtcOffset::from_whole_seconds(offset).ok()?))
