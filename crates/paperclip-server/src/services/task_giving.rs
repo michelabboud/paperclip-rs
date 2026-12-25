@@ -251,6 +251,22 @@ pub(crate) async fn may_give(
     {
         return Err(ApiError::validation(why));
     }
+    // They could not read it, not even as a task of their own.
+    let place = match given {
+        Given::Task(task) => Some(task.id),
+        Given::New { parent, .. } => parent,
+    };
+    let agent = to_agent.map(|id| id.to_string());
+    let subjects = [("agent", agent.as_deref()), ("user", to_person)];
+    for (kind, subject) in subjects {
+        if let (Some(place), Some(subject)) = (place, subject)
+            && store.is_shut_out(company, place, (kind, subject)).await?
+        {
+            return Err(ApiError::validation(
+                "This task is in a private channel. Let the assignee into that first.",
+            ));
+        }
+    }
     let Actor::Agent { agent_id, .. } = actor else {
         return Ok(());
     };

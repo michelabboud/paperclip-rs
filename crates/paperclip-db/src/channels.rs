@@ -9,7 +9,7 @@ use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
 use uuid::Uuid;
 
-use super::issue_privacy::{close_channel_tasks_on, open_channel_tasks_on};
+use super::issue_privacy::{close_channel_tasks_on, is_member_on, open_channel_tasks_on};
 use super::resource_visibility::{ReadScope, channel_read_condition, issue_read_condition};
 use super::{
     IssueCreator, Store, StoreResult, fmt_time, identity_stampable, int, json_text, new_id, now,
@@ -118,6 +118,8 @@ pub enum ChannelRefused {
     /// It would be open below a private one.
     BelowPrivate,
     NotYours,
+    /// An open one below it is not, which would be closed with it.
+    BelowNotYours,
     KeyIsLimited,
 }
 
@@ -267,33 +269,41 @@ async fn members_on(
     rows.iter().map(member).collect()
 }
 
-/// Close a channel with all below it, and what is in them.
+/// Close a channel with all below it, and what is in them. All of them have to
+/// be theirs to close.
 async fn close_on(
     conn: &mut AnyConnection,
     company: Uuid,
     path: &str,
     who: &ChannelUser<'_>,
-) -> StoreResult<()> {
+) -> Answer<()> {
     let below = format!("{path}/");
-    let open: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM channels WHERE company_id = ? AND visibility = 'open' \
-         AND (path = ? OR SUBSTR(path, 1, LENGTH(?)) = ?)",
-    )
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM channels c WHERE c.company_id = ? AND c.visibility = 'open' \
+         AND (c.path = ? OR SUBSTR(c.path, 1, LENGTH(?)) = ?) ORDER BY c.path"
+    )))
     .bind(company.to_string())
     .bind(path.to_owned())
     .bind(below.clone())
     .bind(below)
     .fetch_all(&mut *conn)
     .await?;
-    for id in open {
-        let id = parse_uuid("id", &id)?;
-        for (kind, subject) in who.subjects() {
-            add_member_on(conn, company, id, (kind, &subject)).await?;
-        }
-        set_visibility_on(conn, id, "private").await?;
-        close_channel_tasks_on(conn, company, id, &who.by).await?;
+    let open: Vec<Channel> = rows.iter().map(channel).collect::<StoreResult<_>>()?;
+    if let Some(why) = open.iter().find_map(|one| who.may_manage(one).err()) {
+        return Ok(Err(match why {
+            ChannelRefused::NotYours => ChannelRefused::BelowNotYours,
+            why => why,
+        }));
     }
-    Ok(())
+    for channel in &open {
+        for (kind, subject) in who.subjects() {
+            add_member_on(conn, company, channel.id, (kind, &subject)).await?;
+        }
+        set_visibility_on(conn, channel.id, "private").await?;
+    }
+    let ids: Vec<Uuid> = open.iter().map(|channel| channel.id).collect();
+    close_channel_tasks_on(conn, company, &ids, &who.by).await?;
+    Ok(Ok(()))
 }
 
 /// Open one channel. Its tasks stay private, and stay readable to those who
@@ -316,6 +326,12 @@ async fn open_on(
     readers.extend(members.into_iter().map(|one| (one.kind, one.subject)));
     // The local operator reads everything anyway.
     readers.retain(|(kind, id)| kind == "agent" || identity_stampable(id));
+    // Whoever has left the company does not find it there on coming back.
+    for reader in readers.clone() {
+        if reader.0 == "user" && !is_member_on(conn, company, &reader.1).await? {
+            readers.remove(&reader);
+        }
+    }
     let kept = open_channel_tasks_on(conn, company, channel.id, &readers).await?;
     set_visibility_on(conn, channel.id, "open").await?;
     kept.give_on(conn, company, by).await
@@ -495,7 +511,12 @@ impl Store {
             if below {
                 said.private = Some(true);
             }
+            let is_private = said.private == Some(true);
             let id = make_on(&mut tx, company, who, path, said).await?;
+            // There can be some below it already.
+            if is_private && let Err(why) = close_on(&mut tx, company, path, who).await? {
+                return Ok(Err(why));
+            }
             let made = find_on(&mut tx, company, &ChannelRef::Id(id), &ReadScope::System).await?;
             tx.commit().await?;
             return Ok(made
@@ -529,7 +550,11 @@ impl Store {
         }
         save_on(&mut tx, &next).await?;
         match (there.is_private, next.is_private) {
-            (false, true) => close_on(&mut tx, company, path, who).await?,
+            (false, true) => {
+                if let Err(why) = close_on(&mut tx, company, path, who).await? {
+                    return Ok(Err(why));
+                }
+            }
             (true, false) => open_on(&mut tx, company, &there, &who.by).await?,
             _ => {}
         }
