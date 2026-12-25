@@ -1075,6 +1075,11 @@ mod tests {
                 .await)
             .await;
         let nothing = json!({});
+        w.run(
+            "UPDATE company_memberships SET membership_role = 'viewer'",
+            &[],
+        )
+        .await;
         assert_eq!(
             status_of(w.tests(&w.ann, "http", nothing.clone()).await),
             403
