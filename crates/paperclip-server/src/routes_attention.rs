@@ -1072,7 +1072,7 @@ pub(crate) mod tests {
         w.settle(&id, ("answered", "answered"), &w.ann, &ago(1))
             .await;
         let (state, path) = (State(w.state.clone()), Path((task.to_string(), id)));
-        crate::routes_mcp4::dismiss_interaction(state, w.ben.clone(), path)
+        let _ = crate::routes_mcp4::dismiss_interaction(state, w.ben.clone(), path)
             .await
             .unwrap();
         let feed = w.view(&w.ann, "mine").await;
