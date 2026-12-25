@@ -34,6 +34,7 @@ pub mod case_attachments;
 pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
+mod cost_corrections;
 pub mod dashboard_talks;
 pub mod database_copies;
 pub mod decision_history;
@@ -843,6 +844,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0173_database_id",
         include_str!("../migrations/0173_database_id.sql"),
+    ),
+    (
+        "0174_cost_adjustments",
+        include_str!("../migrations/0174_cost_adjustments.sql"),
     ),
 ];
 
@@ -47062,6 +47067,16 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        let read = Self::reconcile_invoice_on(&mut tx, company_id, invoice_id).await?;
+        tx.commit().await?;
+        Ok(read)
+    }
+
+    async fn reconcile_invoice_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        invoice_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
         let header_row = sqlx::query(
             "SELECT id, company_id, biller, external_id, currency, receipt_hash, \
              imported_by, created_at FROM billing_invoices \
@@ -47069,7 +47084,7 @@ impl Store {
         )
         .bind(invoice_id.to_string())
         .bind(company_id.to_string())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
         let Some(header_row) = header_row else {
             return Ok(None);
@@ -47085,7 +47100,7 @@ impl Store {
         )
         .bind(company_id.to_string())
         .bind(invoice_id.to_string())
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *conn)
         .await?;
 
         let mut candidates: Vec<Vec<(Uuid, i64, String)>> = Vec::with_capacity(line_rows.len());
@@ -47098,7 +47113,7 @@ impl Store {
                     "model": opt_text(row, "model")?,
                 });
                 candidates.push(
-                    invoice_cost_candidates_on(&mut tx, company_id, &biller, &matching).await?,
+                    invoice_cost_candidates_on(&mut *conn, company_id, &biller, &matching).await?,
                 );
             } else {
                 candidates.push(Vec::new());
@@ -47153,7 +47168,6 @@ impl Store {
             }
             lines.push(line);
         }
-        tx.commit().await?;
         Ok(Some(serde_json::json!({
             "invoice": header,
             "lines": lines,

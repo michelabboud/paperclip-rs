@@ -141,6 +141,12 @@ fn bill(usage: &Value, is_model: bool) -> Bill {
     }
 }
 
+/// Whether a cost was booked for a run under this key, now or by an earlier
+/// version. Nobody else may use such a key.
+pub fn is_of_run(key: &str) -> bool {
+    ["heartbeat:", "run:"].iter().any(|of| key.starts_with(of))
+}
+
 /// Add to what an agent and its company have spent. It can be less than
 /// nothing, when a cost was corrected.
 pub(super) async fn add_spent_on(

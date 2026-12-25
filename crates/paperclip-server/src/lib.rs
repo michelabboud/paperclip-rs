@@ -59,6 +59,7 @@ pub mod routes_company_overview;
 pub mod routes_company_search;
 pub mod routes_connection_intents;
 pub mod routes_core;
+pub mod routes_cost_corrections;
 pub mod routes_dashboard_talks;
 pub mod routes_database_backups;
 pub mod routes_decision_model;
@@ -450,6 +451,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_attention_run_history::routes())
         .merge(routes_accounting_health::routes())
         .merge(routes_run_costs::routes())
+        .merge(routes_cost_corrections::routes())
         .merge(routes_billing_invoices::routes())
         .merge(routes_feedback_reads::routes())
         .merge(routes_queued_comments::routes())
@@ -3156,6 +3158,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/accounting/inspect",
         &["get"],
         "Accounting inspection (board-only)",
+    ),
+    (
+        "/api/companies/{cid}/accounting/events/{event}/adjustments",
+        &["get", "post"],
+        "See how a cost was corrected, and correct it",
     ),
     (
         "/api/companies/{cid}/accounting/retry",

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A cost can be corrected with a reason, also with a line of an invoice as its
+  proof. What it was before stays there.
 - What a run cost is booked with its tokens, its models and who is billed, and
   again later when that failed. A run that a plan pays for (Claude, ChatGPT and
   others without a key) costs nothing more, and no longer uses up a budget.
