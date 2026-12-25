@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Paperclip brings four agents along: Briefs, Learning, Reflection Coach and
+  Summarizer. A company can set them up, see whether they are still as
+  delivered, take a newer delivery or go back to it. An administrator turns
+  this on (`enableBuiltInAgents`).
 - Each agent has a folder of files with its instructions. They can be read,
   saved, renamed, removed, compared and gone back to, and nobody overwrites
   what they have not seen. Administrators can use a folder of the host.

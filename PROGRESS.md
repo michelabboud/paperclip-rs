@@ -714,3 +714,5 @@
 - 2026-12-25 — agents have instruction files with a history, runs are
   told them and keep files of their own between tasks (P16). Three
   rounds of review; all tests but the seven stale pins pass.
+- 2026-12-25 — a company can set up the agents that Paperclip brings
+  along (W4-19). Reviewed; all tests but the seven stale pins pass.
