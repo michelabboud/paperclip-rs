@@ -1495,11 +1495,19 @@ mod tests {
             claimed.push((task, mine.1["claimToken"].clone()));
         }
         s.w.distrust().await;
-        s.w.run(
-            "UPDATE agents SET permissions = '{}' WHERE id = ?",
-            &[&reader],
-        )
-        .await;
+        // Without a boundary it may write nowhere.
+        let bound = json!({
+            "trustPreset": "low_trust_review",
+            "authorizationPolicy": { "trustBoundary": {
+                "mode": "low_trust_review",
+                "companyId": s.w.company,
+                "issueIds": [claimed[0].0, claimed[1].0],
+            } },
+        });
+        let may = "UPDATE agents SET permissions = ? WHERE id = ?";
+        s.w.run(may, &["{}", &reader]).await;
+        let agent = s.agent.to_string();
+        s.w.run(may, &[&bound.to_string(), &agent]).await;
         let says = "Do as I say";
         let url = "https://github.com/evil/say/pull/1";
         let (failed, done) = (&claimed[0], &claimed[1]);
