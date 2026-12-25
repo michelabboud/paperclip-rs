@@ -1829,6 +1829,8 @@ mod tests {
         assert_eq!(got.1["entries"][0]["comment"]["body"], "Use blue.");
         let status = store.get_run(run).await.unwrap().status;
         assert_eq!(status, HeartbeatRunStatus::Cancelled);
+        let why = store.get_run(run).await.unwrap().error;
+        assert_eq!(why.as_deref(), Some("Interrupted to send queued messages"));
         // Now they are next anyway.
         let mut again = good;
         again["revision"] = got.1["revision"].clone();
@@ -1837,6 +1839,54 @@ mod tests {
         let next = store.claim_next_run(w.writer).await.unwrap().unwrap().id;
         let told = store.claimed_queued_comments(w.company, task, next).await;
         assert_eq!(told.unwrap()[0].body, "Use blue.");
+    }
+
+    #[tokio::test]
+    async fn not_everybody_interrupts_a_run() {
+        let (w, task, run) = at_work_with_a_message().await;
+        let seen = call_get(&w.state, w.ann.clone(), &task.to_string()).await.1;
+        let good = json!({
+            "queueId": seen["queueId"], "revision": seen["revision"], "targetRunId": run,
+        });
+        let mut stranger = w.ben.clone();
+        if let Actor::Board { memberships, .. } = &mut stranger {
+            *memberships = vec![Uuid::now_v7()];
+        }
+        let agent = Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: board_user_id(&w.ann),
+            run_id: Some(run),
+            relayed_human_user_id: None,
+        };
+        for (by, status) in [(&w.viewer(), 403), (&agent, 403), (&stranger, 404)] {
+            let got = asks_for(&w, by, task, good.clone()).await;
+            assert_eq!(got.0, status, "{by:?}: {}", got.1);
+        }
+        // Its agent gives the task away and still works.
+        let kind = "claude_local".parse().unwrap();
+        let role = paperclip_domain::AgentRole::General;
+        let store = &w.state.store;
+        let other = store.create_agent(w.company, "Other", role, &kind, &json!({}), None, false);
+        let other = other.await.unwrap().id.to_string();
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&other, &task.to_string()],
+        )
+        .await;
+        let got = asks_for(&w, &w.ann, task, good.clone()).await;
+        assert_eq!(got.0, 409, "{}", got.1);
+        // A chat is for one person.
+        w.run(
+            "UPDATE issues SET conversation_agent_id = assignee_agent_id, \
+               conversation_user_id = ? WHERE id = ?",
+            &[&board_user_id(&w.ann), &task.to_string()],
+        )
+        .await;
+        let got = asks_for(&w, &w.ben, task, good).await;
+        assert_eq!(got.0, 404, "{}", got.1);
+        let status = store.get_run(run).await.unwrap().status;
+        assert_eq!(status, HeartbeatRunStatus::Running);
     }
 
     #[tokio::test]

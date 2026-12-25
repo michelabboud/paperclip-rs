@@ -803,7 +803,8 @@ pub enum QueueInterrupt {
     Stopped { run: Uuid, snapshot: Value },
     /// They are not as they were seen.
     Refused(QueuedCommentResult),
-    /// No run works before them, so that they are heard next anyway.
+    /// No run of their agent works before them, so that they are heard next
+    /// anyway.
     NotWaiting,
     /// Another run works now.
     StaleTarget,
@@ -867,8 +868,13 @@ impl Store {
         if target != Some(running.to_string().as_str()) {
             return Ok(QueueInterrupt::StaleTarget);
         }
+        // One that gives the task away finishes first.
+        let agent = Self::get_run_on(&mut *tx, running).await?.agent_id;
+        if row.assignee_agent_id != Some(agent) {
+            return Ok(QueueInterrupt::NotWaiting);
+        }
         let issue = Self::get_issue_on(&mut *tx, issue_id).await?;
-        let (who, why) = ((row.assignee_agent_id, None), TaskStop::Interrupted);
+        let (who, why) = ((row.assignee_agent_id, None), TaskStop::Waiting);
         let stopped =
             tree_control::interrupt_running_issue(&mut tx, &issue, who, why, &stamp).await?;
         if stopped != Some(running) {
