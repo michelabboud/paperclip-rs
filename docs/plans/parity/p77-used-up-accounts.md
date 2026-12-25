@@ -1,6 +1,6 @@
 # P77 · AI accounts that are used up
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p77-used-up-accounts`, from P76 · **Next** P78
+Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p77-used-up-accounts`, from P76 · **Next** P78 (accounts of new agents)
 
 **What it is.** When a provider says that an account is used up, other runs of the agent with the same account are not started, as they would only be told the
 same. They wait until the account is free, or until the agent works with another one. TS: `heartbeat/provider-limit-wait.ts`, `native-startup-retry.ts`.

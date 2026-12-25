@@ -759,7 +759,7 @@ impl Chosen {
 }
 
 fn has_file(provider: &str, method: &str) -> bool {
-    method == SUBSCRIPTION && ["openai", "xai"].contains(&provider)
+    method == SUBSCRIPTION && provider != "anthropic"
 }
 
 /// Where the program has its files, below the folder of an account.
@@ -1309,17 +1309,23 @@ pub(super) async fn save_left(
         return Ok(false);
     }
     let file = below(folder).join("auth.json");
-    let left = blocking(move || {
-        read_small(&file, LONGEST_SIGN_IN)
-            .map_err(|err| ApiError::internal(format!("A sign-in that is left: {err}")))
-    });
-    let Some(left) = left.await? else {
-        return Ok(false);
+    let left = blocking(move || Ok(read_small(&file, LONGEST_SIGN_IN)));
+    let left = match left.await? {
+        Ok(Some(left)) => left,
+        Ok(None) => return Ok(false),
+        Err(err) => {
+            tracing::warn!(%company, %err, "a sign-in that is left cannot be read");
+            return Ok(false);
+        }
     };
     let rows = store.list_ai_connection_rows(company).await?;
     let Some(row) = rows.iter().find(|row| row.grant_id == word("grantId")) else {
         return Ok(false);
     };
+    // Nothing is saved for one that was taken away.
+    if !["active", "needs_reauthorization"].contains(&row.grant_status.as_str()) {
+        return Ok(false);
+    }
     // What the account is of by now decides which sign-in it can take.
     let Some((of, method, _)) = ai_metadata(&row.config_json) else {
         return Ok(false);

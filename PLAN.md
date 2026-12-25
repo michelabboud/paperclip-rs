@@ -56,6 +56,7 @@
 | [docs/plans/parity/p75-sign-in-to-plans.md](docs/plans/parity/p75-sign-in-to-plans.md) | Sign in to a plan of Claude, ChatGPT or Grok | running (written 2026-12-25) |
 | [docs/plans/parity/p76-accounts-that-stop-working.md](docs/plans/parity/p76-accounts-that-stop-working.md) | An AI account that stops working is marked, and its person asked to sign in | running (written 2026-12-25) |
 | [docs/plans/parity/p77-used-up-accounts.md](docs/plans/parity/p77-used-up-accounts.md) | Work waits while an AI account is used up | running (written 2026-12-25) |
+| [docs/plans/parity/p78-accounts-of-new-agents.md](docs/plans/parity/p78-accounts-of-new-agents.md) | A new agent may use the AI account it is made with; renewed sign-ins survive a crash | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An agent that is made with an AI account may use it from the start. A sign-in
+  that a program renewed is no longer lost when the server is killed meanwhile.
 - While the AI account of an agent is used up, its other work is not started but
   waits until the account is free, or until the agent gets another one. Runs
   that somebody starts by hand and conversations are not held back.

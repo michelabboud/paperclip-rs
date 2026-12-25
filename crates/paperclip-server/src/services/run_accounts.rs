@@ -11,7 +11,7 @@ use paperclip_domain::{Agent, HeartbeatRun};
 use serde_json::{Value, json};
 
 use super::agent_accounts::{
-    Asking, Chosen, Named, Places, Ready, SETTING, choose, get_ready, in_the_way,
+    Asking, Chosen, ForAgent, Named, Places, Ready, SETTING, choose, get_ready, in_the_way,
 };
 use super::agent_files::blocking;
 use super::agent_instructions::Owner;
@@ -180,6 +180,7 @@ pub(crate) mod tests {
     use uuid::Uuid;
 
     use super::super::heartbeat::{run_once_with_shutdown, wake};
+    use super::super::run_skills;
     use super::super::secrets::global_provider;
     use super::*;
     use crate::routes_ai_connections::tests::{accept_all, post, stored_key};
@@ -438,6 +439,43 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(version, 2);
+        // The server was killed, and the folder of a run is left.
+        let run = works_for(&w, &w.ann).await;
+        let host = RunHost::at(&w.state.config.paperclip_home);
+        let owner = Owner::new(&w.state.config.paperclip_home, w.company, w.writer);
+        let left = owner.account_of(run.id);
+        let leaves = |text: &str| {
+            std::fs::create_dir_all(left.join("provider")).unwrap();
+            std::fs::write(left.join("provider/auth.json"), text).unwrap();
+        };
+        let third = auth("third", "2026-01-03T00:00:00Z");
+        leaves(&third);
+        let store = &w.state.store;
+        run_skills::tidy(store, &host, None).await.unwrap();
+        // It stays as long as it cannot be saved.
+        assert!(left.exists());
+        let provider = global_provider(&w.state.config).ok();
+        run_skills::tidy(store, &host, provider.as_ref())
+            .await
+            .unwrap();
+        assert!(!left.exists());
+        let (_, kept) = stored_key(&w.state, w.company, grant).await;
+        assert_eq!(kept, third);
+        // An older one is of no use, nor is any for an account that is gone.
+        leaves(&new);
+        run_skills::tidy(store, &host, provider.as_ref())
+            .await
+            .unwrap();
+        assert!(!left.exists());
+        leaves(&auth("fourth", "2026-01-04T00:00:00Z"));
+        w.run("UPDATE connection_grants SET status = 'revoked'", &[])
+            .await;
+        run_skills::tidy(store, &host, provider.as_ref())
+            .await
+            .unwrap();
+        assert!(!left.exists());
+        let (_, kept) = stored_key(&w.state, w.company, grant).await;
+        assert_eq!(kept, third);
         let plans: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_subscriptions")
             .fetch_one(w.state.store.pool())
             .await
@@ -548,5 +586,74 @@ pub(crate) mod tests {
         });
         let new = crate::routes_core::hire(&w.state, &w.ann, &company, body, None);
         assert_eq!(new.await.unwrap().runtime_config, runtime);
+    }
+
+    #[tokio::test]
+    async fn a_new_agent_may_use_the_account_that_it_is_made_with() {
+        let (w, _) = world("claude_local", "true").await;
+        let store = &w.state.store;
+        let company = store.get_company(w.company).await.unwrap();
+        let hires = async |actor: &crate::auth::Actor, account: Value| {
+            let body = json!({
+                "name": "New", "adapterType": "claude_local",
+                "runtimeConfig": { SETTING: account },
+            });
+            let new = crate::routes_core::hire(&w.state, actor, &company, body, None).await;
+            new.map(|agent| agent.id)
+        };
+        let uses = async |connection: &Value, agent: Uuid| {
+            let connection: Uuid = connection.as_str().unwrap().parse().unwrap();
+            let all = store.list_connection_installs(w.company, connection).await;
+            let all = all.unwrap();
+            let is_it = |target: &str| target == agent.to_string();
+            all.iter().any(|install| is_it(&install.target_id))
+        };
+        // Nobody has one yet, which is asked for later.
+        hires(&w.ann, own("anthropic")).await.unwrap();
+        let of = |ownership: &str| {
+            json!({
+                "provider": "anthropic", "method": "api_key", "name": ownership,
+                "ownership": ownership, "apiKey": ownership, "agentIds": [w.writer],
+            })
+        };
+        let saves = async |ownership: &str| {
+            let saved = post(&w.state, w.ann.clone(), w.company, of(ownership));
+            saved.await.unwrap()
+        };
+        let mine = saves("personal").await;
+        let first = hires(&w.ann, own("anthropic")).await.unwrap();
+        assert!(uses(&mine["connectionId"], first).await);
+        // Those that had it keep it.
+        assert!(uses(&mine["connectionId"], w.writer).await);
+        let one = |saved: &Value, mode: &str| {
+            json!({
+                "provider": "anthropic", "method": "api_key", "mode": mode,
+                "connectionId": saved["connectionId"], "grantId": saved["grantId"],
+            })
+        };
+        let second = hires(&w.ann, one(&mine, "delegated")).await.unwrap();
+        assert!(uses(&mine["connectionId"], second).await);
+        let other = hires(&w.ben, one(&mine, "delegated")).await.unwrap_err();
+        assert_eq!(other.status(), 403);
+
+        let shared = saves("shared").await;
+        let third = hires(&w.ben, one(&shared, "shared")).await.unwrap();
+        assert!(uses(&shared["connectionId"], third).await);
+        // An agent only gives what all agents have.
+        let agent = crate::auth::Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            run_id: None,
+            responsible_user_id: board_user_id(&w.ann),
+            relayed_human_user_id: None,
+        };
+        let refused = hires(&agent, one(&shared, "shared")).await.unwrap_err();
+        assert_eq!(refused.status(), 403);
+        let again = shared["connectionId"].as_str().unwrap().parse().unwrap();
+        let by = board_user_id(&w.ann);
+        let twice = store.install_ai_connection(w.company, again, third, &by);
+        assert!(!twice.await.unwrap());
+        let stranger = store.install_ai_connection(Uuid::new_v4(), again, third, &by);
+        assert!(!stranger.await.unwrap());
     }
 }
