@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Templates for work on cases, each with a name and a text.
+- A person says which agents may tidy their inbox.
+- A company can keep profiles of the Claude agents that it set up at
+  Anthropic, each with the secret that has its API key.
 - A project, a workspace and the overview of all workspaces can show a short
   text on how things stand and what to do next. The Summarizer writes it when
   a person asks, and earlier texts are kept. An administrator turns this on

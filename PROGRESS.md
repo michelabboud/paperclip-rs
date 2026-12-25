@@ -719,3 +719,6 @@
 - 2026-12-25 — short texts on how projects and workspaces stand (W4-28),
   and status cards that follow what somebody described (W4-16). Reviewed;
   all tests but the seven stale pins pass.
+- 2026-12-25 — templates for work on cases, inbox rules for agents and
+  managed agent profiles (W4-36, W4-37, W4-31). Reviewed; all tests but the
+  seven stale pins pass.

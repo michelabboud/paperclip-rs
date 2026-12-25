@@ -1,6 +1,6 @@
 # W4-36, W4-37, W4-31 Workflow templates, inbox rules for agents, managed agent profiles
 
-Status: built on `lane/w4-36-templates-inbox-profiles`, waiting for tests and review, written 2026-12-25. With the reads
+Status: landed 2026-12-25 (e29c44b), reviewed, written 2026-12-25. With the reads
 of W4-03, W4-02 and W4-07, whose briefs stay the contract for what they answer. Three small features in one batch, as
 none depends on another. TS: `routes/workflows.ts`, `routes/inbox-agent-policy.ts`, `routes/managed-agent-profiles.ts`
 with their services, and `inbox:manage` in `services/authorization.ts`.

@@ -38,12 +38,16 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
 - W4-19 built-in agents: landed 2026-12-25 (3f0477a).
 - W4-28 summaries and W4-16 status cards, with the reads W4-10, W4-11 and
   W4-12: landed 2026-12-25 (3c8c95e).
-- Waiting to land, each on the one before: W4-36/37/31
-  (lane/w4-36-templates-inbox-profiles, reviewed), W4-14/15 decision queues
-  with the attention feed W4-17/13 (lane/w4-14-decision-queues, in test),
-  W4-18 claim, close and transfer (lane/w4-18-claim-close-transfer, being
-  built).
-- The latest migration here is 0135; the waiting lanes go up to 0139.
+- W4-36/37/31 workflow templates, inbox rules for agents and managed agent
+  profiles, with the reads W4-02, W4-03 and W4-07: landed 2026-12-25
+  (e29c44b).
+- Waiting to land, each on the one before: W4-14/15 decision queues with the
+  attention feed W4-17/13 (lane/w4-14-decision-queues, reviewed, in test);
+  W4-18 claim, close and transfer with the history (lane/w4-17-history,
+  reviewed, in test); W4-20 training examples (lane/w4-20-decision-training,
+  second review); W4-30 and W4-08 work under a responsibility
+  (lane/w4-30-responsibility-work, in test).
+- The latest migration here is 0138; the waiting lanes go up to 0140.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
