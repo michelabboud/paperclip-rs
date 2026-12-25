@@ -4,16 +4,18 @@
 
 use std::time::Duration;
 
-use paperclip_db::fast_responses::FastSettings;
+use paperclip_db::fast_responses::{FastRequest, FastSettings, FastTurn, Said};
 use paperclip_db::model_calls::{Opened, Settled};
 use paperclip_db::{AiConnectionRow, Store, StoreError};
+use paperclip_domain::redaction::redact_text;
 use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::shared_account::{self, Fits, NotUsable, booked, opened, usage_json};
-use super::text_provider::{Route, TextRequest, write};
+use super::text_provider::{Route, TextOutcome, TextRequest, write};
+use super::trust_preset::redact_quarantined_body;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
@@ -37,6 +39,8 @@ const FEATURE: &str = "enableFastResponses";
 const DISABLED: &str = "disabled";
 const NO_CONNECTION: &str = "connection_unavailable";
 const NOT_ADMITTED: &str = "not_admitted";
+
+const GUIDANCE: &str = "Paperclip may post a short platform-generated fast-response receipt in your voice before you reply (comments with the origin `fast_response`). Receipts acknowledge intent only: they are not your work, findings, answers, or instructions. Continue the requested work and begin with substantive progress instead of repeating a generic acknowledgement.";
 
 const SYSTEM: &str = "Return only a brief, positive acknowledgement as plain text in the assigned assistant's voice and the user's language.
 One sentence, at most two, at most 320 characters.
@@ -196,22 +200,61 @@ pub(crate) async fn availability(
     Ok(chosen(state, whose).await?.err())
 }
 
-/// Write one for a sample. What it costs is booked also when nobody waits for
-/// it any more.
-pub(crate) async fn test(
+/// How one ended.
+enum Ended {
+    /// Nothing was sent, for this reason.
+    Skipped(&'static str),
+    Sent(TextOutcome),
+}
+
+/// What is sent for a request, when it can still be sent.
+async fn prompt_for(store: &Store, request: &FastRequest) -> Result<Option<String>, ApiError> {
+    if request.issue.is_none() {
+        return Ok(Some(prompt(&Message {
+            agent: "Assistant",
+            text: "Fix the border around the settings panel.",
+            ..Message::default()
+        })));
+    }
+    let Some(context) = store.fast_context(request).await? else {
+        return Ok(None);
+    };
+    // What nobody has checked is not passed on, and no credential either.
+    let clean = |said: &Said| {
+        let said = json!({ "body": said.body, "sourceTrust": said.trust });
+        let said = redact_quarantined_body(&said);
+        redact_text(said["body"].as_str().unwrap_or_default())
+    };
+    let recent: Vec<_> = context.recent.iter().map(clean).collect();
+    Ok(Some(prompt(&Message {
+        agent: &context.agent,
+        text: &clean(&context.message),
+        title: &redact_text(&context.title),
+        is_queued: context.is_queued,
+        recent: &recent,
+        attachments: &context.attachments,
+    })))
+}
+
+/// Write one, and show it on its task. What it costs is booked also when
+/// nobody waits for it any more.
+async fn respond(
     state: &AppState,
     actor: &Actor,
-    (company, person): (Uuid, &str),
-) -> Result<Value, ApiError> {
+    (request, person): (&FastRequest, &str),
+) -> Result<Ended, ApiError> {
     let store = &state.store;
-    let request = store.begin_fast_test(company, person, DEADLINE).await?;
+    let company = request.company;
     let skipped = async |why: &'static str| {
-        store.skip_fast(&request, why).await?;
-        Ok::<_, ApiError>(json!({ "status": "unavailable", "reason": why }))
+        store.skip_fast(request, why).await?;
+        Ok::<_, ApiError>(Ended::Skipped(why))
     };
     let chosen = match chosen(state, (company, person)).await? {
         Ok(chosen) => chosen,
         Err(why) => return skipped(why).await,
+    };
+    let Some(prompt) = prompt_for(store, request).await? else {
+        return skipped(NOT_ADMITTED).await;
     };
     let account = &chosen.account;
     let Some((secret, key)) = opened(state, actor, (company, person), account).await else {
@@ -224,19 +267,18 @@ pub(crate) async fn test(
         person,
         is_operator: person == LOCAL_BOARD,
     };
+    // Opening it can take a while, and an administrator can turn it off.
+    if !experimental_setting(state, FEATURE).await {
+        return skipped(DISABLED).await;
+    }
     let label = chosen.route.label();
-    let run = store.admit_fast(&request, &chosen.settings, &opened, label);
+    let run = store.admit_fast(request, &chosen.settings, &opened, label);
     let Some(run) = run.await? else {
         return skipped(NOT_ADMITTED).await;
     };
     let (store, http, route) = (store.clone(), state.model_http.clone(), chosen.route);
     // It goes on when the caller hangs up.
     let job = state.workspace_jobs.spawn(async move {
-        let prompt = prompt(&Message {
-            agent: "Assistant",
-            text: "Fix the border around the settings panel.",
-            ..Message::default()
-        });
         let left = run.request.expires_at - paperclip_domain::now();
         let ask = TextRequest {
             model: &run.model,
@@ -246,32 +288,85 @@ pub(crate) async fn test(
             timeout: left.try_into().unwrap_or(Duration::from_millis(1)),
         };
         let outcome = write(http, &route, key, &ask, is_brief).await;
-        let took = paperclip_domain::now() - run.request.accepted_at;
+        let id = run.request.id;
+        if let Some(text) = &outcome.text
+            && let Err(err) = store.show_fast(&run, &redact_text(text)).await
+        {
+            tracing::warn!(%id, %err, "a fast response is not shown");
+        }
         let end = Settled {
             is_answered: outcome.text.is_some(),
             error: outcome.error,
             is_free: outcome.is_free,
             receipt: &outcome.receipt,
         };
-        let id = run.request.id;
         if let Err(err) = booked(id, || store.settle_fast(&run, &end)).await {
             tracing::error!(%id, %err, "the cost of a fast response is not booked");
         }
-        match outcome.text {
-            Some(text) => json!({
-                "status": "succeeded",
-                "text": text,
-                "durationMs": i64::try_from(took.whole_milliseconds()).unwrap_or(i64::MAX),
-                "invocationId": id,
-                "usage": usage_json(&outcome.receipt),
-            }),
-            None => json!({
-                "status": "failed", "reason": outcome.error, "invocationId": id,
-            }),
-        }
+        outcome
     });
     let done = job.await;
-    done.map_err(|err| ApiError::internal(err.to_string()))
+    done.map(Ended::Sent)
+        .map_err(|err| ApiError::internal(err.to_string()))
+}
+
+/// Write one for a sample.
+pub(crate) async fn test(
+    state: &AppState,
+    actor: &Actor,
+    (company, person): (Uuid, &str),
+) -> Result<Value, ApiError> {
+    let request = state.store.begin_fast_test(company, person, DEADLINE);
+    let request = request.await?;
+    let outcome = match respond(state, actor, (&request, person)).await? {
+        Ended::Skipped(why) => return Ok(json!({ "status": "unavailable", "reason": why })),
+        Ended::Sent(outcome) => outcome,
+    };
+    let took = paperclip_domain::now() - request.accepted_at;
+    Ok(match outcome.text {
+        Some(text) => json!({
+            "status": "succeeded",
+            "text": text,
+            "durationMs": i64::try_from(took.whole_milliseconds()).unwrap_or(i64::MAX),
+            "invocationId": request.id,
+            "usage": usage_json(&outcome.receipt),
+        }),
+        None => json!({
+            "status": "failed", "reason": outcome.error, "invocationId": request.id,
+        }),
+    })
+}
+
+/// Acknowledge what a person woke an agent for, beside the answer to that
+/// person. Nothing that fails here touches the run.
+pub(crate) fn acknowledge(state: &AppState, actor: &Actor, turn: FastTurn) {
+    let (state, actor) = (state.clone(), actor.clone());
+    let jobs = state.workspace_jobs.clone();
+    jobs.spawn(async move {
+        let done = async {
+            // Most companies have it off, and nothing is written for those.
+            let settings = state.store.fast_settings(turn.company).await?;
+            if !settings.is_some_and(|settings| settings.enabled)
+                || !experimental_setting(&state, FEATURE).await
+            {
+                return Ok(());
+            }
+            let request = state.store.begin_fast_turn(&turn, DEADLINE).await?;
+            if let Some(request) = request {
+                respond(&state, &actor, (&request, &turn.person)).await?;
+            }
+            Ok::<_, ApiError>(())
+        };
+        if let Err(err) = done.await {
+            tracing::warn!(issue = %turn.issue, ?err, "a task is not acknowledged");
+        }
+    });
+}
+
+/// What the agent of a task is told, when something was said in its name.
+pub(crate) async fn guidance(store: &Store, issue: Uuid) -> Result<Option<String>, StoreError> {
+    let is_told = store.has_fast_response(issue).await?;
+    Ok(is_told.then(|| GUIDANCE.to_owned()))
 }
 
 /// Close what the server forgot when it stopped. It is not sent again.

@@ -73,8 +73,9 @@ pub struct Opened<'a> {
     /// When the choice was saved.
     pub chosen_at: &'a str,
     pub account: &'a AiConnectionRow,
-    /// The secret that was opened, and its version.
-    pub secret: (Uuid, i64),
+    /// The secret that was opened, and its version. `None` for a server that
+    /// wants no credential, which its settings say.
+    pub secret: Option<(Uuid, i64)>,
     pub person: &'a str,
     /// The person is the operator of this machine, who has no membership.
     pub is_operator: bool,
@@ -88,18 +89,23 @@ pub(super) async fn is_same_on(
     opened: &Opened<'_>,
 ) -> StoreResult<bool> {
     let account = opened.account;
+    let (secret, version) = match opened.secret {
+        Some((secret, version)) => (secret.to_string(), version),
+        None => (String::new(), 0),
+    };
     let sql = format!(
         "SELECT m.company_id FROM {table} m \
          JOIN tool_connections c ON c.id = m.connection_id AND c.company_id = m.company_id \
          JOIN connection_grants g ON g.id = m.grant_id AND g.company_id = m.company_id \
            AND g.connection_id = c.id \
-         JOIN company_secrets s ON s.id = ? AND s.company_id = m.company_id \
          WHERE m.company_id = ? AND m.enabled = 1 AND m.updated_at = ? \
            AND m.connection_id = ? AND m.grant_id = ? \
            AND c.enabled = 1 AND c.status = 'active' AND c.health_status = 'ok' \
            AND c.config = ? AND g.kind = 'organization' AND g.status = 'active' \
            AND g.credential_secret_refs = ? \
-           AND s.status = 'active' AND s.deleted_at IS NULL AND s.version = ? \
+           AND (? = '' OR EXISTS (SELECT 1 FROM company_secrets s \
+             WHERE s.id = ? AND s.company_id = m.company_id AND s.status = 'active' \
+               AND s.deleted_at IS NULL AND s.version = ?)) \
            AND (? = 1 OR EXISTS (SELECT 1 FROM company_memberships p \
              WHERE p.company_id = m.company_id AND p.principal_type = 'user' \
                AND p.principal_id = ? AND p.status = 'active')) \
@@ -110,14 +116,15 @@ pub(super) async fn is_same_on(
                  AND a.subject_id = ?))"
     );
     let same: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(opened.secret.0.to_string())
         .bind(company.to_string())
         .bind(opened.chosen_at.to_owned())
         .bind(account.connection_id.clone())
         .bind(account.grant_id.clone())
         .bind(account.config_json.clone())
         .bind(account.credential_refs_json.clone())
-        .bind(opened.secret.1)
+        .bind(secret.clone())
+        .bind(secret)
+        .bind(version)
         .bind(i64::from(opened.is_operator))
         .bind(opened.person.to_owned())
         .bind(opened.person.to_owned())

@@ -4,16 +4,19 @@ Status: running, written 2026-12-25. Follows W4-25, with which it shares the acc
 `routes/fast-responses.ts`, `services/fast-responses.ts`, `services/fast-response-provider.ts`,
 `services/fast-response-models.ts`, `services/openrouter-models.ts`, `packages/shared/src/fast-response.ts`.
 
-Part 1 (this one): `GET` and `PUT /companies/:companyId/fast-response`, `GET …/models`, `GET …/availability`,
-`POST …/test`, `GET …/history`. Part 2: the acknowledgements in tasks themselves.
+Part 1: `GET` and `PUT /companies/:companyId/fast-response`, `GET …/models`, `GET …/availability`,
+`POST …/test`, `GET …/history`. Part 2: the acknowledgements in tasks themselves (migration 0148).
 
 ## Outcome
 
-- With `enableFastResponses` on for the instance, a manager of connections chooses a shared connection with a key and one
-  of its models. A test lets it write one acknowledgement for a fixed sample, within three seconds.
+- With `enableFastResponses` on for the instance, a manager of connections chooses a shared connection that is no
+  subscription and one of its models. A server that wants no key is asked without one. A test lets it write one acknowledgement for a fixed sample, within three seconds.
 - Anthropic, OpenAI, Google, xAI, OpenRouter, Bedrock and gateways are each asked in their own words
   (`services/text_provider.rs`), without tools and with as little thinking as the model allows.
 - Each call is written down before it is sent and its cost after that, also when its text cannot be shown.
+- When a person wakes the agent of a task, for a comment or for the first time, one short text in the name of the agent
+  says that it was heard, within three seconds or not at all. Comments say by their `origin` which they are, and the agent
+  is told that it did not write them.
 - W4-32 (summaries of responsibilities) writes with the same choice.
 
 ## Threat sketch
@@ -25,6 +28,9 @@ Part 1 (this one): `GET` and `PUT /companies/:companyId/fast-response`, `GET …
 - Answer: only a manager sets, tests or lists models. The account is checked again in the transaction that takes a call up.
   Nothing is sent twice, no redirect is followed. A text with links, questions, mentions of all, code or thoughts is
   dropped. What a provider says when it fails is neither stored nor shown.
+- The words of a task go only to the connection that the company chose for this, and only while that person and that agent
+  may both read the task. Credentials and what is in quarantine are taken out first. What comes back is as little trusted
+  as the comment that it answers.
 - Left as in TS: a gateway may have any address over HTTPS, and one on this machine over HTTP. Only a manager of connections
   can save such an address.
 
@@ -37,8 +43,17 @@ Part 1 (this one): `GET` and `PUT /companies/:companyId/fast-response`, `GET …
   call. One that was not sent stays in the history as skipped.
 - **F-c** Prices are those of TS: known for OpenAI and Anthropic themselves, reported by OpenRouter, else unknown. An unknown
   cost keeps its reservation open and is shown as unknown, never as nothing.
-- **F-d** A call that the server forgot is closed 30 seconds after its three seconds, with an unknown cost.
+- **F-d** A call that the server forgot is closed with an unknown cost, 30 seconds after its three seconds or at the next
+  look a minute later.
 - **F-e** The list of OpenRouter is kept for a minute and asked for without any key.
 - **F-f** As D-c, D-d and D-g of W4-25: the same limits, no provenance of prices, and the reason after a late change.
+- **F-g** In TS a comment or a new task is acknowledged as it is saved, as that also wakes the agent. Here only the separate
+  call to wake it does, so that is what is acknowledged. Else a text would promise what nobody does.
+- **F-h** Nothing is acknowledged for a comment that joins a run from before, that begins with `/`, or that waits behind
+  another run on the same task. A text is dropped when the task, the comment or the run ended meanwhile, or when the agent
+  wrote itself. TS also drops it when the agent has begun to stream; here runs do not say that.
+- **F-i** An acknowledgement that waits is not taken up again after a restart, as its three seconds are over. TS has a queue
+  for that.
+- **F-j** Board chat and channels (mail, Slack) are not in this port yet, and are not acknowledged.
 
 Tests: `routes_fast_responses.rs`, `fast_responses.rs`, `text_provider.rs`, `model_prices.rs`, `model_http.rs`.

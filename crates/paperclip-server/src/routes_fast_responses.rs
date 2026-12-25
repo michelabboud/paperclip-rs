@@ -283,7 +283,9 @@ mod tests {
     use super::*;
     use crate::routes_ai_connections::tests::{create_state, person, post, session_board, shared};
     use crate::services::model_http::tests::Canned;
-    use crate::services::model_http::{Lost, Reply};
+    use crate::services::model_http::{
+        CatalogFuture, Lost, ModelCall, ModelFuture, ModelHttp, Reply,
+    };
     use std::sync::Arc;
 
     const ACK: &str = "I will look at the border around the settings panel.";
@@ -374,6 +376,69 @@ mod tests {
             found.unwrap().0.as_array().unwrap().clone()
         }
 
+        /// An agent, and a task for it.
+        async fn task(&self) -> (Uuid, Uuid) {
+            let store = &self.state.store;
+            let kind = "process".parse().unwrap();
+            let role = paperclip_domain::AgentRole::Engineer;
+            let agent = store
+                .create_agent(self.company, "Ada", role, &kind, &json!({}), None, false)
+                .await
+                .unwrap()
+                .id;
+            let new = paperclip_db::NewIssue {
+                project_id: None,
+                goal_id: None,
+                parent_id: None,
+                title: "Settings".to_owned(),
+                description: Some("Fix the border".to_owned()),
+                priority: paperclip_domain::IssuePriority::Medium,
+                assignee_agent_id: Some(agent),
+                assignee_user_id: None,
+                blocked_by_issue_ids: vec![],
+            };
+            let task = store.create_issue(self.company, new).await.unwrap().id;
+            self.sql("UPDATE issues SET visibility = 'open', status = 'todo'")
+                .await;
+            (agent, task)
+        }
+
+        async fn said(&self, task: Uuid, text: &str) -> Uuid {
+            let owner = crate::routes_issues::board_user_id(&self.owner);
+            let store = &self.state.store;
+            let said = store.create_comment(
+                self.company,
+                task,
+                None,
+                Some(&owner),
+                None,
+                text,
+                None,
+                None,
+            );
+            said.await.unwrap()
+        }
+
+        /// The owner wakes the agent, and what that starts is done.
+        async fn wake(&self, agent: Uuid, body: Value) {
+            let state = State(self.state.clone());
+            let path = Path(agent.to_string());
+            let body = Some(Json(body));
+            let done = crate::routes_core::agent_wakeup(state, self.owner.clone(), path, body);
+            assert_eq!(done.await.unwrap().0, StatusCode::ACCEPTED);
+            let jobs = &self.state.workspace_jobs;
+            jobs.close();
+            jobs.wait().await;
+            jobs.reopen();
+        }
+
+        /// What stands on the task, by its origin.
+        async fn stands(&self, task: Uuid, origin: &str) -> Vec<Value> {
+            let mut all = self.state.store.list_comments(task).await.unwrap();
+            all.retain(|one| one["origin"] == origin);
+            all
+        }
+
         async fn sql(&self, sql: &'static str) {
             sqlx::query(sql)
                 .execute(self.state.store.pool())
@@ -386,6 +451,22 @@ mod tests {
                 .fetch_one(self.state.store.pool())
                 .await
                 .unwrap()
+        }
+    }
+
+    /// Something happens while the model writes.
+    struct Meanwhile(paperclip_db::Store, &'static str);
+
+    impl ModelHttp for Meanwhile {
+        fn send(self: Arc<Self>, _: ModelCall) -> ModelFuture {
+            Box::pin(async move {
+                sqlx::query(self.1).execute(self.0.pool()).await.unwrap();
+                says(ACK)
+            })
+        }
+
+        fn catalog(self: Arc<Self>) -> CatalogFuture {
+            Box::pin(async { Err(NoCatalog::Unavailable) })
         }
     }
 
@@ -561,6 +642,161 @@ mod tests {
                            "model": null });
         let none = o.set(&o.owner, none).await.unwrap();
         assert_eq!([&none["provider"], &none["model"]], [&Value::Null; 2]);
+    }
+
+    #[tokio::test]
+    async fn a_comment_is_acknowledged_once_in_the_name_of_the_agent() {
+        let o = Office::new(says(ACK)).await;
+        o.set(&o.owner, o.chosen(true)).await.unwrap();
+        let (agent, task) = o.task().await;
+        o.said(task, "It is about the settings").await;
+        let said = o
+            .said(task, "Fix it with password=hunter2hunter2 please")
+            .await;
+        assert_eq!(fast::guidance(&o.state.store, task).await.unwrap(), None);
+        let wake = json!({ "issueId": task, "commentId": said });
+        o.wake(agent, wake.clone()).await;
+
+        let shown = o.stands(task, "fast_response").await;
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0]["body"], ACK);
+        assert_eq!(shown[0]["authorAgentId"], json!(agent));
+        assert_eq!(shown[0]["fastResponseSourceCommentId"], json!(said));
+        assert!(
+            fast::guidance(&o.state.store, task)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        {
+            let seen = o.fake.seen.lock().unwrap();
+            let sent = seen[0].body["input"][1]["content"][0]["text"].as_str();
+            let sent: Value = serde_json::from_str(sent.unwrap()).unwrap();
+            assert_eq!(sent["agent"], "Ada");
+            assert_eq!(sent["title"], "Settings");
+            assert_eq!(sent["state"], "queued");
+            assert_eq!(sent["recent"], json!(["It is about the settings"]));
+            let message = sent["message"].as_str().unwrap();
+            assert!(message.starts_with("Fix it"), "{message}");
+            assert!(!message.contains("hunter2"), "{message}");
+        }
+        let past = o.past().await;
+        assert_eq!(past[0]["feature"], "message");
+        assert_eq!(past[0]["publicationStatus"], "published");
+        assert_eq!(past[0]["status"], "succeeded");
+        assert_eq!(past[0]["issueId"], json!(task));
+        assert_eq!(past[0]["agentId"], json!(agent));
+        let booked = o.one("SELECT agent_id || issue_id FROM cost_events").await;
+        assert_eq!(booked, format!("{agent}{task}"));
+
+        o.wake(agent, wake).await;
+        assert_eq!(o.fake.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_task_is_acknowledged_when_its_agent_is_first_woken() {
+        let o = Office::new(says(ACK)).await;
+        o.set(&o.owner, o.chosen(true)).await.unwrap();
+        let (agent, task) = o.task().await;
+        o.wake(agent, json!({ "issueId": task })).await;
+        let shown = o.stands(task, "fast_response").await;
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0]["fastResponseSourceCommentId"], Value::Null);
+        o.sql("UPDATE heartbeat_runs SET status = 'succeeded'")
+            .await;
+        o.wake(agent, json!({ "issueId": task })).await;
+        assert_eq!(o.fake.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn some_things_are_not_acknowledged() {
+        for (text, meanwhile) in [
+            ("/clear", "SELECT 1"),
+            ("Go on", "UPDATE company_fast_responses SET enabled = 0"),
+            (
+                "Go on",
+                "UPDATE issue_comments SET updated_at = '2999-01-01T00:00:00.000Z'",
+            ),
+        ] {
+            let o = Office::new(says(ACK)).await;
+            o.set(&o.owner, o.chosen(true)).await.unwrap();
+            let (agent, task) = o.task().await;
+            let said = o.said(task, text).await;
+            o.sql(meanwhile).await;
+            o.wake(agent, json!({ "issueId": task, "commentId": said }))
+                .await;
+            assert_eq!(o.fake.count(), 0, "{text} {meanwhile}");
+            assert!(o.past().await.is_empty(), "{text} {meanwhile}");
+        }
+        // Another run is at the task already, and reads the comment later.
+        let o = Office::new(says(ACK)).await;
+        let (agent, task) = o.task().await;
+        o.wake(agent, json!({ "issueId": task })).await;
+        o.sql(
+            "UPDATE heartbeat_runs SET status = 'running', created_at = '2020-01-01T00:00:00.000Z'",
+        )
+        .await;
+        o.set(&o.owner, o.chosen(true)).await.unwrap();
+        let said = o.said(task, "Go on").await;
+        o.wake(agent, json!({ "issueId": task, "commentId": said }))
+            .await;
+        assert_eq!(o.fake.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn what_comes_too_late_is_paid_for_but_not_shown() {
+        for meanwhile in [
+            "UPDATE issues SET status = 'done'",
+            "UPDATE heartbeat_runs SET status = 'cancelled'",
+            "UPDATE agents SET status = 'paused'",
+            "UPDATE issue_comments SET deleted_at = '2026-01-01T00:00:00.000Z'",
+            "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_type, \
+               body, created_at, updated_at) \
+             SELECT 'c', company_id, id, assignee_agent_id, 'agent', 'Done', \
+               '2999-01-01T00:00:00.000Z', '2999-01-01T00:00:00.000Z' FROM issues",
+        ] {
+            let mut o = Office::new(says(ACK)).await;
+            o.set(&o.owner, o.chosen(true)).await.unwrap();
+            let store = o.state.store.clone();
+            o.state.model_http = Arc::new(Meanwhile(store, meanwhile));
+            let (agent, task) = o.task().await;
+            let said = o.said(task, "Go on").await;
+            o.wake(agent, json!({ "issueId": task, "commentId": said }))
+                .await;
+            assert!(o.stands(task, "fast_response").await.is_empty());
+            let past = o.past().await;
+            assert_eq!(past[0]["status"], "succeeded", "{meanwhile}");
+            assert_eq!(past[0]["publicationStatus"], "suppressed", "{meanwhile}");
+            assert_eq!(past[0]["costCents"], "0.0015000", "{meanwhile}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_wants_no_key_is_asked_without_one() {
+        let o = Office::new(says(ACK)).await;
+        let own = json!({ "provider": "openai", "method": "api_key", "name": "Local",
+            "ownership": "shared", "routing": { "kind": "local", "protocol": "responses",
+            "baseUrl": "http://localhost:11434/v1", "auth": "none" } });
+        let own = post(&o.state, o.owner.clone(), o.company, own).await;
+        let own = own.unwrap();
+        let mut body = o.chosen(true);
+        body["connectionId"] = own["connectionId"].clone();
+        body["grantId"] = own["grantId"].clone();
+        o.set(&o.owner, body).await.unwrap();
+        let done = o.try_it(&o.owner).await.unwrap();
+        assert_eq!(done["status"], "succeeded", "{done}");
+        // Nobody says what it costs.
+        assert_eq!(done["usage"]["costStatus"], "unpriced");
+        {
+            let seen = o.fake.seen.lock().unwrap();
+            assert_eq!(seen[0].credential, None);
+            assert_eq!(seen[0].url, "http://localhost:11434/v1/responses");
+        }
+        assert_eq!(o.past().await[0]["provider"], "local");
+        // Its settings are part of what may not change.
+        o.sql("UPDATE tool_connections SET enabled = 0").await;
+        let done = o.try_it(&o.owner).await.unwrap();
+        assert_eq!(done["reason"], "connection_unavailable");
     }
 
     #[tokio::test]

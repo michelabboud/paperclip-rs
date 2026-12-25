@@ -102,19 +102,26 @@ pub(crate) async fn usable<T>(
     Ok(Ok((row, fitting)))
 }
 
-/// The secret with its version, and the credential in it. `None` when it cannot
-/// be opened.
+/// The secret with its version, and the credential in it.
+pub(crate) type Credential = (Option<(Uuid, i64)>, String);
+
+/// What to ask an account with, which is nothing for a server that wants no
+/// credential. `None` when it cannot be opened.
 pub(crate) async fn opened(
     state: &AppState,
     actor: &Actor,
     (company, person): (Uuid, &str),
     account: &AiConnectionRow,
-) -> Option<((Uuid, i64), String)> {
+) -> Option<Credential> {
+    let routing = ai_metadata(&account.config_json).and_then(|found| found.2);
+    if routing.is_some_and(|routing| routing["auth"] == "none") {
+        return Some((None, String::new()));
+    }
     let found = async {
         // The version first: when it changes after this, nothing is sent.
         let secret = account_secret(&state.store, company, account).await?;
         let key = open_credential(state, actor, company, person, account).await?;
-        Ok::<_, ApiError>(((secret.id, secret.version), key))
+        Ok::<_, ApiError>((Some((secret.id, secret.version)), key))
     };
     match found.await {
         Ok(found) => Some(found),

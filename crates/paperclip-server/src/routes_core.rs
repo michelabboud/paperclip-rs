@@ -18,8 +18,9 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
 use paperclip_db::agent_settings::SettingsChange;
 use paperclip_db::built_in_agents::NewBuiltIn;
+use paperclip_db::fast_responses::FastTurn;
 use paperclip_db::{
-    AgentUpdate, ByServer, IssueCreator, SecretRef, Store, UserSecretDeclarationRef,
+    AgentUpdate, ByServer, IssueCreator, SecretRef, Store, UserSecretDeclarationRef, fmt_time,
 };
 use paperclip_domain::{
     AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
@@ -47,6 +48,7 @@ use crate::services::authorization::{
     require_readable_project, require_readable_run,
 };
 use crate::services::built_in_setup;
+use crate::services::fast_responses::acknowledge;
 use crate::services::workspace_policy::{self, new_project_policy};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -1877,7 +1879,7 @@ async fn agent_terminate(
     ok(agent_value(&actor, &terminated)?)
 }
 
-async fn agent_wakeup(
+pub(crate) async fn agent_wakeup(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -1900,7 +1902,8 @@ async fn agent_wakeup(
             return Err(ApiError::unauthorized("authentication required"));
         }
     };
-    let payload = if let Some(comment_id) = opt_uuid(body, "commentId")? {
+    let comment_id = opt_uuid(body, "commentId")?;
+    let payload = if let Some(comment_id) = comment_id {
         actor.require_board()?;
         let issue_id =
             issue_id.ok_or_else(|| ApiError::validation("commentId requires issueId"))?;
@@ -1962,6 +1965,7 @@ async fn agent_wakeup(
     // keys are kept apart, each caller's from the others'.
     let idempotency_key =
         idempotency_key.map(|key| format!("caller:{actor_type}:{actor_id}:{id}:{key}"));
+    let accepted_at = paperclip_domain::now();
     let wake = state
         .store
         .enqueue_wakeup(
@@ -1977,6 +1981,20 @@ async fn agent_wakeup(
         )
         .await;
     let run = ApiError::with_tree_access(&state, &actor, agent.company_id, wake).await?;
+    // A run from before has other things to do first, or did it already.
+    let is_new = fmt_time(run.created_at) >= fmt_time(accepted_at);
+    if let Some(issue) = issue_id.filter(|_| is_new && actor_type == "board") {
+        let turn = FastTurn {
+            company: agent.company_id,
+            issue,
+            comment: comment_id,
+            agent: id,
+            run: run.id,
+            person: actor_id,
+            accepted_at,
+        };
+        acknowledge(&state, &actor, turn);
+    }
     // A replayed run may be for a task the caller has lost since.
     let run = require_readable_run(&state.store, &actor, run.id).await?;
     Ok((StatusCode::ACCEPTED, Json(to_json(&run)?)))

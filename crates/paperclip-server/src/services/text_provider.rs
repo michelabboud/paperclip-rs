@@ -112,9 +112,41 @@ pub struct TextOutcome {
 
 /// Models of OpenAI that think, which take other settings.
 fn thinks(model: &str) -> bool {
-    ["gpt-5", "gpt-6", "o1", "o3", "o4"]
+    let is_chat = ["gpt-5-chat", "gpt-6-chat"]
         .iter()
-        .any(|kind| model.starts_with(kind))
+        .any(|kind| model.starts_with(kind));
+    !is_chat
+        && ["gpt-5", "gpt-6", "o1", "o3", "o4"]
+            .iter()
+            .any(|kind| model.starts_with(kind))
+}
+
+/// Whether a model can be a part of a path. Dots alone would lead to another
+/// one, also when they are escaped.
+fn is_name(model: &str) -> bool {
+    model
+        .split('/')
+        .all(|part| part.bytes().any(|byte| byte != b'.'))
+}
+
+const OPENROUTERS: &[&str] = &[
+    "https://openrouter.ai/",
+    "https://eu.openrouter.ai/",
+    "https://us.openrouter.ai/",
+];
+
+/// Where a region of Amazon is found, as each part of the world has its own.
+fn amazon(region: &str) -> &'static str {
+    let parts = [
+        ("cn-", "amazonaws.com.cn"),
+        ("us-iso-", "c2s.ic.gov"),
+        ("us-isob-", "sc2s.sgov.gov"),
+        ("eu-isoe-", "cloud.adc-e.uk"),
+        ("us-isof-", "csp.hci.ic.gov"),
+        ("eusc-", "amazonaws.eu"),
+    ];
+    let found = parts.iter().find(|(start, _)| region.starts_with(start));
+    found.map_or("amazonaws.com", |(_, end)| *end)
 }
 
 /// As one part of a path.
@@ -122,11 +154,9 @@ fn in_path(name: &str) -> String {
     let mut found = String::new();
     for byte in name.bytes() {
         match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'~' => {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'~' | b'.' => {
                 found.push(char::from(byte));
             }
-            // Dots alone would lead to another path.
-            b'.' if name.bytes().any(|byte| byte != b'.') => found.push('.'),
             _ => found.push_str(&format!("%{byte:02X}")),
         }
     }
@@ -135,6 +165,9 @@ fn in_path(name: &str) -> String {
 
 fn call_of(route: &Route, credential: String, ask: &TextRequest<'_>) -> Option<ModelCall> {
     let speech = route.speaks()?;
+    if matches!(speech, Speech::Google | Speech::Bedrock) && !is_name(ask.model) {
+        return None;
+    }
     let is_direct = route.routing.is_none();
     let model = ask.model;
     let bearer = |credential: &str| Some(("authorization", format!("Bearer {credential}")));
@@ -204,7 +237,7 @@ fn call_of(route: &Route, credential: String, ask: &TextRequest<'_>) -> Option<M
             let is_one = |names: &[&str]| names.iter().any(|name| model.contains(name));
             if is_one(&["claude-sonnet-5-5"]) {
                 body["thinking"] = json!({ "type": "between_tools" });
-            } else if !is_one(&["claude-opus-5-5", "claude-fable-5", "claude-mythos-5"]) {
+            } else if !is_one(&["claude-opus-5-5", "claude-fable-5"]) {
                 body["thinking"] = json!({ "type": "disabled" });
             }
             let base = route.base("https://api.anthropic.com/v1");
@@ -240,14 +273,14 @@ fn call_of(route: &Route, credential: String, ask: &TextRequest<'_>) -> Option<M
                 "inferenceConfig": { "maxTokens": ask.most_tokens },
             });
             let (region, model) = (route.part("region")?, in_path(model));
-            let host = format!("https://bedrock-runtime.{region}.amazonaws.com");
+            let host = format!("https://bedrock-runtime.{region}.{}", amazon(region));
             (format!("{host}/model/{model}/converse"), body)
         }
     };
     if route.part("auth") == Some("none") {
         key = None;
     }
-    if url.starts_with("https://openrouter.ai/") {
+    if OPENROUTERS.iter().any(|host| url.starts_with(host)) {
         headers.extend_from_slice(TO_OPENROUTER);
     }
     Some(ModelCall {
@@ -267,8 +300,8 @@ fn text_of(speech: Speech, body: &Value) -> Option<(String, bool)> {
     };
     match speech {
         Speech::Chat | Speech::OpenRouter => {
-            let first = &body["choices"][0];
-            let text = first["message"]["content"].as_str()?;
+            let first = Some(&body["choices"][0]).filter(|one| one.is_object())?;
+            let text = first["message"]["content"].as_str().unwrap_or_default();
             Some((text.to_owned(), first["finish_reason"] == "length"))
         }
         Speech::Responses | Speech::Xai => {
@@ -284,8 +317,9 @@ fn text_of(speech: Speech, body: &Value) -> Option<(String, bool)> {
             Some((text, body["stop_reason"] == "max_tokens"))
         }
         Speech::Google => {
-            let first = &body["candidates"][0];
-            let text = joined(&first["content"]["parts"], |part| part["thought"] != true)?;
+            let first = Some(&body["candidates"][0]).filter(|one| one.is_object())?;
+            let text = joined(&first["content"]["parts"], |part| part["thought"] != true);
+            let text = text.unwrap_or_default();
             Some((text, first["finishReason"] == "MAX_TOKENS"))
         }
         Speech::Bedrock => {
@@ -376,7 +410,11 @@ fn receipt(route: &Route, speech: Speech, model: &str, reply: &Reply) -> Receipt
         None => price(&route.provider, model, used),
         Some(_) => None,
     };
-    let request_id = reply.body["id"].as_str().or(reply.request_id.as_deref());
+    let id = match speech {
+        Speech::Google => &reply.body["responseId"],
+        _ => &reply.body["id"],
+    };
+    let request_id = id.as_str().or(reply.request_id.as_deref());
     Receipt {
         input_tokens: used.input,
         output_tokens: used.output,
@@ -681,7 +719,14 @@ mod tests {
     fn a_name_stays_in_its_part_of_the_path() {
         assert_eq!(in_path("anthropic.claude-v1:0"), "anthropic.claude-v1%3A0");
         assert_eq!(in_path("../x?y"), "..%2Fx%3Fy");
-        assert_eq!(in_path(".."), "%2E%2E");
+        for (model, may) in [
+            ("..", false),
+            ("models/../x", false),
+            ("a.b/c", true),
+            ("", false),
+        ] {
+            assert_eq!(is_name(model), may, "{model}");
+        }
     }
 
     #[test]

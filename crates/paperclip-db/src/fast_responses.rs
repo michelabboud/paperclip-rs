@@ -4,8 +4,8 @@
 
 use paperclip_domain::{new_id, now};
 use serde_json::{Value, json};
-use sqlx::Row as _;
 use sqlx::any::AnyRow;
+use sqlx::{AnyConnection, Row as _};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -15,6 +15,7 @@ use super::model_calls::{
     Booking, INTERRUPTED, Kind, Opened, Receipt, Settled, book_on, is_same_on, reserve_on, took,
 };
 use super::resource_visibility::{ReadScope, issue_read_condition};
+use super::tree_control::active_pause;
 use super::{
     Store, StoreResult, cost_exact_cents, fmt_time, int, opt_text, parse_time, parse_uuid, text,
 };
@@ -62,9 +63,45 @@ pub struct FastRequest {
     pub person: Option<String>,
     pub agent: Option<Uuid>,
     pub issue: Option<Uuid>,
+    /// The comment that is acknowledged, else the task itself.
+    pub comment: Option<Uuid>,
+    /// The run that works on it.
+    run: Option<Uuid>,
     pub accepted_at: OffsetDateTime,
     /// After this it is of no use any more.
     pub expires_at: OffsetDateTime,
+}
+
+/// A person woke the agent of a task, for the task or for a comment on it.
+#[derive(Debug, Clone)]
+pub struct FastTurn {
+    pub company: Uuid,
+    pub issue: Uuid,
+    pub comment: Option<Uuid>,
+    pub agent: Uuid,
+    pub run: Uuid,
+    pub person: String,
+    pub accepted_at: OffsetDateTime,
+}
+
+/// Something that was said, and whether it can be trusted.
+#[derive(Debug, Clone)]
+pub struct Said {
+    pub body: String,
+    pub trust: Option<Value>,
+}
+
+/// What an acknowledgement can refer to.
+#[derive(Debug, Clone)]
+pub struct FastContext {
+    pub agent: String,
+    pub title: String,
+    pub message: Said,
+    /// What was said last before, the oldest first.
+    pub recent: Vec<Said>,
+    pub attachments: Vec<String>,
+    /// The agent is not at it yet.
+    pub is_queued: bool,
 }
 
 /// One that is on its way.
@@ -146,6 +183,8 @@ impl Store {
             person: Some(person.to_owned()),
             agent: None,
             issue: None,
+            comment: None,
+            run: None,
             accepted_at: at,
             expires_at: at + within,
         };
@@ -162,6 +201,238 @@ impl Store {
         .execute(self.pool())
         .await?;
         Ok(request)
+    }
+
+    /// Write down that this one can be acknowledged, once for each comment
+    /// and once for a task that nobody worked on yet.
+    pub async fn begin_fast_turn(
+        &self,
+        turn: &FastTurn,
+        within: Duration,
+    ) -> StoreResult<Option<FastRequest>> {
+        let request = FastRequest {
+            id: new_id(),
+            company: turn.company,
+            person: Some(turn.person.clone()),
+            agent: Some(turn.agent),
+            issue: Some(turn.issue),
+            comment: turn.comment,
+            run: Some(turn.run),
+            accepted_at: turn.accepted_at,
+            expires_at: turn.accepted_at + within,
+        };
+        let company = turn.company.to_string();
+        let mut tx = self.begin_tree_write(turn.company).await?;
+        if !is_current_on(&mut tx, &request).await? {
+            return Ok(None);
+        }
+        // Else it was acknowledged before, or the agent knows it.
+        let older: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? \
+               AND agent_id = ? AND id <> ? \
+               AND (? = '' OR status IN ('queued', 'running'))",
+        )
+        .bind(company.clone())
+        .bind(turn.issue.to_string())
+        .bind(turn.agent.to_string())
+        .bind(turn.run.to_string())
+        .bind(turn.comment.map_or_else(String::new, |id| id.to_string()))
+        .fetch_one(&mut *tx)
+        .await?;
+        if older > 0 {
+            return Ok(None);
+        }
+        let source = match turn.comment {
+            Some(comment) => format!("comment:{comment}"),
+            None => format!("issue:{}", turn.issue),
+        };
+        let written = sqlx::query(
+            "INSERT INTO fast_response_requests (id, company_id, source_key, source_comment_id, \
+               issue_id, project_id, agent_id, responsible_user_id, accepted_at, expires_at) \
+             VALUES (?, ?, ?, ?, ?, (SELECT project_id FROM issues WHERE id = ?), ?, ?, ?, ?) \
+             ON CONFLICT (company_id, source_key) DO NOTHING",
+        )
+        .bind(request.id.to_string())
+        .bind(company)
+        .bind(source)
+        .bind(turn.comment.map(|id| id.to_string()))
+        .bind(turn.issue.to_string())
+        .bind(turn.issue.to_string())
+        .bind(turn.agent.to_string())
+        .bind(turn.person.clone())
+        .bind(fmt_time(turn.accepted_at))
+        .bind(fmt_time(request.expires_at))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((written.rows_affected() > 0).then_some(request))
+    }
+
+    /// What is said about the task of a request. `None` when it is gone.
+    pub async fn fast_context(&self, request: &FastRequest) -> StoreResult<Option<FastContext>> {
+        let (Some(issue), Some(agent)) = (request.issue, request.agent) else {
+            return Ok(None);
+        };
+        let company = request.company.to_string();
+        let task = sqlx::query(
+            "SELECT i.title, i.description, a.name FROM issues i \
+             JOIN agents a ON a.id = ? AND a.company_id = i.company_id \
+             WHERE i.id = ? AND i.company_id = ?",
+        )
+        .bind(agent.to_string())
+        .bind(issue.to_string())
+        .bind(company.clone())
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(task) = task else {
+            return Ok(None);
+        };
+        let title = text(&task, "title")?;
+        let (mut before, mut attachments) = (fmt_time(request.accepted_at), Vec::new());
+        let message = if let Some(comment) = request.comment {
+            let row = sqlx::query(
+                "SELECT body, source_trust, created_at FROM issue_comments \
+                 WHERE id = ? AND company_id = ? AND issue_id = ? AND deleted_at IS NULL",
+            )
+            .bind(comment.to_string())
+            .bind(company.clone())
+            .bind(issue.to_string())
+            .fetch_optional(self.pool())
+            .await?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            before = text(&row, "created_at")?;
+            let files = sqlx::query(
+                "SELECT s.original_filename, s.content_type FROM issue_attachments x \
+                 JOIN assets s ON s.id = x.asset_id AND s.company_id = x.company_id \
+                 WHERE x.company_id = ? AND x.issue_comment_id = ? \
+                 ORDER BY x.created_at, x.id LIMIT 5",
+            )
+            .bind(company.clone())
+            .bind(comment.to_string())
+            .fetch_all(self.pool())
+            .await?;
+            for file in &files {
+                let name = opt_text(file, "original_filename")?;
+                let name = name.unwrap_or_else(|| "file".to_owned());
+                attachments.push(format!("{name} ({})", text(file, "content_type")?));
+            }
+            said_in(&row)?
+        } else {
+            let described = opt_text(&task, "description")?;
+            let described = described.filter(|text| !text.trim().is_empty());
+            Said {
+                body: described.unwrap_or_else(|| title.clone()),
+                trust: None,
+            }
+        };
+        let rows = sqlx::query(
+            "SELECT body, source_trust FROM issue_comments \
+             WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
+               AND origin = 'comment' AND created_at < ? \
+             ORDER BY created_at DESC, id DESC LIMIT 2",
+        )
+        .bind(company.clone())
+        .bind(issue.to_string())
+        .bind(before)
+        .fetch_all(self.pool())
+        .await?;
+        let mut recent = rows.iter().map(said_in).collect::<StoreResult<Vec<_>>>()?;
+        recent.reverse();
+        let waits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
+               AND (status = 'queued' OR (status = 'running' AND id <> ? AND created_at < ?))",
+        )
+        .bind(company)
+        .bind(agent.to_string())
+        .bind(request.run.map(|id| id.to_string()).unwrap_or_default())
+        .bind(fmt_time(request.accepted_at))
+        .fetch_one(self.pool())
+        .await?;
+        Ok(Some(FastContext {
+            agent: text(&task, "name")?,
+            title,
+            message,
+            recent,
+            attachments,
+            is_queued: waits > 0,
+        }))
+    }
+
+    /// Show the text on the task, when it is still of use. It is shown before
+    /// its cost is booked, as it is late soon.
+    pub async fn show_fast(&self, run: &FastRun, body: &str) -> StoreResult<bool> {
+        let request = &run.request;
+        let (Some(issue), Some(agent)) = (request.issue, request.agent) else {
+            return Ok(false);
+        };
+        let company = request.company.to_string();
+        let mut tx = self.begin_tree_write(request.company).await?;
+        let at = now();
+        if at >= request.expires_at || !is_current_on(&mut tx, request).await? {
+            return Ok(false);
+        }
+        let comment = new_id();
+        let shown = sqlx::query(
+            "UPDATE fast_response_requests SET comment_id = ?, publication_status = 'published' \
+             WHERE id = ? AND company_id = ? AND status = 'running' AND comment_id IS NULL",
+        )
+        .bind(comment.to_string())
+        .bind(request.id.to_string())
+        .bind(company.clone())
+        .execute(&mut *tx)
+        .await?;
+        if shown.rows_affected() == 0 {
+            return Ok(false);
+        }
+        // It is as little trusted as what it answers.
+        sqlx::query(
+            "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_type, \
+               origin, fast_response_request_id, body, source_trust, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'agent', 'fast_response', ?, ?, \
+               (SELECT source_trust FROM issue_comments WHERE id = ? AND company_id = ?), ?, ?)",
+        )
+        .bind(comment.to_string())
+        .bind(company.clone())
+        .bind(issue.to_string())
+        .bind(agent.to_string())
+        .bind(request.id.to_string())
+        .bind(body.to_owned())
+        .bind(request.comment.map(|id| id.to_string()))
+        .bind(company)
+        .bind(fmt_time(at))
+        .bind(fmt_time(at))
+        .execute(&mut *tx)
+        .await?;
+        let details = json!({ "commentId": comment, "origin": "fast_response" });
+        self.log_activity_on(
+            &mut tx,
+            request.company,
+            "system",
+            "paperclip-fast-response",
+            "issue.comment_added",
+            "issue",
+            &issue.to_string(),
+            None,
+            None,
+            &details,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Whether an acknowledgement stands on a task, in the name of an agent.
+    pub async fn has_fast_response(&self, issue: Uuid) -> StoreResult<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM issue_comments \
+             WHERE issue_id = ? AND origin = 'fast_response' AND deleted_at IS NULL",
+        )
+        .bind(issue.to_string())
+        .fetch_one(self.pool())
+        .await?;
+        Ok(count > 0)
     }
 
     /// Nothing is sent for this one.
@@ -203,6 +474,7 @@ impl Store {
         };
         if status.as_deref() != Some("active")
             || started_at >= request.expires_at
+            || !is_current_on(&mut tx, request).await?
             || !is_same_on(&mut tx, TABLE, request.company, opened).await?
         {
             return Ok(None);
@@ -386,6 +658,62 @@ impl Store {
     }
 }
 
+fn said_in(row: &AnyRow) -> StoreResult<Said> {
+    let trust = opt_text(row, "source_trust")?;
+    Ok(Said {
+        body: text(row, "body")?,
+        // What cannot be read is not trusted either.
+        trust: trust.map(|trust| serde_json::from_str(&trust).unwrap_or(Value::Null)),
+    })
+}
+
+/// Whether what is acknowledged still waits for its agent: the task and the
+/// comment are as they were, the run goes on, and the agent said nothing
+/// itself. Always so for a test.
+async fn is_current_on(conn: &mut AnyConnection, request: &FastRequest) -> StoreResult<bool> {
+    let Some(issue) = request.issue else {
+        return Ok(true);
+    };
+    let (Some(agent), Some(run)) = (request.agent, request.run) else {
+        return Ok(false);
+    };
+    let (company, at) = (request.company, fmt_time(request.accepted_at));
+    let comment = request.comment.map(|id| id.to_string()).unwrap_or_default();
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT i.id FROM issues i \
+         JOIN companies c ON c.id = i.company_id \
+         JOIN agents a ON a.id = i.assignee_agent_id AND a.company_id = i.company_id \
+         JOIN heartbeat_runs r ON r.id = ? AND r.company_id = i.company_id \
+           AND r.agent_id = a.id AND r.issue_id = i.id \
+         WHERE i.id = ? AND i.company_id = ? AND a.id = ? AND i.hidden_at IS NULL \
+           AND i.status NOT IN ('done', 'cancelled') AND c.status = 'active' \
+           AND a.status NOT IN ('paused', 'terminated') AND r.status IN ('queued', 'running') \
+           AND NOT EXISTS (SELECT 1 FROM issue_comments m \
+             WHERE m.company_id = i.company_id AND m.issue_id = i.id \
+               AND m.author_agent_id = a.id AND m.origin = 'comment' \
+               AND m.deleted_at IS NULL AND m.created_at > ?) \
+           AND (? = '' OR EXISTS (SELECT 1 FROM issue_comments s \
+             WHERE s.id = ? AND s.company_id = i.company_id AND s.issue_id = i.id \
+               AND s.origin = 'comment' AND s.deleted_at IS NULL AND s.updated_at <= ? \
+               AND LTRIM(s.body) NOT LIKE '/%'))",
+    )
+    .bind(run.to_string())
+    .bind(issue.to_string())
+    .bind(company.to_string())
+    .bind(agent.to_string())
+    .bind(at.clone())
+    .bind(comment.clone())
+    .bind(comment)
+    .bind(at)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if found.is_none() || active_pause(&mut *conn, company, issue).await?.is_some() {
+        return Ok(false);
+    }
+    let person = request.person.as_deref();
+    Store::agent_may_work_for_on(conn, company, agent, person, issue).await
+}
+
 fn run_from(row: &AnyRow) -> StoreResult<FastRun> {
     let id = |column: &str| -> StoreResult<Option<Uuid>> {
         let id = opt_text(row, column)?;
@@ -399,6 +727,8 @@ fn run_from(row: &AnyRow) -> StoreResult<FastRun> {
             person: opt_text(row, "responsible_user_id")?,
             agent: id("agent_id")?,
             issue: id("issue_id")?,
+            comment: None,
+            run: None,
             accepted_at: time("accepted_at")?,
             expires_at: time("expires_at")?,
         },
