@@ -1883,28 +1883,10 @@ struct Attempt {
 }
 
 impl Attempt {
-    /// The last that the program said, and its error.
-    fn said(&self) -> String {
-        match &self.ended {
-            Ok(result) => [
-                result.stdout_tail.as_str(),
-                &result.stderr_tail,
-                result.error.as_deref().unwrap_or_default(),
-            ]
-            .join("\n"),
-            Err(err) => err.to_string(),
-        }
-    }
-
     /// It could not go on with the session it was given, and did nothing.
     fn has_lost(&self, plan: &SessionPlan) -> bool {
-        let has_failed = match &self.ended {
-            Ok(result) => {
-                !result.timed_out && (result.exit_code != Some(0) || result.error.is_some())
-            }
-            Err(_) => false,
-        };
-        has_failed && !self.is_cancelled && plan.is_lost(&self.said(), self.usage.as_ref())
+        let ended = self.ended.as_ref();
+        !self.is_cancelled && ended.is_ok_and(|end| plan.is_lost(end, self.usage.as_ref()))
     }
 }
 
@@ -1914,6 +1896,7 @@ async fn attempt(
     adapter: &dyn Adapter,
     ctx: &ExecCtx,
     may_start: bool,
+    abandoned_children: &mut mpsc::UnboundedReceiver<LocalChild>,
     lease_lost: &CancellationToken,
     shutdown: &CancellationToken,
 ) -> Attempt {
@@ -2006,6 +1989,13 @@ async fn attempt(
     };
     let is_cancelled = ctx.cancellation.is_cancelled();
     let is_shutdown = shutdown.is_cancelled();
+    // Before the pump, as what reads the output of a child holds a sender for
+    // as long as the child lives.
+    while let Ok(mut child) = abandoned_children.try_recv() {
+        if let Err(error) = terminate_group(&mut child, LAUNCH_RECORD_FAILURE_GRACE).await {
+            tracing::warn!(%run_id, %error, "could not reap local child after adapter panic");
+        }
+    }
     // All senders are dropped once execute returns; drain the pump so
     // events (and the captured usage) land before settle.
     let _ = pump.await;
@@ -2183,6 +2173,7 @@ async fn execute_heartbeat_run(
         &*adapter,
         &ctx,
         can_poll_adapter,
+        &mut abandoned_children,
         &lease_lost,
         shutdown,
     ))
@@ -2204,18 +2195,13 @@ async fn execute_heartbeat_run(
             &*adapter,
             &ctx,
             can_poll_adapter,
+            &mut abandoned_children,
             &lease_lost,
             shutdown,
         ))
         .await;
     }
     drop(stop_watching);
-    while let Ok(mut child) = abandoned_children.try_recv() {
-        if let Err(error) = terminate_group(&mut child, LAUNCH_RECORD_FAILURE_GRACE).await {
-            tracing::warn!(%run_id, %error, "could not reap local child after adapter panic");
-        }
-    }
-    let said = done_with.said();
     let Attempt {
         ended: executed,
         panicked: panic_message,
@@ -2285,7 +2271,6 @@ async fn execute_heartbeat_run(
             succeeded: status == HeartbeatRunStatus::Succeeded,
             is_cancelled: status == HeartbeatRunStatus::Cancelled,
             usage: usage.as_ref(),
-            said: &said,
             error: error.as_deref(),
         };
         if let Err(err) = plan.keep(store, run, &end).await {
@@ -3102,7 +3087,8 @@ mod tests {
     }
 
     /// It writes down which session it goes on with, and has a new one after
-    /// each run. With a file `lost` it knows none.
+    /// each run. With a file `lost` it knows none, and with `worked` it says so
+    /// after it did something.
     #[cfg(unix)]
     const FORGETFUL: &str = r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 9
@@ -3111,6 +3097,11 @@ for word in "$@"; do
   case "$word" in --resume=*) session="${word#--resume=}" ;; esac
 done
 echo "$session" >> sessions
+if [ -f worked ]; then
+  echo '{"type":"text","data":"Done"}'
+  echo "Session $session not found" >&2
+  exit 1
+fi
 if [ -f lost ] && [ "$session" != new ]; then
   echo "Session $session not found" >&2
   exit 1
@@ -3133,7 +3124,7 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
         });
         let (store, company, agent) = seeded_typed("grok_local", config).await;
         let task = store.create_issue(company, issue_for(agent)).await.unwrap();
-        let work = async |payload: Value, task: Option<Uuid>, person: Option<&str>| {
+        let start = async |payload: Value, task: Option<Uuid>, person: Option<&str>| {
             let woken = wake(
                 &store, company, agent, task, "test", &payload, None, None, None,
             );
@@ -3146,9 +3137,9 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
                     .await
                     .unwrap();
             }
-            let done = run_once(&store, &Registry::new(), agent, None, None);
+            let types = Registry::new();
+            let done = run_once(&store, &types, agent, None, None);
             let done = done.await.unwrap().unwrap().run;
-            assert_eq!(done.status, HeartbeatRunStatus::Succeeded, "{done:?}");
             let had = "SELECT COALESCE(session_id_before, '-') || ' ' || \
                        COALESCE(session_id_after, '-') FROM heartbeat_runs WHERE id = ?";
             let had: String = sqlx::query_scalar(had)
@@ -3156,6 +3147,11 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
+            (done, had)
+        };
+        let work = async |payload: Value, task: Option<Uuid>, person: Option<&str>| {
+            let (done, had) = start(payload, task, person).await;
+            assert_eq!(done.status, HeartbeatRunStatus::Succeeded, "{done:?}");
             had
         };
         let (none, on) = (json!({}), Some(task.id));
@@ -3180,13 +3176,18 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
         let scope = paperclip_db::resource_visibility::ReadScope::System;
         let reset = store.reset_sessions(company, agent, None, &scope, "ann");
         assert_eq!(reset.await.unwrap(), 1);
-        assert_eq!(work(none, on, Some("ben")).await, "- s-11");
+        assert_eq!(work(none.clone(), on, Some("ben")).await, "- s-11");
+        // What was done is not done again, whatever the program says then.
+        std::fs::write(base.join("worked"), "").unwrap();
+        let (done, had) = start(none, on, Some("ben")).await;
+        assert_eq!(done.status, HeartbeatRunStatus::Failed);
+        assert_eq!(had, "s-11 s-11");
         let seen = std::fs::read_to_string(base.join("sessions")).unwrap();
         let seen: Vec<_> = seen.lines().collect();
         assert_eq!(
             seen,
             [
-                "new", "s-1", "new", "s-2", "new", "new", "new", "s-7", "new", "new", "new"
+                "new", "s-1", "new", "s-2", "new", "new", "new", "s-7", "new", "new", "new", "s-11"
             ]
         );
         let _ = std::fs::remove_dir_all(&base);

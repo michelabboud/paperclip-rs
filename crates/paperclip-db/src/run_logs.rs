@@ -51,33 +51,38 @@ impl Store {
         let mut content = String::new();
         // Where this part begins and ends in the log.
         let (mut begin, mut end) = (offset, offset);
-        // Where the last line that was read ends, and its number.
-        let (mut at, mut last) = (0, 0);
+        // Where the last line that was read ends, and what the next page comes
+        // after: an end where lines have one, and else a number.
+        let is_counted = self.run_log_bytes(run).await?.is_some();
+        let (mut at, mut last) = (0, if is_counted { offset } else { 0 });
         let mut more = false;
+        let sql = if is_counted {
+            "SELECT seq, stream, message, created_at, log_end FROM heartbeat_run_events \
+             WHERE run_id = ? AND log_end > ? AND message IS NOT NULL ORDER BY log_end LIMIT ?"
+        } else {
+            "SELECT seq, stream, message, created_at, log_end FROM heartbeat_run_events \
+             WHERE run_id = ? AND seq > ? AND event_type = 'log' AND message IS NOT NULL \
+             ORDER BY seq LIMIT ?"
+        };
         'read: loop {
-            let rows = sqlx::query(
-                "SELECT seq, stream, message, created_at, log_end FROM heartbeat_run_events \
-                 WHERE run_id = ? AND event_type = 'log' AND message IS NOT NULL AND seq > ? \
-                   AND (log_end IS NULL OR log_end > ?) \
-                 ORDER BY seq LIMIT ?",
-            )
-            .bind(run.to_string())
-            .bind(last)
-            .bind(offset)
-            .bind(PAGE)
-            .fetch_all(self.pool())
-            .await?;
+            let rows = sqlx::query(sql)
+                .bind(run.to_string())
+                .bind(last)
+                .bind(PAGE)
+                .fetch_all(self.pool())
+                .await?;
             for row in &rows {
-                last = int(row, "seq")?;
+                let seq = int(row, "seq")?;
                 let created_at = text(row, "created_at")?;
                 let message = text(row, "message")?;
                 let line = line(
                     &created_at,
                     opt_text(row, "stream")?.as_deref(),
                     &message,
-                    last,
+                    seq,
                 );
                 let stored: Option<i64> = row.try_get("log_end")?;
+                last = stored.filter(|_| is_counted).unwrap_or(seq);
                 let start = stored.map_or(at, |stored| stored - line.len() as i64);
                 if start > at.max(offset) && now() - parse_time("created_at", &created_at)? < LATE {
                     break 'read;

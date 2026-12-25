@@ -31172,20 +31172,22 @@ impl Store {
         run_id: &str,
         now_iso: &str,
     ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT agent_id, issue_id, created_at, error, session_id_before, \
-                    session_id_after, stdout_excerpt, stderr_excerpt, result_json \
+                    session_id_after, session_root, stdout_excerpt, stderr_excerpt, result_json \
              FROM heartbeat_runs WHERE company_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
         .bind(run_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else { return Ok(false) };
         let agent_id = text(&row, "agent_id")?;
         let result_raw = opt_text(&row, "result_json")?;
         let session_before = opt_text(&row, "session_id_before")?;
         let session_after = opt_text(&row, "session_id_after")?;
+        let session_root = opt_text(&row, "session_root")?;
         let mut session_ids: Vec<String> = Vec::new();
         let mut push_session = |candidate: &str| {
             if !candidate.is_empty() && !session_ids.contains(&candidate.to_string()) {
@@ -31234,7 +31236,6 @@ impl Store {
             "answerCopiesDeletedAt".into(),
             Value::String(now_iso.to_string()),
         );
-        let mut tx = self.begin_write().await?;
         sqlx::query(
             "UPDATE heartbeat_runs SET stdout_excerpt = NULL, stderr_excerpt = NULL, \
                  error = NULL, result_json = ? \
@@ -31246,92 +31247,12 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         changed |= decision_training::forget_run_on(&mut tx, company_id, run_id).await?;
-        tx.commit().await?;
-        // Sessions resumable leg (run-session-reset.ts): same-agent
-        // runs referencing any of this run's session ids get the
-        // matching columns nulled and result session keys stripped.
-        if !session_ids.is_empty() {
-            let placeholders = session_ids
-                .iter()
-                .map(|_| "?")
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT id, session_id_before, session_id_after, result_json \
-                 FROM heartbeat_runs \
-                 WHERE company_id = ? AND agent_id = ? AND (\
-                   session_id_before IN ({placeholders}) \
-                   OR session_id_after IN ({placeholders}) \
-                   OR json_extract(result_json, '$.sessionId') IN ({placeholders}) \
-                   OR json_extract(result_json, '$.session_id') IN ({placeholders}))"
-            );
-            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(company_id.to_string())
-                .bind(&agent_id);
-            for _ in 0..4 {
-                for sid in &session_ids {
-                    q = q.bind(sid);
-                }
-            }
-            let candidates = q.fetch_all(&self.pool).await?;
-            for cand in &candidates {
-                let cid = text(cand, "id")?;
-                let before = opt_text(cand, "session_id_before")?;
-                let after = opt_text(cand, "session_id_after")?;
-                let cand_result_raw = opt_text(cand, "result_json")?;
-                let mut cand_result: Value = cand_result_raw
-                    .as_deref()
-                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
-                    .unwrap_or(Value::Null);
-                let mut touched = false;
-                let new_before = match &before {
-                    Some(v) if session_ids.contains(v) => {
-                        touched = true;
-                        None
-                    }
-                    other => other.clone(),
-                };
-                let new_after = match &after {
-                    Some(v) if session_ids.contains(v) => {
-                        touched = true;
-                        None
-                    }
-                    other => other.clone(),
-                };
-                if let Some(obj) = cand_result.as_object_mut() {
-                    for key in ["sessionId", "session_id"] {
-                        if let Some(v) = obj.get(key).and_then(Value::as_str)
-                            && session_ids.iter().any(|s| s == v)
-                        {
-                            obj.remove(key);
-                            touched = true;
-                        }
-                    }
-                }
-                if touched {
-                    changed = true;
-                    sqlx::query(
-                        "UPDATE heartbeat_runs SET session_id_before = ?, \
-                             session_id_after = ?, result_json = ? \
-                         WHERE company_id = ? AND id = ?",
-                    )
-                    .bind(new_before)
-                    .bind(new_after)
-                    .bind(cand_result.to_string())
-                    .bind(company_id.to_string())
-                    .bind(&cid)
-                    .execute(&self.pool)
-                    .await?;
-                }
-            }
-        }
-        // Last, as a run that goes on with one of them may keep it until its
-        // own columns are empty.
-        let mut conn = self.pool.acquire().await?;
+        // Sessions resumable leg (run-session-reset.ts).
+        let root = session_root.as_deref();
         changed |=
-            task_sessions::forget_sessions_on(&mut conn, company_id, &agent_id, &session_ids)
+            task_sessions::forget_sessions_on(&mut tx, company_id, &agent_id, session_ids, root)
                 .await?;
-        drop(conn);
+        tx.commit().await?;
         // Documents leg (forgetRunCopies): revisions created by this
         // run under continuation-summary; clear latestBody when the
         // cleared revision is the latest.

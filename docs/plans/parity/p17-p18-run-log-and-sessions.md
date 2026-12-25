@@ -14,11 +14,13 @@ of an agent began from nothing. Now a run goes on with the session of the last o
 - A session remembers what was read in it. A run goes on with it only when the settings, the folder, the instructions, the
   person it works for, the boundary of an agent without trust and the rule on what it may read are all the same.
 - When the content of a run is deleted, its sessions are forgotten too, also by a run that is going on with one just then.
+  That goes for all sessions that began with the same one, as some programs give a new id at each run.
 - Sessions belong to tasks. Who manages agents sees those of tasks they may read; of a last run on another task only the
   status.
 - The log of a run is for who may read its task, and not for agents without standard trust.
-- When the program does not know the session any more, the run begins a new one, but only if no model was asked yet. Work is
-  not done twice.
+- When the program does not know the session any more, the run begins a new one, but only if it failed
+  without a trace of work in its output. Work is not done twice.
+- As in TS, a person who may no longer read a project may still go on with a session that read it on their task.
 
 ## Steps
 

@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use paperclip_adapters::{ExecResult, TAIL_CAP_BYTES};
 use paperclip_db::task_sessions::{EndedSession, SessionUse, TaskSession};
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
@@ -37,6 +38,8 @@ const FRESH_WAKES: [&str; 3] = [
     "execution_approval_requested",
     "execution_review_participant_recovery",
 ];
+/// What programs tell of before they work, or when they cannot.
+const IDLE_EVENTS: [&str; 5] = ["system", "init", "error", "session.error", "turn.failed"];
 const HOUR: i64 = 60 * 60;
 
 /// When a session has served long enough. None of it holds where it is 0.
@@ -241,6 +244,8 @@ pub(super) async fn plan(
     }
     match why {
         Some(why) => {
+            // Also when this run ends without a session of its own.
+            store.drop_session(agent.id, task.id, adapter).await?;
             plan.word = Some(format!(
                 "The run begins a new session instead of going on with the last one: {why}."
             ));
@@ -261,10 +266,29 @@ impl SessionPlan {
         self.resumed = Some(last.session);
     }
 
-    /// Whether the program does not know the session it was to go on with. Not
-    /// when a model was asked, as then the work must not be done twice.
-    pub fn is_lost(&self, said: &str, usage: Option<&Value>) -> bool {
-        self.resumed.is_some() && !used_tokens(usage) && is_unknown(&self.adapter, said)
+    /// Whether the program did not know the session it was to go on with, and
+    /// did nothing. Work must not be done twice, so any doubt means no.
+    pub fn is_lost(&self, end: &ExecResult, usage: Option<&Value>) -> bool {
+        let Some(session) = &self.resumed else {
+            return false;
+        };
+        let has_failed = end.exit_code.is_some_and(|code| code != 0) || end.error.is_some();
+        if !has_failed || end.timed_out || end.signal.is_some() || used_tokens(usage) {
+            return false;
+        }
+        let unknown = |said: &str| is_unknown(&self.adapter, said);
+        // Many programs tell what they used only at the end, so what they put
+        // out tells whether they worked. Of a long output the begin is cut off.
+        let mut lines = end.stdout_tail.lines().map(str::trim);
+        let is_idle = end.stdout_tail.len() < TAIL_CAP_BYTES / 2
+            && lines.all(|line| {
+                line.is_empty() || is_idle(line) || (line.contains(session) && unknown(line))
+            });
+        let error = end.error.as_deref().unwrap_or_default();
+        is_idle
+            && [end.stderr_tail.as_str(), &end.stdout_tail, error]
+                .into_iter()
+                .any(unknown)
     }
 
     pub async fn begin_anew(
@@ -289,7 +313,7 @@ impl SessionPlan {
         let is_failure = !end.succeeded && !end.is_cancelled;
         let is_stuck =
             is_failure && self.resumed.is_some() && self.failed_before && !used_tokens(end.usage);
-        if is_stuck || (is_failure && is_spent(&self.adapter, end.said)) {
+        if is_stuck || (is_failure && is_spent(&self.adapter, end.error.unwrap_or_default())) {
             return store
                 .drop_session(run.agent_id, self.task, &self.adapter)
                 .await;
@@ -322,8 +346,6 @@ pub(super) struct SessionEnd<'a> {
     pub succeeded: bool,
     pub is_cancelled: bool,
     pub usage: Option<&'a Value>,
-    /// The last that the program said, and its error.
-    pub said: &'a str,
     pub error: Option<&'a str>,
 }
 
@@ -358,6 +380,24 @@ fn has(said: &str, words: &[&str]) -> bool {
             None => false,
         })
     })
+}
+
+/// Whether a line of output can also come from a program that never began to
+/// work.
+fn is_idle(line: &str) -> bool {
+    let Ok(event) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    match event["type"].as_str() {
+        Some("result") => {
+            let has_answer = ["result", "response"]
+                .iter()
+                .any(|key| !event[key].is_null() && event[key] != "");
+            !has_answer && event["num_turns"].as_f64().unwrap_or(0.0) == 0.0
+        }
+        Some(kind) => IDLE_EVENTS.contains(&kind),
+        None => false,
+    }
 }
 
 /// Whether a program says that it does not know the session it should go on
@@ -483,6 +523,63 @@ mod tests {
         assert!(is_id("a.b_c-1") && !is_id("-a") && !is_id(&"a".repeat(129)));
         assert!(used_tokens(Some(&json!({ "output_tokens": 1 }))));
         assert!(!used_tokens(Some(&json!({ "inputTokens": 0 }))));
+    }
+
+    #[test]
+    fn a_program_that_worked_is_not_started_again() {
+        let plan = SessionPlan {
+            task: Uuid::nil(),
+            adapter: "claude_local".to_owned(),
+            digest: String::new(),
+            cwd: String::new(),
+            resumed: Some("s-1".to_owned()),
+            failed_before: false,
+            word: None,
+            handoff: None,
+        };
+        let end = |stdout: &str| ExecResult {
+            exit_code: Some(1),
+            signal: None,
+            timed_out: false,
+            error: None,
+            stdout_tail: stdout.to_owned(),
+            stderr_tail: "No conversation found with session ID: s-1".to_owned(),
+        };
+        let (long, answer) = (
+            "\n".repeat(TAIL_CAP_BYTES / 2),
+            r#"{"type":"result","result":"Did"}"#,
+        );
+        for (stdout, is_lost) in [
+            ("", true),
+            ("Session s-1 not found", true),
+            ("The session is not found by the login page", false),
+            (r#"{"type":"system","subtype":"init"}"#, true),
+            (r#"{"type":"result","is_error":true,"num_turns":0}"#, true),
+            (r#"{"type":"result","is_error":true,"num_turns":2}"#, false),
+            (answer, false),
+            (r#"{"type":"assistant"}"#, false),
+            (r#"{"role":"assistant"}"#, false),
+            (long.as_str(), false),
+        ] {
+            assert_eq!(plan.is_lost(&end(stdout), None), is_lost, "{stdout}");
+        }
+        let used = json!({ "outputTokens": 1 });
+        assert!(!plan.is_lost(&end(""), Some(&used)));
+        let killed = ExecResult {
+            signal: Some("SIGKILL".to_owned()),
+            ..end("")
+        };
+        assert!(!plan.is_lost(&killed, None));
+        let late = ExecResult {
+            timed_out: true,
+            ..end("")
+        };
+        assert!(!plan.is_lost(&late, None));
+        let fine = ExecResult {
+            exit_code: Some(0),
+            ..end("")
+        };
+        assert!(!plan.is_lost(&fine, None));
     }
 
     #[test]
