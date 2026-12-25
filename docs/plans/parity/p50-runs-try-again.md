@@ -1,6 +1,6 @@
 # P50 · Runs that are tried again by themselves
 
-Status: running. Written 2026-12-25. Mode: production. TS: `services/heartbeat/retries.ts`, `execution-recovery-attempt.ts`, the error patterns
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. TS: `services/heartbeat/retries.ts`, `execution-recovery-attempt.ts`, the error patterns
 in `parse.ts` of the Claude and Codex adapters, `POST /issues/:id/scheduled-retry/retry-now`.
 
 **Goal.** Work does not stop because a model was busy for a minute, an account is used up until three o'clock, a run had no turns left or the
