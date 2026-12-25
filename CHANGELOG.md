@@ -5,6 +5,8 @@
 - One list shows all that waits for a person: approvals, questions, decisions,
   reviews, blocked work, failed runs, budgets and more. Each entry says why it
   is there and what can be done.
+- A decision can be kept as an example to learn from, with what was known
+  when it was made and why it was good. All examples can be exported.
 - What waits can be taken on, closed or given to somebody else, and what was
   decided before can be looked up.
 - What waits can be sorted into queues, given a time by which to decide, put

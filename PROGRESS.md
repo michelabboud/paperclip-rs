@@ -727,3 +727,5 @@
   seven stale pins pass.
 - 2026-12-25 — claim, close and transfer what waits for a person (W4-18), and
   what was decided before. Reviewed; all tests but the seven stale pins pass.
+- 2026-12-25 — decisions kept as training examples (W4-20). Reviewed twice;
+  all tests but the seven stale pins pass.

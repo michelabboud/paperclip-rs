@@ -130,3 +130,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · W4-17 · open · A blocked task cannot name who has to unblock it (`unblockDescriptor`, `blockedTransitionAt` of TS), and a review has no stages (`executionState`). The attention feed leaves out what depends on them.
 - 2026-12-25 · W4-17 · open · Reading the attention feed asks once for each task whether a chat elsewhere goes on (`read_summary_signals`). One query for all would cost less.
 - 2026-12-25 · W4-18 · The note that a person writes when approving or rejecting an approval (`decisionNote`) is not read by our routes; only taking one back from the attention feed keeps its reason. Source: building W4-18. Status: open.
+- 2026-12-25 · W4-20 · open · The activity feed hides what happened to a training example once it is deleted, from its readers too. Source: review of W4-20.
+- 2026-12-25 · W4-20 · open · The list of training examples asks up to three times for each example, and reading somebody else's loads it twice. Source: review of W4-20.
