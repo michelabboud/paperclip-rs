@@ -1809,9 +1809,16 @@ async fn prepare_heartbeat_execution(
             is_trusted,
             &mut ctx,
         );
-        match Box::pin(lent).await {
-            Ok(ready) => account = Some(ready),
-            Err(err) => return not_lent(store, run, host, &err).await,
+        // Its sign-in may just be renewed, which can take a minute. A run that is
+        // called off meanwhile goes on without one, and starts nothing below.
+        let lent = tokio::select! {
+            lent = Box::pin(lent) => Some(lent),
+            () = cancellation.cancelled() => None,
+        };
+        match lent {
+            Some(Ok(ready)) => account = Some(ready),
+            Some(Err(err)) => return not_lent(store, run, host, &err).await,
+            None => {}
         }
     }
     let task = issue.as_ref().map(|issue| issue.id);
