@@ -29,7 +29,7 @@ const ANY_BYTES: &str = "application/octet-stream";
 const DEEPEST: usize = 64;
 /// How long a name that others refer to may be. It is said again and again.
 const LONGEST_SLUG: usize = 200;
-const LONGEST_PATH: usize = 1000;
+pub(crate) const LONGEST_PATH: usize = 1000;
 /// How many agents one import makes at most. Each has files of its own.
 const MOST_AGENTS: usize = 1000;
 /// The same of projects, and of goals.
@@ -48,7 +48,7 @@ const LARGEST_HEAD: usize = 256 * 1024;
 const LARGEST_INLINE: usize = 1024 * 1024;
 const MOST_INPUTS: usize = 10_000;
 /// All files of all skills. One is of each skill that it is below.
-const MOST_SKILL_FILES: usize = 100_000;
+pub(crate) const MOST_SKILL_FILES: usize = 100_000;
 /// How many files the company may name. Each is looked for.
 const MOST_INCLUDES: usize = 10_000;
 pub(crate) const MOST_WARNINGS: usize = 500;
@@ -74,13 +74,13 @@ fn invalid(message: impl Into<String>) -> ApiError {
 
 /// What is odd about a package, up to a number of it.
 #[derive(Debug, Default)]
-struct Warnings {
-    all: Vec<String>,
+pub(crate) struct Warnings {
+    pub all: Vec<String>,
     left_out: usize,
 }
 
 impl Warnings {
-    fn push(&mut self, warning: String) {
+    pub(crate) fn push(&mut self, warning: String) {
         if self.all.len() < MOST_WARNINGS {
             self.all.push(warning);
         } else {
@@ -88,7 +88,7 @@ impl Warnings {
         }
     }
 
-    fn told(mut self) -> Vec<String> {
+    pub(crate) fn told(mut self) -> Vec<String> {
         if self.left_out > 0 {
             self.all
                 .push(format!("{} more warnings are left out.", self.left_out));
@@ -430,6 +430,12 @@ fn document(raw: &str, room: &mut Room) -> Result<(Value, String), ApiError> {
         )));
     }
     Ok((settings(head, room)?, body.to_owned()))
+}
+
+/// Only the settings of a Markdown file. What was read before can be read again.
+pub(crate) fn settings_of(raw: &str) -> Value {
+    let read = document(raw, &mut Room::default());
+    read.map_or(Value::Null, |(settings, _)| settings)
 }
 
 /// Only the text of a Markdown file. Its settings are not read again.
@@ -1289,7 +1295,7 @@ fn require_few(counts: &[(&str, usize)]) -> Result<(), ApiError> {
     for (kind, count) in counts {
         let most = match *kind {
             "agents" => MOST_AGENTS,
-            "projects" | "goals" => MOST_PROJECTS,
+            "projects" | "goals" | "skills" => MOST_PROJECTS,
             _ => MOST_TASKS,
         };
         if *count > most {
@@ -1305,7 +1311,7 @@ fn require_few(counts: &[(&str, usize)]) -> Result<(), ApiError> {
 /// The same for a manifest that somebody sent as such, or that was read here.
 pub(crate) fn require_small(manifest: &Value) -> Result<(), ApiError> {
     let count = |kind| (kind, manifest[kind].as_array().map_or(0, Vec::len));
-    require_few(&["agents", "projects", "goals", "issues"].map(count))?;
+    require_few(&["agents", "projects", "goals", "issues", "skills"].map(count))?;
     if manifest["envInputs"].as_array().map_or(0, Vec::len) > MOST_INPUTS {
         return Err(invalid(format!(
             "One import asks for at most {MOST_INPUTS} variables"
@@ -1425,6 +1431,7 @@ pub(crate) fn read(
         ("agents", agent_paths.len()),
         ("projects", project_paths.len()),
         ("issues", task_paths.len()),
+        ("skills", skill_paths.len()),
     ])?;
     let mut inputs = Vec::new();
     let mut take_inputs = |more: Vec<Value>| {

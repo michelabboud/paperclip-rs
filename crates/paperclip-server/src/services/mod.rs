@@ -45,6 +45,7 @@ pub mod heartbeat;
 pub(crate) mod import_jobs;
 pub mod import_transfers;
 pub(crate) mod imported_files;
+pub(crate) mod imported_skills;
 pub(crate) mod imported_tasks;
 mod known_models;
 pub(crate) mod link_previews;

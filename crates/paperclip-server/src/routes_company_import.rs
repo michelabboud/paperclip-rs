@@ -938,6 +938,93 @@ tasks:
     }
 
     #[tokio::test]
+    async fn agents_come_with_their_skills() {
+        let server = Server::new(&[]).await;
+        let mut files = files();
+        files["agents/ada/AGENTS.md"] = json!(
+            "---\nname: Ada\nskills:\n  - fly\n  - paperclipai/paperclip/paperclip\n  - gone\n---\nBe kind."
+        );
+        files["skills/fly/SKILL.md"] =
+            json!("---\nname: Fly\ndescription: How to fly\ncategories:\n  - Air\n---\nFlap.");
+        files["skills/fly/scripts/flap.sh"] = json!("flap");
+        let sent = |target: Value, how: &str| {
+            json!({
+                "source": { "type": "inline", "files": files }, "target": target,
+                "collisionStrategy": how,
+            })
+        };
+        let new = sent(json!({ "mode": "new_company" }), "rename");
+        let (status, told) = server.sends_json("/preview", &new).await;
+        assert_eq!((status, &told["errors"]), (200, &json!([])), "{told}");
+        let missing = "references skill gone, but";
+        assert_eq!(
+            told["warnings"].to_string().matches("references").count(),
+            1
+        );
+        assert!(told["warnings"].to_string().contains(missing), "{told}");
+        let (status, told) = server.sends_json("", &new).await;
+        assert_eq!(status, 200, "{told}");
+        let store = &server.state.store;
+        let company = Uuid::parse_str(told["companyId"].as_str().unwrap()).unwrap();
+        let key = format!("company/{company}/fly");
+        assert_eq!(
+            (&told["skills"][0]["action"], &told["skills"][0]["key"]),
+            (&json!("created"), &json!(key))
+        );
+        let agents = store.list_agents(company).await.unwrap();
+        let ada = agents.iter().find(|agent| agent.name == "Ada").unwrap();
+        assert_eq!(
+            ada.adapter_config["paperclipSkillSync"]["desiredSkills"],
+            json!([key, "paperclipai/paperclip/paperclip", "gone"])
+        );
+        let skill = store.get_company_skill_by_key(company, &key).await;
+        let skill = skill.unwrap().unwrap();
+        assert_eq!(
+            (&skill["name"], &skill["categories"], &skill["sourceType"]),
+            (&json!("Fly"), &json!(["Air"]), &json!("managed"))
+        );
+        let id = |of: &Value| Uuid::parse_str(of.as_str().unwrap()).unwrap();
+        let version = store
+            .get_skill_version(company, id(&skill["id"]), id(&skill["currentVersionId"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            version["fileInventory"][1],
+            json!({ "path": "scripts/flap.sh", "kind": "script", "content": "flap" })
+        );
+
+        // The company has it now.
+        let there = json!({ "mode": "existing_company", "companyId": company });
+        for (how, action, slug) in [("skip", "skipped", "fly"), ("rename", "renamed", "fly-2")] {
+            let (status, told) = server.sends_json("", &sent(there.clone(), how)).await;
+            assert_eq!(status, 200, "{told}");
+            assert_eq!(
+                (&told["skills"][0]["action"], &told["skills"][0]["slug"]),
+                (&json!(action), &json!(slug))
+            );
+        }
+        // Its rules count here as well.
+        let rules = json!({ "defaultEffect": "deny", "schemaVersion": 1, "rules": [] });
+        store
+            .replace_skill_policy(company, 0, &rules)
+            .await
+            .unwrap();
+        let (status, told) = server.sends_json("", &sent(there, "rename")).await;
+        assert_eq!((status, &told["skills"]), (200, &json!([])), "{told}");
+        assert!(
+            told["warnings"]
+                .to_string()
+                .contains("rules of the company do not let you")
+        );
+        // Two of the package, besides those of Paperclip.
+        let all = store
+            .list_company_skills(company, Some("fly"))
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[tokio::test]
     async fn a_zip_file_becomes_a_company() {
         let server = Server::new(&[]).await;
         let meta = br#"{"target":{"mode":"new_company"},"pauseAutomations":true}"#;

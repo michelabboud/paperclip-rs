@@ -33,6 +33,7 @@ pub struct Brought<'a> {
     pub projects: &'a [Value],
     pub goals: &'a [Value],
     pub issues: &'a [Value],
+    pub skills: &'a [Value],
     /// What goes with the tasks. Without it they only have their texts.
     pub parts: Option<TaskParts<'a>>,
     pub ciphertexts: &'a std::collections::BTreeMap<String, String>,
@@ -186,6 +187,7 @@ mod tests {
                 projects: &[],
                 goals: &[],
                 issues: &[],
+                skills: &[],
                 parts: None,
                 ciphertexts: &none,
                 transfer: None,
