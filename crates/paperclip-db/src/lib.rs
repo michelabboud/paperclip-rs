@@ -41684,6 +41684,27 @@ impl Store {
         Ok(out)
     }
 
+    /// One of a task that is over.
+    pub async fn settled_recovery_action(
+        &self,
+        company: Uuid,
+        task: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RECOVERY_ACTION_COLUMNS} FROM issue_recovery_actions \
+             WHERE id = ? AND company_id = ? AND source_issue_id = ? \
+             AND status IN ('resolved', 'cancelled')"
+        )))
+        .bind(id.to_string())
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let row = row.as_ref().map(recovery_action_row_from).transpose()?;
+        Ok(row.as_ref().map(recovery_action_value))
+    }
+
     pub async fn list_recovery_actions_for_issue(
         &self,
         company_id: Uuid,

@@ -179,6 +179,17 @@ mod tests {
             }
         }
 
+        /// A task about which a person is asked, as its agent never ends it.
+        pub(crate) async fn asks_a_person(&self) -> Uuid {
+            let task = self.stands_still("Work", false).await;
+            for time in 1..=5 {
+                assert_eq!(self.sweeps(20 * time).await, 1);
+                self.runs_end().await;
+            }
+            assert_eq!(self.sweeps(120).await, 0);
+            task
+        }
+
         async fn ann_did(&self, task: Uuid, action: &str) {
             // Times are told apart by the millisecond.
             tokio::time::sleep(Duration::from_millis(5)).await;

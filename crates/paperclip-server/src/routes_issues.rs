@@ -228,6 +228,9 @@ pub(crate) async fn issue_value(
     task_monitors::show_on(&mut value, monitor.as_ref());
     let watchdog = state.store.task_watchdog(issue.id).await?;
     value["watchdog"] = json!(watchdog.map(|watchdog| watchdog.summary()));
+    let store = &state.store;
+    let asked = store.get_active_recovery_action(issue.company_id, issue.id);
+    value["activeRecoveryAction"] = json!(asked.await?);
     redact_issue_references(
         &state.store,
         actor,

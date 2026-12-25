@@ -34,7 +34,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// A task that a person may move on.
-async fn moved_by(state: &AppState, actor: &Actor, id: &str) -> Result<Issue, ApiError> {
+pub(crate) async fn moved_by(state: &AppState, actor: &Actor, id: &str) -> Result<Issue, ApiError> {
     if !matches!(actor, Actor::Board { .. }) {
         return Err(ApiError::forbidden("Board access required"));
     }
@@ -52,7 +52,11 @@ async fn may_have_it_done(state: &AppState, actor: &Actor, task: &Issue) -> Resu
     Ok(())
 }
 
-async fn may_retry(state: &AppState, actor: &Actor, task: &Issue) -> Result<(), ApiError> {
+pub(crate) async fn may_retry(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+) -> Result<(), ApiError> {
     if task.conversation_agent_id.is_some()
         && task.conversation_user_id.as_deref() != Some(board_user_id(actor).as_str())
     {

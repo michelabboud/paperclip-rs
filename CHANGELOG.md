@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- People answer what becomes of a task that stands still: `POST
+  /issues/{id}/recovery-actions/resolve` has its agent go on, or says that it is done, in
+  review or blocked. A task shows what is asked about it as `activeRecoveryAction`.
 - An open task that nobody works on any more goes on: when nothing runs, is planned or
   waits for somebody, its agent is woken again, up to five times with longer and longer
   waits. After that a person is asked, among what waits for people. Tasks that nobody
