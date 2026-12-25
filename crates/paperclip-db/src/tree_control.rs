@@ -821,6 +821,14 @@ pub(super) async fn news_of_task(
         let reason = context.get("wakeReason").or_else(|| context.get("reason"));
         reason.and_then(Value::as_str)
     });
+    let has_words = |context: &Value| {
+        let words = context.get("wakeCommentIds").and_then(Value::as_array);
+        words.is_some_and(|words| !words.is_empty())
+    };
+    if context.as_ref().is_some_and(has_words) {
+        // Somebody spoke while it waited, and it is the only one to hear it.
+        return Ok(TaskNews::Other);
+    }
     if reason == Some("issue_assigned") {
         return Ok(TaskNews::Given);
     }

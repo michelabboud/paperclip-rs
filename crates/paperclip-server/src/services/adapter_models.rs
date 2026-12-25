@@ -6,6 +6,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use paperclip_adapters::shell_job::{ProgramJob, ShellOutcome, run_program_job};
@@ -33,8 +34,61 @@ const PROGRAM_TIMEOUT: Duration = Duration::from_secs(20);
 /// OpenCode can fail while a model on the same machine is at work.
 const OPENCODE_PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(4)];
 const PLAIN_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
-/// What the server knows and the programs need not.
-const OWN_SECRETS: [&str; 2] = ["DATABASE_URL", "BETTER_AUTH_SECRET"];
+/// So soon nobody is asked again even by who wants a new list.
+const PAUSE: Duration = Duration::from_secs(5);
+
+/// What the programs get of the variables of the server, which has secrets of
+/// its own there: how to run on this machine...
+const OF_MACHINE: [&str; 21] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TZ",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "AWS_BEARER_TOKEN_BEDROCK",
+];
+/// ...and how to reach the makers of models.
+const OF_MAKERS: [&str; 24] = [
+    "LC_",
+    "AI_GATEWAY_",
+    "ANTHROPIC_",
+    "AZURE_OPENAI_",
+    "CEREBRAS_",
+    "CURSOR_",
+    "DEEPSEEK_",
+    "FIREWORKS_",
+    "GEMINI_",
+    "GOOGLE_GENERATIVE_AI_",
+    "GROQ_",
+    "KIMI_",
+    "LMSTUDIO_",
+    "MINIMAX_",
+    "MISTRAL_",
+    "MOONSHOT_",
+    "OLLAMA_",
+    "OPENAI_",
+    "OPENCODE_",
+    "OPENROUTER_",
+    "PI_",
+    "TOGETHER_",
+    "XAI_",
+    "ZAI_",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Model {
@@ -67,33 +121,15 @@ struct Found {
 }
 
 /// What was found last. Whoever asks meanwhile waits for the same answer.
-#[derive(Default)]
-struct Shelf(Mutex<Option<Found>>);
+type Shelf = Mutex<Option<Found>>;
 
-impl Shelf {
-    async fn get(&self, refresh: bool, find: impl Future<Output = Vec<Model>>) -> Vec<Model> {
-        let asked = Instant::now();
-        let mut shelf = self.0.lock().await;
-        if let Some(found) = &*shelf
-            && match refresh {
-                true => found.at >= asked,
-                false => found.at.elapsed() < FRESH,
-            }
-        {
-            return found.models.clone();
-        }
-        let mut models = find.await;
-        if models.is_empty()
-            && let Some(old) = shelf.take()
-        {
-            models = old.models;
-        }
-        *shelf = Some(Found {
-            at: Instant::now(),
-            models: models.clone(),
-        });
-        models
-    }
+/// Who can be asked for a list.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    Anthropic,
+    Cursor,
+    OpenCode,
+    Pi,
 }
 
 pub struct AdapterModels {
@@ -104,6 +140,7 @@ pub struct AdapterModels {
     cursor: Shelf,
     opencode: Shelf,
     pi: Shelf,
+    pause: Duration,
 }
 
 impl AdapterModels {
@@ -132,6 +169,7 @@ impl AdapterModels {
             cursor: Shelf::default(),
             opencode: Shelf::default(),
             pi: Shelf::default(),
+            pause: PAUSE,
         }
     }
 
@@ -159,31 +197,81 @@ impl AdapterModels {
 
     /// The models of a type of adapter. `refresh` asks again at once where that
     /// starts no program.
-    pub async fn list(&self, kind: &str, refresh: bool, stop: &CancellationToken) -> Vec<Model> {
+    pub async fn list(
+        self: &Arc<Self>,
+        kind: &str,
+        refresh: bool,
+        stop: &CancellationToken,
+    ) -> Vec<Model> {
         if let Some(declared) = self.declared.get(kind) {
             return declared.clone();
         }
-        let found = match kind {
+        let source = match kind {
             "claude_local" if self.uses_bedrock() => {
                 return in_claude_order(all_of(BEDROCK));
             }
-            "claude_local" => match self.set("ANTHROPIC_API_KEY") {
-                Some(key) => self.claude.get(refresh, self.of_anthropic(key)).await,
-                None => Vec::new(),
-            },
-            "cursor" => self.cursor.get(false, self.of_cursor(stop)).await,
-            "opencode_local" => self.opencode.get(false, self.of_opencode(stop)).await,
-            "pi_local" => self.pi.get(false, self.of_pi(stop)).await,
-            _ => Vec::new(),
+            "claude_local" if self.set("ANTHROPIC_API_KEY").is_some() => Some(Source::Anthropic),
+            "cursor" => Some(Source::Cursor),
+            "opencode_local" => Some(Source::OpenCode),
+            "pi_local" => Some(Source::Pi),
+            _ => None,
         };
-        if !found.is_empty() {
-            return found;
+        if let Some(source) = source {
+            // On its own, so that it is remembered also when whoever asked does
+            // not wait for it.
+            let (this, stop) = (Arc::clone(self), stop.clone());
+            let asked = Instant::now();
+            let found =
+                tokio::spawn(async move { this.found(source, refresh, asked, &stop).await });
+            match found.await {
+                Ok(found) if !found.is_empty() => return found,
+                Ok(_) => {}
+                Err(err) => tracing::error!(%err, kind, "the models were not found out"),
+            }
         }
         let known = all_of(known(kind));
         match kind {
             "claude_local" => in_claude_order(known),
             _ => known,
         }
+    }
+
+    async fn found(
+        &self,
+        source: Source,
+        refresh: bool,
+        asked: Instant,
+        stop: &CancellationToken,
+    ) -> Vec<Model> {
+        let (shelf, fresh) = match source {
+            Source::Anthropic if refresh => (&self.claude, self.pause),
+            Source::Anthropic => (&self.claude, FRESH),
+            Source::Cursor => (&self.cursor, FRESH),
+            Source::OpenCode => (&self.opencode, FRESH),
+            Source::Pi => (&self.pi, FRESH),
+        };
+        let mut shelf = shelf.lock().await;
+        if let Some(found) = &*shelf
+            && (found.at >= asked || found.at.elapsed() < fresh)
+        {
+            return found.models.clone();
+        }
+        let mut models = match source {
+            Source::Anthropic => self.of_anthropic().await,
+            Source::Cursor => self.of_cursor(stop).await,
+            Source::OpenCode => self.of_opencode(stop).await,
+            Source::Pi => self.of_pi(stop).await,
+        };
+        if models.is_empty()
+            && let Some(old) = shelf.take()
+        {
+            models = old.models;
+        }
+        *shelf = Some(Found {
+            at: Instant::now(),
+            models: models.clone(),
+        });
+        models
     }
 
     pub async fn detect(&self, kind: &str) -> Option<Detected> {
@@ -199,8 +287,8 @@ impl AdapterModels {
         home.is_absolute().then_some(home)
     }
 
-    async fn of_anthropic(&self, key: &str) -> Vec<Model> {
-        match self.asked_anthropic(key).await {
+    async fn of_anthropic(&self) -> Vec<Model> {
+        match self.asked_anthropic().await {
             Ok(found) if !found.is_empty() => {
                 in_claude_order(once(found.into_iter().chain(all_of(ANTHROPIC))))
             }
@@ -212,7 +300,8 @@ impl AdapterModels {
         }
     }
 
-    async fn asked_anthropic(&self, key: &str) -> Result<Vec<Model>, Lost> {
+    async fn asked_anthropic(&self) -> Result<Vec<Model>, Lost> {
+        let key = self.set("ANTHROPIC_API_KEY").ok_or(Lost::Failed)?;
         let base = self.set("ANTHROPIC_BASE_URL").unwrap_or(ANTHROPIC_API);
         let url = format!("{}/v1/models", base.trim_end_matches('/'));
         let mut key = HeaderValue::from_str(key).map_err(|_| Lost::Failed)?;
@@ -239,7 +328,7 @@ impl AdapterModels {
             return Vec::new();
         };
         let all = format!("{}\n{}", done.stdout.text, done.stderr.text);
-        if done.exit_code != Some(0) && lists_in(&all).next().is_none() {
+        if done.exit_code != Some(0) && lists_in(&all).is_empty() {
             return Vec::new();
         }
         let found = cursor_models(&done.stdout.text, &all);
@@ -262,7 +351,10 @@ impl AdapterModels {
                 _ => return Vec::new(),
             }
             if let Some(pause) = pause {
-                tokio::time::sleep(pause).await;
+                tokio::select! {
+                    () = tokio::time::sleep(pause) => {}
+                    () = stop.cancelled() => return Vec::new(),
+                }
             }
         }
         tracing::warn!("`opencode models` failed");
@@ -308,11 +400,14 @@ impl AdapterModels {
     }
 
     fn for_programs(&self) -> BTreeMap<String, String> {
-        let is_own = |key: &str| key.starts_with("PAPERCLIP_") || OWN_SECRETS.contains(&key);
+        let is_theirs = |key: &str| {
+            let is_makers = OF_MAKERS.iter().any(|maker| key.starts_with(maker));
+            is_makers || OF_MACHINE.contains(&key)
+        };
         let mut env: BTreeMap<_, _> = self
             .env
             .iter()
-            .filter(|(key, _)| !is_own(key))
+            .filter(|(key, _)| is_theirs(key))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if self.set("PATH").is_none() {
@@ -391,17 +486,20 @@ fn declared(raw: &str) -> Result<HashMap<String, Vec<Model>>, String> {
 
 // -- What the programs write --------------------------------------------------
 
-/// What follows "available models:" on each line that has it.
-fn lists_in(text: &str) -> impl Iterator<Item = &str> {
-    text.lines().filter_map(|line| {
-        // Only ASCII changes, so places stay the same.
-        let small = line.to_ascii_lowercase();
-        let from = small.find("available model")? + "available model".len();
-        let rest = &line[from..];
-        rest.strip_prefix(['s', 'S'])
-            .unwrap_or(rest)
-            .strip_prefix(':')
-    })
+/// What follows each "available models:", there or on the next line.
+fn lists_in(text: &str) -> Vec<&str> {
+    // Only ASCII changes, so places stay the same.
+    let small = text.to_ascii_lowercase();
+    let after = |(at, head): (usize, &str)| {
+        let rest = &text[at + head.len()..];
+        let rest = rest.strip_prefix(['s', 'S']).unwrap_or(rest);
+        let list = rest.strip_prefix(':')?.trim_start();
+        Some(list.lines().next().unwrap_or_default())
+    };
+    small
+        .match_indices("available model")
+        .filter_map(after)
+        .collect()
 }
 
 fn cursor_models(stdout: &str, all: &str) -> Vec<Model> {
@@ -450,7 +548,8 @@ fn opencode_models(stdout: &str) -> Vec<Model> {
     by_name(once(stdout.lines().filter_map(one)))
 }
 
-/// The first two columns, which have two or more spaces between them.
+/// The first two columns, which have two or more spaces between them. A head
+/// can have a warning over it.
 fn pi_models(output: &str) -> Vec<Model> {
     let is_head = |line: &str| line.contains("provider") || line.contains("model");
     let head = output.lines().next().is_some_and(is_head);
@@ -459,7 +558,7 @@ fn pi_models(output: &str) -> Vec<Model> {
         let mut columns = columns.filter(|column| !column.is_empty());
         let (provider, model) = (columns.next()?, columns.next()?);
         let id = format!("{provider}/{model}");
-        Some(Model::new(&id, &id))
+        ((provider, model) != ("provider", "model")).then(|| Model::new(&id, &id))
     };
     by_name(once(output.lines().skip(head.into()).filter_map(one)))
 }
@@ -614,12 +713,14 @@ mod tests {
         models.iter().map(|model| model.id.as_str()).collect()
     }
 
-    fn with(env: &[(&str, &str)]) -> AdapterModels {
+    fn with(env: &[(&str, &str)]) -> Arc<AdapterModels> {
         let own = |(key, value): &(&str, &str)| ((*key).to_owned(), (*value).to_owned());
-        AdapterModels::new(env.iter().map(own).collect())
+        let mut models = AdapterModels::new(env.iter().map(own).collect());
+        models.pause = Duration::ZERO;
+        Arc::new(models)
     }
 
-    async fn listed(models: &AdapterModels, kind: &str, refresh: bool) -> Vec<Model> {
+    async fn listed(models: &Arc<AdapterModels>, kind: &str, refresh: bool) -> Vec<Model> {
         models.list(kind, refresh, &CancellationToken::new()).await
     }
 
@@ -640,7 +741,7 @@ mod tests {
             Self(folder)
         }
 
-        fn models(&self, more: &[(&str, &str)]) -> AdapterModels {
+        fn models(&self, more: &[(&str, &str)]) -> Arc<AdapterModels> {
             let home = self.0.to_str().unwrap();
             let path = format!("{home}:/usr/bin:/bin");
             let mut env = vec![("HOME", home), ("PATH", path.as_str())];
@@ -702,11 +803,15 @@ mod tests {
         assert_eq!(ids(&found), ["auto", "gpt-9", "composer-2"]);
         let text = r#"{"models":["a-1",{"id":"b-2"}],"data":[{"name":"c"}]}"#;
         assert_eq!(ids(&cursor_models(text, text)), ["a-1", "b-2"]);
+        let text = "Available models:\n  composer-2 (default), gpt-9\n";
+        assert_eq!(ids(&cursor_models(text, text)), ["composer-2", "gpt-9"]);
 
         let text = "b/two\na/m-10 x\na/m-9\nB/One\nnothing\n/x\ny/\na/m-9\n";
         let found = opencode_models(text);
         assert_eq!(ids(&found), ["a/m-9", "a/m-10", "B/One", "b/two"]);
 
+        let text = "Warning: old\nprovider  model\nzai  glm-5\n";
+        assert_eq!(ids(&pi_models(text)), ["zai/glm-5"]);
         let text = "provider   model    context\nzai   glm-5    200K\nxai  grok-4   1M\nalone\n";
         assert_eq!(ids(&pi_models(text)), ["xai/grok-4", "zai/glm-5"]);
     }
@@ -790,6 +895,7 @@ mod tests {
         let models = machine.models(&[
             ("PAPERCLIP_SIGNING_SECRET", "ours"),
             ("DATABASE_URL", "ours"),
+            ("VERCEL_OIDC_TOKEN", "ours"),
             ("ZAI_API_KEY", "theirs"),
         ]);
         let both = tokio::join!(
@@ -801,6 +907,21 @@ mod tests {
         assert_eq!(machine.runs(), ["--list-models"]);
         let seen = std::fs::read_to_string(machine.0.join("seen")).unwrap();
         assert!(seen.contains("ZAI_API_KEY=theirs") && !seen.contains("ours"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_is_kept_also_when_nobody_waits_for_it() {
+        let machine = Machine::new("opencode", "sleep 1; echo a/one");
+        let models = machine.models(&[]);
+        for _ in 0..3 {
+            let soon = Duration::from_millis(100);
+            let left = tokio::time::timeout(soon, listed(&models, "opencode_local", false));
+            assert!(left.await.is_err());
+        }
+        let found = listed(&models, "opencode_local", false).await;
+        assert_eq!(ids(&found), ["a/one"]);
+        assert_eq!(machine.runs(), ["models"]);
     }
 
     #[cfg(unix)]
