@@ -416,12 +416,22 @@ async fn check_out(plan: &CheckoutPlan, protocol: &str) -> Result<PathBuf, Repos
 
 /// Delete what servers that ended were fetching here.
 async fn clear_given_up(place: &Path) -> std::io::Result<()> {
+    let clear = async |path: &Path| -> std::io::Result<()> {
+        let found = tokio::fs::symlink_metadata(path).await?;
+        let old = found.modified()?.elapsed().is_ok_and(|age| age > GIVEN_UP);
+        if old && found.is_dir() {
+            tokio::fs::remove_dir_all(path).await?;
+        }
+        Ok(())
+    };
     let mut entries = tokio::fs::read_dir(place).await?;
     while let Some(entry) = entries.next_entry().await? {
-        let found = entry.metadata().await?;
-        let old = found.modified()?.elapsed().is_ok_and(|age| age > GIVEN_UP);
-        if old && found.is_dir() && entry.file_name().to_string_lossy().starts_with(NEW) {
-            tokio::fs::remove_dir_all(entry.path()).await?;
+        if entry.file_name().to_string_lossy().starts_with(NEW) {
+            match clear(&entry.path()).await {
+                // Another server is done with it, or clears it too.
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                done => done?,
+            }
         }
     }
     Ok(())

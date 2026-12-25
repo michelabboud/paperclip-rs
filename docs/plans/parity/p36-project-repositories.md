@@ -55,7 +55,7 @@ its giver did not mean; a checkout is made for work that is not trusted; what so
 - **C-4. Before a login is used**, all of this is asked anew: the consent holds, for the same GitHub account; its
   person is an active member and no viewer; the connection is active and there for the whole company; the task and its
   agent are trusted with standard work; GitHub says that this sign-in reaches a repository of this name, with the id
-  the workspace notes, if it notes one. The sign-in is renewed first when needed.
+  the workspace notes. The sign-in is renewed first when needed.
 - **C-5. How git gets it.** By a helper for `https://github.com` only, which reads it from the environment of that one
   git process. Redirects are not followed with it, and no address is rewritten, as no setting of the host or the
   repository is read. Agents are not given it. As in TS, a program of the same user of the host could read it from that
