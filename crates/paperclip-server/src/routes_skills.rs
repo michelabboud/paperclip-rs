@@ -4376,6 +4376,69 @@ async fn install_catalog_skill(
         .await;
         return Ok(Json(result).into_response());
     }
+    let CatalogWritten {
+        skill: saved,
+        is_create,
+        warnings,
+    } = write_catalog_skill(
+        &state,
+        company_id,
+        &catalog_skill,
+        existing_by_key.as_ref(),
+        &slug,
+    )
+    .await?;
+    let action = if is_create { "created" } else { "updated" };
+    log_catalog_activity(
+        &state,
+        &actor,
+        company_id,
+        action,
+        &saved,
+        &catalog_skill,
+        warnings.len(),
+    )
+    .await;
+    let status = if is_create {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(json!({
+            "action": action,
+            "skill": shown_skill(&state, &actor, company_id, saved)
+                .await.map_err(SourceEdgeError::Api)?,
+            "catalogSkill": catalog_skill,
+            "warnings": warnings,
+        })),
+    )
+        .into_response())
+}
+
+struct CatalogWritten {
+    skill: Value,
+    is_create: bool,
+    warnings: Vec<Value>,
+}
+
+/// Put a skill of the catalog into a company, in the place of the one that
+/// has its key.
+async fn write_catalog_skill(
+    state: &AppState,
+    company_id: Uuid,
+    catalog_skill: &Value,
+    existing_by_key: Option<&Value>,
+    slug: &str,
+) -> Result<CatalogWritten, SourceEdgeError> {
+    let manifest = crate::routes_catalog::skills_manifest()?;
+    let text = |name: &str| {
+        skill_field(catalog_skill, name)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let (catalog_id, catalog_key) = (text("id"), text("key"));
     if catalog_skill.get("source").is_some() {
         let source_type = catalog_skill
             .get("source")
@@ -4387,7 +4450,7 @@ async fn install_catalog_skill(
             "Unsupported catalog source type: {source_type}"
         ))));
     }
-    crate::routes_catalog::verify_skill_bodies(&catalog_skill, &|skill_path, file_path| {
+    crate::routes_catalog::verify_skill_bodies(catalog_skill, &|skill_path, file_path| {
         crate::routes_catalog::vendored_skill_body(skill_path, file_path)
             .map(std::borrow::Cow::Borrowed)
     })
@@ -4477,7 +4540,6 @@ async fn install_catalog_skill(
         .unwrap_or_default()
         .to_owned();
     let mut metadata = existing_by_key
-        .as_ref()
         .map(skill_metadata)
         .unwrap_or_else(|| json!({}));
     if let Some(map) = metadata.as_object_mut() {
@@ -4559,7 +4621,6 @@ async fn install_catalog_skill(
             Some(folder.id)
         }
         None => existing_by_key
-            .as_ref()
             .and_then(|skill| skill_field(skill, "folderId"))
             .and_then(|text| Uuid::parse_str(text).ok()),
     };
@@ -4591,7 +4652,6 @@ async fn install_catalog_skill(
                 "markdown": markdown,
                 "categories": categories,
                 "sharingScope": existing_by_key
-                    .as_ref()
                     .and_then(|skill| skill_field(skill, "sharingScope"))
                     .unwrap_or("company"),
                 "folderId": folder_id,
@@ -4603,33 +4663,41 @@ async fn install_catalog_skill(
         )
         .await
         .map_err(|e| SourceEdgeError::Api(ApiError::from(e)))?;
-    let action = if is_create { "created" } else { "updated" };
-    log_catalog_activity(
-        &state,
-        &actor,
-        company_id,
-        action,
-        &saved,
-        &catalog_skill,
-        warnings.len(),
-    )
-    .await;
-    let status = if is_create {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
-    };
-    Ok((
-        status,
-        Json(json!({
-            "action": action,
-            "skill": shown_skill(&state, &actor, company_id, saved)
-                .await.map_err(SourceEdgeError::Api)?,
-            "catalogSkill": catalog_skill,
-            "warnings": warnings,
-        })),
-    )
-        .into_response())
+    Ok(CatalogWritten {
+        skill: saved,
+        is_create,
+        warnings,
+    })
+}
+
+/// Give a company the skill that comes with a built-in agent, whatever is
+/// there under its key. Whoever calls has checked the right to it.
+pub(crate) async fn deliver_catalog_skill(
+    state: &AppState,
+    company_id: Uuid,
+    key: &str,
+) -> Result<Value, ApiError> {
+    let manifest = crate::routes_catalog::skills_manifest()?;
+    let entries = crate::routes_catalog::manifest_entries(manifest, "skills");
+    let entry = crate::routes_catalog::resolve_catalog_entry(&entries, key, "skill")?;
+    let slug = skill_field(&entry, "slug").unwrap_or_default();
+    let store = &state.store;
+    let existing = store.get_company_skill_by_key(company_id, key).await?;
+    let has_slug = store.get_company_skill_by_slug(company_id, slug).await?;
+    let id = |skill: &Option<Value>| skill.as_ref().map(|skill| skill["id"].clone());
+    if has_slug.is_some() && id(&has_slug) != id(&existing) {
+        return Err(ApiError::conflict(format!(
+            "Skill slug \"{slug}\" is already used by another skill."
+        )));
+    }
+    let written = write_catalog_skill(state, company_id, &entry, existing.as_ref(), slug).await;
+    match written {
+        Ok(written) => Ok(written.skill),
+        Err(SourceEdgeError::Api(err)) => Err(err),
+        Err(SourceEdgeError::Raw(_)) => Err(ApiError::conflict(
+            "The skill that comes with the agent did not pass its check",
+        )),
+    }
 }
 
 fn result_action(result: &Value) -> String {

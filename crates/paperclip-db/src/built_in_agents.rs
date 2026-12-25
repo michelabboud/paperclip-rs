@@ -2,14 +2,16 @@
 //! (W4-19). Mirrors TS `lib/built-in-agent-metadata.ts` and the queries of
 //! `services/built-in-agents.ts`.
 
-use paperclip_domain::Agent;
+use paperclip_domain::{Agent, AgentStatus, Approval, ApprovalType};
 use serde_json::{Value, json};
+use sqlx::AnyConnection;
 use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, issue_read_condition};
+use super::routine_changes::{NewRoutine, default_person_on, insert_routine_on};
 use super::{
-    Store, StoreResult, agent_from, agent_settings::normal_permissions, fmt_time, json_text,
-    new_id, now, opt_json, opt_text, parse_uuid, text,
+    IssueCreator, Store, StoreError, StoreResult, agent_from, agent_settings::normal_permissions,
+    approval_from, fmt_time, json_text, new_id, now, opt_json, opt_text, parse_uuid, text,
 };
 
 /// Where the metadata of an agent says which built-in one it is. No request
@@ -28,6 +30,77 @@ pub struct BuiltInAgent {
     pub icon: Option<String>,
     pub pause_reason: Option<String>,
     pub paused_at: Option<String>,
+}
+
+/// What makes a new agent a built-in one.
+#[derive(Debug, Clone)]
+pub struct NewBuiltIn {
+    pub key: String,
+    /// With the marker in it.
+    pub metadata: Value,
+    pub icon: Option<String>,
+    pub permissions: Value,
+    pub runtime_config: Value,
+    /// Why it does not work yet, unless it waits for an approval.
+    pub paused_for: Option<String>,
+}
+
+/// A company has one of each.
+pub(super) async fn require_none_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    new: &NewBuiltIn,
+) -> StoreResult<()> {
+    let there: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM agents WHERE company_id = ? AND status <> 'terminated' \
+         AND json_extract(metadata, '$.{MARKER}.key') = ? LIMIT 1"
+    )))
+    .bind(company.to_string())
+    .bind(new.key.clone())
+    .fetch_optional(&mut *conn)
+    .await?;
+    match there {
+        None => Ok(()),
+        Some(_) => Err(StoreError::Conflict(format!(
+            "The company already has the built-in agent {}",
+            new.key
+        ))),
+    }
+}
+
+pub(super) async fn mark_on(
+    conn: &mut AnyConnection,
+    id: Uuid,
+    new: &NewBuiltIn,
+    by: Option<&str>,
+) -> StoreResult<()> {
+    let stamp = fmt_time(now());
+    sqlx::query(
+        "UPDATE agents SET metadata = ?, icon = ?, permissions = ?, runtime_config = ?, \
+         created_by_user_id = ? WHERE id = ?",
+    )
+    .bind(new.metadata.to_string())
+    .bind(new.icon.clone())
+    .bind(new.permissions.to_string())
+    .bind(new.runtime_config.to_string())
+    .bind(by.map(str::to_owned))
+    .bind(id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    if let Some(why) = &new.paused_for {
+        sqlx::query(
+            "UPDATE agents SET status = ?, pause_reason = ?, paused_at = ? \
+             WHERE id = ? AND status <> ?",
+        )
+        .bind(AgentStatus::Paused.as_str())
+        .bind(why.clone())
+        .bind(stamp)
+        .bind(id.to_string())
+        .bind(AgentStatus::PendingApproval.as_str())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// What was delivered: the instructions, the skill or the routine.
@@ -173,6 +246,74 @@ impl Store {
             Some(id) => Ok(Some(self.get_routine(parse_uuid("id", &id)?).await?)),
             None => Ok(None),
         }
+    }
+
+    /// Make the routine of a built-in agent.
+    pub async fn add_built_in_routine(
+        &self,
+        new: &NewRoutine<'_>,
+        origin: &str,
+        by: &IssueCreator,
+    ) -> StoreResult<Uuid> {
+        let mut tx = self.begin_write().await?;
+        let person = default_person_on(&mut tx, new.company_id, None, by).await?;
+        let id = insert_routine_on(&mut tx, new, person, by).await?;
+        sqlx::query("UPDATE routines SET origin_kind = ?, origin_id = ? WHERE id = ?")
+            .bind(ROUTINE_ORIGIN)
+            .bind(origin.to_owned())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Which built-in one an agent is, if any.
+    pub async fn built_in_key(&self, agent: Uuid) -> StoreResult<Option<String>> {
+        let key: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT json_extract(metadata, '$.{MARKER}.key') FROM agents WHERE id = ?"
+        )))
+        .bind(agent.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(key.flatten())
+    }
+
+    /// The one agent at the top of a company, when there is only one, not
+    /// counting built-in ones (TS `findSingleRootManager`).
+    pub async fn single_root_agent(&self, company: Uuid) -> StoreResult<Option<Uuid>> {
+        let roots: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM agents WHERE company_id = ? AND status <> 'terminated' \
+             AND reports_to IS NULL AND json_extract(metadata, '$.{MARKER}.key') IS NULL LIMIT 2"
+        )))
+        .bind(company.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        match roots.as_slice() {
+            [only] => Ok(Some(parse_uuid("id", only)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The approval that an agent waits for.
+    pub async fn open_hire_approval(
+        &self,
+        company: Uuid,
+        agent: Uuid,
+    ) -> StoreResult<Option<Approval>> {
+        let row = sqlx::query(
+            "SELECT id, company_id, type, requested_by_agent_id, requested_by_user_id, status, \
+             payload, decision_note, decided_by_user_id, decided_at, created_at, updated_at \
+             FROM approvals WHERE company_id = ? AND type = ? \
+             AND status IN ('pending', 'revision_requested') \
+             AND json_extract(payload, '$.agentId') = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(company.to_string())
+        .bind(ApprovalType::HireAgent.as_str())
+        .bind(agent.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        row.as_ref().map(approval_from).transpose()
     }
 
     /// The newest question of an agent that waits for a yes or no, among

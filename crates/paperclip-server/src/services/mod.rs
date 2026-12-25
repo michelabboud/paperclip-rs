@@ -10,6 +10,7 @@ pub mod ai_account_probe;
 pub mod ai_api_key;
 pub mod authorization;
 pub(crate) mod built_in_agents;
+pub(crate) mod built_in_setup;
 pub mod content_deletion_worker;
 pub mod cron;
 pub mod decision_signing;

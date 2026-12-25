@@ -35,3 +35,11 @@ an administrator turns on `enableBuiltInAgents`.
 - **B-4. A question that waits for an answer is shown only to those who may read the task it is in.** TS names that task
   to everybody in the company. Private tasks are private here too.
 - **B-5. Of the metadata, only what makes the agent a built-in one is shown.** TS shows all of it.
+- **B-6. `reconcile` is no way around the approval of new agents.** In TS it makes an agent at once. Here one that is not
+  there yet waits as it does with `provision`. Changing the adapter or the budget of one that is there also needs
+  `agents:configure`, and `reset` the rights to change what it puts back.
+- **B-7. What a person decided stays decided.** TS gives an agent its rights again, its name, and its skill whenever it
+  brings it up to date, and turns its routine off when a newer one comes. Here rights and skill are given once, the name
+  is put back only by `reset`, and a routine that was turned on stays on.
+- **B-8. An agent uses the newest version of its skill,** not the one there was when it was set up.
+- **B-9. The model is not checked against a list.** Rust has no list of models yet.

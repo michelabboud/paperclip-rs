@@ -1124,6 +1124,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Get how a company is with a built-in agent",
     ),
     (
+        "/api/companies/{companyId}/built-in-agents/{key}/provision",
+        &["post"],
+        "Set up a built-in agent",
+    ),
+    (
+        "/api/companies/{companyId}/built-in-agents/{key}/reconcile",
+        &["post"],
+        "Bring a built-in agent up to date",
+    ),
+    (
+        "/api/companies/{companyId}/built-in-agents/{key}/reset",
+        &["post"],
+        "Put back what came with a built-in agent",
+    ),
+    (
         "/api/agents/{id}/config-revisions",
         &["get"],
         "List changes to the settings of an agent",

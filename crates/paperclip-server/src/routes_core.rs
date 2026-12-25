@@ -17,7 +17,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
 use paperclip_db::agent_settings::SettingsChange;
-use paperclip_db::{AgentUpdate, IssueCreator, SecretRef, Store, UserSecretDeclarationRef};
+use paperclip_db::built_in_agents::NewBuiltIn;
+use paperclip_db::{
+    AgentUpdate, ByServer, IssueCreator, SecretRef, Store, UserSecretDeclarationRef,
+};
 use paperclip_domain::{
     AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
     DEFAULT_ISSUE_PREFIX, GoalLevel, GoalStatus, HeartbeatRun, ProjectStatus,
@@ -42,6 +45,7 @@ use crate::services::authorization::{
     issue_creator, issue_readable, read_scope, redact_issue_references, require_readable_approval,
     require_readable_project, require_readable_run,
 };
+use crate::services::built_in_setup;
 use crate::services::workspace_policy::{self, new_project_policy};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -194,7 +198,7 @@ fn strip_agent_config(actor: &Actor, value: &mut Value) {
 
 /// The settings in a request, with what is masked in them put back from
 /// what is saved.
-fn unmask_settings(
+pub(crate) fn unmask_settings(
     mut body: Value,
     saved: Option<&paperclip_domain::Agent>,
 ) -> Result<Value, ApiError> {
@@ -594,7 +598,7 @@ fn credential_adapter_config_key(value: &Value) -> Option<String> {
 /// credential-keyed values at the agent write sites instead of
 /// persisting inline secrets on the agent row. Read paths are
 /// unchanged, and are masked on read.
-fn reject_credential_adapter_config(value: &Value) -> Result<(), ApiError> {
+pub(crate) fn reject_credential_adapter_config(value: &Value) -> Result<(), ApiError> {
     match credential_adapter_config_key(value) {
         Some(key) => Err(ApiError::validation(format!(
             "adapterConfig contains credential-shaped field {key:?}; use company secrets instead of inline credentials"
@@ -1255,6 +1259,20 @@ async fn do_create_agent(
     let cid = path_uuid(&cid)?;
     require_agent_manager(&state, &actor, cid).await?;
     let company = fetch_company(&state.store, cid).await?;
+    let agent = hire(&state, &actor, &company, body, None).await?;
+    created(agent_value(&actor, &agent)?)
+}
+
+/// Make a new agent, which waits for its approval where the company wants
+/// one. Whoever calls has checked the right to it.
+pub(crate) async fn hire(
+    state: &AppState,
+    actor: &Actor,
+    company: &paperclip_domain::Company,
+    body: Value,
+    built_in: Option<&NewBuiltIn>,
+) -> Result<paperclip_domain::Agent, ApiError> {
+    let cid = company.id;
     object(&body)?;
     let body = unmask_settings(body, None)?;
     let name = required_str(&body, "name")?;
@@ -1273,9 +1291,9 @@ async fn do_create_agent(
     let id = Uuid::new_v4();
     let owner = Owner::new(&state.config.paperclip_home, cid, id);
     let adapter_config = synced(&owner, &json!({}), &adapter_config)?;
-    require_host_right(&actor, &owner, &adapter_config)?;
+    require_host_right(actor, &owner, &adapter_config)?;
     let role = role.unwrap_or(AgentRole::General);
-    let first_files = first_files(&actor, &body, &company, &role, &adapter_type)?;
+    let first_files = first_files(actor, &body, company, &role, &adapter_type)?;
     // W1 (Phase 24 §12-W): collect + resolve every
     // `user_secret_ref` BEFORE any agent write, so an unknown
     // definition key fails pre-commit with zero writes. The
@@ -1298,7 +1316,7 @@ async fn do_create_agent(
     let reports_to = present_uuid(&body, "reportsTo")?;
     let capabilities = present_str(&body, "capabilities")?;
     let budget = opt_i64(&body, "budgetMonthlyCents")?;
-    let created_by = board_user_id(&actor);
+    let created_by = board_user_id(actor);
     let pending = company.require_board_approval_for_new_agents;
     // Phase 29 X1 + Phase 30 H2 (contract section 12
     // E29-10/E29-11, E30-7/E30-8): one composed store
@@ -1357,6 +1375,7 @@ async fn do_create_agent(
             org_update,
             &plain_refs,
             &resolved_refs,
+            built_in,
         )
         .await;
     let agent = match made {
@@ -1374,8 +1393,8 @@ async fn do_create_agent(
         }
     };
     let entity = ("agent", agent.id);
-    note_change(&state, &actor, cid, "agent.created", entity, &json!({})).await;
-    created(agent_value(&actor, &agent)?)
+    note_change(state, actor, cid, "agent.created", entity, &json!({})).await;
+    Ok(agent)
 }
 
 async fn get_agent(
@@ -1431,6 +1450,17 @@ pub(crate) async fn save_settings(
     state: &AppState,
     agent: &paperclip_domain::Agent,
     body: &Value,
+    change: SettingsChange,
+) -> Result<paperclip_domain::Agent, ApiError> {
+    save_settings_with(state, agent, body, ByServer::default(), change).await
+}
+
+/// The same with what no request can say.
+pub(crate) async fn save_settings_with(
+    state: &AppState,
+    agent: &paperclip_domain::Agent,
+    body: &Value,
+    by_server: ByServer,
     change: SettingsChange,
 ) -> Result<paperclip_domain::Agent, ApiError> {
     let id = agent.id;
@@ -1492,6 +1522,7 @@ pub(crate) async fn save_settings(
         adapter_config: body.get("adapterConfig").cloned(),
         runtime_config: body.get("runtimeConfig").cloned(),
         budget_monthly_cents: budget,
+        by_server,
         change,
     };
     // Phase 30 U1 (contract section 12 E30-6): present
@@ -1526,7 +1557,7 @@ fn waits_for_approval() -> ApiError {
 }
 
 /// The limit that goes with an agent's monthly budget.
-async fn limit_spending(
+pub(crate) async fn limit_spending(
     state: &AppState,
     agent: &paperclip_domain::Agent,
     monthly_cents: i64,
@@ -2636,10 +2667,14 @@ async fn apply_hire_hook(state: &AppState, approval: &paperclip_domain::Approval
         .await
     {
         tracing::error!(%err, %agent_id, "hire approval decided but agent activation failed");
+        return;
+    }
+    if approved && let Err(err) = built_in_setup::finish_hire(state, agent_id).await {
+        tracing::error!(?err, %agent_id, "what comes with a built-in agent was not delivered");
     }
 }
 
-async fn approve_approval(
+pub(crate) async fn approve_approval(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,

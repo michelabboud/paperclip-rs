@@ -10,7 +10,7 @@ use paperclip_db::StoreError;
 use paperclip_db::built_in_agents::{BuiltInAgent, Delivery, MARKER};
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::routine_variables;
-use paperclip_domain::AgentStatus;
+use paperclip_domain::{Agent, AgentStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,11 +26,13 @@ use crate::services::agent_instructions as instructions;
 pub(crate) const ENTRY: &str = "AGENTS.md";
 
 /// Set in the metadata of an agent until somebody finished setting it up.
-const SETUP_REQUIRED: &str = "paperclipBuiltInSetupRequired";
+pub(crate) const SETUP_REQUIRED: &str = "paperclipBuiltInSetupRequired";
 
 pub(crate) const INSTRUCTIONS: &str = "instructions";
 pub(crate) const SKILL: &str = "skill";
 pub(crate) const ROUTINE: &str = "routine";
+/// Filed when an agent got everything that comes with it.
+const WHOLE: &str = "agent";
 
 /// A built-in agent as it is by default. In JSON it is as the pages show
 /// it.
@@ -302,59 +304,125 @@ pub(crate) fn status(found: Option<&BuiltInAgent>) -> &'static str {
     if agent.status == AgentStatus::Paused || found.paused_at.is_some() {
         return "paused";
     }
-    let set_up = found.metadata[SETUP_REQUIRED] != true
-        && is_complete(agent.adapter_type.as_str(), &agent.adapter_config);
-    if set_up { "ready" } else { "needs_setup" }
+    match is_set_up(found) {
+        true => "ready",
+        false => "needs_setup",
+    }
+}
+
+/// Whether somebody finished setting it up.
+pub(crate) fn is_set_up(found: &BuiltInAgent) -> bool {
+    let agent = &found.agent;
+    found.metadata[SETUP_REQUIRED] != true
+        && is_complete(agent.adapter_type.as_str(), &agent.adapter_config)
+}
+
+/// How a thing compares to what would be delivered now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stock {
+    Missing,
+    /// As it would be delivered now.
+    Current,
+    /// As it was delivered earlier.
+    Behind,
+    /// Somebody changed it.
+    Changed,
+}
+
+impl Stock {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Current => "stock_current",
+            Self::Behind => "stock_update_available",
+            Self::Changed => "operator_modified",
+        }
+    }
 }
 
 /// One thing that came with an agent, as it is now.
-struct Compared<'a> {
-    kind: &'static str,
-    key: &'a str,
-    id: Option<String>,
-    version: &'a str,
+pub(crate) struct Compared {
+    pub kind: &'static str,
+    pub key: &'static str,
+    pub id: Option<Uuid>,
+    version: &'static str,
     /// As it would be delivered now.
-    stock: String,
+    pub hash: String,
     /// As it is. None when it is not there, or not whole.
     now: Option<String>,
     /// As it was delivered last.
-    delivered: Option<&'a Delivery>,
+    pub delivered: Option<Delivery>,
 }
 
-impl Compared<'_> {
-    fn status(&self) -> &'static str {
-        match (&self.id, &self.now) {
-            (None, _) | (_, None) => "missing",
-            (_, Some(now)) if *now == self.stock => "stock_current",
-            (_, Some(now)) if self.delivered.is_some_and(|last| last.hash == *now) => {
-                "stock_update_available"
-            }
-            _ => "operator_modified",
+impl Compared {
+    pub(crate) fn stock(&self) -> Stock {
+        match (self.id, &self.now) {
+            (None, _) | (_, None) => Stock::Missing,
+            (_, Some(now)) if *now == self.hash => Stock::Current,
+            (_, Some(now)) => match &self.delivered {
+                Some(last) if last.hash == *now => Stock::Behind,
+                _ => Stock::Changed,
+            },
+        }
+    }
+
+    /// Its delivery to `id`, to be filed.
+    pub(crate) fn delivery_to(&self, id: Uuid) -> Delivery {
+        Delivery {
+            kind: self.kind.to_owned(),
+            key: self.key.to_owned(),
+            resource_id: id,
+            version: self.version.to_owned(),
+            hash: self.hash.clone(),
         }
     }
 
     fn shown(&self) -> Value {
-        let status = self.status();
+        let stock = self.stock();
         json!({
             "resourceKind": self.kind,
             "resourceKey": self.key,
             "resourceId": self.id,
             "stockVersion": self.version,
-            "stockHash": self.stock,
+            "stockHash": self.hash,
             "currentHash": self.now,
-            "stockStatus": status,
-            "updateAvailable": matches!(status, "stock_update_available" | "operator_modified"),
-            "resetAvailable": status != "stock_current",
+            "stockStatus": stock.as_str(),
+            "updateAvailable": matches!(stock, Stock::Behind | Stock::Changed),
+            "resetAvailable": stock != Stock::Current,
         })
     }
 
     /// The same for a thing that is one file.
     fn shown_file(&self, file: &str) -> Value {
         let mut shown = self.shown();
-        if self.now.as_ref() != Some(&self.stock) {
+        if self.now.as_ref() != Some(&self.hash) {
             shown["changedFiles"] = json!([file]);
         }
         shown
+    }
+}
+
+/// Everything that came with an agent, as it is now.
+pub(crate) struct Belongings {
+    pub instructions: Compared,
+    pub skill: Compared,
+    pub routine: Compared,
+    /// The routine itself, with its triggers.
+    pub saved_routine: Option<Value>,
+    pub triggers: Vec<Value>,
+    /// Whether this agent never got everything yet.
+    pub is_new: bool,
+}
+
+impl Bundle {
+    pub(crate) fn whole(&self, agent: Uuid) -> Delivery {
+        Delivery {
+            kind: WHOLE.to_owned(),
+            key: WHOLE.to_owned(),
+            resource_id: agent,
+            version: self.stock_version.clone(),
+            hash: String::new(),
+        }
     }
 }
 
@@ -367,107 +435,138 @@ fn if_there<T>(found: Result<T, StoreError>) -> Result<Option<T>, ApiError> {
     }
 }
 
-/// The text of the instructions as they are now.
-async fn instructions_now(state: &AppState, found: &BuiltInAgent) -> Option<String> {
-    let owner = owner_of(state, &found.agent);
-    let config = found.agent.adapter_config.clone();
-    let file = blocking(move || instructions::file(&owner, &config, ENTRY)).await;
-    // Instructions that cannot be read are as good as not there.
-    file.ok()?["content"].as_str().map(str::to_owned)
+fn id_of(row: &Value) -> Option<Uuid> {
+    row["id"].as_str()?.parse().ok()
 }
 
-/// What came with an agent and how it is now.
-async fn resources(
+/// What the instructions of an agent are compared by, as they are now.
+pub(crate) async fn instructions_now(state: &AppState, agent: &Agent) -> Option<String> {
+    let owner = owner_of(state, agent);
+    let config = agent.adapter_config.clone();
+    let file = blocking(move || instructions::file(&owner, &config, ENTRY)).await;
+    // Instructions that cannot be read are as good as not there.
+    file.ok()?["content"].as_str().map(instructions_hash)
+}
+
+/// What the routine of an agent is known by when no delivery names it.
+pub(crate) fn routine_origin(definition: &Definition, bundle: &Bundle) -> String {
+    format!("{}:{}", definition.key, bundle.routine.routine_key)
+}
+
+pub(crate) async fn belongings(
     state: &AppState,
-    scope: &ReadScope,
-    definition: &Definition,
-    found: &BuiltInAgent,
-) -> Result<Vec<Value>, ApiError> {
-    let Some(bundle) = &definition.bundle else {
-        return Ok(Vec::new());
-    };
-    let (store, agent) = (&state.store, &found.agent);
-    let company = agent.company_id;
-    let delivered = store.built_in_deliveries(company, &definition.key).await?;
-    let last = |kind: &str, key: &str| {
-        delivered
+    definition: &'static Definition,
+    bundle: &'static Bundle,
+    agent: &Agent,
+) -> Result<Belongings, ApiError> {
+    let (store, company) = (&state.store, agent.company_id);
+    let version = &bundle.stock_version;
+    let mut delivered = store.built_in_deliveries(company, &definition.key).await?;
+    let mut last = |kind: &str, key: &str| {
+        let at = delivered
             .iter()
-            .find(|one| one.kind == kind && one.key == key)
+            .position(|one| one.kind == kind && one.key == key)?;
+        Some(delivered.swap_remove(at))
     };
 
-    let text = instructions_now(state, found).await;
+    let whole = last(WHOLE, WHOLE);
+    let is_new = whole.is_none_or(|last| last.resource_id != agent.id);
+
     let instructions = Compared {
         kind: INSTRUCTIONS,
         key: ENTRY,
-        id: Some(agent.id.to_string()),
-        version: &bundle.stock_version,
-        stock: instructions_hash(&definition.default_instructions),
-        now: text.as_deref().map(instructions_hash),
-        delivered: last(INSTRUCTIONS, ENTRY),
+        id: Some(agent.id),
+        version,
+        hash: instructions_hash(&definition.default_instructions),
+        now: instructions_now(state, agent).await,
+        // Files belong to one agent, and there may have been another.
+        delivered: last(INSTRUCTIONS, ENTRY).filter(|last| last.resource_id == agent.id),
     };
 
     let key = &bundle.skill.skill_key;
-    let last_skill = last(SKILL, key);
-    let skill = match last_skill {
+    let delivered_skill = last(SKILL, key);
+    let skill = match &delivered_skill {
         Some(last) => if_there(store.get_company_skill(company, last.resource_id).await)?,
         None => {
             let key = &bundle.skill.canonical_key;
             store.get_company_skill_by_key(company, key).await?
         }
     };
-    let text_of = |skill: &Value| stock_hash(&json!({ bundle.skill_file(): skill["markdown"] }));
+    let skill = skill.as_ref();
     let skill = Compared {
         kind: SKILL,
         key,
-        id: skill
-            .as_ref()
-            .and_then(|skill| skill["id"].as_str().map(str::to_owned)),
-        version: &bundle.stock_version,
-        stock: bundle.skill_hash(),
-        now: skill.as_ref().map(text_of),
-        delivered: last_skill,
+        id: skill.and_then(id_of),
+        version,
+        hash: bundle.skill_hash(),
+        now: skill.map(|skill| stock_hash(&json!({ bundle.skill_file(): skill["markdown"] }))),
+        delivered: delivered_skill,
     };
 
     let key = &bundle.routine.routine_key;
-    let last_routine = last(ROUTINE, key);
-    let origin = format!("{}:{key}", definition.key);
-    let id = last_routine.map(|last| last.resource_id);
-    let routine = store.built_in_routine(company, &origin, id).await?;
-    let id = routine
-        .as_ref()
-        .and_then(|routine| routine["id"].as_str()?.parse::<Uuid>().ok());
+    let delivered_routine = last(ROUTINE, key);
+    let origin = routine_origin(definition, bundle);
+    let id = delivered_routine.as_ref().map(|last| last.resource_id);
+    let saved_routine = store.built_in_routine(company, &origin, id).await?;
+    let id = saved_routine.as_ref().and_then(id_of);
     let triggers = match id {
         Some(id) => store.list_routine_triggers(id).await?,
         None => Vec::new(),
     };
-    let mut shown = Compared {
+    let now = saved_routine
+        .as_ref()
+        .map(|routine| routine_hash(routine, &triggers));
+    let routine = Compared {
         kind: ROUTINE,
         key,
-        id: id.map(|id| id.to_string()),
-        version: &bundle.stock_version,
-        stock: bundle.routine_hash(),
-        now: routine
-            .as_ref()
-            .map(|routine| routine_hash(routine, &triggers)),
-        delivered: last_routine,
-    }
-    .shown();
-    let scheduled = triggers
+        id,
+        version,
+        hash: bundle.routine_hash(),
+        now,
+        delivered: delivered_routine,
+    };
+    Ok(Belongings {
+        instructions,
+        skill,
+        routine,
+        saved_routine,
+        triggers,
+        is_new,
+    })
+}
+
+/// What came with an agent and how it is now, as it is shown.
+async fn resources(
+    state: &AppState,
+    scope: &ReadScope,
+    definition: &'static Definition,
+    agent: &Agent,
+) -> Result<Vec<Value>, ApiError> {
+    let Some(bundle) = &definition.bundle else {
+        return Ok(Vec::new());
+    };
+    let has = belongings(state, definition, bundle, agent).await?;
+    let scheduled = has
+        .triggers
         .iter()
         .any(|trigger| trigger["kind"] == "schedule" && trigger["enabled"] == true);
-    let active = routine.is_some_and(|routine| routine["status"] == "active");
-    let question = store.open_question_of(company, agent.id, scope).await?;
+    let active = has
+        .saved_routine
+        .is_some_and(|routine| routine["status"] == "active");
+    let question = state
+        .store
+        .open_question_of(agent.company_id, agent.id, scope)
+        .await?;
     let asked = question.as_ref();
-    shown["scheduleEnabled"] = json!(active && scheduled);
-    shown["pendingUpdateInteractionId"] = json!(asked.map(|asked| &asked.id));
-    shown["pendingUpdateIssueId"] = json!(asked.map(|asked| &asked.issue_id));
-    shown["pendingUpdateIssueIdentifier"] = json!(asked.map(|asked| &asked.issue_identifier));
-
-    let file = bundle.skill_file();
+    let mut routine = has.routine.shown();
+    routine["scheduleEnabled"] = json!(active && scheduled);
+    routine["pendingUpdateInteractionId"] = json!(asked.map(|asked| &asked.id));
+    routine["pendingUpdateIssueId"] = json!(asked.map(|asked| &asked.issue_id));
+    routine["pendingUpdateIssueIdentifier"] = json!(asked.map(|asked| &asked.issue_identifier));
     Ok(vec![
-        instructions.shown_file(ENTRY),
-        skill.shown_file(&file),
-        shown,
+        has.instructions.shown_file(ENTRY),
+        has.skill.shown_file(&bundle.skill_file()),
+        routine,
     ])
 }
 
@@ -543,11 +642,11 @@ pub(crate) async fn shown(
     state: &AppState,
     scope: &ReadScope,
     company: Uuid,
-    definition: &Definition,
+    definition: &'static Definition,
 ) -> Result<Value, ApiError> {
     let found = state.store.built_in_agent(company, &definition.key).await?;
     let resources = match &found {
-        Some(found) => resources(state, scope, definition, found).await?,
+        Some(found) => resources(state, scope, definition, &found.agent).await?,
         None => Vec::new(),
     };
     Ok(json!({

@@ -4,16 +4,23 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::get;
-use serde_json::Value;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use paperclip_domain::Approval;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_core::path_uuid;
+use crate::routes_core::{path_uuid, require_agent_manager};
+use crate::routes_privacy::note_change;
+use crate::services::agent_files::to_the_end;
 use crate::services::authorization::read_scope;
-use crate::services::built_in_agents::{definition, definitions, shown};
+use crate::services::built_in_agents::{Definition, definition, definitions, shown};
+use crate::services::built_in_setup::{Asked, Parts, reset, set_up};
 
 type Answer = Result<Json<Value>, ApiError>;
 
@@ -23,6 +30,18 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/companies/{cid}/built-in-agents/{key}/status",
             get(read_status),
+        )
+        .route(
+            "/api/companies/{cid}/built-in-agents/{key}/provision",
+            post(provision),
+        )
+        .route(
+            "/api/companies/{cid}/built-in-agents/{key}/reconcile",
+            post(reconcile),
+        )
+        .route(
+            "/api/companies/{cid}/built-in-agents/{key}/reset",
+            post(put_back),
         )
 }
 
@@ -68,6 +87,181 @@ async fn seen_by(
     shown(state, &scope, company, definition(key)?).await
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProvisionBody {
+    adapter_type: Option<String>,
+    /// Which program runs the adapter. There is only the ordinary one.
+    runner: Option<String>,
+    adapter_config: Option<Value>,
+    budget_monthly_cents: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetBody {
+    resources: Option<Vec<Resource>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Resource {
+    Agent,
+    Instructions,
+    Skill,
+    Routine,
+}
+
+/// What was sent, where nothing at all is as good as an empty object.
+fn sent<T: DeserializeOwned + Default>(body: Option<Json<Value>>) -> Result<T, ApiError> {
+    let Some(Json(body)) = body else {
+        return Ok(T::default());
+    };
+    serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))
+}
+
+/// A company and one of the built-in agents, for whoever may make agents.
+struct Wanted {
+    state: AppState,
+    actor: Actor,
+    company: Uuid,
+    definition: &'static Definition,
+}
+
+impl Wanted {
+    async fn by(state: AppState, actor: Actor, cid: &str, key: &str) -> Result<Self, ApiError> {
+        let company = opened(&state, &actor, cid).await?;
+        require_agent_manager(&state, &actor, company).await?;
+        Ok(Self {
+            definition: definition(key)?,
+            state,
+            actor,
+            company,
+        })
+    }
+
+    async fn set_up(&self, asked: Asked) -> Result<Option<Approval>, ApiError> {
+        let company = self.state.store.get_company(self.company).await?;
+        let work = set_up(&self.state, &self.actor, &company, self.definition, asked);
+        Box::pin(work).await
+    }
+
+    /// How it is after `action`, which is filed.
+    async fn done(&self, action: &str, approval: Option<&Approval>) -> Result<Value, ApiError> {
+        let (state, actor, key) = (&self.state, &self.actor, &self.definition.key);
+        let shown = seen_by(state, actor, self.company, key).await?;
+        let agent = shown["agentId"].as_str().and_then(|id| id.parse().ok());
+        if let Some(agent) = agent {
+            let details = json!({
+                "key": key,
+                "status": shown["status"],
+                "approvalId": approval.map(|approval| approval.id),
+            });
+            let entity = ("agent", agent);
+            note_change(state, actor, self.company, action, entity, &details).await;
+        }
+        Ok(shown)
+    }
+}
+
+type Told = Result<(StatusCode, Json<Value>), ApiError>;
+
+async fn provision(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, key)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Told {
+    let wanted = Wanted::by(state, actor, &cid, &key).await?;
+    let body: ProvisionBody = sent(body)?;
+    match body.runner.as_deref() {
+        None | Some("auto" | "legacy") => {}
+        Some("paperclip") => {
+            return Err(ApiError::validation(
+                "The paperclip runner is not supported yet",
+            ));
+        }
+        Some(_) => {
+            return Err(ApiError::validation(
+                "runner must be auto, paperclip or legacy",
+            ));
+        }
+    }
+    let config = body.adapter_config;
+    if config.as_ref().is_some_and(|config| !config.is_object()) {
+        return Err(ApiError::validation("adapterConfig must be an object"));
+    }
+    if body.budget_monthly_cents.is_some_and(|cents| cents < 0) {
+        return Err(ApiError::validation(
+            "budgetMonthlyCents must not be negative",
+        ));
+    }
+    let asked = Asked {
+        adapter_type: body.adapter_type,
+        adapter_config: config,
+        budget: body.budget_monthly_cents,
+    };
+    to_the_end(async move {
+        let approval = wanted.set_up(asked).await?;
+        let action = "built_in_agent.provision_requested";
+        let mut shown = wanted.done(action, approval.as_ref()).await?;
+        shown["approval"] = json!(approval);
+        let status = match approval {
+            Some(_) => StatusCode::ACCEPTED,
+            None => StatusCode::OK,
+        };
+        Ok((status, Json(shown)))
+    })
+    .await
+}
+
+/// Bring what comes with an agent up to date, and what is missing back.
+/// Different from TS, an agent that is not there yet waits for the approval
+/// that new agents need.
+async fn reconcile(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, key)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Answer {
+    let wanted = Wanted::by(state, actor, &cid, &key).await?;
+    let Nothing {} = sent(body)?;
+    to_the_end(async move {
+        let approval = wanted.set_up(Asked::default()).await?;
+        let action = "built_in_agent.reconcile";
+        Ok(Json(wanted.done(action, approval.as_ref()).await?))
+    })
+    .await
+}
+
+async fn put_back(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, key)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Answer {
+    let wanted = Wanted::by(state, actor, &cid, &key).await?;
+    let ResetBody { resources } = sent(body)?;
+    let has = |one| resources.as_ref().is_none_or(|all| all.contains(&one));
+    let parts = Parts {
+        agent: has(Resource::Agent),
+        instructions: has(Resource::Instructions),
+        skill: has(Resource::Skill),
+        routine: has(Resource::Routine),
+    };
+    to_the_end(async move {
+        let (state, actor) = (&wanted.state, &wanted.actor);
+        let work = reset(state, actor, wanted.company, wanted.definition, parts);
+        Box::pin(work).await?;
+        Ok(Json(wanted.done("built_in_agent.reset", None).await?))
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use paperclip_db::Store;
@@ -78,6 +272,7 @@ mod tests {
     use super::*;
     use crate::auth::BoardSource;
     use crate::routes_agent_instructions::owner_of;
+    use crate::routes_core::approve_approval;
     use crate::services::agent_first_files::FirstFiles;
     use crate::services::built_in_agents::{INSTRUCTIONS, ROUTINE, SKILL};
 
@@ -412,5 +607,309 @@ mod tests {
             }
         }
         assert_eq!(w.stock().await, ["stock_update_available"; 3]);
+    }
+
+    type Post = (u16, Value);
+
+    impl World {
+        /// What `provision`, `reconcile` or `reset` answers.
+        async fn post_as(&self, actor: &Actor, key: &str, what: &str, body: Value) -> Post {
+            let state = State(self.state.clone());
+            let path = Path((self.company.to_string(), key.to_owned()));
+            let (actor, body) = (actor.clone(), Some(Json(body)));
+            let told = match what {
+                "provision" => Box::pin(provision(state, actor, path, body)).await,
+                "reconcile" => Box::pin(reconcile(state, actor, path, body))
+                    .await
+                    .map(|body| (StatusCode::OK, body)),
+                _ => Box::pin(put_back(state, actor, path, body))
+                    .await
+                    .map(|body| (StatusCode::OK, body)),
+            };
+            match told {
+                Ok((status, Json(body))) => (status.as_u16(), body),
+                Err(err) => (err.status().as_u16(), json!(err.to_string())),
+            }
+        }
+
+        async fn post(&self, key: &str, what: &str, body: Value) -> Post {
+            self.post_as(&self.ann, key, what, body).await
+        }
+
+        async fn done(&self, key: &str, what: &str, body: Value) -> Value {
+            let (status, body) = self.post(key, what, body).await;
+            assert_eq!(status, 200, "{body}");
+            body
+        }
+
+        async fn agents(&self) -> Vec<Agent> {
+            self.state.store.list_agents(self.company).await.unwrap()
+        }
+
+        async fn approve_new_agents(&self) {
+            let sql = "UPDATE companies SET require_board_approval_for_new_agents = 1";
+            self.run(sql, &[]).await.unwrap();
+        }
+
+        async fn rights_of(&self, agent: &str) -> Vec<String> {
+            sqlx::query_scalar(
+                "SELECT permission_key FROM principal_permission_grants \
+                 WHERE principal_id = ? ORDER BY permission_key",
+            )
+            .bind(agent.to_owned())
+            .fetch_all(self.state.store.pool())
+            .await
+            .unwrap()
+        }
+
+        fn instructions_of(&self, agent: &Agent) -> std::path::PathBuf {
+            let root = owner_of(&self.state, agent).managed_root();
+            root.join("AGENTS.md")
+        }
+
+        /// Change everything that came with the coach.
+        async fn change_all(&self, agent: &Agent) {
+            std::fs::write(self.instructions_of(agent), "Mine.").unwrap();
+            for sql in [
+                "UPDATE company_skills SET markdown = 'Do as you like.'",
+                "UPDATE routines SET priority = 'high', status = 'active'",
+                "UPDATE routine_triggers SET enabled = 1",
+            ] {
+                self.run(sql, &[]).await.unwrap();
+            }
+        }
+    }
+
+    fn stock_of(shown: &Value) -> Vec<&str> {
+        let all = shown["resources"].as_array().unwrap().iter();
+        all.map(|one| one["stockStatus"].as_str().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn setting_one_up_brings_everything_that_comes_with_it() {
+        let w = World::new().await;
+        let chief = w.agent().await;
+        let shown = w.done(COACH, "provision", json!({})).await;
+        assert_eq!(shown["approval"], json!(null));
+        assert_eq!(stock_of(&shown), ["stock_current"; 3]);
+        // It waits to be turned on, and takes the adapter others have.
+        assert_eq!(shown["status"], "paused");
+        assert_eq!(shown["agent"]["adapterType"], "claude_local");
+        assert_eq!(shown["agent"]["reportsTo"], json!(chief.id));
+        assert_eq!(shown["agent"]["icon"], "eye");
+        assert_eq!(shown["resources"][2]["scheduleEnabled"], json!(false));
+        let policy = &shown["agent"]["permissions"]["builtInMutationPolicy"];
+        assert_eq!(policy["requiresDisplayedDiff"], json!(true));
+        let id = shown["agentId"].as_str().unwrap();
+        let rights = ["agents:suggest-changes", "skills:suggest-changes"];
+        assert_eq!(w.rights_of(id).await, rights);
+        let agent = w.agents().await.into_iter().find(|one| one.id != chief.id);
+        let agent = agent.unwrap();
+        let skills = &agent.adapter_config["paperclipSkillSync"]["desiredSkills"];
+        assert_eq!(skills[0]["key"], SKILL_KEY);
+        let text = std::fs::read_to_string(w.instructions_of(&agent)).unwrap();
+        assert_eq!(text, definition(COACH).unwrap().default_instructions);
+
+        // Once more changes nothing, nor gives back a right taken away.
+        w.run("DELETE FROM principal_permission_grants", &[])
+            .await
+            .unwrap();
+        for what in ["provision", "reconcile"] {
+            let again = w.done(COACH, what, json!({})).await;
+            assert_eq!(again["agentId"], shown["agentId"]);
+            assert_eq!(stock_of(&again), ["stock_current"; 3]);
+        }
+        assert_eq!(w.agents().await.len(), 2);
+        assert!(w.rights_of(id).await.is_empty());
+        for (table, count) in [("routines", 1_i64), ("routine_triggers", 1)] {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            let found: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_one(w.state.store.pool())
+                .await
+                .unwrap();
+            assert_eq!(found, count, "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_without_a_bundle_needs_only_its_adapter() {
+        let w = World::new().await;
+        let shown = w.done("briefs", "provision", json!({})).await;
+        assert_eq!(shown["status"], "needs_setup");
+        assert_eq!(shown["resources"], json!([]));
+        let body = json!({
+            "adapterType": "claude_local",
+            "adapterConfig": { "model": "large" },
+            "budgetMonthlyCents": 700,
+            "runner": "auto",
+        });
+        let shown = w.done("briefs", "provision", body).await;
+        assert_eq!(shown["status"], "ready");
+        assert_eq!(shown["agent"]["adapterType"], "claude_local");
+        assert_eq!(shown["agent"]["budgetMonthlyCents"], json!(700));
+        // Its instructions stay where they are.
+        let agent = w.agents().await.remove(0);
+        assert_eq!(agent.adapter_config["model"], "large");
+        assert_eq!(agent.adapter_config["instructionsBundleMode"], "managed");
+        assert!(w.instructions_of(&agent).exists());
+    }
+
+    #[tokio::test]
+    async fn setting_one_up_takes_the_rights_for_it() {
+        let w = World::new().await;
+        let user = w.state.store.create_user("vic", "vic@example.test", None);
+        let user = user.await.unwrap().id;
+        let person = user.to_string();
+        w.state
+            .store
+            .ensure_membership(w.company, "user", &person, Some("viewer"))
+            .await
+            .unwrap();
+        let vic = member_of(user, w.company);
+        let helper = Actor::Agent {
+            agent_id: w.agent().await.id,
+            company_id: w.company,
+            responsible_user_id: "local-board".to_owned(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        for what in ["provision", "reconcile", "reset"] {
+            for actor in [&vic, &helper] {
+                let (status, _) = w.post_as(actor, COACH, what, json!({})).await;
+                assert_eq!(status, 403, "{what}");
+            }
+            let (status, _) = w.post(COACH, what, json!({ "other": 1 })).await;
+            assert_eq!(status, 422, "{what}");
+        }
+        for body in [
+            json!({ "adapterType": "http" }),
+            json!({ "adapterConfig": "large" }),
+            json!({ "budgetMonthlyCents": -1 }),
+            json!({ "runner": "paperclip" }),
+        ] {
+            let (status, _) = w.post(COACH, "provision", body).await;
+            assert_eq!(status, 422);
+        }
+        // Whoever sets one up cannot have it read a folder of the host.
+        let host = json!({
+            "adapterType": "claude_local",
+            "adapterConfig": { "model": "large", "instructionsFilePath": "/etc/AGENTS.md" },
+        });
+        let (status, _) = w.post(COACH, "provision", host.clone()).await;
+        assert_eq!(status, 403);
+        assert_eq!(w.agents().await.len(), 1);
+        w.done(COACH, "provision", json!({})).await;
+        let (status, _) = w.post(COACH, "provision", host).await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn where_new_agents_need_an_approval_so_do_these() {
+        let w = World::new().await;
+        w.approve_new_agents().await;
+        // Asking for an update is no way around it.
+        let shown = w.done(COACH, "reconcile", json!({})).await;
+        assert_eq!(shown["status"], "pending_approval");
+        assert_eq!(stock_of(&shown)[1..], ["missing"; 2]);
+        let (status, again) = w.post(COACH, "provision", json!({})).await;
+        assert_eq!(status, 202);
+        assert_eq!(again["agentId"], shown["agentId"]);
+        let approval = again["approval"]["id"].as_str().unwrap().to_owned();
+        let id = shown["agentId"].as_str().unwrap();
+        assert!(w.rights_of(id).await.is_empty());
+        let other = json!({ "adapterType": "codex_local" });
+        for (what, body) in [("provision", other.clone()), ("reset", json!({}))] {
+            let (status, _) = w.post(COACH, what, body).await;
+            assert_eq!(status, 409, "{what}");
+        }
+
+        let (state, ann) = (State(w.state.clone()), w.ann.clone());
+        let approved = Box::pin(approve_approval(state, ann, Path(approval))).await;
+        assert!(approved.is_ok());
+        let shown = w.status(COACH).await;
+        assert_eq!(shown["status"], "needs_setup");
+        assert_eq!(stock_of(&shown), ["stock_current"; 3]);
+        assert_eq!(w.rights_of(id).await.len(), 2);
+
+        // To finish setting it up needs no other, to change it then does.
+        let adapter = json!({
+            "adapterType": "claude_local",
+            "adapterConfig": { "model": "large" },
+        });
+        let shown = w.done(COACH, "provision", adapter).await;
+        assert_eq!(shown["status"], "ready");
+        assert_eq!(stock_of(&shown), ["stock_current"; 3]);
+        let (status, _) = w.post(COACH, "provision", other).await;
+        assert_eq!(status, 409);
+    }
+
+    #[tokio::test]
+    async fn what_somebody_changed_stays_until_they_want_it_back() {
+        let w = World::new().await;
+        w.done(COACH, "provision", json!({})).await;
+        let agent = w.agents().await.remove(0);
+        w.change_all(&agent).await;
+        let shown = w.done(COACH, "reconcile", json!({})).await;
+        assert_eq!(stock_of(&shown), ["operator_modified"; 3]);
+        assert_eq!(shown["resources"][2]["scheduleEnabled"], json!(true));
+
+        // Had it come so, it is brought up to date, and stays turned on.
+        for one in shown["resources"].as_array().unwrap() {
+            let text = |name: &str| one[name].as_str().unwrap().to_owned();
+            let earlier = Delivery {
+                kind: text("resourceKind"),
+                key: text("resourceKey"),
+                resource_id: text("resourceId").parse().unwrap(),
+                version: "2026-01-01".to_owned(),
+                hash: text("currentHash"),
+            };
+            let store = &w.state.store;
+            store
+                .note_built_in_delivery(w.company, COACH, &earlier, &json!({}))
+                .await
+                .unwrap();
+        }
+        let shown = w.done(COACH, "reconcile", json!({})).await;
+        assert_eq!(stock_of(&shown), ["stock_current"; 3]);
+        assert_eq!(shown["resources"][2]["scheduleEnabled"], json!(true));
+
+        w.change_all(&agent).await;
+        w.run("UPDATE agents SET name = 'Another'", &[])
+            .await
+            .unwrap();
+        let only = json!({ "resources": ["instructions"] });
+        let shown = w.done(COACH, "reset", only).await;
+        let [first, others @ ..] = &stock_of(&shown)[..] else {
+            panic!("nothing came with it");
+        };
+        assert_eq!(*first, "stock_current");
+        assert_eq!(others, ["operator_modified"; 2]);
+        assert_eq!(shown["agent"]["name"], "Another");
+        let shown = w.done(COACH, "reset", json!({})).await;
+        assert_eq!(stock_of(&shown), ["stock_current"; 3]);
+        assert_eq!(shown["agent"]["name"], "Reflection Coach");
+        assert_eq!(shown["resources"][2]["scheduleEnabled"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn another_agent_gets_what_the_one_before_it_had() {
+        let w = World::new().await;
+        w.done(COACH, "provision", json!({})).await;
+        w.run("UPDATE agents SET status = 'terminated'", &[])
+            .await
+            .unwrap();
+        let shown = w.done(COACH, "provision", json!({})).await;
+        assert_eq!(stock_of(&shown), ["stock_current"; 3]);
+        let id = shown["agentId"].as_str().unwrap();
+        assert_eq!(w.rights_of(id).await.len(), 2);
+        let now = w.state.store.get_agent(id.parse().unwrap()).await.unwrap();
+        let skills = &now.adapter_config["paperclipSkillSync"]["desiredSkills"];
+        assert_eq!(skills[0]["key"], SKILL_KEY);
+        let whose: Vec<String> = sqlx::query_scalar("SELECT assignee_agent_id FROM routines")
+            .fetch_all(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(whose, [id]);
     }
 }

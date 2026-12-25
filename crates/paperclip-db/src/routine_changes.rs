@@ -107,7 +107,7 @@ impl From<sqlx::Error> for RoutineChangeError {
 /// Who a routine works for when nobody is named: whoever makes it, the
 /// person its agent acts for, whoever its parent task is for, or the
 /// company's default person, else its first owner (TS `resolveRoutineResponsibleUserId`).
-async fn default_person_on(
+pub(crate) async fn default_person_on(
     conn: &mut AnyConnection,
     company_id: Uuid,
     parent: Option<&str>,
