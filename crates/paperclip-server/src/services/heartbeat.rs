@@ -1254,7 +1254,9 @@ pub async fn run_once_with_shutdown(
     let Some(run) = store.claim_next_run(agent_id).await? else {
         return Ok(None);
     };
-    let done = one_run(store, registry, &run, run_auth, provider, host, shutdown).await;
+    // On the heap, as all that a run awaits would else be on the stack.
+    let done = one_run(store, registry, &run, run_auth, provider, host, shutdown);
+    let done = Box::pin(done).await;
     // Else whoever looks for them from time to time does it after the start.
     if let Some(task) = run.issue_id.filter(|_| !shutdown.is_cancelled()) {
         run_services::release_after(store, task).await;
@@ -1273,16 +1275,16 @@ async fn one_run(
     shutdown: &CancellationToken,
 ) -> Result<Option<RunOutcome>, ServiceError> {
     let prepared =
-        prepare_heartbeat_execution(store, registry, run, run_auth, provider, host, shutdown).await;
+        prepare_heartbeat_execution(store, registry, run, run_auth, provider, host, shutdown);
+    let prepared = Box::pin(prepared).await;
     if !matches!(prepared, Ok(ControlFlow::Continue(_))) {
         // Nothing has worked in it, so that this only removes it.
-        agent_file_copies::collect(store, host, run.id).await;
+        Box::pin(agent_file_copies::collect(store, host, run.id)).await;
     }
     match prepared {
         Ok(ControlFlow::Continue(prepared)) => {
-            execute_heartbeat_run(store, run, prepared, host, shutdown)
-                .await
-                .map(Some)
+            let done = execute_heartbeat_run(store, run, prepared, host, shutdown);
+            Box::pin(done).await.map(Some)
         }
         Ok(ControlFlow::Break(outcome)) => {
             unregister_cancellation(run.id);
@@ -1484,7 +1486,8 @@ async fn prepare_heartbeat_execution(
     // From here on, as a folder can take a while.
     let cancellation = shutdown.child_token();
     register_cancellation(run.id, cancellation.clone());
-    let folder = folder_of_run(store, &agent, run, issue.as_ref(), host, &cancellation).await;
+    let folder = folder_of_run(store, &agent, run, issue.as_ref(), host, &cancellation);
+    let folder = Box::pin(folder).await;
     let folder = match folder {
         Ok(folder) => folder,
         Err(err @ RunFolderError::Cancelled) => {
@@ -1521,7 +1524,7 @@ async fn prepare_heartbeat_execution(
             }));
         }
     };
-    let told = run_instructions::told(store, host, &agent, run).await;
+    let told = Box::pin(run_instructions::told(store, host, &agent, run)).await;
     for warning in folder.warnings.iter().chain(&told.warnings) {
         let said = (Some("system"), Some("warn"), Some(warning.as_str()));
         let (stream, level, message) = said;
@@ -1920,7 +1923,7 @@ async fn execute_heartbeat_run(
     // events (and the captured usage) land before settle.
     let _ = pump.await;
     // Before the run is over, as the next one of the agent begins with it.
-    if let Some(files) = agent_file_copies::collect(store, host, run_id).await {
+    if let Some(files) = Box::pin(agent_file_copies::collect(store, host, run_id)).await {
         let level = if files.is_fine { "info" } else { "warn" };
         let (stream, level) = (Some("system"), Some(level));
         let filed =

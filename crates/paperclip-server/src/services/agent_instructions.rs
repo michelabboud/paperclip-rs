@@ -556,7 +556,11 @@ pub(crate) fn moved(owner: &Owner, config: &Value, to: &Move) -> Result<Value, A
             }
             host_path(said)
         }
-        (Mode::External, _) => place.root.clone().ok_or_else(needs_root)?,
+        // It stays where it is, unless that is the agent's own folder.
+        (Mode::External, _) if place.is_external(owner) => {
+            place.root.clone().ok_or_else(needs_root)?
+        }
+        (Mode::External, _) => return Err(needs_root()),
     };
     if root.parent().is_none() {
         return Err(needs_root());
