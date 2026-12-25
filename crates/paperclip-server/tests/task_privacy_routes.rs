@@ -9421,7 +9421,7 @@ async fn a_task_gets_further_repositories() {
     for (set, expected) in [(private, 0), (open, 1), (open, 0)] {
         w.run(set, task).await;
         let taken = w.store.inherit_repositories(w.company, part, first).await;
-        assert_eq!(taken.unwrap().len(), expected);
+        assert_eq!(taken.unwrap().taken.len(), expected);
     }
     let taken = w
         .store
@@ -9429,4 +9429,13 @@ async fn a_task_gets_further_repositories() {
         .await
         .unwrap();
     assert!(taken.iter().all(|one| one.pinned_commit.is_none()));
+    // What a person chose for the one above is for that alone.
+    let mark = "UPDATE execution_workspace_repositories SET chosen_by_user_id = 'x' \
+                WHERE task_id = ?";
+    w.exec(mark, &[&task.to_string()]).await;
+    let next = w.task("Next", None).await;
+    w.exec(above, &[&task.to_string(), &next.to_string()]).await;
+    let taken = w.store.inherit_repositories(w.company, next, first).await;
+    let taken = taken.unwrap();
+    assert_eq!((taken.taken.len(), taken.left.len()), (0, 1));
 }

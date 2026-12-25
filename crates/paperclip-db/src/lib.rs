@@ -601,6 +601,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0129_project_git_authorization",
         include_str!("../migrations/0129_project_git_authorization.sql"),
     ),
+    (
+        "0130_repositories_of_people",
+        include_str!("../migrations/0130_repositories_of_people.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

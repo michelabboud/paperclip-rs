@@ -318,6 +318,7 @@ pub async fn folder_of_run(
             issue,
             until,
             cancelled,
+            host,
         };
         folder.warnings.extend(fetching.fetch_all(&folder).await?);
     }

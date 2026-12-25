@@ -13,14 +13,17 @@ use paperclip_adapters::git_repositories::{
 };
 use paperclip_db::project_workspaces::TaskFolder;
 use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::workspace_repositories::LOCAL_BOARD;
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, Issue};
 use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
+use crate::config::DeploymentMode;
 use crate::services::run_folder::{RunFolderError, limit, make_private};
 use crate::services::secrets::{SecretProvider, global_provider};
 use crate::services::skill_github_auth::{
@@ -45,6 +48,15 @@ pub struct GitHubAccess {
     pub(crate) shared: SharedGitHubDeps,
     pub(crate) api_base: String,
     pub(crate) provider: Arc<dyn SecretProvider>,
+    /// Whoever is at this host is the board of the installation.
+    pub(crate) local: bool,
+}
+
+/// Whose sign-ins are used, and which of them.
+pub(crate) struct Lender {
+    pub person: Person,
+    /// Connections, each with a grant, or with the credential that all share.
+    pub sign_ins: Vec<(Uuid, Option<String>)>,
 }
 
 impl GitHubAccess {
@@ -62,7 +74,82 @@ impl GitHubAccess {
             shared: shared.clone(),
             api_base: api_base.clone(),
             provider: global_provider(&state.config).ok()?,
+            local: state.config.deployment_mode == DeploymentMode::LocalTrusted,
         })
+    }
+
+    /// What git needs for the repository of this address and id, from the
+    /// first of these sign-ins that reaches it now; else why there is none.
+    pub(super) async fn login(
+        &self,
+        store: &Store,
+        run: &HeartbeatRun,
+        lender: &Lender,
+        address: &str,
+        chosen: &str,
+        cancelled: &CancellationToken,
+    ) -> Result<Login, String> {
+        let shared = self.shared.apart();
+        let caller = SkillScanCaller {
+            company_id: run.company_id,
+            caller_id: format!("run:{}", run.id),
+        };
+        let person = &lender.person;
+        // For the record of who used the secret.
+        let actor = Actor::Agent {
+            agent_id: run.agent_id,
+            company_id: run.company_id,
+            responsible_user_id: person
+                .user
+                .clone()
+                .unwrap_or_else(|| LOCAL_BOARD.to_owned()),
+            run_id: Some(run.id),
+            relayed_human_user_id: None,
+        };
+        let sign_ins = SkillScanFallback {
+            store,
+            provider: &self.provider,
+            shared: &shared,
+            base_url: &self.api_base,
+            caller: &caller,
+            actor: &actor,
+        };
+        let name = address.strip_prefix(WEB).unwrap_or_default();
+        let path = format!("/repos{name}");
+        let mut why = "No GitHub sign-in reaches it any more.".to_owned();
+        for (connection_id, grant_id) in &lender.sign_ins {
+            // One that is refused is renewed when it is asked for again.
+            for again in [true, false] {
+                let reader = sign_ins.reader_for(person, *connection_id, grant_id.as_deref());
+                let reader = match reader.await {
+                    Ok(Some(reader)) => reader,
+                    Ok(None) => break,
+                    Err(err) => {
+                        why = err.to_string();
+                        break;
+                    }
+                };
+                match reader.reader.api_path(&path, cancelled).await {
+                    Ok(found) if is_meant(&found, name, chosen) => {
+                        if let Some(token) = reader.token() {
+                            return Ok(Login::new(address, token));
+                        }
+                        break;
+                    }
+                    Ok(_) => {
+                        why = "GitHub has another repository there than the one that was chosen."
+                            .to_owned();
+                        break;
+                    }
+                    Err(err) if again && is_refreshable(&err) => {}
+                    Err(err) => {
+                        why = format!("The sign-in that may be used does not reach it: {err}");
+                        break;
+                    }
+                }
+            }
+        }
+        Err(why)
     }
 }
 
@@ -70,7 +157,7 @@ impl GitHubAccess {
 #[derive(Clone, Default)]
 pub struct RunHost {
     home: Option<PathBuf>,
-    github: Option<GitHubAccess>,
+    pub(super) github: Option<GitHubAccess>,
 }
 
 impl RunHost {
@@ -234,12 +321,12 @@ impl Checkouts<'_> {
         }
         // Anybody who may change the project can write an address, agents too.
         // Who gave the sign-in did not mean those.
-        if workspace.repository_id.is_none() {
+        let Some(chosen) = &workspace.repository_id else {
             return Err(private(
                 "A sign-in is used only for repositories chosen from the list of the project. \
                  Choose it there, then try again.",
             ));
-        }
+        };
         let (store, company_id) = (self.store, self.run.company_id);
         let project_id = workspace.project_id;
         let none = "Let the project use a GitHub sign-in that reaches it, then try again.";
@@ -252,55 +339,17 @@ impl Checkouts<'_> {
         {
             return Err(private(none));
         }
-        let shared = github.shared.apart();
-        let caller = SkillScanCaller {
-            company_id,
-            caller_id: format!("project:{project_id}"),
-        };
-        let actor = Actor::Agent {
-            agent_id: self.agent.id,
-            company_id,
-            responsible_user_id: given.user_id.clone(),
-            run_id: Some(self.run.id),
-            relayed_human_user_id: None,
-        };
-        let sign_ins = SkillScanFallback {
-            store,
-            provider: &github.provider,
-            shared: &shared,
-            base_url: &github.api_base,
-            caller: &caller,
-            actor: &actor,
-        };
         // They gave it themselves, so it is not the agent that asks.
-        let giver = Person {
-            user: Some(given.user_id),
-            trusted: false,
-            by_agent: false,
+        let lender = Lender {
+            person: Person {
+                user: Some(given.user_id),
+                trusted: false,
+                by_agent: false,
+            },
+            sign_ins: vec![(given.connection_id, Some(given.grant_id))],
         };
-        let name = address.strip_prefix(WEB).unwrap_or_default();
-        let path = format!("/repos{name}");
-        let mut again = true;
-        loop {
-            let reader = sign_ins.reader_for(&giver, given.connection_id, Some(&given.grant_id));
-            let reader = reader.await.map_err(|err| private(&err.to_string()))?;
-            let reader = reader.ok_or_else(|| private(none))?;
-            match reader.reader.api_path(&path, self.cancelled).await {
-                Ok(found) => {
-                    let token = reader.token().filter(|_| is_meant(&found, name, workspace));
-                    let token = token.ok_or_else(|| {
-                        private("GitHub has another repository there than the one that was chosen.")
-                    })?;
-                    return Ok(Login::new(address, token));
-                }
-                // It is renewed when it is asked for again.
-                Err(err) if again && is_refreshable(&err) => again = false,
-                Err(err) => {
-                    let why = format!("The sign-in the project may use does not reach it: {err}");
-                    return Err(private(&why));
-                }
-            }
-        }
+        let login = github.login(store, self.run, &lender, address, chosen, self.cancelled);
+        login.await.map_err(|why| private(&why))
     }
 
     async fn is_trusted(&self) -> Result<bool, StoreError> {
@@ -315,11 +364,10 @@ impl Checkouts<'_> {
 
 /// Whether GitHub speaks of the repository of this name, and of the one that
 /// was chosen.
-fn is_meant(found: &Value, name: &str, workspace: &TaskFolder) -> bool {
+fn is_meant(found: &Value, name: &str, chosen: &str) -> bool {
     let named = found["full_name"].as_str().unwrap_or_default();
     let id = found["id"].as_u64().map(|id| id.to_string());
-    let same_id = id.is_some() && id == workspace.repository_id;
-    same_id && named.eq_ignore_ascii_case(name.trim_start_matches('/'))
+    id.as_deref() == Some(chosen) && named.eq_ignore_ascii_case(name.trim_start_matches('/'))
 }
 
 #[cfg(test)]
@@ -334,7 +382,7 @@ mod tests {
             ("https://git.example.test", API, false),
             (WEB, "https://git.example.test/api/v3", false),
         ] {
-            let home = std::env::temp_dir().join(format!("paperclip-p36-{}", uuid::Uuid::new_v4()));
+            let home = std::env::temp_dir().join(format!("paperclip-p36-{}", Uuid::new_v4()));
             let config = crate::config::Config::from_getter(move |key| match key {
                 "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
                 _ => None,

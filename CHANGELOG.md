@@ -55,6 +55,8 @@
 - A connected GitHub account stays connected: its sign-in is renewed before
   it ends, or when GitHub refuses it. When GitHub does not renew it, the
   connection says that somebody has to sign in again.
+- Somebody can add a private repository to a single task, chosen from the
+  list of those they reach at GitHub. It is fetched with their sign-in.
 - A project can be given repositories of GitHub from a list of those that
   somebody's own sign-ins reach. The same list is there for skills, where it
   never worked, and neither did the list of branches.

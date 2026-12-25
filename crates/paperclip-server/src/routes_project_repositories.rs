@@ -236,12 +236,16 @@ mod tests {
 
     use paperclip_adapters::git_login::Login;
     use paperclip_db::project_workspaces::TaskFolder;
+    use paperclip_db::workspace_repositories::{
+        AskedRepository, ChosenBy, LOCAL_BOARD, RepositoryPlace, WorkspaceRepository,
+    };
     use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::auth::{BoardSource, sha256_hex};
     use crate::services::project_checkout::{Checkouts, GitHubAccess, RunHost};
     use crate::services::secrets::global_provider;
+    use crate::services::workspace_repositories::Fetching;
 
     const AT: &str = "2026-01-01T00:00:00.000Z";
 
@@ -682,6 +686,7 @@ mod tests {
             shared: world.state.skill_scan_shared.clone(),
             api_base: world.state.config.github_api_base_url.clone(),
             provider: global_provider(&world.state.config).unwrap(),
+            local: false,
         };
         let home = std::env::temp_dir();
         let host = RunHost::at(&home).with_github(Some(github));
@@ -759,6 +764,127 @@ mod tests {
         assert!(why.contains("work is trusted"), "{why}");
         let why = checkouts.have(&secret, address, false).await.err().unwrap();
         assert!(why.to_string().contains("work is trusted"), "{why}");
+    }
+
+    /// What a repository is fetched with that somebody chose for one task.
+    #[tokio::test]
+    async fn a_task_gets_what_a_person_chose_for_it() {
+        let world = World::new("PRLF").await;
+        let store = &world.state.store;
+        let company = world.company;
+        let (task, actors) = world.runs_for(&world.ben).await;
+        let choose = async |actor: &Actor| {
+            crate::routes_task_workspace::chosen_from_list(&world.state, actor, company, "11").await
+        };
+        let (url, by_ann) = choose(&world.ann).await.unwrap();
+        assert_eq!(url, "https://github.com/acme/secret");
+        for actor in [&world.ben, &actors[0]] {
+            let refused = choose(actor).await;
+            assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        }
+        let Actor::Agent {
+            agent_id, run_id, ..
+        } = &actors[0]
+        else {
+            panic!("no agent");
+        };
+        let agent = store.get_agent(*agent_id).await.unwrap();
+        let work = store.get_run(run_id.unwrap()).await.unwrap();
+        let issue = store.get_issue(task).await.unwrap();
+        let mut github = GitHubAccess {
+            shared: world.state.skill_scan_shared.clone(),
+            api_base: world.state.config.github_api_base_url.clone(),
+            provider: global_provider(&world.state.config).unwrap(),
+            local: false,
+        };
+        let home = std::env::temp_dir();
+        let host = RunHost::at(&home).with_github(Some(github.clone()));
+        github.local = true;
+        let local = RunHost::at(&home).with_github(Some(github));
+        let never = CancellationToken::new();
+        let fetching = |host| Fetching {
+            store,
+            agent: &agent,
+            run: &work,
+            issue: &issue,
+            until: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            cancelled: &never,
+            host,
+        };
+        let ask = async |key: &str, chosen: Option<ChosenBy>| {
+            let asked = AskedRepository {
+                company_id: company,
+                issue_id: task,
+                place: RepositoryPlace::Task(task),
+                identity: url.clone(),
+                url: url.clone(),
+                relative_path: "x".to_owned(),
+                reference: "HEAD".to_owned(),
+                key: key.to_owned(),
+                chosen,
+                absent_since: None,
+            };
+            let answer = store.ask_for_repository(&asked).await.unwrap();
+            answer.repository().clone()
+        };
+        let refused = async |wanted: &WorkspaceRepository| {
+            let found = fetching(&host).login(wanted).await;
+            found.unwrap_err().to_string()
+        };
+        // An address alone, as an agent can give it, uses nobody's sign-in.
+        let written = ask("a", None).await;
+        let why = refused(&written).await;
+        assert!(why.contains("can choose it from the list"), "{why}");
+        store
+            .leave_repository(written.id, Some("repository_preparation_failed"))
+            .await
+            .unwrap();
+        // Chosen later, the same request goes on with it, and stays so.
+        let chosen = ask("b", Some(by_ann.clone())).await;
+        assert_eq!((chosen.id, &*chosen.state), (written.id, "pending"));
+        assert_eq!(ask("c", None).await.chosen_by_user_id, Some(by_ann.user_id));
+        let login = fetching(&host).login(&chosen).await.unwrap();
+        assert!(login == Login::new(&url, "ghu_ann"));
+        let mut other = chosen.clone();
+        other.catalog_repository_id = Some("99".to_owned());
+        let why = refused(&other).await;
+        assert!(why.contains("another repository"), "{why}");
+        // Ben does not reach it, and a board without users is only there on a
+        // local installation.
+        other.catalog_repository_id = Some("11".to_owned());
+        other.chosen_by_user_id = Some(world.ben.browser_user_id().unwrap().to_string());
+        let why = refused(&other).await;
+        assert!(why.contains("does not reach it"), "{why}");
+        other.chosen_by_user_id = Some(LOCAL_BOARD.to_owned());
+        let gone = "cannot use it here any more";
+        assert!(refused(&other).await.contains(gone));
+        let found = fetching(&local).login(&other).await;
+        assert!(!found.unwrap_err().to_string().contains(gone));
+        // Nor once whoever chose it is gone, signed out, or sees no task.
+        for (over, back) in [
+            (
+                "UPDATE company_memberships SET status = 'archived'",
+                "UPDATE company_memberships SET status = 'active'",
+            ),
+            (
+                "UPDATE connection_grants SET status = 'revoked'",
+                "UPDATE connection_grants SET status = 'active'",
+            ),
+            (
+                "UPDATE issues SET visibility = 'private'",
+                "UPDATE issues SET visibility = 'open'",
+            ),
+            (
+                "UPDATE agents SET permissions = \
+                 '{\"authorizationPolicy\":{\"trustPreset\":\"low_trust_review\"}}'",
+                "UPDATE agents SET permissions = '{}'",
+            ),
+        ] {
+            run(&world.state, over, &[]).await;
+            assert!(fetching(&host).login(&chosen).await.is_err(), "{over}");
+            run(&world.state, back, &[]).await;
+            assert!(fetching(&host).login(&chosen).await.is_ok(), "{back}");
+        }
     }
 
     #[tokio::test]

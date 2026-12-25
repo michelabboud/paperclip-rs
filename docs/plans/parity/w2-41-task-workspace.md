@@ -124,6 +124,16 @@ repositories, which are put below that folder before a run begins.
 - T-25 A task under another one takes over the requests in the folder of that
   one for its first run, as in TS, but only from one that is open: others can
   read the task below than the one above.
+- T-20 A person can choose a repository for a task from the list of what they
+  reach at GitHub (P36). Who chose it and the id GitHub gave it are saved, no
+  login. A run fetches it as anybody could, or else with a sign-in that person
+  may use at that moment, after GitHub confirms name and id, while they are a
+  member who sees the task, and only for work that is trusted.
+- T-21 Agents do not choose from the list; TS lets them. They have no
+  credentials of their own yet (BACKLOG), and an address they write uses
+  nobody's sign-in.
+- T-22 What a person chose is not passed on to tasks below, as an agent can
+  place tasks there. The run says so. TS passes it on.
 
 ## Evidence
 

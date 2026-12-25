@@ -23,8 +23,11 @@ const OTHER_REF: &str = "This repository was already asked for with another ref,
      key for another repository. What is there is not put on another ref.";
 
 const COLUMNS: &str = "id, company_id, execution_workspace_id, task_id, requested_by_issue_id, \
-     repository_identity, catalog_repository_id, repo_url, relative_path, requested_ref, \
+     repository_identity, catalog_repository_id, chosen_by_user_id, repo_url, relative_path, requested_ref, \
      pinned_commit, branch_name, request_keys, state, failure_code, created_at, updated_at";
+
+/// Who chooses on a local installation, which has no users.
+pub const LOCAL_BOARD: &str = "local-board";
 
 /// Where they are put.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +59,11 @@ pub struct WorkspaceRepository {
     pub requested_by_issue_id: Option<Uuid>,
     /// Its address, for comparing.
     pub repository_identity: String,
+    /// The id GitHub gave it, when somebody chose it from a list.
     pub catalog_repository_id: Option<String>,
+    /// That person, or [`LOCAL_BOARD`].
+    #[serde(skip)]
+    pub chosen_by_user_id: Option<String>,
     pub repo_url: String,
     pub relative_path: String,
     pub requested_ref: String,
@@ -71,6 +78,21 @@ pub struct WorkspaceRepository {
     pub updated_at: String,
 }
 
+/// A person chose it from the list of what they reach at GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenBy {
+    pub repository_id: String,
+    pub user_id: String,
+}
+
+/// What the first run of a task takes over from the one above.
+#[derive(Debug, Default)]
+pub struct Inherited {
+    pub taken: Vec<WorkspaceRepository>,
+    /// The addresses of those a person chose for that task alone.
+    pub left: Vec<String>,
+}
+
 /// What somebody asks for.
 #[derive(Debug, Clone)]
 pub struct AskedRepository {
@@ -82,6 +104,7 @@ pub struct AskedRepository {
     pub relative_path: String,
     pub reference: String,
     pub key: String,
+    pub chosen: Option<ChosenBy>,
     /// When nothing is in its place on the disk: the `updated_at` of the one
     /// that was asked for before, as it was read before that was looked at.
     pub absent_since: Option<String>,
@@ -118,6 +141,7 @@ fn read(row: &sqlx::any::AnyRow) -> StoreResult<WorkspaceRepository> {
         requested_by_issue_id: opt_uuid(row, "requested_by_issue_id")?,
         repository_identity: text(row, "repository_identity")?,
         catalog_repository_id: opt_text(row, "catalog_repository_id")?,
+        chosen_by_user_id: opt_text(row, "chosen_by_user_id")?,
         repo_url: text(row, "repo_url")?,
         relative_path: text(row, "relative_path")?,
         requested_ref: text(row, "requested_ref")?,
@@ -166,7 +190,8 @@ async fn add(
         task_id: task,
         requested_by_issue_id: Some(asked.issue_id),
         repository_identity: asked.identity.clone(),
-        catalog_repository_id: None,
+        catalog_repository_id: asked.chosen.as_ref().map(|one| one.repository_id.clone()),
+        chosen_by_user_id: asked.chosen.as_ref().map(|one| one.user_id.clone()),
         repo_url: asked.url.clone(),
         relative_path: asked.relative_path.clone(),
         requested_ref: asked.reference.clone(),
@@ -180,9 +205,9 @@ async fn add(
     };
     sqlx::query(
         "INSERT INTO execution_workspace_repositories (id, company_id, execution_workspace_id, \
-         task_id, requested_by_issue_id, repository_identity, repo_url, relative_path, \
-         requested_ref, request_keys, state, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+         task_id, requested_by_issue_id, repository_identity, catalog_repository_id, \
+         chosen_by_user_id, repo_url, relative_path, requested_ref, request_keys, state, \
+         created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
     )
     .bind(new.id.to_string())
     .bind(new.company_id.to_string())
@@ -190,6 +215,8 @@ async fn add(
     .bind(task.map(|id| id.to_string()))
     .bind(asked.issue_id.to_string())
     .bind(&new.repository_identity)
+    .bind(&new.catalog_repository_id)
+    .bind(&new.chosen_by_user_id)
     .bind(&new.repo_url)
     .bind(&new.relative_path)
     .bind(&new.requested_ref)
@@ -309,6 +336,20 @@ impl Store {
             now.failure_code = None;
             now.pinned_commit = None;
             now.branch_name = None;
+            now.updated_at.clone_from(&stamp);
+        }
+        // One that is not there yet can be fetched for whoever chose it last.
+        if let Some(chosen) = &asked.chosen
+            && (found.pinned_commit.is_none()
+                || asked.absent_since.as_ref() == Some(&found.updated_at))
+            && !is_fetched_now(&mut tx, found).await?
+        {
+            now.catalog_repository_id = Some(chosen.repository_id.clone());
+            now.chosen_by_user_id = Some(chosen.user_id.clone());
+            if now.state == "needs_repair" {
+                "pending".clone_into(&mut now.state);
+                now.failure_code = None;
+            }
             now.updated_at = stamp;
         }
         if !now.request_keys.contains(&asked.key) {
@@ -319,7 +360,8 @@ impl Store {
         if now != *found {
             sqlx::query(
                 "UPDATE execution_workspace_repositories SET requested_ref = ?, state = ?, \
-                 failure_code = ?, pinned_commit = ?, branch_name = ?, request_keys = ?, \
+                 failure_code = ?, pinned_commit = ?, branch_name = ?, \
+                 catalog_repository_id = ?, chosen_by_user_id = ?, request_keys = ?, \
                  updated_at = ? WHERE id = ?",
             )
             .bind(&now.requested_ref)
@@ -327,6 +369,8 @@ impl Store {
             .bind(&now.failure_code)
             .bind(&now.pinned_commit)
             .bind(&now.branch_name)
+            .bind(&now.catalog_repository_id)
+            .bind(&now.chosen_by_user_id)
             .bind(serde_json::json!(now.request_keys).to_string())
             .bind(&now.updated_at)
             .bind(now.id.to_string())
@@ -438,13 +482,14 @@ impl Store {
     /// A task that is placed under another one begins with the repositories
     /// that one asked for in its own folder, when both are in the same project
     /// and that one is open, as others can read this one than that. Only for
-    /// the first run.
+    /// the first run. What a person chose was for that task: an agent can
+    /// place others under it.
     pub async fn inherit_repositories(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
         run_id: Uuid,
-    ) -> StoreResult<Vec<WorkspaceRepository>> {
+    ) -> StoreResult<Inherited> {
         let mut tx = self.begin_write().await?;
         let hidden = private_project("p");
         let sql = format!(
@@ -462,19 +507,23 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
         let Some(row) = row else {
-            return Ok(Vec::new());
+            return Ok(Inherited::default());
         };
         let place = RepositoryPlace::Task(issue_id);
         if !all_in(&mut tx, company_id, place).await?.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Inherited::default());
         }
         let above = super::parse_uuid("id", &row.try_get::<String, _>("id")?)?;
         let stamp = fmt_time(now());
-        let mut taken = Vec::new();
+        let mut inherited = Inherited::default();
         let mut asked_above = all_in(&mut tx, company_id, RepositoryPlace::Task(above)).await?;
         // Not one that is known not to come.
         asked_above.retain(|one| one.state != "needs_repair");
         for one in asked_above {
+            if one.chosen_by_user_id.is_some() {
+                inherited.left.push(one.repo_url);
+                continue;
+            }
             let asked = AskedRepository {
                 company_id,
                 issue_id,
@@ -484,12 +533,13 @@ impl Store {
                 relative_path: one.relative_path,
                 reference: one.requested_ref,
                 key: format!("inherited:{}", one.id),
+                chosen: None,
                 absent_since: None,
             };
-            taken.push(add(&mut tx, &asked, &stamp).await?);
+            inherited.taken.push(add(&mut tx, &asked, &stamp).await?);
         }
         tx.commit().await?;
-        Ok(taken)
+        Ok(inherited)
     }
 
     /// `standard`, `ask`, `planning` or `skill_test`.
