@@ -554,12 +554,13 @@ mod tests {
             .unwrap()
             .1;
         let kind = "claude_local".parse().unwrap();
+        let plain = json!({});
         let other = w.state.store.create_agent(
             w.company,
             "Other",
             AgentRole::General,
             &kind,
-            &json!({}),
+            &plain,
             None,
             false,
         );

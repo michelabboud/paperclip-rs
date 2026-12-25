@@ -193,16 +193,17 @@ mod tests {
         async fn ann_did(&self, task: Uuid, action: &str) {
             // Times are told apart by the millisecond.
             tokio::time::sleep(Duration::from_millis(5)).await;
+            let (task, nothing) = (task.to_string(), json!({}));
             let filed = self.state.store.log_activity(
                 self.company,
                 "user",
                 "ann",
                 action,
                 "issue",
-                &task.to_string(),
+                &task,
                 None,
                 None,
-                &json!({}),
+                &nothing,
             );
             filed.await.unwrap();
             tokio::time::sleep(Duration::from_millis(5)).await;
