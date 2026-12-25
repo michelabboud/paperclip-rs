@@ -15,7 +15,7 @@ that stops the run at work, and which other tasks a task waits for.
 
 **`PATCH /issues/:id`** also takes
 - `comment` with `commentClientRequestId`, `attachmentIds`, `reopen`, `resume` and `interrupt`. All that can be refused is, before anything is
-  saved or stopped, also a circle, files that are not there and a request made before. The change comes first, then the comment, so that its agent hears it only where the task still is to be worked on. With a `status` of
+  saved, also a circle, files that are not there and a request made before; and a run is stopped only once the change is saved. The change comes first, then the comment, so that its agent hears it only where the task still is to be worked on. With a `status` of
   its own the comment does not take up the task again. A comment and nothing else is allowed wherever a comment of its own is. The answer has
   the `comment`.
 - `blockedByIssueIds`, all of them. In the feed as `issue.blockers_updated`. Its agent is woken when nothing is left to wait for.
