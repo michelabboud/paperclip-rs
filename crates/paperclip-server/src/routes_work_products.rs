@@ -67,7 +67,7 @@ const PRODUCT_TYPES: &[&str] = &[
     "artifact",
     "document",
 ];
-const PRODUCT_STATUSES: &[&str] = &[
+pub(crate) const PRODUCT_STATUSES: &[&str] = &[
     "active",
     "ready_for_review",
     "approved",
@@ -78,13 +78,13 @@ const PRODUCT_STATUSES: &[&str] = &[
     "archived",
     "draft",
 ];
-const REVIEW_STATES: &[&str] = &[
+pub(crate) const REVIEW_STATES: &[&str] = &[
     "none",
     "needs_board_review",
     "approved",
     "changes_requested",
 ];
-const HEALTH_STATUSES: &[&str] = &["unknown", "healthy", "unhealthy"];
+pub(crate) const HEALTH_STATUSES: &[&str] = &["unknown", "healthy", "unhealthy"];
 
 const REVIEW_DOC_MAX_BYTES: usize = 512 * 1024;
 
@@ -640,6 +640,12 @@ fn parse_product_payload(body: &Value, is_create: bool) -> Result<ParsedPayload,
         Some(_) => return Err(invalid_payload()),
     };
     Ok(ParsedPayload { fields, body_run })
+}
+
+/// The fields of a new one as they are written, or none when it cannot be one.
+pub(crate) fn product_fields(said: &Value) -> Option<Map<String, Value>> {
+    let parsed = parse_product_payload(said, true).ok()?;
+    Some(parsed.fields)
 }
 
 /// Resolve the effective `createdByRunId` (W2-05). Outer

@@ -44,6 +44,7 @@ pub mod github_renewal;
 pub mod heartbeat;
 pub(crate) mod import_jobs;
 pub mod import_transfers;
+pub(crate) mod imported_tasks;
 mod known_models;
 pub(crate) mod link_previews;
 pub mod live_runs;

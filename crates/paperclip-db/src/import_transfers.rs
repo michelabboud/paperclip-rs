@@ -489,6 +489,7 @@ mod tests {
                 projects: &[],
                 goals: &[],
                 issues: &[],
+                parts: None,
                 ciphertexts: &none,
                 transfer: Some(id),
             };

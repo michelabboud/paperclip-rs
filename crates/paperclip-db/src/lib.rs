@@ -48,6 +48,7 @@ pub mod fast_responses;
 pub mod feedback_votes;
 pub mod grant_renewal;
 pub mod import_transfers;
+pub mod imported_tasks;
 pub mod inbox_agents;
 mod instance_log;
 pub mod issue_privacy;
@@ -2674,6 +2675,7 @@ impl Store {
             projects: project_inputs,
             goals: goal_inputs,
             issues: issue_inputs,
+            parts: None,
             ciphertexts: secret_ciphertexts,
             transfer: None,
         };
@@ -2693,6 +2695,7 @@ impl Store {
             projects: project_inputs,
             goals: goal_inputs,
             issues: issue_inputs,
+            parts,
             ciphertexts: secret_ciphertexts,
             transfer,
         } = brought;
@@ -3822,7 +3825,15 @@ impl Store {
         // stay NULL/skipped silently here (route warned);
         // the only in-tx abort is an unresolved skip target.
         let mut issue_results: Vec<Value> = Vec::with_capacity(issue_inputs.len());
+        let mut routine_results: Vec<Value> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
         if !issue_inputs.is_empty() {
+            let mut contents = match parts {
+                Some(parts) => {
+                    Some(imported_tasks::Contents::of(&mut tx, company_id, parts, &stamp).await?)
+                }
+                None => None,
+            };
             // Only projects the caller may read can be matched by name.
             let project_rows =
                 readable_projects_tx(&mut tx, company_id, scope, "id, name, goal_id").await?;
@@ -3949,6 +3960,16 @@ impl Store {
                                 Some("pending_approval") | Some("terminated")
                             )
                         });
+                    if input["routine"].is_object() {
+                        let Some(contents) = &mut contents else {
+                            return Err(invalid(format!(
+                                "issue_inputs[{index}] repeats, and nobody says who brings it in"
+                            )));
+                        };
+                        let place = (project_id, assignee_agent_id);
+                        routine_results.push(contents.put_routine(&mut tx, input, place).await?);
+                        continue;
+                    }
                     // Step 3: goal derive (project goal NULL
                     // wins; projectless takes the earliest goal).
                     let goal_id: Option<Uuid> = match project_id {
@@ -4100,6 +4121,9 @@ impl Store {
                         .await?;
                     }
                 }
+                if let (Some(contents), "created") = (&mut contents, result_action) {
+                    contents.put(&mut tx, issue_uuid, input).await?;
+                }
                 issue_ids_by_slug
                     .entry(slug.clone())
                     .or_insert_with(|| issue_uuid.to_string());
@@ -4107,6 +4131,9 @@ impl Store {
                 issue_results.push(serde_json::json!({
                     "slug": slug, "id": issue_uuid, "title": title, "action": result_action,
                 }));
+            }
+            if let Some(contents) = contents {
+                warnings = contents.warnings();
             }
             // Step 7: parent second pass (batch map only).
             // Edges are accepted in listed order; an edge that
@@ -4267,7 +4294,7 @@ impl Store {
         tx.commit().await?;
         Ok(serde_json::json!({
             "agents": results, "projects": project_results, "goals": goal_results,
-            "issues": issue_results,
+            "issues": issue_results, "routines": routine_results, "warnings": warnings,
         }))
     }
 

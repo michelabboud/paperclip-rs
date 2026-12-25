@@ -4,6 +4,7 @@ use serde_json::Value;
 use sqlx::AnyConnection;
 use uuid::Uuid;
 
+use crate::imported_tasks::TaskParts;
 use crate::resource_visibility::ReadScope;
 use crate::{Store, StoreError, StoreResult, fmt_time, new_id, now};
 
@@ -32,6 +33,8 @@ pub struct Brought<'a> {
     pub projects: &'a [Value],
     pub goals: &'a [Value],
     pub issues: &'a [Value],
+    /// What goes with the tasks. Without it they only have their texts.
+    pub parts: Option<TaskParts<'a>>,
     pub ciphertexts: &'a std::collections::BTreeMap<String, String>,
     /// The upload that all of it came in. It is over in the same change.
     pub transfer: Option<Uuid>,
@@ -151,6 +154,7 @@ mod tests {
     use paperclip_domain::AgentStatus;
     use serde_json::json;
 
+    use super::imported_tasks::TaskParts;
     use super::*;
 
     #[test]
@@ -183,6 +187,7 @@ mod tests {
                 projects: &[],
                 goals: &[],
                 issues: &[],
+                parts: None,
                 ciphertexts: &none,
                 transfer: None,
             };

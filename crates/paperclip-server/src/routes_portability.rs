@@ -15,9 +15,9 @@
 //! deferred loud 422). Phase 19 A2 adds the import issues wave
 //! on the same routes (`issues[]` manifest entries, preview
 //! `issuePlans` unconditional create, single-tx apply via
-//! `import_apply_atomic` issue inputs; export issues and the
-//! recurring/labels/documents/workProducts/attachments/monitor
-//! sub-shapes stay deferred loud per contract 5.2 pins 2/6).
+//! `import_apply_atomic` issue inputs; export issues stays
+//! deferred loud). P82 adds what tasks have besides their texts,
+//! and routines for those that repeat (`services/imported_tasks.rs`).
 //!
 //! Gate for every route: board (after `require_company`) or a
 //! same-company CEO agent (upstream `assertSameCompanyCeoAgentOrBoard`,
@@ -40,6 +40,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
 use base64::Engine;
+use paperclip_db::imported_tasks::TaskParts;
 use paperclip_db::loops::{Above, Before};
 use paperclip_db::new_companies::{Brought, NewCompany};
 use paperclip_domain::appearance::Appearance;
@@ -59,8 +60,10 @@ use crate::services::agent_accounts::{self, Named};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::Owner;
+use crate::services::authorization::issue_creator;
 use crate::services::built_in_skills;
 use crate::services::company_package::{self, clean_path};
+use crate::services::imported_tasks::{Reads, Rules, colors, repeats};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -1256,6 +1259,8 @@ struct ImportValidation {
     project_plans: Vec<Value>,
     goal_plans: Vec<Value>,
     issue_plans: Vec<Value>,
+    /// The rules of each of those plans, or null when it is done once.
+    issue_rules: Vec<Value>,
 }
 
 /// Trimmed non-empty string field of a manifest entry.
@@ -2273,13 +2278,14 @@ async fn validate_import(
     // Issue plans (Phase 19 A2, contract 5.2 pins 1-2):
     // EVERY manifest issue is an unconditional `create` (no
     // lookup, no collision check; `skip` never emitted).
-    // Recurring issues ALSO push a loud deferred error so
-    // apply aborts 422 with zero writes (A19-7 default).
+    // Those that repeat become routines; what is wrong with their
+    // rules is an error, so that apply aborts 422 with zero writes.
     // agent_safe policy errors carry the exact upstream
     // strings. `nameOverrides` apply AFTER the loop (Rust
     // projects/goals precedent; recorded divergence from the
     // upstream dead-loop no-op, A19-5).
     let mut issue_plans: Vec<Value> = Vec::new();
+    let (mut rules, mut issue_rules) = (Rules::default(), Vec::new());
     if include["issues"].as_bool() == Some(true) {
         let manifest_issues = manifest_value["issues"].as_array();
         for entry in manifest_issues.into_iter().flatten() {
@@ -2289,14 +2295,14 @@ async fn validate_import(
                 continue;
             }
             let title = trimmed_string(entry, "title").unwrap_or_else(|| slug.clone());
-            let recurring = entry.get("recurring").and_then(Value::as_bool) == Some(true)
-                || entry.get("routine").is_some_and(|v| !v.is_null())
-                || entry.get("legacyRecurrence").is_some_and(|v| !v.is_null());
-            if recurring {
-                errors.push(format!(
-                    "Issue \"{slug}\" routine import is deferred in the bounded portability slice"
-                ));
-            }
+            let recurring = repeats(entry);
+            issue_rules.push(match recurring {
+                true => {
+                    let planned = name_overrides.get(&slug).unwrap_or(&title);
+                    rules.read(entry, &slug, planned)
+                }
+                false => Value::Null,
+            });
             if entry
                 .get("executionWorkspaceSettings")
                 .is_some_and(|v| !v.is_null())
@@ -2312,23 +2318,6 @@ async fn validate_import(
                 errors.push(format!(
                     "Safe import does not allow task {slug} assigneeAdapterOverrides."
                 ));
-            }
-            if let Some(triggers) = entry
-                .get("routine")
-                .and_then(|routine| routine.get("triggers"))
-                .and_then(Value::as_array)
-            {
-                for trigger in triggers {
-                    let kind = trigger
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if kind != "schedule" {
-                        errors.push(format!(
-                            "Safe import does not allow routine task {slug} {kind} triggers."
-                        ));
-                    }
-                }
             }
             issue_plans.push(json!({
                 "slug": slug,
@@ -2354,6 +2343,8 @@ async fn validate_import(
             }
         }
     }
+    errors.append(&mut rules.errors);
+    warnings.append(&mut rules.warnings);
     Ok(ImportValidation {
         errors,
         warnings,
@@ -2366,6 +2357,7 @@ async fn validate_import(
         project_plans,
         goal_plans,
         issue_plans,
+        issue_rules,
     })
 }
 
@@ -2594,7 +2586,8 @@ async fn prepare_import(
     include_goals: bool,
     goal_plans: &[Value],
     include_issues: bool,
-    issue_plans: &[Value],
+    (issue_plans, issue_rules): (&[Value], &[Value]),
+    files: &Map<String, Value>,
 ) -> Result<PreparedImport, ApiError> {
     let picked: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let mut warnings: Vec<String> = Vec::new();
@@ -3310,9 +3303,11 @@ async fn prepare_import(
         {
             existing_agent_status.insert(agent_slug(&agent), enum_string(&agent.status));
         }
-        let batch_issue_slugs: HashSet<String> = issue_plans
-            .iter()
-            .filter_map(|plan| plan.get("slug").and_then(Value::as_str).map(str::to_owned))
+        // Those that repeat are no tasks, so that nothing waits for them.
+        let once = issue_plans.iter().zip(issue_rules);
+        let once = once.filter(|(_, rules)| rules.is_null());
+        let batch_issue_slugs: HashSet<String> = once
+            .filter_map(|(plan, _)| plan.get("slug").and_then(Value::as_str).map(str::to_owned))
             .collect();
         // Workspace keys minted by THIS apply's projects
         // section, per project manifest slug (create plans
@@ -3374,7 +3369,8 @@ async fn prepare_import(
         // (listed order; edges that would close a cycle
         // through already-accepted edges warn-and-skip).
         let (mut above, mut before) = (Above::default(), Before::default());
-        for plan in issue_plans {
+        let mut reads = Reads::from(files);
+        for (plan, rules) in issue_plans.iter().zip(issue_rules) {
             let slug = plan
                 .get("slug")
                 .and_then(Value::as_str)
@@ -3439,6 +3435,24 @@ async fn prepare_import(
                     }
                 }
             }
+            if rules.is_object() {
+                if !assignee_resolved {
+                    warnings.push(format!(
+                        "Routine {slug} was imported without an assignee and will stay paused until one is set."
+                    ));
+                }
+                issue_inputs.push(json!({
+                    "slug": slug,
+                    "title": planned_title,
+                    "action": "create",
+                    "description": description,
+                    "priority": priority,
+                    "project_manifest_slug": project_slug,
+                    "assignee_agent_slug": assignee_slug,
+                    "routine": rules,
+                }));
+                continue;
+            }
             if status.as_deref() == Some("in_progress") && !assignee_resolved {
                 warnings.push(format!(
                     "Task {slug} was downgraded to todo because its assignee could not be imported as assignable work."
@@ -3475,55 +3489,8 @@ async fn prepare_import(
                     ));
                 }
             }
-            // Pin-6 deferred sub-shapes: loud warnings, the
-            // issue still creates, zero rows for the shape.
-            let mut labels = deduped_strings(entry.get("labelNames"));
-            let mut known: HashSet<String> = labels.iter().cloned().collect();
-            if let Some(ids) = entry.get("labelIds").and_then(Value::as_array) {
-                for item in ids {
-                    let text = match item {
-                        Value::String(text) => {
-                            let text = text.trim();
-                            if text.is_empty() {
-                                None
-                            } else {
-                                Some(text.to_owned())
-                            }
-                        }
-                        Value::Null => None,
-                        other => Some(other.to_string()),
-                    };
-                    if let Some(text) = text
-                        && known.insert(text.clone())
-                    {
-                        labels.push(text);
-                    }
-                }
-            }
-            if !labels.is_empty() {
-                warnings.push(format!(
-                    "Task \"{slug}\" labels ({}) were not imported because issue labels are deferred in the bounded portability slice.",
-                    labels.join(", ")
-                ));
-            }
-            if entry
-                .get("documents")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty())
-            {
-                warnings.push(format!(
-                    "Task \"{slug}\" documents were not imported because issue documents are deferred in the bounded portability slice."
-                ));
-            }
-            if entry
-                .get("workProducts")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty())
-            {
-                warnings.push(format!(
-                    "Task \"{slug}\" work products were not imported because issue work products are deferred in the bounded portability slice."
-                ));
-            }
+            // Files do not come along yet: loud warnings, the
+            // issue still creates.
             if let Some(attachments) = entry.get("attachments").and_then(Value::as_array) {
                 for attachment in attachments {
                     let name = attachment
@@ -3535,11 +3502,6 @@ async fn prepare_import(
                         "Task \"{slug}\" attachment {name} was skipped because attachment import is deferred in the bounded portability slice."
                     ));
                 }
-            }
-            if entry.get("monitor").is_some_and(|v| !v.is_null()) {
-                warnings.push(format!(
-                    "Task \"{slug}\" monitor was not imported because issue monitors are deferred in the bounded portability slice."
-                ));
             }
             // Preserved timestamps (pin 1): only valid RFC3339
             // values travel; invalid-with-warning (upstream
@@ -3614,7 +3576,7 @@ async fn prepare_import(
                     }));
                 }
             }
-            issue_inputs.push(json!({
+            let mut input = json!({
                 "slug": slug,
                 "title": planned_title,
                 "action": "create",
@@ -3627,15 +3589,12 @@ async fn prepare_import(
                 "assignee_agent_slug": assignee_slug.map(Value::String).unwrap_or(Value::Null),
                 "parent_slug": parent_slug.map(Value::String).unwrap_or(Value::Null),
                 "blocked_by_slugs": blocked_by,
-                "labels": labels,
-                "documents": entry.get("documents").cloned().unwrap_or_else(|| json!([])),
-                "work_products": entry.get("workProducts").cloned().unwrap_or_else(|| json!([])),
-                "attachments": entry.get("attachments").cloned().unwrap_or_else(|| json!([])),
-                "monitor": entry.get("monitor").cloned().unwrap_or(Value::Null),
                 "timestamps": Value::Object(timestamps),
                 "comments": comments_out,
                 "created_by_user_id": created_by,
-            }));
+            });
+            reads.put(&mut input, entry, &mut warnings);
+            issue_inputs.push(input);
         }
     }
     Ok(PreparedImport {
@@ -3759,7 +3718,8 @@ pub(crate) async fn bring_in(
         validation.include["goals"].as_bool() == Some(true),
         &validation.goal_plans,
         validation.include["issues"].as_bool() == Some(true),
-        &validation.issue_plans,
+        (&validation.issue_plans, &validation.issue_rules),
+        &validation.files,
     )
     .await?;
     if !prepared.missing_required.is_empty() {
@@ -3772,6 +3732,10 @@ pub(crate) async fn bring_in(
         for input in &mut prepared.inputs {
             input["paused"] = json!(true);
         }
+        let routines = prepared.issue_inputs.iter_mut();
+        for input in routines.filter(|input| input["routine"].is_object()) {
+            input["routine"]["status"] = json!("paused");
+        }
     }
     let scope = crate::services::authorization::require_read_scope(actor)?;
     let name = match &target {
@@ -3779,11 +3743,19 @@ pub(crate) async fn bring_in(
         Target::New { name, .. } => new_name(state, name.as_deref(), &validation.manifest).await?,
     };
     let written = write_first_files(state, company_id, &validation, &mut prepared).await?;
+    let (reader, by) = (board_user_id(actor), issue_creator(actor));
+    let colors = colors(&validation.manifest);
     let brought = Brought {
         agents: &prepared.inputs,
         projects: &prepared.project_inputs,
         goals: &prepared.goal_inputs,
         issues: &prepared.issue_inputs,
+        parts: Some(TaskParts {
+            colors: &colors,
+            files: &validation.files,
+            by: &by,
+            reader: &reader,
+        }),
         ciphertexts: &prepared.ciphertexts,
         transfer,
     };
@@ -3814,6 +3786,8 @@ pub(crate) async fn bring_in(
     let results = |kind: &str| applied[kind].as_array().map_or(&[][..], Vec::as_slice);
     let mut warnings = validation.warnings;
     warnings.append(&mut prepared.warnings);
+    let more = results("warnings").iter().filter_map(Value::as_str);
+    warnings.extend(more.map(str::to_owned));
     // Activity parity (upstream logs company.imported after apply;
     // failure there never un-commits the import).
     let entity_id = company_id.to_string();
@@ -3833,6 +3807,7 @@ pub(crate) async fn bring_in(
                 "agentCount": results("agents").len(),
                 "projectCount": results("projects").len(),
                 "issueCount": results("issues").len(),
+                "routineCount": results("routines").len(),
                 "warningCount": warnings.len(),
                 "companyAction": if is_new { "created" } else { "none" },
                 "importMode": "agent_safe",
@@ -3870,7 +3845,7 @@ pub(crate) async fn bring_in(
         "goals": shown("goals", "title", &validation.goal_plans),
         "issues": shown("issues", "title", &validation.issue_plans),
         "skills": [],
-        "routines": [],
+        "routines": results("routines"),
         "envInputs": if env_inputs.is_array() { env_inputs.clone() } else { json!([]) },
         "warnings": warnings,
     })))

@@ -1022,6 +1022,9 @@ async fn get_document_revision(
 
 // -- document write handlers -------------------------------------------------
 
+/// In characters.
+pub(crate) const LONGEST_DOCUMENT: usize = 524_288;
+
 struct UpsertInput {
     title: Option<String>,
     body: String,
@@ -1044,7 +1047,7 @@ fn parse_upsert(body: &Value) -> Result<UpsertInput, ApiError> {
         _ => return Err(validation("missing or invalid required field: body")),
     };
     let normalized = normalize_multiline(&raw_body);
-    if char_count(&normalized) > 524_288 {
+    if char_count(&normalized) > LONGEST_DOCUMENT {
         return Err(validation("field body exceeds 524288 characters"));
     }
     Ok(UpsertInput {

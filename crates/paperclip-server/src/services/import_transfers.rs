@@ -31,6 +31,8 @@ const FOLDER: &str = "import-transfers";
 /// So long somebody may leave an upload before it goes.
 const KEPT_FOR: time::Duration = time::Duration::DAY;
 const LOOK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// When the database was busy.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
 /// An ended one is remembered for so long.
 const REMEMBERED_FOR: time::Duration = time::Duration::days(30);
 /// Nobody writes a part for so long.
@@ -380,7 +382,8 @@ async fn give_back(state: &AppState) -> Result<(), ApiError> {
 /// End uploads that nobody went on with, and take away the parts of all that are
 /// over.
 async fn sweep(state: &AppState) -> Result<(), ApiError> {
-    give_back(state).await?;
+    // What cannot be given back now does not keep the rest from being tidied up.
+    let given = give_back(state).await;
     let now = OffsetDateTime::now_utc();
     let store = &state.store;
     store.cancel_idle_import_transfers(now - KEPT_FOR).await?;
@@ -415,17 +418,19 @@ async fn sweep(state: &AppState) -> Result<(), ApiError> {
     for id in there.into_iter().filter(|id| !open.contains(id)) {
         remove(home, id).await;
     }
-    Ok(())
+    given
 }
 
 /// See to uploads that nobody goes on with, until the server ends.
 pub async fn watch(state: AppState, shutdown: CancellationToken) {
     loop {
+        let mut next = LOOK_INTERVAL;
         if let Err(err) = sweep(&state).await {
             tracing::warn!(%err, "uploads that nobody goes on with are left");
+            next = LOOK_AGAIN;
         }
         tokio::select! {
-            () = tokio::time::sleep(LOOK_INTERVAL) => {}
+            () = tokio::time::sleep(next) => {}
             () = shutdown.cancelled() => return,
         }
     }

@@ -2,6 +2,8 @@
 //! connection stopped it (P81). Mirrors `/companies/import/transfers` of TS
 //! `routes/companies.ts`.
 
+use std::time::Duration;
+
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -35,6 +37,8 @@ const MOST_PARTS: usize = 4096;
 const LARGEST_PART: i64 = 64 * 1024 * 1024;
 /// How large the list of so many parts gets.
 const LARGEST_DECLARATION: usize = 2 * 1024 * 1024;
+/// What is said beside an upload is short, and holds room for a package.
+const LONGEST_SAYING: Duration = Duration::from_secs(60);
 /// Of one person. Somebody who begins another one gives up the oldest.
 const MOST_OPEN: usize = 3;
 
@@ -291,7 +295,7 @@ fn lacks(missing: &[usize]) -> Response {
 
 /// What is said beside an upload. It is only read once there is room for it.
 async fn said_in(body: Body) -> Result<Vec<u8>, ApiError> {
-    let read = tokio::time::timeout(LONGEST_UPLOAD, read_body(body, LARGEST_META)).await;
+    let read = tokio::time::timeout(LONGEST_SAYING, read_body(body, LARGEST_META)).await;
     let read = read.map_err(|_| ApiError::bad_request("The request took too long"))??;
     read.ok_or_else(|| ApiError::PayloadTooLarge("The request is too large".to_owned()))
 }
@@ -346,7 +350,14 @@ async fn preview(
     // The room stays taken for as long as something is done, also when whoever
     // asked is gone.
     let shows = async move {
-        let mut sent = open(&state, &transfer, said, room).await?;
+        let mut sent = match open(&state, &transfer, said, room).await {
+            Ok(sent) => sent,
+            Err(err) => {
+                // The files go when an upload ends.
+                require_open_transfer(&own(&state, &actor, &id).await?)?;
+                return Err(err);
+            }
+        };
         let target = target_of(&state, &actor, &mut sent.body, false).await?;
         show(&state, &actor, &target, sent.body, sent.room).await
     };

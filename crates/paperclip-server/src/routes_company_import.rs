@@ -671,6 +671,160 @@ pub(crate) mod tests {
         ("multipart/form-data; boundary=sep".to_owned(), all)
     }
 
+    const TASKS: &str = "
+labels:
+  - name: bug
+    color: \"#ff0000\"
+tasks:
+  launch:
+    labels: [\"bug\", \"later\"]
+    documents:
+      - key: plan
+        title: The plan
+        path: tasks/launch/plan.md
+    workProducts:
+      - type: pull_request
+        provider: github
+        title: A change
+        url: https://example.com/pull/1
+    monitor:
+      notes: Is it built
+      scheduledBy: assignee
+      hadSchedule: true
+  after:
+    blockedBy: [\"launch\", \"daily\"]
+routines:
+  daily:
+    catchUpPolicy: skip_missed
+    triggers:
+      - kind: schedule
+        cronExpression: \"0 9 * * *\"
+        timezone: Europe/Berlin
+";
+
+    /// A package whose tasks have all that comes along.
+    fn with_tasks() -> Value {
+        let mut files = files();
+        files[".paperclip.yaml"] = json!(format!("{SETTINGS}{TASKS}"));
+        let task = |head: &str| json!(format!("---\n{head}\n---\nDo it."));
+        files["tasks/launch/TASK.md"] = task("name: Launch\nassignee: ada");
+        files["tasks/launch/plan.md"] = json!("First\r\nthen");
+        files["tasks/after/TASK.md"] = task("name: After");
+        files["tasks/daily/TASK.md"] = task("name: Daily\nassignee: ada");
+        files["tasks/weekly/TASK.md"] = task(
+            "name: Weekly\nschedule:\n  recurrence:\n    frequency: weekly\n  startsAt: 2026-01-01T08:30:00Z",
+        );
+        files
+    }
+
+    #[tokio::test]
+    async fn tasks_come_with_all_they_have() {
+        let server = Server::new(&[]).await;
+        let sent = |target: Value| {
+            json!({
+                "source": { "type": "inline", "files": with_tasks() },
+                "include": { "issues": true }, "target": target,
+            })
+        };
+        let new = sent(json!({ "mode": "new_company" }));
+        let (status, told) = server.sends_json("/preview", &new).await;
+        assert_eq!((status, &told["errors"]), (200, &json!([])), "{told}");
+        let (status, told) = server.sends_json("", &new).await;
+        assert_eq!(status, 200, "{told}");
+        assert_eq!(told["issues"].as_array().unwrap().len(), 2, "{told}");
+        let routines = told["routines"].as_array().unwrap();
+        let [daily, weekly] = &routines[..] else {
+            panic!("{told}")
+        };
+        assert_eq!(
+            (&daily["slug"], &daily["status"], &weekly["status"]),
+            (&json!("daily"), &json!("active"), &json!("paused"))
+        );
+        let warnings = told["warnings"].to_string();
+        for part in [
+            "blocker daily was skipped",
+            "for 1 tasks that were waiting",
+            "weekly has no assignee",
+        ] {
+            assert!(warnings.contains(part), "{part}: {warnings}");
+        }
+
+        let store = &server.state.store;
+        let company = Uuid::parse_str(told["companyId"].as_str().unwrap()).unwrap();
+        let id = |of: &Value| Uuid::parse_str(of["id"].as_str().unwrap()).unwrap();
+        let named = |slug: &str| {
+            let all = told["issues"].as_array().unwrap();
+            id(all.iter().find(|one| one["slug"] == slug).unwrap())
+        };
+        let launch = named("launch");
+        let labels = store.list_labels(company).await.unwrap();
+        let labels: Vec<_> = labels
+            .iter()
+            .map(|label| (label["name"].as_str(), label["color"].as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (Some("bug"), Some("#ff0000")),
+                (Some("later"), Some("#6366f1"))
+            ]
+        );
+        let plan = store.get_issue_document_by_key(launch, "plan").await;
+        let plan = plan.unwrap().unwrap();
+        assert_eq!(
+            (&plan["title"], &plan["body"]),
+            (&json!("The plan"), &json!("First\nthen"))
+        );
+        let monitor = store.task_monitor(launch).await.unwrap().unwrap();
+        assert!(!monitor.is_scheduled && monitor.next_check_at.is_none());
+        assert_eq!(monitor.what.notes.as_deref(), Some("Is it built"));
+        let count = async |table: &str, of: Uuid| -> i64 {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE issue_id = ?");
+            let count = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(of.to_string());
+            count.fetch_one(store.pool()).await.unwrap()
+        };
+        assert_eq!(count("issue_labels", launch).await, 2);
+        assert_eq!(count("issue_work_products", launch).await, 1);
+        // Nothing of it is news to whoever brought it in.
+        assert_eq!(count("issue_inbox_archives", launch).await, 1);
+        assert_eq!(count("issue_inbox_archives", named("after")).await, 1);
+        let triggers = store.list_routine_triggers(id(daily)).await.unwrap();
+        let triggers = json!(triggers);
+        assert_eq!(triggers[0]["cronExpression"], "0 9 * * *");
+        assert!(triggers[0]["nextRunAt"].is_string(), "{triggers}");
+        let triggers = json!(store.list_routine_triggers(id(weekly)).await.unwrap());
+        assert_eq!(triggers[0]["cronExpression"], "30 8 * * 4");
+
+        // Once more into the same company, whose labels stay as they are.
+        sqlx::query("UPDATE labels SET color = '#00ff00' WHERE name = 'bug'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let mut again = sent(json!({ "mode": "existing_company", "companyId": company }));
+        again["pauseAutomations"] = json!(true);
+        let (status, told) = server.sends_json("", &again).await;
+        assert_eq!(status, 200, "{told}");
+        assert_eq!(store.list_labels(company).await.unwrap().len(), 2);
+        assert_eq!(told["routines"][0]["status"], "paused");
+        let warnings = told["warnings"].to_string();
+        assert!(
+            warnings.contains("the color that they have here: bug"),
+            "{warnings}"
+        );
+
+        // With rules that cannot be kept, nothing is written.
+        let mut wrong = new.clone();
+        let settings = wrong.pointer_mut("/source/files/.paperclip.yaml").unwrap();
+        *settings = json!(
+            settings
+                .as_str()
+                .unwrap()
+                .replace("0 9 * * *", "0 9 31 2 *")
+        );
+        assert_eq!(server.sends_json("", &wrong).await.0, 422);
+        assert_eq!(store.list_companies().await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn a_zip_file_becomes_a_company() {
         let server = Server::new(&[]).await;

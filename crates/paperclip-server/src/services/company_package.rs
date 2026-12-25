@@ -440,12 +440,12 @@ pub(crate) fn text_below(raw: &str) -> String {
 
 // -- fields --------------------------------------------------------------------
 
-fn text(value: &Value) -> Option<String> {
+pub(crate) fn text(value: &Value) -> Option<String> {
     let text = value.as_str().map(str::trim);
     text.filter(|text| !text.is_empty()).map(str::to_owned)
 }
 
-fn whole(value: &Value) -> Option<i64> {
+pub(crate) fn whole(value: &Value) -> Option<i64> {
     // `7.0` is one too.
     let number = value.as_f64()?;
     let is_whole = number.fract() == 0.0 && number.abs() < LARGEST_WHOLE;
@@ -465,7 +465,7 @@ fn record(value: &Value) -> Value {
     }
 }
 
-fn items(value: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn items(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
@@ -474,7 +474,7 @@ fn entries(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
 }
 
 /// Every text once, in the order that they are in.
-fn texts(value: &Value) -> Vec<String> {
+pub(crate) fn texts(value: &Value) -> Vec<String> {
     let mut seen = HashSet::new();
     let all = items(value).filter_map(text);
     all.filter(|text| seen.insert(text.clone())).collect()
@@ -510,7 +510,7 @@ fn sidebar(value: &Value) -> Value {
     json!({ "agents": agents, "projects": projects })
 }
 
-fn labels(value: &Value) -> Vec<Value> {
+pub(crate) fn labels(value: &Value) -> Vec<Value> {
     let mut all = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |name: Option<String>, color: &Value| {
@@ -960,7 +960,7 @@ fn project(
     Ok((made, inputs))
 }
 
-fn routine(value: &Value) -> Value {
+pub(crate) fn routine(value: &Value) -> Value {
     let triggers = items(&value["triggers"]).filter_map(|one| {
         Some(json!({
             "kind": text(&one["kind"])?,
@@ -1175,7 +1175,7 @@ fn attachments(value: &Value, warnings: &mut Warnings, of: &str) -> Vec<Value> {
     all
 }
 
-fn work_products(value: &Value) -> Vec<Value> {
+pub(crate) fn work_products(value: &Value) -> Vec<Value> {
     let or = |value: &Value, usual: &str| text(value).unwrap_or_else(|| usual.to_owned());
     let all = items(value).filter_map(|one| {
         Some(json!({
@@ -1195,7 +1195,7 @@ fn work_products(value: &Value) -> Vec<Value> {
     all.collect()
 }
 
-fn monitor(value: &Value) -> Value {
+pub(crate) fn monitor(value: &Value) -> Value {
     let (notes, by) = (text(&value["notes"]), text(&value["scheduledBy"]));
     let had_schedule = value["hadSchedule"].as_bool().unwrap_or(false);
     if notes.is_none() && by.is_none() && !had_schedule {
@@ -1232,6 +1232,10 @@ fn task(
         "recurring": recurring,
         "routine": routine,
         "legacyRecurrence": before,
+        "legacySchedule": before.map(|_| {
+            let schedule = &head["schedule"];
+            json!({ "timezone": text(&schedule["timezone"]), "startsAt": text(&schedule["startsAt"]) })
+        }),
         "labelIds": ids.collect::<Vec<_>>(),
         "labelNames": texts(&more["labels"]),
         "billingCode": text(&more["billingCode"]),

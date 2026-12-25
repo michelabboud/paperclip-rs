@@ -92,9 +92,9 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Longest label of a trigger, as in TS.
-const MAX_TRIGGER_LABEL: usize = 120;
+pub(crate) const MAX_TRIGGER_LABEL: usize = 120;
 /// Longest title of a routine, as in TS.
-const MAX_ROUTINE_TITLE: usize = 200;
+pub(crate) const MAX_ROUTINE_TITLE: usize = 200;
 /// Runs in one answer when nobody says how many, as in TS.
 const DEFAULT_ROUTINE_RUNS: i64 = 50;
 /// Most bytes of a payload put under a task's description.
@@ -103,8 +103,9 @@ const MAX_NOTED_PAYLOAD: usize = 16_384;
 const MAX_IDEMPOTENCY_KEY: usize = 255;
 const GATE_POLICIES: [&str; 2] = ["always", "require_external_activity"];
 const GATE_SCOPES: [&str; 2] = ["company", "project"];
-const CATCH_UP_POLICIES: [&str; 2] = ["skip_missed", "enqueue_missed_with_cap"];
-const CONCURRENCY_POLICIES: [&str; 3] = ["coalesce_if_active", "always_enqueue", "skip_if_active"];
+pub(crate) const CATCH_UP_POLICIES: [&str; 2] = ["skip_missed", "enqueue_missed_with_cap"];
+pub(crate) const CONCURRENCY_POLICIES: [&str; 3] =
+    ["coalesce_if_active", "always_enqueue", "skip_if_active"];
 
 /// Why a routine did not fire.
 fn dispatch_error(err: DispatchError) -> ApiError {

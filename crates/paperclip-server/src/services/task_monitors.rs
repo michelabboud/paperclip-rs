@@ -22,7 +22,7 @@ use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
 
-const LONGEST_NOTES: usize = 500;
+pub(crate) const LONGEST_NOTES: usize = 500;
 const LONGEST_NAME: usize = 120;
 const LONGEST_REF: usize = 500;
 const MOST_ATTEMPTS: i64 = 100;
