@@ -406,7 +406,7 @@ fn part(said: &str, size: u64) -> Option<(u64, u64)> {
     (from <= to).then(|| (from, to - from + 1))
 }
 
-fn disposition(how: &str, name: &str) -> Option<HeaderValue> {
+pub(crate) fn disposition(how: &str, name: &str) -> Option<HeaderValue> {
     let plain = |c: char| match c {
         '"' | '\\' | '%' => '_',
         c if c.is_ascii_graphic() || c == ' ' => c,

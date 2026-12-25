@@ -76,6 +76,7 @@ pub(crate) mod text_provider;
 pub mod trust_preset;
 pub mod workspace_choice;
 pub mod workspace_commands;
+pub mod workspace_files;
 pub mod workspace_policy;
 pub mod workspace_repositories;
 pub mod workspace_services;

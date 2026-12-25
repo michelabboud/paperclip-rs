@@ -1,0 +1,646 @@
+//! Looking at the files of a workspace (W2-10; TS
+//! `services/workspace-file-resources.ts`). An agent writes there as the
+//! same user, so it can put a link anywhere at any moment: a file is opened
+//! part by part without links, along the path that was judged.
+//!
+//! All of it blocks: call it with `blocking`.
+
+use std::fs::{File, Metadata};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use axum::http::StatusCode;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use paperclip_db::fmt_time;
+use paperclip_db::workspace_files::FilePlace;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+use crate::error::ApiError;
+use crate::services::agent_files::{FileError, Folder};
+
+const MOST_TEXT: u64 = 512 * 1024;
+const MOST_MEDIA: u64 = 10 * 1024 * 1024;
+const MOST_PATH: usize = 4096;
+/// Of a file whose name does not say what it is.
+const LOOKED_AT: u64 = 4096;
+const MOST_LOOKED_THROUGH: usize = 5000;
+const MOST_IN_FOLDER: usize = 100_000;
+const MOST_DEPTH: usize = 20;
+const PLAIN: &str = "text/plain; charset=utf-8";
+const ANY: &str = "application/octet-stream";
+
+/// Folders of tools, which are large and say nothing.
+const DENIED: [&str; 15] = [
+    ".git",
+    ".paperclip",
+    "node_modules",
+    ".pnpm-store",
+    ".yarn",
+    ".cache",
+    ".turbo",
+    ".next",
+    ".vite",
+    ".vercel",
+    "dist",
+    "build",
+    "coverage",
+    "runtime-services",
+    ".runtime",
+];
+const SECRETS: [&str; 6] = [
+    "id_rsa",
+    "id_ed25519",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "kubeconfig",
+];
+const TEXTS: [&str; 30] = [
+    "c", "cc", "conf", "cpp", "css", "csv", "go", "h", "java", "js", "json", "jsx", "log", "md",
+    "mjs", "py", "rb", "rs", "sh", "sql", "toml", "ts", "tsx", "txt", "xml", "yaml", "yml", "html",
+    "htm", "svg",
+];
+
+pub(crate) fn refused(why: &str, code: &str) -> ApiError {
+    let status = StatusCode::UNPROCESSABLE_ENTITY;
+    ApiError::detailed(status, why, code, json!({ "code": code }))
+}
+
+fn denied(why: &str, code: &str) -> ApiError {
+    ApiError::detailed(StatusCode::FORBIDDEN, why, code, json!({ "code": code }))
+}
+
+fn outside() -> ApiError {
+    denied(
+        "Workspace file path is outside the workspace",
+        "outside_workspace",
+    )
+}
+
+/// The path from the top of a workspace, without `.` and `..`.
+pub(crate) fn relative(said: &str) -> Result<String, ApiError> {
+    let wrong = |why: &str| Err(refused(why, "invalid_path"));
+    let said = said.trim();
+    let drive = said.as_bytes();
+    if said.is_empty() {
+        return wrong("Workspace file path is required");
+    }
+    if said.len() > MOST_PATH {
+        return wrong("Workspace file path is too long");
+    }
+    if said.contains('\0') {
+        return wrong("Workspace file path contains an invalid character");
+    }
+    if said
+        .get(..7)
+        .is_some_and(|begin| begin.eq_ignore_ascii_case("file://"))
+    {
+        return wrong("File URLs are not supported");
+    }
+    if drive[0].is_ascii_alphabetic() && drive.get(1) == Some(&b':') {
+        return wrong("Windows drive paths are not supported");
+    }
+    if said.starts_with('~') {
+        return wrong("Home-relative paths are not supported");
+    }
+    if said.contains('\\') {
+        return wrong("Workspace file paths must use forward slashes");
+    }
+    if said.starts_with('/') {
+        return wrong("Workspace file path must be relative");
+    }
+    let mut parts = Vec::new();
+    for part in said.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop().ok_or_else(outside)?;
+            }
+            part => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        return Err(outside());
+    }
+    Ok(parts.join("/"))
+}
+
+/// Why nobody sees this path, if so.
+pub(crate) fn hidden(path: &str) -> Option<&'static str> {
+    let path = path.to_lowercase();
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.iter().any(|part| DENIED.contains(part)) {
+        return Some("denied_path_segment");
+    }
+    let name = parts.last().copied().unwrap_or_default();
+    let folder = parts.iter().rev().nth(1).copied().unwrap_or_default();
+    let is_secret = name == ".env"
+        || name.starts_with(".env.")
+        || [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|end| name.ends_with(end))
+        || SECRETS.contains(&name)
+        || parts.iter().any(|part| [".aws", ".ssh"].contains(part))
+        || (folder == ".docker" && name == "config.json")
+        || (folder == ".kube" && name == "config");
+    is_secret.then_some("denied_secret")
+}
+
+pub(crate) fn require_shown(path: &str) -> Result<(), ApiError> {
+    match hidden(path) {
+        Some(code) => Err(denied("Workspace file path is denied by policy", code)),
+        None => Ok(()),
+    }
+}
+
+/// What a name says about a file: its type, and how it can be shown.
+fn kind_of(path: &str) -> Option<(&'static str, &'static str)> {
+    let ending = Path::new(path).extension()?.to_str()?.to_lowercase();
+    Some(match ending.as_str() {
+        "gif" => ("image/gif", "image"),
+        "jpeg" | "jpg" => ("image/jpeg", "image"),
+        "png" => ("image/png", "image"),
+        "webp" => ("image/webp", "image"),
+        "m4v" | "mp4" => ("video/mp4", "video"),
+        "mov" => ("video/quicktime", "video"),
+        "webm" => ("video/webm", "video"),
+        "pdf" => ("application/pdf", "pdf"),
+        "svg" => ("image/svg+xml", "text"),
+        "html" | "htm" => ("text/html", "text"),
+        ending if TEXTS.contains(&ending) => (PLAIN, "text"),
+        _ => return None,
+    })
+}
+
+fn most_of(preview: &str) -> u64 {
+    match preview {
+        "image" | "video" | "pdf" => MOST_MEDIA,
+        _ => MOST_TEXT,
+    }
+}
+
+fn is_text(bytes: &[u8]) -> bool {
+    let is_control = |byte: &&u8| **byte < 32 && !b"\t\n\r".contains(byte);
+    let controls = bytes.iter().filter(is_control).count();
+    !bytes.contains(&0) && (bytes.is_empty() || controls * 50 < bytes.len())
+}
+
+/// A workspace, and its folder as it is on the disk.
+#[derive(Debug, Clone)]
+pub(crate) struct Place {
+    pub about: FilePlace,
+    /// None when it is not on this host.
+    pub root: Option<PathBuf>,
+}
+
+impl Place {
+    /// Those whose folder is there. With `leave_out` the others are passed
+    /// over.
+    pub(crate) fn find(places: Vec<FilePlace>, leave_out: bool) -> Result<Vec<Self>, ApiError> {
+        let mut found = Vec::new();
+        for about in places {
+            let root = match &about.root {
+                None => None,
+                Some(root) => match std::fs::canonicalize(root) {
+                    Ok(root) => Some(root),
+                    Err(_) if leave_out => continue,
+                    Err(_) => return Err(ApiError::not_found("Workspace file not found")),
+                },
+            };
+            found.push(Self { about, root });
+        }
+        Ok(found)
+    }
+
+    /// Of which workspace something is.
+    pub(crate) fn shown(&self) -> Value {
+        json!({
+            "provider": self.about.provider,
+            "workspaceLabel": self.about.label,
+            "workspaceKind": self.about.kind,
+            "workspaceId": self.about.id,
+            "projectId": self.about.project_id,
+            "projectName": self.about.project_name,
+        })
+    }
+
+    fn thing(&self, kind: &str, path: &str) -> Value {
+        let mut shown = self.shown();
+        let end = if kind == "directory" { "/" } else { "" };
+        shown["kind"] = json!(kind);
+        shown["title"] = json!(path.rsplit('/').next());
+        shown["displayPath"] = match &self.about.project_name {
+            Some(name) => json!(format!("{name} / {path}{end}")),
+            None => json!(format!("{path}{end}")),
+        };
+        shown["contentType"] = Value::Null;
+        shown["byteSize"] = Value::Null;
+        shown["previewKind"] = json!("unsupported");
+        shown["capabilities"] = json!({
+            "preview": false, "download": false, "listChildren": kind == "directory",
+        });
+        shown
+    }
+
+    /// A file of a workspace that is somewhere else.
+    pub(crate) fn elsewhere(&self, path: &str) -> Value {
+        let mut shown = self.thing("remote_resource", path);
+        shown["denialReason"] = json!("remote_workspace");
+        shown
+    }
+
+    fn folder(&self, path: &str) -> Value {
+        let mut shown = self.thing("directory", path);
+        shown["denialReason"] = Value::Null;
+        shown
+    }
+
+    /// Where a path leads, if it stays inside and may be seen there.
+    fn reach(&self, path: &str) -> Result<PathBuf, ApiError> {
+        require_shown(path)?;
+        let root = self
+            .root
+            .as_ref()
+            .ok_or_else(|| refused("Workspace is not locally readable", "remote_workspace"))?;
+        let missing = || ApiError::not_found("Workspace file not found");
+        let real = std::fs::canonicalize(root.join(path)).map_err(|_| missing())?;
+        let inside = real.strip_prefix(root).map_err(|_| outside())?;
+        require_shown(inside.to_str().ok_or_else(missing)?)?;
+        Ok(real)
+    }
+
+    pub(crate) fn look_at_folder(&self, path: &str) -> Result<FoundFolder, ApiError> {
+        let real = self.reach(path)?;
+        if !real.is_dir() {
+            return Err(refused(
+                "Workspace path is not a directory",
+                "not_directory",
+            ));
+        }
+        Ok(FoundFolder {
+            shown: self.folder(path),
+            real,
+        })
+    }
+
+    pub(crate) fn look_at_file(&self, path: &str) -> Result<FoundFile, ApiError> {
+        let real = self.reach(path)?;
+        let no_file = || refused("Workspace file is not a regular file", "not_regular_file");
+        if !real.is_file() {
+            return Err(no_file());
+        }
+        let (folder, name) = real.parent().zip(real.file_name()).ok_or_else(no_file)?;
+        let name = name.to_str().ok_or_else(no_file)?;
+        let failed = |err: FileError| match err {
+            FileError::Path | FileError::Link => no_file(),
+            FileError::Limit(_) => refused("Workspace file is too large", "too_large"),
+            FileError::Io(err) => unread(&err),
+        };
+        let missing = || ApiError::not_found("Workspace file not found");
+        let folder = Folder::open(Path::new("/"), folder).map_err(failed)?;
+        let file = folder.ok_or_else(missing)?.open_file(name);
+        let mut file = file.map_err(failed)?.ok_or_else(missing)?;
+        let about = file.metadata().map_err(|err| unread(&err))?;
+        let mut kind = kind_of(path);
+        if kind.is_none() {
+            let begin = read_part(&mut file, LOOKED_AT)?;
+            kind = is_text(&begin).then_some((PLAIN, "text"));
+        }
+        let (content_type, preview) = kind.unwrap_or((ANY, "unsupported"));
+        let denial = if about.len() > most_of(preview) {
+            Some("too_large")
+        } else if preview == "unsupported" {
+            Some("unsupported_content")
+        } else {
+            None
+        };
+        let mut shown = self.thing("file", path);
+        shown["contentType"] = json!(content_type);
+        shown["byteSize"] = json!(about.len());
+        shown["previewKind"] = json!(preview);
+        shown["denialReason"] = json!(denial);
+        shown["capabilities"] = json!({
+            "preview": denial.is_none(), "download": true, "listChildren": false,
+        });
+        Ok(FoundFile {
+            shown,
+            file,
+            size: about.len(),
+            content_type,
+            preview,
+            denial,
+        })
+    }
+
+    fn listed_file(&self, path: &str, about: &Metadata) -> Value {
+        let (content_type, preview) = kind_of(path).unwrap_or((ANY, "unsupported"));
+        let is_shown = preview != "unsupported" && about.len() <= most_of(preview);
+        let mut shown = self.thing("file", path);
+        shown["relativePath"] = json!(path);
+        shown["contentType"] = json!(content_type);
+        shown["byteSize"] = json!(about.len());
+        shown["modifiedAt"] = json!(about.modified().ok().map(stamp));
+        shown["previewKind"] = json!(preview);
+        shown["capabilities"] = json!({
+            "preview": is_shown, "download": true, "listChildren": false,
+        });
+        shown
+    }
+
+    fn listed_folder(&self, path: &str, about: &Metadata) -> Value {
+        let mut shown = self.thing("directory", path);
+        shown["relativePath"] = json!(path);
+        shown["modifiedAt"] = json!(about.modified().ok().map(stamp));
+        shown
+    }
+
+    /// Files by their path, as those that git names. Links are left out.
+    pub(crate) fn list_named(&self, paths: Vec<String>, page: &Page) -> List {
+        let mut list = List {
+            looked_through: paths.len().min(MOST_LOOKED_THROUGH),
+            truncated: paths.len() > MOST_LOOKED_THROUGH,
+            items: Vec::new(),
+        };
+        let Some(root) = &self.root else {
+            return list;
+        };
+        let mut found = Vec::new();
+        for path in paths.into_iter().take(MOST_LOOKED_THROUGH) {
+            if hidden(&path).is_some() || !page.has(&path) || relative(&path).is_err() {
+                continue;
+            }
+            // Nor through a link in one of its folders.
+            let real = root.join(&path);
+            let is_there = std::fs::canonicalize(&real).is_ok_and(|to| to == real);
+            if let Ok(about) = std::fs::symlink_metadata(&real)
+                && is_there
+                && about.is_file()
+            {
+                found.push(self.listed_file(&path, &about));
+            }
+        }
+        found.sort_by_key(|item| by_name(item["relativePath"].as_str().unwrap_or_default()));
+        list.truncated |= found.len() > page.offset + page.limit;
+        let items = found.into_iter().skip(page.offset).take(page.limit);
+        list.items = items.collect();
+        list
+    }
+
+    /// What is directly in a folder, its folders first.
+    pub(crate) fn list_folder(&self, top: &Path, path: &str, page: &Page) -> List {
+        let mut entries = entries_of(top);
+        entries.sort_by_key(|(name, about)| (!about.is_dir(), by_name(name)));
+        let mut list = List::default();
+        let mut found = 0;
+        for (name, about) in entries {
+            list.looked_through += 1;
+            if list.looked_through > MOST_LOOKED_THROUGH {
+                list.truncated = true;
+                break;
+            }
+            let path = below(path, &name);
+            let is_listed = about.is_dir() || about.is_file();
+            if !is_listed || hidden(&path).is_some() || !page.has(&path) {
+                continue;
+            }
+            found += 1;
+            if found <= page.offset {
+                continue;
+            }
+            if list.items.len() >= page.limit {
+                list.truncated = true;
+                break;
+            }
+            list.items.push(match about.is_dir() {
+                true => self.listed_folder(&path, &about),
+                false => self.listed_file(&path, &about),
+            });
+        }
+        list
+    }
+
+    /// The files in a folder and all below it. With `newest` the one that was
+    /// changed last comes first.
+    pub(crate) fn list_all(&self, top: &Path, path: &str, newest: bool, page: &Page) -> List {
+        let mut list = List::default();
+        let mut found = Vec::new();
+        let mut folders = std::collections::VecDeque::new();
+        folders.push_back((top.to_owned(), path.to_owned(), 0));
+        'all: while let Some((real, path, depth)) = folders.pop_front() {
+            let mut entries = entries_of(&real);
+            entries.sort_by_key(|(name, _)| by_name(name));
+            for (name, about) in entries {
+                list.looked_through += 1;
+                if list.looked_through > MOST_LOOKED_THROUGH {
+                    list.truncated = true;
+                    break 'all;
+                }
+                let path = below(&path, &name);
+                if hidden(&path).is_some() {
+                    continue;
+                }
+                if about.is_dir() {
+                    match depth < MOST_DEPTH {
+                        true => folders.push_back((real.join(&name), path, depth + 1)),
+                        false => list.truncated = true,
+                    }
+                } else if about.is_file() && page.has(&path) {
+                    found.push((path, about));
+                    if !newest && found.len() > page.offset + page.limit {
+                        break 'all;
+                    }
+                }
+            }
+        }
+        if newest {
+            let time = |about: &Metadata| about.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            found.sort_by(|(a, one), (b, other)| time(other).cmp(&time(one)).then(a.cmp(b)));
+        }
+        list.truncated |= found.len() > page.offset + page.limit;
+        let items = found.iter().skip(page.offset).take(page.limit);
+        list.items = items
+            .map(|(path, about)| self.listed_file(path, about))
+            .collect();
+        list
+    }
+}
+
+fn stamp(at: SystemTime) -> String {
+    fmt_time(OffsetDateTime::from(at))
+}
+
+fn by_name(name: &str) -> (String, String) {
+    (name.to_lowercase(), name.to_owned())
+}
+
+fn below(folder: &str, name: &str) -> String {
+    match folder {
+        "" => name.to_owned(),
+        folder => format!("{folder}/{name}"),
+    }
+}
+
+/// What is in a folder, and what each is, without following links.
+fn entries_of(folder: &Path) -> Vec<(String, Metadata)> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let entries = entries.take(MOST_IN_FOLDER).filter_map(Result::ok);
+    let entries = entries.filter_map(|entry| {
+        let name = entry.file_name().into_string().ok()?;
+        (!name.contains('\\')).then_some((name, entry.metadata().ok()?))
+    });
+    entries.collect()
+}
+
+fn unread(err: &std::io::Error) -> ApiError {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return refused("Workspace file cannot be read", "unreadable");
+    }
+    ApiError::internal(format!("a workspace file was not read: {err}"))
+}
+
+fn read_part(file: &mut File, most: u64) -> Result<Vec<u8>, ApiError> {
+    use std::io::Seek;
+    let mut bytes = Vec::new();
+    let read = file.by_ref().take(most).read_to_end(&mut bytes);
+    read.map_err(|err| unread(&err))?;
+    file.rewind().map_err(|err| unread(&err))?;
+    Ok(bytes)
+}
+
+pub(crate) struct FoundFolder {
+    pub shown: Value,
+    pub real: PathBuf,
+}
+
+/// An open file. It stays this one, whatever takes its place.
+pub(crate) struct FoundFile {
+    pub shown: Value,
+    pub file: File,
+    pub size: u64,
+    pub content_type: &'static str,
+    preview: &'static str,
+    denial: Option<&'static str>,
+}
+
+impl FoundFile {
+    /// What a page shows of it.
+    pub(crate) fn content(mut self) -> Result<Value, ApiError> {
+        if let Some(code) = self.denial {
+            return Err(refused("Workspace file cannot be previewed", code));
+        }
+        let changed = || refused("Workspace file changed while being read", "file_changed");
+        let before = self.file.metadata().and_then(|about| about.modified());
+        let bytes = read_part(&mut self.file, self.size + 1)?;
+        let after = self.file.metadata().and_then(|about| about.modified());
+        if bytes.len() as u64 != self.size || before.ok() != after.ok() {
+            return Err(changed());
+        }
+        if self.preview != "text" {
+            let content = json!({ "encoding": "base64", "data": STANDARD.encode(&bytes) });
+            return Ok(json!({ "resource": self.shown, "content": content }));
+        }
+        let begin = bytes.len().min(LOOKED_AT as usize);
+        if !is_text(&bytes[..begin]) {
+            return Err(refused(
+                "Workspace file is not a text file",
+                "binary_content",
+            ));
+        }
+        let content = json!({ "encoding": "utf8", "data": String::from_utf8_lossy(&bytes) });
+        Ok(json!({ "resource": self.shown, "content": content }))
+    }
+}
+
+/// Which part of a list is wanted.
+#[derive(Debug, Clone)]
+pub(crate) struct Page {
+    /// In lower case.
+    pub words: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl Page {
+    fn has(&self, path: &str) -> bool {
+        let words = self.words.as_ref();
+        words.is_none_or(|words| path.to_lowercase().contains(words.as_str()))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct List {
+    pub items: Vec<Value>,
+    pub looked_through: usize,
+    pub truncated: bool,
+}
+
+/// Where something was found.
+pub(crate) enum Search<T> {
+    Found(Place, T),
+    /// The workspace that was asked for is not on this host.
+    Elsewhere(Place),
+    /// The task has none.
+    NoPlace,
+    /// None of them is on this host. The first of them.
+    NoneHere(Option<Place>),
+    /// It is in none of them.
+    Missing(ApiError),
+}
+
+/// Look for something in each place. In `any` of them the first that has it
+/// is taken; else what the only one says counts.
+pub(crate) fn search<T>(
+    places: Vec<Place>,
+    any: bool,
+    look: impl Fn(&Place) -> Result<T, ApiError>,
+) -> Result<Search<T>, ApiError> {
+    if places.is_empty() {
+        return Ok(Search::NoPlace);
+    }
+    let (mut elsewhere, mut missing) = (None, None);
+    for place in places {
+        if place.root.is_none() {
+            if !any {
+                return Ok(Search::Elsewhere(place));
+            }
+            elsewhere.get_or_insert(place);
+            continue;
+        }
+        match look(&place) {
+            Ok(found) => return Ok(Search::Found(place, found)),
+            Err(ApiError::NotFound(why)) if any => missing = Some(ApiError::NotFound(why)),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(missing.map_or(Search::NoneHere(elsewhere), Search::Missing))
+}
+
+/// Look for it in the workspaces of other projects. Only one may have it.
+pub(crate) fn search_others<T>(
+    places: Vec<Place>,
+    look: impl Fn(&Place) -> Result<T, ApiError>,
+) -> Result<Option<(Place, T)>, ApiError> {
+    let mut found = None;
+    for place in places.into_iter().filter(|place| place.root.is_some()) {
+        let one = match look(&place) {
+            Ok(one) => one,
+            Err(ApiError::NotFound(_)) => continue,
+            Err(err) => return Err(err),
+        };
+        if found.replace((place, one)).is_some() {
+            let code = "ambiguous_workspace_path";
+            return Err(ApiError::detailed(
+                StatusCode::CONFLICT,
+                "Workspace path matched multiple project workspaces",
+                code,
+                json!({ "code": code, "matchCount": 2 }),
+            ));
+        }
+    }
+    Ok(found)
+}
