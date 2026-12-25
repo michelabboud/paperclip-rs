@@ -4,7 +4,6 @@
 //! What a provider says when it fails is never passed on: it can repeat the
 //! question or the credential.
 
-use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +23,9 @@ const SUB_CENTS_PER_DOLLAR: f64 = 1e9;
 /// No question costs this much, so it is not believed.
 const MOST_DOLLARS: f64 = 10_000.0;
 const MOST_ID: usize = 250;
+/// Both providers round to two digits.
+const ROUNDED: f64 = 0.005;
+const TOLERANCE: f64 = 1e-6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionProvider {
@@ -313,34 +315,47 @@ fn share(value: &Value) -> Option<f64> {
     value.as_f64().filter(|share| (0.0..=1.0).contains(share))
 }
 
-/// How likely each answer is, by its name. `Some(None)` when it is not said.
-fn shares(raw: &Value, is_known: impl Fn(&str) -> bool) -> Option<Option<Value>> {
-    let name = |value: &Value| match value {
-        Value::String(name) => Some(name.clone()),
-        Value::Number(level) => Some(level.to_string()),
-        _ => None,
-    };
-    let pairs: Vec<(Option<String>, &Value)> = match raw {
+/// How likely each of the answers is, in their order. `Some(None)` when it is
+/// not said, `None` when it cannot be true: each has one, and they make 1.
+fn shares(raw: &Value, names: &[String]) -> Option<Option<Vec<f64>>> {
+    let found: Vec<(String, f64)> = match raw {
         Value::Null => return Some(None),
         Value::Array(all) => {
-            let one = |one: &'_ Value| name(&one["value"]);
-            all.iter()
-                .map(|raw| (one(raw), &raw["probability"]))
-                .collect()
+            let one = |one: &Value| {
+                let name = match &one["value"] {
+                    Value::String(name) => name.clone(),
+                    Value::Number(level) => level.to_string(),
+                    _ => return None,
+                };
+                Some((name, share(&one["probability"])?))
+            };
+            all.iter().map(one).collect::<Option<_>>()?
         }
         Value::Object(all) => {
-            let all = all.iter();
-            all.map(|(name, share)| (Some(name.clone()), share))
-                .collect()
+            let one = |(name, raw): (&String, &Value)| Some((name.clone(), share(raw)?));
+            all.iter().map(one).collect::<Option<_>>()?
         }
         _ => return None,
     };
-    let mut found = BTreeMap::new();
-    for (name, raw) in pairs {
-        let name = name.filter(|name| is_known(name))?;
-        found.insert(name, share(raw)?);
+    if found.len() != names.len() {
+        return None;
     }
-    Some(Some(json!(found)))
+    let in_order = names.iter().map(|name| {
+        let found = found.iter().find(|(known, _)| known == name)?;
+        Some(found.1)
+    });
+    let in_order: Vec<f64> = in_order.collect::<Option<_>>()?;
+    let sum: f64 = in_order.iter().sum();
+    let off = names.len() as f64 * ROUNDED + TOLERANCE;
+    ((sum - 1.0).abs() <= off).then_some(Some(in_order))
+}
+
+fn by_name(names: &[String], shares: &[f64]) -> Value {
+    let named = names.iter().zip(shares);
+    let named: Map<_, _> = named
+        .map(|(name, share)| (name.clone(), json!(share)))
+        .collect();
+    Value::Object(named)
 }
 
 /// The answer to a question, when it is one that was asked for.
@@ -356,22 +371,34 @@ fn answer(question: &Question, raw: &Value) -> Option<Value> {
             json!({ "type": "boolean", "probability": share(&raw[field])? })
         }
         Ask::Choice(choices) if kind == "choice" => {
-            let is_known = |name: &str| choices.iter().any(|(value, _)| *value == name);
-            let choice = raw["choice"].as_str().filter(|choice| is_known(choice))?;
+            let names: Vec<String> = choices.iter().map(|one| one.0.to_owned()).collect();
+            let choice = raw["choice"].as_str()?;
+            let at = names.iter().position(|name| name == choice)?;
             let mut found = json!({ "type": "choice", "choice": choice });
-            if let Some(shares) = shares(&raw["probabilities"], is_known)? {
-                found["probabilities"] = shares;
+            if let Some(shares) = shares(&raw["probabilities"], &names)? {
+                // It chose what is most likely.
+                if shares.iter().any(|share| *share > shares[at] + TOLERANCE) {
+                    return None;
+                }
+                found["probabilities"] = by_name(&names, &shares);
             }
             found
         }
         Ask::Score(levels) if kind == "score" => {
-            let is_known = |name: &str| (0..levels.len()).any(|at| at.to_string() == name);
+            let names: Vec<String> = (0..levels.len()).map(|at| at.to_string()).collect();
             let most = levels.len().saturating_sub(1) as f64;
             let score = raw["score"].as_f64();
             let score = score.filter(|score| (0.0..=most).contains(score))?;
             let mut found = json!({ "type": "score", "score": score });
-            if let Some(shares) = shares(&raw["probabilities"], is_known)? {
-                found["probabilities"] = shares;
+            if let Some(shares) = shares(&raw["probabilities"], &names)? {
+                // It is the middle of the levels, as likely as they are.
+                let at = |(at, share): (usize, &f64)| at as f64 * share;
+                let mean: f64 = shares.iter().enumerate().map(at).sum();
+                let off: f64 = (0..levels.len()).map(|at| at as f64 * ROUNDED).sum();
+                if (mean - score).abs() > off + ROUNDED + TOLERANCE {
+                    return None;
+                }
+                found["probabilities"] = by_name(&names, &shares);
             }
             found
         }
@@ -482,7 +509,8 @@ pub(crate) mod tests {
               "probabilities": [{ "value": "billing", "probability": 0.9 },
                                 { "value": "technical", "probability": 0.1 }] },
             { "type": "score", "name": "severity", "score": 0.1,
-              "probabilities": [{ "value": 0, "probability": 0.9 }, { "value": 1, "probability": 0.1 }] },
+              "probabilities": [{ "value": 0, "probability": 0.9 }, { "value": 1, "probability": 0.1 },
+                                { "value": 2, "probability": 0 }] },
         ] })
     }
 
@@ -492,7 +520,7 @@ pub(crate) mod tests {
             "billing": { "type": "noul", "noul": 0.99 },
             "team": { "type": "choice", "choice": "billing", "confidence": 0.85,
                       "probabilities": { "billing": 0.9, "technical": 0.1 } },
-            "severity": { "type": "score", "score": 0.1, "probabilities": { "0": 0.9, "1": 0.1 } },
+            "severity": { "type": "score", "score": 0.1, "probabilities": { "0": 0.9, "1": 0.1, "2": 0 } },
         } })
     }
 
@@ -575,10 +603,18 @@ pub(crate) mod tests {
         assert_eq!(wrong(|all| all["severity"]["score"] = json!(3)), failed);
         assert_eq!(wrong(|all| all["more"] = json!({})), failed);
         assert_eq!(wrong(|all| *all = json!({})), failed);
-        assert_eq!(
-            wrong(|all| all["team"]["probabilities"] = json!({ "x": 1 })),
-            failed
-        );
+        for shares in [
+            json!({ "billing": 1 }),
+            json!({ "billing": 0.9, "other": 0.1 }),
+            json!({ "billing": 0.9, "technical": 0.9 }),
+            json!({ "billing": 0.1, "technical": 0.9 }),
+        ] {
+            let mut body = from_openrouter();
+            body["answers"]["team"]["probabilities"] = shares;
+            let found = after(DecisionProvider::OpenRouter, 200, body);
+            assert_eq!(found.error, failed);
+        }
+        assert_eq!(wrong(|all| all["severity"]["score"] = json!(1)), failed);
         let refused = wrong(|all| all["billing"] = json!({ "type": "refusal" }));
         assert_eq!(refused, Some("refused"));
     }
