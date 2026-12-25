@@ -62,8 +62,8 @@ pub(crate) struct Has {
 /// From where a skill is, as the rules of a company name it.
 pub(crate) type Origin = (&'static str, Option<String>);
 
-/// Where the skills go.
-pub(crate) struct Place<'a> {
+/// The skills of the company that they go to, and its rules.
+pub(crate) struct Library<'a> {
     pub company: Uuid,
     pub has: &'a [Has],
     /// Keep a skill that is there instead of bringing it in with another name.
@@ -228,13 +228,17 @@ fn refusal(slug: &str, kind: &str, one: &Value, files: &[(String, String)]) -> O
 
 impl ImportedSkills {
     /// Decide what becomes of the skills of a package.
-    pub(crate) fn plan(manifest: &Value, files: &Map<String, Value>, place: &Place<'_>) -> Self {
+    pub(crate) fn plan(
+        manifest: &Value,
+        files: &Map<String, Value>,
+        library: &Library<'_>,
+    ) -> Self {
         let mut plan = Self::default();
-        let mut keys: HashSet<String> = place.has.iter().map(|has| has.key.clone()).collect();
-        let mut slugs: HashSet<String> = place.has.iter().map(|has| has.slug.clone()).collect();
+        let mut keys: HashSet<String> = library.has.iter().map(|has| has.key.clone()).collect();
+        let mut slugs: HashSet<String> = library.has.iter().map(|has| has.slug.clone()).collect();
         let mut of_key: HashMap<&str, &Has> = HashMap::new();
         let mut of_slug: HashMap<&str, &Has> = HashMap::new();
-        for has in place.has {
+        for has in library.has {
             of_key.entry(&has.key).or_insert(has);
             of_slug.entry(&has.slug).or_insert(has);
         }
@@ -260,7 +264,7 @@ impl ImportedSkills {
             // Without a key of its own it is one of this company.
             let key = match said.contains('/') {
                 true => said.clone(),
-                false => format!("company/{}/{said}", place.company),
+                false => format!("company/{}/{said}", library.company),
             };
             if !came.insert(key.clone()) {
                 left_out("another one of the package has the same key");
@@ -293,7 +297,7 @@ impl ImportedSkills {
                 continue;
             }
             let origin = origin_of(one);
-            if place.denied.contains(&origin) {
+            if library.denied.contains(&origin) {
                 left_out("the company does not let you bring in skills from there");
                 continue;
             }
@@ -308,7 +312,7 @@ impl ImportedSkills {
                 plan.errors.push(why);
                 continue;
             }
-            if let Some(has) = conflict.filter(|has| place.skips && has.is_seen) {
+            if let Some(has) = conflict.filter(|has| library.skips && has.is_seen) {
                 let why = json!("Existing skill matched; skip strategy.");
                 told("skipped", json!(has.id), (&has.key, &has.slug), why);
                 plan.warnings.push(format!(
@@ -327,7 +331,7 @@ impl ImportedSkills {
             let (id, mut action, mut reason) = (paperclip_domain::new_id(), "created", Value::Null);
             if conflict.is_some() {
                 new_slug = free(&slug, &slugs);
-                new_key = free(&format!("company/{}/{new_slug}", place.company), &keys);
+                new_key = free(&format!("company/{}/{new_slug}", library.company), &keys);
                 metadata.insert("importedFromSkillKey".to_owned(), json!(said));
                 metadata.insert("importedFromSkillSlug".to_owned(), json!(slug));
                 action = "renamed";
@@ -363,15 +367,20 @@ impl ImportedSkills {
         found.map(String::as_str)
     }
 
-    /// Say which skills of an agent nobody has.
-    pub(crate) fn miss(&mut self, agent: &Value, has: &[Has]) {
-        let slug = agent["slug"].as_str().unwrap_or_default();
-        for said in texts(&agent["skills"]) {
-            let is_there = |has: &Has| has.is_seen && (has.key == said || has.slug == said);
-            if self.here(&said).is_none() && !has.iter().any(is_there) {
-                self.warnings.push(format!(
-                    "Agent {slug} references skill {said}, but that skill is not present in the package."
-                ));
+    /// Say which skills of these agents nobody has.
+    pub(crate) fn miss<'a>(&mut self, agents: impl Iterator<Item = &'a Value>, has: &[Has]) {
+        let seen = has.iter().filter(|has| has.is_seen);
+        let there: HashSet<&str> = seen
+            .flat_map(|has| [has.key.as_str(), has.slug.as_str()])
+            .collect();
+        for agent in agents {
+            let slug = agent["slug"].as_str().unwrap_or_default();
+            for said in texts(&agent["skills"]) {
+                if self.here(&said).is_none() && !there.contains(said.as_str()) {
+                    self.warnings.push(format!(
+                        "Agent {slug} references skill {said}, but that skill is not present in the package."
+                    ));
+                }
             }
         }
     }
@@ -464,13 +473,13 @@ mod tests {
         has: &[Has],
         skips: bool,
     ) -> ImportedSkills {
-        let place = Place {
+        let library = Library {
             company: Uuid::nil(),
             has,
             skips,
             denied: &HashSet::from([("url", Some("https://bad.example".to_owned()))]),
         };
-        ImportedSkills::plan(&json!({ "skills": skills }), files, &place)
+        ImportedSkills::plan(&json!({ "skills": skills }), files, &library)
     }
 
     fn done(plan: &ImportedSkills) -> Vec<(&str, &str)> {
@@ -521,7 +530,7 @@ mod tests {
                 json!([flies, dives, swims, "gone", "deep"])
             );
             plan.warnings.clear();
-            plan.miss(&agent, &there);
+            plan.miss(std::iter::once(&agent), &there);
             assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
             assert_eq!(plan.written(&files).len(), if skips { 2 } else { 3 });
         }

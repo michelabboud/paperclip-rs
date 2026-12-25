@@ -64,7 +64,7 @@ use crate::services::authorization::{assert_skill_import_authorized, issue_creat
 use crate::services::built_in_skills;
 use crate::services::company_package::{self, MOST_WARNINGS, clean_path};
 use crate::services::imported_files::{ImportedFiles, take_back, wrong_blobs};
-use crate::services::imported_skills::{self, Has, ImportedSkills, Place};
+use crate::services::imported_skills::{self, Has, ImportedSkills, Library};
 use crate::services::imported_tasks::{Reads, Rules, colors, repeats};
 use crate::services::skill_access::{skill_visibility, skill_visible};
 use crate::services::skill_publish::normalize_agent_url_key;
@@ -2426,21 +2426,17 @@ async fn plan_skills(
     let manifest = validation.manifest.take();
     let files = std::mem::take(&mut validation.files);
     let plans = move || {
-        let place = Place {
+        let library = Library {
             company,
             has: &has,
             skips,
             denied: &denied,
         };
-        let mut plan = ImportedSkills::plan(&manifest, &files, &place);
-        for agent in manifest["agents"].as_array().into_iter().flatten() {
-            if agent["slug"]
-                .as_str()
-                .is_some_and(|slug| picked.contains(slug))
-            {
-                plan.miss(agent, &has);
-            }
-        }
+        let mut plan = ImportedSkills::plan(&manifest, &files, &library);
+        let agents = manifest["agents"].as_array().into_iter().flatten();
+        let is_picked = |slug: &str| picked.contains(slug);
+        let agents = agents.filter(|agent| agent["slug"].as_str().is_some_and(is_picked));
+        plan.miss(agents, &has);
         Ok((plan, manifest, files))
     };
     let (mut plan, manifest, files) = blocking(plans).await?;

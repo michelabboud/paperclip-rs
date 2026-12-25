@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Skills of a package come along when it is brought in, and its agents have those
+  that the package gives them. The rules of the company for skills count here too.
 - Attachments, pictures in texts and the logo of a package come along when it is
   brought in. A package whose files are not what their names say is refused.
 - Tasks that are brought in from a package keep their labels, documents and
