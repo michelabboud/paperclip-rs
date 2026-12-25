@@ -39,7 +39,7 @@ use crate::services::trust_preset::{
     IssueTrustContext, WriteTrust, resolve_document_write_source_trust,
 };
 use crate::services::workspace_policy::{self, SentWorkspace, task_workspace_change};
-use crate::services::{heartbeat, task_blockers, task_wakes};
+use crate::services::{heartbeat, task_blockers, task_giving, task_wakes};
 
 type HandlerResult = Result<Response, ApiError>;
 
@@ -473,12 +473,16 @@ impl PatchIssueBody {
             && self.visibility.is_none()
             && self.blocked_by_issue_ids.is_none()
             && self.execution_policy.is_none()
-            && self.project_workspace_id.is_none()
-            && self.execution_workspace_preference.is_none()
-            && self.execution_workspace_settings.is_none()
-            && self.execution_workspace_id.is_none()
-            && self.workspace_selection.is_none()
-            && self.inherit_execution_workspace_from_issue_id.is_none()
+            && !self.changes_workspace()
+    }
+
+    fn changes_workspace(&self) -> bool {
+        self.project_workspace_id.is_some()
+            || self.execution_workspace_preference.is_some()
+            || self.execution_workspace_settings.is_some()
+            || self.execution_workspace_id.is_some()
+            || self.workspace_selection.is_some()
+            || self.inherit_execution_workspace_from_issue_id.is_some()
     }
 }
 
@@ -725,20 +729,11 @@ async fn create_issue_inner(
     if assignee_agent_id.is_some() && assignee_user_id.is_some() {
         return Err(validation("issue can only have one assignee"));
     }
-    if let Actor::Agent { agent_id, .. } = actor {
-        if assignee_user_id.is_some() {
-            return Err(ApiError::forbidden(
-                "agents may only assign issues to themselves",
-            ));
-        }
-        if let Some(target) = assignee_agent_id
-            && target != *agent_id
-        {
-            return Err(ApiError::forbidden(
-                "agents may only assign issues to themselves",
-            ));
-        }
-    }
+    // A new task under a private one is private itself, and shows its assignee
+    // only what is written there.
+    let to = (assignee_agent_id, assignee_user_id.as_deref());
+    task_giving::may_give(state, actor, (company_id, project_id), None, to).await?;
+    task_giving::may_reach(state, actor, company_id, None).await?;
     let blockers = match &body.blocked_by_issue_ids {
         Some(names) => task_blockers::named(state, actor, company_id, names).await?,
         None => vec![],
@@ -747,17 +742,6 @@ async fn create_issue_inner(
         let has_assignee = assignee_agent_id.is_some() || assignee_user_id.is_some();
         let named = Some(blockers.as_slice());
         task_blockers::may_begin(state, company_id, None, named, has_assignee).await?;
-    }
-    // H5 (route-level, defense in depth with the store): a board actor
-    // assigning an issue must name a same-company agent.
-    if let Some(target) = assignee_agent_id {
-        match state.store.get_agent(target).await {
-            Ok(assignee) if assignee.company_id == company_id => {}
-            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => {
-                return Err(ApiError::validation("assigneeAgentId not found"));
-            }
-            Err(err) => return Err(ApiError::from(err)),
-        }
     }
     // Z1 issue stamp (Phase 18 contract pin 3a): mint the id
     // first so the trust resolver reads this (not-yet-inserted)
@@ -987,11 +971,18 @@ async fn change_issue(
     if user_present && user_field_present && agent_value.is_some() && user_value.is_some() {
         return Err(validation("issue can only have one assignee"));
     }
-    require_assignee_actor(&actor, &issue)?;
+    task_giving::may_change(&state, &actor, &issue).await?;
     let private = parse_private(body.visibility.as_deref())?;
     // The agent on a task may close it to others, never open it.
-    if private.is_some() && !(private == Some(true) && matches!(actor, Actor::Agent { .. })) {
+    let is_own = require_assignee_actor(&actor, &issue).is_ok();
+    let may_close = is_own && matches!(actor, Actor::Agent { .. });
+    if private.is_some() && !(private == Some(true) && may_close) {
         crate::routes_privacy::require_issue_privacy_manager(&state, &actor, &issue).await?;
+    }
+    if !is_own && body.changes_workspace() {
+        return Err(ApiError::forbidden(
+            "Only the agent of a task may choose where it is worked on",
+        ));
     }
     if let Some(title) = &body.title
         && title.trim().is_empty()
@@ -1049,6 +1040,14 @@ async fn change_issue(
     let by_person = reassigned && matches!(actor, Actor::Board { .. });
     if by_person && issue.visibility != "open" {
         crate::routes_privacy::require_issue_privacy_manager(&state, &actor, &issue).await?;
+    }
+    if reassigned {
+        let to = (
+            assignee_agent_id.flatten(),
+            assignee_user_id.as_ref().and_then(Option::as_deref),
+        );
+        let place = (issue.company_id, issue.project_id);
+        task_giving::may_give(&state, &actor, place, Some(&issue), to).await?;
     }
     workspace_policy::refuse_later([
         ("executionWorkspaceId", &body.execution_workspace_id),
@@ -1140,7 +1139,7 @@ async fn change_issue(
                     assignee_agent_id,
                     assignee_user_id,
                     private,
-                    assign_only_open: by_person && private.is_none() && issue.visibility == "open",
+                    assign_only_open: reassigned && private.is_none() && issue.visibility == "open",
                     by: IssueCreator {
                         wrote: trust.is_some(),
                         trust: trust.flatten(),
@@ -1331,7 +1330,7 @@ async fn put_issue_title(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
-    require_assignee_actor(&actor, &issue)?;
+    task_giving::may_change(&state, &actor, &issue).await?;
     let title = body.title.unwrap_or_default();
     if title.trim().is_empty() {
         return Err(validation("title is required"));
@@ -2017,6 +2016,7 @@ async fn ready_comment(
         IssueWriteGate::ReadDenied => return Err(ApiError::not_found("issue not found")),
         IssueWriteGate::WriteDenied(message) => return Err(ApiError::forbidden(message)),
     }
+    task_giving::may_reach(state, actor, issue.company_id, Some(issue.id)).await?;
     let context = IssueTrustContext {
         issue_id: issue.id,
         company_id: issue.company_id,
@@ -5395,6 +5395,15 @@ pub(crate) mod tests {
             said.iter().map(body).collect()
         }
 
+        /// One more agent of the company.
+        async fn helper_agent(&self, name: &str) -> Uuid {
+            let kind = "claude_local".parse().unwrap();
+            let (role, none) = (paperclip_domain::AgentRole::General, json!({}));
+            let store = &self.state.store;
+            let made = store.create_agent(self.company, name, role, &kind, &none, None, false);
+            made.await.unwrap().id
+        }
+
         async fn run_status(&self, run: Uuid) -> HeartbeatRunStatus {
             self.state.store.get_run(run).await.unwrap().status
         }
@@ -5550,6 +5559,127 @@ pub(crate) mod tests {
         let told = store.claimed_queued_comments(w.company, task, two).await;
         let told: Vec<_> = told.unwrap().into_iter().map(|one| one.body).collect();
         assert_eq!(told, ["Blue, please.", "Two coats."]);
+    }
+
+    #[tokio::test]
+    async fn an_agent_gives_work_to_others_for_the_person_it_works_for() {
+        let w = World::new().await;
+        let whole = json!({ "title": "Whole", "assigneeAgentId": w.writer });
+        let whole = w.files_task(&w.ann, whole).await;
+        let agent = w.works_for_ann(whole).await;
+        let other = w.helper_agent("Bo").await;
+
+        // A new one, and one of Ann's that nobody has.
+        let part = json!({ "title": "Part", "parentId": whole, "assigneeAgentId": other });
+        let part = w.files_task(&agent, part).await;
+        assert_eq!(w.awaits(part).await, ["issue_assigned"]);
+        let people = w.state.store.task_people(w.company, part).await.unwrap();
+        assert_eq!(people.responsible, Some(board_user_id(&w.ann)));
+        let hers = w.files_task(&w.ann, json!({ "title": "Hers" })).await;
+        let give = json!({ "assigneeAgentId": other, "status": "todo", "comment": "For you." });
+        w.alters(&agent, hers, give.clone()).await;
+        assert_eq!(w.awaits(hers).await, ["issue_assigned"]);
+
+        // Not somebody else's, whose person would answer for what it wrote.
+        let bens = w.files_task(&w.ben, json!({ "title": "Ben's" })).await;
+        assert_eq!(status_of(w.tries(&agent, bens, give.clone()).await), 403);
+        w.alters(&agent, bens, json!({ "comment": "May I?" })).await;
+        // Nor one that is being worked on.
+        let run = w.state.store.claim_next_run(other).await.unwrap().unwrap();
+        let task = run.issue_id.unwrap();
+        let store = &w.state.store;
+        store.checkout_issue(task, other, run.id).await.unwrap();
+        let change = json!({ "title": "New" });
+        assert_eq!(status_of(w.tries(&agent, task, change).await), 409);
+
+        // Its own goes back to who wanted it, or to a member of the company.
+        let nobody = json!({ "assigneeUserId": Uuid::now_v7() });
+        assert_eq!(status_of(w.tries(&agent, whole, nobody).await), 422);
+        let gone = json!({ "assigneeAgentId": Uuid::now_v7() });
+        assert_eq!(status_of(w.tries(&w.ann, whole, gone).await), 422);
+        let back = json!({ "assigneeUserId": board_user_id(&w.ann), "status": "in_review" });
+        w.alters(&agent, whole, back).await;
+    }
+
+    #[tokio::test]
+    async fn a_private_task_and_one_without_trust_stay_where_they_are() {
+        let w = World::new().await;
+        let secret = json!({
+            "title": "Secret", "visibility": "private", "assigneeAgentId": w.writer,
+        });
+        let secret = w.files_task(&w.ann, secret).await;
+        let agent = w.works_for_ann(secret).await;
+        let other = w.helper_agent("Bo").await;
+        let give = json!({ "assigneeAgentId": other });
+        assert_eq!(status_of(w.tries(&agent, secret, give).await), 403);
+        let hers = w.files_task(&w.ann, json!({ "title": "Hers" })).await;
+        w.distrust().await;
+        w.run(
+            "UPDATE agents SET permissions = ?",
+            &[&json!({ "authorizationPolicy": {
+                "trustPreset": "low_trust_review",
+                "trustBoundary": { "companyId": w.company, "issueIds": [secret, hers] },
+            } })
+            .to_string()],
+        )
+        .await;
+        let change = json!({ "title": "New" });
+        assert_eq!(status_of(w.tries(&agent, hers, change).await), 403);
+    }
+
+    #[tokio::test]
+    async fn a_run_changes_only_so_many_other_tasks() {
+        let w = World::new().await;
+        let whole = json!({ "title": "Whole", "assigneeAgentId": w.writer });
+        let whole = w.files_task(&w.ann, whole).await;
+        let agent = w.works_for_ann(whole).await;
+        let hers = w.files_task(&w.ann, json!({ "title": "Hers" })).await;
+        let own = w.files_task(&agent, json!({ "title": "Its own" })).await;
+        for at in 0..20 {
+            let said = json!({ "comment": format!("Word {at}.") });
+            w.alters(&agent, hers, said.clone()).await;
+            // Its task and what it made itself do not count.
+            w.alters(&agent, whole, said).await;
+            let change = json!({ "description": format!("{at}") });
+            w.alters(&agent, own, change).await;
+        }
+        let more = json!({ "comment": "And more." });
+        assert_eq!(status_of(w.tries(&agent, hers, more.clone()).await), 429);
+        w.alters(&agent, whole, more).await;
+    }
+
+    #[tokio::test]
+    async fn agents_among_themselves_come_to_an_end() {
+        let w = World::new().await;
+        let mine = json!({ "title": "Mine", "assigneeAgentId": w.writer });
+        let mine = w.files_task(&w.ann, mine).await;
+        let agent = w.works_for_ann(mine).await;
+        let other = w.helper_agent("Bo").await;
+        let given = json!({ "title": "Given", "status": "backlog", "assigneeAgentId": other });
+        let given = w.files_task(&w.ann, given).await;
+        for _ in 0..30 {
+            let ids = [Uuid::now_v7(), w.company, other, given].map(|id| id.to_string());
+            w.run(
+                "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, \
+                 status, created_at, updated_at) VALUES (?, ?, ?, 'issue', ?, 'succeeded', \
+                 '2099-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z')",
+                &[&ids[0], &ids[1], &ids[2], &ids[3]],
+            )
+            .await;
+        }
+        w.alters(&agent, given, json!({ "status": "todo" })).await;
+        assert!(w.awaits(given).await.is_empty());
+        let held: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_log WHERE action = 'issue.wake_held_back'",
+        )
+        .fetch_one(w.state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(held, 1);
+        w.speaks(&w.ann, given, json!({ "body": "Go on." }))
+            .await
+            .unwrap();
+        assert_eq!(w.awaits(given).await, ["issue_commented"]);
     }
 
     fn run_of(agent: &Actor) -> Uuid {
@@ -5792,13 +5922,7 @@ pub(crate) mod tests {
         let mine = json!({ "title": "Mine", "assigneeAgentId": w.writer });
         let mine = w.files_task(&w.ann, mine).await;
         let agent = w.works_for_ann(mine).await;
-        let kind = "claude_local".parse().unwrap();
-        let (role, none) = (paperclip_domain::AgentRole::General, json!({}));
-        let other = w
-            .state
-            .store
-            .create_agent(w.company, "Bo", role, &kind, &none, None, false);
-        let agent_id = other.await.unwrap().id;
+        let agent_id = w.helper_agent("Bo").await;
         let theirs = w.files_task(&w.ann, json!({ "title": "Theirs" })).await;
         w.run(
             "UPDATE issues SET assignee_agent_id = ?, status = 'todo' WHERE id = ?",

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Agents can make tasks for other agents, and give away and change the tasks of
+  the person they work for. A run does so only so many times, and after 30 runs
+  without a person agents no longer start each other on a task.
 - A task can be changed and commented on in one call, and a comment of a person
   can stop what the agent does so that it hears it at once. A task that is taken
   from an agent stops its run.

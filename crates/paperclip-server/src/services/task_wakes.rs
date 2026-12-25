@@ -21,6 +21,11 @@ use super::{fast_responses, heartbeat};
 use crate::AppState;
 use crate::auth::Actor;
 use crate::routes_issues::board_user_id;
+use crate::routes_privacy::note_change;
+
+/// How many runs a task can have by what agents do, until a person does
+/// something about it. Else two that hand it to each other go on for ever.
+const MOST_AMONG_AGENTS: i64 = 30;
 
 /// Why an agent is woken for a task.
 struct Call {
@@ -278,6 +283,7 @@ fn of_task(task: &Issue, agent: Uuid, source: &'static str, why: Value) -> Call 
 async fn send(state: &AppState, actor: &Actor, call: Call) {
     match is_seen(state, actor, &call).await {
         Ok(true) => {}
+        Ok(false) if is_among_agents(state, actor, &call).await => {}
         Ok(false) => {
             wake(state, actor, call).await;
         }
@@ -285,6 +291,34 @@ async fn send(state: &AppState, actor: &Actor, call: Call) {
             tracing::warn!(%err, issue = %call.task, agent = %call.agent, "agent not woken for a task");
         }
     }
+}
+
+/// Whether agents have gone on for so long on a task without a person that this
+/// one is not woken by another. Whoever says something there starts it again.
+async fn is_among_agents(state: &AppState, actor: &Actor, call: &Call) -> bool {
+    if !matches!(actor, Actor::Agent { .. }) {
+        return false;
+    }
+    let runs = state.store.runs_without_a_person(call.company, call.task);
+    let runs = match runs.await {
+        Ok(runs) => runs,
+        Err(err) => {
+            tracing::warn!(%err, issue = %call.task, "how long agents go on is not known");
+            return false;
+        }
+    };
+    if runs < MOST_AMONG_AGENTS {
+        return false;
+    }
+    let details = json!({
+        "agentId": call.agent,
+        "wakeReason": call.why["wakeReason"],
+        "runs": runs,
+        "cap": MOST_AMONG_AGENTS,
+    });
+    let (entity, action) = (("issue", call.task), "issue.wake_held_back");
+    note_change(state, actor, call.company, action, entity, &details).await;
+    true
 }
 
 async fn is_seen(state: &AppState, actor: &Actor, call: &Call) -> Result<bool, StoreError> {

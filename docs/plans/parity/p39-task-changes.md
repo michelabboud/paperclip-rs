@@ -30,7 +30,7 @@ that stops the run at work, and which other tasks a task waits for.
 - **TC-b** TS refuses `blocked` when nothing says what the task waits for. That needs its `unblockDescriptor`, which is not there yet, so
   `blocked` is taken without a reason.
 
-**Not yet.** Labels of tasks; agents that give tasks to others (P40); `in_progress` when a run begins.
+**Not yet.** Labels of tasks; `in_progress` when a run begins.
 
 **Checks.** Tests in `routes_issues.rs`: both in one call, nothing saved when a part is refused, interrupting, taking a task away and handing
 it on, waiting for others with one that is hidden, circles.

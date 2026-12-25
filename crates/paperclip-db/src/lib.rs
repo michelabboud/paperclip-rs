@@ -72,6 +72,7 @@ pub mod summary_calls;
 pub mod summary_slots;
 pub mod task_blockers;
 pub mod task_documents;
+pub mod task_giving;
 pub mod task_sessions;
 pub mod task_wakes;
 pub mod task_workspace;
@@ -761,6 +762,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0158_run_told_at",
         include_str!("../migrations/0158_run_told_at.sql"),
+    ),
+    (
+        "0159_activity_by_run",
+        include_str!("../migrations/0159_activity_by_run.sql"),
     ),
 ];
 
