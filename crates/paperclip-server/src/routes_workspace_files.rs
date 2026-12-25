@@ -358,11 +358,16 @@ impl Log {
 
     /// Which workspace was asked for. Of the path only one that is refused by
     /// itself is told, as `../a`: another could name a file that not everybody
-    /// who reads the task may know of.
+    /// who reads the task may know of. None of a workspace that was named.
     fn path(mut self, said: &Said) -> Self {
         let path = said.get("path").filter(|path| {
             let is_refused = relative(path).map_or(true, |path| hidden(&path).is_some());
-            is_refused && !path.is_empty() && !has_control(path) && path.len() <= MOST_LOGGED
+            let is_named = said.contains_key("workspaceId") || said.contains_key("projectId");
+            is_refused
+                && !is_named
+                && !path.is_empty()
+                && !has_control(path)
+                && path.len() <= MOST_LOGGED
         });
         self.about.insert("displayPath".to_owned(), json!(path));
         for name in ["projectId", "workspaceId"] {

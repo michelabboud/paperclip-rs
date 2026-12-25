@@ -423,10 +423,7 @@ impl Place {
     pub(crate) fn list_folder(&self, top: &Path, path: &str, page: &Page) -> List {
         let (mut entries, others) = self.entries(top, path);
         entries.sort_by_key(|(name, _, about)| (!about.is_folder, by_name(name)));
-        let mut list = List {
-            looked_through: others.min(MOST_LOOKED_THROUGH),
-            ..List::default()
-        };
+        let mut list = List::default();
         let mut found = 0;
         for (_, path, about) in entries {
             list.looked_through += 1;
@@ -450,6 +447,7 @@ impl Place {
                 false => self.listed_file(&path, &about),
             });
         }
+        list.looked_through += others;
         list
     }
 
@@ -462,7 +460,12 @@ impl Place {
         folders.push_back((top.to_owned(), path.to_owned(), 0));
         'all: while let Some((real, path, depth)) = folders.pop_front() {
             let (mut entries, others) = self.entries(&real, &path);
+            // A folder may hold nothing but links, and there may be many.
             list.looked_through += others;
+            if list.looked_through > MOST_LOOKED_THROUGH {
+                list.truncated = true;
+                break;
+            }
             entries.sort_by_key(|(name, _, _)| by_name(name));
             for (name, path, about) in entries {
                 list.looked_through += 1;
@@ -899,6 +902,25 @@ mod tests {
         file.unwrap().set_modified(later).unwrap();
         let newest = place.list_all(&top, "", true, &page(None, 1, 0));
         assert_eq!(paths(&newest), ["c/d.md"]);
+    }
+
+    #[test]
+    fn links_count_as_looked_at() {
+        let on = Folders::new();
+        on.write("work/z.md", b"1");
+        for folder in ["a", "b"] {
+            on.write(&format!("work/{folder}/a.md"), b"1");
+            for link in 0..=MOST_LOOKED_THROUGH / 2 {
+                let link = on.0.join(format!("work/{folder}/{link}"));
+                symlink("none", link).unwrap();
+            }
+        }
+        let (place, top) = (on.place("work"), on.0.join("work"));
+        let all = place.list_all(&top, "", true, &page(None, 9, 0));
+        assert!(all.truncated);
+        assert_eq!(all.items.len(), 2);
+        let one = place.list_folder(&top.join("a"), "a", &page(None, 9, 0));
+        assert_eq!((paths(&one), one.truncated), (vec!["a/a.md"], false));
     }
 
     #[test]

@@ -43,10 +43,12 @@ since the last commit, read a file and download it. A text that names many files
 - **WF-h** Workspaces on other hosts are described and not read. TS reads some of them (`createRemoteWorkspaceFiles`);
   that is in the backlog.
 - **WF-i** Whoever reads a task reads what is noted of it. So a name, path, size or type is noted only for the folder of
-  the task itself, and a path that was refused by itself, as `../a` or `.env`. Of all else the ids are noted.
+  the task itself, and a path that was refused by itself, as `../a` or `.env` with no workspace named. Of all else the ids are noted.
 - **WF-j** All active workspaces of a task and of its parent count, not two at most. A folder that is swapped for a link
   while it is listed gives nothing.
 - **WF-k** What is missing or unknown in a request is always 422 with a code.
+- **WF-l** A workspace whose folder is gone does not count as none: its lists say `workspace_unavailable`, and a file is
+  looked for in the other projects too.
 - The folder of a workspace itself may be a link, as in TS: who may move it chooses what is shown.
 
 Tests: `routes_workspace_files.rs`, `services/workspace_files.rs`, `git_changes.rs`.
