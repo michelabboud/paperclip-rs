@@ -440,8 +440,15 @@ mod tests {
             };
             checked(&body).is_ok()
         };
-        for message in ["Mail is #1 [again]", "It is on track (since May)", "ok, but slow"] {
-            assert!(is_fine(message, Some("One\nTwo\n\nThree\nFour")), "{message}");
+        for message in [
+            "Mail is #1 [again]",
+            "It is on track (since May)",
+            "ok, but slow",
+        ] {
+            assert!(
+                is_fine(message, Some("One\nTwo\n\nThree\nFour")),
+                "{message}"
+            );
         }
         let long = "a".repeat(MOST_MESSAGE + 1);
         for message in [
@@ -567,7 +574,10 @@ mod tests {
         }
         assert_eq!(status_of(w.stand(&for_nobody, duty).await), 403);
         assert_eq!(status_of(w.asks(&for_nobody, duty).await), 403);
-        let (_, shown) = w.says(&for_nobody, duty, "Seen from outside").await.unwrap();
+        let (_, shown) = w
+            .says(&for_nobody, duty, "Seen from outside")
+            .await
+            .unwrap();
         assert_eq!(shown["history"].as_array().unwrap().len(), 1);
         assert!(!shown.to_string().contains("secret"));
         w.distrust().await;

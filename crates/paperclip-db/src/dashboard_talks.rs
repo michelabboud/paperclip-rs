@@ -6,7 +6,7 @@
 //! The conversation is a private task of the person. The agent proposes on a
 //! card, and nothing changes until the person accepts it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -396,6 +396,33 @@ impl Store {
         told.collect()
     }
 
+    /// The newest cards in a conversation that were answered: what was asked,
+    /// and what the answer is.
+    pub async fn answered_questions(
+        &self,
+        issue: Uuid,
+        most: i64,
+    ) -> StoreResult<Vec<(Value, Value)>> {
+        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT payload, result FROM issue_thread_interactions WHERE issue_id = ? \
+             AND kind = 'ask_user_questions' AND status = 'answered' \
+             ORDER BY resolved_at DESC, id DESC LIMIT ?",
+        )
+        .bind(issue.to_string())
+        .bind(most)
+        .fetch_all(self.pool())
+        .await?;
+        let parsed = |text: &str| {
+            serde_json::from_str::<Value>(text)
+                .map_err(|err| StoreError::InvalidData("interaction".to_owned(), err.to_string()))
+        };
+        let both = |(asked, answer): &(String, Option<String>)| {
+            let answer = answer.as_deref().map(parsed).transpose()?;
+            Ok((parsed(asked)?, answer.unwrap_or_default()))
+        };
+        rows.iter().map(both).collect()
+    }
+
     /// What is on a dashboard, and what was proposed for it.
     pub async fn dashboard_now(&self, company: Uuid, owner: &str) -> StoreResult<Dashboard> {
         let rows = sqlx::query(
@@ -604,7 +631,9 @@ impl Store {
             return Ok(Err(refusal));
         }
         let result = json!({ "version": 1, "outcome": "declined" });
-        settle_on(&mut tx, card, "rejected", &result, user).await?;
+        if !settle_on(&mut tx, card, "rejected", &result, user).await? {
+            return Ok(Err(Refusal::Settled));
+        }
         touch_on(&mut tx, talk.id).await?;
         tx.commit().await?;
         Ok(Ok(()))
@@ -628,6 +657,11 @@ impl Store {
             Ok(waiting) => waiting,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        let named = proposal.changes.iter().flat_map(|change| {
+            let going = change.letting_go.iter().map(|one| &one.id);
+            going.chain(&change.responsibility_id)
+        });
+        let named: HashSet<String> = named.cloned().collect();
         let (kept, dropped): (Vec<_>, Vec<_>) = proposal
             .changes
             .into_iter()
@@ -652,6 +686,7 @@ impl Store {
                 "source": "dashboard_conversation", "issueId": talk.id, "interactionId": card,
             }),
             areas: HashMap::new(),
+            named,
             events: Vec::new(),
         };
         match work.apply(&kept).await {
@@ -678,7 +713,10 @@ impl Store {
             "previousVersionId": before.id,
             "summary": if is_changed { after.summary.as_str() } else { "No changes" },
         });
-        settle_on(&mut tx, card, "accepted", &result, user).await?;
+        // It was withdrawn meanwhile. Nothing of this is kept then.
+        if !settle_on(&mut tx, card, "accepted", &result, user).await? {
+            return Ok(Err(Refusal::Settled));
+        }
         touch_on(&mut tx, talk.id).await?;
         tx.commit().await?;
         Ok(Ok(Applied {
@@ -725,15 +763,16 @@ async fn waiting_on(conn: &mut AnyConnection, talk: &Talk, card: Uuid) -> StoreR
     Ok(Ok((proposal, agent.transpose()?)))
 }
 
+/// Whether the card still waited.
 async fn settle_on(
     conn: &mut AnyConnection,
     card: Uuid,
     status: &str,
     result: &Value,
     user: &str,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     let at = fmt_time(now());
-    sqlx::query(
+    let done = sqlx::query(
         "UPDATE issue_thread_interactions SET status = ?, result = ?, resolved_by_user_id = ?, \
          resolved_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
     )
@@ -745,7 +784,7 @@ async fn settle_on(
     .bind(card.to_string())
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(done.rows_affected() > 0)
 }
 
 enum Stop {
@@ -784,6 +823,8 @@ struct Work<'a> {
     source: Value,
     /// The new areas, by the name that the proposal gives them.
     areas: HashMap<String, String>,
+    /// The responsibilities that the card names, and those it adds.
+    named: HashSet<String>,
     events: Vec<Event>,
 }
 
@@ -942,6 +983,14 @@ impl Work<'_> {
             let was = change.from_name.as_deref().unwrap_or_default();
             return stale(format!("\"{was}\" was removed since this was proposed"));
         };
+        if change
+            .from_name
+            .as_ref()
+            .is_some_and(|was| *was != area.title)
+        {
+            let was = change.from_name.as_deref().unwrap_or_default();
+            return stale(format!("\"{was}\" was renamed since this was proposed"));
+        }
         let other: Option<String> = sqlx::query_scalar(
             "SELECT id FROM responsibility_areas WHERE company_id = ? AND owner_user_id = ? \
              AND status <> 'archived' AND lower(title) = lower(?) AND id <> ? LIMIT 1",
@@ -976,6 +1025,7 @@ impl Work<'_> {
         let made =
             Store::create_responsibility_on(self.conn, self.company, self.owner, &new).await?;
         let id = made["id"].as_str().unwrap_or_default().to_owned();
+        self.named.insert(id.clone());
         let details = json!({
             "title": made["title"], "ownerUserId": self.owner, "status": "active",
             "source": "manual", "areaId": area,
@@ -988,6 +1038,10 @@ impl Work<'_> {
     /// the title.
     async fn reword(&mut self, change: &Edit) -> Result<(), Stop> {
         let (id, duty) = self.duty(change).await?;
+        let was = change.from_sentence.as_deref();
+        if let Some(was) = was.filter(|was| *was != duty.sentence()) {
+            return stale(format!("\"{was}\" was reworded since this was proposed"));
+        }
         let has_bar = duty.standard.is_some_and(|text| !text.trim().is_empty());
         let (field, sql) = match has_bar {
             true => (
@@ -1061,6 +1115,12 @@ impl Work<'_> {
         .bind(self.owner.to_owned())
         .fetch_all(&mut *self.conn)
         .await?;
+        if left.iter().any(|duty| !self.named.contains(duty)) {
+            let name = &change.group_name;
+            return stale(format!(
+                "\"{name}\" holds more now than when this was proposed"
+            ));
+        }
         for duty in &left {
             self.let_go(duty).await?;
         }

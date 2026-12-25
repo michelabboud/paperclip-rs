@@ -50,6 +50,7 @@ pub mod skill_source_worker;
 pub mod skill_update_diff;
 pub mod status_card_rules;
 pub mod status_cards;
+pub(crate) mod status_guidance;
 pub mod task_worktree;
 pub mod trust_preset;
 pub mod workspace_choice;
