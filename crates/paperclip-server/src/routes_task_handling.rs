@@ -934,7 +934,10 @@ mod tests {
             assert_eq!(done.0, status, "{change}: {}", done.1);
         }
         // Who has a task for now ends that with what shows it.
-        assert_eq!(d.claims(&d.tool).await.0, 200);
+        let at = format!("/api/companies/{}/tasks/claim", d.w.company);
+        let mine = json!({ "assignee": "me" });
+        let taken = asks(&d.w, Some(&d.tool), ("POST", &at), mine).await;
+        assert_eq!(taken.0, 200, "{}", taken.1);
         let back = json!({ "labels": {}, "status": "todo" });
         let back = d.changes(&d.tool, d.task, back).await;
         assert_eq!((back.0, &back.1["code"]), (409, &json!("task_claimed")));
