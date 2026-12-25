@@ -711,6 +711,15 @@ pub(crate) mod tests {
         assert_eq!(tries().await, 200);
         is_a("operator").await;
         assert_eq!(tries().await, 403);
+        // They were given the right to look after connections.
+        let may = async |rights: &[(String, Option<Value>)]| {
+            let set = store.set_principal_grants(w.company, "user", &ben, rights, None);
+            set.await.unwrap();
+        };
+        may(&[("tools:manage_connections".to_owned(), None)]).await;
+        assert_eq!(tries().await, 200);
+        may(&[]).await;
+        assert_eq!(tries().await, 403);
         // They connected it.
         let made = "UPDATE tool_connections SET created_by_user_id = ? WHERE id = ?";
         w.run(made, &[&ben, connection]).await;

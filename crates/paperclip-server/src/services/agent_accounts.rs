@@ -28,10 +28,10 @@ use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_ai_connections::{
-    LOCAL_BOARD, Opener, SCOPED_KEY_MSG, account_secret, active_role, ai_metadata, can_use,
-    canonical_uuid, credential_refusal, grant_audiences, is_connected, open_for, stampable,
+    LOCAL_BOARD, Opener, SCOPED_KEY_MSG, account_secret, active_role, ai_guard, ai_metadata,
+    can_use, canonical_uuid, credential_refusal, grant_audiences, is_connected, open_for,
+    stampable,
 };
-use crate::routes_connection_intents::can_manage_connections;
 use crate::routes_issues::board_user_id;
 
 type Env = BTreeMap<String, String>;
@@ -478,12 +478,9 @@ async fn may_share_with(
     if !matches!(actor, Actor::Board { .. }) {
         return Ok(false);
     }
-    if can_manage_connections(state, actor, company).await? {
+    // It refuses who only looks on.
+    if ai_guard(&state.store, actor, company, true).await?.manager {
         return Ok(true);
-    }
-    let role = active_role(&state.store, company, person).await?;
-    if role.is_none_or(|role| role.as_deref() == Some("viewer")) {
-        return Ok(false);
     }
     let rows = state.store.list_ai_connection_rows(company).await?;
     let id = connection.to_string();
