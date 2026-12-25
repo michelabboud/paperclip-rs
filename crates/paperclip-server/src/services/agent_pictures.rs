@@ -133,7 +133,7 @@ impl Character {
     }
 }
 
-fn encoded(pixels: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+pub(crate) fn encoded(pixels: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let mut png = Vec::new();
     let encoder = PngEncoder::new(&mut png);
     let done = encoder.write_image(pixels, width, height, ExtendedColorType::Rgba8);
