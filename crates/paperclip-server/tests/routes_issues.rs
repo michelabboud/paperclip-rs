@@ -32,7 +32,9 @@ async fn setup() -> (AppState, paperclip_db::Store) {
 }
 
 fn router(state: AppState) -> axum::Router {
-    routes_issues::routes().with_state(state)
+    routes_issues::routes()
+        .merge(paperclip_server::routes_budgets::routes())
+        .with_state(state)
 }
 
 async fn send(

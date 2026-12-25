@@ -67,8 +67,9 @@ WHERE EXISTS (SELECT 1 FROM budget_policies p
     AND p.metric = 'billed_cents' AND p.window_kind = 'calendar_month_utc');
 
 -- Until now nobody could say what to do about usage without a price, and it
--- stopped nobody. So it stays for all that is there.
-UPDATE budget_policies SET unpriced_usage_policy = 'allow';
+-- stopped nobody. So it stays for all that is there. One of nothing is none, and
+-- begins like a new one when somebody sets it again.
+UPDATE budget_policies SET unpriced_usage_policy = 'allow' WHERE amount_cents > 0;
 
 CREATE INDEX IF NOT EXISTS budget_reservations_held_run_idx
   ON budget_reservations (run_id) WHERE state = 'held';
