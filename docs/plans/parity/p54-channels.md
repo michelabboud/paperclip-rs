@@ -25,7 +25,8 @@ channel; the one rule for tasks (`principal_condition`) asks it too, so every re
 - **CH-f** Counts are of the tasks that one may read, and the project of a channel is shown to those who may read that.
 - **CH-g** Only people of the company can be members, by TS anybody's id. Notes about a channel are shown to those who may read it.
 - **CH-i** Whoever is not in the private channel of a task reads neither that nor what is below it, not even as its assignee. So a task there is
-  not given to anybody who is not in it. In TS an assignee keeps the tasks below.
+  not given to anybody who is not in it. In TS an assignee keeps the tasks below. When a channel is closed, tasks in it stay with whoever has
+  them, who cannot read them until let in.
 - **CH-j** To close a channel one has to manage every open one below it, and a key has to cover them all. In TS neither is asked.
 - **CH-k** A name that is taken by a hidden channel is refused as "not found", so whoever tries names learns that one is taken. Names are one per
   company, so this cannot be hidden, only the rest of it.

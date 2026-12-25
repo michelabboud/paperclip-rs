@@ -254,7 +254,14 @@ pub(crate) async fn may_give(
     // They could not read it, not even as a task of their own.
     let place = match given {
         Given::Task(task) => Some(task.id),
-        Given::New { parent, .. } => parent,
+        Given::New {
+            parent: Some(parent),
+            ..
+        } => Some(parent),
+        Given::New { .. } => match actor.run_id() {
+            Some(run) => store.task_of_run(company, run).await?,
+            None => None,
+        },
     };
     let agent = to_agent.map(|id| id.to_string());
     let subjects = [("agent", agent.as_deref()), ("user", to_person)];

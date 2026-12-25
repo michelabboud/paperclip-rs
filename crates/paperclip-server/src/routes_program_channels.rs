@@ -669,6 +669,7 @@ mod tests {
     use super::*;
     use crate::routes_program_identity::tests::{asks, plain};
     use crate::routes_summary_slots::tests::{World, id_in};
+    use crate::services::task_giving::{Given, may_give};
 
     /// A company with keys of Ann and Ben.
     struct Place {
@@ -923,6 +924,73 @@ mod tests {
         let store = &p.w.state.store;
         let read = store.readable_issue_ids(p.w.company, &scope, &ids).await;
         assert!(read.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_task_below_one_of_a_closer_channel_stays_closed_to_others() {
+        let p = Place::new().await;
+        let (ann, ben) = (p.ann.as_str(), p.ben.as_str());
+        let team = p.does(ann, "POST", "", json!({ "path": "team" })).await.1;
+        let new = json!({ "path": "team/build" });
+        let build = p.does(ann, "POST", "", new).await.1;
+        let above = p.files("Above", &build["id"], false).await;
+        let below = p.files("Below", &team["id"], false).await;
+        let other = p.files("Other", &team["id"], false).await;
+        let ids = [above.to_string(), below.to_string()];
+        let sql = "UPDATE issues SET parent_id = ?, privacy_parent_issue_id = ? WHERE id = ?";
+        p.w.run(sql, &[&ids[0], &ids[0], &ids[1]]).await;
+        let close = json!({ "path": "team", "visibility": "private" });
+        assert_eq!(p.does(ann, "POST", "", close).await.0, 201);
+        let person = board_user_id(&p.w.ben);
+        let member = json!({ "channel": "team", "userId": person });
+        assert_eq!(p.does(ann, "POST", "/members", member).await.0, 201);
+        assert!(p.reads(ben, other).await);
+        assert!(!p.reads(ben, above).await && !p.reads(ben, below).await);
+        let member = json!({ "channel": "team/build", "userId": person });
+        assert_eq!(p.does(ann, "POST", "/members", member).await.0, 201);
+        assert!(p.reads(ben, above).await && p.reads(ben, below).await);
+
+        // Without its channel a private task is just private.
+        let sql = "UPDATE issues SET channel_id = NULL WHERE id = ?";
+        p.w.run(sql, &[&other.to_string()]).await;
+        assert!(!p.reads(ben, other).await && p.reads(ann, other).await);
+    }
+
+    #[tokio::test]
+    async fn a_run_in_a_private_channel_gives_new_work_to_its_members_only() {
+        let p = Place::new().await;
+        let ann = p.ann.as_str();
+        let made = p.does(ann, "POST", "", json!({ "path": "team" })).await.1;
+        let task = p.files("One", &made["id"], false).await;
+        let (run, at) = (Uuid::new_v4(), task.to_string());
+        let sql = "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, \
+                   created_at, updated_at) VALUES (?, ?, ?, 'issue', ?, 'running', '2026-01-01', '2026-01-01')";
+        let (company, writer) = (p.w.company.to_string(), p.w.writer.to_string());
+        let binds = [&run.to_string(), &company, &writer, &at];
+        p.w.run(sql, &binds.map(String::as_str)).await;
+        let run = Actor::Agent {
+            agent_id: p.w.writer,
+            company_id: p.w.company,
+            run_id: Some(run),
+            responsible_user_id: board_user_id(&p.w.ann),
+            relayed_human_user_id: None,
+        };
+        let close = json!({ "path": "team", "visibility": "private" });
+        assert_eq!(p.does(ann, "POST", "", close).await.0, 201);
+        // It names no task, so the new one goes below its own.
+        let gives = async || {
+            let new = Given::New {
+                project: None,
+                parent: None,
+            };
+            let to = (Some(p.w.writer), None);
+            let given = may_give(&p.w.state, &run, p.w.company, new, to).await;
+            given.map_err(|error| error.status().as_u16())
+        };
+        assert_eq!(gives().await, Err(422));
+        let member = json!({ "channel": "team", "agent": "summarizer" });
+        assert_eq!(p.does(ann, "POST", "/members", member).await.0, 201);
+        assert_eq!(gives().await, Ok(()));
     }
 
     #[tokio::test]

@@ -853,12 +853,13 @@ pub(crate) async fn close_channel_tasks_on(
         .execute(&mut *conn)
         .await?;
     }
-    for channel in channels {
-        let first = ("i.channel_id = ? AND i.visibility = 'open'", *channel);
-        let closing = closing_on(conn, company, first).await?;
-        protect_on(conn, &closing, None, by).await?;
-    }
-    Ok(())
+    // In one go, else a task of the second would cut loose one of the first.
+    let first = (
+        "i.company_id = ? AND i.closed_by_channel = 1 AND i.visibility = 'open'",
+        company,
+    );
+    let closing = closing_on(conn, company, first).await?;
+    protect_on(conn, &closing, None, by).await
 }
 
 /// A new task is filed in a private channel. One that is private for another

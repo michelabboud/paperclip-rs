@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Tasks can be filed in channels soon: they can be made, closed to all but
-  their members, and put away.
+- Programs and people file posts and tasks in channels, which can be closed to
+  all but their members.
 - A program that nobody here starts can become an agent with a key of its own,
   and keys can be limited to some actions and channels.
 - You can vote on what agents write, and say why.

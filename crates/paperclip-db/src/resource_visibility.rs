@@ -58,7 +58,8 @@ pub(super) fn private_project(alias: &str) -> String {
     )
 }
 
-/// How far up the rule looks for what is private above a task.
+/// How far up the rule looks for what is private above a task. What is further
+/// up gives no rights and shuts nobody out; tasks are never that deep.
 const DEEPEST: usize = 1000;
 
 /// A task and what is private above it, as `walk` with how far up each is.
@@ -91,8 +92,8 @@ fn shut_out(kind: &'static str) -> String {
 /// is below it, whatever else they have. Else they read what is theirs, shared
 /// with them or in their private project, with what is below; what nothing
 /// makes private; and what is private only by a channel, which is so when the
-/// topmost private task is (`closed_by_channel`) and no private project is on
-/// the way.
+/// topmost private task is (`closed_by_channel`, which counts only while its
+/// channel is private) and no private project is on the way.
 fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<String>) -> String {
     let (own, own_binds) = if kind == "agent" {
         ("COALESCE(n.assignee_agent_id = ?, FALSE)", 1)
@@ -131,7 +132,9 @@ fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<
                     AND mp.visibility <> 'open' \
                     AND m.subject_type = '{kind}' AND m.subject_id = ?)) = 1 \
              OR {closed} = 0 \
-             OR ({closed} = 1 AND MAX(walk.up * n.closed_by_channel) = MAX(walk.up))) \
+             OR ({closed} = 1 AND MAX(walk.up * n.closed_by_channel * EXISTS (\
+                  SELECT 1 FROM channels cc WHERE cc.id = n.channel_id \
+                    AND cc.visibility = 'private')) = MAX(walk.up))) \
            FROM walk JOIN issues n ON n.id = walk.id))"
     )
 }
@@ -1019,6 +1022,12 @@ pub(crate) async fn inherit_privacy_on(
 }
 
 impl Store {
+    /// The task that a run works on. What it makes is filed below that.
+    pub async fn task_of_run(&self, company: Uuid, run: Uuid) -> StoreResult<Option<Uuid>> {
+        let mut conn = self.pool().acquire().await?;
+        run_source_issue_on(&mut conn, company, run).await
+    }
+
     /// Whether this person or agent is not in a private channel that a task, or
     /// one above it, is in.
     pub async fn is_shut_out(

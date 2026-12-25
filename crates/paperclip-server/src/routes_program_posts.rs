@@ -479,3 +479,288 @@ async fn after_what(
     })?;
     Ok(ThreadsAfter::Time(crate::routes_mcp4::fmt_time(time)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes_program_identity::tests::{asks, plain};
+    use crate::routes_summary_slots::tests::{World, id_in};
+
+    impl World {
+        async fn posts(&self, key: &str, body: Value) -> (u16, Value) {
+            let at = format!("/api/companies/{}/channels/posts", self.company);
+            asks(self, Some(key), ("POST", &at), body).await
+        }
+
+        async fn threads_in(&self, key: &str, query: &str) -> (u16, Value) {
+            let at = format!("/api/companies/{}/channels/threads?{query}", self.company);
+            asks(self, Some(key), ("GET", &at), json!({})).await
+        }
+
+        /// The titles of what is there.
+        async fn titles(&self, key: &str, query: &str) -> Vec<String> {
+            let (status, told) = self.threads_in(key, query).await;
+            assert_eq!(status, 200, "{told}");
+            let all = told["items"].as_array().unwrap();
+            all.iter()
+                .map(|one| one["title"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        /// What the log says, without who did it.
+        async fn logged(&self) -> Vec<(String, Value)> {
+            let sql = "SELECT event_type, payload FROM board_events ORDER BY seq";
+            let rows: Vec<(String, String)> = sqlx::query_as(sql)
+                .fetch_all(self.state.store.pool())
+                .await
+                .unwrap();
+            rows.into_iter()
+                .map(|(kind, payload)| (kind, serde_json::from_str(&payload).unwrap()))
+                .collect()
+        }
+
+        async fn channel_made(&self, key: &str, body: Value) -> Value {
+            let at = format!("/api/companies/{}/channels", self.company);
+            let made = asks(self, Some(key), ("POST", &at), body).await;
+            assert_eq!(made.0, 201, "{}", made.1);
+            made.1
+        }
+
+        /// A key of Ben, who is in the same company.
+        async fn key_of_ben(&self) -> String {
+            let key = self.limited_key(None, None).await;
+            let sql = "UPDATE board_api_keys SET user_id = ? WHERE key_hash = ?";
+            let hash = sha256_hex(&key);
+            self.run(sql, &[&board_user_id(&self.ben), &hash]).await;
+            key
+        }
+    }
+
+    #[test]
+    fn the_first_line_of_a_text_is_its_title() {
+        let is = |text: &str, title: &str, more: Option<&str>| {
+            let found = title_of(text).unwrap();
+            assert_eq!(found, (title.to_owned(), more.map(str::to_owned)), "{text}");
+        };
+        is("web@a1b2c3 is live", "web@a1b2c3 is live", None);
+        is("## Deploy summary", "Deploy summary", None);
+        is("#tag first", "#tag first", None);
+        is("One\r\n\r\ntwo ", "One", Some("One\n\ntwo"));
+        assert_eq!(title_of(" \n "), None);
+        let long = "wörd ".repeat(40);
+        let (title, more) = title_of(&long).unwrap();
+        assert!(title.ends_with("wörd…") && title.chars().count() <= LONGEST_MADE_TITLE);
+        assert_eq!(more.as_deref(), Some(long.trim()));
+        let one = "ü".repeat(200);
+        assert_eq!(
+            title_of(&one).unwrap().0.chars().count(),
+            LONGEST_MADE_TITLE
+        );
+    }
+
+    #[tokio::test]
+    async fn a_post_is_filed_and_told() {
+        let w = World::new().await;
+        let key = w.limited_key(None, None).await;
+        let post = json!({
+            "channel": "#Team/Build",
+            "text": "Build is green\nAll 12 of them",
+            "labels": { "env": "prod" },
+            "tagLabels": ["release", "release "],
+        });
+        let (status, told) = w.posts(&key, post).await;
+        assert_eq!(status, 201, "{told}");
+        assert_eq!(told["title"], "Build is green");
+        assert_eq!(told["channel"], "team/build");
+        assert_eq!(told["scope"], "channel");
+        assert_eq!(told["isPassivePost"], true);
+        assert_eq!(told["kvLabels"], json!({ "env": "prod" }));
+        assert_eq!(told["tagLabels"], json!(["release"]));
+        assert_eq!(told["cursor"], "evt_1");
+        let task = json!({ "channel": "team/build", "title": "Fix it", "status": "todo" });
+        let (_, task) = w.posts(&key, task).await;
+        assert_eq!(task["isPassivePost"], false);
+        assert_eq!(task["cursor"], "evt_3");
+        let kinds: Vec<String> = w.logged().await.into_iter().map(|(kind, _)| kind).collect();
+        assert_eq!(kinds, ["thread.posted", "task.created", "task.ready"]);
+
+        // They are not among the tasks that everybody looks at.
+        let new = json!({ "channel": "ops", "title": "For all", "board": true });
+        assert_eq!(w.posts(&key, new).await.0, 201);
+        let at = format!("/api/companies/{}/issues", w.company);
+        let all = asks(&w, Some(&key), ("GET", &at), json!({})).await.1;
+        let titles: Vec<&Value> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| &one["title"])
+            .collect();
+        assert_eq!(titles, [&json!("For all")]);
+
+        for wrong in [
+            json!({ "channel": "ops" }),
+            json!({ "channel": "ops", "title": "x".repeat(241) }),
+            json!({ "channel": "ops/", "title": "x" }),
+            json!({ "channel": "ops", "title": "x", "status": "done" }),
+            json!({ "channel": "ops", "title": "x", "labels": { "paperclip.x": "y" } }),
+        ] {
+            assert_eq!(w.posts(&key, wrong.clone()).await.0, 400, "{wrong}");
+        }
+        let blocks = json!({ "channel": "ops", "title": "x", "blocks": [{}] });
+        assert_eq!(w.posts(&key, blocks).await.0, 422);
+        assert_eq!(w.logged().await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn with_the_same_key_something_is_filed_once() {
+        let w = World::new().await;
+        let (ann, ben) = (w.limited_key(None, None).await, w.key_of_ben().await);
+        let hidden = json!({ "path": "secret", "visibility": "private" });
+        w.channel_made(&ann, hidden).await;
+        for channel in ["team", "secret"] {
+            let key = format!("k-{channel}");
+            let post = json!({ "channel": channel, "title": "One", "idempotencyKey": key });
+            let first = w.posts(&ann, post.clone()).await;
+            let again = w.posts(&ann, post.clone()).await;
+            assert_eq!((first.0, again.0), (201, 200));
+            assert_eq!(first.1["id"], again.1["id"]);
+            let mut other = post.clone();
+            other["title"] = json!("Two");
+            let other = w.posts(&ann, other).await;
+            assert_eq!(other.0, 409);
+            // Ben is not told what is behind a key that he may not know.
+            let same = json!({ "channel": "team", "title": "One", "idempotencyKey": key });
+            let his = w.posts(&ben, same).await;
+            assert_eq!(his.0, if channel == "team" { 200 } else { 409 });
+            assert_eq!(his.1.get("title").is_some(), channel == "team");
+        }
+        assert_eq!(w.logged().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn what_is_in_a_private_channel_stays_there() {
+        let w = World::new().await;
+        let (ann, ben) = (w.limited_key(None, None).await, w.key_of_ben().await);
+        let new = json!({ "path": "secret", "visibility": "private" });
+        w.channel_made(&ann, new).await;
+        let post = |title: &str| json!({ "channel": "secret", "title": title });
+        let (status, told) = w.posts(&ann, post("Plan")).await;
+        assert_eq!(status, 201, "{told}");
+        assert_eq!(w.posts(&ben, post("Mine")).await.0, 404);
+        let below = json!({ "channel": "secret/more", "title": "x" });
+        assert_eq!(w.posts(&ben, below).await.0, 404);
+        // It is as empty for him as one that is not there.
+        let hidden = w.threads_in(&ben, "channel=secret").await;
+        let none = w.threads_in(&ben, "channel=nothing").await;
+        assert_eq!((hidden.0, &hidden.1["items"]), (200, &json!([])));
+        assert_eq!((none.0, &none.1["items"]), (200, &json!([])));
+        let at = format!("/api/issues/{}", id_in(&told["id"]));
+        assert_eq!(asks(&w, Some(&ben), ("GET", &at), json!({})).await.0, 404);
+        assert_eq!(w.titles(&ann, "channel=secret").await, ["Plan"]);
+
+        // A member reads it, and an agent gets a task there once it is one.
+        let mut task = post("Do it");
+        task["for"] = json!("@summarizer");
+        assert_eq!(w.posts(&ann, task.clone()).await.0, 409);
+        let at = format!("/api/companies/{}/channels/members", w.company);
+        for member in [
+            json!({ "channel": "secret", "userId": board_user_id(&w.ben) }),
+            json!({ "channel": "secret", "agent": "summarizer" }),
+        ] {
+            let added = asks(&w, Some(&ann), ("POST", &at), member).await;
+            assert_eq!(added.0, 201);
+        }
+        assert_eq!(w.titles(&ben, "channel=secret").await, ["Plan"]);
+        assert_eq!(w.posts(&ann, task).await.0, 201);
+        assert_eq!(w.titles(&ben, "channel=secret/").await, ["Do it", "Plan"]);
+    }
+
+    #[tokio::test]
+    async fn threads_are_found_by_what_is_said_of_them() {
+        let w = World::new().await;
+        let key = w.limited_key(None, None).await;
+        for (channel, title, more) in [
+            (
+                "a",
+                "One",
+                json!({ "labels": { "env": "prod", "x.y": "1" } }),
+            ),
+            (
+                "a/b",
+                "Two",
+                json!({ "labels": { "env": "test" }, "status": "todo" }),
+            ),
+            ("a", "Three", json!({ "tagLabels": ["env"] })),
+            ("ab", "Four", json!({})),
+        ] {
+            let mut post = more;
+            post["channel"] = json!(channel);
+            post["title"] = json!(title);
+            assert_eq!(w.posts(&key, post).await.0, 201);
+        }
+        let found = async |query: &str| w.titles(&key, query).await;
+        assert_eq!(found("channel=a").await, ["Three", "One"]);
+        assert_eq!(found("channel=a/").await, ["Three", "Two", "One"]);
+        assert_eq!(found("channel=a/&label=env").await, ["Three", "Two", "One"]);
+        assert_eq!(
+            found("channel=a/&label=env%3Dprod%7Ctest").await,
+            ["Two", "One"]
+        );
+        assert_eq!(
+            found("channel=a/&label=env%3Dprod&label=x.y").await,
+            ["One"]
+        );
+        assert_eq!(found("channel=a/&status=todo,done").await, ["Two"]);
+        assert_eq!(found("channel=a/&limit=1").await, ["Three"]);
+        assert_eq!(found("channel=a/&after=evt_1").await, ["Three", "Two"]);
+        assert_eq!(
+            found("channel=a/&after=2020-01-01T00:00:00Z").await.len(),
+            3
+        );
+        for wrong in ["after=x", "label=A", "status=x", "channel=a//b"] {
+            assert_eq!(w.threads_in(&key, wrong).await.0, 400, "{wrong}");
+        }
+        assert!(found("").await.is_empty());
+
+        // The last answer comes with it.
+        let page = w.threads_in(&key, "channel=ab").await.1;
+        let task = id_in(&page["items"][0]["id"]);
+        let at = format!("/api/issues/{task}/comments");
+        for body in ["First", "Second"] {
+            let said = asks(&w, Some(&key), ("POST", &at), json!({ "body": body })).await;
+            assert_eq!(said.0, 201, "{}", said.1);
+        }
+        let page = w.threads_in(&key, "channel=ab").await.1;
+        assert_eq!(page["items"][0]["replyCount"], 2);
+        assert_eq!(page["items"][0]["latestReply"]["body"], "Second");
+        assert_eq!(page["cursor"], "evt_5");
+    }
+
+    #[tokio::test]
+    async fn a_program_files_with_what_its_key_allows() {
+        let w = World::new().await;
+        let key = |scopes: Value| w.limited_key(Some(scopes), None);
+        let poster = key(json!({ "actions": ["post", "read"], "channels": ["team/*"] })).await;
+        let post = |channel: &str, status: &str| json!({ "channel": channel, "title": "x", "status": status });
+        assert_eq!(w.posts(&poster, post("team/a", "backlog")).await.0, 201);
+        assert_eq!(w.posts(&poster, post("team/a", "todo")).await.0, 403);
+        assert_eq!(w.posts(&poster, post("ops", "backlog")).await.0, 403);
+        assert_eq!(w.threads_in(&poster, "channel=ops").await.0, 403);
+        assert_eq!(w.titles(&poster, "channel=team/").await, ["x"]);
+
+        // As an agent it says so.
+        let told = w.connects(&plain(&w.ann), json!({ "name": "Tool" })).await;
+        let told = told.unwrap();
+        let tool = told["apiKey"].as_str().unwrap();
+        let filed = w.posts(tool, post("bots", "todo")).await;
+        assert_eq!(filed.0, 201, "{}", filed.1);
+        assert_eq!(filed.1["actorProfile"], "Tool");
+        let who: (String, String) = sqlx::query_as(
+            "SELECT actor_type, actor_name FROM board_events ORDER BY seq DESC LIMIT 1",
+        )
+        .fetch_one(w.state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(who, ("agent".to_owned(), "Tool".to_owned()));
+    }
+}
