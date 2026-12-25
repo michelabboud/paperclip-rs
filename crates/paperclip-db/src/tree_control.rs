@@ -962,15 +962,19 @@ pub(super) async fn owe_run_on(
 }
 
 impl Store {
-    /// The same, once for each pause.
+    /// The same, once for each pause. `false` when the work goes on already.
     pub async fn owe_run(
         &self,
         company_id: Uuid,
         agent_id: Uuid,
         issue_id: Uuid,
         gate: &TreePauseGate,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         let mut tx = self.begin_tree_write(company_id).await?;
+        let now = active_pause(&mut tx, company_id, issue_id).await?;
+        if now.is_none_or(|now| now.hold_id != gate.hold_id) {
+            return Ok(false);
+        }
         let owed: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
              AND issue_id = ? AND tree_pause_hold_id = ? AND tree_pause_resumed_at IS NULL",
@@ -985,7 +989,7 @@ impl Store {
             owe_run_on(&mut tx, company_id, agent_id, issue_id, gate).await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 }
 

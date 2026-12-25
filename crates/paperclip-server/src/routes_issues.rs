@@ -5230,6 +5230,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn of_two_runs_claimed_for_one_task_the_second_waits() {
+        let w = World::new().await;
+        let given = json!({ "title": "Fix it", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let store = &w.state.store;
+        let one = store.claim_next_run(w.writer).await.unwrap().unwrap().id;
+        let said = json!({ "body": "Blue, please." });
+        w.speaks(&w.ann, task, said).await.unwrap();
+        let two = store.claim_next_run(w.writer).await.unwrap().unwrap().id;
+        assert_ne!(one, two);
+        // Nobody has the task yet.
+        assert!(!store.wait_for_task(w.company, task, two).await.unwrap());
+        store.checkout_issue(task, w.writer, one).await.unwrap();
+        let taken = store.checkout_issue(task, w.writer, two).await;
+        assert!(matches!(taken, Err(StoreError::Conflict(_))));
+        assert!(!store.wait_for_task(w.company, task, one).await.unwrap());
+        assert!(store.wait_for_task(w.company, task, two).await.unwrap());
+        assert!(store.claim_next_run(w.writer).await.unwrap().is_none());
+
+        // It is next, and still knows what was said.
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?",
+            &[&one.to_string()],
+        )
+        .await;
+        let next = store.claim_next_run(w.writer).await.unwrap().unwrap();
+        assert_eq!(next.id, two);
+        let told = store.claimed_queued_comments(w.company, task, two).await;
+        assert_eq!(told.unwrap()[0].body, "Blue, please.");
+    }
+
+    #[tokio::test]
     async fn what_is_said_on_a_closed_task_takes_it_up_again() {
         let w = World::new().await;
         let given = json!({ "title": "Fix it", "status": "done", "assigneeAgentId": w.writer });

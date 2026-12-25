@@ -12692,6 +12692,49 @@ impl Store {
         Ok((running, issue))
     }
 
+    /// Have a run that was claimed wait again, as another one took its task
+    /// in between. Whether that is so.
+    pub async fn wait_for_task(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        run_id: Uuid,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let stamp = fmt_time(now());
+        let waits = sqlx::query(
+            "UPDATE heartbeat_runs SET status = 'queued', started_at = NULL, updated_at = ? \
+             WHERE id = ? AND company_id = ? AND status = 'running' AND EXISTS ( \
+               SELECT 1 FROM issues i JOIN heartbeat_runs r \
+                 ON r.id IN (i.execution_run_id, i.checkout_run_id) \
+               WHERE i.id = ? AND i.company_id = ? AND r.company_id = i.company_id \
+                 AND i.assignee_agent_id = heartbeat_runs.agent_id AND r.id <> ? \
+                 AND r.status = 'running')",
+        )
+        .bind(&stamp)
+        .bind(run_id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .bind(run_id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if waits {
+            sqlx::query(
+                "UPDATE agent_wakeup_requests SET status = 'queued', claimed_at = NULL, \
+                 updated_at = ? WHERE run_id = ? AND status = 'claimed'",
+            )
+            .bind(&stamp)
+            .bind(run_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(waits)
+    }
+
     async fn start_queued_run(
         conn: &mut sqlx::AnyConnection,
         run_id: Uuid,
@@ -12815,9 +12858,9 @@ impl Store {
                 // Nor do two runs work on one task: this one is next.
                 let held: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM issues i JOIN heartbeat_runs r \
-                       ON r.company_id = i.company_id AND r.status = 'running' \
-                       AND (r.issue_id = i.id OR r.id IN (i.execution_run_id, i.checkout_run_id)) \
-                     WHERE i.company_id = ? AND i.id = ? AND r.id <> ?",
+                       ON r.id IN (i.execution_run_id, i.checkout_run_id) \
+                     WHERE i.company_id = ? AND i.id = ? AND r.id <> ? \
+                       AND r.status = 'running' AND r.company_id = i.company_id",
                 )
                 .bind(company_id.to_string())
                 .bind(issue_id.to_string())

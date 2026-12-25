@@ -7,8 +7,9 @@
 //! everything once it begins; only what people say always gets to a run.
 //!
 //! When a person gives a task or moves it on, the run speaks for that person:
-//! they decide what it is told. A task that others let go on speaks for its
-//! own, who has nothing to do with what happened elsewhere.
+//! they decide what it is told. The run of a task that others let go on speaks
+//! for the person of that task, not for who closed the other: they did not ask
+//! for it, and what it does is written by somebody else.
 
 use paperclip_db::fast_responses::FastTurn;
 use paperclip_db::{StoreError, fmt_time};
@@ -314,29 +315,35 @@ async fn wake(state: &AppState, actor: &Actor, call: Call) -> Option<HeartbeatRu
     };
     let mut payload = call.why;
     payload["issueId"] = json!(call.task);
-    let woken = heartbeat::wake(
-        &state.store,
-        call.company,
-        call.agent,
-        Some(call.task),
-        call.source,
-        &payload,
-        call.key.as_deref(),
-        Some(kind),
-        Some(&who),
-    );
-    match woken.await {
-        Ok(run) => Some(run),
-        // Made up for when the work goes on.
-        Err(StoreError::IssuePaused(gate)) => {
-            let owed = state
-                .store
-                .owe_run(call.company, call.agent, call.task, &gate);
-            if let Err(err) = owed.await {
-                tracing::warn!(%err, issue = %call.task, "a paused task will not wake its agent");
-            }
-            None
+    let woken = || {
+        heartbeat::wake(
+            &state.store,
+            call.company,
+            call.agent,
+            Some(call.task),
+            call.source,
+            &payload,
+            call.key.as_deref(),
+            Some(kind),
+            Some(&who),
+        )
+    };
+    let mut done = woken().await;
+    if let Err(StoreError::IssuePaused(gate)) = &done {
+        let store = &state.store;
+        match store
+            .owe_run(call.company, call.agent, call.task, gate)
+            .await
+        {
+            // Made up for when the work goes on.
+            Ok(true) => return None,
+            // It went on in between.
+            Ok(false) => done = woken().await,
+            Err(err) => done = Err(err),
         }
+    }
+    match done {
+        Ok(run) => Some(run),
         Err(err) => {
             let why = &payload["wakeReason"];
             tracing::warn!(%err, issue = %call.task, agent = %call.agent, %why, "agent not woken for a task");

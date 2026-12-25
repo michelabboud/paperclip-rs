@@ -36,7 +36,8 @@ Under a pause the wake-up is owed, and made up for when the work goes on.
 **Also part of this.**
 - `status` when a task is created. Without it: `todo` with an assignee, else `backlog`.
 - `reopen` and `resume` on a comment. What a person says on a closed or blocked task of an agent takes it up again without either.
-- A run waits while another works on the same task. Before, only runs for comments did, and others ended as `checkout_conflict`.
+- A run waits while another holds the task it is for. Before, only runs for comments did, and others ended as `checkout_conflict`. Of two that
+  are claimed before either holds the task, the second goes back to the queue.
 - A run that was woken by one of the above, or by an answer to a card, can work on a task in review, which stays in review.
 - A change of a task is made to its end also when whoever asked for it has gone, so that the agent hears of it.
 
@@ -48,6 +49,8 @@ Under a pause the wake-up is owed, and made up for when the work goes on.
 - **TW-e** Somebody who checks a task out over the API without working on it holds up the runs that wait for it, until they release it or the
   checkout is taken for dead after an hour. Before, those runs were cancelled at once.
 - **TW-d** An agent can take up only its own tasks. In TS a manager of the agent can too.
+- **TW-f** When somebody closes a task, the run of the task above or of one that waited speaks for the person of that task. It does what is
+  written there, which who closed the other has not asked for.
 
 **Not yet.** `comment`, `reopen`, `resume` and `blockedByIssueIds` when a task is changed; `blockedByIssueIds` and labels when it is created;
 agents that give tasks to others; `interrupt`; a mention of another agent; what TS tells the task above when a part is stopped; its limit on
