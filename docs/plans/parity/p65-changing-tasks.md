@@ -24,6 +24,8 @@ transaction (`paperclip-db/src/program_changes.rs`). The status is saved after t
 - **CT-e** A task moves only between projects that everybody reads, while nobody works on it and it has no workspace. TS makes it private with a
   private project, and changes nothing about a workspace.
 - **CT-f** What is not known in the request is refused. TS leaves it aside.
+- **CT-g** This is the answer to a key that may do only some things, to who sends the name of a profile, and to a change with `labels`, `for` or
+  `resultSchema`. All others keep the board's answer, also a key with a fixed name.
 
 **Not here.** Labels, data and results at the board's own address, moving a task to a private project, managed pools.
 

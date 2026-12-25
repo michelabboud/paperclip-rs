@@ -384,10 +384,8 @@ async fn shown(doing: &Doing, ids: Vec<Uuid>) -> Result<Vec<Value>, ApiError> {
     let mut views = Vec::new();
     for id in ids.into_iter().filter(|id| readable.contains(id)) {
         let task = store.program_task(company, id).await?;
-        if is_in_reach(
-            &doing.program,
-            task.channel.as_ref().map(|(_, path)| path.as_str()),
-        ) {
+        let channel = task.channel.as_ref().map(|(_, path)| path.as_str());
+        if doing.program.reaches(channel) {
             views.push(json!({
                 "id": task.id,
                 "identifier": task.identifier.unwrap_or_else(|| task.id.to_string()),
@@ -397,14 +395,6 @@ async fn shown(doing: &Doing, ids: Vec<Uuid>) -> Result<Vec<Value>, ApiError> {
         }
     }
     Ok(views)
-}
-
-/// Whether the key of a program is for tasks in this channel, or in none.
-fn is_in_reach(program: &Program, channel: Option<&str>) -> bool {
-    match channel {
-        Some(channel) => program.may_use(channel),
-        None => program.is_everywhere(),
-    }
 }
 
 async fn dependencies_view(doing: &Doing) -> Result<Json<Value>, ApiError> {
@@ -466,10 +456,8 @@ async fn meant(doing: &Doing, names: &[String]) -> Result<BTreeSet<Uuid>, ApiErr
         }
         let store = &doing.state.store;
         let place = store.program_task(task.company_id, task.id).await?.channel;
-        if !is_in_reach(
-            &doing.program,
-            place.as_ref().map(|(_, path)| path.as_str()),
-        ) {
+        let place = place.as_ref().map(|(_, path)| path.as_str());
+        if !doing.program.reaches(place) {
             return Err(missing());
         }
         ids.insert(task.id);
@@ -572,9 +560,11 @@ async fn change_dependencies(
     .await
 }
 
-/// Whether a task is changed here as programs do, and not as on the board.
+/// Whether a task is changed here as programs do, and not as on the board. A
+/// key that may do everything keeps the answer of the board.
 pub(crate) fn is_for_a_program(caller: &Caller, change: &Value) -> bool {
-    caller.is_program()
+    caller.is_limited()
+        || caller.profile.is_some()
         || ["labels", "for", "resultSchema"]
             .iter()
             .any(|name| change.get(name).is_some())
@@ -1117,6 +1107,21 @@ mod tests {
         let writer = json!({ "assigneeAgentId": d.w.writer });
         d.w.alters(&d.w.ann, d.task, writer).await;
         assert_eq!(reads().await, 200);
+    }
+
+    #[tokio::test]
+    async fn a_key_that_may_do_everything_changes_as_the_board_does() {
+        let d = Desk::new().await;
+        // The company lets nobody work under a name that is not an agent's.
+        let named = d.w.limited_key(None, Some("tool-x")).await;
+        let all = json!({ "actions": ["*"] });
+        let all = d.w.limited_key(Some(all), None).await;
+        for key in [named, all] {
+            let (status, told) = d.changes(&key, d.task, json!({ "priority": "high" })).await;
+            assert_eq!(status, 200, "{told}");
+            // Only programs are told this.
+            assert!(told.get("kvLabels").is_none(), "{told}");
+        }
     }
 
     #[tokio::test]

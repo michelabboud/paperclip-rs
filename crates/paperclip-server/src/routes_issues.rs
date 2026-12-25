@@ -2087,7 +2087,7 @@ async fn release_issue(
 /// Reader-relative comment exposure (Phase 11 S1.4): denied
 /// readers answer 403; standard readers redact quarantined
 /// bodies (`sourceTrust` projection per S1.6.5 / migration 0029).
-async fn comment_exposure(
+pub(crate) async fn comment_exposure(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -2523,14 +2523,10 @@ pub(crate) async fn program_task(
     let company = issue.company_id;
     let program = caller.known(state, company, Some(action)).await?;
     let task = state.store.program_task(company, issue.id).await?;
-    match &task.channel {
-        Some((_, channel)) => program.require_channel(channel)?,
-        None if !program.is_everywhere() => {
-            return Err(scope_denied(
-                "Caller scopes do not allow tasks that are in no channel",
-            ));
-        }
-        None => {}
+    let channel = task.channel.as_ref().map(|(_, path)| path.as_str());
+    if !program.reaches(channel) {
+        // Where it is instead is not for this key.
+        return Err(scope_denied("Caller scopes do not allow this task"));
     }
     Ok((issue, program))
 }

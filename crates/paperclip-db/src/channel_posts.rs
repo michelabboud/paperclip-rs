@@ -14,7 +14,9 @@ use uuid::Uuid;
 use super::board_events::{EventActor, NewEvent, append_on, told};
 use super::channels::{Channel, ChannelRefused, ChannelUser, channel_for_post_on};
 use super::issue_privacy::{private_by_channel_on, subject_scope};
-use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
+use super::resource_visibility::{
+    ID_CHUNK, ReadScope, issue_read_condition, readable_issue_ids_on,
+};
 use super::task_claims::is_ready_on;
 use super::{
     IssueCreator, NewIssue, Store, StoreError, StoreResult, fmt_time, int, json_text, opt_text,
@@ -607,6 +609,33 @@ impl Store {
         let mut all = self.program_tasks(sql, binds).await?;
         all.pop()
             .ok_or_else(|| StoreError::NotFound(format!("issue {task}")))
+    }
+
+    /// The paths of the channels in which these tasks are. One that is in none
+    /// is not there.
+    pub async fn channels_of_tasks(
+        &self,
+        company: Uuid,
+        tasks: &BTreeSet<Uuid>,
+    ) -> StoreResult<BTreeMap<Uuid, String>> {
+        let tasks: Vec<String> = tasks.iter().map(Uuid::to_string).collect();
+        let mut all = BTreeMap::new();
+        for some in tasks.chunks(ID_CHUNK) {
+            let sql = format!(
+                "SELECT i.id, c.path FROM issues i JOIN channels c ON c.id = i.channel_id \
+                 WHERE i.company_id = ? AND i.id IN ({})",
+                vec!["?"; some.len()].join(", ")
+            );
+            let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql))
+                .bind(company.to_string());
+            for id in some {
+                query = query.bind(id.clone());
+            }
+            for (id, path) in query.fetch_all(self.pool()).await? {
+                all.insert(parse_uuid("id", &id)?, path);
+            }
+        }
+        Ok(all)
     }
 
     /// All that was said on a task, the oldest first.

@@ -12,7 +12,7 @@ use paperclip_db::channel_posts::{
     LabelFilter, NewPost, ProgramTask, Reply, ThreadQuery, ThreadsAfter,
 };
 use paperclip_db::channels::{Channel, ChannelRef};
-use paperclip_domain::redaction::redact_value;
+use paperclip_domain::redaction::{redact_text, redact_value};
 use paperclip_domain::{Issue, IssuePriority, IssueStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -405,7 +405,12 @@ pub(crate) async fn views(
     let store = &state.store;
     let blockers = tasks.iter().flat_map(|task| task.blockers.iter().copied());
     let blockers: BTreeSet<Uuid> = blockers.collect();
-    let shown = store.readable_issue_ids(company, &scope, &blockers).await?;
+    let mut shown = store.readable_issue_ids(company, &scope, &blockers).await?;
+    if caller.is_limited() && !shown.is_empty() {
+        let program = caller.known(state, company, None).await?;
+        let channels = store.channels_of_tasks(company, &shown).await?;
+        shown.retain(|id| program.reaches(channels.get(id).map(String::as_str)));
+    }
     let projects: BTreeSet<Uuid> = tasks.iter().filter_map(|task| task.project).collect();
     let projects = store
         .readable_project_ids(company, &scope, &projects)
@@ -441,7 +446,7 @@ fn view(company: Uuid, task: &ProgramTask, last: i64) -> Value {
         "assigneeAgentId": task.assignee_agent,
         "assigneeUserId": task.assignee_user,
         "actorProfile": task.profile,
-        "kvLabels": task.labels,
+        "kvLabels": redact_value(&json!(task.labels)),
         "tagLabels": task.tags,
         "blocks": redact_value(&task.blocks),
         "claimEpoch": task.claim.epoch,
@@ -472,12 +477,16 @@ pub(crate) fn reply_view(
         "id": reply.id,
         "issueId": task.id,
         "identifier": task.identifier.clone().unwrap_or_else(|| task.id.to_string()),
-        "body": if is_shown { &reply.body } else { LOW_TRUST_QUARANTINED_BODY },
+        "body": if is_shown {
+            redact_text(&reply.body)
+        } else {
+            LOW_TRUST_QUARANTINED_BODY.to_owned()
+        },
         "authorType": kind,
         "authorUserId": reply.author_user,
         "authorAgentId": reply.author_agent,
         "actorProfile": reply.profile,
-        "kvLabels": if is_shown { reply.labels.clone() } else { json!({}) },
+        "kvLabels": if is_shown { redact_value(&reply.labels) } else { json!({}) },
         "blocks": if is_shown { redact_value(&reply.blocks) } else { json!([]) },
         "internal": reply.is_internal,
         "cursor": event_cursor(task.seq.unwrap_or(last)),
