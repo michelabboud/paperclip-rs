@@ -55,6 +55,16 @@ use crate::services::secrets::{SecretProvider, record_secret_access_event};
 pub struct RunAuthContext {
     pub master: Vec<u8>,
     pub instance_id: String,
+    /// Where a run reaches this server.
+    pub api_url: Option<String>,
+}
+
+/// Where a program on this host reaches a server that listens at `bind`.
+pub fn local_url(bind: std::net::SocketAddr) -> String {
+    match bind.ip().is_unspecified() {
+        true => format!("http://localhost:{}", bind.port()),
+        false => format!("http://{bind}"),
+    }
 }
 
 impl RunAuthContext {
@@ -64,7 +74,13 @@ impl RunAuthContext {
         Some(Self {
             master: secret.as_bytes().to_vec(),
             instance_id: instance_id.to_owned(),
+            api_url: None,
         })
+    }
+
+    pub fn reached_at(mut self, url: String) -> Self {
+        self.api_url = Some(url);
+        self
     }
 }
 
@@ -1702,6 +1718,16 @@ async fn prepare_heartbeat_execution(
             .insert("PAPERCLIP_RUN_TOKEN".to_owned(), token.clone());
         ctx.env
             .insert("PAPERCLIP_RUN_ID".to_owned(), run.id.to_string());
+        // Under the names that skills use, unless the settings of the agent
+        // say otherwise.
+        let mut default = |key: &str, value: &String| {
+            let set = ctx.env.entry(key.to_owned());
+            set.or_insert_with(|| value.clone());
+        };
+        default("PAPERCLIP_API_KEY", token);
+        if let Some(url) = run_auth.as_ref().and_then(|auth| auth.api_url.as_ref()) {
+            default("PAPERCLIP_API_URL", url);
+        }
     }
     ctx.timeout = config_timeout(&agent.adapter_config);
     ctx.cancellation = cancellation;
@@ -2551,7 +2577,8 @@ mod tests {
             Uuid::now_v7()
         ));
         let script = format!(
-            "printf '%s\\n%s' \"$PAPERCLIP_RUN_TOKEN\" \"$PAPERCLIP_RUN_ID\" > {}",
+            "printf '%s\\n%s\\n%s\\n%s' \"$PAPERCLIP_RUN_TOKEN\" \"$PAPERCLIP_RUN_ID\" \
+             \"$PAPERCLIP_API_KEY\" \"$PAPERCLIP_API_URL\" > {}",
             capture.display()
         );
         let config = json!({ "command": "sh", "args": ["-c", script] });
@@ -2575,7 +2602,8 @@ mod tests {
             Some("test-master-key-0123456789abcdef"),
             "default",
         )
-        .expect("non-empty secret yields a context");
+        .expect("non-empty secret yields a context")
+        .reached_at(local_url("0.0.0.0:3199".parse().unwrap()));
         assert!(RunAuthContext::from_signing_secret(None, "default").is_none());
         assert!(RunAuthContext::from_signing_secret(Some(""), "default").is_none());
 
@@ -2595,6 +2623,8 @@ mod tests {
         let token = lines.next().expect("token line captured").trim();
         let run_id_env = lines.next().expect("run id line captured").trim();
         assert_eq!(run_id_env, outcome.run.id.to_string());
+        assert_eq!(lines.next(), Some(token));
+        assert_eq!(lines.next(), Some("http://localhost:3199"));
 
         let claims =
             run_token::verify_run_token(token, b"test-master-key-0123456789abcdef", "default")

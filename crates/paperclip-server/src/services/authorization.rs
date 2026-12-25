@@ -951,6 +951,10 @@ pub fn read_scope(actor: &Actor) -> Option<ReadScope> {
             },
         ),
         Actor::Agent {
+            responsible_user_id,
+            ..
+        } if responsible_user_id == crate::auth::EVERYBODY => Some(ReadScope::User(String::new())),
+        Actor::Agent {
             agent_id,
             responsible_user_id,
             ..

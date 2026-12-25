@@ -1333,11 +1333,11 @@ fn redact_comment_values(
 }
 
 /// D1 person filter for read-compare sites: blank,
-/// `"local-board"` and `"unknown"` are not a person.
+/// `"local-board"`, `"unknown"` and `"everybody"` are not a person.
 pub(crate) fn d1_person(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    (!trimmed.is_empty() && trimmed != "local-board" && trimmed != "unknown")
-        .then(|| trimmed.to_owned())
+    let nobody = ["", "local-board", "unknown", crate::auth::EVERYBODY];
+    (!nobody.contains(&trimmed)).then(|| trimmed.to_owned())
 }
 
 /// Fresh-loaded decide inputs for one actor against one
