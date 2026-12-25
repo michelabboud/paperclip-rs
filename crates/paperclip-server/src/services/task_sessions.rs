@@ -123,7 +123,7 @@ fn input_tokens(usage: &Value) -> i64 {
 }
 
 /// Whether a model was asked at all.
-fn used_tokens(usage: Option<&Value>) -> bool {
+pub(super) fn used_tokens(usage: Option<&Value>) -> bool {
     usage.is_some_and(|usage| {
         input_tokens(usage) > 0
             || count(usage, &["outputTokens", "output_tokens"]) > 0

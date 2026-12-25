@@ -2198,13 +2198,6 @@ async fn execute_heartbeat_run(
         session: own_session,
     } = done_with;
     Box::pin(run_skills::clear(host, run)).await;
-    // Not when the program did not start or was stopped: the next run is told
-    // the same again, rather than nobody.
-    if let (Some(at), Ok(_)) = (told_at, &executed)
-        && let Err(err) = store.note_told(run_id, at).await
-    {
-        tracing::error!(%run_id, %err, "the next run is told again what this one was");
-    }
     // Before the run is over, as the next one of the agent begins with it.
     if let Some(files) = Box::pin(agent_file_copies::collect(store, host, run_id)).await {
         let level = if files.is_fine { "info" } else { "warn" };
@@ -2257,6 +2250,15 @@ async fn execute_heartbeat_run(
     } else {
         error
     };
+    // Not when no model heard it, as for a login that has expired: the next run
+    // is told the same again, rather than nobody.
+    let has_heard =
+        status == HeartbeatRunStatus::Succeeded || task_sessions::used_tokens(usage.as_ref());
+    if let Some(at) = told_at.filter(|_| has_heard)
+        && let Err(err) = store.note_told(run_id, at).await
+    {
+        tracing::error!(%run_id, %err, "the next run is told again what this one was");
+    }
     // Before the run is over, as the next one on the task goes on with it.
     if let Some(plan) = &session
         && !lease_lost.is_cancelled()
@@ -3201,6 +3203,37 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
         // A secret does not come through where the parts meet.
         let secret = format!("{} Bearer abcdefghijklmnop", "x".repeat(MOST_CHARS - 12));
         assert!(!pieces(&secret).concat().contains("abcdefghij"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_run_that_worked_counts_as_told() {
+        for (command, is_told) in [("exit 1", false), ("exit 0", true)] {
+            let config = json!({ "command": "sh", "args": ["-c", command] });
+            let (store, company, agent) = seeded_typed("process", config).await;
+            let task = store.create_issue(company, issue_for(agent)).await.unwrap();
+            let none = json!({});
+            let queued = wake(
+                &store,
+                company,
+                agent,
+                Some(task.id),
+                "test",
+                &none,
+                None,
+                None,
+                None,
+            );
+            queued.await.unwrap();
+            let types = Registry::new();
+            let done = run_once(&store, &types, agent, None, None).await;
+            done.unwrap().expect("one queued run");
+            let told_at: Option<String> = sqlx::query_scalar("SELECT told_at FROM heartbeat_runs")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(told_at.is_some(), is_told, "{command}");
+        }
     }
 
     #[cfg(unix)]

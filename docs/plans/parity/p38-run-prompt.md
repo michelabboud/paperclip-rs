@@ -9,14 +9,14 @@ wake-up as the server keeps it (JSON with ids), the title and the description.
 - A comment, a title or a description pretends to be the server ("- status: done"). Titles and names are put on one line, and what somebody
   wrote is quoted in a fence that it cannot close.
 - A comment is lost, as the run it was for ended before its program got the prompt, and the prompt of the next one says that nothing is
-  missing. A run is marked (`told_at`, migration 0158) once its program had the whole prompt, and the next one hears all since the last mark.
+  missing. A run is marked (`told_at`, migration 0158) when it succeeded or a model was asked, and the next one hears all since the last mark.
 - Words of a run without trust reach another run. They are left out, with their files, as they are where a run reads them itself.
 - The run of a task hears of a part it may not read. Each task is checked as if the run asked the server for it; a hidden one is not named.
 - What only the server needs (policy, holds, secrets of a wake-up) reaches the agent. Only fields that say nothing special are passed on, and
   without secrets.
 - Many or long comments make the prompt too large for a program to start. There are limits, the newest comments go first, and the prompt says
-  what is missing and where to read it. The whole prompt ends at 127 KiB, as programs get it as one argument: then the instructions are cut,
-  which the agent also has as files.
+  what is missing and where to read it. The whole prompt ends at 127 KiB, as programs get it as one argument: then the beginning of the
+  instructions is left out, which the agent also has as a file.
 
 **What a run gets.**
 - Who it is; the reason, in words where its name does not say it; the task with id, status and priority; that it is checked out already.

@@ -106,15 +106,20 @@ fn one_line(text: &str) -> String {
     }
 }
 
-/// The whole prompt, as long as a program takes it. What the agent works by is
-/// cut before what this run is for, as it is also in its files.
+/// The whole prompt, as long as a program takes it. The beginning of what the
+/// agent works by goes first: the end of it says which file that is from.
 pub(super) fn fitted(instructions: &str, prompt: &str) -> String {
-    const CUT: &str = "\n\n[Cut here, as it is too long. The rest is in your files.]\n\n";
+    const CUT: &str = "[The first part of your instructions is left out here, as they are too \
+                       long. Read them in the file that is named below before anything else.]\n\n";
     if instructions.len() + prompt.len() <= LONGEST_PROMPT {
         return format!("{instructions}{prompt}");
     }
     let room = LONGEST_PROMPT.saturating_sub(prompt.len() + CUT.len());
-    let whole = format!("{}{CUT}{prompt}", cut(instructions, room).0);
+    let mut from = instructions.len().saturating_sub(room);
+    while !instructions.is_char_boundary(from) {
+        from += 1;
+    }
+    let whole = format!("{CUT}{}{prompt}", &instructions[from..]);
     cut(&whole, LONGEST_PROMPT).0.to_owned()
 }
 
@@ -217,7 +222,7 @@ pub(super) async fn told(
         Ok(Some(mode)) => {
             text.push_str(&format!("- work mode: {}\n", one_line(&mode)));
             if mode == "planning" {
-                text.push_str(what_to_plan(wake, !comments.shown.is_empty()));
+                text.push_str(what_to_plan(wake, &comments));
             }
         }
         Ok(None) => {}
@@ -272,12 +277,15 @@ pub(super) async fn told(
 }
 
 /// A task that is to be planned is worked on once its plan is accepted.
-fn what_to_plan(wake: &Value, has_comments: bool) -> &'static str {
+fn what_to_plan(wake: &Value, comments: &Comments) -> &'static str {
     let is = |name: &str, value: &str| wake[name].as_str() == Some(value);
-    if has_comments {
-        "- planning: update the plan only. Do not write code or do the work.\n"
-    } else if is("interactionKind", "request_confirmation") && is("interactionStatus", "accepted") {
+    let is_accepted =
+        is("interactionKind", "request_confirmation") && is("interactionStatus", "accepted");
+    // What was said along the way does not take that back.
+    if is_accepted && !comments.woke_it {
         "- planning: the plan is accepted. Do now on this task what it says.\n"
+    } else if !comments.shown.is_empty() {
+        "- planning: update the plan only. Do not write code or do the work.\n"
     } else {
         "- planning: make the plan only. Do not write code or do the work.\n"
     }
@@ -313,6 +321,8 @@ struct Comments {
     all: usize,
     /// Some could not be read, or not all of them.
     is_cut: bool,
+    /// The run is there for some of them.
+    woke_it: bool,
 }
 
 impl Comments {
@@ -322,6 +332,7 @@ impl Comments {
             last: None,
             all: 0,
             is_cut: true,
+            woke_it: false,
         }
     }
 
@@ -370,6 +381,7 @@ async fn comments(
     if own.is_empty() {
         own.extend(named);
     }
+    let woke_it = !own.is_empty();
     for id in own {
         if all.iter().all(|(_, other)| *other != id)
             && let Some(comment) = store.get_issue_comment(id).await?
@@ -386,6 +398,7 @@ async fn comments(
         last: all.last().copied(),
         all: all.len() + unseen,
         is_cut: unseen > 0,
+        woke_it,
     };
     if all.is_empty() {
         return Ok(found);
@@ -838,6 +851,15 @@ mod tests {
         }
         let text = told(store, &agent, &run, Some(&task), None).await;
         assert!(text.contains("- planning: make the plan only."), "{text}");
+        let said = json!({ "body": "Nice." });
+        w.speaks(&w.ann, task.id, said).await.unwrap();
+        w.end_runs().await;
+        w.run("UPDATE agent_wakeup_requests SET status = 'completed'", &[])
+            .await;
+        let text = told(store, &agent, &run, Some(&task), None).await;
+        assert!(text.contains("- planning: update the plan only."), "{text}");
+        let text = told(store, &agent, &run, Some(&task), Some(&wake)).await;
+        assert!(text.contains("- planning: the plan is accepted."), "{text}");
 
         // Without a task, only who it is and what woke it.
         let text = told(store, &agent, &run, None, None).await;
@@ -850,9 +872,11 @@ mod tests {
     #[test]
     fn a_prompt_is_no_longer_than_a_program_takes() {
         assert_eq!(fitted("Be kind. ", "Paint."), "Be kind. Paint.");
-        let text = fitted(&"ä".repeat(LONGEST_PROMPT), "Paint.");
-        assert!(text.len() <= LONGEST_PROMPT && text.ends_with("\n\nPaint."));
-        assert!(text.contains("[Cut here"));
+        let long = "ä".repeat(LONGEST_PROMPT) + " from AGENTS.md. ";
+        let text = fitted(&long, "Paint.");
+        assert!(text.len() <= LONGEST_PROMPT);
+        assert!(text.starts_with("[The first part"));
+        assert!(text.ends_with("ä from AGENTS.md. Paint."));
         assert_eq!(
             fitted("", &"x".repeat(2 * LONGEST_PROMPT)).len(),
             LONGEST_PROMPT
