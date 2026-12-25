@@ -5383,17 +5383,17 @@ impl Store {
         self.get_issue(issue_id).await
     }
 
-    /// The same, unless somebody took the task since its claims counted so
-    /// many.
-    pub async fn set_unclaimed_status(
+    /// The same, if the task is still as expected.
+    pub async fn set_expected_status(
         &self,
         issue_id: Uuid,
         status: IssueStatus,
         stamp_field: Option<OffsetDateTime>,
-        claims: i64,
+        expected: &task_claims::Expected,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
-        task_claims::refuse_new_claim_on(&mut tx, issue_id, Some(claims)).await?;
+        let ends = status == IssueStatus::Done;
+        task_claims::refuse_other_on(&mut tx, issue_id, expected, ends).await?;
         let stamp = fmt_time(now());
         Self::write_issue_status(&mut *tx, issue_id, status, stamp_field, &stamp).await?;
         tx.commit().await?;
@@ -16785,8 +16785,8 @@ pub struct IssueUpdate {
     /// Refuse a new assignee if the task has become private meanwhile:
     /// nobody checked whether the caller manages its access.
     pub assign_only_open: bool,
-    /// Refuse it if somebody took the task since its claims counted so many.
-    pub claims: Option<i64>,
+    /// Refuse it if the task is another by now.
+    pub expected: task_claims::Expected,
     /// What a program changes besides.
     pub program: Option<program_changes::ProgramChange>,
     /// Who changes it.
@@ -17255,7 +17255,7 @@ impl Store {
         let company_id = self.get_issue(id).await?.company_id;
         let mut tx = self.begin_tree_write(company_id).await?;
         let cur = Self::get_issue_on(&mut *tx, id).await?;
-        task_claims::refuse_new_claim_on(&mut tx, id, upd.claims).await?;
+        task_claims::refuse_other_on(&mut tx, id, &upd.expected, false).await?;
         let assignee = upd.assignee_agent_id.flatten();
         Self::validate_same_company_ref_tx(
             &mut tx,

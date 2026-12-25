@@ -49,9 +49,11 @@ pub(crate) async fn save_program_change_on(
         let done = sqlx::query(
             "UPDATE issues SET project_id = ? WHERE id = ? AND company_id = ? \
              AND visibility = 'open' AND execution_run_id IS NULL AND checkout_run_id IS NULL \
+             AND tree_released_execution_run_id IS NULL AND claim_token_hash IS NULL \
              AND execution_workspace_id IS NULL AND project_workspace_id IS NULL \
              AND (? = '' OR EXISTS (SELECT 1 FROM projects p WHERE p.id = ? \
-               AND p.company_id = issues.company_id AND p.visibility = 'open'))",
+               AND p.company_id = issues.company_id AND p.visibility = 'open' \
+               AND p.archived_at IS NULL))",
         )
         .bind(project.clone())
         .bind(task.to_string())

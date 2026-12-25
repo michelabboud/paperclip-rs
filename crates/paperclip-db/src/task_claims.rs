@@ -126,6 +126,49 @@ pub struct NewDemand {
     pub only_if_none: bool,
 }
 
+/// How a task has to be still when a change of it is saved.
+#[derive(Debug, Clone, Default)]
+pub struct Expected {
+    /// Nobody took it since its claims counted so many.
+    pub claims: Option<i64>,
+    pub status: Option<IssueStatus>,
+    /// What its result has to be like when it ends, as `name@version`.
+    pub demand: Option<Option<String>>,
+}
+
+impl From<Option<i64>> for Expected {
+    fn from(claims: Option<i64>) -> Self {
+        Self {
+            claims,
+            ..Self::default()
+        }
+    }
+}
+
+/// Refuse a change of a task that is another by now. What is asked of its
+/// result is only looked at when it ends, as that can change along with it.
+pub(crate) async fn refuse_other_on(
+    conn: &mut AnyConnection,
+    task: Uuid,
+    expected: &Expected,
+    ends: bool,
+) -> StoreResult<()> {
+    refuse_new_claim_on(conn, task, expected.claims).await?;
+    let (status, demand): (String, Option<String>) =
+        sqlx::query_as("SELECT status, result_schema_ref FROM issues WHERE id = ?")
+            .bind(task.to_string())
+            .fetch_one(conn)
+            .await?;
+    let is_other = expected.status.is_some_and(|then| then.as_str() != status);
+    let asks_other = expected.demand.as_ref().is_some_and(|then| *then != demand);
+    if is_other || (ends && asks_other) {
+        return Err(StoreError::Conflict(
+            "Somebody changed this task meanwhile".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// False is that something else is asked for already.
 pub(crate) async fn save_demand_on(
     conn: &mut AnyConnection,

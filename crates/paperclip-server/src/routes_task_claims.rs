@@ -935,7 +935,11 @@ pub(crate) fn label_change(
 }
 
 /// Others read a task where it is moved to, and take it from there.
-async fn may_move(state: &AppState, actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
+pub(crate) async fn may_move(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+) -> Result<(), ApiError> {
     let place = (issue.id, issue.project_id);
     task_giving::require_trust(state, actor, issue.company_id, place, refuse_to_reach).await
 }

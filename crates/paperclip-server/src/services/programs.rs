@@ -195,6 +195,18 @@ impl Program {
         self.scopes.as_ref().is_none_or(|all| all.allows(action))
     }
 
+    /// The same, or why not.
+    pub(crate) fn require(&self, action: &str) -> Result<(), ApiError> {
+        if self.may(action) {
+            return Ok(());
+        }
+        Err(refuse(
+            format!("Caller scopes do not allow action '{action}'"),
+            "scope_denied",
+            json!({ "action": action }),
+        ))
+    }
+
     /// Whether it is not limited to some channels.
     pub(crate) fn is_everywhere(&self) -> bool {
         self.scopes
@@ -352,14 +364,8 @@ impl Caller {
                 }
             }
         };
-        if let (Some(action), Some(scopes)) = (action, &program.scopes)
-            && !scopes.allows(action)
-        {
-            return Err(refuse(
-                format!("Caller scopes do not allow action '{action}'"),
-                "scope_denied",
-                json!({ "action": action }),
-            ));
+        if let Some(action) = action {
+            program.require(action)?;
         }
         Ok(program)
     }

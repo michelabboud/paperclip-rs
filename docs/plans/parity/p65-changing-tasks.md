@@ -19,11 +19,15 @@ transaction (`paperclip-db/src/program_changes.rs`). The status is saved after t
   needs `write`. In TS `tasks.create` is enough for all, also for ending a task.
 - **CT-b** An agent does not change the state or the agent of a task that somebody has for now, itself included. It completes it, gives it back or
   hands it off with what shows that it has it. TS takes that here as well.
-- **CT-c** A task that asks for a result is not set to done here. In TS that passes.
+- **CT-c** A task that asks for a result is not set to done here. In TS that passes. At the board's own answer an agent with a full key still can;
+  that is closed with the next part (P66).
 - **CT-d** An agent does not change or take away what is asked of the result, as for handing off (SM-e).
 - **CT-e** A task moves only between projects that everybody reads, while nobody works on it and it has no workspace. TS makes it private with a
   private project, and changes nothing about a workspace.
 - **CT-f** What is not known in the request is refused. TS leaves it aside.
+- **CT-h** An agent without trust moves its task to no other project, as with other channels: the project can be what says that it is not trusted.
+- **CT-i** What is changed here is saved in two steps, the state last. If somebody changed the task between them, the answer is 409 and the first
+  step is kept. The feed tells it.
 - **CT-g** This is the answer to a key that may do only some things, to who sends the name of a profile, and to a change with `labels`, `for` or
   `resultSchema`. All others keep the board's answer, also a key with a fixed name.
 

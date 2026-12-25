@@ -18,6 +18,7 @@ use paperclip_db::program_changes::ProgramChange;
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_batches::{BatchMade, BatchOnce, BatchTasks};
 use paperclip_db::task_blockers::TaskStop;
+use paperclip_db::task_claims::Expected;
 use paperclip_db::task_workspace::TaskWorkspaceChange;
 use paperclip_db::tree_control::TreeControlActor;
 use paperclip_db::{IssueCreator, IssueUpdate, NewComment, NewIssue, StoreError};
@@ -434,9 +435,9 @@ struct PatchIssueBody {
     execution_workspace_id: Option<Value>,
     workspace_selection: Option<Value>,
     inherit_execution_workspace_from_issue_id: Option<Value>,
-    /// Only if nobody took the task since its claims counted so many.
+    /// Only if the task is still so.
     #[serde(skip)]
-    claims: Option<i64>,
+    expected: Expected,
     /// What only programs change.
     #[serde(skip)]
     program: Option<ProgramChange>,
@@ -1330,12 +1331,12 @@ pub(crate) async fn change_task(
     actor: &Actor,
     id: Uuid,
     change: Value,
-    claims: Option<i64>,
+    expected: impl Into<Expected>,
     program: Option<ProgramChange>,
 ) -> Result<(), ApiError> {
     let change = serde_json::from_value::<PatchIssueBody>(change);
     let mut change = change.map_err(|err| ApiError::internal(err.to_string()))?;
-    change.claims = claims;
+    change.expected = expected.into();
     change.program = program;
     change_issue(state.clone(), actor.clone(), id.to_string(), change)
         .await
@@ -1580,7 +1581,7 @@ async fn change_issue(
                     assignee_user_id,
                     private,
                     assign_only_open: reassigned && private.is_none() && issue.visibility == "open",
-                    claims: body.claims,
+                    expected: body.expected.clone(),
                     program: body.program.clone(),
                     by: IssueCreator {
                         wrote: trust.is_some(),
@@ -1614,13 +1615,17 @@ async fn change_issue(
         if let Some(blockers) = &blockers {
             task_blockers::save(&state, &actor, &issue, blockers).await?;
         }
-        // To take it from somebody ends their claim, which counts too.
-        let claims = body.claims.filter(|_| !has_other_fields);
+        let expected = &body.expected;
         if status == Some(IssueStatus::Cancelled) {
             // The outgoing assignee can still be running after releasing checkout.
             if let Some(run_id) = state
                 .store
-                .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id, claims)
+                .cancel_issue_from_patch(
+                    issue.company_id,
+                    id,
+                    issue.assignee_agent_id,
+                    expected.claims,
+                )
                 .await?
             {
                 heartbeat::signal_cancel(&run_id);
@@ -1632,15 +1637,9 @@ async fn change_issue(
                 None
             };
             let store = &state.store;
-            match claims {
-                Some(claims) => {
-                    let set = store.set_unclaimed_status(id, new_status, stamp, claims);
-                    set.await?;
-                }
-                None => {
-                    store.set_issue_status(id, new_status, stamp).await?;
-                }
-            }
+            store
+                .set_expected_status(id, new_status, stamp, expected)
+                .await?;
         }
         if workspace != TaskWorkspaceChange::default() {
             let store = &state.store;
@@ -2521,13 +2520,14 @@ pub(crate) async fn program_task(
 ) -> Result<(Issue, Program), ApiError> {
     let issue = load_issue_by_ref(state, &caller.actor, named.trim()).await?;
     let company = issue.company_id;
-    let program = caller.known(state, company, Some(action)).await?;
+    let program = caller.known(state, company, None).await?;
     let task = state.store.program_task(company, issue.id).await?;
     let channel = task.channel.as_ref().map(|(_, path)| path.as_str());
     if !program.reaches(channel) {
         // Where it is instead is not for this key.
         return Err(scope_denied("Caller scopes do not allow this task"));
     }
+    program.require(action)?;
     Ok((issue, program))
 }
 

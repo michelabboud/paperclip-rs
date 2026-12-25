@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use paperclip_db::board_events::{EventActor, LabelChange, ProgramComment, event_cursor};
 use paperclip_db::program_changes::ProgramChange;
-use paperclip_db::task_claims::{ClaimEnd, Moving, NewDemand, WorkOn};
+use paperclip_db::task_claims::{ClaimEnd, Expected, Moving, NewDemand, WorkOn};
 use paperclip_domain::{Issue, IssuePriority, IssueStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ use crate::routes_issues::{
 use crate::routes_program_channels::{agent_meant, project_meant};
 use crate::routes_program_posts::{event_actor, filed_view, wrong};
 use crate::routes_task_claims::{
-    Ending, claim_refused, filled, label_change, lost, may_work_on, other_demand, proof,
+    Ending, claim_refused, filled, label_change, lost, may_move, may_work_on, other_demand, proof,
     task_paused,
 };
 use crate::services::agent_files::to_the_end;
@@ -632,6 +632,15 @@ pub(crate) async fn change(
     let doing = Doing::begin(state, caller, named, action).await?;
     let (issue, store) = (&doing.issue, &doing.state.store);
     let company = issue.company_id;
+    if issue.status != before.status {
+        return Err(ApiError::conflict("Somebody changed this task meanwhile"));
+    }
+    if let Some(IssueStatus::InProgress | IssueStatus::Done) = body.status {
+        let paused = store.active_issue_tree_pause(company, issue.id);
+        if paused.await?.is_some() {
+            return Err(task_paused());
+        }
+    }
     let is_agent = matches!(doing.actor(), Actor::Agent { .. });
     let agent = match (body.assignee_agent_id, body.to) {
         (Some(None), _) => Some(None),
@@ -677,6 +686,11 @@ pub(crate) async fn change(
         Some(None) => Some(None),
         None => None,
     };
+    let project = project.filter(|project| *project != issue.project_id);
+    if project.is_some() {
+        // What a project says of trust would no longer hold for the task.
+        may_move(&doing.state, doing.actor(), issue).await?;
+    }
     let mut labels = body.labels;
     labels.extend(body.kv_labels);
     let labels = match labels.is_empty() {
@@ -691,7 +705,7 @@ pub(crate) async fn change(
             only_if_none: is_agent,
         }),
         on_board: scope_change(is_agent, &now.scope, body.scope.as_deref())?,
-        project: project.filter(|project| *project != issue.project_id),
+        project,
     };
     let mut change = json!({});
     if let Some(status) = body.status {
@@ -711,7 +725,12 @@ pub(crate) async fn change(
         change["assigneeUserId"] = Value::Null;
     }
     // A person can take it from who has it, and nobody from who takes it now.
-    let claims = is_agent.then_some(work.epoch);
+    let is_exact = is_agent || is_taken_up;
+    let expected = Expected {
+        claims: is_exact.then_some(work.epoch),
+        status: is_exact.then_some(issue.status),
+        demand: Some(asks_for),
+    };
     to_the_end(async move {
         let program = Some(program).filter(|program| !program.fields().is_empty());
         change_task(
@@ -719,7 +738,7 @@ pub(crate) async fn change(
             doing.actor(),
             doing.issue.id,
             change,
-            claims,
+            expected,
             program,
         )
         .await?;
@@ -934,9 +953,90 @@ mod tests {
         )
         .await;
         assert!([404, 409].contains(&d.changes(&d.ann, d.task, to(1)).await.0));
+        let gone = "UPDATE projects SET visibility = 'open', archived_at = ? WHERE id = ?";
+        d.w.run(gone, &["2026-01-01T00:00:00.000Z", &ids[1].to_string()])
+            .await;
+        assert_eq!(d.changes(&d.ann, d.task, to(1)).await.0, 409);
+        assert_eq!(d.claims(&d.tool).await.0, 200);
+        let taken = d.changes(&d.ann, d.task, json!({ "labels": {}, "projectId": null }));
+        assert_eq!(taken.await.0, 409);
+        let free = "UPDATE issues SET status = 'blocked' WHERE id = ?";
+        d.w.run(free, &[&d.task.to_string()]).await;
         let out = json!({ "labels": {}, "projectId": null });
         let out = d.changes(&d.ann, d.task, out).await;
         assert_eq!((out.0, &out.1["projectId"]), (200, &Value::Null));
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_trust_moves_its_task_nowhere() {
+        let d = Desk::new().await;
+        let store = &d.w.state.store;
+        let mut ids = Vec::new();
+        for name in ["Strict", "Open"] {
+            let made = store.create_project(d.w.company, None, name, None).await;
+            ids.push(made.unwrap().id);
+        }
+        let bound = json!({
+            "trustPreset": "low_trust_review",
+            "authorizationPolicy": { "trustBoundary": {
+                "mode": "low_trust_review",
+                "companyId": d.w.company,
+                "issueIds": [d.task],
+            } },
+        });
+        let bound = bound.to_string();
+        let given = "UPDATE issues SET assignee_agent_id = ?, project_id = ? WHERE id = ?";
+        let (agent, task) = (d.agent.to_string(), d.task.to_string());
+        d.w.run(given, &[&agent, &ids[0].to_string(), &task]).await;
+        let policy = "UPDATE projects SET execution_workspace_policy = ? WHERE id = ?";
+        d.w.run(policy, &[&bound, &ids[0].to_string()]).await;
+        let tries = async || {
+            for to in [Value::Null, json!(ids[1])] {
+                let out = json!({ "labels": { "a": "b" }, "projectId": to });
+                let out = d.changes(&d.tool, d.task, out).await;
+                assert_eq!(out.0, 403, "{}", out.1);
+            }
+        };
+        // Neither where the project says so,
+        tries().await;
+        d.w.run(policy, &["{}", &ids[0].to_string()]).await;
+        let may = "UPDATE agents SET permissions = ? WHERE id = ?";
+        d.w.run(may, &[&bound, &agent]).await;
+        // nor where the agent itself is not trusted.
+        tries().await;
+        d.w.run(may, &["{}", &agent]).await;
+        let out = json!({ "labels": {}, "projectId": ids[1] });
+        let out = d.changes(&d.tool, d.task, out).await;
+        assert_eq!(out.0, 200, "{}", out.1);
+    }
+
+    #[tokio::test]
+    async fn a_change_is_only_for_the_task_that_was_meant() {
+        let d = Desk::new().await;
+        let store = &d.w.state.store;
+        let issue = store.get_issue(d.task).await.unwrap();
+        let set = async |expected: Expected, status| {
+            store
+                .set_expected_status(d.task, status, None, &expected)
+                .await
+        };
+        let demand = |name: &str| Expected {
+            demand: Some(Some(name.to_owned())),
+            ..Expected::default()
+        };
+        assert!(set(demand("finding@1"), IssueStatus::Done).await.is_err());
+        assert!(set(Some(7).into(), IssueStatus::Blocked).await.is_err());
+        let other = Expected {
+            status: Some(IssueStatus::Backlog),
+            ..Expected::default()
+        };
+        assert!(set(other, IssueStatus::Blocked).await.is_err());
+        let now = store.get_issue(d.task).await.unwrap();
+        assert_eq!(now.status, issue.status);
+        // Labels come first, and the state is still only for who saw it so.
+        let both = json!({ "labels": { "a": "b" }, "status": "blocked" });
+        let both = d.changes(&d.ann, d.task, both).await;
+        assert_eq!((both.0, &both.1["status"]), (200, &json!("blocked")));
     }
 
     #[tokio::test]
