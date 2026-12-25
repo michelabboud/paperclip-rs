@@ -12,6 +12,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use super::assets::{Asset, insert_asset_on};
 use super::routine_changes::{NewRoutine, default_person_on, insert_routine_on};
 use super::routine_revisions::{NewRoutineTrigger, add_trigger_on};
 use super::{IssueCreator, StoreError, StoreResult, text};
@@ -28,6 +29,36 @@ pub struct TaskParts<'a> {
     pub by: &'a IssueCreator,
     /// In whose inbox the tasks are not new.
     pub reader: &'a str,
+    /// Files that were kept for the import.
+    pub assets: &'a [Asset],
+    /// Which of those is the logo of the company.
+    pub logo: Option<Uuid>,
+}
+
+/// Note the files, before anything names them.
+pub(crate) async fn put_files_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    parts: &TaskParts<'_>,
+    stamp: &str,
+) -> StoreResult<()> {
+    for asset in parts.assets {
+        insert_asset_on(conn, asset).await?;
+    }
+    if let Some(logo) = parts.logo {
+        sqlx::query(
+            "INSERT INTO company_logos (id, company_id, asset_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(new_id().to_string())
+        .bind(company.to_string())
+        .bind(logo.to_string())
+        .bind(stamp.to_owned())
+        .bind(stamp.to_owned())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Writes them for one task after another.
@@ -211,6 +242,32 @@ impl<'a> Contents<'a> {
         Ok(())
     }
 
+    async fn put_attachment(
+        &self,
+        conn: &mut AnyConnection,
+        task: &str,
+        file: &Value,
+    ) -> StoreResult<()> {
+        let comment = said(file, "comment_id");
+        let is_of_task = i64::from(comment.is_none());
+        sqlx::query(
+            "INSERT INTO issue_attachments (id, company_id, issue_id, asset_id, \
+             issue_comment_id, issue_level, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(said(file, "id"))
+        .bind(self.company.to_string())
+        .bind(task.to_owned())
+        .bind(said(file, "asset_id"))
+        .bind(comment)
+        .bind(is_of_task)
+        .bind(self.stamp.clone())
+        .bind(self.stamp.clone())
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
     /// Its fields were checked as those that somebody sends.
     async fn put_product(
         &self,
@@ -259,6 +316,9 @@ impl<'a> Contents<'a> {
         self.put_labels(conn, &task, input).await?;
         for document in items(input, "documents") {
             self.put_document(conn, &task, document).await?;
+        }
+        for file in items(input, "attachments") {
+            self.put_attachment(conn, &task, file).await?;
         }
         for product in items(input, "work_products") {
             self.put_product(conn, &task, product).await?;

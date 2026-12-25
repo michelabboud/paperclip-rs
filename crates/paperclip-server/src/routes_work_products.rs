@@ -760,7 +760,8 @@ fn normalize_content_type(text: &str) -> String {
     }
 }
 
-fn canonical_attachment_metadata(attachment: &Value, attachment_id: Uuid) -> Value {
+/// What the result says of a file that is attached to its task.
+pub(crate) fn canonical_attachment_metadata(attachment: &Value, attachment_id: Uuid) -> Value {
     let content_path = format!("/api/attachments/{attachment_id}/content");
     serde_json::json!({
         "attachmentId": attachment_id.to_string(),

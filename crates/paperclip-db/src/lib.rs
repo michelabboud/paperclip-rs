@@ -2732,6 +2732,12 @@ impl Store {
             let parsed = OffsetDateTime::parse(raw, &Rfc3339).ok()?;
             Some(fmt_time(parsed))
         }
+        // The id that was chosen beforehand, as other things name it.
+        fn chosen_id(input: &Value) -> Uuid {
+            let id = input["id"].as_str();
+            let id = id.and_then(|id| Uuid::parse_str(id).ok());
+            id.unwrap_or_else(new_id)
+        }
         // Verbatim JSON text for comment presentation/metadata
         // (Phase 19 A2 pin 4 step 6, A19-8): strings as-is,
         // other values serialized, absent/null stays NULL.
@@ -3827,6 +3833,9 @@ impl Store {
         let mut issue_results: Vec<Value> = Vec::with_capacity(issue_inputs.len());
         let mut routine_results: Vec<Value> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
+        if let Some(parts) = &parts {
+            imported_tasks::put_files_on(&mut tx, company_id, parts, &stamp).await?;
+        }
         if !issue_inputs.is_empty() {
             let mut contents = match parts {
                 Some(parts) => {
@@ -3990,7 +3999,7 @@ impl Store {
                     // Step 4: create (no workspace/status/
                     // timestamps on `NewIssue` — step 5 lands
                     // them in the same tx).
-                    let pregen_id = new_id();
+                    let pregen_id = chosen_id(input);
                     Self::create_issue_in_tx(
                         &mut tx,
                         company_id,
@@ -4106,7 +4115,7 @@ impl Store {
                              presentation, metadata, created_at, updated_at) \
                              VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)",
                         )
-                        .bind(new_id().to_string())
+                        .bind(chosen_id(comment).to_string())
                         .bind(company_id.to_string())
                         .bind(issue_uuid.to_string())
                         .bind(&author_agent_id)
