@@ -1122,9 +1122,14 @@ pub(crate) mod tests {
         let id = w.question(task, "suggest_tasks", ask).await;
         let path = Path((task.to_string(), id));
         let body = Json(json!({}));
-        crate::routes_mcp4::withdraw_interaction(State(w.state.clone()), w.ben.clone(), path, body)
-            .await
-            .unwrap();
+        let _ = crate::routes_mcp4::withdraw_interaction(
+            State(w.state.clone()),
+            w.ben.clone(),
+            path,
+            body,
+        )
+        .await
+        .unwrap();
         let for_me = json!({ "handledForMe": true });
         let page = w.told(&w.ann, for_me.clone()).await.unwrap();
         assert_eq!(page["items"][0]["handledForUserId"], json!(ann));

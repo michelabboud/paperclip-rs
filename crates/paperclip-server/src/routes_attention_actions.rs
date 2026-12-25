@@ -874,7 +874,7 @@ mod tests {
             &[&ann],
         )
         .await;
-        w.give(&w.ann, &id, &ann).await.unwrap();
+        let _ = w.give(&w.ann, &id, &ann).await.unwrap();
         let heard = w.receipts(&w.ben).await;
         assert_eq!(heard.len(), 1);
         assert_eq!(heard[0]["outcome"], "transferred");
@@ -928,7 +928,7 @@ mod tests {
 
         let approval = w.approval(None).await;
         let card = ("approval", approval.as_str());
-        w.put_away(&w.ben, card, back.clone()).await.unwrap();
+        let _ = w.put_away(&w.ben, card, back.clone()).await.unwrap();
         let kept = store.get_approval(approval.parse().unwrap()).await.unwrap();
         assert_eq!(kept.status, ApprovalStatus::Cancelled);
         assert_eq!(status_of(w.put_away(&w.ben, card, back.clone()).await), 409);
@@ -954,7 +954,8 @@ mod tests {
         let ask = json!({ "title": "Who knows?", "payload": {} });
         let id = w.question(task, "suggest_tasks", ask).await;
         let card = (QUESTION, id.as_str());
-        w.put_away(&w.ann, card, json!({ "mode": "archive" }))
+        let _ = w
+            .put_away(&w.ann, card, json!({ "mode": "archive" }))
             .await
             .unwrap();
         assert!(w.titles(&w.ann, "all").await.is_empty());
