@@ -678,6 +678,7 @@ impl Store {
             ));
         }
         // It may repeat what the last one was told, as far as that was open.
+        // Also if that is private by now: the run may have read it before.
         let repeated: Vec<String> = sqlx::query_scalar(
             "SELECT s.issue_id FROM document_revision_sources s \
              JOIN documents d ON d.latest_revision_id = s.revision_id \

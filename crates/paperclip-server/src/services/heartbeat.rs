@@ -1712,16 +1712,17 @@ async fn prepare_heartbeat_execution(
         let home = home.to_string_lossy().into_owned();
         ctx.env.insert(AGENT_HOME_ENV.to_owned(), home);
     }
+    // A key of the agent would get past what its task lets it read, also where
+    // runs get no token.
+    if store.rules_of_run(run.id).await?.reads_open_only {
+        ctx.env.remove("PAPERCLIP_API_KEY");
+    }
     if let Some(token) = &minted_token {
         // Inserted after config env so agent config cannot spoof them.
         ctx.env
             .insert("PAPERCLIP_RUN_TOKEN".to_owned(), token.clone());
         ctx.env
             .insert("PAPERCLIP_RUN_ID".to_owned(), run.id.to_string());
-        // A key of the agent would get past what its task lets it read.
-        if store.rules_of_run(run.id).await?.reads_open_only {
-            ctx.env.remove("PAPERCLIP_API_KEY");
-        }
         // Under the names that skills use, unless the settings of the agent
         // say otherwise.
         let mut default = |key: &str, value: &String| {
