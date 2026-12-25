@@ -9,7 +9,10 @@
   agent, model and provider, for a period. Without one, a report is of this month.
   `GET …/costs/by-agent` answers a list.
 - Runs of Codex that are paid by use, and those of Claude that were stopped, are
-  booked with an estimate from the list prices, so that budgets count them.
+  booked with an estimate from the list prices, so that budgets count them. A run
+  of Codex that goes on with a session counts only what it used itself.
+- A date as the end of a period of a cost report covers that day in all reports, and
+  a wrong period is answered with 400.
 - A key of a person that is only for some things tests no agent with an AI account.
 - A new agent can be tested with an AI account of the company before it is made, by
   whoever may give it that account.

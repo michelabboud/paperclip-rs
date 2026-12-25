@@ -13,7 +13,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::model_prices::{PRICES_OF, price};
+use super::model_prices::{PRICES_OF, is_listed, price};
 use super::text_provider::Used;
 
 /// How often it is looked for runs that could not be booked, or were left so by
@@ -27,6 +27,8 @@ const LONGEST_WAIT: Duration = Duration::from_secs(2);
 /// Paid by what is used.
 const METERED: &str = "metered_api";
 const UNKNOWN: &str = "unknown";
+/// What a run is said to have used is of earlier ones, too.
+const WHOLE_SESSION: &str = "session";
 
 type Env = BTreeMap<String, String>;
 
@@ -192,27 +194,79 @@ fn in_books(said: &str) -> &'static str {
     }
 }
 
+/// What a program tells of a whole session.
+const COUNTS: [&str; 4] = [
+    "inputTokens",
+    "cachedInputTokens",
+    "outputTokens",
+    "cacheCreationInputTokens",
+];
+
+/// Take off what earlier runs used, when a program told of its whole session
+/// (Codex; TS books it again with each run). Whether it `resumed` that session
+/// says if there was anything before.
+pub(crate) async fn only_of_this(
+    store: &Store,
+    (agent, run): (Uuid, Uuid),
+    resumed: Option<&str>,
+    usage: &mut Value,
+) {
+    let Some(totals) = usage.get("sessionTotals").cloned() else {
+        return;
+    };
+    let Some(session) = totals["session"].as_str() else {
+        return;
+    };
+    let before = match store.session_totals(agent, run, session).await {
+        Ok(before) => before,
+        Err(err) => {
+            tracing::error!(%run, %err, "what a session used before is not known");
+            None
+        }
+    };
+    let count = |of: &Value, key: &str| of[key].as_i64().unwrap_or(0);
+    match before {
+        // Less than before is a count that began again.
+        Some(before)
+            if COUNTS
+                .iter()
+                .all(|key| count(&totals, key) >= count(&before, key)) =>
+        {
+            for key in COUNTS.iter().filter(|key| totals[**key].as_i64().is_some()) {
+                usage[*key] = json!(count(&totals, key) - count(&before, key));
+            }
+        }
+        None if resumed == Some(session) => usage["usageBasis"] = json!(WHOLE_SESSION),
+        _ => {}
+    }
+}
+
 /// What the list prices of its maker come to for a run whose program did not say
 /// what it cost (TS `priceCodexReceipt`, `priceAnthropicReceipt`,
 /// `estimateLostReceipt`). Of one that was stopped it is the least it can be.
 /// Only for what the maker bills for by use: others have prices of their own.
-fn estimate(usage: &Value) -> Option<i64> {
+/// With it comes what it rests on.
+fn estimate(usage: &Value) -> Option<(i64, String)> {
     let provider = usage["provider"].as_str()?;
-    let is_one_model = usage["usageByModel"].as_array().is_none_or(Vec::is_empty);
+    let of_models = [&usage["usageByModel"], &usage["models"]];
+    let is_one_model = of_models
+        .iter()
+        .all(|list| list.as_array().is_none_or(Vec::is_empty));
     if usage["billingType"] != METERED || usage["biller"] != provider || !is_one_model {
         return None;
     }
+    if usage["usageBasis"] == WHOLE_SESSION {
+        return None;
+    }
     let count = |key: &str| usage[key].as_i64().filter(|count| *count >= 0);
-    let (cached, written) = (
-        count("cachedInputTokens"),
-        count("cacheCreationInputTokens"),
-    );
+    // From the cache it costs a tenth or less.
+    let from_cache = count("cachedInputTokens")?;
+    let written = count("cacheCreationInputTokens");
     // What is written to its cache costs twice as much, so that it has to be known.
-    if provider == "anthropic" && (cached.is_none() || written.is_none()) {
+    if provider == "anthropic" && written.is_none() {
         return None;
     }
     let (input, output) = (count("inputTokens")?, count("outputTokens")?);
-    let from_cache = cached.unwrap_or(0);
     let all = input.checked_add(from_cache)?;
     if all == 0 && output == 0 {
         return None;
@@ -223,12 +277,21 @@ fn estimate(usage: &Value) -> Option<i64> {
         from_cache,
         to_cache: written.unwrap_or(0),
     };
-    let sum = price(provider, usage["model"].as_str()?, used)?;
-    match usage["serviceTier"].as_str() {
-        None | Some("standard" | "default") => Some(sum),
-        Some("fast" | "priority") if provider == "openai" => sum.checked_mul(2),
-        Some(_) => None,
+    let model = usage["model"].as_str()?;
+    let sum = price(provider, model, used)?;
+    let (sum, tier) = match usage["serviceTier"].as_str() {
+        None | Some("standard" | "default") => (sum, "standard"),
+        Some("fast" | "priority") if provider == "openai" => (sum.checked_mul(2)?, "fast"),
+        Some(_) => return None,
+    };
+    let mut why = format!("The list prices of the provider for {tier} use; not an invoice");
+    if !is_listed(provider, model) {
+        why.push_str(". This model is not in the list, so that the most of its family is taken");
     }
+    if usage["complete"] == false {
+        why.push_str(". The run did not end by itself, so that it can have been more");
+    }
+    Some((sum, why))
 }
 
 fn dollars(sub_cents: i64) -> String {
@@ -275,14 +338,14 @@ pub(crate) fn complete(
     usage["pricingProvenance"] = Value::Null;
     let said = ["costUsd", "costUsdExact", "amountSubCents", "costCents"];
     if said.iter().all(|key| usage[*key].is_null())
-        && let Some(sum) = estimate(&usage)
+        && let Some((sum, why)) = estimate(&usage)
     {
         usage["costUsdExact"] = json!(dollars(sum));
         usage["costStatus"] = json!("estimated");
         usage["pricingProvenance"] = json!({
             "source": "rate_card",
             "version": PRICES_OF,
-            "evidence": "The list prices of the provider for standard use; not an invoice",
+            "evidence": why,
         });
     }
     usage["ledgerScope"] = json!({
@@ -511,6 +574,21 @@ mod tests {
         fast["serviceTier"] = json!("fast");
         let told = complete(fast, ("codex_local", &paid), None);
         assert_eq!(told["costUsdExact"], "0.006080000", "{told}");
+        let why = told["pricingProvenance"]["evidence"].as_str().unwrap();
+        assert!(why.contains("fast use"), "{why}");
+        // What cannot be known: earlier runs are in it, how fast it was, what came
+        // from the cache, and which model did what.
+        for (key, value) in [
+            ("usageBasis", json!("session")),
+            ("serviceTier", json!("flex")),
+            ("cachedInputTokens", Value::Null),
+            ("models", json!(["gpt-6-sol", "gpt-6-luna"])),
+        ] {
+            let mut odd = codex("gpt-6-sol");
+            odd[key] = value;
+            let told = complete(odd, ("codex_local", &paid), None);
+            assert!(told["costUsdExact"].is_null(), "{key} {told}");
+        }
         // A plan, a model without a price, and somebody between.
         let other = env(&[("OPENAI_API_KEY", "x"), ("OPENAI_BASE_URL", "http://mine")]);
         for (model, env) in [
@@ -533,6 +611,11 @@ mod tests {
         let told = complete(stopped.clone(), ("claude_local", &paid), None);
         // 400 x $4, 200 x $0.2, 300 x $8 and 100 x $20.
         assert_eq!(told["costUsdExact"], "0.006040000", "{told}");
+        stopped["model"] = json!("claude-opus-9");
+        stopped["complete"] = json!(false);
+        let told = complete(stopped.clone(), ("claude_local", &paid), None);
+        let why = told["pricingProvenance"]["evidence"].as_str().unwrap();
+        assert!(why.contains("family") && why.contains("more"), "{why}");
         stopped["costUsd"] = json!(1);
         stopped["costStatus"] = json!("estimated");
         let told = complete(stopped, ("claude_local", &paid), None);

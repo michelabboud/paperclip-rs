@@ -3485,10 +3485,11 @@ fn most_costs(query: &HashMap<String, String>) -> Result<usize, ApiError> {
     }
 }
 
-/// Date bound for cost reports (W2-26): a calendar date lands at
-/// UTC midnight on either side; anything else must be RFC 3339
-/// with an offset. Failures are 400 `invalid '<field>' date`
-/// (unlike the finance parser's 422 end-of-day normalization).
+/// Date bound for cost reports (W2-26): a calendar date begins at
+/// UTC midnight, and as `to` it covers its whole day (in TS it ends
+/// before that day); anything else must be RFC 3339 with an offset.
+/// Failures are 400 `invalid '<field>' date` (the finance parser's
+/// are 422).
 fn report_date_bound(raw: &str, field: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     let invalid = || ApiError::bad_request(format!("invalid '{field}' date"));
@@ -3498,8 +3499,13 @@ fn report_date_bound(raw: &str, field: &str) -> Result<String, ApiError> {
             &time::macros::format_description!("[year]-[month]-[day]"),
         )
     {
+        let at = if field == "to" {
+            "23:59:59.999"
+        } else {
+            "00:00:00.000"
+        };
         return Ok(format!(
-            "{}T00:00:00.000Z",
+            "{}T{at}Z",
             date.format(&time::macros::format_description!("[year]-[month]-[day]"))
                 .map_err(|_| invalid())?
         ));

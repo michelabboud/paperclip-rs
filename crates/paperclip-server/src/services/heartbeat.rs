@@ -2221,6 +2221,11 @@ async fn execute_heartbeat_run(
         session: own_session,
     } = done_with;
     let billed_to = (adapter.type_id(), &ctx.env);
+    let mut usage = usage;
+    if let Some(usage) = &mut usage {
+        let resumed = ctx.config[SESSION].as_str();
+        run_costs::only_of_this(store, (run.agent_id, run_id), resumed, usage).await;
+    }
     let usage = usage.map(|mut usage| {
         run_accounts::bill(account.as_ref(), &mut usage);
         run_costs::complete(usage, billed_to, issue.as_ref())

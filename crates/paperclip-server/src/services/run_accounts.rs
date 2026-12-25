@@ -368,6 +368,77 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_run_that_goes_on_with_a_session_pays_only_for_itself() {
+        // It tells what the whole session used, as Codex does.
+        let does = "echo x >> \"$(dirname \"$0\")/times\"\n\
+            t=$(wc -l < \"$(dirname \"$0\")/times\")\n\
+            echo '{\"type\":\"thread.started\",\"thread_id\":\"talk-1\"}'\n\
+            echo '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}'\n\
+            echo \"{\\\"type\\\":\\\"turn.completed\\\",\\\"usage\\\":{\\\"input_tokens\\\":$((t * 1000)),\
+            \\\"cached_input_tokens\\\":$((t * 200)),\\\"output_tokens\\\":$((t * 100))}}\"";
+        let (w, told) = world("codex_local", does).await;
+        w.run(
+            "UPDATE agents SET adapter_config = json_set(adapter_config, '$.model', 'gpt-6-sol')",
+            &[],
+        )
+        .await;
+        names(&w, own("openai")).await;
+        let body = json!({
+            "provider": "openai", "method": "api_key", "name": "Mine",
+            "ownership": "personal", "apiKey": "key-of-ann", "allAgents": true,
+        });
+        let saved = post(&w.state, w.ann.clone(), w.company, body);
+        saved.await.unwrap();
+        let task = w.task("Do it", "todo", &w.ann, false).await;
+        for times in 1..4 {
+            let run = works_on(&w, task, &w.ann, &json!({})).await;
+            assert_eq!(run.status, HeartbeatRunStatus::Succeeded, "{:?}", run.error);
+            let said = std::fs::read_to_string(&told).unwrap();
+            assert_eq!(said.contains("resume talk-1"), times > 1, "{said}");
+        }
+        type Booked = (i64, i64, i64, i64, String, Option<String>);
+        let booked: Vec<Booked> = sqlx::query_as(
+            "SELECT input_tokens, cached_input_tokens, output_tokens, amount_sub_cents, \
+               cost_status, pricing_json FROM cost_events",
+        )
+        .fetch_all(w.state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(booked.len(), 3, "{booked:?}");
+        // 800 x $2, 200 x $0.2 and 100 x $10, each for a million.
+        for (input, cached, output, sum, status, pricing) in &booked {
+            assert_eq!((*input, *cached, *output), (800, 200, 100), "{booked:?}");
+            assert_eq!((*sum, status.as_str()), (2_640_000, "estimated"));
+            assert!(pricing.as_ref().unwrap().contains("rate_card"));
+        }
+        let spent: i64 = sqlx::query_scalar("SELECT spent_sub_cents FROM companies WHERE id = ?")
+            .bind(w.company.to_string())
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(spent, 3 * 2_640_000);
+
+        // Nothing is known of the runs before, as they are from an older server.
+        w.run(
+            "UPDATE heartbeat_runs SET usage_json = json_remove(usage_json, '$.sessionTotals')",
+            &[],
+        )
+        .await;
+        for status in ["unpriced", "estimated"] {
+            let run = works_on(&w, task, &w.ann, &json!({})).await;
+            let booked: (String, i64) = sqlx::query_as(
+                "SELECT cost_status, amount_sub_cents FROM cost_events WHERE heartbeat_run_id = ?",
+            )
+            .bind(run.id.to_string())
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+            let sum = if status == "estimated" { 2_640_000 } else { 0 };
+            assert_eq!(booked, (status.to_owned(), sum));
+        }
+    }
+
+    #[tokio::test]
     async fn a_run_that_is_called_off_before_it_has_its_account_starts_nothing() {
         let (w, told) = world("claude_local", TALKS).await;
         names(&w, own("anthropic")).await;

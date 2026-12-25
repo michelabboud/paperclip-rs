@@ -249,6 +249,20 @@ impl CodexConfig {
                 .is_some_and(|m| FAST_MODE_MODELS.contains(&m))
     }
 
+    /// How fast it works, where that is said: by the setting, or by arguments of
+    /// one's own, which come last.
+    fn service_tier(&self) -> Option<String> {
+        let mut own = self.args.iter().chain(&self.extra_args).rev();
+        let own = own.find_map(|token| {
+            let set = token.strip_prefix("--config=").unwrap_or(token);
+            let set = set.strip_prefix("-c").unwrap_or(set).trim_start();
+            let (key, tier) = set.split_once('=')?;
+            let tier = tier.trim().trim_matches(['"', '\'']);
+            (key.trim() == "service_tier").then(|| tier.to_owned())
+        });
+        own.or_else(|| self.fast_mode_applied().then(|| "fast".to_owned()))
+    }
+
     fn fast_mode_ignored_reason(&self) -> Option<String> {
         if self.fast_mode && !self.fast_mode_applied() {
             Some(format!(
@@ -490,11 +504,11 @@ impl Adapter for CodexAdapter {
         {
             run.parse.error = Some(message);
         }
-        // That costs more.
-        if cfg.fast_mode_applied()
+        // That has another price.
+        if let Some(tier) = cfg.service_tier()
             && let Some(usage) = &mut run.parse.usage
         {
-            usage["serviceTier"] = json!("fast");
+            usage["serviceTier"] = json!(tier);
         }
         if let Some(meta) = &run.parse.meta {
             let _ = events.send(AdapterEvent::Meta(meta.clone())).await;
@@ -567,6 +581,9 @@ struct CodexParser {
     /// Raw terminal usage `(input, cached, output)`; stored input is
     /// input minus cached at finish (upstream accounting).
     usage: (u64, u64, u64),
+    /// The part of the input that was written to the cache. Older versions do
+    /// not say it.
+    written: Option<u64>,
     usage_reported: bool,
     usage_complete: bool,
 }
@@ -591,6 +608,7 @@ impl CodexParser {
             final_text_seen: false,
             error_message: None,
             usage: (0, 0, 0),
+            written: None,
             usage_reported: false,
             usage_complete: false,
         }
@@ -638,6 +656,8 @@ impl LineParser for CodexParser {
             match (input, output, cached) {
                 (Some(i), Some(o), Some(c)) if c <= i => {
                     self.usage = (i, c, o);
+                    let written = usage.and_then(|u| u.get("cache_write_input_tokens"));
+                    self.written = written.and_then(token_count);
                     self.usage_reported = true;
                     self.usage_complete = true;
                 }
@@ -686,17 +706,34 @@ impl LineParser for CodexParser {
 
     fn finish(self) -> ParseOutcome {
         let error = self.error_message.as_deref().map(truncate_error);
+        let session = self
+            .session_id
+            .as_deref()
+            .or(self.configured_session.as_deref());
         let usage = if self.usage_reported {
-            Some(usage_value(&UsageFields {
+            let mut usage = usage_value(&UsageFields {
                 provider: "openai".into(),
                 model: self.configured_model.clone(),
                 input_tokens: Some(self.usage.0.saturating_sub(self.usage.1)),
                 cached_input_tokens: Some(self.usage.1),
                 output_tokens: Some(self.usage.2),
+                cache_creation_input_tokens: self.written,
                 cost_usd: None,
                 complete: self.usage_complete,
                 ..Default::default()
-            }))
+            });
+            // It tells what the whole session used, also of the runs before.
+            // The server knows those, and takes them off.
+            if let Some(session) = session {
+                usage["sessionTotals"] = json!({
+                    "session": session,
+                    "inputTokens": usage["inputTokens"],
+                    "cachedInputTokens": usage["cachedInputTokens"],
+                    "outputTokens": usage["outputTokens"],
+                    "cacheCreationInputTokens": usage["cacheCreationInputTokens"],
+                });
+            }
+            Some(usage)
         } else {
             None
         };
@@ -708,9 +745,7 @@ impl LineParser for CodexParser {
             TYPE_ID,
             &self.command,
             &self.cwd,
-            self.session_id
-                .as_deref()
-                .or(self.configured_session.as_deref()),
+            session,
             self.configured_model.as_deref(),
             &extras,
         );
@@ -855,6 +890,34 @@ mod tests {
                 .unwrap()
                 .ends_with("model (default).")
         );
+    }
+
+    #[test]
+    fn how_fast_it_works_is_said_by_the_setting_or_by_arguments() {
+        let tier = |config: Value| CodexConfig::parse(&config).unwrap().service_tier();
+        assert_eq!(tier(json!({})), None);
+        let model = FAST_MODE_MODELS[0];
+        let fast = json!({ "model": model, "fastMode": true });
+        assert_eq!(tier(fast).as_deref(), Some("fast"));
+        for (args, said) in [
+            (json!(["-c", "service_tier=\"fast\""]), "fast"),
+            (json!(["--config=service_tier=flex"]), "flex"),
+            (json!(["-cservice_tier='priority'"]), "priority"),
+        ] {
+            let told = tier(json!({ "model": model, "fastMode": true, "extraArgs": args }));
+            assert_eq!(told.as_deref(), Some(said));
+        }
+    }
+
+    #[test]
+    fn what_is_written_to_the_cache_is_told() {
+        let (mut p, _) = parser();
+        let done = r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":30,"cache_write_input_tokens":40,"output_tokens":20}}"#;
+        feed_all(&mut p, &[done]);
+        let usage = p.finish().usage.unwrap();
+        assert_eq!(usage["inputTokens"], json!(70));
+        assert_eq!(usage["cacheCreationInputTokens"], json!(40));
+        assert!(usage.get("sessionTotals").is_none(), "{usage}");
     }
 
     #[test]
@@ -1014,6 +1077,10 @@ mod tests {
         assert_eq!(usage["costUsd"], Value::Null);
         assert!(usage.get("amountSubCents").is_none());
         assert_eq!(usage["complete"], json!(true));
+        assert!(usage.get("cacheCreationInputTokens").is_none());
+        let totals = &usage["sessionTotals"];
+        assert_eq!(totals["inputTokens"], json!(70), "{totals}");
+        assert!(totals["session"].is_string(), "{totals}");
     }
 
     #[test]

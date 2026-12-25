@@ -762,6 +762,18 @@ async fn budget_breakdowns_board_only_with_exact_money() {
         let before = read(&format!("{report}?to=2020-01-01")).await;
         assert_eq!(before, json!([]), "{report}");
     }
+    // A day as its end is all of that day.
+    sqlx::query("UPDATE cost_events SET occurred_at = '2026-03-31T18:00:00.000Z'")
+        .execute(board_state.store.pool())
+        .await
+        .expect("move the costs");
+    for (period, costs) in [
+        ("from=2026-03-31&to=2026-03-31", 2.0),
+        ("from=2026-03-01&to=2026-03-30", 0.0),
+    ] {
+        let summary = read(&format!("summary?{period}")).await;
+        assert_eq!(summary["spendCents"], costs, "{period} {summary}");
+    }
 
     // Range validation: invalid period/limit fail; all+from fails.
     let (status, _) = send(

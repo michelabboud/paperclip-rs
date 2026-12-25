@@ -6,7 +6,7 @@
 //! No shell is ever involved: prompt, model, and session values are
 //! single argv entries or stdin bytes only.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -563,6 +563,8 @@ struct ClaudeParser {
     /// dedupes repeated assistant events for the same message by max).
     message_usage: HashMap<String, (u64, u64, u64, u64)>,
     observed: (u64, u64, u64, u64),
+    /// Which models those messages are of: helpers can have another.
+    models: BTreeSet<String>,
     anonymous: u64,
     final_result: Option<FinalResultSummary>,
     final_text_seen: bool,
@@ -585,6 +587,7 @@ impl ClaudeParser {
             key_source: None,
             message_usage: HashMap::new(),
             observed: (0, 0, 0, 0),
+            models: BTreeSet::new(),
             anonymous: 0,
             final_result: None,
             final_text_seen: false,
@@ -635,6 +638,11 @@ impl LineParser for ClaudeParser {
                         tok(usage, "output_tokens"),
                         tok(usage, "cache_creation_input_tokens"),
                     );
+                    if next != (0, 0, 0, 0)
+                        && let Some(model) = output_model(str_field(message, "model"))
+                    {
+                        self.models.insert(model);
+                    }
                     let id = {
                         let raw = str_field(message, "id").trim();
                         if raw.is_empty() {
@@ -744,10 +752,8 @@ impl ClaudeParser {
                 return Some(usage_value(&fields));
             }
             if !self.message_usage.is_empty() {
-                self.fill_observed(&mut fields);
                 fields.cost_usd = total_cost;
-                fields.model = self.usage_model();
-                return Some(usage_value(&fields));
+                return Some(self.observed_usage(fields));
             }
             fields.cost_usd = total_cost;
             fields.model = self.usage_model();
@@ -756,17 +762,24 @@ impl ClaudeParser {
         if self.message_usage.is_empty() && total_cost.is_none() {
             return None;
         }
-        self.fill_observed(&mut fields);
         fields.cost_usd = total_cost;
-        fields.model = self.usage_model();
-        Some(usage_value(&fields))
+        Some(self.observed_usage(fields))
     }
 
-    fn fill_observed(&self, fields: &mut UsageFields) {
+    /// What the messages say, when the end does not.
+    fn observed_usage(&self, mut fields: UsageFields) -> Value {
+        let only = self.models.first().filter(|_| self.models.len() == 1);
+        fields.model = only.cloned().or_else(|| self.usage_model());
         fields.input_tokens = Some(self.observed.0);
         fields.cache_read_input_tokens = Some(self.observed.1);
         fields.output_tokens = Some(self.observed.2);
         fields.cache_creation_input_tokens = Some(self.observed.3);
+        let mut usage = usage_value(&fields);
+        // No one price is right for them.
+        if self.models.len() > 1 {
+            usage["models"] = json!(self.models);
+        }
+        usage
     }
 }
 
@@ -1083,6 +1096,35 @@ mod tests {
         assert_eq!(usage["costUsd"], Value::Null);
         assert!(usage.get("amountSubCents").is_none());
         assert_eq!(usage["complete"], json!(false));
+    }
+
+    #[test]
+    fn what_the_messages_of_several_models_used_says_so() {
+        let message = |id: &str, model: &str, used: u64| {
+            json!({
+                "type": "assistant",
+                "message": { "id": id, "model": model, "usage": { "input_tokens": used }, "content": [] },
+            })
+            .to_string()
+        };
+        let init = r#"{"type":"system","subtype":"init","model":"claude-opus-5-5[1m]"}"#;
+        let mut p = parser();
+        p.feed_line(init);
+        p.feed_line(&message("m1", "claude-opus-5-5", 3));
+        p.feed_line(&message("m2", "claude-haiku-5-5", 0));
+        let usage = p.finish().usage.unwrap();
+        assert_eq!(usage["model"], json!("claude-opus-5-5"));
+        assert!(usage.get("models").is_none(), "{usage}");
+        let mut p = parser();
+        p.feed_line(init);
+        p.feed_line(&message("m1", "claude-opus-5-5", 3));
+        p.feed_line(&message("m2", "claude-haiku-5-5", 4));
+        let usage = p.finish().usage.unwrap();
+        assert_eq!(usage["inputTokens"], json!(7));
+        assert_eq!(
+            usage["models"],
+            json!(["claude-haiku-5-5", "claude-opus-5-5"])
+        );
     }
 
     #[test]
