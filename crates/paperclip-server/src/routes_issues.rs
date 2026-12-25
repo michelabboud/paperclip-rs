@@ -36,6 +36,7 @@ use crate::services::authorization::{
     retain_readable_issues,
 };
 use crate::services::task_blockers::{self, Blockers};
+use crate::services::task_giving::Given;
 use crate::services::trust_preset::{
     IssueTrustContext, WriteTrust, resolve_document_write_source_trust,
 };
@@ -748,7 +749,11 @@ async fn create_issue_inner(
     // A new task under a private one is private itself, and shows its assignee
     // only what is written there.
     let to = (assignee_agent_id, assignee_user_id.as_deref());
-    task_giving::may_give(state, actor, (company_id, project_id), None, to).await?;
+    let new = Given::New {
+        project: project_id,
+        parent: parent_id,
+    };
+    task_giving::may_give(state, actor, company_id, new, to).await?;
     task_giving::may_reach(state, actor, company_id, None).await?;
     let blockers = match &body.blocked_by_issue_ids {
         Some(names) => task_blockers::wanted(state, actor, company_id, None, names).await?,
@@ -1052,8 +1057,8 @@ async fn change_issue(
             assignee_agent_id.flatten(),
             assignee_user_id.as_ref().and_then(Option::as_deref),
         );
-        let place = (issue.company_id, issue.project_id);
-        task_giving::may_give(&state, &actor, place, Some(&issue), to).await?;
+        let given = Given::Task(&issue);
+        task_giving::may_give(&state, &actor, issue.company_id, given, to).await?;
     }
     workspace_policy::refuse_later([
         ("executionWorkspaceId", &body.execution_workspace_id),
@@ -2093,7 +2098,7 @@ async fn ready_comment(
         IssueWriteGate::ReadDenied => return Err(ApiError::not_found("issue not found")),
         IssueWriteGate::WriteDenied(message) => return Err(ApiError::forbidden(message)),
     }
-    task_giving::may_reach(state, actor, issue.company_id, Some(issue.id)).await?;
+    task_giving::may_reach(state, actor, issue.company_id, Some(issue)).await?;
     let context = IssueTrustContext {
         issue_id: issue.id,
         company_id: issue.company_id,
@@ -5703,6 +5708,124 @@ pub(crate) mod tests {
         let more = json!({ "comment": "And more." });
         assert_eq!(status_of(w.tries(&agent, hers, more.clone()).await), 429);
         w.alters(&agent, whole, more).await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_gives_away_only_what_its_person_wants() {
+        let w = World::new().await;
+        let bens = json!({ "title": "Ben's", "assigneeAgentId": w.writer });
+        let bens = w.files_task(&w.ben, bens).await;
+        let agent = w.works_for_ann(bens).await;
+        let other = w.helper_agent("Bo").await;
+        let give = json!({ "assigneeAgentId": other });
+        // It works there for Ann now, but Bo would do so for Ben.
+        assert_eq!(status_of(w.tries(&agent, bens, give.clone()).await), 403);
+
+        // Whoever works for nobody could have others work for somebody.
+        let open = w.files_task(&w.ann, json!({ "title": "Open" })).await;
+        w.run(
+            "UPDATE issues SET responsible_user_id = NULL WHERE id = ?",
+            &[&open.to_string()],
+        )
+        .await;
+        let works_for = |person: &str| {
+            let mut agent = agent.clone();
+            if let Actor::Agent {
+                responsible_user_id,
+                ..
+            } = &mut agent
+            {
+                *responsible_user_id = person.to_owned();
+            }
+            agent
+        };
+        let files = |by: Actor, to: Uuid| {
+            let new = json!({ "title": "New", "parentId": bens, "assigneeAgentId": to });
+            let new = serde_json::from_value(new).unwrap();
+            let state = w.state.clone();
+            let company = w.company;
+            async move { create_issue_inner(&state, &by, company, None, new).await }
+        };
+        for person in ["unknown", "local-board", crate::auth::EVERYBODY] {
+            let agent = works_for(person);
+            assert_eq!(
+                status_of(files(agent.clone(), other).await),
+                403,
+                "{person}"
+            );
+            let change = json!({ "title": "New" });
+            assert_eq!(
+                status_of(w.tries(&agent, open, change).await),
+                403,
+                "{person}"
+            );
+        }
+        let everybody = works_for(crate::auth::EVERYBODY);
+        assert_eq!(status_of(files(everybody, w.writer).await), 403);
+
+        // With nobody there at all, that is how the operator has it.
+        w.run("DELETE FROM company_memberships", &[]).await;
+        w.run(
+            "UPDATE issues SET responsible_user_id = NULL, created_by_user_id = NULL",
+            &[],
+        )
+        .await;
+        w.run("UPDATE heartbeat_runs SET responsible_user_id = NULL", &[])
+            .await;
+        let nobody = works_for("unknown");
+        assert_eq!(status_of(files(nobody.clone(), other).await), 200);
+        w.alters(&nobody, open, give).await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_a_run_does_only_so_much_in_an_hour() {
+        let w = World::new().await;
+        let mine = json!({ "title": "Mine", "assigneeAgentId": w.writer });
+        let mine = w.files_task(&w.ann, mine).await;
+        let mut agent = w.works_for_ann(mine).await;
+        if let Actor::Agent { run_id, .. } = &mut agent {
+            *run_id = None;
+        }
+        let hers = w.files_task(&w.ann, json!({ "title": "Hers" })).await;
+        for at in 0..20 {
+            let said = json!({ "comment": format!("Word {at}.") });
+            w.alters(&agent, hers, said.clone()).await;
+            w.alters(&agent, mine, said).await;
+        }
+        let more = json!({ "comment": "And more." });
+        assert_eq!(status_of(w.tries(&agent, hers, more.clone()).await), 429);
+        w.alters(&agent, mine, more).await;
+    }
+
+    #[tokio::test]
+    async fn agents_hand_work_on_only_so_many_times() {
+        let w = World::new().await;
+        let first = json!({ "title": "First", "assigneeAgentId": w.writer });
+        let first = w.files_task(&w.ann, first).await;
+        let agent = w.works_for_ann(first).await;
+        let other = w.helper_agent("Bo").await;
+        let run = run_of(&agent);
+        let new = json!({ "title": "Next", "assigneeAgentId": other });
+        let next = w.files_task(&agent, new.clone()).await;
+        let store = &w.state.store;
+        assert_eq!(store.handed_on(w.company, run, 10).await.unwrap(), 0);
+        // Whoever has that one works for somebody who got it from an agent.
+        w.run(
+            "UPDATE heartbeat_runs SET issue_id = ? WHERE id = ?",
+            &[&next.to_string(), &run.to_string()],
+        )
+        .await;
+        assert_eq!(store.handed_on(w.company, run, 10).await.unwrap(), 10);
+        let new = || serde_json::from_value(new.clone()).unwrap();
+        let more = create_issue_inner(&w.state, &agent, w.company, None, new()).await;
+        assert_eq!(status_of(more), 429);
+        // A person who says something there wants it to go on.
+        w.speaks(&w.ann, next, json!({ "body": "Good." }))
+            .await
+            .unwrap();
+        assert_eq!(store.handed_on(w.company, run, 10).await.unwrap(), 0);
+        let more = create_issue_inner(&w.state, &agent, w.company, None, new()).await;
+        assert_eq!(status_of(more), 200);
     }
 
     #[tokio::test]
