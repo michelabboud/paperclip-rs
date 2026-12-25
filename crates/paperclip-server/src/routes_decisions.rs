@@ -2263,7 +2263,7 @@ async fn deliver_decision_continuation(state: &AppState, decision_id: Uuid) {
         )
         .await
     {
-        Ok(_) => {
+        Ok(_) | Err(paperclip_db::StoreError::NotStartedByOthers) => {
             if let Err(err) = state
                 .store
                 .mark_decision_continuation_delivered(decision_id, &fmt_rfc3339(now()))

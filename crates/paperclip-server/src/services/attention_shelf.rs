@@ -192,7 +192,7 @@ async fn tell(store: &Store, company: Uuid) -> Result<(), ApiError> {
             )
             .await;
         match woken {
-            Ok(_) => store.shelf_told(&notices).await?,
+            Ok(_) | Err(StoreError::NotStartedByOthers) => store.shelf_told(&notices).await?,
             Err(err) => tracing::warn!(%agent, %err, "could not tell an agent what was laid aside"),
         }
     }

@@ -481,9 +481,12 @@ pub(crate) async fn cannot_work(
     company: Uuid,
     agent: Uuid,
 ) -> Result<Option<&'static str>, StoreError> {
-    let status = state.store.get_agent(agent).await?.status;
+    let who = state.store.get_agent(agent).await?;
+    if !paperclip_db::outside_agents::is_started_by_others(&who.runtime_config) {
+        return Ok(Some("The agent of this task is not started by others."));
+    }
     if matches!(
-        status,
+        who.status,
         AgentStatus::Paused | AgentStatus::Terminated | AgentStatus::PendingApproval
     ) {
         return Ok(Some("The agent of this task does not work at the moment."));

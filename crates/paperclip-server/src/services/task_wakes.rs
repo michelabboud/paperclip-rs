@@ -390,6 +390,7 @@ async fn wake(state: &AppState, actor: &Actor, call: Call) -> Option<HeartbeatRu
     }
     match done {
         Ok(run) => Some(run),
+        Err(StoreError::NotStartedByOthers) => None,
         Err(err) => {
             let why = &payload["wakeReason"];
             tracing::warn!(%err, issue = %call.task, agent = %call.agent, %why, "agent not woken for a task");

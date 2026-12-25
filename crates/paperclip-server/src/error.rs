@@ -165,6 +165,7 @@ impl From<paperclip_db::StoreError> for ApiError {
         match err {
             paperclip_db::StoreError::NotFound(_) => Self::resource_not_found(),
             paperclip_db::StoreError::Conflict(msg) => Self::Conflict(msg),
+            paperclip_db::StoreError::NotStartedByOthers => Self::Conflict(err.to_string()),
             paperclip_db::StoreError::IssuePaused(gate) => Self::IssuePaused {
                 gate,
                 show_issue: false,

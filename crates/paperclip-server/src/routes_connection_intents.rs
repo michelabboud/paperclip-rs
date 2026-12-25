@@ -3917,7 +3917,7 @@ async fn deliver_connection_intent(state: &AppState, interaction_id: Uuid) -> Re
         wake_payload["interactionResolvedAt"] = json!(resolved_at);
     }
     let idempotency_key = format!("connection-intent:{interaction_id}:{status}");
-    state
+    let woken = state
         .store
         .enqueue_wakeup(
             company_id,
@@ -3930,7 +3930,12 @@ async fn deliver_connection_intent(state: &AppState, interaction_id: Uuid) -> Re
             Some("user"),
             Some(&actor_id),
         )
-        .await?;
+        .await;
+    match woken {
+        // An agent that nobody starts reads the answer by itself.
+        Ok(_) | Err(paperclip_db::StoreError::NotStartedByOthers) => {}
+        Err(err) => return Err(err.into()),
+    }
     // Enqueue is idempotent-replay safe (existing durable wake
     // returns its run), so success settles the delivery.
     settle(state).await
