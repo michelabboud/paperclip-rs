@@ -526,7 +526,11 @@ mod tests {
         files.insert(blob(&good_hash), json!(good));
         files.insert(blob(&bad_hash), json!("<svg><!ENTITY"));
         let picture = |at: usize| {
-            let sha256 = if at.is_multiple_of(2) { &good_hash } else { &bad_hash };
+            let sha256 = if at.is_multiple_of(2) {
+                &good_hash
+            } else {
+                &bad_hash
+            };
             json!({
                 "assetId": format!("0190a000-0000-7000-8000-{at:012}"),
                 "sha256": sha256, "contentType": "image/svg+xml",
