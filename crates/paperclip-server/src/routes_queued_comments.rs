@@ -1867,7 +1867,8 @@ mod tests {
         let kind = "claude_local".parse().unwrap();
         let role = paperclip_domain::AgentRole::General;
         let store = &w.state.store;
-        let other = store.create_agent(w.company, "Other", role, &kind, &json!({}), None, false);
+        let plain = json!({});
+        let other = store.create_agent(w.company, "Other", role, &kind, &plain, None, false);
         let other = other.await.unwrap().id.to_string();
         w.run(
             "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
