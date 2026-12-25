@@ -43,6 +43,7 @@ fn comment(row: &AnyRow) -> StoreResult<Value> {
         "body": text(row, "body")?,
         "presentation": opt_json_or_null(row, "presentation")?,
         "metadata": opt_json_or_null(row, "metadata")?,
+        "sourceTrust": opt_json_or_null(row, "source_trust")?,
         "createdAt": text(row, "created_at")?,
     })))
 }
@@ -53,6 +54,7 @@ fn document(row: &AnyRow) -> StoreResult<Value> {
         "title": opt_text(row, "title")?,
         "format": text(row, "format")?,
         "body": text(row, "latest_body")?,
+        "sourceTrust": opt_json_or_null(row, "source_trust")?,
     }))
 }
 
@@ -69,6 +71,7 @@ fn product(row: &AnyRow) -> StoreResult<Value> {
         "healthStatus": text(row, "health_status")?,
         "summary": opt_text(row, "summary")?,
         "metadata": opt_json_or_null(row, "metadata")?,
+        "sourceTrust": opt_json_or_null(row, "source_trust")?,
     }))
 }
 
@@ -275,17 +278,17 @@ impl Store {
             Ok::<_, StoreError>(of)
         };
         let sql = "SELECT issue_id, id, author_agent_id, author_type, body, presentation, \
-                   metadata, created_at FROM issue_comments \
+                   metadata, source_trust, created_at FROM issue_comments \
                    WHERE deleted_at IS NULL AND company_id = ? AND issue_id";
         let rows = self.rows_of(sql, "created_at, id", company, tasks).await?;
         all.comments = group(&rows, comment)?;
-        let sql = "SELECT t.issue_id, t.key, d.title, d.format, d.latest_body \
+        let sql = "SELECT t.issue_id, t.key, d.title, d.format, d.latest_body, d.source_trust \
                    FROM issue_documents t JOIN documents d ON d.id = t.document_id \
                    WHERE t.company_id = ? AND t.issue_id";
         let rows = self.rows_of(sql, "t.key, t.id", company, tasks).await?;
         all.documents = group(&rows, document)?;
         let sql = "SELECT issue_id, type, provider, external_id, title, url, status, \
-                   review_state, is_primary, health_status, summary, metadata \
+                   review_state, is_primary, health_status, summary, metadata, source_trust \
                    FROM issue_work_products WHERE company_id = ? AND issue_id";
         let order = "is_primary DESC, updated_at DESC, id";
         let rows = self.rows_of(sql, order, company, tasks).await?;

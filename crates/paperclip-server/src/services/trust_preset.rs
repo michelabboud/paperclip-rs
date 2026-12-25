@@ -43,7 +43,7 @@ pub const CASE_TRUST_ERROR: &str =
     "Low-trust work must use its governed review path before writing or executing case work";
 
 const PRESET_STANDARD: &str = "standard";
-const PRESET_LOW: &str = "low_trust_review";
+pub(crate) const PRESET_LOW: &str = "low_trust_review";
 
 #[derive(Debug, Clone)]
 pub struct PolicySource {
