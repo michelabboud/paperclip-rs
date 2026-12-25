@@ -503,6 +503,9 @@ pub(crate) struct CommentBody {
     /// Whoever says it may do nothing else, so the task stays as it is.
     #[serde(skip)]
     only_says: bool,
+    /// Said by who has the task for now, and shows it.
+    #[serde(skip)]
+    is_on_claim: bool,
 }
 
 /// What programs can say with a comment (P57).
@@ -540,6 +543,15 @@ impl CommentBody {
         Self {
             body: Some(text),
             ..Self::default()
+        }
+    }
+
+    /// What a program says when it ends its work on a task.
+    pub(crate) fn on_claim(text: String, program: ProgramComment, is_on_claim: bool) -> Self {
+        Self {
+            program: Some(program),
+            is_on_claim,
+            ..Self::saying(text)
         }
     }
 }
@@ -2401,6 +2413,7 @@ pub(crate) struct ReadyComment {
     resume: bool,
     interrupt: bool,
     program: Option<ProgramComment>,
+    is_on_claim: bool,
 }
 
 impl ReadyComment {
@@ -2553,7 +2566,9 @@ pub(crate) async fn ready_comment(
         IssueWriteGate::ReadDenied => return Err(ApiError::not_found("issue not found")),
         IssueWriteGate::WriteDenied(message) => return Err(ApiError::forbidden(message)),
     }
-    task_giving::may_reach(state, actor, issue.company_id, Some(issue)).await?;
+    if !body.is_on_claim {
+        task_giving::may_reach(state, actor, issue.company_id, Some(issue)).await?;
+    }
     let context = IssueTrustContext {
         issue_id: issue.id,
         company_id: issue.company_id,
@@ -2587,6 +2602,7 @@ pub(crate) async fn ready_comment(
         resume: body.resume,
         interrupt: body.interrupt,
         program: body.program,
+        is_on_claim: body.is_on_claim,
     })
 }
 
@@ -2620,6 +2636,9 @@ pub(crate) async fn tell_of_comment(
     if let Some(program) = &ready.program {
         details["actorProfile"] = json!(program.actor.profile);
         details["internal"] = json!(program.is_internal);
+    }
+    if ready.is_on_claim {
+        details["onClaim"] = json!(true);
     }
     let entity = ("issue", issue.id);
     let (company_id, action) = (issue.company_id, "issue.comment_added");

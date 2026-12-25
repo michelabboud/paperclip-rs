@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_agent_instructions::parsed;
 use crate::routes_issues::{IssueWriteGate, issue_write_gate, program_task};
@@ -62,7 +63,13 @@ async fn change(
         IssueWriteGate::ReadDenied => return Err(ApiError::resource_not_found()),
         IssueWriteGate::WriteDenied(why) => return Err(ApiError::forbidden(why)),
     }
-    task_giving::may_change(&state, actor, &issue).await?;
+    let holds_it = match actor {
+        Actor::Agent { agent_id, .. } => state.store.holds_claim(issue.id, *agent_id).await?,
+        _ => false,
+    };
+    if !holds_it {
+        task_giving::may_change(&state, actor, &issue).await?;
+    }
     let change = LabelChange {
         set,
         unset,

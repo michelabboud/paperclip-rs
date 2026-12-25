@@ -36,6 +36,7 @@
 | [docs/plans/parity/p55-channel-posts.md](docs/plans/parity/p55-channel-posts.md) | Posts and tasks in channels, and the log of events | running (written 2026-12-25) |
 | [docs/plans/parity/p56-follow-events.md](docs/plans/parity/p56-follow-events.md) | Programs follow what happens in channels | running (written 2026-12-25) |
 | [docs/plans/parity/p57-answers-and-labels.md](docs/plans/parity/p57-answers-and-labels.md) | Programs answer on tasks and change their labels | running (written 2026-12-25) |
+| [docs/plans/parity/p58-claims.md](docs/plans/parity/p58-claims.md) | Programs take tasks for a while, and complete, fail or release them | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

@@ -22,12 +22,32 @@ const MOST_TOLD: usize = 4000;
 /// Who did something, as programs are told.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventActor {
+    /// The server itself, where `profile` says which part of it.
+    pub is_system: bool,
     pub is_agent: bool,
     pub id: Option<String>,
     /// Of an agent.
     pub name: Option<String>,
     /// The name by which a program works.
     pub profile: Option<String>,
+}
+
+impl EventActor {
+    pub(crate) fn system(part: &str) -> Self {
+        Self {
+            is_system: true,
+            profile: Some(part.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match (self.is_system, self.is_agent) {
+            (true, _) => "system",
+            (false, true) => "agent",
+            (false, false) => "user",
+        }
+    }
 }
 
 pub(crate) struct NewEvent<'a> {
@@ -68,7 +88,7 @@ pub(crate) async fn append_on(
     .bind(event.channel.map(|channel| channel.1.to_owned()))
     .bind(event.task.0.to_string())
     .bind(event.task.1.to_owned())
-    .bind(if by.is_agent { "agent" } else { "user" })
+    .bind(by.kind())
     .bind(by.id.clone())
     .bind(by.name.clone())
     .bind(by.profile.clone())
@@ -120,14 +140,14 @@ pub(crate) async fn nothing_since_on(
 }
 
 /// What is told of a task with each entry about it.
-struct Place {
+pub(crate) struct Place {
     channel: Option<(Uuid, String)>,
     identifier: String,
-    labels: Value,
-    tags: Value,
+    pub(crate) labels: Value,
+    pub(crate) tags: Value,
 }
 
-async fn place_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<Place> {
+pub(crate) async fn place_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<Place> {
     let row = sqlx::query(
         "SELECT i.channel_id, c.path, COALESCE(i.identifier, i.id) AS identifier, i.kv_labels, \
            (SELECT JSON_GROUP_ARRAY(t.name) FROM (SELECT l.name FROM issue_labels il \
@@ -152,7 +172,7 @@ async fn place_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<Place> {
 }
 
 impl Place {
-    fn event(&self, task: Uuid, kind: &'static str, payload: Value) -> NewEvent<'_> {
+    pub(crate) fn event(&self, task: Uuid, kind: &'static str, payload: Value) -> NewEvent<'_> {
         let channel = self.channel.as_ref();
         NewEvent {
             kind,
@@ -194,6 +214,7 @@ pub(crate) async fn tell_comment_on(
     let by = match by {
         Some(by) => by.clone(),
         None => EventActor {
+            is_system: false,
             is_agent: agent.is_some(),
             name: opt_text(&row, "name")?,
             id: agent.or(user),
@@ -278,6 +299,59 @@ pub enum LabelsDone {
     TooMany,
 }
 
+/// Change the labels of a task and tell that in the log, unless it changes
+/// nothing or cannot be.
+pub(crate) async fn change_labels_on(
+    conn: &mut AnyConnection,
+    (company, task): (Uuid, Uuid),
+    by: &EventActor,
+    change: &LabelChange,
+) -> StoreResult<LabelsDone> {
+    let place = place_on(conn, task).await?;
+    let before: Labels = serde_json::from_value(place.labels.clone())
+        .map_err(|err| StoreError::InvalidData("kv_labels".to_owned(), err.to_string()))?;
+    let others = change
+        .only_if
+        .iter()
+        .filter(|(name, value)| before.get(*name) != (*value).as_ref());
+    let names: Vec<String> = others.map(|(name, _)| name.clone()).collect();
+    if !names.is_empty() {
+        return Ok(LabelsDone::Conflict { names, now: before });
+    }
+    let mut now = before.clone();
+    now.retain(|name, _| !change.unset.contains(name));
+    now.extend(change.set.clone());
+    if now == before {
+        return Ok(LabelsDone::Same(now));
+    }
+    if now.len() > change.most.max(before.len()) {
+        return Ok(LabelsDone::TooMany);
+    }
+    let stamp = fmt_time(super::now());
+    sqlx::query("UPDATE issues SET kv_labels = ?, updated_at = ? WHERE id = ? AND company_id = ?")
+        .bind(json!(now).to_string())
+        .bind(stamp.clone())
+        .bind(task.to_string())
+        .bind(company.to_string())
+        .execute(&mut *conn)
+        .await?;
+    let payload = json!({
+        "previous": redact_value(&json!(before)),
+        "current": redact_value(&json!(now)),
+        "tagLabels": place.tags,
+    });
+    let event = place.event(task, "labels.changed", payload);
+    let seq = append_on(conn, company, by, event).await?;
+    if let Some((channel, _)) = &place.channel {
+        sqlx::query("UPDATE channels SET last_activity_at = ? WHERE id = ?")
+            .bind(stamp)
+            .bind(channel.to_string())
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(LabelsDone::Changed { before, now, seq })
+}
+
 /// An entry of the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardEvent {
@@ -308,6 +382,7 @@ fn event(row: &AnyRow) -> StoreResult<BoardEvent> {
         task: id("issue_id")?,
         identifier: opt_text(row, "identifier")?,
         actor: EventActor {
+            is_system: actor_type == "system",
             is_agent: actor_type == "agent",
             id: opt_text(row, "actor_id")?,
             name: opt_text(row, "actor_name")?,
@@ -452,52 +527,9 @@ impl Store {
         change: &LabelChange,
     ) -> StoreResult<LabelsDone> {
         let mut tx = self.begin_write().await?;
-        let place = place_on(&mut tx, task).await?;
-        let before: Labels = serde_json::from_value(place.labels.clone())
-            .map_err(|err| StoreError::InvalidData("kv_labels".to_owned(), err.to_string()))?;
-        let others = change
-            .only_if
-            .iter()
-            .filter(|(name, value)| before.get(*name) != (*value).as_ref());
-        let names: Vec<String> = others.map(|(name, _)| name.clone()).collect();
-        if !names.is_empty() {
-            return Ok(LabelsDone::Conflict { names, now: before });
-        }
-        let mut now = before.clone();
-        now.retain(|name, _| !change.unset.contains(name));
-        now.extend(change.set.clone());
-        if now == before {
-            return Ok(LabelsDone::Same(now));
-        }
-        if now.len() > change.most.max(before.len()) {
-            return Ok(LabelsDone::TooMany);
-        }
-        let stamp = fmt_time(super::now());
-        sqlx::query(
-            "UPDATE issues SET kv_labels = ?, updated_at = ? WHERE id = ? AND company_id = ?",
-        )
-        .bind(json!(now).to_string())
-        .bind(stamp.clone())
-        .bind(task.to_string())
-        .bind(company.to_string())
-        .execute(&mut *tx)
-        .await?;
-        let payload = json!({
-            "previous": redact_value(&json!(before)),
-            "current": redact_value(&json!(now)),
-            "tagLabels": place.tags,
-        });
-        let event = place.event(task, "labels.changed", payload);
-        let seq = append_on(&mut tx, company, by, event).await?;
-        if let Some((channel, _)) = &place.channel {
-            sqlx::query("UPDATE channels SET last_activity_at = ? WHERE id = ?")
-                .bind(stamp)
-                .bind(channel.to_string())
-                .execute(&mut *tx)
-                .await?;
-        }
+        let done = change_labels_on(&mut tx, (company, task), by, change).await?;
         tx.commit().await?;
-        Ok(LabelsDone::Changed { before, now, seq })
+        Ok(done)
     }
 
     /// The number of the last entry of a company, 0 when there is none.

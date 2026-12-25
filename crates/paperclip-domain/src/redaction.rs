@@ -192,6 +192,7 @@ const KNOWN_KEYS: [(&str, usize); 25] = [
     ("pcp_claim_", 40),
     ("pcp_cli_auth_", 40),
     ("pcp_invite_", 40),
+    ("clm_", 32),
 ];
 
 /// Whether a whole word is the key of a known service. "sk-" also begins names

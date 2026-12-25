@@ -75,7 +75,7 @@ async fn is_for_its_person(
     })
 }
 
-fn refuse_to_reach() -> ApiError {
+pub(crate) fn refuse_to_reach() -> ApiError {
     ApiError::forbidden(
         "A run that is not trusted can change only its own task and give work to nobody else",
     )
@@ -130,7 +130,9 @@ pub(crate) async fn may_change(
     require_trust(state, actor, company, place, refuse_to_reach).await?;
     // Whoever works on it would not learn of it, and lose what they do.
     // A task says that it is in progress also when no run is there any more.
-    if store.is_worked_on(company, task.id, *run_id).await? {
+    if store.is_worked_on(company, task.id, *run_id).await?
+        || store.is_claimed_by_other(task.id, *agent_id).await?
+    {
         return Err(ApiError::conflict(
             "Another agent works on this task now. Say on the task what should be done instead.",
         ));
@@ -169,7 +171,10 @@ pub(crate) async fn may_reach(
             Some(run) => store.get_run(*run).await?.issue_id == Some(task.id),
             None => task.assignee_agent_id == Some(*agent_id),
         };
-        if is_at_work_on || store.is_made_by(task.id, *agent_id, *run_id).await? {
+        if is_at_work_on
+            || store.holds_claim(task.id, *agent_id).await?
+            || store.is_made_by(task.id, *agent_id, *run_id).await?
+        {
             return Ok(());
         }
     }

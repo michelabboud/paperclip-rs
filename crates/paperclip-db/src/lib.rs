@@ -78,6 +78,7 @@ pub mod status_reports;
 pub mod summary_calls;
 pub mod summary_slots;
 pub mod task_blockers;
+pub mod task_claims;
 pub mod task_documents;
 pub mod task_giving;
 pub mod task_monitors;
@@ -809,6 +810,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0167_program_answers",
         include_str!("../migrations/0167_program_answers.sql"),
+    ),
+    (
+        "0168_task_claims",
+        include_str!("../migrations/0168_task_claims.sql"),
     ),
 ];
 
@@ -5232,7 +5237,7 @@ impl Store {
              tree_released_execution_run_id = NULL, execution_locked_at = ?, \
              started_at = COALESCE(started_at, ?), updated_at = ? \
              WHERE id = ? AND company_id = ? AND assignee_agent_id = ? AND assignee_user_id IS NULL \
-             AND checkout_run_id IS NULL AND execution_run_id IS NULL \
+             AND checkout_run_id IS NULL AND execution_run_id IS NULL AND claim_token_hash IS NULL \
              AND (tree_released_execution_run_id IS NULL OR tree_released_execution_run_id = ?) \
              AND (status IN ('backlog', 'todo', 'blocked', 'in_progress') OR (status = 'in_review' AND ? = 1)) \
              AND EXISTS (SELECT 1 FROM heartbeat_runs WHERE id = ? AND company_id = ? AND agent_id = ? \
