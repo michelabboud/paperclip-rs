@@ -19,6 +19,8 @@ use super::{
 
 /// So many forgotten questions are closed at a time.
 const CHUNK: i64 = 100;
+/// After every date that there is.
+const LAST_DAY: &str = "9999-12-31T23:59:59.999Z";
 
 #[derive(Debug, Clone)]
 pub struct DecisionSettings {
@@ -475,8 +477,7 @@ impl Store {
         let rows = query
             .bind(company.to_string())
             .bind(from.unwrap_or("").to_owned())
-            // After every date.
-            .bind(to.unwrap_or("~").to_owned())
+            .bind(to.unwrap_or(LAST_DAY).to_owned())
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .fetch_all(self.pool())
             .await?;

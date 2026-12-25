@@ -305,7 +305,14 @@ async fn history(
         }
         _ => person_of(&state, &actor, &company).await?.0,
     };
-    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    // Unlike in the reports of costs, no bounds are all that there is, as in TS.
+    let is_bound = ["period", "from", "to"]
+        .iter()
+        .any(|key| query.contains_key(*key));
+    let (from, to) = match is_bound {
+        true => parse_cost_report_range(&query, paperclip_domain::now())?,
+        false => (None, None),
+    };
     let limit = parse_cost_limit(&query)?;
     let scope = require_read_scope(&actor)?;
     let range = (from.as_deref(), to.as_deref());
@@ -361,7 +368,7 @@ mod tests {
             let saved = saved.unwrap();
             let id = |name: &str| saved[name].as_str().unwrap().to_owned();
             Self {
-                connection: id("id"),
+                connection: id("connectionId"),
                 grant: id("grantId"),
                 state,
                 fake,
@@ -398,8 +405,7 @@ mod tests {
 
         async fn past(&self) -> Vec<Value> {
             let (state, path) = self.at();
-            let query = Query(HashMap::from([("period".to_owned(), "all".to_owned())]));
-            let found = history(state, self.owner.clone(), path, query).await;
+            let found = history(state, self.owner.clone(), path, Query(HashMap::new())).await;
             found.unwrap().0.as_array().unwrap().clone()
         }
 
@@ -463,6 +469,20 @@ mod tests {
         let past = o.past().await;
         assert_eq!(past.len(), 1);
         assert_eq!(past[0]["id"], done["invocationId"]);
+        // What was long ago is there too, unless a time is named.
+        o.sql("UPDATE decision_invocations SET started_at = '2020-01-01T00:00:00.000Z'")
+            .await;
+        assert_eq!(o.past().await.len(), 1);
+        for (key, value, count) in [
+            ("period", "month", 0),
+            ("from", "2019-01-01", 1),
+            ("to", "2019-01-01", 0),
+        ] {
+            let (state, path) = o.at();
+            let query = Query(HashMap::from([(key.to_owned(), value.to_owned())]));
+            let found = history(state, o.owner.clone(), path, query).await;
+            assert_eq!(found.unwrap().0.as_array().unwrap().len(), count, "{key}");
+        }
         assert_eq!(past[0]["status"], "succeeded");
         assert_eq!(past[0]["feature"], TEST_FEATURE);
         assert_eq!(past[0]["userName"], "P");

@@ -2441,7 +2441,7 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     /// Records every (provider, key) it is asked about.
-    struct FakeVerifier {
+    pub(crate) struct FakeVerifier {
         outcome: Result<(), AiKeyFailure>,
         seen: Mutex<Vec<(String, String)>>,
     }

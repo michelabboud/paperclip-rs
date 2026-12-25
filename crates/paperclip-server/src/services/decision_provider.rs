@@ -457,11 +457,10 @@ fn outcome(
         Err(Lost::Failed) => return failed("provider_failed", Receipt::default()),
     };
     let receipt = receipt(provider, &reply);
-    if is_refused(&reply.body) {
-        return failed("refused", receipt);
-    }
+    let is_refused = is_refused(&reply.body);
     if (200..300).contains(&reply.status) {
         return match answers(request, &reply.body["answers"]) {
+            _ if is_refused => failed("refused", receipt),
             None => failed("provider_failed", receipt),
             answers => Outcome {
                 answers,
@@ -472,6 +471,7 @@ fn outcome(
         };
     }
     let error = match reply.status {
+        _ if is_refused => "refused",
         401 | 403 => "provider_auth_failed",
         429 => "provider_rate_limited",
         _ => "provider_failed",
@@ -635,6 +635,9 @@ pub(crate) mod tests {
             assert_eq!(found.receipt.status(), known, "{status}");
             assert!(!format!("{found:?}").contains("PRIVATE"));
         }
+        let body = json!({ "error": { "type": "refusal" } });
+        let found = after(DecisionProvider::OpenAi, 400, body);
+        assert_eq!((found.error, found.is_free), (Some("refused"), true));
         let lost = outcome(DecisionProvider::OpenAi, &TEST_REQUEST, Err(Lost::TimedOut));
         assert_eq!(lost.error, Some("timeout"));
         assert_eq!(lost.receipt.cents(), None);

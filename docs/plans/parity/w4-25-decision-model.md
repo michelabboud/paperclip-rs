@@ -37,4 +37,8 @@ Status: running, written 2026-12-25. Follows W5-20 (AI connections) and the limi
   could. What nobody asked for (`allowBackground`) is only stored.
 - **D-f** An answer has to fit each question, else there is none. A cost of more than 10,000 dollars is not believed.
 
+- **D-g** When something changes after the key was opened, the reason is always `connection_unavailable`. That a setting
+  was changed is logged after it is saved, as elsewhere in the port, not in the same transaction. In TS the rows that are
+  checked are locked; here one that is revoked in the same moment can still be used once.
+
 Tests: `routes_decision_model.rs`, `decision_provider.rs`.

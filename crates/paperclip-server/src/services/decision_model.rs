@@ -293,6 +293,7 @@ pub(crate) async fn close_forgotten(
 ) -> Result<usize, StoreError> {
     let forgotten = store.forgotten_decisions(older).await?;
     let receipt = Receipt::default();
+    let mut closed = 0;
     for invocation in &forgotten {
         let end = Settled {
             is_answered: false,
@@ -300,9 +301,13 @@ pub(crate) async fn close_forgotten(
             is_free: false,
             receipt: &receipt,
         };
-        store.settle_decision(invocation, &end).await?;
+        match store.settle_decision(invocation, &end).await {
+            Ok(()) => closed += 1,
+            // The others are not to wait for this one.
+            Err(err) => tracing::error!(id = %invocation.id, %err, "a decision is not closed"),
+        }
     }
-    Ok(forgotten.len())
+    Ok(closed)
 }
 
 pub async fn watch(store: Store, shutdown: CancellationToken) {
