@@ -14,6 +14,8 @@ use uuid::Uuid;
 const PROPOSALS: i64 = 3;
 /// The answers of so many cards are told of.
 const ANSWERS: i64 = 5;
+/// So much of a typed answer is told, in characters.
+const MOST_ANSWER: usize = 4_000;
 /// So many areas are told of that hold nothing.
 const OTHER_AREAS: usize = 40;
 
@@ -29,7 +31,6 @@ pub(crate) fn interview() -> Value {
         "version": 1,
         "title": "A few quick questions",
         "submitLabel": "Send answers",
-        // A typed message takes its place.
         "supersedeOnUserComment": true,
         "questions": [
             {
@@ -147,6 +148,13 @@ pub(crate) async fn for_run(
     Ok(Some(text))
 }
 
+fn shortened(text: &str) -> String {
+    match text.char_indices().nth(MOST_ANSWER) {
+        Some((end, _)) => format!("{} (shortened)", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
 /// Each question of a card with its answer, a line each.
 fn answers_of(asked: &Value, got: &Value) -> Vec<String> {
     let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
@@ -165,7 +173,7 @@ fn answers_of(asked: &Value, got: &Value) -> Vec<String> {
         let typed = answer["otherText"].as_str().unwrap_or_default();
         let typed: Vec<&str> = typed.split_whitespace().collect();
         if !typed.is_empty() {
-            said.push(typed.join(" "));
+            said.push(shortened(&typed.join(" ")));
         }
         if said.is_empty() {
             said.push("No answer".to_owned());
@@ -177,7 +185,7 @@ fn answers_of(asked: &Value, got: &Value) -> Vec<String> {
     if let Some(summary) = got["summaryMarkdown"].as_str().map(str::trim)
         && !summary.is_empty()
     {
-        lines.push(format!("- They added: {summary}"));
+        lines.push(format!("- They added: {}", shortened(summary)));
     }
     lines
 }
@@ -387,6 +395,8 @@ mod tests {
             ]
         );
         assert!(answers_of(&interview(), &Value::Null).is_empty());
+        let long = shortened(&"é".repeat(MOST_ANSWER + 1));
+        assert_eq!(long.chars().count(), MOST_ANSWER + " (shortened)".len());
     }
 
     #[test]
