@@ -732,5 +732,5 @@
 - 2026-12-25 — W4-30, W4-08 and W4-35 landed (710a4c3; migrations 0141,
   0142): work under a responsibility, what ran for it, and its metrics with
   their readings. Three deep reviews of W4-30 and one of W4-35, all findings
-  fixed or in BACKLOG.md. The rule of the activity feed is a third smaller,
+  fixed or in BACKLOG.md. The rule of the activity feed names 40 % fewer tables,
   which repairs the feed for agents of a named person.
