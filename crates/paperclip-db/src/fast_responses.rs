@@ -392,15 +392,18 @@ impl Store {
         if shown.rows_affected() == 0 {
             return Ok(false);
         }
-        // It is as little trusted as what it answers.
+        // It is as little trusted as what it answers. That somebody checked the
+        // question says nothing about the answer.
         let source = request.comment.map(|id| id.to_string()).unwrap_or_default();
         sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_type, \
                origin, fast_response_request_id, body, source_trust, created_at, updated_at) \
              VALUES (?, ?, ?, ?, 'agent', 'fast_response', ?, ?, \
                CASE WHEN ? = '' \
-                 THEN (SELECT source_trust FROM issues WHERE id = ? AND company_id = ?) \
-                 ELSE (SELECT source_trust FROM issue_comments WHERE id = ? AND company_id = ?) \
+                 THEN (SELECT source_trust FROM issues WHERE id = ? AND company_id = ? \
+                   AND COALESCE(JSON_EXTRACT(source_trust, '$.disposition'), '') <> 'promoted') \
+                 ELSE (SELECT source_trust FROM issue_comments WHERE id = ? AND company_id = ? \
+                   AND COALESCE(JSON_EXTRACT(source_trust, '$.disposition'), '') <> 'promoted') \
                END, ?, ?)",
         )
         .bind(comment.to_string())

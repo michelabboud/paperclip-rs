@@ -1698,7 +1698,7 @@ async fn create_work_product(
 }
 
 /// `PATCH /api/work-products/{id}`
-async fn patch_work_product(
+pub(crate) async fn patch_work_product(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -1744,16 +1744,11 @@ async fn patch_work_product(
                 .unwrap_or(Value::Null),
         );
     }
-    // Non-low-trust PATCH preserves a prior stamp.
+    // Whoever is trusted and changes something does not vouch for the rest, and
+    // nobody vouched for what one without trust writes now.
     let existing_trust = existing.get("sourceTrust").cloned().unwrap_or(Value::Null);
-    let effective_trust =
-        if !existing_trust.is_null() && !is_low_trust_quarantined(Some(&existing_trust)) {
-            existing_trust.clone()
-        } else {
-            // Who changes something else does not vouch for it.
-            let trust = write_trust.source_trust.clone();
-            trust.unwrap_or_else(|| existing_trust.clone())
-        };
+    let trust = write_trust.source_trust.clone();
+    let effective_trust = trust.unwrap_or_else(|| existing_trust.clone());
     fields.insert("sourceTrust".to_owned(), effective_trust.clone());
     canonicalize_attachment(&state, &issue, &mut fields, Some(&existing), false).await?;
     let touched_review = {
