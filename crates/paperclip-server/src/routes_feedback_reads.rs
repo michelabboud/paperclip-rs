@@ -27,7 +27,10 @@ use crate::error::ApiError;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
-        .route("/api/issues/{id}/feedback-votes", get(list_feedback_votes))
+        .route(
+            "/api/issues/{id}/feedback-votes",
+            get(list_feedback_votes).post(crate::routes_feedback_votes::vote),
+        )
         .route(
             "/api/issues/{id}/feedback-traces",
             get(list_feedback_traces),
@@ -97,7 +100,7 @@ async fn require_issue_readable(
     Ok(())
 }
 
-async fn load_issue_accessible(
+pub(crate) async fn load_issue_accessible(
     state: &AppState,
     actor: &Actor,
     raw_id: &str,

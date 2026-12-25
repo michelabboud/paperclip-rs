@@ -71,6 +71,7 @@ pub mod routes_execution_workspaces;
 pub mod routes_external_objects;
 pub mod routes_fast_responses;
 pub mod routes_feedback_reads;
+pub mod routes_feedback_votes;
 pub mod routes_folders;
 pub mod routes_github_oauth;
 pub mod routes_inbox_agent_policy;
@@ -1702,6 +1703,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "The tasks made from accepted plans, and make them",
     ),
     (
+        "/api/issues/{id}/watchdog",
+        &["get", "put", "delete"],
+        "Which agent looks at a task once nothing goes on there",
+    ),
+    (
         "/api/issues/{id}/stalled-review-decision",
         &["post"],
         "Decide on a review nobody looks at",
@@ -1794,8 +1800,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/issues/{id}/feedback-votes",
-        &["get"],
-        "List the signed-in user's feedback votes on an issue",
+        &["get", "post"],
+        "List the signed-in user's feedback votes on an issue, and vote on what an agent wrote",
     ),
     (
         "/api/issues/{id}/feedback-traces",

@@ -39,6 +39,7 @@ pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
 pub mod fast_responses;
+pub mod feedback_votes;
 pub mod grant_renewal;
 pub mod inbox_agents;
 pub mod issue_privacy;
