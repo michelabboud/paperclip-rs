@@ -244,3 +244,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Tasks · Lists of tasks (`GET /companies/{id}/issues`, the inbox) do not show `activeRecoveryAction`; only the task itself does. Source: P99. Status: open.
 - 2026-12-26 · Observability · Codex over ACP or with its own home, and all programs but Claude Code and Codex, tell the company's service nothing; each run says so. Source: P101. Status: open.
 - 2026-12-26 · Observability · Only Codex 0.170.0 is told where to send what it does. Check newer versions and let them do it too. Source: P101. Status: open.
+- 2026-12-26 · Observability · Settings that a repository brings (`.claude/settings.json`) go over what the company says about telemetry of Claude Code, as in TS. `--settings` on the command line would go over them, but takes the place of one that the agent has. Source: review of P101. Status: open.
