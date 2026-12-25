@@ -301,7 +301,7 @@ mod tests {
         let noted = decide(&w.ann, day).await.unwrap().0;
         assert_eq!(noted["snoozedUntil"], "2099-01-01T00:00:00.000Z");
         let fine = json!({ "decision": "dismissed_false_positive", "evaluationIssueId": "" });
-        decide(&w.ann, fine).await.unwrap();
+        assert!(decide(&w.ann, fine).await.is_ok());
         assert_eq!(level().await.0, "not_applicable");
 
         let evaluated = json!({ "decision": "continue", "evaluationIssueId": "x" });
