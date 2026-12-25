@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The sidebar counts what waits for a person, and the dashboard and the page of
+  a task show the runs that work now, what they said last and whether they are
+  silent.
 - A responsibility shows how it stands with the work under it, and on request
   a model writes a short text about it. Each such text costs money.
 - A company can choose a shared connection whose quick model writes a short

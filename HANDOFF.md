@@ -62,12 +62,12 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   (fcd6408).
 - W4-32 how a responsibility stands, and its summaries: landed 2026-12-25
   (fc6d219).
-- Waiting to land, each on the one before: P05 and P06 the counts in the
-  sidebar and the live runs (lane/p06-live-runs, accepted, in test), P29
-  and P32 the audit and the documents of many tasks
-  (lane/p29-p32-audit-documents, in review), P17 and P18 the log of a run
-  and sessions that go on (lane/p17-p18-run-log-sessions, in work).
-- The latest migration here is 0149; the waiting lanes go up to 0150.
+- Waiting to land, each on the one before: P29 and P32 the audit and the
+  documents of a task (lane/p29-p32-audit-documents), P17, P18 and P19 the log
+  and the sessions of runs and silent runs (lane/p19-silent-runs), W2-06
+  uploaded files and logos, W2-07 files of tasks
+  (lane/w2-07-task-attachments; not reviewed yet).
+- The latest migration here is 0149; the waiting lanes go up to 0152.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 

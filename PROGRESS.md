@@ -754,3 +754,6 @@
 - 2026-12-25 — W4-32 landed (fc6d219; migration 0149): how a responsibility
   stands with the work under it, and its two summaries. Accepted after a
   second review. All tests pass but the 7 old ledger pins.
+- 2026-12-25 — P05 and P06 landed (5034e0c): the counts in the sidebar, the runs
+  that work now, how it stands with a task. Accepted in review. All tests pass
+  but the 7 old ledger pins.
