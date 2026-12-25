@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::resource_visibility::{
     ReadCondition, ReadScope, approval_read_condition, decision_read_condition,
-    issue_read_condition, run_read_condition,
+    issue_read_condition, project_read_condition, run_read_condition,
 };
 use super::{
     Store, StoreError, StoreResult, fmt_time, int, json_text, new_id, now, opt_text, text,
@@ -95,8 +95,19 @@ impl SourceKind {
                 "SELECT updated_at AS at, 0 AS waits FROM issues WHERE id = ? AND company_id = ?"
             }
             Self::BlockerAttention => {
-                "SELECT updated_at AS at, CASE WHEN status = 'blocked' THEN 1 ELSE 0 END AS waits \
-                 FROM issues WHERE id = ? AND company_id = ?"
+                // It stands for the task where the work hangs, which is often
+                // not blocked itself.
+                "SELECT t.updated_at AS at, CASE WHEN t.status NOT IN ('done', 'cancelled') \
+                   AND EXISTS (WITH RECURSIVE up (id) AS (\
+                     SELECT t.id \
+                     UNION SELECT r.related_issue_id FROM up CROSS JOIN issue_relations r \
+                       WHERE r.company_id = t.company_id AND r.issue_id = up.id \
+                         AND r.type = 'blocks' \
+                     UNION SELECT c.parent_id FROM up CROSS JOIN issues c \
+                       WHERE c.id = up.id AND c.parent_id IS NOT NULL) \
+                   SELECT 1 FROM up CROSS JOIN issues b WHERE b.id = up.id \
+                     AND b.status = 'blocked') THEN 1 ELSE 0 END AS waits \
+                 FROM issues t WHERE t.id = ? AND t.company_id = ?"
             }
             Self::Review => {
                 "SELECT updated_at AS at, CASE WHEN status = 'in_review' THEN 1 ELSE 0 END \
@@ -125,12 +136,21 @@ pub struct Source {
     pub id: String,
 }
 
+impl Source {
+    /// Its kind and its id, as the activity log names it.
+    fn name(&self) -> String {
+        format!("{}:{}", self.kind.as_str(), self.id)
+    }
+}
+
 /// Who looks at what waits.
 #[derive(Debug, Clone)]
 pub struct SourceReader {
     pub scope: ReadScope,
     /// The agent that asks. People see what belongs to no task as well.
     pub agent: Option<Uuid>,
+    /// Whether they may let others join, and so see who wants to.
+    pub sees_joins: bool,
 }
 
 /// Who changes something about it.
@@ -207,7 +227,7 @@ pub enum Shelf {
 /// `source_kind` and `source_id`: whoever may read the task it belongs to.
 /// What belongs to none is for people, but an agent sees its own failed runs
 /// and the agents of the company.
-fn source_read_condition(alias: &str, reader: &SourceReader) -> ReadCondition {
+pub(crate) fn source_read_condition(alias: &str, reader: &SourceReader) -> ReadCondition {
     let scope = &reader.scope;
     let named = |table: &str, row: &str| {
         format!(
@@ -306,13 +326,21 @@ fn source_read_condition(alias: &str, reader: &SourceReader) -> ReadCondition {
         format!("EXISTS ({})", named("agents g", "g")),
         Vec::new(),
     );
-    for (kind, from) in [
-        (SourceKind::JoinRequest, "join_requests o"),
-        (SourceKind::BudgetAlert, "budget_incidents o"),
-    ] {
-        let sql = format!("({for_people} AND EXISTS ({}))", named(from, "o"));
-        arm(&[kind], sql, Vec::new());
-    }
+    let joins = format!(
+        "({for_people} AND {} AND EXISTS ({}))",
+        if reader.sees_joins { "TRUE" } else { "FALSE" },
+        named("join_requests o", "o")
+    );
+    arm(&[SourceKind::JoinRequest], joins, Vec::new());
+    let project = project_read_condition("j", scope);
+    let budgets = format!(
+        "({for_people} AND EXISTS ({} AND (o.scope_type <> 'project' \
+         OR EXISTS (SELECT 1 FROM projects j WHERE j.id = o.scope_id \
+           AND j.company_id = o.company_id AND {}))))",
+        named("budget_incidents o", "o"),
+        project.sql
+    );
+    arm(&[SourceKind::BudgetAlert], budgets, project.binds);
     ReadCondition {
         sql: format!("(CASE{arms} ELSE FALSE END)"),
         binds,
@@ -853,7 +881,7 @@ impl Store {
             "sourceId": source.id,
             "version": saved["version"],
         });
-        let id = format!("{kind}:{}", source.id);
+        let id = source.name();
         let on = ("attention_source", id.as_str());
         let action = "decision_triage.updated";
         self.log_source_on(&mut tx, company, by, action, on, &details)
@@ -1021,7 +1049,8 @@ impl Store {
             if let Shelf::Keep(keep) = what {
                 details["keep"] = json!(keep);
             }
-            let on = ("attention_source", source.id.as_str());
+            let id = source.name();
+            let on = ("attention_source", id.as_str());
             self.log_source_on(&mut tx, company, by, action, on, &details)
                 .await?;
         }
@@ -1084,7 +1113,7 @@ impl Store {
             "decision-retention-sweeper",
             "decision_retention.auto_archived",
             "attention_source",
-            &source.id,
+            &source.name(),
             None,
             None,
             &json!({ "sourceKind": source.kind.as_str(), "archiveVersion": version }),

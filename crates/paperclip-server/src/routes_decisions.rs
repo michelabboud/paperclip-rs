@@ -2595,16 +2595,19 @@ async fn cancel_decision(
     actor: Actor,
     Path(id): Path<String>,
 ) -> HandlerResult {
-    withdraw_decision(&state, &actor, &id, None).await
+    withdraw_decision(&state, &actor, &id, None).await?;
+    let decision_id = parse_decision_id(&id)?;
+    json_response(StatusCode::OK, fresh_outcome(&state, decision_id).await?)
 }
 
-/// Take back a decision that nobody has made yet, and say why.
+/// Take back a decision that nobody has made yet, and say why. Tells whether
+/// this call did it: it can be taken back already.
 pub(crate) async fn withdraw_decision(
     state: &AppState,
     actor: &Actor,
     id: &str,
     reason: Option<&str>,
-) -> HandlerResult {
+) -> Result<bool, ApiError> {
     require_board_or_agent(actor)?;
     let (row, company_id, origin_agent_id) = load_decision(state, actor, id).await?;
     let (decided_by, actor_type, actor_id, agent_param, run_param) = match actor {
@@ -2628,14 +2631,13 @@ pub(crate) async fn withdraw_decision(
         }
         Actor::None => return Err(ApiError::unauthorized("authentication required")),
     };
-    let was_cancelled = row.get("status").and_then(Value::as_str) == Some("cancelled");
     let decision_id = parse_decision_id(id)?;
     let metadata = row.get("metadata").cloned().unwrap_or_else(|| json!({}));
-    let _claimed = state
+    let (_, is_ours) = state
         .store
-        .claim_decision_cancel(decision_id, decided_by.as_deref(), reason, &metadata)
+        .cancel_decision_once(decision_id, decided_by.as_deref(), reason, &metadata)
         .await?;
-    if !was_cancelled {
+    if is_ours {
         let _ = (actor_type, agent_param, run_param);
         let mut details = json!({});
         Handled::decision(&row, "withdrawn", reason)
@@ -2660,7 +2662,7 @@ pub(crate) async fn withdraw_decision(
         }
     }
     deliver_decision_continuation(state, decision_id).await;
-    json_response(StatusCode::OK, fresh_outcome(state, decision_id).await?)
+    Ok(is_ours)
 }
 
 #[cfg(test)]

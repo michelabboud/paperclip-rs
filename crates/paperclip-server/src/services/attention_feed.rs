@@ -242,7 +242,10 @@ impl<'a> Feed<'a> {
         let (from, to) = bounds(&ranked, wanted)?;
         let mut page = Vec::new();
         for (index, card) in ranked.iter().enumerate().take(to).skip(from) {
-            page.push(self.card_json(card, index + 1, held_up.get(&card.source.id)));
+            let held_up = held_up
+                .get(&card.source.id)
+                .filter(|_| card.source.kind == SourceKind::BlockerAttention);
+            page.push(self.card_json(card, index + 1, held_up));
         }
         self.dress(&ranked[from..to], &mut page).await?;
         let mut feed = counts;
@@ -445,6 +448,7 @@ impl<'a> Feed<'a> {
             if let Audience::Person(person, "addressee") = &card.audience
                 && let Some((to, by)) = givers.get(&Some(card.source.id.clone()))
                 && to.as_ref() == Some(person)
+                && by != to
             {
                 shown["audience"]["transferredByUserId"] = json!(by);
             }

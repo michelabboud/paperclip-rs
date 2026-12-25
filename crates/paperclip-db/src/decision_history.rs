@@ -124,7 +124,9 @@ const DECISIONS: Table = Table {
     kind: SourceKind::Decision,
     name: "decisions",
     at: "COALESCE(q.decided_at, q.updated_at)",
-    by: "q.decided_by_user_id",
+    // Decisions have a name of their own for who works without signing in.
+    by: "CASE q.decided_by_user_id WHEN 'local-implicit-board' THEN 'local-board' \
+         ELSE q.decided_by_user_id END",
     title: "q.title",
     agent: "q.origin_agent_id",
     task: "q.origin_issue_id",
@@ -206,7 +208,8 @@ fn with_outcome(found: &mut Where, kind: SourceKind, outcome: &str) -> bool {
 }
 
 /// What the log says of who a card was for. The entry about the answer is
-/// filed under the source itself, the one about giving it away under its task.
+/// filed under the source itself, the ones about giving it away and about a
+/// review of many things under its task.
 fn handled_condition(table: &Table, person: &str, with_given: bool) -> (String, Vec<String>) {
     let kind = table.kind.as_str();
     let named = |key: &str| format!("%\"{key}\":{}%", json!(person));
@@ -219,8 +222,9 @@ fn handled_condition(table: &Table, person: &str, with_given: bool) -> (String, 
         sql.push_str(
             " OR EXISTS (SELECT 1 FROM activity_log e WHERE e.company_id = q.company_id \
              AND e.entity_type = 'issue' AND e.entity_id = q.issue_id \
-             AND e.action = 'attention.transferred' \
-             AND json_extract(e.details, '$.sourceId') = q.id AND (e.details LIKE ?",
+             AND e.action IN ('attention.transferred', \
+               'issue.thread_interaction_item_verdicts_submitted') \
+             AND json_extract(e.details, '$.interactionId') = q.id AND (e.details LIKE ?",
         );
         binds.push(named("handledForUserId"));
         if with_given {
@@ -332,7 +336,7 @@ impl Store {
             found.and("i.project_id = ?", &[&project.to_string()]);
         }
         if let Some(search) = &wanted.search {
-            let like = format!("%{}%", like_escape(&search.to_lowercase()));
+            let like = format!("%{}%", like_escape(&search.to_ascii_lowercase()));
             let holds = |text: &str| format!("LOWER({text}) LIKE ? ESCAPE '\\'");
             let any = [table.title, "i.identifier", "i.title"].map(holds);
             found.and(&any.join(" OR "), &[&like, &like, &like]);
@@ -404,14 +408,21 @@ impl Store {
         let kinds = SETTLED_KINDS.map(|kind| format!("'{}'", kind.as_str()));
         let sql = format!(
             "SELECT e.details FROM activity_log e WHERE e.company_id = ? \
-             AND e.entity_type IN ({}) AND e.entity_id IN ({marks}) \
+             AND (e.entity_type IN ({}) AND e.entity_id IN ({marks}) \
+               OR e.entity_type = 'issue' \
+                 AND e.action = 'issue.thread_interaction_item_verdicts_submitted' \
+                 AND e.entity_id IN (SELECT q.issue_id FROM issue_thread_interactions q \
+                   WHERE q.id IN ({marks})) \
+                 AND json_extract(e.details, '$.interactionId') IN ({marks})) \
              AND e.details LIKE '%\"handledForUserId\"%' ORDER BY e.created_at DESC, e.id DESC",
             kinds.join(", ")
         );
         let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
         query = query.bind(company.to_string());
-        for source in sources {
-            query = query.bind(source.id.clone());
+        for _ in 0..3 {
+            for source in sources {
+                query = query.bind(source.id.clone());
+            }
         }
         let rows = query.fetch_all(self.pool()).await?;
         Ok(rows

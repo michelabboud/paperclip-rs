@@ -37653,12 +37653,19 @@ impl Store {
         resolved_by_user_id: Option<String>,
         stamp: &str,
     ) -> StoreResult<Option<Value>> {
+        // Somebody can have given it to another person since the caller looked.
+        // Taking it back is not reserved for whom it is addressed to.
+        let answerer = resolved_by_user_id
+            .clone()
+            .filter(|_| new_status != "cancelled")
+            .unwrap_or_default();
         let updated = sqlx::query(
             "UPDATE issue_thread_interactions SET \
                  status = ?, result = ?, resolved_by_agent_id = ?, \
                  resolved_by_run_id = ?, resolved_by_user_id = ?, \
                  resolved_at = ?, updated_at = ? \
-             WHERE company_id = ? AND issue_id = ? AND id = ? AND status = 'pending'",
+             WHERE company_id = ? AND issue_id = ? AND id = ? AND status = 'pending' \
+               AND (? = '' OR COALESCE(addressee_user_id, ?) = ?)",
         )
         .bind(new_status)
         .bind(result_json)
@@ -37670,6 +37677,9 @@ impl Store {
         .bind(company_id.to_string())
         .bind(issue_id.to_string())
         .bind(interaction_id.to_string())
+        .bind(answerer.clone())
+        .bind(answerer.clone())
+        .bind(answerer)
         .execute(&mut *conn)
         .await?;
         if updated.rows_affected() == 0 {
@@ -48607,6 +48617,18 @@ impl Store {
         cancel_reason: Option<&str>,
         metadata: &Value,
     ) -> StoreResult<Value> {
+        let done = self.cancel_decision_once(id, decided_by_user_id, cancel_reason, metadata);
+        Ok(done.await?.0)
+    }
+
+    /// The same, and whether this call is the one that did it.
+    pub async fn cancel_decision_once(
+        &self,
+        id: Uuid,
+        decided_by_user_id: Option<&str>,
+        cancel_reason: Option<&str>,
+        metadata: &Value,
+    ) -> StoreResult<(Value, bool)> {
         let extras: Vec<(&str, Value)> = match cancel_reason {
             Some(reason) if !reason.trim().is_empty() => {
                 vec![("cancelReason", Value::String(reason.trim().to_owned()))]
@@ -48646,11 +48668,11 @@ impl Store {
             // Already-cancelled is idempotent (upstream parity).
             let current = self.get_decision(id).await?;
             if current.get("status").and_then(Value::as_str) == Some("cancelled") {
-                return Ok(current);
+                return Ok((current, false));
             }
             return Err(StoreError::Conflict("decision_already_resolved".to_owned()));
         }
-        self.get_decision(id).await
+        Ok((self.get_decision(id).await?, true))
     }
 
     pub async fn expire_decision_if_due(
