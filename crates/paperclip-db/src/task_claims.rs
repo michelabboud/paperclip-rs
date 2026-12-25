@@ -18,6 +18,7 @@ use super::channel_posts::{LabelFilter, label_conditions, put_in_channel_on};
 use super::channels::{ChannelUser, channel_for_post_on};
 use super::issue_privacy::share_with_assignee_on;
 use super::resource_visibility::{ReadScope, issue_read_condition};
+use super::task_questions::{NewQuestion, ask_on};
 use super::{
     IssueCreator, NewComment, Store, StoreError, StoreResult, fmt_time, int, opt_text, parse_uuid,
     text,
@@ -116,6 +117,15 @@ pub struct ClaimLost {
     pub status: String,
 }
 
+/// What the result of a task has to be like from now on.
+#[derive(Debug, Clone)]
+pub struct NewDemand {
+    /// As `name@version`, or nothing in particular.
+    pub schema: Option<String>,
+    /// Not if something else is asked for already.
+    pub only_if_none: bool,
+}
+
 /// Where a task goes from here.
 #[derive(Debug, Clone)]
 pub struct Moving {
@@ -128,6 +138,7 @@ pub struct Moving {
     /// Not to an agent if the task was made private meanwhile.
     pub assign_only_open: bool,
     pub priority: Option<IssuePriority>,
+    pub result_schema: Option<NewDemand>,
     /// What it waits for from now on besides, and what no longer.
     pub blockers: (Vec<Uuid>, Vec<Uuid>),
     pub by: IssueCreator,
@@ -143,6 +154,10 @@ pub enum ClaimEnd {
     Complete {
         /// The address of a pull request.
         pull_request: Option<String>,
+        /// The result as data, which comes with the comment too.
+        blocks: Vec<Value>,
+        /// What the task asked for when these were looked at.
+        asked: Option<String>,
         /// Not while something that it asked to use is looked at.
         waits_for_tools: bool,
     },
@@ -150,6 +165,9 @@ pub enum ClaimEnd {
         reason: String,
         requeue: bool,
     },
+    /// The task waits for the answer. A question can be asked on one that
+    /// nobody has too.
+    Ask(Box<NewQuestion>),
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +186,8 @@ pub enum ClaimEnded {
     /// Closed already.
     Finished,
     TooManyLabels,
+    /// The result has to be like something else.
+    OtherDemand,
     /// These are not as they were to be.
     OtherLabels(Vec<String>),
     /// Tasks move only between open channels: who reads them would change.
@@ -177,6 +197,8 @@ pub enum ClaimEnded {
     NoChannel,
     /// By its id, what somebody has to allow first.
     WaitsForTool(Uuid),
+    /// The same was asked just now.
+    AskedAlready,
 }
 
 fn id_list<'a>(ids: impl Iterator<Item = &'a Uuid>) -> String {
@@ -325,7 +347,7 @@ async fn let_go_on(
 }
 
 /// Tell something of a task in the log.
-async fn tell_on(
+pub(crate) async fn tell_on(
     conn: &mut AnyConnection,
     (company, task): (Uuid, Uuid),
     by: &EventActor,
@@ -354,7 +376,7 @@ async fn is_ready_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<bool> 
 }
 
 /// Tell that a task can be begun, if it can.
-async fn tell_ready_on(
+pub(crate) async fn tell_ready_on(
     conn: &mut AnyConnection,
     on: (Uuid, Uuid),
     by: &EventActor,
@@ -583,7 +605,8 @@ impl Store {
             ClaimEnd::HandOff(_) if !is_open => return Ok(ClaimEnded::Finished),
             ClaimEnd::HandOff(_) if held.is_running => return Ok(ClaimEnded::Running),
             ClaimEnd::HandOff(_) => is_free,
-            ClaimEnd::Complete { .. } => is_free && is_open,
+            ClaimEnd::Ask(_) if !is_open => return Ok(ClaimEnded::Finished),
+            ClaimEnd::Complete { .. } | ClaimEnd::Ask(_) => is_free && is_open,
             _ => false,
         };
         if !(held.is_theirs() || could) {
@@ -604,6 +627,32 @@ impl Store {
             .await?;
             if let Some(id) = waits {
                 return Ok(ClaimEnded::WaitsForTool(parse_uuid("id", &id)?));
+            }
+        }
+        if let ClaimEnd::Ask(new) = end
+            && let Some(key) = &new.key
+        {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM issue_thread_interactions \
+                 WHERE company_id = ? AND issue_id = ? AND idempotency_key = ?",
+            )
+            .bind(company.to_string())
+            .bind(task.to_string())
+            .bind(key.clone())
+            .fetch_one(&mut *tx)
+            .await?;
+            if count > 0 {
+                return Ok(ClaimEnded::AskedAlready);
+            }
+        }
+        if let ClaimEnd::Complete { asked, .. } = end {
+            let now: Option<String> =
+                sqlx::query_scalar("SELECT result_schema_ref FROM issues WHERE id = ?")
+                    .bind(task.to_string())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if now != *asked {
+                return Ok(ClaimEnded::OtherDemand);
             }
         }
         let trust = comment.and_then(|new| new.source_trust);
@@ -678,6 +727,22 @@ impl Store {
                         .execute(&mut *tx)
                         .await?;
                 }
+                if let Some(demand) = &moving.result_schema {
+                    let done = sqlx::query(
+                        "UPDATE issues SET result_schema_ref = ? WHERE id = ? \
+                         AND (? = 0 OR COALESCE(result_schema_ref, ?) = ?)",
+                    )
+                    .bind(demand.schema.clone())
+                    .bind(task.to_string())
+                    .bind(i64::from(demand.only_if_none))
+                    .bind(demand.schema.clone().unwrap_or_default())
+                    .bind(demand.schema.clone().unwrap_or_default())
+                    .execute(&mut *tx)
+                    .await?;
+                    if done.rows_affected() == 0 {
+                        return Ok(ClaimEnded::OtherDemand);
+                    }
+                }
                 if let Some(channel) = &moving.channel
                     && let Err(why) = move_on(&mut tx, on, channel).await?
                 {
@@ -695,11 +760,30 @@ impl Store {
                 let told = tell_on(&mut tx, on, by, kind, payload).await?;
                 tell_ready_on(&mut tx, on, by).await?.unwrap_or(told)
             }
+            ClaimEnd::Ask(new) => {
+                let is_hidden = trust.is_some_and(|trust| trust["disposition"] == "quarantined");
+                let how = (comment, is_hidden, held.is_claimed);
+                ask_on(&mut tx, on, by, new, how).await?;
+                if held.is_claimed {
+                    epoch += 1;
+                    let_go_on(&mut tx, task, IssueStatus::Blocked, (1, held.attempts - 1)).await?;
+                } else if held.status != "blocked" {
+                    let stamp = fmt_time(now());
+                    let to = IssueStatus::Blocked;
+                    Self::write_issue_status(&mut *tx, task, to, None, &stamp).await?;
+                }
+                let payload = json!({ "reason": new.waits_for, "interactionId": new.id });
+                tell_on(&mut tx, on, by, "task.blocked", payload).await?
+            }
             ClaimEnd::Cancel => {
                 let_go_on(&mut tx, task, IssueStatus::Cancelled, (1, held.attempts)).await?;
                 tell_on(&mut tx, on, by, "task.cancelled", json!({})).await?
             }
-            ClaimEnd::Complete { pull_request, .. } => {
+            ClaimEnd::Complete {
+                pull_request,
+                blocks,
+                ..
+            } => {
                 if let Some(url) = pull_request {
                     let stamp = fmt_time(now());
                     sqlx::query(
@@ -719,7 +803,8 @@ impl Store {
                     .await?;
                 }
                 let_go_on(&mut tx, task, IssueStatus::Done, (0, held.attempts)).await?;
-                let mut payload = json!({ "claimEpoch": epoch, "blocks": [] });
+                let mut payload =
+                    json!({ "claimEpoch": epoch, "blocks": redact_value(&json!(blocks)) });
                 if let Some(url) = pull_request {
                     payload["prUrl"] = json!(told(url));
                 }

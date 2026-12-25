@@ -127,6 +127,8 @@ pub mod routes_routine_offers;
 pub mod routes_routines;
 pub mod routes_runner;
 pub mod routes_scheduler_heartbeats;
+pub mod routes_schedules;
+pub mod routes_schemas;
 pub mod routes_secret_addresses;
 pub mod routes_secrets;
 pub mod routes_setup_progress_read;
@@ -145,6 +147,7 @@ pub mod routes_task_claims;
 pub mod routes_task_documents;
 pub mod routes_task_handling;
 pub mod routes_task_moves;
+pub mod routes_task_questions;
 pub mod routes_task_watchdogs;
 pub mod routes_task_workspace;
 pub mod routes_tool_access_handoff;
@@ -468,6 +471,9 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_program_labels::routes())
         .merge(routes_task_claims::routes())
         .merge(routes_task_handling::routes())
+        .merge(routes_task_questions::routes())
+        .merge(routes_schedules::routes())
+        .merge(routes_schemas::routes())
         .merge(routes_program_posts::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
@@ -1787,6 +1793,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Take a task that is free for a while",
     ),
     (
+        "/api/companies/{companyId}/schedules",
+        &["get", "post"],
+        "What is posted later, once or again and again",
+    ),
+    (
+        "/api/companies/{companyId}/schemas",
+        &["get", "post"],
+        "What the data that programs send along has to be like",
+    ),
+    (
+        "/api/companies/{companyId}/schemas/{ref}",
+        &["get"],
+        "One schema by its name and version",
+    ),
+    (
+        "/api/companies/{companyId}/schedules/{id}",
+        &["delete"],
+        "Cancel what is posted later",
+    ),
+    (
         "/api/issues/{id}/claim/renew",
         &["post"],
         "Have a task for longer",
@@ -1822,6 +1848,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/dependencies",
         &["get", "post"],
         "Which tasks a task waits for",
+    ),
+    (
+        "/api/issues/{id}/ask",
+        &["post"],
+        "Ask something that a task waits for",
+    ),
+    (
+        "/api/issues/{id}/confirm",
+        &["post"],
+        "Ask for a yes or no that a task waits for",
+    ),
+    (
+        "/api/issues/{id}/approve",
+        &["post"],
+        "Answer a question on a task, or say yes",
+    ),
+    (
+        "/api/issues/{id}/reject",
+        &["post"],
+        "Say no to a question on a task",
     ),
     (
         "/api/issues/{id}/watchdog",

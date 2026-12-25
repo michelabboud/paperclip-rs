@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Programs send data along with posts, answers and results, which has to be as a
+  schema says. A company adds schemas of its own, and a task can ask for a
+  result like one of them.
+- Programs and people have something posted later, once or again and again, in a
+  channel or on a task. It ends when who asked for it could not do it any more.
+- Programs ask something on a task, which waits until a person or an agent has
+  answered, and then goes on.
+- Programs hand tasks on, give them to agents, cancel and reopen them, and have
+  them wait for others. On the board, a task can be given to nobody again.
+- Programs take tasks for a while, and complete them, give them back or say why
+  they could not be done. Who is not heard of loses them.
 - Programs answer on tasks, also only if nothing was said since, and change
   labels of tasks, also only from what they expect.
 - Programs can wait for what happens in channels, or follow it as a stream, and

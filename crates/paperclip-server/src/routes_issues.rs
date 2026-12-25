@@ -40,6 +40,7 @@ use crate::services::authorization::{
     redact_issue_references, require_read_scope, require_readable_issue, require_readable_run,
     retain_readable_issues,
 };
+use crate::services::post_schemas::{checked_blocks, in_words, said_blocks};
 use crate::services::program_labels;
 use crate::services::programs::{Caller, Program, scope_denied};
 use crate::services::task_blockers::{self, Blockers};
@@ -514,6 +515,12 @@ pub(crate) struct CommentBody {
     /// Said by who has the task for now, and shows it.
     #[serde(skip)]
     is_on_claim: bool,
+    /// Who is to hear of it hears of what it is said with.
+    #[serde(skip)]
+    is_quiet: bool,
+    /// They asked for it before, and do not look at the task now.
+    #[serde(skip)]
+    is_later: bool,
 }
 
 /// What programs can say with a comment (P57).
@@ -560,6 +567,14 @@ impl CommentBody {
             program: Some(program),
             is_on_claim,
             ..Self::saying(text)
+        }
+    }
+
+    /// Wakes nobody by itself.
+    pub(crate) fn quietly(self) -> Self {
+        Self {
+            is_quiet: true,
+            ..self
         }
     }
 }
@@ -797,7 +812,7 @@ pub(crate) fn refuse_to_block() -> ApiError {
     ApiError::forbidden("A run that is not trusted cannot decide what a task waits for")
 }
 
-fn refuse_to_resume() -> ApiError {
+pub(crate) fn refuse_to_resume() -> ApiError {
     ApiError::forbidden("A run that is not trusted cannot reopen or resume tasks")
 }
 
@@ -2318,9 +2333,8 @@ async fn answer(
         return Err(scope_denied("Scoped credentials can only say something"));
     }
     let more = std::mem::take(&mut body.more);
-    if more.schema.is_some() || more.blocks.is_some_and(|blocks| !blocks.is_empty()) {
-        return Err(validation("This server has no schemas for posts yet"));
-    }
+    let blocks = said_blocks(more.blocks, more.schema)?;
+    let blocks = checked_blocks(&state, issue.company_id, &blocks).await?;
     let mut labels = more.labels.unwrap_or_default();
     labels.extend(more.kv_labels.unwrap_or_default());
     program_labels::checked(&labels)?;
@@ -2333,7 +2347,8 @@ async fn answer(
         })?)),
     };
     let filled = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
-    body.body = filled(body.body).or(filled(more.text));
+    let text = filled(body.body).or(filled(more.text));
+    body.body = text.or_else(|| in_words(&blocks));
     let key = filled(more.idempotency_key).or(filled(body.client_request_id));
     let user = matches!(actor, Actor::Board { .. }).then(|| board_user_id(actor));
     let who = (program.agent.as_ref().map(|agent| agent.0), user.as_deref());
@@ -2346,11 +2361,12 @@ async fn answer(
         return Ok(json_response(StatusCode::OK, said));
     }
     body.client_request_id = key.clone();
-    body.only_says = !program.may("write");
+    body.only_says |= !program.may("write");
     body.program = Some(ProgramComment {
         actor: event_actor(&caller, &program),
         labels,
         is_internal: more.internal.unwrap_or_default(),
+        blocks,
         after,
     });
     let (status, said) = match speak(&state, actor, &issue, body).await {
@@ -2366,6 +2382,33 @@ async fn answer(
     };
     let said = answer_view(&state, actor, &issue, said).await?;
     Ok(json_response(status, said))
+}
+
+/// Say what somebody asked for before, as if they came now. `key` is told only
+/// once. It does not take the task up again, and with `is_quiet` wakes nobody.
+pub(crate) async fn say_later(
+    state: &AppState,
+    caller: Caller,
+    task: Uuid,
+    (text, labels, blocks): (String, BTreeMap<String, String>, Vec<Value>),
+    key: String,
+    is_quiet: bool,
+) -> Result<(), ApiError> {
+    let body = CommentBody {
+        more: ProgramWords {
+            labels: Some(labels),
+            blocks: Some(blocks),
+            idempotency_key: Some(key),
+            ..ProgramWords::default()
+        },
+        only_says: true,
+        is_quiet,
+        is_later: true,
+        ..CommentBody::saying(text)
+    };
+    to_the_end(answer(state.clone(), caller, task.to_string(), body))
+        .await
+        .map(|_| ())
 }
 
 /// A task by its id or its name that a program may read and do this to.
@@ -2446,6 +2489,8 @@ pub(crate) struct ReadyComment {
     interrupt: bool,
     program: Option<ProgramComment>,
     is_on_claim: bool,
+    is_quiet: bool,
+    is_later: bool,
 }
 
 impl ReadyComment {
@@ -2647,6 +2692,8 @@ pub(crate) async fn ready_comment(
         interrupt: body.interrupt,
         program: body.program,
         is_on_claim,
+        is_quiet: body.is_quiet,
+        is_later: body.is_later,
     })
 }
 
@@ -2691,12 +2738,16 @@ pub(crate) async fn tell_of_comment(
         true => take_up_again(state, actor, issue).await,
         false => None,
     };
-    // Before anybody is woken, who else would still see them open.
-    outdate_questions(state, actor, issue, comment_id).await;
+    // Before anybody is woken, who else would still see them open. What only
+    // goes with something else, or was asked for before, was not said to end them.
+    if !ready.is_quiet && !ready.is_later {
+        outdate_questions(state, actor, issue, comment_id).await;
+    }
     // As it is now, as somebody can have closed it or handed it on since.
     match state.store.get_issue(issue.id).await {
+        Ok(_) if ready.is_quiet => {}
         Ok(now) => {
-            let turn = (taken_up_from, ready.resume);
+            let turn = (taken_up_from, ready.resume, ready.is_later);
             task_wakes::commented(state, actor, &now, comment_id, turn).await;
         }
         Err(err) => tracing::warn!(%err, issue = %issue.id, "nobody was woken for a comment"),

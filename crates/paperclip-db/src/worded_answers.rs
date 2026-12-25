@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::board_events::EventActor;
+use super::task_questions::Answered;
 use super::{Store, StoreError, StoreResult, fmt_time, interaction_value, now, opt_text, text};
 
 /// Where an answer is looked for.
@@ -53,22 +55,23 @@ impl Store {
     }
 
     /// Saves the answer to a question, unless something of what it was judged
-    /// by has changed: `facts`, or the question itself, `question`.
+    /// by has changed: `facts`, or the question itself, `question`. Returns
+    /// whether its task goes on since.
     pub async fn settle_in_words(
         &self,
         at: AnswerAt,
         facts: &AnswerFacts,
         question: &Value,
-        status: &str,
-        result: &Value,
-    ) -> StoreResult<bool> {
+        (status, result): (&str, &Value),
+        by: &EventActor,
+    ) -> StoreResult<Option<bool>> {
         let id = question["id"].as_str().unwrap_or_default();
         let id = super::parse_uuid("question", id)?;
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tree_write(at.company).await?;
         if answer_facts_in(&mut tx, at).await?.as_ref() != Some(facts)
             || question_in(&mut tx, at, id).await?.as_ref() != Some(question)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let claimed = Self::claim_interaction_resolution_tx(
             &mut tx,
@@ -83,11 +86,20 @@ impl Store {
             &fmt_time(now()),
         )
         .await?;
-        if claimed.is_none() {
-            return Ok(false);
-        }
+        let Some(question) = claimed else {
+            return Ok(None);
+        };
+        let how = Answered {
+            by,
+            is_yes: status == "accepted",
+            note: None,
+            comment: Some(at.comment),
+            is_hidden: false,
+            by_program: false,
+        };
+        let (_, goes_on) = Self::after_answer_on(&mut tx, &question, how).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(goes_on))
     }
 
     /// Ends the questions on a task that were not to outlast a comment of a

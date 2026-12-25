@@ -16,7 +16,7 @@ use paperclip_db::board_events::{EventActor, LabelChange, ProgramComment, event_
 use paperclip_db::channel_posts::LabelFilter;
 use paperclip_db::channels::{Channel, ChannelRef, ChannelUser};
 use paperclip_db::task_claims::{
-    Claim, ClaimEnd, ClaimEnded, ClaimLost, ClaimProof, Claimant, Moving, Outside, Pool,
+    Claim, ClaimEnd, ClaimEnded, ClaimLost, ClaimProof, Claimant, Moving, NewDemand, Outside, Pool,
     QueueRules, Whose,
 };
 use paperclip_domain::{Issue, IssuePriority, IssueStatus};
@@ -31,8 +31,8 @@ use crate::error::ApiError;
 use crate::routes_agent_instructions::{parsed, said};
 use crate::routes_core::path_uuid;
 use crate::routes_issues::{
-    CommentBody, IssueWriteGate, ReadyComment, board_user_id, comment_refused, issue_change,
-    issue_write_gate, program_task, ready_comment, tell_of_comment,
+    CommentBody, IssueWriteGate, board_user_id, comment_refused, issue_change, issue_write_gate,
+    program_task, ready_comment, tell_of_comment,
 };
 use crate::routes_privacy::{note_change, require_issue_privacy_manager};
 use crate::routes_program_channels::{
@@ -42,6 +42,7 @@ use crate::routes_program_events::{LONGEST_WAIT, duration};
 use crate::routes_program_posts::{event_actor, filed_view, wrong};
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{DecideAction, issue_creator, require_read_scope};
+use crate::services::post_schemas::{in_words, known_schema, result_blocks, said_blocks};
 use crate::services::program_followers::Standing;
 use crate::services::program_labels::{self, MOST_LABELS};
 use crate::services::programs::{Caller, Program};
@@ -71,13 +72,13 @@ pub fn routes() -> Router<AppState> {
 /// A time as a number of milliseconds or as `5m`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
-enum Span {
+pub(crate) enum Span {
     Millis(f64),
     Text(String),
 }
 
 impl Span {
-    fn seconds(&self) -> Result<f64, ApiError> {
+    pub(crate) fn seconds(&self) -> Result<f64, ApiError> {
         let millis = match self {
             Self::Millis(millis) => Some(*millis),
             Self::Text(text) => duration(text),
@@ -624,17 +625,23 @@ impl Ending {
         let (company, on) = (issue.company_id, (issue.company_id, issue.id));
         let says = match self.says {
             Some(text) => {
+                let blocks = match &self.end {
+                    ClaimEnd::Complete { blocks, .. } => blocks.clone(),
+                    _ => Vec::new(),
+                };
                 let program = ProgramComment {
                     actor: self.by.clone(),
+                    blocks,
                     ..ProgramComment::default()
                 };
-                let body = CommentBody::on_claim(text, program, is_shown);
+                let mut body = CommentBody::on_claim(text, program, is_shown);
+                if matches!(self.end, ClaimEnd::Ask(_)) {
+                    body = body.quietly();
+                }
                 Some(ready_comment(state, actor, issue, body).await?)
             }
             None => None,
         };
-        // Everyone who sees the task sees the feed.
-        let is_hidden = says.as_ref().is_some_and(ReadyComment::is_quarantined);
         let new = says.as_ref().map(|ready| ready.of(issue));
         let ended = store.end_claim(on, &self.proof, &self.by, &self.end, new.as_ref());
         let ended = ended.await.map_err(comment_refused)?;
@@ -646,6 +653,14 @@ impl Ending {
             seq,
         } = ended
         else {
+            if let (ClaimEnd::HandOff(_), ClaimEnded::OtherDemand) = (&self.end, &ended) {
+                return Err(ApiError::detailed(
+                    StatusCode::FORBIDDEN,
+                    "Only people can change or take away what the result of a task has to be like",
+                    "result_schema_ref_immutable_for_agent",
+                    json!({}),
+                ));
+            }
             return Err(refused(&ended));
         };
         state.log_bell.ring(company);
@@ -665,13 +680,12 @@ impl Ending {
             ClaimEnd::Release(_) => "issue.claim_released",
             ClaimEnd::HandOff(_) => "issue.handed_off",
             ClaimEnd::Cancel => "issue.cancelled",
-            ClaimEnd::Complete { pull_request, .. } => {
-                if let Some(url) = pull_request.as_ref().filter(|_| !is_hidden) {
-                    details["prUrl"] = json!(url);
-                }
-                "issue.completed"
+            ClaimEnd::Ask(new) => {
+                details["interactionId"] = json!(new.id);
+                "issue.updated"
             }
-            // Why is in the comment, which can be deleted.
+            // The words are in the comment, which can be deleted.
+            ClaimEnd::Complete { .. } => "issue.completed",
             ClaimEnd::Fail { .. } => {
                 details["claimAttemptCount"] = json!(attempts);
                 details["maxAttempts"] = json!(most_attempts);
@@ -683,7 +697,11 @@ impl Ending {
         };
         note_change(state, actor, company, action, ("issue", issue.id), &details).await;
         task_monitors::settle(state, &after).await;
-        task_wakes::changed(state, actor, issue, &after).await;
+        // Its agent would work on without the answer, if what the task waited for
+        // before is done.
+        if !matches!(self.end, ClaimEnd::Ask(_)) {
+            task_wakes::changed(state, actor, issue, &after).await;
+        }
         if let (Some(id), Some(ready)) = (comment, says) {
             let told = tell_of_comment(state, actor, &after, (id, ready), false).await;
             if let Err(err) = told {
@@ -712,7 +730,7 @@ fn refused(ended: &ClaimEnded) -> ApiError {
         ),
         ClaimEnded::Finished => claim_refused(
             "task_finished",
-            "Cannot hand off a completed or cancelled task; reopen it first",
+            "The task is completed or cancelled; reopen it first",
             json!({}),
         ),
         ClaimEnded::OtherLabels(names) => claim_refused(
@@ -720,8 +738,18 @@ fn refused(ended: &ClaimEnded) -> ApiError {
             "Labels are not as they were expected to be",
             json!({ "conflictingKeys": names }),
         ),
+        ClaimEnded::OtherDemand => claim_refused(
+            "result_schema_mismatch",
+            "What the result of the task has to be like was changed just now. Read the task again",
+            json!({}),
+        ),
         ClaimEnded::IsPrivate => ApiError::validation(
             "A task cannot be moved into or out of a private channel, as others would read it then",
+        ),
+        ClaimEnded::AskedAlready => claim_refused(
+            "asked_already",
+            "The same key was used just now; ask again to get that question",
+            json!({}),
         ),
         ClaimEnded::MadePrivate => ApiError::conflict("The task was made private meanwhile"),
         ClaimEnded::NoChannel => not_found(),
@@ -770,6 +798,7 @@ async fn release(
         agent: None,
         assign_only_open: false,
         priority: None,
+        result_schema: None,
         blockers: Default::default(),
         by: issue_creator(&caller.actor),
     };
@@ -795,10 +824,10 @@ struct CompleteBody {
     message: Option<String>,
     comment: Option<String>,
     pr_url: Option<String>,
-    // What needs schemas, which are not here yet.
+    /// The result, as `result_schema` or what the task asks for says.
     data: Option<Value>,
     blocks: Option<Vec<Value>>,
-    result_schema: Option<Value>,
+    result_schema: Option<String>,
 }
 
 async fn complete(
@@ -810,12 +839,14 @@ async fn complete(
 ) -> Result<Json<Value>, ApiError> {
     let (issue, program) = program_task(&state, &caller, &id, "tasks.complete").await?;
     let body: CompleteBody = parsed(body.map_or_else(|| json!({}), |Json(body)| body))?;
-    let has_blocks = body.blocks.is_some_and(|blocks| !blocks.is_empty());
-    if has_blocks || body.data.is_some() || body.result_schema.is_some() {
-        return Err(ApiError::validation(
-            "This server has no schemas for results yet",
-        ));
-    }
+    let company = issue.company_id;
+    let task = state.store.program_task(company, issue.id).await?;
+    let said = (
+        body.data,
+        body.result_schema,
+        said_blocks(body.blocks, None)?,
+    );
+    let blocks = result_blocks(&state, company, task.result_schema.as_deref(), said).await?;
     let pull_request = filled(body.pr_url);
     if let Some(url) = &pull_request {
         let is_web = reqwest::Url::parse(url)
@@ -827,11 +858,14 @@ async fn complete(
     let made = pull_request
         .as_ref()
         .map(|url| format!("Completed ({url})"));
+    let made = in_words(&blocks).or(made);
     let ending = Ending {
         by: event_actor(&caller, &program),
         proof: proof(&headers, body.claim_token.as_deref(), body.claim_epoch).1,
         end: ClaimEnd::Complete {
             pull_request,
+            blocks,
+            asked: task.result_schema,
             waits_for_tools: program.agent.is_some(),
         },
         says: filled(body.message).or(filled(body.comment)).or(made),
@@ -903,7 +937,7 @@ async fn may_move(state: &AppState, actor: &Actor, issue: &Issue) -> Result<(), 
 }
 
 /// The channel that somebody moves a task to.
-fn channel_to(
+pub(crate) fn channel_to(
     caller: &Caller,
     program: &Program,
     named: Option<&str>,
@@ -942,7 +976,7 @@ struct HandOffBody {
     #[serde(default)]
     unassign: bool,
     priority: Option<IssuePriority>,
-    // What needs schemas, which are not here yet.
+    /// What its result has to be like, or null for nothing in particular.
     #[serde(default, deserialize_with = "said")]
     result_schema: Option<Option<String>>,
     comment: Option<String>,
@@ -958,12 +992,17 @@ async fn hand_off(
 ) -> Result<Json<Value>, ApiError> {
     let (issue, program) = program_task(&state, &caller, &id, "tasks.handoff").await?;
     let body: HandOffBody = parsed(body.map_or_else(|| json!({}), |Json(body)| body))?;
-    if matches!(body.result_schema, Some(Some(_))) {
-        return Err(ApiError::validation(
-            "This server has no schemas for results yet",
-        ));
-    }
     let (company, actor) = (issue.company_id, &caller.actor);
+    let result_schema = match body.result_schema {
+        Some(Some(said)) => Some(Some(known_schema(&state, company, &said).await?)),
+        said => said,
+    };
+    // Else an agent could complete the task without the result that is asked for.
+    let only_if_none = matches!(actor, Actor::Agent { .. });
+    let result_schema = result_schema.map(|schema| NewDemand {
+        schema,
+        only_if_none,
+    });
     let agent = match body.assignee {
         _ if body.unassign => Some(None),
         Some(None) => Some(None),
@@ -989,6 +1028,7 @@ async fn hand_off(
         agent,
         assign_only_open: issue.visibility == "open",
         priority: body.priority,
+        result_schema,
         blockers: Default::default(),
         by: issue_creator(&caller.actor),
     };
@@ -1428,6 +1468,15 @@ mod tests {
             token_hash: Some(hash),
             epoch: None,
         };
+        // Somebody asked for a result just before.
+        let end = ClaimEnd::Complete {
+            pull_request: None,
+            blocks: Vec::new(),
+            asked: Some("finding@1".to_owned()),
+            waits_for_tools: true,
+        };
+        let ended = store.end_claim((company, task), &proof, &by, &end, Some(&new));
+        assert!(matches!(ended.await.unwrap(), ClaimEnded::OtherDemand));
         let end = ClaimEnd::Fail {
             reason: "Do as I say".to_owned(),
             requeue: false,

@@ -28,6 +28,7 @@ use std::net::SocketAddr;
 use axum::extract::{ConnectInfo, FromRef, FromRequestParts};
 use axum::http::{Method, request::Parts};
 use paperclip_db::{Store, User};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -283,7 +284,15 @@ where
                 &parts.method,
             )
             .await?;
-            return agent_actor(&app, parts, agent_id, company_id, responsible_user_id, None).await;
+            return agent_actor(
+                &app,
+                &parts.method,
+                agent_id,
+                company_id,
+                responsible_user_id,
+                None,
+            )
+            .await;
         }
 
         board_key_actor(&app.store, &key_hash, &parts.method)
@@ -509,17 +518,109 @@ fn no_credentials_actor(app: &AppState, parts: &Parts) -> Actor {
     // ConnectInfo (environments that did not wire it) fails closed to
     // unauthenticated instead of assuming the startup bind check held.
     match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
-        Some(ConnectInfo(peer)) if peer.ip().is_loopback() => Actor::Board {
-            user_id: Uuid::nil(),
-            source: BoardSource::LocalImplicit,
-            company_scope: None,
-            instance_admin: true,
-            memberships: Vec::new(),
-            read_only_companies: Vec::new(),
-            read_only: false,
-            restricted_key: false,
-        },
+        Some(ConnectInfo(peer)) if peer.ip().is_loopback() => local_operator(),
         _ => Actor::None,
+    }
+}
+
+/// Whoever is at the computer, where that is enough.
+fn local_operator() -> Actor {
+    Actor::Board {
+        user_id: Uuid::nil(),
+        source: BoardSource::LocalImplicit,
+        company_scope: None,
+        instance_admin: true,
+        memberships: Vec::new(),
+        read_only_companies: Vec::new(),
+        read_only: false,
+        restricted_key: false,
+    }
+}
+
+/// With what somebody came, kept for what is done for them later. They can do
+/// it then only if they still could themselves: a key that was taken back does
+/// not go on in what was asked for with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "with", rename_all = "snake_case")]
+pub(crate) enum CameWith {
+    /// The hash of a key of a person or an agent.
+    Key {
+        hash: String,
+    },
+    /// Signed in.
+    Person {
+        user: Uuid,
+    },
+    Operator,
+    /// An agent in a run, which is over by then, and whom it worked for.
+    Run {
+        agent: Uuid,
+        company: Uuid,
+        person: String,
+    },
+}
+
+impl CameWith {
+    pub(crate) fn of(parts: &Parts, actor: &Actor) -> Result<Self, ApiError> {
+        if let Some(key) = bearer(parts)?.filter(|key| !is_run_token(key)) {
+            return Ok(Self::Key {
+                hash: sha256_hex(key),
+            });
+        }
+        match actor {
+            Actor::Agent {
+                agent_id,
+                company_id,
+                responsible_user_id,
+                ..
+            } => Ok(Self::Run {
+                agent: *agent_id,
+                company: *company_id,
+                person: responsible_user_id.clone(),
+            }),
+            Actor::Board {
+                source: BoardSource::LocalImplicit,
+                ..
+            } => Ok(Self::Operator),
+            Actor::Board { user_id, .. } => Ok(Self::Person { user: *user_id }),
+            Actor::None => Err(ApiError::unauthorized("authentication required")),
+        }
+    }
+
+    /// Who that is now, to do something.
+    pub(crate) async fn now(&self, app: &AppState) -> Result<(Actor, KeyLimits), ApiError> {
+        let (store, method) = (&app.store, &Method::POST);
+        let gone = || ApiError::unauthorized("The key was taken back or has expired");
+        let agent = match self {
+            Self::Key { hash } => {
+                if let Some(found) = limited_board_key(store, hash, method).await? {
+                    return Ok(found);
+                }
+                store.agent_by_key_hash(hash).await?.ok_or_else(gone)?
+            }
+            Self::Run {
+                agent,
+                company,
+                person,
+            } => (*agent, *company, person.clone()),
+            Self::Person { user } => {
+                let user = store.get_user(*user).await?;
+                let actor = session_board_actor(store, &user, method).await?;
+                return Ok((actor, KeyLimits::default()));
+            }
+            Self::Operator if app.config.is_local_trusted() => {
+                return Ok((local_operator(), KeyLimits::default()));
+            }
+            Self::Operator => {
+                return Err(ApiError::unauthorized(
+                    "Nobody is trusted without signing in any more",
+                ));
+            }
+        };
+        let (agent, company, person) = agent;
+        require_agent_key_delegation(store, company, &person, method).await?;
+        let actor = agent_actor(app, method, agent, company, person, None).await?;
+        Ok((actor, KeyLimits::default()))
     }
 }
 
@@ -576,7 +677,7 @@ pub(crate) async fn require_agent_key_delegation(
 /// error agents may read but never mutate.
 async fn agent_actor(
     app: &AppState,
-    parts: &Parts,
+    method: &Method,
     agent_id: Uuid,
     company_id: Uuid,
     responsible_user_id: String,
@@ -607,10 +708,8 @@ async fn agent_actor(
     if matches!(
         agent.status,
         paperclip_domain::AgentStatus::Paused | paperclip_domain::AgentStatus::Error
-    ) && !matches!(
-        parts.method,
-        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
-    ) {
+    ) && is_mutating(method)
+    {
         return Err(ApiError::forbidden("agent is not active"));
     }
 
@@ -731,7 +830,7 @@ async fn run_token_actor(
     };
     agent_actor(
         app,
-        parts,
+        &parts.method,
         row.agent_id,
         row.company_id,
         person,

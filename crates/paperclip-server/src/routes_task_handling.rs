@@ -515,6 +515,7 @@ async fn change_dependencies(
                     agent: None,
                     assign_only_open: false,
                     priority: None,
+                    result_schema: None,
                     blockers: blockers.change(),
                     by: issue_creator(doing.actor()),
                 })),

@@ -2387,10 +2387,7 @@ impl Store {
     /// All hold and dispatch mutations acquire the same database lock before
     /// reading. SQLite serializes writers; Postgres serializes these changes
     /// per tenant, and the subsequent reads see the winning committed state.
-    pub(super) async fn begin_tree_write(
-        &self,
-        company_id: Uuid,
-    ) -> StoreResult<Transaction<'_, Any>> {
+    pub async fn begin_tree_write(&self, company_id: Uuid) -> StoreResult<Transaction<'_, Any>> {
         if self.sqlite {
             return self.begin_write().await;
         }

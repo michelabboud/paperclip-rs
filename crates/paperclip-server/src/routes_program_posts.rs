@@ -10,6 +10,7 @@ use axum::{Json, Router};
 use paperclip_db::board_events::{EventActor, event_cursor, event_seq};
 use paperclip_db::channel_posts::{NewPost, ProgramTask, Reply, ThreadQuery, ThreadsAfter};
 use paperclip_db::channels::ChannelRef;
+use paperclip_domain::redaction::redact_value;
 use paperclip_domain::{Issue, IssuePriority, IssueStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,6 +32,7 @@ use crate::routes_program_channels::{
 };
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::require_read_scope;
+use crate::services::post_schemas::{checked_blocks, in_words, known_schema, said_blocks};
 use crate::services::program_labels;
 use crate::services::programs::{Caller, Program};
 use crate::services::trust_preset::LOW_TRUST_QUARANTINED_BODY;
@@ -104,10 +106,11 @@ struct PostBody {
     text: Option<String>,
     description: Option<String>,
     idempotency_key: Option<String>,
-    // What needs schemas, which are not here yet.
     blocks: Option<Vec<Value>>,
+    /// One block in short.
     schema: Option<Value>,
-    result_schema: Option<Value>,
+    /// What the result of the task has to be like.
+    result_schema: Option<String>,
 }
 
 pub(crate) fn wrong(why: &str) -> ApiError {
@@ -116,7 +119,7 @@ pub(crate) fn wrong(why: &str) -> ApiError {
 }
 
 impl PostBody {
-    fn words(&self) -> Result<(String, Option<String>), ApiError> {
+    fn words(&self, blocks: &[Value]) -> Result<(String, Option<String>), ApiError> {
         let filled = |text: &Option<String>| text.clone().filter(|text| !text.trim().is_empty());
         let title = self.title.as_deref().map(str::trim);
         if let Some(title) = title.filter(|title| !title.is_empty()) {
@@ -126,21 +129,21 @@ impl PostBody {
                 )));
             }
             let more = filled(&self.description).or_else(|| filled(&self.text));
+            let more = more.or_else(|| in_words(blocks));
             return Ok((title.to_owned(), more));
         }
         filled(&self.text)
             .or_else(|| filled(&self.description))
             .and_then(|text| title_of(&text))
-            .ok_or_else(|| wrong("Post requires title, text or description"))
+            .or_else(|| {
+                let first = blocks.first()?;
+                let name = first["schema"].as_str()?;
+                Some((format!("[{name}@{}]", first["version"]), in_words(blocks)))
+            })
+            .ok_or_else(|| wrong("Post requires title, text, description or blocks"))
     }
 
     fn checked(&self) -> Result<BTreeMap<String, String>, ApiError> {
-        let has_blocks = self.blocks.as_ref().is_some_and(|all| !all.is_empty());
-        if has_blocks || self.schema.is_some() || self.result_schema.is_some() {
-            return Err(ApiError::validation(
-                "This server has no schemas for posts yet",
-            ));
-        }
         if self.tag_labels.len() > MOST_TAGS
             || (self.tag_labels.iter())
                 .any(|tag| tag.trim().is_empty() || tag.chars().count() > LONGEST_TAG)
@@ -160,6 +163,21 @@ impl PostBody {
         labels.extend(self.kv_labels.clone());
         program_labels::checked(&labels)?;
         Ok(labels)
+    }
+}
+
+/// Who does something on the board.
+pub(crate) fn board_event_actor(actor: &Actor) -> EventActor {
+    match actor {
+        Actor::Agent { agent_id, .. } => EventActor {
+            is_agent: true,
+            id: Some(agent_id.to_string()),
+            ..EventActor::default()
+        },
+        actor => EventActor {
+            id: Some(board_user_id(actor)),
+            ..EventActor::default()
+        },
     }
 }
 
@@ -189,13 +207,25 @@ async fn file(
     Path(company): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let company = path_uuid(&company)?;
+    file_post(state, caller, path_uuid(&company)?, body, None).await
+}
+
+/// File what somebody says in a channel, now or as they asked for before. Then
+/// `once` is the key by which it is filed only once. No request can name such a
+/// key, as those have a word before them.
+pub(crate) async fn file_post(
+    state: AppState,
+    caller: Caller,
+    company: Uuid,
+    body: Value,
+    once: Option<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let does = match body["status"].as_str() {
         Some("todo") => "tasks.create",
         _ => "post",
     };
     let program = caller.known(&state, company, Some(does)).await?;
-    let body: PostBody = parsed(body)?;
+    let mut body: PostBody = parsed(body)?;
     let path = one_channel(&body.channel)?;
     program.require_channel(&path)?;
     let status = match body.status.as_deref() {
@@ -208,12 +238,18 @@ async fn file(
         .parse()
         .map_err(|_| wrong("priority is not known"))?;
     let labels = body.checked()?;
-    let (title, description) = body.words()?;
+    let blocks = said_blocks(body.blocks.take(), body.schema.take())?;
+    let blocks = checked_blocks(&state, company, &blocks).await?;
+    let result_schema = match &body.result_schema {
+        Some(said) => Some(known_schema(&state, company, said).await?),
+        None => None,
+    };
+    let (title, description) = body.words(&blocks)?;
     let actor = &caller.actor;
     let scope = require_read_scope(actor)?;
     let to = body.assignee_agent_id.as_deref().or(body.to.as_deref());
     let to = to.map(str::trim);
-    let what = json!({
+    let mut what = json!({
         "channel": path,
         "status": status,
         "title": title,
@@ -225,9 +261,16 @@ async fn file(
         "labels": labels,
         "tagLabels": body.tag_labels,
     });
-    let once = body
-        .idempotency_key
-        .map(|key| (format!("headless:{key}"), sha256_hex(&what.to_string())));
+    if !blocks.is_empty() {
+        what["blocks"] = json!(blocks);
+    }
+    if let Some(schema) = &result_schema {
+        what["resultSchema"] = json!(schema);
+    }
+    let said = body.idempotency_key.map(|key| format!("headless:{key}"));
+    let once = once
+        .or(said)
+        .map(|key| (key, sha256_hex(&what.to_string())));
     // First, as its agent can be gone by now, or this one filled a limit.
     if let Some(once) = &once
         && let Some(before) = state.store.filed_before(company, &scope, once).await?
@@ -272,6 +315,8 @@ async fn file(
         user: is_person.then(|| board_user_id(actor)),
         labels,
         tags: body.tag_labels,
+        blocks,
+        result_schema,
         on_board: body.board,
         once,
         actor: event_actor(&caller, &program),
@@ -360,14 +405,14 @@ fn view(company: Uuid, task: &ProgramTask, last: i64) -> Value {
         "actorProfile": task.profile,
         "kvLabels": task.labels,
         "tagLabels": task.tags,
-        "blocks": [],
+        "blocks": redact_value(&task.blocks),
         "claimEpoch": task.claim.epoch,
         "claimAttemptCount": task.claim.attempts,
         "claimHolderAgentId": task.claim.agent,
         "claimHolderUserId": task.claim.user,
         "claimHolderProfile": task.claim.profile,
         "claimLeaseExpiresAt": task.claim.expires_at,
-        "resultSchemaRef": null,
+        "resultSchemaRef": task.result_schema,
         "isPassivePost": task.scope == "channel" && task.status == "backlog" && nobody,
         "cursor": event_cursor(task.seq.unwrap_or(last)),
         "createdAt": task.created_at,
@@ -391,7 +436,7 @@ fn reply_view(task: &ProgramTask, reply: &Reply, (last, is_shown): (i64, bool)) 
         "authorAgentId": reply.author_agent,
         "actorProfile": reply.profile,
         "kvLabels": if is_shown { reply.labels.clone() } else { json!({}) },
-        "blocks": [],
+        "blocks": if is_shown { redact_value(&reply.blocks) } else { json!([]) },
         "internal": reply.is_internal,
         "cursor": event_cursor(task.seq.unwrap_or(last)),
         "createdAt": reply.created_at,
@@ -662,7 +707,7 @@ mod tests {
             assert_eq!(w.posts(&key, wrong.clone()).await.0, 400, "{wrong}");
         }
         let blocks = json!({ "channel": "ops", "title": "x", "blocks": [{}] });
-        assert_eq!(w.posts(&key, blocks).await.0, 422);
+        assert_eq!(w.posts(&key, blocks).await.0, 400);
         assert_eq!(w.board_log().await.len(), 4);
     }
 

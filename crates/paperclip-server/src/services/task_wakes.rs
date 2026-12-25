@@ -115,13 +115,14 @@ pub(crate) async fn let_go(state: &AppState, actor: &Actor, task: &Issue) {
 
 /// Something that was said on a task, which is `task` since then. It was
 /// closed or blocked before if that took it up again. `resume` when that was
-/// asked for as a new turn.
+/// asked for as a new turn, `is_later` when they had it said later: so an
+/// agent reminds itself.
 pub(crate) async fn commented(
     state: &AppState,
     actor: &Actor,
     task: &Issue,
     comment: Uuid,
-    (taken_up_from, resume): (Option<IssueStatus>, bool),
+    (taken_up_from, resume, is_later): (Option<IssueStatus>, bool, bool),
 ) {
     let Some(agent) = task.assignee_agent_id else {
         return;
@@ -130,7 +131,7 @@ pub(crate) async fn commented(
         return;
     }
     let is_own = matches!(actor, Actor::Agent { agent_id, .. } if *agent_id == agent);
-    if is_own && !(resume && taken_up_from.is_some()) {
+    if is_own && !is_later && !(resume && taken_up_from.is_some()) {
         return;
     }
     if !may_speak_for(state, actor, task, agent).await {
