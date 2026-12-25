@@ -2341,7 +2341,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use paperclip_db::NewIssue;
-    use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
+    use paperclip_domain::{AdapterType, AgentRole, IssuePriority, IssueStatus};
 
     async fn seeded(config: Value) -> (Store, Uuid, Uuid) {
         seeded_typed("process", config).await
@@ -2581,7 +2581,7 @@ mod tests {
             .create_issue(company_id, issue_for(agent_id))
             .await
             .unwrap();
-        let status_before = issue.status;
+        assert_eq!(issue.status, IssueStatus::Todo);
 
         wake(
             &store,
@@ -2616,7 +2616,8 @@ mod tests {
         let after = store.get_issue(issue.id).await.unwrap();
         assert_eq!(after.checkout_run_id, None, "issue lock released");
         assert_eq!(after.execution_run_id, None, "issue lock released");
-        assert_eq!(after.status, status_before, "settle does not move status");
+        // It was taken up, and only the agent says that it is done.
+        assert_eq!(after.status, IssueStatus::InProgress);
 
         let events = store.list_run_events(outcome.run.id).await.unwrap();
         let logged_hello = events.iter().any(|e| {

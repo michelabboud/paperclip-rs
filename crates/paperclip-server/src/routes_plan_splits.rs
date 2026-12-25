@@ -438,14 +438,7 @@ mod tests {
         // An agent that works for somebody else does not decide on it.
         let own = json!({ "title": "Own", "assigneeAgentId": w.writer });
         let own = w.files_task(&w.ben, own).await;
-        let mut agent = w.on(own).await;
-        if let Actor::Agent {
-            responsible_user_id,
-            ..
-        } = &mut agent
-        {
-            *responsible_user_id = Uuid::new_v4().to_string();
-        }
+        let agent = w.on(own).await;
         let refused = w.splits(&agent, task, plan, &children).await;
         assert_eq!(status_of(refused), 403);
     }

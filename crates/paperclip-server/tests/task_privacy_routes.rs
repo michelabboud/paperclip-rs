@@ -9030,8 +9030,10 @@ async fn people_choose_where_a_task_is_worked_on() {
         "title": "Part", "projectId": site, "executionWorkspaceSettings": shared,
     }));
     assert_eq!(child.await["executionWorkspaceSettings"], shared);
+    // It is in the same project unless it says another.
     let child = below(json!({ "title": "Part" })).await;
-    assert_eq!(child["projectWorkspaceId"], Value::Null, "{child}");
+    assert_eq!(child["projectId"], json!(site), "{child}");
+    assert_eq!(child["projectWorkspaceId"], folder, "{child}");
 
     let strategy = |strategy: Value| json!({ "executionWorkspaceSettings": { "workspaceStrategy": strategy } });
     for (key, body, expected) in [
