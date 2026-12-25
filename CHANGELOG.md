@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The server copies its database by itself, once an hour by default, and keeps
+  copies as the settings say. Turn it off with
+  `PAPERCLIP_DB_BACKUP_ENABLED=false`.
 - A channel can hand its ready tasks to an agent, so many at a time. The agent
   works for the person whose task it is.
 - On the board, too, tasks have labels with values, data, a channel and what
