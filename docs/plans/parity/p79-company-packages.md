@@ -27,7 +27,7 @@ addresses (`/api/companies/{id}/imports/preview` and `/apply`) now take such a p
 - **AZ-c** Instructions that cannot be kept (too large, no text) stop the whole import before anything is written. The original warns and goes on without them.
 - **AZ-d** An AI account that a package names does not come along, as it is one of another server. The one that whoever an agent works for chose is fine.
 - **AZ-e** Two agents, projects or tasks with the same slug stop an import. The original gives both agents the instructions of the first one. Slugs have no slash.
-- **AZ-f** One import makes at most 1000 agents.
+- **AZ-f** One import brings in at most 1000 agents, 1000 projects, 1000 goals and 20 000 tasks. The settings of a package have at most 100 000 parts and 16 MiB in one file, and what new agents begin with has at most 64 MiB. The original has no such limits.
 
 **Known limits.** Tasks that repeat still stop an import with tasks, as before. Skills, labels, documents, attachments and pictures are read and shown but not brought in.
 Files from GitHub are not fetched. An export from here is not a package yet. All of them are in `BACKLOG.md`.

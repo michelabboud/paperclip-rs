@@ -51,7 +51,7 @@ use crate::services::agent_accounts::{self, Named};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::Owner;
-use crate::services::company_package::{self, MOST_AGENTS, clean_path};
+use crate::services::company_package::{self, clean_path};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -1209,17 +1209,12 @@ fn manifest_issue_slug(entry: &Value) -> String {
 /// Deduped trimmed string items of a manifest array field, in
 /// listed order (non-array/absent reads as empty).
 fn deduped_strings(value: Option<&Value>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    if let Some(items) = value.and_then(Value::as_array) {
-        for item in items {
-            if let Some(text) = item.as_str().map(str::trim).filter(|text| !text.is_empty())
-                && !out.iter().any(|seen| seen.as_str() == text)
-            {
-                out.push(text.to_owned());
-            }
-        }
-    }
-    out
+    let all = value.and_then(Value::as_array).into_iter().flatten();
+    let all = all.filter_map(Value::as_str).map(str::trim);
+    let mut seen = HashSet::new();
+    all.filter(|text| !text.is_empty() && seen.insert(*text))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// RFC3339 validity for preserved manifest timestamps (only
@@ -1231,6 +1226,7 @@ fn is_valid_rfc3339(text: &str) -> bool {
 /// See that what is in a manifest can be told apart, before any of it is said
 /// again in errors and plans.
 fn require_names(manifest: &Value) -> Result<(), ApiError> {
+    company_package::require_small(manifest)?;
     for kind in ["agents", "projects", "goals", "issues"] {
         for one in manifest[kind].as_array().into_iter().flatten() {
             let slug = one["slug"].as_str().unwrap_or_default();
@@ -1244,14 +1240,9 @@ fn require_names(manifest: &Value) -> Result<(), ApiError> {
             }
         }
     }
-    let agents = manifest["agents"].as_array().map_or(&[][..], Vec::as_slice);
-    if agents.len() > MOST_AGENTS {
-        return Err(ApiError::validation(format!(
-            "One import makes at most {MOST_AGENTS} agents"
-        )));
-    }
+    let agents = manifest["agents"].as_array().into_iter().flatten();
     let mut seen = HashSet::new();
-    let slugs = agents.iter().filter_map(|agent| agent["slug"].as_str());
+    let slugs = agents.filter_map(|agent| agent["slug"].as_str());
     for slug in slugs.filter(|slug| !slug.is_empty()) {
         if !seen.insert(slug) {
             return Err(ApiError::validation(format!(
@@ -1291,7 +1282,7 @@ fn first_files_of(
     let path = clean_path(agent["path"].as_str().unwrap_or_default());
     let main = own.get(ENTRY).or_else(|| files.get(&path));
     if let Some(main) = main.and_then(Value::as_str) {
-        let (_, text) = company_package::document(main)?;
+        let text = company_package::text_below(main);
         if let Some(name) = path.strip_prefix(folder.as_str()) {
             own.insert(name.to_owned(), json!(text));
         }
@@ -1301,6 +1292,39 @@ fn first_files_of(
         return Ok(None);
     }
     FirstFiles::asked(&json!({ "files": own }))
+}
+
+/// See what new agents begin with. Gives back the files, and why some of the
+/// agents cannot begin with theirs.
+fn check_first_files(
+    files: Map<String, Value>,
+    new_agents: &[Value],
+) -> Result<(Map<String, Value>, Vec<String>), ApiError> {
+    let texts = agent_texts(&files);
+    let mut refused = Vec::new();
+    let mut bytes = 0;
+    for agent in new_agents {
+        // Many agents can name one file. It counts for each of them, also when
+        // it is only settings, or nothing that an agent may have.
+        let slug = agent["slug"].as_str().unwrap_or_default();
+        let own = texts.get(slug).into_iter().flatten();
+        let own = own.map(|(_, content)| *content);
+        let main = clean_path(agent["path"].as_str().unwrap_or_default());
+        let all = own.chain(files.get(&main));
+        bytes += all.filter_map(Value::as_str).map(str::len).sum::<usize>();
+        if bytes > MOST_FIRST_BYTES {
+            return Err(ApiError::validation(format!(
+                "The files that agents begin with have more than {MOST_FIRST_BYTES} bytes"
+            )));
+        }
+        if let Err(err) = first_files_of(agent, (&files, &texts)) {
+            refused.push(format!(
+                "Agent \"{slug}\" cannot begin with its files: {err}"
+            ));
+        }
+    }
+    drop(texts);
+    Ok((files, refused))
 }
 
 /// The settings of runs that an agent brings along. It does nothing by itself
@@ -1491,7 +1515,7 @@ async fn validate_import(
 
     // Source: inline files only (contract S4.1). GitHub fetch is a
     // deferred SSRF surface — loud in errors[], never fetched.
-    let source = object.get("source").cloned().unwrap_or(Value::Null);
+    let source = &body["source"];
     let mut files = Map::new();
     match source.get("type").and_then(Value::as_str) {
         Some("inline") => {
@@ -1556,7 +1580,6 @@ async fn validate_import(
     }
     let manifest_value = manifest.unwrap_or_else(|| json!({}));
     require_names(&manifest_value)?;
-    let texts = agent_texts(&files);
     let manifest_agents: Vec<Value> = manifest_value
         .get("agents")
         .and_then(Value::as_array)
@@ -1711,7 +1734,7 @@ async fn validate_import(
         })
         .unwrap_or_default();
     let mut agent_plans: Vec<Value> = Vec::new();
-    let mut first_bytes = 0;
+    let mut new_agents = Vec::new();
     let mut selected_slugs: Vec<String> = Vec::new();
     for agent in &manifest_agents {
         let slug = agent
@@ -1752,17 +1775,7 @@ async fn validate_import(
             None => ("create", Value::Null, Value::Null),
         };
         if action == "create" {
-            match first_files_of(agent, (&files, &texts)) {
-                Ok(first) => first_bytes += first.map_or(0, |first| first.size()),
-                Err(err) => errors.push(format!(
-                    "Agent \"{slug}\" cannot begin with its files: {err}"
-                )),
-            }
-            if first_bytes > MOST_FIRST_BYTES {
-                return Err(ApiError::validation(format!(
-                    "The files that agents begin with have more than {MOST_FIRST_BYTES} bytes"
-                )));
-            }
+            new_agents.push(json!({ "slug": slug, "path": agent["path"] }));
         }
         agent_plans.push(json!({
             "slug": slug,
@@ -1772,6 +1785,9 @@ async fn validate_import(
             "reason": reason,
         }));
     }
+    let checks = move || check_first_files(files, &new_agents);
+    let (files, refused) = blocking(checks).await?;
+    errors.extend(refused);
     // Project plans (Phase 12 S5 wave 2): agent-safe NEVER
     // updates (update exists only upstream board_full+replace,
     // and replace is refused on this route). Collision is by
@@ -2057,12 +2073,8 @@ async fn validate_import(
     // upstream dead-loop no-op, A19-5).
     let mut issue_plans: Vec<Value> = Vec::new();
     if include["issues"].as_bool() == Some(true) {
-        let manifest_issues: Vec<Value> = manifest_value
-            .get("issues")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for entry in &manifest_issues {
+        let manifest_issues = manifest_value["issues"].as_array();
+        for entry in manifest_issues.into_iter().flatten() {
             let slug = manifest_issue_slug(entry);
             if slug.is_empty() {
                 errors.push("Issue title is required".to_owned());
@@ -2171,7 +2183,7 @@ async fn post_import_preview(
         .get("envInputs")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    ok(json!({
+    let mut told = json!({
         "include": validation.include,
         "targetCompanyId": company.id.to_string(),
         "targetCompanyName": company.name,
@@ -2184,12 +2196,14 @@ async fn post_import_preview(
             "goalPlans": validation.goal_plans,
             "issuePlans": validation.issue_plans,
         },
-        "manifest": validation.manifest,
-        "files": Value::Object(validation.files),
         "envInputs": env_inputs,
         "warnings": validation.warnings,
         "errors": validation.errors,
-    }))
+    });
+    // These are large, and `json!` would copy them.
+    told["manifest"] = validation.manifest;
+    told["files"] = Value::Object(validation.files);
+    ok(told)
 }
 
 // -- import apply (Phase 11 S4 bounded core) ---------------------------------
@@ -4426,6 +4440,16 @@ mod tests {
             let named = require_names(&json!({ "agents": names }));
             assert_eq!(named.is_ok(), is_fine, "{names:.60}");
         }
+        // One file counts for each agent that begins with it, settings and all.
+        let head = format!("---\n{}---\n", "a: 1\n".repeat(200_000));
+        let one = Map::from_iter([("x.md".to_owned(), json!(head))]);
+        let shares = |count: usize| {
+            let agent = |at: usize| json!({ "slug": at.to_string(), "path": "x.md" });
+            let agents: Vec<_> = (0..count).map(agent).collect();
+            check_first_files(one.clone(), &agents)
+        };
+        assert!(shares(3).unwrap().1.is_empty());
+        assert!(shares(MOST_FIRST_BYTES / 1_000_000 + 1).is_err());
         // Nothing is left of an import that does not work.
         let mut bad = files.clone();
         bad["acme/agents/bob/x.md"] = json!("x".repeat(1024 * 1024 + 1));
