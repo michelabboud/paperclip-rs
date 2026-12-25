@@ -1508,7 +1508,20 @@ async fn prepare_heartbeat_execution(
     // Atomic issue checkout; a conflict settles the run cancelled.
     let mut issue: Option<Issue> = None;
     if let Some(issue_id) = run.issue_id {
-        match store.checkout_issue(issue_id, agent_id, run.id).await {
+        let mut taken = store.checkout_issue(issue_id, agent_id, run.id).await;
+        if matches!(taken, Err(StoreError::Conflict(_))) {
+            // Two runs can be claimed for one task before either has it.
+            let waits = store.wait_for_task(run.company_id, issue_id, run.id);
+            if waits.await? {
+                return Ok(ControlFlow::Break(RunOutcome {
+                    run: store.get_run(run.id).await?,
+                    budget_blocked: false,
+                }));
+            }
+            // The other one could have let go of it by now.
+            taken = store.checkout_issue(issue_id, agent_id, run.id).await;
+        }
+        match taken {
             Ok(checked_out) => issue = Some(checked_out),
             Err(StoreError::IssuePaused(_)) => {
                 let settled = store.get_run(run.id).await?;
@@ -1518,16 +1531,6 @@ async fn prepare_heartbeat_execution(
                 }));
             }
             Err(StoreError::Conflict(_)) => {
-                // Two runs can be claimed for one task before either has it.
-                if store
-                    .wait_for_task(run.company_id, issue_id, run.id)
-                    .await?
-                {
-                    return Ok(ControlFlow::Break(RunOutcome {
-                        run: store.get_run(run.id).await?,
-                        budget_blocked: false,
-                    }));
-                }
                 let settled = settle_cancelled(store, run.id, "checkout_conflict").await?;
                 return Ok(ControlFlow::Break(RunOutcome {
                     run: settled,

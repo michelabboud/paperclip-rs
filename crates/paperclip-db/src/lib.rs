@@ -12703,13 +12703,14 @@ impl Store {
         let mut tx = self.begin_tree_write(company_id).await?;
         let stamp = fmt_time(now());
         let waits = sqlx::query(
-            "UPDATE heartbeat_runs SET status = 'queued', started_at = NULL, updated_at = ? \
+            "UPDATE heartbeat_runs SET status = 'queued', started_at = NULL, \
+             active_identity_context_id = NULL, updated_at = ? \
              WHERE id = ? AND company_id = ? AND status = 'running' AND EXISTS ( \
                SELECT 1 FROM issues i JOIN heartbeat_runs r \
                  ON r.id IN (i.execution_run_id, i.checkout_run_id) \
                WHERE i.id = ? AND i.company_id = ? AND r.company_id = i.company_id \
                  AND i.assignee_agent_id = heartbeat_runs.agent_id AND r.id <> ? \
-                 AND r.status = 'running')",
+                 AND (r.status = 'running' OR r.tree_executor_boot_id IS NOT NULL))",
         )
         .bind(&stamp)
         .bind(run_id.to_string())
@@ -12722,6 +12723,12 @@ impl Store {
         .rows_affected()
             > 0;
         if waits {
+            // Whom it speaks for is decided anew, as somebody can join it.
+            sqlx::query("DELETE FROM run_identity_contexts WHERE run_id = ? AND company_id = ?")
+                .bind(run_id.to_string())
+                .bind(company_id.to_string())
+                .execute(&mut *tx)
+                .await?;
             sqlx::query(
                 "UPDATE agent_wakeup_requests SET status = 'queued', claimed_at = NULL, \
                  updated_at = ? WHERE run_id = ? AND status = 'claimed'",
