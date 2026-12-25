@@ -1,0 +1,34 @@
+# W4-19 Built-in agents
+
+Status: running, 2026-12-25. Eight operations below `/companies/:companyId/built-in-agents`: `GET` list,
+`GET :key/status`, `POST :key/{provision,reconcile,reset}`, `POST :key/routines/:routineKey/{enable,disable,run}`. TS:
+`routes/built-in-agents.ts`, `services/built-in-agents.ts`. Follows P16. W4-16 (status cards) and W4-28 (summaries)
+need it.
+
+What it is: agents that Paperclip brings along. Four are known: Briefs, Learning, Reflection Coach and Summarizer. The
+last two come with instructions, a skill and a routine, which are the same everywhere until somebody changes them. A
+company shows for each of these whether it is as delivered, changed, or behind a newer delivery. All of it is off until
+an administrator turns on `enableBuiltInAgents`.
+
+## Threat sketch
+
+- Somebody makes an ordinary agent pass for a built-in one to get its rights. What marks one is set by the server
+  alone, and is not among the settings that can be sent.
+- Setting one up is a way around the approval that new agents need, or around the right to make agents. It takes the
+  same right, waits for the same approval, and changing the adapter of one that works is refused while approvals are on.
+- A delivery overwrites what somebody wrote into the instructions, the skill or the routine. Only what is still as it
+  was delivered is replaced. Putting back what was delivered is asked for by name, by somebody who may change it.
+- The list shows settings of agents to people who may not see them. It leaves them out.
+
+## Steps
+
+1. **See.** What marks a built-in agent, where a delivery is recorded, the definitions, `GET` list and status.
+2. **Set up.** `provision`, `reconcile`, `reset`, with approvals, rights, instructions, skill and routine. Deep review.
+3. **Routines.** `enable`, `disable`, `run`. At the start of the server, those there are brought up to date.
+
+## Decisions
+
+- **B-1. One of a kind per company is a rule of the database**, as in TS since its migration 0192. TS also ends extra
+  ones while it lists them, for data from before that rule. There is none here, so that reading changes nothing.
+- **B-2. The files are part of the server**, not read from the disk with a copy in the code to fall back on.
+- **B-3. None is made by itself**, as in TS now: a new company begins with its own agents only.
