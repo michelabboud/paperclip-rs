@@ -581,7 +581,7 @@ pub(crate) mod tests {
         }
 
         /// One with a file, for what needs a real one.
-        pub(crate) async fn on_disk() -> Self {
+        pub(crate) async fn with_a_file() -> Self {
             let file = format!("paperclip-w428-{}.db", Uuid::new_v4());
             let file = std::env::temp_dir().join(file);
             let url = format!("sqlite://{}?mode=rwc", file.display());
