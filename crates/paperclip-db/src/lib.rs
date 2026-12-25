@@ -5123,7 +5123,7 @@ impl Store {
         {
             return Ok(issue);
         }
-        let news = tree_control::news_of_task(conn, run).await?;
+        let news = tree_control::news_of_task(conn, run.id).await?;
         if issue.status == IssueStatus::Backlog && news == tree_control::TaskNews::Given {
             return Err(StoreError::Conflict(format!(
                 "issue {issue_id} was set aside since agent {agent_id} got it"

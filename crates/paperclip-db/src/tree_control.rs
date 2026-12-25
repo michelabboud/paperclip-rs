@@ -792,13 +792,10 @@ pub(super) enum TaskNews {
     Nothing,
 }
 
-pub(super) async fn news_of_task(
-    conn: &mut AnyConnection,
-    run: &HeartbeatRun,
-) -> StoreResult<TaskNews> {
+pub(super) async fn news_of_task(conn: &mut AnyConnection, run: Uuid) -> StoreResult<TaskNews> {
     let context: Option<String> =
         sqlx::query_scalar("SELECT context_snapshot FROM heartbeat_runs WHERE id = ?")
-            .bind(run.id.to_string())
+            .bind(run.to_string())
             .fetch_optional(conn)
             .await?
             .flatten();

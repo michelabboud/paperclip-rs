@@ -7,13 +7,14 @@ Status: running. Written 2026-12-25. Mode: production. TS: `POST /companies/:com
 
 **Threat sketch.** Who may make agents makes the server start a program with settings of their choice. They could do the same by making the
 agent and giving it a task, and need the same rights here: `agents:create`, for a saved agent `agents:configure` too, and administrators for
-settings that read files of the host. A test uses only the secrets of who runs it. What was masked is put back only for the same agent and the
-same program. The answer tells an error in at most 300 characters, without secrets. Each test is filed. At most four programs answer at a time.
+settings that read files of the host, saved or sent. A test uses only the secrets of who runs it. What was masked is put back only for the same
+agent and the same type. The answer tells an error in at most 300 characters, without secrets. Each test is filed before it begins. At most four programs answer at a time.
 
 **The answer** is `{ adapterType, status, checks, testedAt }`, `status` being the worst of the checks: `pass`, `warn` or `fail`. For programs
 on the host the checks are the folder, the settings, whether the program is there, whether a key is set, and whether it says hello. It is
 started as a run starts it, for at most 45 seconds (`helloProbeTimeoutSec`, up to 120), not in a saved session. Without a `cwd` it gets an empty
-folder. A command with another name than the usual is not started. For all other types only the settings are checked.
+folder. A command with another name than the usual is not started, nor one for ACP. A folder that is not there is an
+error, as a run does not make it (TS does). For all other types only the settings are checked.
 
 `testCredentials` are keys for this test only. They are not saved.
 

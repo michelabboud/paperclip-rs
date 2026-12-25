@@ -23,6 +23,7 @@ use crate::AppState;
 const HELLO: &str = "Respond with hello.";
 const HELLO_TIMEOUT: f64 = 45.0;
 const LONGEST_HELLO: f64 = 120.0;
+const LONGEST_GRACE: f64 = 5.0;
 const LONGEST_DETAIL: usize = 300;
 /// So many programs answer at the same time. Others wait for their turn.
 static TURNS: Semaphore = Semaphore::const_new(4);
@@ -48,6 +49,8 @@ pub(crate) const TEST_KEYS: [&str; 12] = [
 struct Program {
     prefix: &'static str,
     command: &'static str,
+    /// What is started instead with the engine `acp`.
+    acp_command: &'static str,
     keys: &'static [&'static str],
 }
 
@@ -81,9 +84,15 @@ fn program(kind: &str) -> Option<Program> {
         "pi_local" => ("pi", "pi", OF_MANY),
         _ => return None,
     };
+    let acp_command = match kind {
+        "claude_local" => "claude-agent-acp",
+        "codex_local" => "codex-acp",
+        _ => command,
+    };
     Some(Program {
         prefix,
         command,
+        acp_command,
         keys,
     })
 }
@@ -150,7 +159,11 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> std::io::Result<Self> {
         let path = std::env::temp_dir().join(format!("paperclip-test-{}", Uuid::new_v4()));
-        std::fs::create_dir(&path)?;
+        let mut folder = std::fs::DirBuilder::new();
+        // What a program writes there is not for others on this machine.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.create(&path)?;
         Ok(Self(path))
     }
 }
@@ -163,18 +176,32 @@ impl Drop for Scratch {
     }
 }
 
-/// A folder that the settings name. One that is not there is made, as for a
-/// run.
+/// A folder that the settings name. A run does not make it either.
 fn folder(named: &str) -> Result<PathBuf, String> {
     let path = Path::new(named);
     if !path.is_absolute() {
         return Err("The working directory must be an absolute path".to_owned());
     }
     if !path.is_dir() {
-        std::fs::create_dir_all(path)
-            .map_err(|err| format!("The working directory cannot be used: {err}"))?;
+        return Err(format!("There is no folder {}", path.display()));
     }
     Ok(path.to_owned())
+}
+
+/// The usual program, when these settings start another one instead.
+fn other_program(known: &Program, config: &Value) -> Option<&'static str> {
+    let named = |field: &str| config[field].as_str().map(str::trim);
+    let (set, usual) = match named("engine") {
+        Some("acp") => (named("acpCommand"), known.acp_command),
+        _ => (named("command"), known.command),
+    };
+    let set = set.filter(|set| !set.is_empty())?;
+    // Only the one for ACP has its arguments along.
+    let set = match named("engine") {
+        Some("acp") => set.split_whitespace().next()?,
+        _ => set,
+    };
+    (Path::new(set).file_name() != Some(usual.as_ref())).then_some(usual)
 }
 
 fn short(text: &str) -> String {
@@ -284,7 +311,10 @@ async fn look(
     report: &mut Report,
     stop: CancellationToken,
 ) {
-    let named = trial.config["cwd"].as_str().map(str::trim);
+    // Others work nowhere on this machine.
+    let is_here = known.is_some() || trial.kind == "process";
+    let named = trial.config["cwd"].as_str().filter(|_| is_here);
+    let named = named.map(str::trim);
     let mut scratch = None;
     let cwd = match named.filter(|named| !named.is_empty()) {
         Some(named) => folder(named),
@@ -321,6 +351,19 @@ async fn look(
             report.add(Level::Error, "config_invalid", short(&why.to_string()));
             return;
         }
+    };
+    let other = known.and_then(|known| other_program(known, &trial.config));
+    let skip = |usual: &str, report: &mut Report| {
+        let words = format!("Skipped hello probe because command is not `{usual}`.");
+        report.add(Level::Info, "hello_probe_skipped_custom_command", words);
+    };
+    // The one for Grok is asked for its version already when looked for.
+    if let Some(usual) = other.filter(|_| trial.kind == "grok_local") {
+        skip(usual, report);
+        return;
+    }
+    let Ok(_turn) = TURNS.acquire().await else {
+        return;
     };
     match adapter.probe(&ctx).await {
         Ok(found) => {
@@ -363,22 +406,11 @@ async fn look(
     if report.worst() == Level::Error {
         return;
     }
-    let command = trial.config["command"].as_str().map(str::trim);
-    let command = command.filter(|command| !command.is_empty());
-    if let Some(command) = command
-        && Path::new(command).file_name() != Some(known.command.as_ref())
-    {
-        let words = format!(
-            "Skipped hello probe because command is not `{}`.",
-            known.command
-        );
-        report.add(Level::Info, "hello_probe_skipped_custom_command", words);
+    if let Some(usual) = other {
+        skip(usual, report);
         return;
     }
 
-    let Ok(_turn) = TURNS.acquire().await else {
-        return;
-    };
     let (sender, mut events) = mpsc::channel(64);
     // Nobody reads along, but a full channel would hold it up.
     let (ended, ()) = tokio::join!(adapter.execute(&ctx, sender), async {
@@ -396,6 +428,17 @@ fn settings_of(trial: &Trial) -> Value {
         let seconds = seconds.and_then(|seconds| seconds.as_f64());
         let seconds = seconds.unwrap_or(HELLO_TIMEOUT).clamp(1.0, LONGEST_HELLO);
         config.insert("timeoutSec".to_owned(), json!(seconds));
+        // Nor does it hold up others for long when it does not stop.
+        for grace in ["graceSec", "acpCancelGraceSec"] {
+            if let Some(set) = config.get_mut(grace)
+                && let Some(seconds) = set.as_f64()
+                && seconds > LONGEST_GRACE
+                // More than that is no valid setting for ACP.
+                && (grace == "graceSec" || seconds <= 120.0)
+            {
+                *set = json!(LONGEST_GRACE);
+            }
+        }
         // The gateway itself is signed in to with a field of its own.
         if trial.kind == "hermes_gateway"
             && let Some(key) = trial.keys.get("API_SERVER_KEY")
