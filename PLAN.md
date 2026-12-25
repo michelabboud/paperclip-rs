@@ -71,6 +71,7 @@
 | [docs/plans/parity/p90-cost-reports.md](docs/plans/parity/p90-cost-reports.md) | Reports of costs say all that the pages read, and runs get list prices | running (written 2026-12-25) |
 | [docs/plans/parity/p91-costs-over-acp.md](docs/plans/parity/p91-costs-over-acp.md) | Agents over ACP work with their model, go on with sessions, and are booked with what they cost | running (written 2026-12-25) |
 | [docs/plans/parity/p92-budgets-that-hold.md](docs/plans/parity/p92-budgets-that-hold.md) | Budgets of a company, an agent and a project hold for all runs, warn, stop, and let go on after a raise | running (written 2026-12-25) |
+| [docs/plans/parity/p93-budgets-stop-work.md](docs/plans/parity/p93-budgets-stop-work.md) | A used-up budget stops what already works, and a raise lets those tasks go on | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

@@ -277,12 +277,13 @@ mod tests {
         .await;
         w.set_timer(TEN_MINUTES).await;
         assert_eq!(w.woken().await, 1);
-        let limit = json!({ "scopeType": "company", "scopeId": w.company, "amountCents": 1 });
-        assert_eq!(w.limited(limit).await, 200);
+        w.run("UPDATE companies SET budget_monthly_cents = 1", &[])
+            .await;
         let done = run_once(store, &Registry::new(), w.writer, None, None).await;
         let done = done.unwrap().unwrap();
         assert!(done.budget_blocked);
         assert_eq!(done.run.status, HeartbeatRunStatus::Cancelled);
+        assert_eq!(done.run.error.as_deref(), Some("budget_exceeded"));
         let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approvals")
             .fetch_one(store.pool())
             .await

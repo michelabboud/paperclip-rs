@@ -1402,8 +1402,8 @@ async fn prepare_heartbeat_execution(
         }
     }
     let admission = store.admit_run(run, now()).await?;
-    if let Admission::Over(block) = &admission {
-        note(store, run.id, "warn", &block.reason).await;
+    if matches!(admission, Admission::Over(_)) {
+        // It is stopped already, and its log says why.
         return Ok(ControlFlow::Break(RunOutcome {
             run: settle_cancelled(store, run.id, "budget_exceeded").await?,
             budget_blocked: true,
@@ -1880,7 +1880,7 @@ async fn attempt(
     store: &Store,
     adapter: &dyn Adapter,
     ctx: &ExecCtx,
-    may_start: bool,
+    (may_start, is_paid): (bool, bool),
     abandoned_children: &mut mpsc::UnboundedReceiver<LocalChild>,
     lease_lost: &CancellationToken,
     shutdown: &CancellationToken,
@@ -1921,6 +1921,9 @@ async fn attempt(
                     ("meta", Some(value))
                 }
                 AdapterEvent::Usage(value) => {
+                    if is_paid || !value["apiKeySource"].is_null() {
+                        run_costs::count_so_far(&pump_store, run_id, &value).await;
+                    }
                     if let Ok(mut slot) = pump_usage.lock() {
                         *slot = Some(value.clone());
                     }
@@ -2127,12 +2130,18 @@ async fn execute_heartbeat_run(
         result = verified => result.is_ok(),
     };
 
+    let is_paid = {
+        let mut usage = json!({});
+        run_accounts::bill(account.as_ref(), &mut usage);
+        run_costs::is_paid_by_use(usage, (adapter.type_id(), &ctx.env))
+    };
+
     // Boxed, as it holds all that an adapter does.
     let mut done_with = Box::pin(attempt(
         store,
         &*adapter,
         &ctx,
-        can_poll_adapter,
+        (can_poll_adapter, is_paid),
         &mut abandoned_children,
         &lease_lost,
         shutdown,
@@ -2154,7 +2163,7 @@ async fn execute_heartbeat_run(
             store,
             &*adapter,
             &ctx,
-            can_poll_adapter,
+            (can_poll_adapter, is_paid),
             &mut abandoned_children,
             &lease_lost,
             shutdown,

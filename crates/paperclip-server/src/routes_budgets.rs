@@ -676,4 +676,162 @@ mod tests {
             assert_eq!(got.0, 422);
         }
     }
+
+    impl World {
+        /// A run for a task that is given to the agent, which waits.
+        async fn waiting(&self, task: Uuid) -> Uuid {
+            let ids = [self.writer.to_string(), task.to_string()];
+            self.run(
+                "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+                &[&ids[0], &ids[1]],
+            )
+            .await;
+            let why = json!({ "issueId": task, "wakeReason": "issue_assigned" });
+            let (company, writer) = (self.company, self.writer);
+            let store = &self.state.store;
+            let queued = store.enqueue_wakeup(
+                company,
+                writer,
+                Some(task),
+                "assignment",
+                None,
+                &why,
+                None,
+                None,
+                None,
+            );
+            queued.await.unwrap().id
+        }
+
+        /// The runs that follow this one, and why they were woken.
+        async fn after(&self, run: Uuid) -> Vec<(String, String)> {
+            let rows: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT status, scheduled_retry_reason, context_snapshot \
+                 FROM heartbeat_runs WHERE retry_of_run_id = ?",
+            )
+            .bind(run.to_string())
+            .fetch_all(self.state.store.pool())
+            .await
+            .unwrap();
+            let read = |(status, lane, context): (String, String, String)| {
+                let context: Value = serde_json::from_str(&context).unwrap();
+                let why = context["wakeReason"].as_str().unwrap().to_owned();
+                assert!(lane.starts_with("budget_resume"), "{lane}");
+                (status, why)
+            };
+            rows.into_iter().map(read).collect()
+        }
+
+        async fn status_of_run(&self, run: Uuid) -> HeartbeatRunStatus {
+            self.state.store.get_run(run).await.unwrap().status
+        }
+    }
+
+    #[tokio::test]
+    async fn at_the_limit_all_that_works_stops_and_a_raise_lets_each_task_go_on_once() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        w.budget(("agent", w.writer), 10, json!({})).await;
+        let mut runs = Vec::new();
+        for title in ["One", "Two", "Closed since"] {
+            let task = w.task(title, "in_progress", &w.ann, false).await;
+            let run = w.waiting(task).await;
+            runs.push((task, run));
+        }
+        // The first one began.
+        let begun = store.claim_next_run(w.writer).await.unwrap().unwrap();
+        assert_eq!(begun.id, runs[0].1);
+        assert_eq!(w.admits(&begun).await, Admission::Yes);
+        w.spends(10, false).await;
+        w.judged().await;
+        for (_, run) in &runs {
+            assert_eq!(w.status_of_run(*run).await, HeartbeatRunStatus::Cancelled);
+            assert!(w.after(*run).await.is_empty());
+        }
+        w.run(
+            "UPDATE issues SET status = 'done' WHERE id = ?",
+            &[&runs[2].0.to_string()],
+        )
+        .await;
+        let all = w.all_budgets().await;
+        let incident = id_in(&all["activeIncidents"][0]["id"]);
+        let raise = json!({ "action": "raise_budget_and_resume", "amount": 20 });
+        w.answers(incident, raise).await.unwrap();
+        let next = |why: &str| vec![("scheduled_retry".to_owned(), why.to_owned())];
+        assert_eq!(w.after(runs[0].1).await, next("budget_resume_retry"));
+        // One that never began does what it was woken for.
+        assert_eq!(w.after(runs[1].1).await, next("issue_assigned"));
+        assert!(w.after(runs[2].1).await.is_empty());
+        assert_eq!(store.begin_due_retries(now()).await.unwrap(), 2);
+        // Once more nothing is repeated.
+        w.budget(("agent", w.writer), 30, json!({})).await;
+        assert_eq!(w.after(runs[0].1).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_task_goes_on_only_when_no_other_budget_stops_it() {
+        let w = World::new().await;
+        w.budget(("agent", w.writer), 10, json!({})).await;
+        w.budget(("project", w.project), 10, json!({})).await;
+        let task = w.task("Work", "in_progress", &w.ann, false).await;
+        let run = w.waiting(task).await;
+        w.spends(10, true).await;
+        w.judged().await;
+        assert_eq!(w.status_of_run(run).await, HeartbeatRunStatus::Cancelled);
+        w.budget(("agent", w.writer), 20, json!({})).await;
+        assert!(w.after(run).await.is_empty());
+        w.budget(("project", w.project), 20, json!({})).await;
+        assert_eq!(w.after(run).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_budget_of_one_project_does_not_stop_others() {
+        let w = World::new().await;
+        w.budget(("project", w.project), 10, json!({})).await;
+        let task = w.task("Work", "in_progress", &w.ann, false).await;
+        let (on_it, elsewhere) = (w.working(Some(task)).await, w.working(None).await);
+        w.spends(10, true).await;
+        w.judged().await;
+        let stopped = HeartbeatRunStatus::Cancelled;
+        assert_eq!(w.status_of_run(on_it.id).await, stopped);
+        let works = HeartbeatRunStatus::Running;
+        assert_eq!(w.status_of_run(elsewhere.id).await, works);
+        assert_eq!(w.status_of_agent().await, AgentStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn what_a_run_says_it_costs_counts_while_it_works() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        w.budget(("agent", w.writer), 10, json!({})).await;
+        let run = w.working(None).await;
+        assert_eq!(w.admits(&run).await, Admission::Yes);
+        let says = async |usage: Value| run_costs::count_so_far(store, run.id, &usage).await;
+        says(json!({ "costUsd": 0.05 })).await;
+        // Less than before is no news, and neither is the cost of a session.
+        says(json!({ "costUsd": 0.01 })).await;
+        says(json!({ "costUsd": 9, "usageBasis": "session" })).await;
+        let all = w.all_budgets().await;
+        assert_eq!(all["policies"][0]["liveAmountExact"], "5.0000000");
+        assert_eq!(all["policies"][0]["observedAmount"], 5.0);
+        says(json!({ "costUsd": 0.1 })).await;
+        w.judged().await;
+        let stopped = HeartbeatRunStatus::Cancelled;
+        assert_eq!(w.status_of_run(run.id).await, stopped);
+        // It still counts until it is booked, which is never forgotten.
+        assert_eq!(store.let_go_of_leftovers().await.unwrap(), 0);
+        w.judged().await;
+        assert_eq!(w.status_of_agent().await, AgentStatus::Paused);
+        assert!(store.costs_left_behind(now()).await.unwrap().is_empty());
+        let later = now() + time::Duration::hours(1);
+        let left = store.costs_left_behind(later).await.unwrap();
+        assert_eq!(left, [(run.id, 10 * SUB_CENTS_PER_CENT)]);
+        let usage = json!({ "costUsd": 0.1, "billingType": "metered_api" });
+        run_costs::keep_and_book(store, run.id, &usage).await;
+        let all = w.all_budgets().await;
+        assert_eq!(all["policies"][0]["observedAmount"], 10.0);
+        assert_eq!(all["policies"][0]["liveAmountExact"], "0.0000000");
+        assert_eq!(w.status_of_agent().await, AgentStatus::Paused);
+        assert!(store.costs_left_behind(later).await.unwrap().is_empty());
+    }
 }

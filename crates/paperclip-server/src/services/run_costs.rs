@@ -13,6 +13,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::heartbeat;
 use super::model_prices::{PRICES_OF, is_listed, price};
 use super::text_provider::Used;
 
@@ -398,8 +399,34 @@ pub(crate) async fn book(store: &Store, run: Uuid) -> Result<bool, StoreError> {
 /// Warn, pause and let go on by what the budgets of a company say now. What
 /// fails is done within a minute; no run begins past a limit until then.
 pub(crate) async fn judge(store: &Store, company: Uuid) {
-    if let Err(err) = store.judge_budgets(company, now()).await {
-        tracing::error!(%company, %err, "the budgets of a company could not be judged");
+    match store.judge_budgets(company, now()).await {
+        Ok(stopped) => {
+            for run in stopped {
+                heartbeat::signal_cancel(&run);
+            }
+        }
+        Err(err) => tracing::error!(%company, %err, "the budgets of a company could not be judged"),
+    }
+}
+
+/// Whether what a run says it cost is money that somebody asks for. A plan has
+/// it, too.
+pub(crate) fn is_paid_by_use(usage: Value, billed_to: (&str, &Env)) -> bool {
+    complete(usage, billed_to, None)["billingType"] != INCLUDED
+}
+
+/// Count what a run that still works said it cost so far. The budgets are
+/// judged by it within a minute.
+pub(crate) async fn count_so_far(store: &Store, run: Uuid, usage: &Value) {
+    // Of a whole session, earlier runs are in it.
+    if usage["usageBasis"] == WHOLE_SESSION || !usage["sessionTotals"].is_null() {
+        return;
+    }
+    let Some(sum) = reported_sub_cents(usage).filter(|sum| *sum > 0) else {
+        return;
+    };
+    if let Err(err) = store.note_cost_so_far(run, sum).await {
+        tracing::warn!(%run, %err, "what a run cost so far was not kept");
     }
 }
 
@@ -407,6 +434,17 @@ pub(crate) async fn judge(store: &Store, company: Uuid) {
 async fn judge_all(store: &Store, shutdown: &CancellationToken) {
     if let Err(err) = store.let_go_of_leftovers().await {
         tracing::error!(%err, "what is held for runs that are over could not be freed");
+    }
+    match store.costs_left_behind(now()).await {
+        Ok(left) => {
+            for (run, sum) in left {
+                let usage = json!({
+                    "billingType": METERED, "costUsdExact": dollars(sum), "complete": false,
+                });
+                keep_and_book(store, run, &usage).await;
+            }
+        }
+        Err(err) => tracing::error!(%err, "could not look what costs are left behind"),
     }
     match store.companies_with_budgets().await {
         Ok(companies) => {

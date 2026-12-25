@@ -183,6 +183,11 @@ fn meaning(reason: &str) -> Option<&'static str> {
             "the server ended your last run. See what of it is done, then go on from there"
         }
         "provider_limit_retry" => "it had to wait until your AI account could be used again",
+        "budget_resume_retry" => {
+            "your last run was stopped, as the budget was used up, and it was raised since. See \
+             what of it is done, then go on from there"
+        }
+        "budget_wait_retry" => "it had to wait for money that other runs held of the budget",
         "task_retry" => "somebody asks you to go on from where your last run ended",
         "issue_monitor_due" => {
             "the check that was scheduled for this task is due. It is not scheduled any more: \

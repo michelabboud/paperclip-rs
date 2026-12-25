@@ -881,6 +881,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0179_budgets_that_hold",
         include_str!("../migrations/0179_budgets_that_hold.sql"),
     ),
+    (
+        "0180_budgets_stop_work",
+        include_str!("../migrations/0180_budgets_stop_work.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

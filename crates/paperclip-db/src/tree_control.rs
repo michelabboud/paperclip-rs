@@ -846,6 +846,7 @@ pub(super) async fn news_of_task(conn: &mut AnyConnection, run: Uuid) -> StoreRe
                 | "max_turns_continuation_retry"
                 | "server_restart_retry"
                 | "provider_limit_retry"
+                | "budget_resume_retry"
         )
     );
     Ok(match is_news {
@@ -1092,7 +1093,7 @@ pub(super) async fn stop_run_without_access(
     .await
 }
 
-async fn interrupt_run(
+pub(super) async fn interrupt_run(
     conn: &mut AnyConnection,
     company_id: Uuid,
     run_id: Uuid,

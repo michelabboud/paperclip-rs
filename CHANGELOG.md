@@ -8,6 +8,9 @@
   before the end, then a stop with a question to the board, and after a raise or in the
   next month work goes on. An answer to a used-up budget says `raise_budget_and_resume`
   with an amount, or `keep_paused`.
+- A budget that is used up also stops the runs that already work for it. What an agent
+  over ACP says it cost so far counts at once. When the budget is raised, each task
+  whose run was stopped gets another one.
 - Until now the limit of an agent counted only for the runs of its timer. It counts for
   all of them after this update, so look at the limits of your agents first.
 - Agents that work over ACP (`engine: "acp"`) use the model and effort of their

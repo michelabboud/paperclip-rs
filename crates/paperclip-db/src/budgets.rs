@@ -8,7 +8,8 @@ use sqlx::any::AnyRow;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
-use super::run_retries::Ended;
+use super::run_retries::{Ended, USED_BUDGET, follow_on, note_on};
+use super::tree_control::interrupt_run;
 use super::{
     RunSettlement, Store, StoreError, StoreResult, cost_exact_cents, cost_spend_cents, fmt_time,
     int, new_id, opt_text, text,
@@ -25,6 +26,10 @@ pub const USUAL_WARNING: i64 = 80;
 const ITSELF: &str = "budget_service";
 /// How long a run waits when what others hold is in its way.
 const WAIT: Duration = Duration::minutes(1);
+/// After that long nobody books any more what a run that is over cost.
+const LEFT_BEHIND: Duration = Duration::minutes(15);
+/// The most runs that a raise lets go on.
+const MOST_AGAIN: i64 = 200;
 /// The states of a run that is over.
 const OVER: &str = "('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')";
 
@@ -98,7 +103,9 @@ pub struct Budget {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Used {
     pub spent: i64,
-    /// For runs that are not booked yet, and calls.
+    /// What runs that are not booked yet said they cost so far.
+    pub live: i64,
+    /// For them and for calls, on top of that.
     pub held: i64,
     /// Costs that nobody could price.
     pub unpriced: i64,
@@ -142,6 +149,13 @@ pub enum Answer {
     Raise(i64),
 }
 
+impl Used {
+    /// Gone for good, whether or not it is booked.
+    fn gone(&self) -> i64 {
+        self.spent.saturating_add(self.live)
+    }
+}
+
 impl Budget {
     fn from_row(row: &AnyRow) -> StoreResult<Self> {
         let scope = text(row, "scope_type")?;
@@ -180,13 +194,13 @@ impl Budget {
 
     /// Whether nothing more may begin.
     pub fn is_over(&self, used: &Used) -> bool {
-        self.counts() && self.stops && (used.spent >= self.limit() || self.is_unpriced(used))
+        self.counts() && self.stops && (used.gone() >= self.limit() || self.is_unpriced(used))
     }
 
     /// Whether so much was used that somebody should know.
     fn is_near(&self, used: &Used) -> bool {
         let from = (i128::from(self.cents) * i128::from(self.warn_percent) + 99) / 100;
-        self.counts() && i128::from(used.spent) >= from * i128::from(SUB_CENTS_PER_CENT)
+        self.counts() && i128::from(used.gone()) >= from * i128::from(SUB_CENTS_PER_CENT)
     }
 
     fn block(&self, used: &Used) -> Block {
@@ -207,13 +221,13 @@ impl Budget {
 
     fn shown(&self, used: &Used, name: &str, paused: Option<&str>) -> Value {
         let cents = if self.is_active { self.cents } else { 0 };
-        let spent = cost_spend_cents(used.spent);
+        let spent = cost_spend_cents(used.gone());
         let is_over = self.is_over(used);
         let percent = match cents {
             1.. => (spent / cents as f64 * 10_000.0).round() / 100.0,
             _ => 0.0,
         };
-        let status = if is_over || (self.counts() && used.spent >= self.limit()) {
+        let status = if is_over || (self.counts() && used.gone() >= self.limit()) {
             "hard_stop"
         } else if self.is_near(used) {
             "warning"
@@ -232,7 +246,8 @@ impl Budget {
             "amount": cents,
             "amountCents": self.cents,
             "observedAmount": spent,
-            "observedAmountExact": cost_exact_cents(used.spent),
+            "observedAmountExact": cost_exact_cents(used.gone()),
+            "liveAmountExact": cost_exact_cents(used.live),
             "heldAmountExact": cost_exact_cents(used.held),
             "reservationCents": cost_exact_cents(self.held_for_each),
             "unpricedEventCount": used.unpriced,
@@ -345,20 +360,26 @@ async fn used_on(
         .fetch_one(&mut *conn)
         .await?;
     // What is held goes over into the next month. It ends with its run, also
-    // when nobody said so.
+    // when nobody said so, but not what that cost: its program can still work
+    // when it is stopped.
     let sql = format!(
-        "SELECT CAST(COALESCE(SUM(b.amount_sub_cents), 0) AS BIGINT) FROM budget_reservations b \
+        "SELECT CAST(COALESCE(SUM(b.observed_sub_cents), 0) AS BIGINT), \
+           CAST(COALESCE(SUM(CASE WHEN b.amount_sub_cents > b.observed_sub_cents \
+             THEN b.amount_sub_cents - b.observed_sub_cents ELSE 0 END), 0) AS BIGINT) \
+         FROM budget_reservations b \
          LEFT JOIN heartbeat_runs r ON r.id = b.run_id \
          WHERE b.company_id = ? AND b.{column} = ? AND b.state = 'held' \
-           AND (b.run_id IS NULL OR r.status = 'running' OR r.cost_accounting_pending = 1)"
+           AND (b.run_id IS NULL OR r.status = 'running' OR r.cost_accounting_pending = 1 \
+             OR b.observed_sub_cents > 0)"
     );
-    let held: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let (live, held): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(company.to_owned())
         .bind(budget.scope_id.clone())
         .fetch_one(conn)
         .await?;
     Ok(Used {
         spent: int(&row, "spent")?,
+        live,
         held,
         unpriced: int(&row, "unpriced")?,
         from,
@@ -454,7 +475,141 @@ async fn close_on(
     Ok(())
 }
 
+/// Which runs a budget is for: those of its project as long as they were let
+/// begin for that, else by where their task is now.
+fn runs_of(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Company => "r.company_id = ?",
+        Scope::Agent => "r.agent_id = ?",
+        Scope::Project => "COALESCE(b.project_id, i.project_id) = ?",
+    }
+}
+
+const RUNS: &str = "FROM heartbeat_runs r \
+    LEFT JOIN issues i ON i.id = r.issue_id AND i.company_id = r.company_id \
+    LEFT JOIN budget_reservations b ON b.run_id = r.id AND b.company_id = r.company_id";
+
+/// Stop all that still works or waits for a budget that is used up.
+async fn stop_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    budget: &Budget,
+    used: &Used,
+) -> StoreResult<Vec<Uuid>> {
+    let sql = format!(
+        "SELECT r.id {RUNS} WHERE r.company_id = ? AND {} \
+           AND r.status IN ('queued', 'running', 'scheduled_retry') ORDER BY r.created_at, r.id",
+        runs_of(budget.scope)
+    );
+    let open: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(company.to_string())
+        .bind(budget.scope_id.clone())
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut stopped = Vec::new();
+    for run in open {
+        let run = super::parse_uuid("id", &run)?;
+        let (code, stamp) = (Some(USED_BUDGET), fmt_time(now()));
+        if interrupt_run(conn, company, run, None, USED_BUDGET, code, &stamp).await? {
+            let why = json!({ "budgetId": budget.id, "scopeType": budget.scope.name() });
+            let word = budget.block(used).reason;
+            note_on(conn, company, run, ("warn", &word, why)).await?;
+            stopped.push(run);
+        }
+    }
+    Ok(stopped)
+}
+
+/// From when on a budget that is used up has stopped runs.
+async fn stopped_since(
+    conn: &mut AnyConnection,
+    company: &str,
+    budget: &Budget,
+    at: OffsetDateTime,
+) -> StoreResult<Option<String>> {
+    if !budget.is_over(&used_on(conn, company, budget, at).await?) {
+        return Ok(None);
+    }
+    let since: Option<String> = sqlx::query_scalar(
+        "SELECT MAX(created_at) FROM budget_incidents \
+         WHERE policy_id = ? AND threshold_type = 'hard' AND status IN ('open', 'dismissed')",
+    )
+    .bind(budget.id.clone())
+    .fetch_one(&mut *conn)
+    .await?;
+    let Some(since) = since else {
+        return Ok(None);
+    };
+    // Another one that was used up at the same time can have been the first to
+    // stop them.
+    let first: Option<String> = sqlx::query_scalar(
+        "SELECT MIN(created_at) FROM budget_incidents WHERE company_id = ? \
+           AND threshold_type = 'hard' AND created_at <= ? \
+           AND (resolved_at IS NULL OR resolved_at >= ?)",
+    )
+    .bind(company.to_owned())
+    .bind(since.clone())
+    .bind(since.clone())
+    .fetch_one(conn)
+    .await?;
+    Ok(first.or(Some(since)))
+}
+
 impl Store {
+    /// Have the tasks go on whose runs a budget stopped, once each, now that
+    /// somebody raised it. Not those that another budget still stops.
+    async fn go_on_after(
+        &self,
+        conn: &mut AnyConnection,
+        company: Uuid,
+        (budget, since): (&Budget, &str),
+        by: &str,
+    ) -> StoreResult<()> {
+        let sql = format!(
+            "SELECT r.id, r.agent_id, COALESCE(b.project_id, i.project_id), \
+               CAST(CASE WHEN b.id IS NULL THEN 0 ELSE 1 END AS BIGINT) {RUNS} \
+             WHERE r.company_id = ? AND {} AND r.status = 'cancelled' AND r.error_code = ? \
+               AND r.finished_at >= ? AND i.id IS NOT NULL \
+             ORDER BY r.created_at DESC, r.id DESC LIMIT {MOST_AGAIN}",
+            runs_of(budget.scope)
+        );
+        let stopped: Vec<(String, String, Option<String>, i64)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(company.to_string())
+                .bind(budget.scope_id.clone())
+                .bind(USED_BUDGET)
+                .bind(since.to_owned())
+                .fetch_all(&mut *conn)
+                .await?;
+        let mut again = Vec::new();
+        for (run, agent, project, begun) in stopped {
+            let of = (Some(agent.as_str()), project.as_deref());
+            let budgets = of_work_on(conn, &company.to_string(), of, now()).await?;
+            if budgets.iter().any(|(budget, used)| budget.is_over(used)) {
+                continue;
+            }
+            let ended = Ended::Raised {
+                has_begun: begun > 0,
+            };
+            let run = super::parse_uuid("id", &run)?;
+            again.extend(follow_on(conn, company, run, ended).await?);
+        }
+        if again.is_empty() {
+            return Ok(());
+        }
+        let who = if by == ITSELF { "system" } else { "user" };
+        let action = "budget.cancelled_work_resume_requested";
+        let details = json!({
+            "scopeType": budget.scope.name(), "scopeId": budget.scope_id,
+            "runCount": again.len(),
+        });
+        let entity = ("budget_policy", budget.id.as_str());
+        self.log_activity_on(
+            conn, company, who, by, action, entity.0, entity.1, None, None, &details,
+        )
+        .await
+    }
+
     /// Say that a budget is near its end or used up, once for each time that it
     /// is for. Not again when somebody said that it shall stay so.
     async fn tell_on(
@@ -482,7 +637,7 @@ impl Store {
         if known.is_some() {
             return Ok(());
         }
-        let observed = cost_spend_cents(used.spent);
+        let observed = cost_spend_cents(used.gone());
         let approval = if kind == "hard" {
             let id = new_id();
             let asked = json!({
@@ -493,7 +648,7 @@ impl Store {
                 "thresholdType": kind,
                 "budgetAmount": budget.cents,
                 "observedAmount": observed,
-                "observedAmountExact": cost_exact_cents(used.spent),
+                "observedAmountExact": cost_exact_cents(used.gone()),
                 "warnPercent": budget.warn_percent,
                 "windowStart": from,
                 "windowEnd": used.to,
@@ -524,7 +679,7 @@ impl Store {
         .bind(used.to.clone())
         .bind(kind)
         .bind(budget.cents)
-        .bind(used.spent)
+        .bind(used.gone())
         .bind(approval.clone())
         .bind(stamp.clone())
         .bind(stamp)
@@ -556,9 +711,9 @@ impl Store {
         company: Uuid,
         at: OffsetDateTime,
         by: &str,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<Vec<Uuid>> {
         let id = company.to_string();
-        let mut over = Vec::new();
+        let (mut over, mut ends) = (Vec::new(), Vec::new());
         for budget in all_on(conn, &id).await? {
             if !budget.counts() {
                 close_on(conn, &budget, "hard", by).await?;
@@ -566,22 +721,28 @@ impl Store {
                 continue;
             }
             let used = used_on(conn, &id, &budget, at).await?;
-            let is_over = budget.is_over(&used);
-            if is_over {
+            if budget.is_over(&used) {
                 self.tell_on(conn, company, (&budget, &used), "hard")
                     .await?;
                 if budget.scope == Scope::Agent {
                     over.push(budget.scope_id.clone());
                 }
-            } else {
-                close_on(conn, &budget, "hard", by).await?;
+                close_on(conn, &budget, "soft", by).await?;
+                ends.push((budget, used));
+                continue;
             }
-            if budget.warns && !is_over && budget.is_near(&used) {
+            close_on(conn, &budget, "hard", by).await?;
+            if budget.warns && budget.is_near(&used) {
                 self.tell_on(conn, company, (&budget, &used), "soft")
                     .await?;
             } else {
                 close_on(conn, &budget, "soft", by).await?;
             }
+        }
+        // After all is told, as that says from when on runs were stopped.
+        let mut stopped = Vec::new();
+        for (budget, used) in &ends {
+            stopped.extend(stop_on(conn, company, budget, used).await?);
         }
         let paused: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM agents WHERE company_id = ? AND status = 'paused' \
@@ -616,15 +777,30 @@ impl Store {
             .execute(&mut *conn)
             .await?;
         }
-        Ok(())
+        Ok(stopped)
     }
 
-    /// The same, for a company in which something was booked.
-    pub async fn judge_budgets(&self, company: Uuid, at: OffsetDateTime) -> StoreResult<()> {
-        let mut tx = self.begin_write().await?;
-        self.judge_on(&mut tx, company, at, ITSELF).await?;
+    /// The same, for a company in which something was booked. Returns the runs
+    /// that it stopped, whose programs may still work.
+    pub async fn judge_budgets(&self, company: Uuid, at: OffsetDateTime) -> StoreResult<Vec<Uuid>> {
+        let mut tx = self.begin_tree_write(company).await?;
+        let stopped = self.judge_on(&mut tx, company, at, ITSELF).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(stopped)
+    }
+
+    /// Keep what a run said it cost so far. False when that is known already.
+    pub async fn note_cost_so_far(&self, run: Uuid, sub_cents: i64) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "UPDATE budget_reservations SET observed_sub_cents = ? \
+             WHERE run_id = ? AND state = 'held' AND observed_sub_cents < ?",
+        )
+        .bind(sub_cents)
+        .bind(run.to_string())
+        .bind(sub_cents)
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     pub async fn company_of_run(&self, run: Uuid) -> StoreResult<Option<Uuid>> {
@@ -659,7 +835,7 @@ impl Store {
     pub async fn let_go_of_leftovers(&self) -> StoreResult<u64> {
         let sql = format!(
             "UPDATE budget_reservations SET state = 'released', settled_at = ? \
-             WHERE state = 'held' AND run_id IN (SELECT id FROM heartbeat_runs \
+             WHERE state = 'held' AND observed_sub_cents = 0 AND run_id IN (SELECT id FROM heartbeat_runs \
                WHERE cost_accounting_pending = 0 AND status IN {OVER})"
         );
         let done = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -667,6 +843,25 @@ impl Store {
             .execute(self.pool())
             .await?;
         Ok(done.rows_affected())
+    }
+
+    /// The runs that are over for long, said what they cost, and were never
+    /// booked, as when the server broke off. With that cost, in sub-cents.
+    pub async fn costs_left_behind(&self, at: OffsetDateTime) -> StoreResult<Vec<(Uuid, i64)>> {
+        let sql = format!(
+            "SELECT r.id, b.observed_sub_cents FROM budget_reservations b \
+             JOIN heartbeat_runs r ON r.id = b.run_id \
+             WHERE b.state = 'held' AND b.observed_sub_cents > 0 AND r.status IN {OVER} \
+               AND r.cost_accounting_pending = 0 AND r.finished_at < ? ORDER BY r.id LIMIT 100"
+        );
+        let found: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(fmt_time(at - LEFT_BEHIND))
+            .fetch_all(self.pool())
+            .await?;
+        let found = found.iter();
+        found
+            .map(|(run, sum)| Ok((super::parse_uuid("id", run)?, *sum)))
+            .collect()
     }
 
     /// Why an agent may not begin with anything, as far as its budgets go.
@@ -683,7 +878,7 @@ impl Store {
         run: &HeartbeatRun,
         at: OffsetDateTime,
     ) -> StoreResult<Admission> {
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tree_write(run.company_id).await?;
         let (company, agent) = (run.company_id.to_string(), run.agent_id.to_string());
         let project: Option<Option<String>> = match run.issue_id {
             Some(issue) => {
@@ -704,6 +899,7 @@ impl Store {
         let over = budgets.iter().find(|(budget, used)| budget.is_over(used));
         if let Some((budget, used)) = over {
             let block = budget.block(used);
+            // That stops this run, too.
             self.judge_on(&mut tx, run.company_id, at, ITSELF).await?;
             tx.commit().await?;
             return Ok(Admission::Over(block));
@@ -714,7 +910,7 @@ impl Store {
             .max()
             .unwrap_or(0);
         for (budget, used) in &budgets {
-            let left = budget.limit() - used.spent - used.held;
+            let left = budget.limit() - used.gone() - used.held;
             if used.held > 0 && (left <= 0 || amount > left) {
                 return Ok(Admission::Later);
             }
@@ -827,7 +1023,7 @@ impl Store {
         change: &BudgetChange,
         by: Option<&str>,
     ) -> StoreResult<Value> {
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tree_write(company).await?;
         let (at, whole, one) = (now(), company.to_string(), scope_id.to_string());
         let of = Self::scope_on(&mut tx, &whole, scope, &one).await?;
         if of.is_none() {
@@ -842,6 +1038,10 @@ impl Store {
             return Err(StoreError::InvalidData("amount".to_owned(), why.to_owned()));
         };
         let was = before.as_ref();
+        let since = match was {
+            Some(was) => stopped_since(&mut tx, &whole, was, at).await?,
+            None => None,
+        };
         // Whoever sets a limit where there was none means it. To change
         // something else of one that is off does not turn it on.
         let was_active = was.is_none_or(|budget| budget.cents == 0 || budget.is_active);
@@ -924,6 +1124,11 @@ impl Store {
         let Some(budget) = budgets.iter().find(|budget| budget.id == id) else {
             return Err(StoreError::NotFound("budget policy".to_owned()));
         };
+        if let Some(since) = since {
+            let by = by.unwrap_or(ITSELF);
+            self.go_on_after(&mut tx, company, (budget, &since), by)
+                .await?;
+        }
         let shown = Self::shown_on(&mut tx, &whole, budget, at).await?;
         tx.commit().await?;
         Ok(shown)
@@ -1042,7 +1247,7 @@ impl Store {
         answer: Answer,
         (by, note): (&str, Option<&str>),
     ) -> StoreResult<Value> {
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tree_write(company).await?;
         let (at, id) = (now(), company.to_string());
         let row = sqlx::query(
             "SELECT policy_id, status, approval_id FROM budget_incidents \
@@ -1061,6 +1266,10 @@ impl Store {
         let policy = text(&row, "policy_id")?;
         let budgets = all_on(&mut tx, &id).await?;
         let budget = budgets.iter().find(|budget| budget.id == policy);
+        let since = match budget {
+            Some(budget) => stopped_since(&mut tx, &id, budget, at).await?,
+            None => None,
+        };
         let stamp = fmt_time(at);
         let (status, decided) = match answer {
             Answer::KeepPaused => ("dismissed", "rejected"),
@@ -1075,7 +1284,7 @@ impl Store {
                          before resuming",
                     ));
                 }
-                if used.spent >= cents.saturating_mul(SUB_CENTS_PER_CENT) {
+                if used.gone() >= cents.saturating_mul(SUB_CENTS_PER_CENT) {
                     return Err(refused("New budget must exceed current observed spend"));
                 }
                 sqlx::query(
@@ -1118,6 +1327,10 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         self.judge_on(&mut tx, company, at, by).await?;
+        if let (Some(budget), Some(since), Answer::Raise(_)) = (budget, since, answer) {
+            self.go_on_after(&mut tx, company, (budget, &since), by)
+                .await?;
+        }
         let mut shown = Self::incident_on(&mut tx, company, incident).await?;
         Self::name_on(&mut tx, &id, &mut shown).await?;
         let (action, amount) = match answer {
