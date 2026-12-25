@@ -16,7 +16,7 @@ What comes is read and checked as a package that somebody sent (P79–P84).
 
 **Threats.** The server goes to an address that somebody else says.
 - The address leads into the network of the server. Only `github.com` over https is asked, and redirects are not followed. The original asks any host.
-- Somebody reads private repositories with the sign-in of the server. It is asked without one, as in the original.
+- Somebody reads private repositories with the sign-in of the server. It is asked without one, as in the original, and Git gets an empty folder as its home, so that it finds no sign-in there.
 - A repository is huge, or a small download becomes a lot. A download has 128 MB and three minutes at most, two run at once, and one person starts one at a time. The sizes are added up before
   anything is read: 256 MB together, 61 MB for one file.
 - A link in the repository leads to a file of the server. Links and other repositories in it are passed over.

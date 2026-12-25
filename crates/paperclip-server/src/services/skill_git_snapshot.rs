@@ -528,6 +528,17 @@ async fn run_git(
     opts: RunGit<'_>,
 ) -> Result<Vec<u8>, ScanError> {
     throw_if_cancelled(opts.cancel)?;
+    let child = git_command(directory, args, opts).spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            unprocessable(MSG_GIT_REQUIRED)
+        } else {
+            unprocessable(MSG_START_FAILED)
+        }
+    })?;
+    run_git_process(child, directory, opts).await
+}
+
+fn git_command(directory: &Path, args: &[String], opts: RunGit<'_>) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(git_prefix(opts.allow_file_protocol))
         .args(args)
@@ -552,7 +563,11 @@ async fn run_git(
         }
     }
     let devnull_os: OsString = devnull().into();
-    cmd.env("LANG", "C")
+    // Without a home git asks the system for one, and signs in with the
+    // `.netrc` that is there.
+    cmd.env("HOME", directory)
+        .env("USERPROFILE", directory)
+        .env("LANG", "C")
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_SYSTEM", &devnull_os)
@@ -574,14 +589,7 @@ async fn run_git(
                 format!("Authorization: Basic {encoded}"),
             );
     }
-    let child = cmd.spawn().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            unprocessable(MSG_GIT_REQUIRED)
-        } else {
-            unprocessable(MSG_START_FAILED)
-        }
-    })?;
-    run_git_process(child, directory, opts).await
+    cmd
 }
 
 async fn run_git_process(
@@ -1201,6 +1209,27 @@ mod tests {
     #[tokio::test]
     async fn pipe_deadline_kills_git_helper_after_leader_exit() {
         assert_git_process_cleanup(Cleanup::PipeDeadline).await;
+    }
+
+    #[test]
+    fn git_does_not_know_the_home_of_the_server() {
+        let cancel = CancellationToken::new();
+        let opts = RunGit {
+            cancel: &cancel,
+            on_download: None,
+            token: None,
+            allow_file_protocol: false,
+            download: true,
+            max_output: 1,
+            input: None,
+        };
+        let folder = Path::new("/nowhere/of-its-own");
+        let command = git_command(folder, &strings(&["fetch"]), opts);
+        for name in ["HOME", "USERPROFILE"] {
+            let mut all = command.as_std().get_envs();
+            let home = all.find(|(key, _)| *key == name).and_then(|(_, home)| home);
+            assert_eq!(home, Some(folder.as_os_str()), "{name}");
+        }
     }
 
     #[cfg(unix)]

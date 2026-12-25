@@ -3,22 +3,24 @@
 //! whoever imports may not see what the server could.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use reqwest::Url;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::company_package::{COMPANY, settings_of, text};
+use super::agent_files::blocking;
+use super::company_package::{COMPANY, clean_path, settings_in, text};
 use super::package_zip::entry;
 use super::skill_git_snapshot::MSG_REF_UNAVAILABLE;
 use super::skill_github_auth::scan_caller;
-use super::skill_github_http::HttpGitHubRead;
+use super::skill_github_http::{HttpGitHubRead, LimiterClock, SharedGitHubDeps};
 use super::skill_publish::scan_api_error;
 use super::skill_scan::{
     GitHubRead, GitSkillSnapshot, MAX_FILE_BYTES, MAX_REPOSITORY_BYTES, MAX_REPOSITORY_FILES,
-    OpenSnapshotInput, ScanError, SnapshotOptions, TreeEntry, decode_uri_component,
+    OpenSnapshotInput, ScanError, SkillSourceScanLimiter, SnapshotOptions, TreeEntry,
+    decode_uri_component,
 };
 use crate::AppState;
 use crate::auth::Actor;
@@ -33,6 +35,10 @@ const LONGEST_REF: usize = 255;
 /// Folders of which all files belong to the package.
 const FOLDERS: [&str; 6] = ["agents", "skills", "projects", "tasks", "blobs", "images"];
 const SETTINGS: [&str; 2] = [".paperclip.yaml", ".paperclip.yml"];
+/// Of files that are left out.
+const MOST_NAMED: usize = 20;
+/// Who fetches packages now. Skills have limits of their own.
+static LIMITER: OnceLock<Arc<SkillSourceScanLimiter<LimiterClock>>> = OnceLock::new();
 
 /// Where a package is.
 #[derive(Debug, PartialEq)]
@@ -76,6 +82,11 @@ fn place_of(address: &str) -> Result<Place, ApiError> {
     let [owner, name, more @ ..] = &parts[..] else {
         return Err(invalid("Invalid GitHub URL"));
     };
+    let end = name.len().saturating_sub(4);
+    let is_git = name
+        .get(end..)
+        .is_some_and(|end| end.eq_ignore_ascii_case(".git"));
+    let name = if is_git { &name[..end] } else { name };
     let repository = format!("https://github.com/{owner}/{name}");
     let repository = paperclip_db::parse_github_skill_repository_url(&repository);
     let repository = repository.ok_or_else(|| invalid("Invalid GitHub URL"))?;
@@ -103,6 +114,7 @@ fn place_of(address: &str) -> Result<Place, ApiError> {
     };
     let above = |file: &String| file.rsplit_once('/').map(|(folder, _)| folder.to_owned());
     let folder = folder.or_else(|| file.as_ref().and_then(above));
+    let file = file.filter(|file| file != COMPANY);
     let folder = folder.unwrap_or_default();
     let at = at.unwrap_or_else(|| USUAL_REF.to_owned());
     if at.len() > LONGEST_REF || at.starts_with('-') || at.contains(char::is_control) {
@@ -117,13 +129,30 @@ fn place_of(address: &str) -> Result<Place, ApiError> {
 }
 
 /// What went wrong, in words that fit a package. The others are of skills.
-fn told(err: ScanError) -> ApiError {
-    if let ScanError::Unprocessable(why) = &err
-        && why.starts_with("GitHub denied")
-    {
-        return invalid("The repository is not there, or not open to everybody");
+fn told(err: ScanError, at: &str) -> ApiError {
+    match err {
+        ScanError::Unprocessable(why) if why.starts_with("GitHub denied") => {
+            invalid("The repository is not there, or not open to everybody")
+        }
+        ScanError::Unprocessable(why)
+            if why == MSG_REF_UNAVAILABLE && at.bytes().all(|sign| sign.is_ascii_hexdigit()) =>
+        {
+            invalid("The branch is not there. Of a commit, give all 40 letters and digits.")
+        }
+        ScanError::Unprocessable(why) => invalid(&why.replace("skills repository", "repository")),
+        ScanError::TooManyRequests {
+            code,
+            retry_after_seconds,
+            ..
+        } => scan_api_error(ScanError::TooManyRequests {
+            msg: "Packages are being fetched from GitHub already, or too often. Try again shortly."
+                .to_owned(),
+            code,
+            retry_after_seconds,
+        }),
+        ScanError::Provider(_) => ApiError::internal("GitHub could not be read."),
+        err => scan_api_error(err),
     }
-    scan_api_error(err)
 }
 
 /// Whether a file, by its path in the package, may be part of it. There may be
@@ -164,21 +193,27 @@ impl Opened {
         Ok(all)
     }
 
-    /// Add these files, by their paths in the package.
-    async fn add(
-        &self,
-        some: &[(&str, &TreeEntry)],
-        files: &mut Map<String, Value>,
-    ) -> Result<(), ScanError> {
+    /// These files as a package has them, by their paths in it.
+    async fn files(&self, some: &[(String, &TreeEntry)]) -> Result<Map<String, Value>, ApiError> {
         let ones: Vec<_> = some.iter().map(|(_, one)| *one).collect();
-        let contents = self.read(&ones).await?;
-        for (path, one) in some {
-            let bytes = contents.get(&one.sha).ok_or_else(|| {
-                ScanError::Unprocessable(format!("{path} could not be read from GitHub"))
-            })?;
-            files.insert((*path).to_owned(), entry(path, bytes.clone()));
-        }
-        Ok(())
+        let contents = self.read(&ones).await.map_err(|err| told(err, ""))?;
+        let some = some
+            .iter()
+            .map(|(path, one)| (path.clone(), one.sha.clone()));
+        let some: Vec<_> = some.collect();
+        // It takes a while when it is much.
+        blocking(move || {
+            let mut files = Map::new();
+            for (path, hash) in some {
+                let bytes = contents
+                    .get(&hash)
+                    .ok_or_else(|| invalid(&format!("{path} could not be read from GitHub")))?;
+                let content = entry(&path, bytes.clone());
+                files.insert(path, content);
+            }
+            Ok(files)
+        })
+        .await
     }
 }
 
@@ -213,6 +248,38 @@ async fn open(
     Ok(Opened { snapshot, cancel })
 }
 
+/// Those that belong to the package and are not too large, by their paths in it,
+/// and how much room is left.
+fn wanted<'e>(
+    all: &HashMap<&str, &'e TreeEntry>,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<(String, &'e TreeEntry)>, u64), ApiError> {
+    let (mut wanted, mut left) = (Vec::new(), LARGEST);
+    let mut too_large: Vec<&str> = Vec::new();
+    for (path, one) in all.iter().filter(|(path, _)| belongs(path)) {
+        let size = one.size.unwrap_or(u64::MAX);
+        if size > MAX_REPOSITORY_BYTES {
+            too_large.push(path);
+            continue;
+        }
+        left = left.checked_sub(size).ok_or_else(|| {
+            ApiError::payload_too_large(format!(
+                "The package on GitHub is larger than {} MB",
+                LARGEST / 1024 / 1024
+            ))
+        })?;
+        wanted.push(((*path).to_owned(), *one));
+    }
+    too_large.sort_unstable();
+    let named = too_large.iter().take(MOST_NAMED);
+    warnings
+        .extend(named.map(|path| format!("Skipped {path} of the repository, as it is too large.")));
+    if let Some(more @ 1..) = too_large.len().checked_sub(MOST_NAMED) {
+        warnings.push(format!("Skipped {more} more files that are too large."));
+    }
+    Ok((wanted, left))
+}
+
 /// The files of the package, by their paths in it.
 async fn files_of(
     opened: &Opened,
@@ -223,68 +290,49 @@ async fn files_of(
         "" => String::new(),
         folder => format!("{folder}/"),
     };
-    let all = opened.snapshot.entries().iter();
+    let entries = opened.snapshot.entries().iter();
     // Neither links nor other repositories.
-    let all =
-        all.filter(|one| one.type_ == "blob" && matches!(one.mode.as_str(), "100644" | "100755"));
-    let all: HashMap<&str, &TreeEntry> = all
-        .filter_map(|one| Some((one.path.strip_prefix(&prefix)?, one)))
-        .collect();
-    let company = place.company.strip_prefix(&prefix);
-    if !company.is_some_and(|path| all.contains_key(path)) {
-        return Err(invalid("GitHub company package is missing COMPANY.md"));
-    }
-    let mut wanted: Vec<_> = all
-        .iter()
-        .filter(|(path, _)| belongs(path) || company == Some(**path))
-        .map(|(path, one)| (*path, *one))
-        .collect();
-    wanted.sort_by_key(|(path, _)| *path);
-    let mut left = LARGEST;
-    let mut too_large = Vec::new();
-    for (path, one) in &wanted {
-        let size = one.size.unwrap_or(u64::MAX);
-        if size > MAX_REPOSITORY_BYTES {
-            too_large.push(*path);
-            continue;
+    let entries = entries
+        .filter(|one| one.type_ == "blob" && matches!(one.mode.as_str(), "100644" | "100755"));
+    let (mut all, mut company) = (HashMap::new(), None);
+    for one in entries {
+        if one.path == place.company {
+            company = Some(one);
         }
-        left = left.checked_sub(size).ok_or_else(|| {
-            ApiError::payload_too_large(format!(
-                "The package on GitHub is larger than {} MB",
-                LARGEST / 1024 / 1024
-            ))
-        })?;
+        if let Some(path) = one.path.strip_prefix(&prefix) {
+            all.insert(path, one);
+        }
     }
-    wanted.retain(|(path, _)| !too_large.contains(path));
-    for path in too_large {
-        warnings.push(format!(
-            "Skipped {path} of the repository, as it is too large."
-        ));
-    }
-
-    let mut files = Map::new();
-    opened.add(&wanted, &mut files).await.map_err(told)?;
+    let company = company.ok_or_else(|| invalid("GitHub company package is missing COMPANY.md"))?;
+    // It may be somewhere else than all the rest.
+    let own = company.path.strip_prefix(&prefix);
+    all.insert(own.unwrap_or(&company.path), company);
+    let (some, left) = wanted(&all, warnings)?;
+    let mut files = opened.files(&some).await?;
 
     // The logo may be anywhere.
     let more = SETTINGS.iter().find_map(|name| files.get(*name)?.as_str());
-    let more = settings_of(&format!("---\n{}\n---\n", more.unwrap_or_default()));
+    let more = more.unwrap_or_default().to_owned();
+    let more = blocking(move || Ok(settings_in(&more))).await?;
     let logo = text(&more["company"]["logoPath"]).or_else(|| text(&more["company"]["logo"]));
+    let logo = logo.map(|path| clean_path(&path));
     let logo = logo.filter(|path| !files.contains_key(path));
-    if let Some((path, one)) = logo
-        .as_ref()
-        .and_then(|path| all.get_key_value(path.as_str()))
+    let logo = logo.and_then(|path| {
+        let one = all.get(path.as_str()).copied()?;
+        Some((path, one))
+    });
+    let Some((path, one)) = logo else {
+        return Ok(files);
+    };
+    if one
+        .size
+        .is_some_and(|size| size <= MAX_FILE_BYTES.min(left))
     {
-        if one
-            .size
-            .is_some_and(|size| size <= MAX_FILE_BYTES.min(left))
-        {
-            let logo = [(*path, *one)];
-            opened.add(&logo, &mut files).await.map_err(told)?;
-        } else {
-            warnings.push(format!(
-                "Skipped the logo {path} of the repository, as it is too large."
-            ));
-        }
+        files.extend(opened.files(&[(path, one)]).await?);
+    } else {
+        warnings.push(format!(
+            "Skipped the logo {path} of the repository, as it is too large."
+        ));
     }
     Ok(files)
 }
@@ -299,6 +347,11 @@ pub(crate) async fn fetch(
 ) -> Result<Map<String, Value>, ApiError> {
     let address = source["url"].as_str();
     let place = place_of(address.ok_or_else(|| invalid("Import source url is required"))?)?;
+    let shared = state.skill_scan_shared.clone();
+    let shared = SharedGitHubDeps {
+        limiter: LIMITER.get_or_init(|| shared.apart().limiter).clone(),
+        ..shared
+    };
     let reader: Arc<dyn GitHubRead> =
         match Arc::ptr_eq(&state.skill_scan, &state.production_skill_scan) {
             true => Arc::new(HttpGitHubRead::new_with_shared(
@@ -308,14 +361,13 @@ pub(crate) async fn fetch(
                 None,
                 company.to_string(),
                 scan_caller(actor, company).caller_id,
-                state.skill_scan_shared.clone(),
+                shared,
             )),
             // Tests bring their own.
             false => Arc::clone(&state.skill_scan.github),
         };
-    let opened = open(reader.as_ref(), &place, warnings)
-        .await
-        .map_err(told)?;
+    let opened = open(reader.as_ref(), &place, warnings).await;
+    let opened = opened.map_err(|err| told(err, &place.at))?;
     let files = files_of(&opened, &place, warnings).await;
     if let Err(err) = opened.snapshot.release().await {
         tracing::warn!("the download of a package could not be removed: {err}");
@@ -342,6 +394,12 @@ mod tests {
                 "main",
                 "",
                 "COMPANY.md",
+            ),
+            (
+                "https://github.com/acme/moon.GIT?path=x&companyPath=COMPANY.md",
+                "main",
+                "x",
+                "x/COMPANY.md",
             ),
             (
                 "https://github.com/acme/moon/tree/v1/a%20b/c",
@@ -401,7 +459,7 @@ mod tests {
 
     fn rig() -> Rig {
         let mut blobs = HashMap::new();
-        let more = "schema: paperclip/v1\ncompany:\n  logoPath: brand/logo.png\nagents:\n  ada:\n    \
+        let more = "schema: paperclip/v1\ncompany:\n  logoPath: ./brand/logo.png\nagents:\n  ada:\n    \
                     adapter:\n      type: claude_local\n";
         let mut entries = Vec::new();
         for (path, content) in [

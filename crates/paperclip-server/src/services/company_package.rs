@@ -438,6 +438,11 @@ pub(crate) fn settings_of(raw: &str) -> Value {
     read.map_or(Value::Null, |(settings, _)| settings)
 }
 
+/// The settings of a package that stand in a file of their own.
+pub(crate) fn settings_in(raw: &str) -> Value {
+    settings(raw, &mut Room::default()).unwrap_or_default()
+}
+
 /// Only the text of a Markdown file. Its settings are not read again.
 pub(crate) fn text_below(raw: &str) -> String {
     let raw = raw.replace("\r\n", "\n");
@@ -1403,6 +1408,7 @@ pub(crate) fn read(
     let mut warnings = Warnings::default();
     let company = &more["company"];
     let logo = text(&company["logoPath"]).or_else(|| text(&company["logo"]));
+    let logo = logo.map(|path| clean_path(&path));
     if let Some(logo) = logo.as_deref().filter(|logo| !files.contains_key(*logo)) {
         warnings.push(format!(
             "Referenced company logo file is missing from package: {logo}"
