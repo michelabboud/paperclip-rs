@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Before an update, who runs the server can have agents finish what they are at
+  and begin nothing new, and see when nothing is under way any more
+  (`docs/guides/updating-the-server.md`).
 - The server copies its database by itself, once an hour by default, and keeps
   copies as the settings say. Turn it off with
   `PAPERCLIP_DB_BACKUP_ENABLED=false`.

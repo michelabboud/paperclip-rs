@@ -47,6 +47,7 @@
 | [docs/plans/parity/p66-data-on-the-board.md](docs/plans/parity/p66-data-on-the-board.md) | Labels, data, results and channels of tasks on the board, and data written into texts | running (written 2026-12-25) |
 | [docs/plans/parity/p67-managed-pools.md](docs/plans/parity/p67-managed-pools.md) | Channels whose ready tasks the server hands to an agent | running (written 2026-12-25) |
 | [docs/plans/parity/p68-database-backups.md](docs/plans/parity/p68-database-backups.md) | The server copies its database by itself, and removes old copies | running (written 2026-12-25) |
+| [docs/plans/parity/p69-task-drain.md](docs/plans/parity/p69-task-drain.md) | New work of agents is held back before an update | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

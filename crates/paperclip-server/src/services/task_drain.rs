@@ -50,9 +50,18 @@ struct Now {
     drain: Option<Drain>,
     runs: usize,
     wakes: usize,
+    planned: usize,
 }
 
 impl Now {
+    fn count(&mut self, kind: Kind) -> &mut usize {
+        match kind {
+            Kind::Run => &mut self.runs,
+            Kind::Wake => &mut self.wakes,
+            Kind::Planned => &mut self.planned,
+        }
+    }
+
     fn drain(&mut self) -> Option<&Drain> {
         let is_over = |drain: &Drain| drain.expires_at.is_some_and(|at| at <= now());
         if self.drain.as_ref().is_some_and(is_over) {
@@ -75,6 +84,7 @@ pub struct TaskDrain {
 enum Kind {
     Run,
     Wake,
+    Planned,
 }
 
 /// Something is under way until this is dropped.
@@ -87,10 +97,7 @@ pub struct UnderWay {
 impl Drop for UnderWay {
     fn drop(&mut self) {
         let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
-        match self.kind {
-            Kind::Run => now.runs -= 1,
-            Kind::Wake => now.wakes -= 1,
-        }
+        *now.count(self.kind) -= 1;
     }
 }
 
@@ -106,10 +113,7 @@ impl TaskDrain {
         if now.drain().is_some_and(is_held) {
             return None;
         }
-        match kind {
-            Kind::Run => now.runs += 1,
-            Kind::Wake => now.wakes += 1,
-        }
+        *now.count(kind) += 1;
         let now = self.now.clone();
         Some(UnderWay { now, kind })
     }
@@ -127,7 +131,7 @@ impl TaskDrain {
     /// The server may begin what is planned for this time. That is not put off
     /// while it only waits for an update: the agents then have it to do after.
     pub fn planned(&self) -> Option<UnderWay> {
-        self.begin(Kind::Wake, |drain| drain.owner.is_some())
+        self.begin(Kind::Planned, |drain| drain.owner.is_some())
     }
 
     pub(crate) fn drain(&self) -> Option<Drain> {
@@ -144,14 +148,17 @@ impl TaskDrain {
 
     pub(crate) fn status(&self) -> Value {
         let mut now = self.now();
+        // Else it would seem at rest and then not, as they go on.
+        let has_planned = now.drain().is_some_and(|drain| drain.owner.is_some());
         let drain = now.drain().map(Drain::told);
+        let wakes = now.wakes + if has_planned { now.planned } else { 0 };
         let mut told = json!({
             "draining": drain.is_some(),
             "startedAt": null,
             "expiresAt": null,
             "activeRuns": now.runs,
-            "pendingWakes": now.wakes,
-            "quiescent": now.runs == 0 && now.wakes == 0,
+            "pendingWakes": wakes,
+            "quiescent": now.runs == 0 && wakes == 0,
         });
         if let (Some(Value::Object(drain)), Some(told)) = (drain, told.as_object_mut()) {
             told.extend(drain);
@@ -196,7 +203,12 @@ mod tests {
         assert!(told.get("ownerId").is_none());
         drop((run, wake));
         assert_eq!(drain.status()["quiescent"], json!(true));
+        let planned = drain.planned().unwrap();
+        assert_eq!(drain.status()["quiescent"], json!(true));
         drain.set(Some(Drain::new(None, true)));
+        assert_eq!(drain.status()["pendingWakes"], json!(1));
+        drop(planned);
+        assert_eq!(drain.status()["quiescent"], json!(true));
         assert!(drain.planned().is_none());
         assert!(drain.status()["ownerId"].is_string());
         drain.set(None);
