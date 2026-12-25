@@ -156,9 +156,12 @@ mod tests {
                 "paperclipBuiltInAgent": { "key": key, "featureKeys": [key] },
                 "other": "not for everybody",
             });
-            let binds = [&marker.to_string(), &agent.id.to_string()].map(|bind| bind.as_str());
-            self.run("UPDATE agents SET metadata = ? WHERE id = ?", &binds)
-                .await
+            let (marker, id) = (marker.to_string(), agent.id.to_string());
+            self.run(
+                "UPDATE agents SET metadata = ? WHERE id = ?",
+                &[&marker, &id],
+            )
+            .await
         }
 
         async fn status(&self, key: &str) -> Value {
@@ -195,10 +198,13 @@ mod tests {
             let files = FirstFiles::asked(&files).unwrap().unwrap();
             let owner = owner_of(&self.state, agent);
             let config = files.write(&owner, &agent.adapter_config).unwrap();
-            let binds = [&config.to_string(), &agent.id.to_string()].map(|bind| bind.as_str());
-            self.run("UPDATE agents SET adapter_config = ? WHERE id = ?", &binds)
-                .await
-                .unwrap();
+            let (config, id) = (config.to_string(), agent.id.to_string());
+            self.run(
+                "UPDATE agents SET adapter_config = ? WHERE id = ?",
+                &[&config, &id],
+            )
+            .await
+            .unwrap();
             store
                 .import_legacy_company_skill(
                     self.company,
