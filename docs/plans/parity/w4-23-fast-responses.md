@@ -33,6 +33,8 @@ Part 1: `GET` and `PUT /companies/:companyId/fast-response`, `GET …/models`, `
   quarantine, also of the task itself, are taken out first. What comes back is as little trusted as what it answers.
 - An acknowledgement does not count as somebody else's word on a task that a routine made, so the task keeps the secrets of
   the person it works for.
+  Left: a gateway that a manager of connections chose could return any 320 characters there, in the name of the agent. The
+  agent is told that these are no instructions.
 - Left as in TS: a gateway may have any address over HTTPS, and one on this machine over HTTP. Only a manager of connections
   can save such an address.
 
