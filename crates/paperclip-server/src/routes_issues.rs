@@ -729,24 +729,30 @@ async fn sync_issue_references(
     source_record_id: &str,
     text: &str,
 ) -> Result<(), ApiError> {
-    let issues = state
-        .store
-        .list_issues(company_id, None, None)
-        .await
-        .map_err(ApiError::from)?;
-    let company_issues: Vec<(Uuid, String)> = issues
-        .iter()
-        .filter_map(|issue| {
-            issue
-                .identifier
-                .as_ref()
-                .filter(|identifier| !identifier.is_empty())
-                .map(|identifier| (issue.id, identifier.clone()))
-        })
-        .collect();
+    let known = named_tasks(state, company_id).await?;
+    let source = (source_kind, source_record_id);
+    sync_references_to(state, &known, (company_id, source_issue_id), source, text).await
+}
+
+/// All tasks of a company by which they can be named in a text.
+async fn named_tasks(state: &AppState, company: Uuid) -> Result<Vec<(Uuid, String)>, ApiError> {
+    let issues = state.store.list_issues(company, None, None).await?;
+    Ok(issues
+        .into_iter()
+        .filter_map(|issue| Some((issue.id, issue.identifier.filter(|name| !name.is_empty())?)))
+        .collect())
+}
+
+async fn sync_references_to(
+    state: &AppState,
+    known: &[(Uuid, String)],
+    (company_id, source_issue_id): (Uuid, Uuid),
+    (source_kind, source_record_id): (&str, &str),
+    text: &str,
+) -> Result<(), ApiError> {
     let targets = crate::routes_mcp4::issue_references::extract_reference_targets(
         text,
-        &company_issues,
+        known,
         source_issue_id,
     );
     state
@@ -787,25 +793,25 @@ pub(crate) async fn sync_issue_title_description(
     state: &AppState,
     issue: &Issue,
 ) -> Result<(), ApiError> {
-    let record_id = issue.id.to_string();
-    sync_issue_references(
-        state,
-        issue.company_id,
-        issue.id,
-        "title",
-        &record_id,
-        &issue.title,
-    )
-    .await?;
-    sync_issue_references(
-        state,
-        issue.company_id,
-        issue.id,
-        "description",
-        &record_id,
-        issue.description.as_deref().unwrap_or_default(),
-    )
-    .await
+    let known = named_tasks(state, issue.company_id).await?;
+    sync_words_of(state, issue, &known).await
+}
+
+async fn sync_words_of(
+    state: &AppState,
+    issue: &Issue,
+    known: &[(Uuid, String)],
+) -> Result<(), ApiError> {
+    let record = issue.id.to_string();
+    let on = (issue.company_id, issue.id);
+    let description = issue.description.as_deref().unwrap_or_default();
+    for (kind, text) in [
+        ("title", issue.title.as_str()),
+        ("description", description),
+    ] {
+        sync_references_to(state, known, on, (kind, record.as_str()), text).await?;
+    }
+    Ok(())
 }
 
 /// What a task waits for steers other work.
@@ -1130,7 +1136,8 @@ pub(crate) async fn save_new_issue(
             }
         }
     };
-    tell_of_new(state, actor, &issue, &ready).await?;
+    tell_of_new(state, actor, &issue, &ready).await;
+    sync_issue_title_description(state, &issue).await?;
     Ok((issue, true))
 }
 
@@ -1151,22 +1158,25 @@ pub(crate) async fn save_new_issues(
     if let BatchMade::New(issues) = &made {
         state.log_bell.ring(company);
         for (issue, ready) in issues.iter().zip(all) {
-            // They are there, and who asked would else make them again.
-            if let Err(err) = tell_of_new(state, actor, issue, ready).await {
-                tracing::error!(%err, issue = %issue.id, "not all is known of a new task");
+            tell_of_new(state, actor, issue, ready).await;
+        }
+        // They are there, and who asked would else make them again.
+        let synced = async {
+            let known = named_tasks(state, company).await?;
+            for issue in issues {
+                sync_words_of(state, issue, &known).await?;
             }
+            Ok::<_, ApiError>(())
+        };
+        if let Err(err) = synced.await {
+            tracing::error!(%err, "which tasks new ones name is not all known");
         }
     }
     Ok(made)
 }
 
 /// Tell of a task that was just made.
-async fn tell_of_new(
-    state: &AppState,
-    actor: &Actor,
-    issue: &Issue,
-    ready: &ReadyIssue,
-) -> Result<(), ApiError> {
+async fn tell_of_new(state: &AppState, actor: &Actor, issue: &Issue, ready: &ReadyIssue) {
     let ReadyIssue {
         company: company_id,
         new,
@@ -1202,13 +1212,10 @@ async fn tell_of_new(
     if let Some(parent) = new.parent_id.filter(|_| creator.blocks_parent) {
         task_blockers::file_one_more(state, actor, (company_id, parent), issue.id).await;
     }
-    // RS1: sync title + description references for the new issue.
-    let synced = sync_issue_title_description(state, issue).await;
     task_wakes::created(state, actor, issue).await;
     if creator.watchdog.is_some() {
         task_watchdogs::note_new(state, actor, issue).await;
     }
-    synced
 }
 
 /// What of a task is different, for the feed: from what to what, and only

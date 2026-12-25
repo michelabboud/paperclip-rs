@@ -4680,7 +4680,8 @@ impl Store {
                 blockers.push(*blocker);
             }
         }
-        task_blockers::refuse_circle_on(conn, company_id, id, &blockers).await?;
+        // Nothing can wait for it yet, so it closes no larger circle.
+        task_blockers::refuse_itself(id, &blockers)?;
         for blocker in &blockers {
             Self::validate_same_company_ref_tx(
                 conn,

@@ -2,7 +2,8 @@
 //! `createBatchIssuesPlan` in `services/headless-labels-batch.ts` and
 //! `packages/shared/src/headless/plans.ts`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -251,7 +252,9 @@ impl Making<'_> {
         if let Some(id) = self.there.get(name) {
             return Ok(*id);
         }
-        let (issue, _) = program_task(self.state, self.caller, name, "tasks.create").await?;
+        // They are saved in capitals. An id is read in both.
+        let named = name.to_uppercase();
+        let (issue, _) = program_task(self.state, self.caller, &named, "tasks.create").await?;
         if issue.company_id != self.program.company.id {
             return Err(ApiError::resource_not_found());
         }
@@ -276,10 +279,12 @@ impl Making<'_> {
         };
         program_labels::checked(&task.labels)?;
         checked_tags(&task.tag_labels)?;
+        let text = task.text.as_deref().filter(|text| !text.trim().is_empty());
         let words = Words {
             title: task.title.as_deref(),
-            text: task.text.as_deref(),
-            description: task.description.as_deref(),
+            text,
+            // Of both, the text counts here.
+            description: text.or(task.description.as_deref()),
         };
         let (title, description) = words.read(&blocks)?;
         let priority = task.priority.as_deref().unwrap_or("medium");
@@ -333,6 +338,8 @@ async fn told(
     made: &BatchTasks,
     is_again: bool,
 ) -> Result<Json<Value>, ApiError> {
+    // First, so that nothing that comes meanwhile is missed.
+    let last = state.store.last_event(company).await?;
     let mut all = Vec::with_capacity(made.len());
     let mut keys = Vec::with_capacity(made.len());
     for (key, id) in made {
@@ -346,7 +353,6 @@ async fn told(
         all.push(state.store.program_task(company, *id).await?);
         keys.push(key);
     }
-    let last = state.store.last_event(company).await?;
     let views = views(state, caller, company, &all, last).await?;
     let tasks: Vec<Value> = views
         .into_iter()
@@ -390,7 +396,8 @@ async fn create(
     if !(1..=MOST_TASKS).contains(&body.tasks.len()) {
         return Err(invalid(format!("tasks must hold 1 to {MOST_TASKS} tasks")));
     }
-    let path = body.channel.as_deref().map(one_channel).transpose()?;
+    let path = body.channel.as_deref().map(one_channel).transpose();
+    let path = path.map_err(in_a_plan)?;
     match &path {
         Some(path) => program.require_channel(path)?,
         None if !program.is_everywhere() => {
@@ -428,6 +435,11 @@ async fn create(
             None => {}
         }
     }
+    let busy = match &caller.actor {
+        Actor::Agent { agent_id, .. } => Some(Busy::begin(*agent_id)?),
+        _ => None,
+    };
+    may_make_many(&state, &caller.actor, company, &vec![None; order.len()]).await?;
     let before = match &path {
         Some(path) => {
             let at = ChannelRef::Path(path.clone());
@@ -463,6 +475,8 @@ async fn create(
     may_make_many(&state, &caller.actor, company, &agents).await?;
     let is_new_channel = before.is_none();
     to_the_end(async move {
+        // Until all is filed, by which it is counted.
+        let _until_filed = busy;
         let actor = &caller.actor;
         let kept = (once.as_ref(), &names);
         let made = save_new_issues(&state, actor, company, &all, kept).await?;
@@ -489,15 +503,56 @@ async fn create(
     .await
 }
 
+/// Agents that make tasks by a plan right now.
+static BUSY: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Mutex::default);
+
+/// An agent makes one plan at a time, as each counts what it made before.
+struct Busy(Uuid);
+
+impl Busy {
+    fn begin(agent: Uuid) -> Result<Self, ApiError> {
+        let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        if busy.insert(agent) {
+            return Ok(Self(agent));
+        }
+        Err(ApiError::detailed(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Another plan of this agent is made right now. Try again when that is done",
+            "batch_in_progress",
+            json!({}),
+        ))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        busy.remove(&self.0);
+    }
+}
+
+/// What is wrong with a plan is told in one way.
+fn in_a_plan(err: ApiError) -> ApiError {
+    match err {
+        ApiError::BadRequest(why) => invalid(why),
+        ApiError::Detailed {
+            status: StatusCode::BAD_REQUEST,
+            message,
+            code,
+            details,
+        } => refuse(message, &code, details),
+        err => err,
+    }
+}
+
 /// The same error, which says which task it is about.
 fn about(task: &str, err: ApiError) -> ApiError {
     let say = |why: String| format!("Task \"{task}\": {why}");
-    match err {
+    match in_a_plan(err) {
         ApiError::NotFound(why) => ApiError::NotFound(say(why)),
         ApiError::Conflict(why) => ApiError::Conflict(say(why)),
         ApiError::Forbidden(why) => ApiError::Forbidden(say(why)),
         ApiError::Validation(why) => ApiError::Validation(say(why)),
-        ApiError::BadRequest(why) => ApiError::BadRequest(say(why)),
         ApiError::Detailed {
             status,
             message,
@@ -675,9 +730,9 @@ mod tests {
             (json!({ "title": "B", "blocks": finding }), 422),
             (json!({ "title": "B", "resultSchema": "none@1" }), 422),
             (json!({ "title": "B", "projectId": "none" }), 404),
-            (json!({ "title": "B", "labels": { "A": "x" } }), 400),
+            (json!({ "title": "B", "labels": { "A": "x" } }), 422),
             (json!({ "title": "B", "more": 1 }), 422),
-            (json!({}), 400),
+            (json!({}), 422),
         ] {
             let plan = json!({ "tasks": [{ "title": "A" }, task] });
             let done = p.makes(&p.ann, plan).await;
@@ -685,6 +740,64 @@ mod tests {
         }
         assert_eq!(p.makes(&p.ann, json!({ "tasks": [] })).await.0, 422);
         assert_eq!(p.count().await, count + 1);
+
+        // What is only seen when the second is saved takes back the first.
+        let at = format!("/api/companies/{}/channels", p.w.company);
+        let closed = json!({ "path": "closed", "visibility": "private" });
+        let made = asks(&p.w, Some(&p.ann), ("POST", &at), closed).await;
+        assert_eq!(made.0, 201, "{}", made.1);
+        let plan = json!({ "channel": "closed", "tasks": [
+            { "title": "A" }, { "title": "B", "for": "Tool" },
+        ] });
+        let done = p.makes(&p.ann, plan).await;
+        assert_eq!(done.0, 409, "{}", done.1);
+        assert_eq!(p.count().await, count + 1);
+    }
+
+    #[tokio::test]
+    async fn long_and_dense_plans_are_made_too() {
+        let p = Plant::new().await;
+        let chain: Vec<Value> = (0..MOST_TASKS)
+            .map(|at| {
+                let from = at.saturating_sub(20);
+                let needs: Vec<String> = (from..at).map(|at| format!("k{at}")).collect();
+                json!({ "key": format!("k{at}"), "title": "One", "needs": needs })
+            })
+            .collect();
+        let made = p.makes(&p.ann, json!({ "tasks": chain })).await;
+        assert_eq!(made.0, 201, "{}", made.1);
+        assert_eq!(p.ready().await, 1);
+        let last = made.1["tasks"][MOST_TASKS - 1]["identifier"].as_str();
+        let next = json!({ "tasks": [
+            { "title": "Next", "text": "Text", "description": "Other",
+                "needs": [last.unwrap().to_lowercase()] },
+        ] });
+        let next = p.makes(&p.ann, next).await;
+        assert_eq!(next.0, 201, "{}", next.1);
+        let next = &next.1["tasks"][0]["issue"];
+        assert_eq!(next["blockedByIssueIds"].as_array().unwrap().len(), 1);
+        assert_eq!(next["description"], "Text");
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_trust_cannot_have_tasks_wait() {
+        let p = Plant::new().await;
+        let bound = json!({
+            "trustPreset": "low_trust_review",
+            "authorizationPolicy": { "trustBoundary": {
+                "mode": "low_trust_review",
+                "companyId": p.w.company,
+                "issueIds": [Uuid::new_v4()],
+            } },
+        });
+        let may = "UPDATE agents SET permissions = ?";
+        p.w.run(may, &[&bound.to_string()]).await;
+        let plan = json!({ "tasks": [
+            { "key": "a", "title": "A" }, { "title": "B", "needs": ["a"] },
+        ] });
+        let done = p.makes(&p.tool, plan).await;
+        assert_eq!(done.0, 403, "{}", done.1);
+        assert!(done.1.to_string().contains("waits for"), "{}", done.1);
     }
 
     #[tokio::test]
@@ -697,7 +810,11 @@ mod tests {
         let too_many = p.makes(&p.tool, many(101)).await;
         assert_eq!(too_many.0, 429, "{}", too_many.1);
         assert_eq!(p.count().await, 0);
-        assert_eq!(p.makes(&p.tool, many(60)).await.0, 201);
+        // Two at once are not both counted as the first.
+        let (one, other) = tokio::join!(p.makes(&p.tool, many(60)), p.makes(&p.tool, many(60)));
+        let mut both = [one.0, other.0];
+        both.sort_unstable();
+        assert_eq!(both, [201, 429]);
         assert_eq!(p.makes(&p.tool, many(41)).await.0, 429);
         assert_eq!(p.makes(&p.ann, many(200)).await.0, 201);
         assert_eq!(p.makes(&p.ann, many(201)).await.0, 422);
