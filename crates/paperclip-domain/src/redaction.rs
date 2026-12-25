@@ -165,7 +165,7 @@ pub fn redact_text(text: &str) -> String {
 
 /// How the keys of known services begin (TS `SECRET_TEXT_HINTS`), and how much
 /// has to follow at least.
-const KNOWN_KEYS: [(&str, usize); 25] = [
+const KNOWN_KEYS: [(&str, usize); 26] = [
     ("sk-", 12),
     ("sk_live_", 12),
     ("sk_test_", 12),
