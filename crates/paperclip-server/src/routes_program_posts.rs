@@ -675,15 +675,16 @@ mod tests {
             "title": format!("Use {key}"),
             "text": key,
             "status": "todo",
-            "labels": { "token": key },
+            "labels": { "env": key, "password": "hunter2" },
             "tagLabels": [key],
         });
         assert_eq!(w.posts(&ann, post).await.0, 201);
         let all = w.logged().await;
         assert_eq!(all.len(), 2);
         for (kind, told) in all {
-            assert!(told["kvLabels"]["token"].is_string(), "{kind}");
-            assert!(!told.to_string().contains(&key), "{kind}");
+            assert!(told["kvLabels"].get("env").is_some(), "{kind}");
+            let told = told.to_string();
+            assert!(!told.contains(&key) && !told.contains("hunter2"), "{kind}");
         }
     }
 

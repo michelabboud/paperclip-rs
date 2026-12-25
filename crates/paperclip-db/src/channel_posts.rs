@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use paperclip_domain::redaction::redact_text;
+use paperclip_domain::redaction::{redact_text, redact_value};
 use paperclip_domain::{Issue, IssueStatus, new_id, now};
 use serde_json::{Value, json};
 use sqlx::AnyConnection;
@@ -121,9 +121,7 @@ pub(crate) async fn file_on(
 
     let is_task = status == IssueStatus::Todo;
     let is_ready = is_task && new.assignee_agent_id.is_none() && new.assignee_user_id.is_none();
-    let labels: BTreeMap<&String, String> = (post.labels.iter())
-        .map(|(name, value)| (name, redact_text(value)))
-        .collect();
+    let labels = redact_value(&json!(post.labels));
     let tags: BTreeSet<String> = tags.iter().map(|tag| redact_text(tag)).collect();
     let mut payload = json!({
         "title": redact_text(&new.title),
