@@ -752,6 +752,21 @@ pub(crate) struct ReadyIssue {
     is_child: bool,
 }
 
+/// Whether all of these can also be saved, as some of what can be wrong with a
+/// task is only known then.
+pub(crate) async fn check_ready_issues(
+    state: &AppState,
+    company: Uuid,
+    all: &[ReadyIssue],
+) -> Result<Result<(), (usize, ApiError)>, ApiError> {
+    let all: Vec<_> = all
+        .iter()
+        .map(|ready| (ready.id, &ready.new, &ready.creator))
+        .collect();
+    let could = state.store.check_new_issues(company, &all).await?;
+    Ok(could.map_err(|(at, err)| (at, err.into())))
+}
+
 impl ReadyIssue {
     /// The same as a part of an accepted plan.
     pub(crate) fn part_of(mut self, part: paperclip_db::plan_splits::PlanPart) -> Self {

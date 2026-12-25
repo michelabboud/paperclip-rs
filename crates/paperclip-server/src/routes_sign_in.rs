@@ -354,14 +354,15 @@ mod tests {
             assert_eq!(w.signal("codex_local", None).await, status, "{kept}");
         }
         assert_eq!(w.signal("pi_local", None).await, "unknown");
+        let nothing = json!({});
         let elsewhere = w.state.store.create_environment(
             "Far",
             None,
             "ssh",
             Some("active"),
-            &json!({}),
-            &json!({}),
-            &json!({}),
+            &nothing,
+            &nothing,
+            &nothing,
         );
         let elsewhere = elsewhere.await.unwrap().id.to_string();
         assert_eq!(w.signal("codex_local", Some(&elsewhere)).await, "unknown");

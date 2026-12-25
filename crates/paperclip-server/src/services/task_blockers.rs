@@ -23,6 +23,9 @@ const LISTS: [&str; 3] = [
     "removedBlockedByIssueIds",
 ];
 
+/// Those in entries about the tasks of a plan.
+const MADE: [&str; 2] = ["childIssueIds", "newlyCreatedChildIssueIds"];
+
 /// What a task is to wait for from now on.
 #[derive(Debug, Default)]
 pub(crate) struct Blockers {
@@ -178,7 +181,7 @@ pub(crate) async fn drop_hidden(
     let id = |value: &Value| Uuid::parse_str(value.as_str()?).ok();
     let mut named = BTreeSet::new();
     for details in details.iter() {
-        for list in LISTS {
+        for list in LISTS.into_iter().chain(MADE) {
             let list = details.get(list).and_then(Value::as_array);
             named.extend(list.into_iter().flatten().filter_map(id));
         }
@@ -188,7 +191,7 @@ pub(crate) async fn drop_hidden(
     }
     let known = readable(state, actor, company, &named).await?;
     for details in details {
-        for list in LISTS {
+        for list in LISTS.into_iter().chain(MADE) {
             if let Some(list) = details.get_mut(list).and_then(Value::as_array_mut) {
                 list.retain(|one| id(one).is_some_and(|id| known.contains(&id)));
             }

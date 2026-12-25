@@ -4743,7 +4743,7 @@ impl Store {
             task_blockers::refuse_circle_on(conn, company_id, parent, &[id]).await?;
             task_blockers::add_blocker_on(conn, company_id, (id, parent), by, &stamp).await?;
         }
-        if let Some(part) = creator.part_of {
+        if let Some(part) = &creator.part_of {
             plan_splits::add_part_on(conn, part, id, &stamp).await?;
         }
         Ok(id)
@@ -4847,6 +4847,27 @@ impl Store {
         Self::create_issue_in_tx(conn, company_id, id, new, creator, source_trust).await?;
         tx.commit().await?;
         self.get_issue(id).await
+    }
+
+    /// Whether all of these could be made now, one after the other, without
+    /// doing so. Else the place of the first that cannot, and why.
+    pub async fn check_new_issues(
+        &self,
+        company_id: Uuid,
+        all: &[(Uuid, &NewIssue, &IssueCreator)],
+    ) -> StoreResult<Result<(), (usize, StoreError)>> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let mut could = Ok(());
+        for (at, (id, new, creator)) in all.iter().enumerate() {
+            let trust = creator.trust.as_ref();
+            let made = Self::create_issue_in_tx(&mut tx, company_id, *id, new, creator, trust);
+            if let Err(err) = made.await {
+                could = Err((at, err));
+                break;
+            }
+        }
+        tx.rollback().await?;
+        Ok(could)
     }
 
     pub async fn get_issue(&self, id: Uuid) -> StoreResult<Issue> {

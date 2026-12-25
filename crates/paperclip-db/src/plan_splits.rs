@@ -13,9 +13,11 @@ use super::{
 };
 
 /// The place of a new task among those of a plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanPart {
     pub split: Uuid,
+    /// Of the tasks it is one of, as others can be wanted meanwhile.
+    pub fingerprint: String,
     /// So many are made before it.
     pub at: usize,
 }
@@ -32,7 +34,7 @@ pub struct WantedSplit {
 }
 
 impl WantedSplit {
-    fn fingerprint(&self) -> String {
+    pub fn fingerprint(&self) -> String {
         p10_sha256_hex(&p10_canonical(&json!({
             "acceptedPlanRevisionId": self.revision,
             "children": self.children,
@@ -44,6 +46,8 @@ impl WantedSplit {
 pub struct PlanSplit {
     pub id: Uuid,
     pub is_done: bool,
+    /// Of the tasks that are wanted now.
+    pub fingerprint: String,
     /// The tasks that are made.
     pub children: Vec<Uuid>,
     /// All of it but those, in the words of the API.
@@ -73,6 +77,7 @@ fn split_from(row: &AnyRow) -> StoreResult<PlanSplit> {
     Ok(PlanSplit {
         id: parse_uuid("id", &text(row, "id")?)?,
         is_done: status == "completed",
+        fingerprint: text(row, "request_fingerprint")?,
         children,
         shown: json!({
             "id": text(row, "id")?,
@@ -109,14 +114,51 @@ async fn split_on(
     row.as_ref().map(split_from).transpose()
 }
 
+/// Whether these can take the place of those that were wanted before: nothing
+/// is made yet, or only what these begin with.
+async fn goes_on_on(
+    conn: &mut AnyConnection,
+    there: &PlanSplit,
+    wanted: &WantedSplit,
+) -> StoreResult<bool> {
+    let made = there.children.len();
+    if there.is_done || made >= wanted.children.len() {
+        return Ok(false);
+    }
+    let asked: String =
+        sqlx::query_scalar("SELECT requested_children FROM issue_plan_decompositions WHERE id = ?")
+            .bind(there.id.to_string())
+            .fetch_one(conn)
+            .await?;
+    let asked: Vec<Value> = serde_json::from_str(&asked)
+        .map_err(|err| StoreError::InvalidJson("requested_children".to_owned(), err.to_string()))?;
+    Ok(asked.get(..made) == wanted.children.get(..made))
+}
+
+/// Whether some of what a card with boxes offers was chosen (TS
+/// `readPersistedConfirmationDecision`).
+fn has_chosen(payload: &Value, result: &Value) -> bool {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let offered: Vec<Value> = list(&payload["options"])
+        .iter()
+        .map(|option| option["id"].clone())
+        .collect();
+    let chosen = list(&result["selectedOptionIds"]);
+    let count = chosen.len() as u64;
+    count > 0
+        && chosen.iter().all(|id| offered.contains(id))
+        && count >= payload["minSelected"].as_u64().unwrap_or(0)
+        && count <= payload["maxSelected"].as_u64().unwrap_or(u64::MAX)
+}
+
 /// The yes to this version of the plan (TS
 /// `findAcceptedPlanDocumentInteraction`).
 async fn acceptance_on(
     conn: &mut AnyConnection,
     wanted: &WantedSplit,
 ) -> StoreResult<Option<String>> {
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, payload, result FROM issue_thread_interactions \
+    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, kind, payload, result FROM issue_thread_interactions \
          WHERE company_id = ? AND issue_id = ? AND status = 'accepted' \
          AND resolved_at IS NOT NULL \
          AND kind IN ('request_confirmation', 'request_checkbox_confirmation') \
@@ -131,10 +173,13 @@ async fn acceptance_on(
         let said = value.as_str().map(str::trim);
         said.and_then(|said| Uuid::parse_str(said).ok()) == Some(id)
     };
-    let is_yes = |(_, payload, result): &(String, String, Option<String>)| {
-        let target = &read(payload)["target"];
+    let is_yes = |(_, kind, payload, result): &(String, String, String, Option<String>)| {
+        let payload = read(payload);
+        let result = read(result.as_deref().unwrap_or_default());
+        let target = &payload["target"];
         let key = target["key"].as_str().map(|key| key.trim().to_lowercase());
-        read(result.as_deref().unwrap_or_default())["outcome"] == "accepted"
+        result["outcome"] == "accepted"
+            && (kind == "request_confirmation" || has_chosen(&payload, &result))
             && target["type"] == "issue_document"
             && key.as_deref() == Some("plan")
             && is_id(&target["revisionId"], wanted.revision)
@@ -164,29 +209,32 @@ async fn checked_on(
         return Ok(Err(SplitRefused::NotAccepted));
     };
     let there = split_on(conn, wanted).await?;
-    let is_other = there.as_ref().is_some_and(|there| {
-        // One of which nothing is made yet can still be another.
-        let is_same = there.shown["requestFingerprint"] == json!(wanted.fingerprint());
-        !is_same && (there.is_done || !there.children.is_empty())
-    });
+    let is_other = match &there {
+        Some(there) if there.fingerprint != wanted.fingerprint() => {
+            !goes_on_on(conn, there, wanted).await?
+        }
+        _ => false,
+    };
     Ok(match is_other {
         true => Err(SplitRefused::OtherTasks),
         false => Ok((acceptance, there)),
     })
 }
 
-/// Note that this task of a plan is made. Only one can have each place.
+/// Note that this task of a plan is made. Only one can have each place, and
+/// only while the tasks it is one of are the ones that are wanted.
 pub(super) async fn add_part_on(
     conn: &mut AnyConnection,
-    part: PlanPart,
+    part: &PlanPart,
     child: Uuid,
     stamp: &str,
 ) -> StoreResult<()> {
     let row: Option<(String, i64)> = sqlx::query_as(
         "SELECT child_issue_ids, requested_child_count FROM issue_plan_decompositions \
-         WHERE id = ?",
+         WHERE id = ? AND request_fingerprint = ?",
     )
     .bind(part.split.to_string())
+    .bind(part.fingerprint.clone())
     .fetch_optional(&mut *conn)
     .await?;
     let taken = || StoreError::Conflict("The tasks of this plan are being made already".to_owned());

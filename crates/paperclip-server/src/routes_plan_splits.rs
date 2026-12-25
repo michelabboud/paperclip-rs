@@ -7,7 +7,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use paperclip_db::StoreError;
 use paperclip_db::plan_splits::{PlanPart, PlanSplit, SplitRefused, WantedSplit};
-use paperclip_domain::Issue;
+use paperclip_domain::{HeartbeatRunStatus, Issue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -16,7 +16,9 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_core::path_uuid;
-use crate::routes_issues::{CreateIssueBody, MOST_CHILDREN, load_issue, ready_issue, save_issue};
+use crate::routes_issues::{
+    CreateIssueBody, MOST_CHILDREN, check_ready_issues, load_issue, ready_issue, save_issue,
+};
 use crate::routes_privacy::note_change;
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{issue_creator, read_scope};
@@ -106,6 +108,15 @@ fn refused(why: SplitRefused) -> ApiError {
     }
 }
 
+/// The same, with which of them it is.
+fn cannot_make(at: usize, why: ApiError) -> ApiError {
+    match why {
+        ApiError::Validation(why) => ApiError::validation(format!("children[{at}]: {why}")),
+        ApiError::Conflict(why) => ApiError::conflict(format!("children[{at}]: {why}")),
+        why => why,
+    }
+}
+
 /// `POST /api/issues/{id}/accepted-plan-decompositions`: make the tasks of an
 /// accepted plan. The same call again makes what is missing and nothing twice.
 async fn split(
@@ -130,6 +141,22 @@ async fn split(
         children: body.children,
     };
     to_the_end(async move { make(&state, &actor, &task, &wanted).await }).await
+}
+
+/// The run of an agent makes no more once somebody stopped it.
+async fn still_runs(state: &AppState, actor: &Actor) -> Result<(), ApiError> {
+    let Actor::Agent {
+        run_id: Some(run), ..
+    } = actor
+    else {
+        return Ok(());
+    };
+    match state.store.get_run(*run).await?.status {
+        HeartbeatRunStatus::Running => Ok(()),
+        _ => Err(ApiError::conflict(
+            "This run has ended. Ask again in another to have the rest of the tasks made.",
+        )),
+    }
 }
 
 async fn make(
@@ -160,16 +187,24 @@ async fn make(
                 })?;
                 ready.push(ready_issue(state, actor, task.company_id, Some(task.id), body).await?);
             }
+            let could = check_ready_issues(state, task.company_id, &ready).await?;
+            could.map_err(|(at, err)| cannot_make(made + at, err))?;
             let by = issue_creator(actor);
+            let fingerprint = wanted.fingerprint();
             let begun = store.begin_plan_split(wanted, &by).await?;
             let mut split = begun.map_err(refused)?;
             for (at, ready) in (made..).zip(ready) {
+                if split.fingerprint != fingerprint {
+                    return Err(refused(SplitRefused::OtherTasks));
+                }
                 // Somebody else who asked for the same made it meanwhile.
                 if split.children.len() > at {
                     continue;
                 }
+                still_runs(state, actor).await?;
                 let part = PlanPart {
                     split: split.id,
+                    fingerprint: fingerprint.clone(),
                     at,
                 };
                 let saved = save_issue(state, actor, ready.part_of(part)).await;
@@ -177,7 +212,7 @@ async fn make(
                 split = now.ok_or_else(|| ApiError::conflict("The plan is gone"))?;
                 match saved {
                     Ok(child) => new.push(child.id),
-                    Err(_) if split.children.len() > at => {}
+                    Err(_) if split.fingerprint == fingerprint && split.children.len() > at => {}
                     Err(why) => return Err(why),
                 }
             }
@@ -391,5 +426,96 @@ mod tests {
         }
         let refused = w.splits(&agent, task, plan, &children).await;
         assert_eq!(status_of(refused), 403);
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_saved_leaves_no_plan_half_done() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        let task = w.files_task(&w.ann, json!({ "title": "Release" })).await;
+        let (plan, card) = w.plan(task).await;
+        w.accepts(card).await;
+        for second in [
+            json!({ "title": "Aim", "goalId": Uuid::new_v4() }),
+            json!({
+                "title": "Turn", "blockedByIssueIds": [task], "blockParentUntilDone": true,
+            }),
+        ] {
+            let children = json!([{ "title": "Good" }, second]);
+            let refused = w.splits(&w.ann, task, plan, &children).await;
+            let why = refused.unwrap_err().to_string();
+            assert!(why.contains("children[1]"), "{why}");
+        }
+        assert_eq!(store.open_children(w.company, task).await.unwrap(), 0);
+
+        // Others can follow what is made, but not take its place.
+        let children = json!([{ "title": "Good" }, { "title": "Bad" }]);
+        w.splits(&w.ann, task, plan, &children).await.unwrap();
+        w.run(
+            "UPDATE issue_plan_decompositions SET status = 'in_flight', \
+             child_issue_ids = json_array(json_extract(child_issue_ids, '$[0]'))",
+            &[],
+        )
+        .await;
+        for other in [
+            json!([{ "title": "Else" }, { "title": "Bad" }]),
+            json!([{ "title": "Good" }]),
+        ] {
+            let refused = w.splits(&w.ann, task, plan, &other).await;
+            assert_eq!(status_of(refused), 409, "{other}");
+        }
+        let better = json!([{ "title": "Good" }, { "title": "Better" }]);
+        let told = w.splits(&w.ann, task, plan, &better).await.unwrap();
+        assert_eq!(told["decomposition"]["status"], "completed");
+        assert_eq!(ids(&told["newlyCreatedChildIssueIds"]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_task_takes_the_place_of_one_of_others() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        let task = w.files_task(&w.ann, json!({ "title": "Release" })).await;
+        let (plan, card) = w.plan(task).await;
+        w.accepts(card).await;
+        let wanted = |names: [&str; 2]| WantedSplit {
+            company: w.company,
+            task,
+            revision: plan,
+            children: names.map(|name| json!({ "title": name })).to_vec(),
+        };
+        let (first, second) = (wanted(["A", "B"]), wanted(["C", "D"]));
+        let by = issue_creator(&w.ann);
+        let begun = store.begin_plan_split(&first, &by).await.unwrap().unwrap();
+        store.begin_plan_split(&second, &by).await.unwrap().unwrap();
+        for (of, status) in [(&first, 409), (&second, 200)] {
+            let body = CreateIssueBody::deserialize(&of.children[0]).unwrap();
+            let ready = ready_issue(&w.state, &w.ann, w.company, Some(task), body);
+            let part = PlanPart {
+                split: begun.id,
+                fingerprint: of.fingerprint(),
+                at: 0,
+            };
+            let ready = ready.await.unwrap().part_of(part);
+            let saved = save_issue(&w.state, &w.ann, ready).await;
+            assert_eq!(status_of(saved), status);
+        }
+        assert_eq!(store.open_children(w.company, task).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_run_makes_no_more_tasks() {
+        let w = World::new().await;
+        let given = json!({ "title": "Release", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let (plan, card) = w.plan(task).await;
+        w.accepts(card).await;
+        let agent = w.works_for_ann(task).await;
+        w.end_runs().await;
+        let children = json!([{ "title": "One" }]);
+        let refused = w.splits(&agent, task, plan, &children).await;
+        assert_eq!(status_of(refused), 409);
+        let open = w.state.store.open_children(w.company, task).await;
+        assert_eq!(open.unwrap(), 0);
+        w.splits(&w.ann, task, plan, &children).await.unwrap();
     }
 }
