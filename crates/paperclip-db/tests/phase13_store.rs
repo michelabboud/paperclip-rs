@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 153);
+        assert_eq!(versions.len(), 154);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -398,7 +398,8 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[149], "0150_run_logs_and_sessions");
         assert_eq!(versions[150], "0151_silent_run_decisions");
         assert_eq!(versions[151], "0152_company_logos");
-        assert_eq!(versions[152], "0154_case_attachments");
+        assert_eq!(versions[152], "0153_attachment_trust");
+        assert_eq!(versions[153], "0154_case_attachments");
     });
 }
 

@@ -2,7 +2,7 @@
 //! P27; TS `services/assets.ts`, `services/companies.ts`). What is in them is
 //! kept elsewhere, under their key.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use paperclip_domain::{new_id, now};
 use serde::Serialize;
@@ -16,6 +16,10 @@ use super::{Store, StoreError, StoreResult, fmt_time, int, opt_text, parse_uuid,
 const COLUMNS: &str = "id, company_id, provider, object_key, content_type, byte_size, sha256, \
                        original_filename, created_by_agent_id, created_by_user_id, created_at, \
                        updated_at";
+
+/// Where logos are kept, below their company.
+pub const LOGOS: &str = "assets/companies";
+pub const NO_LOGO: &str = "A company logo is a picture of its own; upload a logo asset";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +114,15 @@ async fn is_attached_on(conn: &mut AnyConnection, id: &str) -> StoreResult<bool>
     Ok(found.is_some())
 }
 
+impl Asset {
+    /// Whether it was uploaded as a logo. All may see one, and it is deleted
+    /// with the next, so no other file can be one.
+    pub fn is_logo(&self) -> bool {
+        let begin = format!("{}/{LOGOS}/", self.company_id);
+        self.content_type.starts_with("image/") && self.object_key.starts_with(&begin)
+    }
+}
+
 impl Store {
     /// Note a file that was kept, with a word on it in the activity log.
     pub async fn create_asset(&self, asset: &Asset, by: &Doer, details: &Value) -> StoreResult<()> {
@@ -135,19 +148,6 @@ impl Store {
     pub async fn asset(&self, id: Uuid) -> StoreResult<Option<Asset>> {
         let mut conn = self.pool.acquire().await?;
         asset_on(&mut conn, &id.to_string()).await
-    }
-
-    /// The tasks a file is attached to.
-    pub async fn tasks_with_asset(&self, asset: &Asset) -> StoreResult<BTreeSet<Uuid>> {
-        let tasks: Vec<String> = sqlx::query_scalar(
-            "SELECT issue_id FROM issue_attachments WHERE asset_id = ? AND company_id = ?",
-        )
-        .bind(asset.id.to_string())
-        .bind(asset.company_id.to_string())
-        .fetch_all(self.pool())
-        .await?;
-        let tasks = tasks.iter().map(|id| parse_uuid("issue_id", id));
-        tasks.collect()
     }
 
     /// The files that are the logos of companies.
@@ -216,13 +216,8 @@ impl Store {
                 let asset = asset_on(&mut tx, logo).await?;
                 let asset = asset.filter(|asset| asset.company_id == company);
                 let asset = asset.ok_or_else(|| StoreError::NotFound(format!("asset {logo}")))?;
-                // It is deleted with the next logo, and others read it.
-                if !asset.content_type.starts_with("image/")
-                    || is_attached_on(&mut tx, logo).await?
-                {
-                    return Err(StoreError::Conflict(
-                        "A company logo is a picture of its own; upload a logo asset".to_owned(),
-                    ));
+                if !asset.is_logo() || is_attached_on(&mut tx, logo).await? {
+                    return Err(StoreError::Conflict(NO_LOGO.to_owned()));
                 }
             }
             if before != logo {
@@ -247,10 +242,13 @@ impl Store {
                     && !is_attached_on(&mut tx, &before).await?
                 {
                     gone = asset_on(&mut tx, &before).await?;
-                    sqlx::query("DELETE FROM assets WHERE id = ?")
-                        .bind(before)
-                        .execute(&mut *tx)
-                        .await?;
+                    gone = gone.filter(Asset::is_logo);
+                    if gone.is_some() {
+                        sqlx::query("DELETE FROM assets WHERE id = ?")
+                            .bind(before)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
                 }
             }
         }

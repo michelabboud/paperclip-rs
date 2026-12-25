@@ -543,7 +543,10 @@ async fn read_chat_bootstrap_item(
     item.insert("recentActivity".to_owned(), Value::Array(recent_activity));
     item.insert("recentRuns".to_owned(), Value::Array(recent_runs));
     item.insert("interactions".to_owned(), Value::Array(interactions));
-    item.insert("attachments".to_owned(), shown_files(state, issue).await?);
+    item.insert(
+        "attachments".to_owned(),
+        shown_files(state, issue, exposure).await?,
+    );
     item.insert("liveRuns".to_owned(), Value::Array(live_runs));
     item.insert("activeRun".to_owned(), active_run.unwrap_or(Value::Null));
     Ok(Value::Object(item))

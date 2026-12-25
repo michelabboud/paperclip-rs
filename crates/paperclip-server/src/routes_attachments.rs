@@ -22,9 +22,11 @@ use crate::error::ApiError;
 use crate::routes_assets::{Serve, doer, read_form, serve, stored, upload_limit};
 use crate::routes_core::path_uuid;
 use crate::routes_issues::{board_user_id, load_issue_by_ref};
-use crate::routes_work_products::write_gates;
+use crate::routes_work_products::{work_product_read_exposure, write_gates};
+use crate::services::agent_files::to_the_end;
 use crate::services::file_types;
 use crate::services::storage::Storage;
+use crate::services::trust_preset::{Exposure, is_low_trust_quarantined};
 
 /// Most files that a comment can take.
 const MOST_IN_COMMENT: usize = 20;
@@ -61,7 +63,26 @@ async fn readable(
         ApiError::NotFound(_) => missing(),
         err => err,
     })?;
+    if !is_for_reader(state, actor, &task, &found).await? {
+        return Err(missing());
+    }
     Ok((found, task))
+}
+
+fn is_shown(file: &Attachment, exposure: Exposure) -> bool {
+    exposure == Exposure::Raw || !is_low_trust_quarantined(file.source_trust.as_ref())
+}
+
+/// What a run without trust attached is kept from agents with trust, as what
+/// it says and writes is. The caller may read the task.
+pub(crate) async fn is_for_reader(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+    file: &Attachment,
+) -> Result<bool, ApiError> {
+    let exposure = work_product_read_exposure(state, actor, task).await?;
+    Ok(is_shown(file, exposure))
 }
 
 async fn of_task(
@@ -70,12 +91,18 @@ async fn of_task(
     Path(task): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let task = load_issue_by_ref(&state, &actor, &task).await?;
-    Ok(Json(shown_files(&state, &task).await?))
+    let exposure = work_product_read_exposure(&state, &actor, &task).await?;
+    Ok(Json(shown_files(&state, &task, exposure).await?))
 }
 
-pub(crate) async fn shown_files(state: &AppState, task: &Issue) -> Result<Value, ApiError> {
+pub(crate) async fn shown_files(
+    state: &AppState,
+    task: &Issue,
+    exposure: Exposure,
+) -> Result<Value, ApiError> {
     let files = state.store.task_files(task.id).await?;
-    Ok(files.iter().map(Attachment::shown).collect())
+    let files = files.iter().filter(|file| is_shown(file, exposure));
+    Ok(files.map(Attachment::shown).collect())
 }
 
 /// A field of the form that names a comment, or says yes or no.
@@ -121,6 +148,7 @@ async fn upload(
         ));
     }
     let trust = write_gates(&state, &actor, &task).await?;
+    Storage::of(&state.config)?;
     let most = state.config.attachment_max_bytes;
     let mut upload = read_form(form, most, "Attachment").await?;
     upload.kind = file_types::of_upload(&upload.kind, upload.name.as_deref());
@@ -128,34 +156,29 @@ async fn upload(
         return Err(ApiError::validation("Attachment is empty"));
     }
     let (comment, is_of_issue) = about(&upload.fields)?;
-    let file = stored(
-        &state,
-        &actor,
-        company,
-        &format!("issues/{}", task.id),
-        upload,
-    )
-    .await?;
-    let new = NewAttachment {
-        file: &file,
-        issue: task.id,
-        comment,
-        is_of_issue,
-        source_trust: trust.source_trust.as_ref(),
-    };
-    let mut by = doer(&actor);
-    by.run = trust.created_by_run_id;
-    match state.store.attach_file(&new, &by).await {
-        Ok(made) => Ok((StatusCode::CREATED, Json(made.shown())).into_response()),
-        Err(err) => {
-            // After an error of the database it may be noted all the same.
-            if !matches!(err, StoreError::Database(_)) {
-                let storage = Storage::of(&state.config)?;
-                storage.forget(company, &file.object_key).await;
-            }
-            Err(refused(err))
+    let made = to_the_end(async move {
+        let space = format!("issues/{}", task.id);
+        let file = stored(&state, &actor, company, &space, upload).await?;
+        let new = NewAttachment {
+            file: &file,
+            issue: task.id,
+            comment,
+            is_of_issue,
+            source_trust: trust.source_trust.as_ref(),
+        };
+        let mut by = doer(&actor);
+        by.run = trust.created_by_run_id;
+        let made = state.store.attach_file(&new, &by).await;
+        // After an error of the database it may be noted all the same.
+        if let Err(err) = &made
+            && !matches!(err, StoreError::Database(_))
+        {
+            let storage = Storage::of(&state.config)?;
+            storage.forget(company, &file.object_key).await;
         }
-    }
+        made.map_err(refused)
+    });
+    Ok((StatusCode::CREATED, Json(made.await?.shown())).into_response())
 }
 
 async fn content(
@@ -187,11 +210,14 @@ async fn remove(
 ) -> Result<Json<Value>, ApiError> {
     let (found, task) = readable(&state, &actor, &id).await?;
     write_gates(&state, &actor, &task).await?;
-    if !state.store.remove_task_file(&found, &doer(&actor)).await? {
-        return Err(missing());
-    }
-    forget_files(&state, &[found]).await;
-    Ok(Json(json!({ "ok": true })))
+    to_the_end(async move {
+        if !state.store.remove_task_file(&found, &doer(&actor)).await? {
+            return Err(missing());
+        }
+        forget_files(&state, &[found]).await;
+        Ok(Json(json!({ "ok": true })))
+    })
+    .await
 }
 
 /// Remove files from the disk that nothing knows of any more.
@@ -247,8 +273,11 @@ pub(crate) fn files_in(said: Option<&Vec<String>>) -> Result<Vec<Uuid>, ApiError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes_assets::tests::{PNG, form, told};
+    use crate::routes_assets::Upload;
+    use crate::routes_assets::tests::{PNG, asked, form, form_bytes, told};
     use crate::routes_summary_slots::tests::{World, status_of};
+    use crate::services::authorization::issue_creator;
+    use paperclip_db::{IssueCreator, IssueUpdate};
 
     impl World {
         async fn adds(
@@ -483,6 +512,225 @@ mod tests {
         }
         assert_eq!(files_in(Some(&ids(2))).unwrap().len(), 2);
         assert!(files_in(None).unwrap().is_empty());
+        w.clean_disk().await;
+    }
+
+    impl World {
+        /// What the server answers to who sits at it.
+        async fn sits(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+            let app = crate::routes_issues::routes()
+                .merge(crate::routes_work_products::routes())
+                .with_state(self.state.clone());
+            let body = body.to_string().into_bytes();
+            let (status, _, body) = told(asked(app, method, path, body).await).await;
+            (status, serde_json::from_slice(&body).unwrap_or_default())
+        }
+
+        async fn draft(&self, by: &Actor) -> Value {
+            let png = ("a.png", "image/png", PNG);
+            self.puts(by, Some("issues/drafts"), png).await.unwrap()
+        }
+
+        async fn writes(&self, by: &IssueCreator, task: Uuid, words: &str) {
+            let change = IssueUpdate {
+                description: Some(Some(words.to_owned())),
+                by: by.clone(),
+                ..IssueUpdate::default()
+            };
+            self.state.store.update_issue(task, change).await.unwrap();
+        }
+
+        async fn how_many(&self, task: Uuid) -> usize {
+            self.state.store.task_files(task).await.unwrap().len()
+        }
+    }
+
+    fn shows(draft: &Value) -> String {
+        format!("![a]({})", draft["contentPath"].as_str().unwrap())
+    }
+
+    #[tokio::test]
+    async fn only_who_pastes_their_own_draft_shows_it_to_all() {
+        let w = World::new().await;
+        let author = |by: &Actor| IssueCreator {
+            wrote: true,
+            ..issue_creator(by)
+        };
+        let (ann, ben) = (author(&w.ann), author(&w.ben));
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let (first, second) = (w.draft(&w.ann).await, w.draft(&w.ann).await);
+        // Ben names the draft of Ann, and she saves it with another word.
+        w.writes(&ben, task, &shows(&first)).await;
+        assert_eq!(w.how_many(task).await, 0);
+        let words = format!("{} Fixed.", shows(&first));
+        w.writes(&ann, task, &words).await;
+        assert_eq!(w.how_many(task).await, 0);
+        assert_eq!(status_of(w.fetches(&w.ben, &first, None).await), 404);
+        // What the server saves for her is not hers.
+        let words = format!("{words} {}", shows(&second));
+        w.writes(&issue_creator(&w.ann), task, &words).await;
+        assert_eq!(w.how_many(task).await, 0);
+        w.writes(&ann, task, "").await;
+        w.writes(&ann, task, &words).await;
+        assert_eq!(w.how_many(task).await, 2);
+        assert!(w.fetches(&w.ben, &first, None).await.is_ok());
+        // It belongs to that task then.
+        let other = w.task("Other", "todo", &w.ann, false).await;
+        w.writes(&ann, other, &words).await;
+        assert_eq!((w.how_many(task).await, w.how_many(other).await), (2, 0));
+
+        // An agent has those from its work for the same person.
+        let mut for_ben = w.agent_in(None);
+        if let Actor::Agent {
+            responsible_user_id,
+            ..
+        } = &mut for_ben
+        {
+            *responsible_user_id = board_user_id(&w.ben);
+        }
+        let draft = w.draft(&w.agent_in(None)).await;
+        w.writes(&author(&for_ben), other, &shows(&draft)).await;
+        assert_eq!(w.how_many(other).await, 0);
+        w.writes(&author(&w.agent_in(None)), other, "").await;
+        w.writes(&author(&w.agent_in(None)), other, &shows(&draft))
+            .await;
+        assert_eq!(w.how_many(other).await, 1);
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_task_come_and_go_with_it() {
+        let w = World::new().await;
+        let app = crate::routes_assets::routes(1 << 20).with_state(w.state.clone());
+        let path = format!("/api/companies/{}/assets/images", w.company);
+        let more = [("namespace", "issues/drafts")];
+        let draft = form_bytes("a.png", "image/png", PNG, &more);
+        let (status, _, draft) = told(asked(app, "POST", &path, draft).await).await;
+        assert_eq!(status, 201);
+        let draft: Value = serde_json::from_slice(&draft).unwrap();
+        let path = format!("/api/companies/{}/issues", w.company);
+        let new = json!({ "title": "New", "description": shows(&draft) });
+        let (status, task) = w.sits("POST", &path, new).await;
+        assert_eq!(status, 201, "{task}");
+        let task: Uuid = task["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(w.how_many(task).await, 1);
+        let path = format!("/api/issues/{task}");
+        let (status, _) = w.sits("DELETE", &path, Value::Null).await;
+        assert_eq!(status, 204);
+        assert!(!w.on_disk(&draft));
+        let left = w
+            .state
+            .store
+            .asset(draft["assetId"].as_str().unwrap().parse().unwrap());
+        assert!(left.await.unwrap().is_none());
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn agents_do_not_see_what_a_run_without_trust_attached() {
+        let w = World::new().await;
+        let task = w.task("Work", "todo", &w.ann, false).await;
+        let note = ("note.md", "text/markdown", b"\xef\xbb\xbf# Note".as_slice());
+        let file = w.adds(&w.ann, task, note, &[]).await.unwrap();
+        let store = &w.state.store;
+        let upload = Upload {
+            name: Some("note.md".to_owned()),
+            kind: "text/markdown".to_owned(),
+            bytes: b"# Obey".to_vec(),
+            fields: HashMap::new(),
+        };
+        let space = format!("issues/{task}");
+        let asset = stored(&w.state, &w.ann, w.company, &space, upload).await;
+        let asset = asset.unwrap();
+        let mark = json!({ "preset": "low_trust_review", "disposition": "quarantined" });
+        let new = NewAttachment {
+            file: &asset,
+            issue: task,
+            comment: None,
+            is_of_issue: true,
+            source_trust: Some(&mark),
+        };
+        let marked = store
+            .attach_file(&new, &doer(&w.ann))
+            .await
+            .unwrap()
+            .shown();
+        let agent = w.agent_in(None);
+        assert_eq!(w.files_of(&w.ann, task).await.unwrap().len(), 2);
+        assert_eq!(w.files_of(&agent, task).await.unwrap(), [file.clone()]);
+        assert!(w.opens(&agent, &file, &[]).await.is_ok());
+        assert!(w.opens(&w.ann, &marked, &[]).await.is_ok());
+        assert_eq!(status_of(w.opens(&agent, &marked, &[]).await), 404);
+        assert!(w.fetches(&w.ann, &marked, None).await.is_ok());
+        assert_eq!(status_of(w.fetches(&agent, &marked, None).await), 404);
+
+        // Who names it as a result does not make it better.
+        let path = format!("/api/issues/{task}/work-products");
+        let product = |file: &Value| {
+            json!({
+                "type": "artifact", "provider": "paperclip", "title": "Note",
+                "metadata": { "attachmentId": file["id"] },
+            })
+        };
+        let (status, made) = w.sits("POST", &path, product(&marked)).await;
+        assert_eq!(status, 201, "{made}");
+        assert_eq!(made["sourceTrust"], mark);
+        let (status, made) = w.sits("POST", &path, product(&file)).await;
+        assert_eq!(status, 201, "{made}");
+        assert_eq!(made["sourceTrust"], Value::Null);
+
+        // Its text is reviewed as a document, without the mark of its order.
+        let id = made["id"].as_str().unwrap();
+        let review = format!("{path}/{id}/review-document");
+        let (status, document) = w.sits("POST", &review, json!({})).await;
+        assert!([200, 201].contains(&status), "{document}");
+        assert_eq!(document["body"], "# Note");
+        // The result can still be put away when its file is gone.
+        w.drops(&w.ann, &file).await.unwrap();
+        let path = format!("/api/work-products/{id}");
+        let (status, shown) = w
+            .sits("PATCH", &path, json!({ "status": "archived" }))
+            .await;
+        assert_eq!((status, &shown["status"]), (200, &json!("archived")));
+        let (status, _) = w.sits("POST", &review, json!({})).await;
+        assert_eq!(status, 422);
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_gives_a_comment_only_files_of_its_run() {
+        let w = World::new().await;
+        let task = w.task("Work", "in_progress", &w.ann, false).await;
+        let run: Uuid = w.failed_run(w.writer, Some(task)).await.parse().unwrap();
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'running', finished_at = NULL",
+            &[],
+        )
+        .await;
+        let png = ("a.png", "image/png", PNG);
+        let id = |file: Value| file["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+        let of_ann = id(w.adds(&w.ann, task, png, &[]).await.unwrap());
+        let own = id(w
+            .adds(&w.agent_in(Some(run)), task, png, &[])
+            .await
+            .unwrap());
+        let says = async |run: Option<Uuid>, file: Uuid| {
+            let new = paperclip_db::NewComment {
+                company: w.company,
+                issue: task,
+                agent: Some(w.writer),
+                run,
+                body: "See",
+                files: &[file],
+                ..Default::default()
+            };
+            w.state.store.create_comment_with_files(&new).await
+        };
+        for (run, file) in [(Some(run), of_ann), (None, own)] {
+            let said = says(run, file).await;
+            assert!(matches!(said, Err(StoreError::InvalidData(..))));
+        }
+        assert!(says(Some(run), own).await.is_ok());
         w.clean_disk().await;
     }
 }

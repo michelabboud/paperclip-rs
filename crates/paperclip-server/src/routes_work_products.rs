@@ -816,7 +816,6 @@ fn attachment_id_of(metadata: &Value) -> Result<Uuid, ApiError> {
 /// (W2-05 step 5). Returns the attachment id when triggered.
 async fn canonicalize_attachment(
     state: &AppState,
-    actor: &Actor,
     issue: &Issue,
     fields: &mut Map<String, Value>,
     existing: Option<&Value>,
@@ -843,6 +842,10 @@ async fn canonicalize_attachment(
     }
     let already_canonical = existing_str("type").as_deref() == Some("artifact")
         && existing_str("provider").as_deref() == Some("paperclip");
+    // The file may be gone since. That does not matter to other changes.
+    if already_canonical && !fields.contains_key("metadata") {
+        return Ok(None);
+    }
     let metadata_value: Value = match fields.get("metadata") {
         Some(value) if !value.is_null() => value.clone(),
         Some(_) | None => {
@@ -868,15 +871,20 @@ async fn canonicalize_attachment(
         }
     };
     let attachment_id = attachment_id_of(&metadata_value)?;
-    let found = find_work_product_attachment(state, issue, attachment_id).await?;
+    let found = file_of_task(state, issue, attachment_id).await?;
     let Some(found) = found else {
         return Err(ApiError::validation(
             "Attachment artifact must reference an attachment on the same issue",
         ));
     };
+    // Who names a file of a run without trust does not vouch for it.
+    if is_low_trust_quarantined(found.source_trust.as_ref()) {
+        let trust = found.source_trust.clone().unwrap_or(Value::Null);
+        fields.insert("sourceTrust".to_owned(), trust);
+    }
     fields.insert(
         "metadata".to_owned(),
-        canonical_attachment_metadata(&found, attachment_id),
+        canonical_attachment_metadata(&found.shown(), attachment_id),
     );
     fields.insert(
         "externalId".to_owned(),
@@ -1653,7 +1661,7 @@ async fn create_work_product(
         "sourceTrust".to_owned(),
         write_trust.source_trust.clone().unwrap_or(Value::Null),
     );
-    canonicalize_attachment(&state, &actor, &issue, &mut fields, None, true).await?;
+    canonicalize_attachment(&state, &issue, &mut fields, None, true).await?;
     enrich_post_diff(
         &state,
         &issue,
@@ -1737,7 +1745,7 @@ async fn patch_work_product(
             write_trust.source_trust.clone().unwrap_or(Value::Null)
         };
     fields.insert("sourceTrust".to_owned(), effective_trust.clone());
-    canonicalize_attachment(&state, &actor, &issue, &mut fields, Some(&existing), false).await?;
+    canonicalize_attachment(&state, &issue, &mut fields, Some(&existing), false).await?;
     let touched_review = {
         let keys = ["type", "provider", "metadata", "title", "createdByRunId"];
         keys.iter().any(|key| fields.contains_key(*key)) || effective_trust != existing_trust
@@ -1830,7 +1838,7 @@ async fn review_document(
     let attachment_id = attachment_id_of(&metadata).map_err(|_| {
         ApiError::validation("Work product is not an attachment-backed Paperclip artifact")
     })?;
-    let found = find_work_product_attachment(&state, &actor, &issue, attachment_id).await?;
+    let found = find_work_product_attachment(&state, &issue, attachment_id).await?;
     let Some(found) = found else {
         return Err(ApiError::validation(
             "Work product attachment must reference an attachment on the same issue",
@@ -3200,8 +3208,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{value}");
         assert_eq!(value["error"], "Work product attachment is not Markdown");
 
-        // Markdown metadata reaches the scope check (no
-        // W2-07 substrate yet, so the 422 scope error stands).
+        // Markdown metadata reaches the scope check: no such file.
         let md_meta = format!(
             r#"{{"attachmentId":"{attachment_id}","contentType":"text/markdown","originalFilename":"x.md"}}"#
         );

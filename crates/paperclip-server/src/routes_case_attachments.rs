@@ -16,6 +16,7 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_assets::{doer, read_form, stored, upload_limit};
 use crate::routes_cases::{LoadedCase, assert_case_write_trusted, assert_enabled, load_case};
+use crate::services::agent_files::to_the_end;
 use crate::services::storage::Storage;
 
 /// `most` is how large a file may be.
@@ -40,28 +41,31 @@ async fn attach(
 ) -> Result<Response, ApiError> {
     assert_enabled(&state).await?;
     let id = writable(&state, &actor, &case).await?.case_id;
+    Storage::of(&state.config)?;
     let upload = read_form(form, state.config.attachment_max_bytes, "Attachment").await?;
     if upload.bytes.is_empty() {
         return Err(ApiError::validation("Attachment is empty"));
     }
     // An upload takes its time, in which the caller may have lost the case.
     let company = writable(&state, &actor, &id.to_string()).await?.company_id;
-    let file = stored(&state, &actor, company, &format!("cases/{id}"), upload).await?;
-    let made = match state.store.attach_case_file(id, &file, &doer(&actor)).await {
-        Ok(made) => made,
-        Err(err) => {
-            // After an error of the database it may be noted all the same.
-            if !matches!(err, StoreError::Database(_)) {
-                let storage = Storage::of(&state.config)?;
-                storage.forget(company, &file.object_key).await;
-            }
-            return Err(err.into());
+    let made = to_the_end(async move {
+        let space = format!("cases/{id}");
+        let file = stored(&state, &actor, company, &space, upload).await?;
+        let made = state.store.attach_case_file(id, &file, &doer(&actor)).await;
+        // After an error of the database it may be noted all the same.
+        if let Err(err) = &made
+            && !matches!(err, StoreError::Database(_))
+        {
+            let storage = Storage::of(&state.config)?;
+            storage.forget(company, &file.object_key).await;
         }
-    };
+        Ok(made?)
+    });
+    let made = made.await?;
     let mut shown = made.shown()?;
     shown["companyId"] = json!(company);
     shown["caseId"] = json!(id);
-    shown["assetId"] = json!(file.id);
+    shown["assetId"] = json!(made.file.id);
     Ok((StatusCode::CREATED, Json(shown)).into_response())
 }
 

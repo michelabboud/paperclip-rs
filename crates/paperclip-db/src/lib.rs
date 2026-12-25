@@ -732,6 +732,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0152_company_logos.sql"),
     ),
     (
+        "0153_attachment_trust",
+        include_str!("../migrations/0153_attachment_trust.sql"),
+    ),
+    (
         "0154_case_attachments",
         include_str!("../migrations/0154_case_attachments.sql"),
     ),
@@ -1622,6 +1626,8 @@ pub struct IssueCreator {
     pub agent_id: Option<Uuid>,
     pub run_id: Option<Uuid>,
     pub responsible_user_id: Option<String>,
+    /// They wrote the description themselves, and do not only save it.
+    pub wrote: bool,
     /// They asked for it to be private. What it is placed under can make
     /// it private without that.
     pub private: bool,
@@ -4688,7 +4694,7 @@ impl Store {
         if private {
             issue_privacy::share_new_issue_on(conn, id, inherited, creator).await?;
         }
-        let words = new.description.as_deref();
+        let words = (None, new.description.as_deref());
         attachments::take_drafts_on(conn, company_id, id, words, creator).await?;
         let mut workspace = creator.workspace.clone();
         if workspace == Default::default() {
@@ -16993,7 +16999,11 @@ impl Store {
              assignee_user_id = ?, updated_at = ? WHERE id = ?",
         )
         .bind(upd.title.unwrap_or(cur.title))
-        .bind(upd.description.clone().unwrap_or(cur.description))
+        .bind(
+            upd.description
+                .clone()
+                .unwrap_or_else(|| cur.description.clone()),
+        )
         .bind(upd.priority.unwrap_or(cur.priority).as_str())
         .bind(assignee_agent.map(|u| u.to_string()))
         .bind(assignee_user)
@@ -17002,7 +17012,8 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let words = upd.description.flatten();
-        attachments::take_drafts_on(&mut tx, company_id, id, words.as_deref(), &upd.by).await?;
+        let words = (cur.description.as_deref(), words.as_deref());
+        attachments::take_drafts_on(&mut tx, company_id, id, words, &upd.by).await?;
         if let Some(private) = upd.private {
             issue_privacy::set_issue_privacy_on(&mut tx, company_id, id, private, &upd.by).await?;
         }
@@ -17013,13 +17024,14 @@ impl Store {
         self.get_issue(id).await
     }
 
-    pub async fn delete_issue(&self, id: Uuid) -> StoreResult<()> {
+    /// Returns the files it had, which are to be removed too.
+    pub async fn delete_issue(&self, id: Uuid) -> StoreResult<Vec<attachments::Attachment>> {
         let mut tx = self.begin_write().await?;
         if let Some(why) = workspace_services::busy_with_task_on(&mut tx, id).await? {
             return Err(StoreError::Conflict(why.to_owned()));
         }
         workspace_choice::leave_on(&mut tx, id).await?;
-        attachments::drop_files_on(&mut tx, id).await?;
+        let files = attachments::drop_files_on(&mut tx, id).await?;
         let res = sqlx::query("DELETE FROM issues WHERE id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
@@ -17027,7 +17039,8 @@ impl Store {
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound(format!("issue {id}")));
         }
-        Ok(tx.commit().await?)
+        tx.commit().await?;
+        Ok(files)
     }
 
     pub async fn soft_delete_comment(

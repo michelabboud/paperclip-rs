@@ -4632,6 +4632,7 @@ mod tests {
                 "/api/invites/SECRETTOKEN/accept?token=SECRET",
                 "/api/invites/accept",
             ),
+            ("/api/invites/SECRETTOKEN/logo", "/api/invites/logo"),
             (
                 "/api/invites/SECRETTOKEN/onboarding",
                 "/api/invites/onboarding",
