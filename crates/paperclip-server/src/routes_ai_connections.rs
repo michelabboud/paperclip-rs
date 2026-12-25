@@ -57,7 +57,7 @@ const METHODS: [&str; 2] = ["subscription", "api_key"];
 const MEMBERSHIP_MSG: &str =
     "Connection management requires an active, eligible company membership.";
 /// Person id of the implicit local board (no user row).
-const LOCAL_BOARD: &str = "local-board";
+pub(crate) const LOCAL_BOARD: &str = "local-board";
 const MANAGER_PERMISSION: &str = "tools:manage_connections";
 const AI_CREDENTIAL_PATH: &str = "ai.credential";
 const CREDENTIAL_MISSING: &str = "ai_connection_credential_missing";
@@ -74,25 +74,25 @@ const ROUTING_MODEL_ID_MAX: usize = 256;
 const ROUTING_MODEL_LABEL_MAX: usize = 160;
 
 /// House path parse (routes_core precedent): bad uuid -> 404.
-fn company_path_uuid(raw: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn company_path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::resource_not_found())
 }
 
 /// Hyphenated UUIDs only, as zod accepts (`parse_str` alone also
 /// takes simple, braced and URN forms).
-fn canonical_uuid(raw: &str) -> Option<Uuid> {
+pub(crate) fn canonical_uuid(raw: &str) -> Option<Uuid> {
     (raw.len() == uuid::fmt::Hyphenated::LENGTH)
         .then(|| Uuid::parse_str(raw).ok())
         .flatten()
 }
 
 /// Step-1 D1 no-person ids (blank / sentinels never name a person).
-fn stampable(id: &str) -> bool {
+pub(crate) fn stampable(id: &str) -> bool {
     !(id.trim().is_empty() || id == "unknown" || id == LOCAL_BOARD)
 }
 
 /// Active membership role for a user principal (None = no active row).
-async fn active_role(
+pub(crate) async fn active_role(
     store: &Store,
     company_id: Uuid,
     user_id: &str,
@@ -212,15 +212,15 @@ async fn require_agent_authority(
 /// Guard outcome (plan D53 subset). `person` is always known:
 /// the guard rejects actors without a responsible person.
 #[derive(Debug)]
-struct AiPrincipal {
-    person: String,
-    manager: bool,
+pub(crate) struct AiPrincipal {
+    pub(crate) person: String,
+    pub(crate) manager: bool,
     viewer: bool,
 }
 
 /// TS managementGuard subset for purpose='ai' (plan D53).
 /// `configure` selects viewer denial; reads allow viewers.
-async fn ai_guard(
+pub(crate) async fn ai_guard(
     store: &Store,
     actor: &Actor,
     company_id: Uuid,
@@ -306,7 +306,7 @@ async fn ai_guard(
 /// Parsed `config.ai` metadata (TS aiConnectionMetadataSchema:
 /// provider + method enums, optional routing, strict keys —
 /// unknown keys fail the parse and the row is skipped upstream).
-fn ai_metadata(config_json: &str) -> Option<(String, String, Option<Value>)> {
+pub(crate) fn ai_metadata(config_json: &str) -> Option<(String, String, Option<Value>)> {
     let config: Value = serde_json::from_str(config_json).ok()?;
     let ai = config.get("ai")?;
     let obj = ai.as_object()?;
@@ -485,7 +485,7 @@ fn supports_usage(provider: &str, method: &str) -> bool {
 }
 
 /// TS canUseCredential.
-fn can_use(
+pub(crate) fn can_use(
     grant_kind: &str,
     subject_user_id: Option<&str>,
     person: &str,
@@ -562,7 +562,7 @@ fn account_json(
 }
 
 /// Grant id -> people it is limited to (absent = whole company).
-async fn grant_audiences(
+pub(crate) async fn grant_audiences(
     store: &Store,
     company_id: Uuid,
 ) -> Result<HashMap<String, Vec<String>>, ApiError> {
@@ -587,7 +587,7 @@ async fn grant_audiences(
 /// TS service.list: every AI account whose credential `person`
 /// may use, sorted by (id, grantId). Both GET routes read through
 /// this, so list and active-runs visibility cannot drift apart.
-async fn visible_accounts(
+pub(crate) async fn visible_accounts(
     store: &Store,
     company_id: Uuid,
     person: &str,
@@ -1415,7 +1415,7 @@ fn reconnect_error(code: &str) -> ApiError {
 /// value and version share one row here, so one read is never torn by
 /// a rotation (TS re-reads the version and retries). A match is not
 /// enough to open it: see [`credential_refusal`].
-async fn account_secret(
+pub(crate) async fn account_secret(
     store: &Store,
     company_id: Uuid,
     row: &AiConnectionRow,
@@ -1502,7 +1502,7 @@ async fn credential_refusal(
 /// Open the account's credential. Once its secret is known, success,
 /// refusal and decrypt failure each leave an audit event; a failed
 /// audit write does not fail the read (as in TS).
-async fn open_credential(
+pub(crate) async fn open_credential(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -1657,7 +1657,7 @@ pub fn routes() -> axum::Router<AppState> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::auth::BoardSource;
     use crate::routes_core;
@@ -1803,7 +1803,7 @@ mod tests {
         (connection_id, grant_id)
     }
 
-    fn session_board(user_id: Uuid, company_id: Uuid) -> Actor {
+    pub(crate) fn session_board(user_id: Uuid, company_id: Uuid) -> Actor {
         Actor::Board {
             user_id,
             source: BoardSource::Session,
@@ -2441,7 +2441,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     /// Records every (provider, key) it is asked about.
-    struct FakeVerifier {
+    pub(crate) struct FakeVerifier {
         outcome: Result<(), AiKeyFailure>,
         seen: Mutex<Vec<(String, String)>>,
     }
@@ -2454,7 +2454,7 @@ mod tests {
         }
     }
 
-    async fn create_state(
+    pub(crate) async fn create_state(
         outcome: Result<(), AiKeyFailure>,
     ) -> (AppState, Arc<FakeVerifier>, Uuid) {
         let (_router, mut state) = local_router().await;
@@ -2471,7 +2471,12 @@ mod tests {
         (state, fake, company.id)
     }
 
-    async fn person(state: &AppState, company_id: Uuid, email: &str, role: &str) -> Uuid {
+    pub(crate) async fn person(
+        state: &AppState,
+        company_id: Uuid,
+        email: &str,
+        role: &str,
+    ) -> Uuid {
         let user = state
             .store
             .create_user("P", email, None)
@@ -2481,7 +2486,7 @@ mod tests {
         user.id
     }
 
-    async fn post(
+    pub(crate) async fn post(
         state: &AppState,
         actor: Actor,
         company_id: Uuid,
@@ -2499,6 +2504,11 @@ mod tests {
             .await
             .expect("body");
         Ok(serde_json::from_slice(&bytes).expect("json"))
+    }
+
+    /// An account for the whole company.
+    pub(crate) fn shared(key: &str) -> Value {
+        with(personal(key), "ownership", json!("shared"))
     }
 
     fn personal(key: &str) -> Value {

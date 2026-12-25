@@ -2089,7 +2089,7 @@ fn parse_cost_range(
     Ok((from, to))
 }
 
-fn parse_cost_limit(query: &HashMap<String, String>) -> Result<usize, ApiError> {
+pub(crate) fn parse_cost_limit(query: &HashMap<String, String>) -> Result<usize, ApiError> {
     match query.get("limit") {
         None => Ok(100),
         Some(raw) if raw.trim().is_empty() => Ok(100),
@@ -2136,7 +2136,7 @@ fn report_date_bound(raw: &str, field: &str) -> Result<String, ApiError> {
 /// range defaults to the UTC month start through `as_of`; a
 /// single supplied bound leaves the other side unbounded. All
 /// failures are 400s with the TS texts.
-fn parse_cost_report_range(
+pub(crate) fn parse_cost_report_range(
     query: &HashMap<String, String>,
     as_of: time::OffsetDateTime,
 ) -> Result<(Option<String>, Option<String>), ApiError> {

@@ -26,6 +26,7 @@ pub mod bar_talks;
 pub mod built_in_agents;
 pub mod dashboard_talks;
 pub mod decision_history;
+pub mod decision_model;
 pub mod decision_queues;
 pub mod decision_training;
 pub mod execution_workspace_close;
@@ -688,6 +689,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0145_status_reports",
         include_str!("../migrations/0145_status_reports.sql"),
+    ),
+    (
+        "0146_decision_model",
+        include_str!("../migrations/0146_decision_model.sql"),
     ),
 ];
 
