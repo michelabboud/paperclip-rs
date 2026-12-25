@@ -32,6 +32,8 @@ Status: running, 2026-12-24. Covers four routes and what they need:
   account when that person signs in with it.
 - **R-9. An agent lists what the sign-ins of the organization reach**, those that whom it works for may use. In TS it
   also sees what only that person reaches, although nobody gave it their sign-in.
+- **R-11. Only the server notes which repository was chosen.** The id, address and privacy GitHub gave are kept in the
+  metadata of the workspace as in TS, but nobody can send them, imports included, and they go when the address changes.
 - **R-10. Consent ends when its person signs out or leaves**, and does not come back when they sign in again.
 - **R-8. A local installation without users gives none**, as it has no sign-ins of persons.
 

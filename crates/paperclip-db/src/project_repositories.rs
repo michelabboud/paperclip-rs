@@ -11,6 +11,8 @@ use serde_json::{Map, Value, json};
 pub(super) const ID: &str = "githubRepositoryId";
 const URL: &str = "githubRepositoryUrl";
 const PRIVATE: &str = "githubRepositoryPrivate";
+/// Only the server notes these: a sign-in may be used for what they name.
+pub(super) const CHOSEN: [&str; 3] = [ID, URL, PRIVATE];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChosenRepository {
@@ -46,14 +48,14 @@ impl ChosenRepository {
 
 fn without(metadata: &Value) -> Map<String, Value> {
     let mut metadata = metadata.as_object().cloned().unwrap_or_default();
-    for key in [ID, URL, PRIVATE] {
+    for key in CHOSEN {
         metadata.remove(key);
     }
     metadata
 }
 
 /// One address, however it is written.
-fn plain(address: &str) -> String {
+pub(super) fn plain(address: &str) -> String {
     let address = address.trim().trim_end_matches('/');
     let address = address.strip_suffix(".git").unwrap_or(address);
     address.to_ascii_lowercase()
@@ -88,6 +90,7 @@ fn steps(saved: &[Value], chosen: &[ChosenRepository]) -> (Vec<Step>, bool) {
                 name,
                 repo_url: Some(None),
                 metadata: Some(Some(without(&workspace["metadata"]))),
+                chosen: true,
                 ..WorkspaceChange::default()
             };
             steps.push(Step::Change(id_of(workspace), change));
@@ -114,6 +117,7 @@ fn steps(saved: &[Value], chosen: &[ChosenRepository]) -> (Vec<Step>, bool) {
                     name: Some(repository.full_name.clone()),
                     repo_url: moved.then(|| Some(repository.url.clone())),
                     metadata: Some(Some(repository.noted_in(metadata))),
+                    chosen: true,
                     ..WorkspaceChange::default()
                 };
                 steps.push(Step::Change(id_of(workspace), change));
@@ -122,6 +126,7 @@ fn steps(saved: &[Value], chosen: &[ChosenRepository]) -> (Vec<Step>, bool) {
             let metadata = repository.noted_in(&workspace["metadata"]);
             let change = WorkspaceChange {
                 metadata: Some(Some(metadata)),
+                chosen: true,
                 ..WorkspaceChange::default()
             };
             steps.push(Step::Change(id_of(workspace), change));
@@ -131,6 +136,7 @@ fn steps(saved: &[Value], chosen: &[ChosenRepository]) -> (Vec<Step>, bool) {
                 name: Some(repository.full_name.clone()),
                 repo_url: Some(Some(repository.url.clone())),
                 metadata: Some(Some(repository.noted_in(&Value::Null))),
+                chosen: true,
                 ..WorkspaceChange::default()
             }));
         }
@@ -294,6 +300,34 @@ mod tests {
         let end = WorkspaceJobEnd::default();
         store.finish_workspace_job(job.id(), &end).await.unwrap();
         drop(job);
+        // Nobody else says what was chosen, and another address is not it.
+        let said = |metadata: Value, address: Option<&str>| WorkspaceChange {
+            metadata: Some(metadata.as_object().cloned()),
+            repo_url: address.map(|address| Some(address.to_owned())),
+            ..WorkspaceChange::default()
+        };
+        let forged = said(json!({ ID: "9", "note": "x" }), None);
+        let now = store.update_project_workspace(place, two, &forged).await;
+        let now = now.unwrap().unwrap();
+        assert_eq!(
+            (&now["metadata"][ID], &now["metadata"]["note"]),
+            (&json!("2"), &json!("x"))
+        );
+        let new = said(json!({ ID: "9" }), Some("https://github.com/acme/else"));
+        let new = store.create_project_workspace(place, &new).await.unwrap();
+        assert!(new["metadata"][ID].is_null());
+        let new = parse_uuid("id", new["id"].as_str().unwrap()).unwrap();
+        store.delete_project_workspace(place, new).await.unwrap();
+        let moved = said(json!({ ID: "2" }), Some("https://github.com/acme/else"));
+        let now = store.update_project_workspace(place, two, &moved).await;
+        assert!(now.unwrap().unwrap()["metadata"][ID].is_null());
+        let mut back = said(json!({}), Some("https://github.com/acme/new"));
+        back.name = Some("acme/new".to_owned());
+        store
+            .update_project_workspace(place, two, &back)
+            .await
+            .unwrap();
+        set(&renamed, false, false).await.unwrap();
         // The folder stays without its repository.
         let now = set(&[], false, false).await.unwrap();
         assert_eq!(now.len(), 1);

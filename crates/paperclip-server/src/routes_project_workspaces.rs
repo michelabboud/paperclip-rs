@@ -350,6 +350,7 @@ impl WorkspaceBody {
             metadata: self.metadata,
             runtime_config: self.runtime_config,
             is_primary: self.is_primary,
+            chosen: false,
         })
     }
 }
