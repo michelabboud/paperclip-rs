@@ -31,7 +31,15 @@ const DEEPEST: usize = 64;
 const LONGEST_SLUG: usize = 200;
 const LONGEST_PATH: usize = 1000;
 /// How many agents one import makes at most. Each has files of its own.
-pub(crate) const MOST_AGENTS: usize = 1000;
+const MOST_AGENTS: usize = 1000;
+/// The same of projects, and of goals.
+const MOST_PROJECTS: usize = 1000;
+const MOST_TASKS: usize = 20_000;
+/// Comments, documents, workspaces and all else that settings have many of.
+/// Little of it becomes a lot, as what is not said is written down too.
+const MOST_PARTS: usize = 100_000;
+/// Of one file.
+const LARGEST_SETTINGS: usize = 16 * 1024 * 1024;
 const MOST_INPUTS: usize = 10_000;
 /// All files of all skills. One is of each skill that it is below.
 const MOST_SKILL_FILES: usize = 100_000;
@@ -200,6 +208,11 @@ struct Line<'t> {
 /// The part of YAML that packages are written in (TS `parseYamlFile`). It is
 /// not all of YAML on purpose, as another reader would find other values.
 fn settings(raw: &str) -> Result<Value, ApiError> {
+    if raw.len() > LARGEST_SETTINGS {
+        return Err(invalid(format!(
+            "The settings in one file of the package have more than {LARGEST_SETTINGS} bytes"
+        )));
+    }
     let lines = raw.split('\n').map(|line| Line {
         indent: line.len() - line.trim_start_matches(' ').len(),
         content: line.trim(),
@@ -314,16 +327,27 @@ fn number(raw: &str) -> Option<Value> {
     Some(Number::from_f64(number).map_or(Value::Null, Value::Number))
 }
 
+/// The head of a Markdown file, when it has one, and its text.
+fn halves(raw: &str) -> (Option<&str>, &str) {
+    let rest = raw.strip_prefix("---\n");
+    match rest.and_then(|rest| rest.split_once("\n---\n")) {
+        Some((head, body)) => (Some(head.trim()), body.trim()),
+        None => (None, raw.trim()),
+    }
+}
+
 /// The settings at the head of a Markdown file, and its text.
-pub(crate) fn document(raw: &str) -> Result<(Value, String), ApiError> {
+fn document(raw: &str) -> Result<(Value, String), ApiError> {
     let raw = raw.replace("\r\n", "\n");
-    let parts = raw
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n"));
-    Ok(match parts {
-        Some((head, body)) => (settings(head.trim())?, body.trim().to_owned()),
-        None => (json!({}), raw.trim().to_owned()),
-    })
+    let (head, body) = halves(&raw);
+    let head = head.map_or_else(|| Ok(json!({})), settings)?;
+    Ok((head, body.to_owned()))
+}
+
+/// Only the text of a Markdown file. Its settings are not read again.
+pub(crate) fn text_below(raw: &str) -> String {
+    let raw = raw.replace("\r\n", "\n");
+    halves(&raw).1.to_owned()
 }
 
 // -- fields --------------------------------------------------------------------
@@ -1155,6 +1179,51 @@ fn task(
     Ok(made)
 }
 
+/// How many parts settings have: all that is in lists, and what is known by a
+/// name and has settings of its own.
+fn parts(value: &Value) -> usize {
+    match value {
+        Value::Array(all) => all.len() + all.iter().map(parts).sum::<usize>(),
+        Value::Object(all) => {
+            let named = all.values().filter(|one| one.is_object()).count();
+            named + all.values().map(parts).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+/// See that there is not too much of anything.
+fn require_few(counts: &[(&str, usize)]) -> Result<(), ApiError> {
+    for (kind, count) in counts {
+        let most = match *kind {
+            "agents" => MOST_AGENTS,
+            "projects" | "goals" => MOST_PROJECTS,
+            _ => MOST_TASKS,
+        };
+        if *count > most {
+            let kind = if *kind == "issues" { "tasks" } else { *kind };
+            return Err(invalid(format!(
+                "One import brings in at most {most} {kind}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The same for a manifest that somebody sent as such, or that was read here.
+pub(crate) fn require_small(manifest: &Value) -> Result<(), ApiError> {
+    let count = |kind| (kind, manifest[kind].as_array().map_or(0, Vec::len));
+    require_few(&["agents", "projects", "goals", "issues"].map(count))?;
+    // What is read here says more than what it was read from.
+    let most = 2 * MOST_PARTS;
+    if parts(&manifest["issues"]) > most {
+        return Err(invalid(format!(
+            "The tasks have more than {most} comments and other parts"
+        )));
+    }
+    Ok(())
+}
+
 // -- the whole -------------------------------------------------------------------
 
 /// The files of one kind: those that the company names, and those that are
@@ -1209,6 +1278,11 @@ pub(crate) fn read(
         )));
     }
 
+    if parts(&more) > MOST_PARTS {
+        return Err(invalid(format!(
+            "The settings of the package have more than {MOST_PARTS} parts"
+        )));
+    }
     if items(&head["includes"]).count() > MOST_INCLUDES {
         return Err(invalid(format!(
             "The company names more than {MOST_INCLUDES} files"
@@ -1253,11 +1327,11 @@ pub(crate) fn read(
         }
     };
 
-    if agent_paths.len() > MOST_AGENTS {
-        return Err(invalid(format!(
-            "The package has more than {MOST_AGENTS} agents"
-        )));
-    }
+    require_few(&[
+        ("agents", agent_paths.len()),
+        ("projects", project_paths.len()),
+        ("issues", task_paths.len()),
+    ])?;
     let mut inputs = Vec::new();
     let mut take_inputs = |more: Vec<Value>| {
         inputs.extend(more);
@@ -1809,6 +1883,27 @@ routines:
         };
         assert!(read(&many(MOST_AGENTS, AGENT), None).is_ok());
         assert!(read(&many(MOST_AGENTS + 1, AGENT), None).is_err());
+        assert!(read(&many(MOST_PROJECTS + 1, PROJECT), None).is_err());
+        assert!(read(&many(MOST_TASKS + 1, TASK), None).is_err());
+        // Neither does what is in lists, or has a name.
+        let comments = "      - body: x\n".repeat(MOST_PARTS + 1);
+        let comments = format!("tasks:\n  a:\n    comments:\n{comments}");
+        let told = refused(&[company, (".paperclip.yaml", &comments)]);
+        assert!(told.contains("parts"), "{told}");
+        let one = settings("a:\n  b:\n    - x\n    - {\"c\": {\"d\": 1}}\n").unwrap();
+        assert_eq!(parts(&one), 4);
+        refused(&[
+            company,
+            (".paperclip.yaml", &"#".repeat(LARGEST_SETTINGS + 1)),
+        ]);
+        let sent = |kind: &str, count: usize| {
+            let all = vec![json!({}); count];
+            require_small(&json!({ kind: all })).is_ok()
+        };
+        assert!(sent("issues", MOST_TASKS) && !sent("issues", MOST_TASKS + 1));
+        assert!(sent("goals", MOST_PROJECTS) && !sent("goals", MOST_PROJECTS + 1));
+        let long = vec![json!("x"); 2 * MOST_PARTS];
+        assert!(require_small(&json!({ "issues": [{ "blockedBy": long }] })).is_err());
         // Each skill has those that are below it too.
         let path = |at: usize| (format!("{}{SKILL}", "a/".repeat(at)), json!(""));
         let nested = (0..460).map(path);
