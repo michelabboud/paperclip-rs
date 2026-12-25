@@ -881,4 +881,95 @@ mod tests {
         }
         w.clean_disk().await;
     }
+
+    #[tokio::test]
+    async fn words_without_trust_mark_their_drafts() {
+        use tower::ServiceExt;
+        let w = World::new().await;
+        let limits = json!({
+            "trustPreset": "low_trust_review",
+            "authorizationPolicy": { "trustBoundary": {
+                "mode": "low_trust_review",
+                "companyId": w.company,
+                "projectIds": [w.project],
+            } },
+        });
+        let id = w.writer.to_string();
+        w.run(
+            "UPDATE agents SET permissions = ? WHERE id = ?",
+            &[&limits.to_string(), &id],
+        )
+        .await;
+        let store = &w.state.store;
+        let key = crate::auth::hash_agent_key("key");
+        let key = store.insert_agent_key(w.writer, w.company, "t", &key, "user-1");
+        key.await.unwrap();
+        let send = async |method: &str, path: &str, body: Vec<u8>| {
+            let kind = match body.starts_with(b"--x") {
+                true => "multipart/form-data; boundary=x",
+                false => "application/json",
+            };
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "localhost")
+                .header("authorization", "Bearer key")
+                .header("content-type", kind)
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let app = crate::routes_issues::routes()
+                .merge(crate::routes_assets::routes(1 << 20))
+                .merge(crate::routes_company_artifacts_feedback::routes())
+                .with_state(w.state.clone());
+            let (status, _, body) = told(app.oneshot(request).await.unwrap()).await;
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+            )
+        };
+        let company = format!("/api/companies/{}", w.company);
+        let mut drafts = Vec::new();
+        for _ in 0..2 {
+            let form = form_bytes("a.png", "image/png", PNG, &[("namespace", "issues/drafts")]);
+            let path = format!("{company}/assets/images");
+            let (status, draft) = send("POST", &path, form).await;
+            assert_eq!(status, 201, "{draft}");
+            drafts.push(draft);
+        }
+        let new = json!({
+            "title": "New", "description": shows(&drafts[0]), "projectId": w.project,
+        });
+        let (status, made) = send(
+            "POST",
+            &format!("{company}/issues"),
+            new.to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(status, 201, "{made}");
+        let task: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&id, &task.to_string()],
+        )
+        .await;
+        let both = format!("{} {}", shows(&drafts[0]), shows(&drafts[1]));
+        let change = json!({ "description": both }).to_string().into_bytes();
+        let (status, changed) = send("PATCH", &format!("/api/issues/{task}"), change).await;
+        assert_eq!(status, 200, "{changed}");
+        let files = store.task_files(task).await.unwrap();
+        assert_eq!(files.len(), 2);
+        for file in &files {
+            assert!(is_low_trust_quarantined(file.source_trust.as_ref()));
+        }
+
+        // The list of what the company made has them for people alone.
+        let path = format!("{company}/artifacts");
+        let (status, list) = send("GET", &path, Vec::new()).await;
+        assert_eq!((status, &list["artifacts"]), (200, &json!([])), "{list}");
+        let app = crate::routes_company_artifacts_feedback::routes().with_state(w.state.clone());
+        let (_, _, list) = told(asked(app, "GET", &path, Vec::new()).await).await;
+        let list: Value = serde_json::from_slice(&list).unwrap();
+        assert_eq!(list["artifacts"].as_array().unwrap().len(), 2, "{list}");
+        w.clean_disk().await;
+    }
 }

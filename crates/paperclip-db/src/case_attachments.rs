@@ -8,7 +8,7 @@ use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
 use uuid::Uuid;
 
-use super::assets::{Asset, Doer, asset_from, insert_asset_on};
+use super::assets::{Asset, Doer, asset_from, insert_asset_on, require_open_run_on};
 use super::resource_visibility::{retain_case_sources_on, run_source_issue_on};
 use super::{Store, StoreError, StoreResult, parse_uuid, text};
 
@@ -158,6 +158,7 @@ impl Store {
         let company = file.company_id;
         let at = &file.created_at;
         let mut tx = self.begin_write().await?;
+        require_open_run_on(&mut tx, company, by, self.sqlite).await?;
         let found = sqlx::query("SELECT id FROM cases WHERE id = ? AND company_id = ?")
             .bind(case.to_string())
             .bind(company.to_string())

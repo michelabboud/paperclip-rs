@@ -9,7 +9,7 @@ use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
 use uuid::Uuid;
 
-use super::assets::{Asset, Doer, asset_from, insert_asset_on};
+use super::assets::{Asset, Doer, asset_from, insert_asset_on, require_open_run_on};
 use super::{IssueCreator, Store, StoreError, StoreResult, fmt_time, opt_text, parse_uuid, text};
 
 /// Whom the server takes for the author where nobody signs in.
@@ -312,6 +312,7 @@ impl Store {
         let stamp = file.created_at.clone();
         let trust = new.source_trust.map(Value::to_string);
         let mut tx = self.begin_write().await?;
+        require_open_run_on(&mut tx, file.company_id, by, self.sqlite).await?;
         let task = sqlx::query("SELECT id FROM issues WHERE id = ? AND company_id = ?")
             .bind(new.issue.to_string())
             .bind(company.clone())

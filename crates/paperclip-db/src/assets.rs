@@ -114,6 +114,32 @@ async fn is_attached_on(conn: &mut AnyConnection, id: &str) -> StoreResult<bool>
     Ok(found.is_some())
 }
 
+/// Whatever took long, a run that was cancelled meanwhile writes nothing more.
+pub(super) async fn require_open_run_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    by: &Doer,
+    is_sqlite: bool,
+) -> StoreResult<()> {
+    let Some(run) = by.run else {
+        return Ok(());
+    };
+    let lock = if is_sqlite { "" } else { " FOR SHARE" };
+    let sql = format!(
+        "SELECT status FROM heartbeat_runs WHERE id = ? AND company_id = ? AND agent_id = ?{lock}"
+    );
+    let status: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(run.to_string())
+        .bind(company.to_string())
+        .bind(by.agent.map(|agent| agent.to_string()))
+        .fetch_optional(&mut *conn)
+        .await?;
+    if status.is_none_or(|status| status == "cancelled") {
+        return Err(StoreError::Conflict("This run was cancelled".to_owned()));
+    }
+    Ok(())
+}
+
 impl Asset {
     /// Whether it was uploaded as a logo. All may see one, and it is deleted
     /// with the next, so no other file can be one.
