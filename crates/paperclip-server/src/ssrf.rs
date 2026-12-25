@@ -39,7 +39,8 @@ const PRIVATE_MSG: &str = "Remote MCP endpoint cannot target private or reserved
 const DNS_MSG: &str = "Remote MCP endpoint hostname could not be resolved";
 
 fn is_link_local(ip: IpAddr) -> bool {
-    match ip {
+    // Also when an IPv4 address is written as one of IPv6.
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             o[0] == 169 && o[1] == 254
@@ -281,6 +282,10 @@ mod tests {
         let err = guard_remote_endpoint("http://[fe80::1]/mcp", true)
             .await
             .expect_err("v6 link local denied");
+        assert!(err.to_string().contains("private"), "{err}");
+        let err = guard_remote_endpoint("http://[::ffff:169.254.169.254]/", true)
+            .await
+            .expect_err("mapped link local denied");
         assert!(err.to_string().contains("private"), "{err}");
         // Loopback allowed when private allowed (guard only).
         let ok = guard_remote_endpoint("http://127.0.0.1:8080/mcp", true)

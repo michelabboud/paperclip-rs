@@ -18,7 +18,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::Mutex;
 
 use crate::config::Config;
-use crate::ssrf::{allow_private_for, guard_remote_endpoint, guarded_request, pinned_client};
+use crate::ssrf::{guard_remote_endpoint, guarded_request, pinned_client};
 
 pub(crate) const USUAL_FEED: &str = "https://pages.paperclip.ing/announcements/v1/current.json";
 const TIME: Duration = Duration::from_secs(3);
@@ -249,15 +249,24 @@ fn is_only_visual(page: &str) -> bool {
         };
         rest = after;
         if opens_style {
-            // A style ends at the next tag, which can only be its own.
-            let end = rest.split_once('<').map(|(_, end)| end);
-            let is_end = end.and_then(|end| end.get(..6));
-            if !is_end.is_some_and(|end| end.eq_ignore_ascii_case("/style")) {
+            let Some(end) = end_of_style(rest) else {
                 return false;
-            }
+            };
+            rest = end;
         }
     }
     true
+}
+
+/// From the end of a style that has begun, if no other tag comes first. A `<`
+/// before what cannot begin one compares, as in `(width <= 40em)`.
+fn end_of_style(style: &str) -> Option<&str> {
+    let compares = |after: &str| after.starts_with([' ', '=']);
+    let mut signs = style.match_indices('<');
+    let (at, _) = signs.find(|(at, _)| !compares(&style[at + 1..]))?;
+    let end = &style[at..];
+    let is_end = end.get(..7)?.eq_ignore_ascii_case("</style");
+    is_end.then_some(end)
 }
 
 /// What follows a tag whose `<` was read, and whether it begins a style.
@@ -318,9 +327,7 @@ pub(crate) trait Remote: Send + Sync {
     ) -> Option<Answer>;
 }
 
-struct Internet {
-    may_be_private: bool,
-}
+struct Internet;
 
 #[async_trait]
 impl Remote for Internet {
@@ -333,8 +340,8 @@ impl Remote for Internet {
     ) -> Option<Answer> {
         let mut headers = vec![(ACCEPT, HeaderValue::from_static(kind))];
         headers.extend(mark.map(|mark| (IF_NONE_MATCH, mark)));
-        let place = guard_remote_endpoint(url.as_str(), self.may_be_private);
-        let place = place.await.ok()?;
+        // Never of the network the server is in, wherever that is.
+        let place = guard_remote_endpoint(url.as_str(), false).await.ok()?;
         let client = pinned_client(&place).ok()?;
         let get = reqwest::Method::GET;
         let answer = guarded_request(&client, get, &place.url, &headers, None, most);
@@ -382,6 +389,9 @@ pub(crate) struct Feed {
 
 impl Feed {
     pub fn of(config: &Config) -> Self {
+        if !config.announcements_enabled {
+            return Self::new(None, Box::new(Internet));
+        }
         let url = Url::parse(&config.announcements_feed_url).ok();
         let url = url.filter(|url| {
             let has_login = !url.username().is_empty() || url.password().is_some();
@@ -393,11 +403,7 @@ impl Feed {
                 "PAPERCLIP_ANNOUNCEMENTS_FEED_URL must be an https address without login or query"
             );
         }
-        let remote = Internet {
-            may_be_private: allow_private_for(config),
-        };
-        let url = url.filter(|_| config.announcements_enabled);
-        Self::new(url, Box::new(remote))
+        Self::new(url, Box::new(Internet))
     }
 
     fn new(url: Option<Url>, remote: Box<dyn Remote>) -> Self {
@@ -524,6 +530,7 @@ fn checked_asset(media: &Media, answer: Answer) -> Option<Asset> {
 pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex as SyncMutex};
 
     const PAGE: &str = "<!doctype html>\n<html><head><style>@keyframes a{to{opacity:.5}}\
@@ -531,21 +538,26 @@ pub(crate) mod tests {
                         <svg viewBox=\"0 0 1 1\"><circle cx=\"5\" cy='5' r='3' /></svg><br>\
                         </div></body></html>";
 
+    #[derive(Default)]
+    struct Shelved {
+        /// By path: the status, the type and the bytes.
+        files: HashMap<String, (u16, &'static str, Vec<u8>)>,
+        asked: Vec<String>,
+    }
+
     /// What is at each path, and what was asked for.
     #[derive(Default, Clone)]
-    pub(crate) struct Shelf(
-        Arc<SyncMutex<(Vec<(String, u16, &'static str, Vec<u8>)>, Vec<String>)>>,
-    );
+    pub(crate) struct Shelf(Arc<SyncMutex<Shelved>>);
 
     impl Shelf {
         pub fn put(&self, path: &str, status: u16, kind: &'static str, bytes: &[u8]) {
             let mut all = self.0.lock().unwrap();
-            all.0.retain(|(known, ..)| known != path);
-            all.0.push((path.to_owned(), status, kind, bytes.to_vec()));
+            let file = (status, kind, bytes.to_vec());
+            all.files.insert(path.to_owned(), file);
         }
 
         fn asked(&self) -> Vec<String> {
-            std::mem::take(&mut self.0.lock().unwrap().1)
+            std::mem::take(&mut self.0.lock().unwrap().asked)
         }
 
         pub fn feed(&self) -> Feed {
@@ -600,8 +612,8 @@ pub(crate) mod tests {
             most: usize,
         ) -> Option<Answer> {
             let mut all = self.0.lock().unwrap();
-            all.1.push(url.path().to_owned());
-            let (_, status, kind, bytes) = all.0.iter().find(|(path, ..)| path == url.path())?;
+            all.asked.push(url.path().to_owned());
+            let (status, kind, bytes) = all.files.get(url.path())?;
             let is_known = mark.is_some_and(|mark| mark.as_bytes() == b"\"1\"") && *status == 200;
             (bytes.len() <= most).then(|| Answer {
                 status: if is_known { 304 } else { *status },
@@ -660,6 +672,35 @@ pub(crate) mod tests {
         shelf.asked();
         assert_eq!(none.current().await, None);
         assert!(shelf.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_feed_is_on_the_internet() {
+        let feed = |address: &str, enabled: &str| {
+            let config = Config::from_getter(|name| match name {
+                "PAPERCLIP_ANNOUNCEMENTS_FEED_URL" => Some(address.to_owned()),
+                "PAPERCLIP_ANNOUNCEMENTS_ENABLED" => Some(enabled.to_owned()),
+                _ => None,
+            });
+            Feed::of(&config.unwrap()).url.map(String::from)
+        };
+        assert_eq!(feed("", "").as_deref(), Some(USUAL_FEED));
+        let other = "https://news.test/a.json";
+        assert_eq!(feed(other, "true").as_deref(), Some(other));
+        assert_eq!(feed(other, "false"), None);
+        for wrong in [
+            "http://news.test/a.json",
+            "https://a@news.test/a.json",
+            "https://news.test/a.json?a=1",
+            "news",
+        ] {
+            assert_eq!(feed(wrong, ""), None, "{wrong}");
+        }
+        for inside in ["https://127.0.0.1/a.json", "https://10.0.0.1/a.json"] {
+            let url = Url::parse(inside).unwrap();
+            let answer = Internet.get(&url, "application/json", None, 1).await;
+            assert!(answer.is_none(), "{inside}");
+        }
     }
 
     #[tokio::test]
@@ -756,7 +797,7 @@ pub(crate) mod tests {
     fn an_animation_has_only_shapes_and_styles() {
         assert!(is_only_visual(PAGE));
         assert!(is_only_visual(
-            "<STYLE>a{}</STYLE><P\nID='a'\tclass=\"b\">1 > 0</P >"
+            "<STYLE>@media (1em <= width < 40em){a{}}</STYLE><P\nID='a'\tclass=\"b\">1 > 0</P >"
         ));
         for wrong in [
             "<script>1</script>",
@@ -785,6 +826,8 @@ pub(crate) mod tests {
             "</div class='a'>",
             "<style><i></i></style>",
             "<style>a{}",
+            "<style>a < b",
+            "<style>a <!-- b</style>",
             "<style/>",
             "<style>a{}</div>",
             "<div\u{b}class='a'>",

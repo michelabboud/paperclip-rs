@@ -4,6 +4,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
@@ -26,6 +27,14 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/announcements/{id}/image", get(image))
         .route("/api/announcements/{id}/animation", get(animation))
         .route("/api/announcements/{id}/dismiss", post(dismiss))
+        .route_layer(map_response(unkept))
+}
+
+/// Nothing of it is kept on the way, refusals included.
+async fn unkept(mut answer: Response) -> Response {
+    let value = HeaderValue::from_static("private, no-store");
+    answer.headers_mut().insert(header::CACHE_CONTROL, value);
+    answer
 }
 
 fn known_id(id: &str) -> Result<&str, ApiError> {
@@ -33,7 +42,7 @@ fn known_id(id: &str) -> Result<&str, ApiError> {
     is_id(id).then_some(id).ok_or_else(wrong)
 }
 
-async fn current(State(state): State<AppState>, actor: Actor) -> Result<Response, ApiError> {
+async fn current(State(state): State<AppState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     actor.require_board()?;
     let mut shown = state.announcements.current().await;
     if let Some(card) = &shown {
@@ -43,8 +52,7 @@ async fn current(State(state): State<AppState>, actor: Actor) -> Result<Response
             shown = None;
         }
     }
-    let uncached = [(header::CACHE_CONTROL, "private, no-store")];
-    Ok((uncached, Json(json!(shown))).into_response())
+    Ok(Json(json!(shown)))
 }
 
 fn sent(asset: Option<Asset>, what: &str) -> Result<Response, ApiError> {
@@ -52,7 +60,6 @@ fn sent(asset: Option<Asset>, what: &str) -> Result<Response, ApiError> {
     let asset = asset.ok_or_else(none)?;
     let headers = [
         (header::CONTENT_TYPE, asset.kind),
-        (header::CACHE_CONTROL, "private, no-store"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ];
     Ok((headers, asset.bytes).into_response())
@@ -120,16 +127,14 @@ async fn dismiss(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes_assets::tests::told;
+    use crate::routes_assets::tests::{asked, told};
     use crate::routes_summary_slots::tests::{World, status_of};
     use crate::services::announcement_feed::tests::Shelf;
 
     impl World {
         async fn news(&self, by: &Actor) -> Value {
             let answer = current(State(self.state.clone()), by.clone()).await;
-            let (_, headers, body) = told(answer.unwrap()).await;
-            assert_eq!(headers["cache-control"], "private, no-store");
-            serde_json::from_slice(&body).unwrap()
+            answer.unwrap().0
         }
 
         async fn closes_news(&self, by: &Actor, id: &str, company: Uuid) -> Result<(), ApiError> {
@@ -203,5 +208,20 @@ mod tests {
             assert_eq!(status_of(shown), status, "{id}");
         }
         assert_eq!(status_of(current(state(), agent).await), 403);
+    }
+
+    #[tokio::test]
+    async fn nothing_of_it_is_kept_on_the_way() {
+        let mut w = World::new().await;
+        let shelf = Shelf::default();
+        shelf.announce("teams");
+        w.state.announcements = shelf.feed().into();
+        for (path, status) in [("current", 200), ("teams/image", 200), ("other/image", 404)] {
+            let app = routes().with_state(w.state.clone());
+            let path = format!("/api/announcements/{path}");
+            let answer = asked(app, "GET", &path, Vec::new()).await;
+            assert_eq!(answer.status(), status, "{path}");
+            assert_eq!(answer.headers()["cache-control"], "private, no-store");
+        }
     }
 }
