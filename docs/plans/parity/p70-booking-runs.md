@@ -17,13 +17,21 @@ nothing, under a key that is there once. What is left is tried again each minute
 
 **Decisions.**
 - **RB-a** Who is billed is told from the environment of the run, as in TS: without a key it is the plan (`subscription_included`), which costs nothing more.
+  Claude also says itself which key it used, and that overrules it.
 - **RB-b** `ANTHROPIC_AUTH_TOKEN` means somebody between, whose prices nobody knows (`unknown`), and what Claude says it cost counts. TS takes it for a plan,
-  so that a budget would never stop such an agent. Google's cloud (`CLAUDE_CODE_USE_VERTEX`) is paid by use, as Amazon's is.
+  so that a budget would never stop such an agent. Google's cloud (`CLAUDE_CODE_USE_VERTEX`) is paid by use, as Amazon's is,
+  and so are all other clouds that Claude knows, a profile of its console, and a gateway. An address other than Anthropic's own is `unknown`, too.
 - **RB-c** A run with a model and without a price is `unpriced`. TS estimates some from lists of prices; that comes later.
 - **RB-d** Only a run that reported something is booked. TS also books an empty line for each run of a program without a model.
 - **RB-e** What this server had to say too late, as another took the run over, is kept and booked once the run is over.
 - **RB-f** No entry in the feed for each cost (`cost.reported` in TS), as none was made until now. Asking to book again is there.
+- **RB-h** A price of more than 100,000 dollars for one run is taken for none (`unpriced`), and more tokens than the column holds are cut, as sums of such
+  numbers would make every report fail.
+- **RB-i** By hand nobody can book a cost under the key of a run.
 - **RB-g** Runs that were booked before this keep their one line (`run:<id>`).
+
+**Known limit.** A cloud, a token or an address that is only in the settings of Claude on this machine (`~/.claude/settings.json`) is not seen: such a run
+counts as one of the plan.
 
 **Not here.** Corrections of costs (P71). Costs that arrive after a run was booked, lists of prices, and holding money back while a run works.
 
