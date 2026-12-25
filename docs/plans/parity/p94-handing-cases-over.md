@@ -13,7 +13,7 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p94-handin
 2. *To an agent.* In one step: make the case and its main task where they are missing (with the workflow and first documents), or take the one that is named; write the instructions as a comment; save the handoff. When no run works on the task it is given over at once,
    else it waits (`awaiting_release`) until that run is over and its folder is free.
 3. *Delivering.* Every few seconds, and at once after a request, open handoffs are looked at: given over when their run is over (all is checked anew then), then the new agent is woken. A lease keeps two servers apart; after failures it waits 5 to 60 seconds. What was overtaken by a newer decision is cancelled.
-4. *The run that handed over* must end its turn. It can no longer write to the task (409). If it does not end by itself it is stopped after a while.
+4. *The run that handed over* must end its turn. No request of it that changes something is answered any more (409), but for its costs and what it says about its work. If it does not end by itself it is stopped after a while.
 5. *Done.* A handoff to `done` waits (`awaiting_completion`) until the main task is done in the usual way, then the case is done with it.
 6. *Newer decisions.* Whoever changes the assignee, cancels or blocks the task meanwhile cancels the open handoff. Agents close or reopen a case with a main task only through these.
 
@@ -27,6 +27,8 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p94-handin
 **Decisions.**
 - **CH-a** What they came with (key, sign-in, run) is kept with the handoff, as for scheduled posts, and has to be good still when the task is given over later. If not, the handoff waits and says why, until it is or somebody calls it off.
 - **CH-c** (as TS) `POST /companies/:id/cases` without a key goes on updating the oldest case of that type without a key, also when more are there now.
-- **CH-b** (differs from TS) Deleting a task lets go of its case and removes its handoffs. TS refuses to delete the task.
+- **CH-b** (as TS) The main task of a case cannot be deleted. Who may read the case is asked of that task too, so that nobody could any more. It can be cancelled.
+- **CH-d** While a task is on its way to another agent no run begins on it, whoever asks for that, also while cases are off. Calling the handoff off ends that.
+- **CH-e** Agents can hand a task on until it had 30 runs without a person, as for other ways to wake each other. TS has no such limit.
 
 **Checks.** `routes_case_handoffs.rs`, `paperclip-db/src/case_handoffs.rs`.

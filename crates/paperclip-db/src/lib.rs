@@ -5253,6 +5253,11 @@ impl Store {
         {
             return Ok(issue);
         }
+        if case_handoffs::is_on_its_way(conn, issue_id).await? {
+            return Err(StoreError::Conflict(format!(
+                "issue {issue_id} is being handed to another agent"
+            )));
+        }
         let news = tree_control::news_of_task(conn, run.id).await?;
         if issue.status == IssueStatus::Backlog && news == tree_control::TaskNews::Given {
             return Err(StoreError::Conflict(format!(
@@ -13032,7 +13037,7 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?
                 .is_some();
-                if fenced {
+                if fenced || case_handoffs::is_on_its_way(&mut tx, issue_id).await? {
                     continue;
                 }
                 if let Some(gate) = tree_control::run_pause_gate(&mut tx, &run, issue_id).await? {
@@ -17094,6 +17099,18 @@ impl Store {
         let mut tx = self.begin_write().await?;
         if let Some(why) = workspace_services::busy_with_task_on(&mut tx, id).await? {
             return Err(StoreError::Conflict(why.to_owned()));
+        }
+        // Who may read the case is asked of this task too. Without it nobody
+        // could any more.
+        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cases WHERE work_issue_id = ?")
+            .bind(id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+        if cases > 0 {
+            return Err(StoreError::Conflict(
+                "A case is worked on in this task, so it cannot be deleted. Cancel it instead"
+                    .to_owned(),
+            ));
         }
         workspace_choice::leave_on(&mut tx, id).await?;
         let files = attachments::drop_files_on(&mut tx, id).await?;

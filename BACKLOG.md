@@ -234,6 +234,9 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Costs · What a run cost that is not booked yet counts in the present month, also when it ran in the last one. Source: review of P93. Status: open.
 - 2026-12-26 · Costs · On Postgres, booking a run and judging budgets would take their locks in opposite order. The migrations do not run there yet. Source: review of P93. Status: open.
 - 2026-12-26 · Cases · A handoff that a newer decision overtook is called off only when it is looked at next, up to a minute later, not together with that decision as in TS. Until then a case shows it as open. Source: P94. Status: open.
+- 2026-12-26 · Cases · A handoff that a person asks for is not refused when the policy of a task it comes from, or a run that wrote there, was without trust; only marked tasks, documents and agents are looked at (TS looks at all). Source: review of P94. Status: open.
+- 2026-12-26 · Cases · While cases are off, a run that handed its task over is not ended after two minutes. Source: review of P94. Status: open.
+- 2026-12-26 · Cases · An agent cannot pass on a private main task, as with other private tasks, so that such a case stops at its first agent until a person hands it on. Source: review of P94. Status: open.
 - 2026-12-26 · Cases · `taskRollup` of a case is still null, and a run is not told more of its case than the comment and the workflow document (TS `case-context.ts`). Source: P94. Status: open.
 - 2026-12-26 · Costs · A run that can never be booked holds its money for ever, so that others wait without end and nobody is told. Tell the board after some tries. Source: review of P92. Status: open.
 - 2026-12-26 · Costs · Questions about budgets that an older version asked for each agent stay open when the agent goes on; they do nothing any more. Source: review of P92. Status: open.

@@ -102,6 +102,15 @@ pub(crate) async fn require_trust(
     }
 }
 
+pub(crate) fn must_end() -> ApiError {
+    ApiError::detailed(
+        StatusCode::CONFLICT,
+        "This run handed off the task and must end its turn",
+        "case_handoff_yield_required",
+        json!({}),
+    )
+}
+
 /// Refuse what a run still wants to do to a task that it gave to another agent.
 async fn has_not_given_away(
     state: &AppState,
@@ -111,12 +120,7 @@ async fn has_not_given_away(
     if let Some(run) = run
         && state.store.is_given_away(run, task).await?
     {
-        return Err(ApiError::detailed(
-            StatusCode::CONFLICT,
-            "This run handed off the task and must end its turn",
-            "case_handoff_yield_required",
-            json!({}),
-        ));
+        return Err(must_end());
     }
     Ok(())
 }
@@ -167,7 +171,7 @@ fn refuse_to_act_for_another() -> ApiError {
     )
 }
 
-fn too_many(what: String, code: &'static str, (count, most): (i64, i64)) -> ApiError {
+pub(super) fn too_many(what: String, code: &'static str, (count, most): (i64, i64)) -> ApiError {
     let details = json!({ "count": count, "cap": most });
     ApiError::detailed(StatusCode::TOO_MANY_REQUESTS, what, code, details)
 }

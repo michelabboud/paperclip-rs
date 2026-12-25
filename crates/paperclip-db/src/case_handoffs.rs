@@ -24,6 +24,7 @@ use super::{
 
 /// The document of a task that says how its case is worked on.
 pub const WORKFLOW: &str = "workflow";
+pub(super) const ON_ITS_WAY: &str = "('awaiting_release', 'pending_dispatch')";
 const OPEN: &str = "('awaiting_release', 'pending_dispatch', 'awaiting_completion')";
 const OVER: &str = "('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')";
 /// So long one server looks after a handoff before another one may.
@@ -83,8 +84,9 @@ pub enum CaseOf<'a> {
 }
 
 pub enum TaskOf<'a> {
-    /// One that is there, and how often its status or assignee changed.
-    There(Uuid, i64),
+    /// One that is there, how often its status or assignee changed, and what
+    /// is to be written there.
+    There(Uuid, i64, &'a [NewDocument]),
     New(Box<NewIssue>, &'a [NewDocument]),
 }
 
@@ -286,7 +288,6 @@ struct CaseRow {
     workflow: Option<Uuid>,
     version: i64,
     status: String,
-    title: String,
 }
 
 struct TaskRow {
@@ -330,7 +331,7 @@ impl TaskRow {
 
 async fn case_on(conn: &mut AnyConnection, company: Uuid, id: Uuid) -> StoreResult<CaseRow> {
     let row = sqlx::query(
-        "SELECT id, work_issue_id, phase, workflow_id, handoff_version, status, title \
+        "SELECT id, work_issue_id, phase, workflow_id, handoff_version, status \
          FROM cases WHERE company_id = ? AND id = ?",
     )
     .bind(company.to_string())
@@ -345,7 +346,6 @@ async fn case_on(conn: &mut AnyConnection, company: Uuid, id: Uuid) -> StoreResu
         workflow: opt_uuid(&row, "workflow_id")?,
         version: int(&row, "handoff_version")?,
         status: text(&row, "status")?,
-        title: text(&row, "title")?,
     })
 }
 
@@ -691,6 +691,18 @@ enum Who<'a> {
     Server,
 }
 
+/// Whether a task is on its way to another agent, so that no run may begin on
+/// it. That is over as soon as its new agent was woken.
+pub(super) async fn is_on_its_way(conn: &mut AnyConnection, task: Uuid) -> StoreResult<bool> {
+    let sql =
+        format!("SELECT COUNT(*) FROM case_handoffs WHERE issue_id = ? AND state IN {ON_ITS_WAY}");
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(task.to_string())
+        .fetch_one(conn)
+        .await?;
+    Ok(count > 0)
+}
+
 impl Store {
     /// Say in the history of the case and in the feed what happened.
     async fn tell_handoff_on(
@@ -863,7 +875,7 @@ impl Store {
         };
         let is_known = matches!(new.task, TaskOf::There(..));
         let id = match &new.task {
-            TaskOf::There(id, _) => *id,
+            TaskOf::There(id, _, _) => *id,
             TaskOf::New(issue, documents) => {
                 if case.task.is_some() {
                     return Err(Refused::Conflict(CASE_CHANGED));
@@ -878,7 +890,7 @@ impl Store {
             }
         };
         let task = task_on(&mut tx, company, id).await?;
-        if let TaskOf::There(_, version) = new.task {
+        if let TaskOf::There(_, version, _) = new.task {
             if task.version != version {
                 return Err(Refused::Conflict(TASK_CHANGED));
             }
@@ -921,6 +933,11 @@ impl Store {
         fits_on(&mut tx, company, case.id, (id, &task)).await?;
         retain_case_sources_on(&mut tx, company, case.id, None, Some(id), &[]).await?;
         link_on(&mut tx, company, (case.id, id), actor.by.run_id).await?;
+        if let TaskOf::There(_, _, documents) = new.task {
+            for document in documents {
+                write_on(&mut tx, (company, id), document, None, &actor.by).await?;
+            }
+        }
         let handoff = save_on(&mut tx, new, &case, (id, &task)).await?;
         if !would_read_on(&mut tx, &handoff).await? {
             return Err(Refused::Forbidden("Recipient cannot access the case"));
@@ -1012,10 +1029,10 @@ impl Store {
         }
         let handoff = found_on(&mut tx, id).await?;
         // The server can have stopped right after it woke the agent, which goes
-        // on with the task since.
+        // on with the task since. A wake that was skipped woke nobody.
         let woken: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM agent_wakeup_requests WHERE company_id = ? \
-               AND idempotency_key = ?",
+               AND idempotency_key = ? AND status <> 'skipped'",
         )
         .bind(company.to_string())
         .bind(handoff.wake_key())
@@ -1259,6 +1276,18 @@ impl Store {
         rows.iter().map(Handoff::from_row).collect()
     }
 
+    /// Whether this run gave away the task it worked on.
+    pub async fn has_given_away(&self, run: Uuid) -> StoreResult<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM case_handoffs WHERE source_run_id = ? \
+               AND destination_kind = 'agent' AND state <> 'cancelled'",
+        )
+        .bind(run.to_string())
+        .fetch_one(self.pool())
+        .await?;
+        Ok(count > 0)
+    }
+
     /// Whether this run gave away this task, so that it has to end.
     pub async fn is_given_away(&self, run: Uuid, task: Uuid) -> StoreResult<bool> {
         let count: i64 = sqlx::query_scalar(
@@ -1295,7 +1324,7 @@ impl Store {
     }
 
     /// Which agents wrote in the history of a case or its documents, and
-    /// whether something there is by one without trust.
+    /// whether something there, or a task it came from, is by one without trust.
     pub async fn writers_of_case(&self, case: Uuid) -> StoreResult<(BTreeSet<Uuid>, bool)> {
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT actor_agent_id FROM case_events WHERE case_id = ? \
@@ -1312,9 +1341,16 @@ impl Store {
         .fetch_all(self.pool())
         .await?;
         let untrusted: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM case_documents t JOIN documents d ON d.id = t.document_id \
-             WHERE t.case_id = ? AND d.source_trust IS NOT NULL",
+            "SELECT COUNT(*) FROM (SELECT d.id FROM case_documents t \
+                 JOIN documents d ON d.id = t.document_id \
+                 WHERE t.case_id = ? AND d.source_trust IS NOT NULL \
+               UNION ALL SELECT i.id FROM case_access_sources s \
+                 JOIN issues i ON i.id = s.source_id AND i.company_id = s.company_id \
+                 WHERE s.case_id = ? AND s.source_kind = 'issue' \
+                   AND (JSON_EXTRACT(i.source_trust, '$.level') = 'untrusted' \
+                     OR JSON_EXTRACT(i.source_trust, '$.disposition') = 'quarantined')) q",
         )
+        .bind(case.to_string())
         .bind(case.to_string())
         .fetch_one(self.pool())
         .await?;

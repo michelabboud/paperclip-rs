@@ -17,9 +17,11 @@ use paperclip_domain::{HeartbeatRun, Issue, IssueStatus, now};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::task_giving::too_many;
 use super::{fast_responses, heartbeat};
 use crate::AppState;
 use crate::auth::Actor;
+use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
 
@@ -318,29 +320,62 @@ async fn send(state: &AppState, actor: &Actor, call: Call) {
 /// Whether agents have gone on for so long on a task without a person that this
 /// one is not woken by another. Whoever says something there starts it again.
 async fn is_among_agents(state: &AppState, actor: &Actor, call: &Call) -> bool {
-    if !matches!(actor, Actor::Agent { .. }) {
-        return false;
-    }
-    let runs = state.store.runs_without_a_person(call.company, call.task);
-    let runs = match runs.await {
-        Ok(runs) => runs,
+    let of = (call.company, call.agent, call.task);
+    match too_long(state, actor, of, &call.why["wakeReason"]).await {
+        Ok(runs) => runs.is_some(),
         Err(err) => {
             tracing::warn!(%err, issue = %call.task, "how long agents go on is not known");
-            return false;
+            false
         }
-    };
+    }
+}
+
+/// How many runs a task had without a person, when that is too many for an
+/// agent to have another one woken. The log says so then.
+async fn too_long(
+    state: &AppState,
+    actor: &Actor,
+    (company, agent, task): (Uuid, Uuid, Uuid),
+    why: &Value,
+) -> Result<Option<i64>, StoreError> {
+    if !matches!(actor, Actor::Agent { .. }) {
+        return Ok(None);
+    }
+    let runs = state.store.runs_without_a_person(company, task).await?;
     if runs < MOST_AMONG_AGENTS {
-        return false;
+        return Ok(None);
     }
     let details = json!({
-        "agentId": call.agent,
-        "wakeReason": call.why["wakeReason"],
+        "agentId": agent,
+        "wakeReason": why,
         "runs": runs,
         "cap": MOST_AMONG_AGENTS,
     });
-    let (entity, action) = (("issue", call.task), "issue.wake_held_back");
-    note_change(state, actor, call.company, action, entity, &details).await;
-    true
+    let (entity, action) = (("issue", task), "issue.wake_held_back");
+    note_change(state, actor, company, action, entity, &details).await;
+    Ok(Some(runs))
+}
+
+/// Refuse an agent to give a task with its case to that other one, when agents
+/// did so for too long.
+pub(crate) async fn may_go_on(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+    to: Uuid,
+) -> Result<(), ApiError> {
+    let of = (task.company_id, to, task.id);
+    match too_long(state, actor, of, &json!("case_handoff")).await? {
+        None => Ok(()),
+        Some(runs) => Err(too_many(
+            format!(
+                "This task had {runs} runs without a person. Say on it what should happen, and \
+                 wait for one."
+            ),
+            "agent_run_cap_exceeded",
+            (runs, MOST_AMONG_AGENTS),
+        )),
+    }
 }
 
 async fn is_seen(state: &AppState, actor: &Actor, call: &Call) -> Result<bool, StoreError> {
