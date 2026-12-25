@@ -531,7 +531,7 @@ mod tests {
         }
 
         /// The titles of what is there.
-        async fn titles(&self, key: &str, query: &str) -> Vec<String> {
+        async fn thread_titles(&self, key: &str, query: &str) -> Vec<String> {
             let (status, told) = self.threads_in(key, query).await;
             assert_eq!(status, 200, "{told}");
             let all = told["items"].as_array().unwrap();
@@ -541,7 +541,7 @@ mod tests {
         }
 
         /// What the log says, without who did it.
-        async fn logged(&self) -> Vec<(String, Value)> {
+        async fn board_log(&self) -> Vec<(String, Value)> {
             let sql = "SELECT event_type, payload FROM board_events ORDER BY seq";
             let rows: Vec<(String, String)> = sqlx::query_as(sql)
                 .fetch_all(self.state.store.pool())
@@ -614,7 +614,12 @@ mod tests {
         let (_, task) = w.posts(&key, task).await;
         assert_eq!(task["isPassivePost"], false);
         assert_eq!(task["cursor"], "evt_3");
-        let kinds: Vec<String> = w.logged().await.into_iter().map(|(kind, _)| kind).collect();
+        let kinds: Vec<String> = w
+            .board_log()
+            .await
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
         assert_eq!(kinds, ["thread.posted", "task.created", "task.ready"]);
 
         // They are not among the tasks that everybody looks at.
@@ -641,7 +646,7 @@ mod tests {
         }
         let blocks = json!({ "channel": "ops", "title": "x", "blocks": [{}] });
         assert_eq!(w.posts(&key, blocks).await.0, 422);
-        assert_eq!(w.logged().await.len(), 4);
+        assert_eq!(w.board_log().await.len(), 4);
     }
 
     #[tokio::test]
@@ -667,7 +672,7 @@ mod tests {
             assert_eq!(his.0, if channel == "team" { 200 } else { 409 });
             assert_eq!(his.1.get("title").is_some(), channel == "team");
         }
-        assert_eq!(w.logged().await.len(), 2);
+        assert_eq!(w.board_log().await.len(), 2);
 
         // The answer to it can get lost, and the agent be gone since.
         let post = json!({
@@ -692,7 +697,7 @@ mod tests {
             "tagLabels": [key],
         });
         assert_eq!(w.posts(&ann, post).await.0, 201);
-        let all = w.logged().await;
+        let all = w.board_log().await;
         assert_eq!(all.len(), 2);
         for (kind, told) in all {
             assert!(told["kvLabels"].get("env").is_some(), "{kind}");
@@ -720,7 +725,7 @@ mod tests {
         assert_eq!((none.0, &none.1["items"]), (200, &json!([])));
         let at = format!("/api/issues/{}", id_in(&told["id"]));
         assert_eq!(asks(&w, Some(&ben), ("GET", &at), json!({})).await.0, 404);
-        assert_eq!(w.titles(&ann, "channel=secret").await, ["Plan"]);
+        assert_eq!(w.thread_titles(&ann, "channel=secret").await, ["Plan"]);
 
         // A member reads it, and an agent gets a task there once it is one.
         let mut task = post("Do it");
@@ -734,9 +739,12 @@ mod tests {
             let added = asks(&w, Some(&ann), ("POST", &at), member).await;
             assert_eq!(added.0, 201);
         }
-        assert_eq!(w.titles(&ben, "channel=secret").await, ["Plan"]);
+        assert_eq!(w.thread_titles(&ben, "channel=secret").await, ["Plan"]);
         assert_eq!(w.posts(&ann, task).await.0, 201);
-        assert_eq!(w.titles(&ben, "channel=secret/").await, ["Do it", "Plan"]);
+        assert_eq!(
+            w.thread_titles(&ben, "channel=secret/").await,
+            ["Do it", "Plan"]
+        );
     }
 
     #[tokio::test]
@@ -762,7 +770,7 @@ mod tests {
             post["title"] = json!(title);
             assert_eq!(w.posts(&key, post).await.0, 201);
         }
-        let found = async |query: &str| w.titles(&key, query).await;
+        let found = async |query: &str| w.thread_titles(&key, query).await;
         assert_eq!(found("channel=a").await, ["Three", "One"]);
         assert_eq!(found("channel=a/").await, ["Three", "Two", "One"]);
         assert_eq!(found("channel=a/&label=env").await, ["Three", "Two", "One"]);
@@ -810,7 +818,7 @@ mod tests {
         assert_eq!(w.posts(&poster, post("team/a", "todo")).await.0, 403);
         assert_eq!(w.posts(&poster, post("ops", "backlog")).await.0, 403);
         assert_eq!(w.threads_in(&poster, "channel=ops").await.0, 403);
-        assert_eq!(w.titles(&poster, "channel=team/").await, ["x"]);
+        assert_eq!(w.thread_titles(&poster, "channel=team/").await, ["x"]);
 
         // As an agent it says so.
         let told = w.connects(&plain(&w.ann), json!({ "name": "Tool" })).await;
