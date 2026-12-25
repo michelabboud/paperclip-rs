@@ -48,6 +48,7 @@ pub mod fast_responses;
 pub mod feedback_votes;
 pub mod grant_renewal;
 pub mod import_transfers;
+mod imported_skills;
 pub mod imported_tasks;
 pub mod inbox_agents;
 mod instance_log;
@@ -2675,6 +2676,7 @@ impl Store {
             projects: project_inputs,
             goals: goal_inputs,
             issues: issue_inputs,
+            skills: &[],
             parts: None,
             ciphertexts: secret_ciphertexts,
             transfer: None,
@@ -2695,6 +2697,7 @@ impl Store {
             projects: project_inputs,
             goals: goal_inputs,
             issues: issue_inputs,
+            skills,
             parts,
             ciphertexts: secret_ciphertexts,
             transfer,
@@ -2940,6 +2943,7 @@ impl Store {
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("company {company_id}")))?;
         let _ = company;
+        imported_skills::put_skills_on(&mut tx, company_id, skills, &fmt_time(now())).await?;
 
         // Live slug -> (id, name) map: existing roster + batch creates.
         let existing = sqlx::query("SELECT id, name FROM agents WHERE company_id = ?")

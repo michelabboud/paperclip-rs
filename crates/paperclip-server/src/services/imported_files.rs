@@ -36,7 +36,7 @@ const MOST_FILES: usize = 20_000;
 const SPARE: u64 = 64 * 1024 * 1024;
 const TIMES: u64 = 2;
 
-fn bytes_of(entry: &Value) -> Option<Vec<u8>> {
+pub(crate) fn bytes_of(entry: &Value) -> Option<Vec<u8>> {
     if let Some(text) = entry.as_str() {
         return Some(text.as_bytes().to_vec());
     }
@@ -47,7 +47,7 @@ fn bytes_of(entry: &Value) -> Option<Vec<u8>> {
 }
 
 /// How many bytes that would be.
-fn size_of(entry: &Value) -> u64 {
+pub(crate) fn size_of(entry: &Value) -> u64 {
     let size = match (entry.as_str(), entry["data"].as_str()) {
         (Some(text), _) => text.len(),
         (None, Some(data)) => data.trim_end_matches('=').len() * 3 / 4,

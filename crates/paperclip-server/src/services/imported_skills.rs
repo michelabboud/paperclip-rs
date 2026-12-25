@@ -266,7 +266,9 @@ impl ImportedSkills {
                 left_out("another one of the package has the same key");
                 continue;
             }
-            let conflict = of_key.get(key.as_str()).or_else(|| of_slug.get(slug.as_str()));
+            let conflict = of_key
+                .get(key.as_str())
+                .or_else(|| of_slug.get(slug.as_str()));
             let mut told = |action: &str, id: Value, to: (&str, &str), reason: Value| {
                 plan.told.push(json!({
                     "originalKey": said, "originalSlug": slug, "action": action,
@@ -310,7 +312,7 @@ impl ImportedSkills {
                 let why = json!("Existing skill matched; skip strategy.");
                 told("skipped", json!(has.id), (&has.key, &has.slug), why);
                 plan.warnings.push(format!(
-                    "Skipped skill {slug}; existing skill {} was kept.",
+                    "Skill {slug} is not brought in; the skill {} that is there is kept.",
                     has.slug
                 ));
                 continue;
@@ -334,7 +336,7 @@ impl ImportedSkills {
             told(action, json!(id), (&new_key, &new_slug), reason);
             if conflict.is_some() {
                 plan.warnings.push(format!(
-                    "Imported skill {slug} as {new_slug} to avoid overwriting an existing skill."
+                    "Skill {slug} comes in as {new_slug}, as there is another one of its name."
                 ));
             }
             metadata.insert("skillKey".to_owned(), json!(new_key));
@@ -456,7 +458,12 @@ mod tests {
         }
     }
 
-    fn plan(skills: &[Value], files: &Map<String, Value>, has: &[Has], skips: bool) -> ImportedSkills {
+    fn plan(
+        skills: &[Value],
+        files: &Map<String, Value>,
+        has: &[Has],
+        skips: bool,
+    ) -> ImportedSkills {
         let place = Place {
             company: Uuid::nil(),
             has,
@@ -468,8 +475,13 @@ mod tests {
 
     fn done(plan: &ImportedSkills) -> Vec<(&str, &str)> {
         let all = plan.told.iter();
-        all.map(|one| (one["action"].as_str().unwrap(), one["key"].as_str().unwrap()))
-            .collect()
+        all.map(|one| {
+            (
+                one["action"].as_str().unwrap(),
+                one["key"].as_str().unwrap(),
+            )
+        })
+        .collect()
     }
 
     #[test]
@@ -485,7 +497,8 @@ mod tests {
             has("acme/dive", "deep", true),
             has("hidden/swim", "swim", false),
         ];
-        let agent = json!({ "slug": "ada", "skills": ["fly", "acme/dive", "swim", "gone", "deep"] });
+        let agent =
+            json!({ "slug": "ada", "skills": ["fly", "acme/dive", "swim", "gone", "deep"] });
         for (skips, dives) in [
             (true, "acme/dive".to_owned()),
             (false, format!("{own}/dive")),
@@ -496,7 +509,11 @@ mod tests {
             // Nobody is told of one that they may not see.
             assert_eq!(
                 done(&plan),
-                [("created", &*flies), (action, &*dives), ("renamed", &*swims)]
+                [
+                    ("created", &*flies),
+                    (action, &*dives),
+                    ("renamed", &*swims)
+                ]
             );
             let given = plan.give(&agent, &json!({ "model": "x" }), &mut Vec::new());
             assert_eq!(
@@ -526,7 +543,10 @@ mod tests {
         ];
         let files = files(&["other", "new", "told"]);
         let plan = plan(&all, &files, &there, false);
-        assert_eq!(done(&plan), [("skipped", &*known.key), ("created", "acme/told")]);
+        assert_eq!(
+            done(&plan),
+            [("skipped", &*known.key), ("created", "acme/told")]
+        );
         let written = plan.written(&files);
         assert_eq!(
             written[0]["metadata"],
@@ -548,7 +568,12 @@ mod tests {
         let mut denied = skill("url/x/c", "c", "url");
         denied["sourceLocator"] = json!("https://bad.example");
         let good = skill("o/r/d", "d", "github");
-        let plan_of = plan(&[with_script.clone(), moves, denied, good], &files, &[], false);
+        let plan_of = plan(
+            &[with_script.clone(), moves, denied, good],
+            &files,
+            &[],
+            false,
+        );
         assert_eq!(plan_of.errors.len(), 2, "{:?}", plan_of.errors);
         assert_eq!(done(&plan_of), [("created", "o/r/d")]);
         assert_eq!(plan_of.warnings.len(), 1);
@@ -562,7 +587,10 @@ mod tests {
     #[test]
     fn what_is_wrong_with_a_skill_leaves_it_out() {
         let mut files = files(&["a", "b", "large"]);
-        files.insert("skills/b/x".to_owned(), json!({ "encoding": "base64", "data": "AP8=" }));
+        files.insert(
+            "skills/b/x".to_owned(),
+            json!({ "encoding": "base64", "data": "AP8=" }),
+        );
         let below = |path: &str| {
             let mut one = skill("x/b", "b", "catalog");
             one["fileInventory"] = json!([{ "path": path }]);

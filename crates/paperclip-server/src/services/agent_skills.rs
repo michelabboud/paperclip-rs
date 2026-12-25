@@ -23,7 +23,7 @@ const ALWAYS: [&str; 3] = [
     "paperclipai/paperclip/suggestion-box",
 ];
 /// An agent is told of each one in every run.
-const MOST: usize = 500;
+pub(crate) const MOST: usize = 500;
 
 /// Whether what runs with this adapter can read files of this server, and
 /// hears what it is told before its task.

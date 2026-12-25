@@ -60,11 +60,14 @@ use crate::services::agent_accounts::{self, Named};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::Owner;
-use crate::services::authorization::issue_creator;
+use crate::services::authorization::{assert_skill_import_authorized, issue_creator};
 use crate::services::built_in_skills;
 use crate::services::company_package::{self, MOST_WARNINGS, clean_path};
 use crate::services::imported_files::{ImportedFiles, take_back, wrong_blobs};
+use crate::services::imported_skills::{self, Has, ImportedSkills, Place};
 use crate::services::imported_tasks::{Reads, Rules, colors, repeats};
+use crate::services::skill_access::{skill_visibility, skill_visible};
+use crate::services::skill_publish::normalize_agent_url_key;
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -1262,6 +1265,7 @@ struct ImportValidation {
     issue_plans: Vec<Value>,
     /// The rules of each of those plans, or null when it is done once.
     issue_rules: Vec<Value>,
+    skills: ImportedSkills,
 }
 
 /// Trimmed non-empty string field of a manifest entry.
@@ -1696,7 +1700,7 @@ async fn validate_import(
 
     // Include resolution: bounded preview plans agents +
     // projects (Phase 12 S5 wave 2) + goals (Phase 18 Z2) +
-    // issues (Phase 19 A2); skills are only warned about.
+    // issues (Phase 19 A2) + skills (P84), which also come with agents.
     // Export keeps its own deferred pin.
     let mut include = json!({
         "company": true,
@@ -1709,15 +1713,12 @@ async fn validate_import(
     if let Some(requested) = body.get("include").and_then(Value::as_object) {
         for (key, value) in requested {
             match key.as_str() {
-                "company" | "agents" | "projects" | "goals" | "issues" => match value.as_bool() {
-                    Some(flag) => {
-                        include[key.as_str()] = json!(flag);
-                    }
-                    None => errors.push(format!("include.{key} must be a boolean")),
-                },
-                "skills" => {
-                    if value.as_bool() == Some(true) {
-                        warnings.push("Skills are not brought in yet.".to_owned());
+                "company" | "agents" | "projects" | "goals" | "issues" | "skills" => {
+                    match value.as_bool() {
+                        Some(flag) => {
+                            include[key.as_str()] = json!(flag);
+                        }
+                        None => errors.push(format!("include.{key} must be a boolean")),
                     }
                 }
                 other => errors.push(format!("unknown include field \"{other}\"")),
@@ -2372,7 +2373,83 @@ async fn validate_import(
         goal_plans,
         issue_plans,
         issue_rules,
+        skills: ImportedSkills::default(),
     })
+}
+
+/// Decide what becomes of the skills of a package, and note what is wrong with
+/// them. They also come when only its agents are asked for, as those need them.
+async fn plan_skills(
+    state: &AppState,
+    actor: &Actor,
+    target: &Target,
+    validation: &mut ImportValidation,
+) -> Result<(), ApiError> {
+    if validation.include["skills"] != true && validation.include["agents"] != true {
+        return Ok(());
+    }
+    let company = target.id();
+    let (mut has, mut denied) = (Vec::new(), HashSet::new());
+    if matches!(target, Target::Existing(_)) {
+        let visible = skill_visibility(&state.store, Some(actor), company).await?;
+        for skill in state.store.list_company_skills(company, None).await? {
+            let slug = skill["slug"].as_str().unwrap_or_default();
+            has.push(Has {
+                id: skill["id"].as_str().map(str::to_owned),
+                key: skill["key"].as_str().unwrap_or_default().to_owned(),
+                slug: normalize_agent_url_key(slug).unwrap_or_else(|| slug.to_owned()),
+                is_seen: skill_visible(&visible, &skill),
+            });
+        }
+        for origin in imported_skills::origins(&validation.manifest) {
+            let asked = imported_skills::asked(&origin);
+            let may = assert_skill_import_authorized(
+                &state.store,
+                actor,
+                company,
+                "skills.import",
+                &asked,
+            );
+            match may.await {
+                Ok(()) => {}
+                Err(ApiError::Forbidden(_)) => {
+                    denied.insert(origin);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    let keys: HashSet<String> = has.iter().map(|one| one.key.clone()).collect();
+    has.extend(imported_skills::built_in().filter(|one| !keys.contains(&one.key)));
+    let skips = validation.collision_strategy == "skip";
+    let picked: HashSet<String> = validation.selected_slugs.iter().cloned().collect();
+    let manifest = validation.manifest.take();
+    let files = std::mem::take(&mut validation.files);
+    let plans = move || {
+        let place = Place {
+            company,
+            has: &has,
+            skips,
+            denied: &denied,
+        };
+        let mut plan = ImportedSkills::plan(&manifest, &files, &place);
+        for agent in manifest["agents"].as_array().into_iter().flatten() {
+            if agent["slug"]
+                .as_str()
+                .is_some_and(|slug| picked.contains(slug))
+            {
+                plan.miss(agent, &has);
+            }
+        }
+        Ok((plan, manifest, files))
+    };
+    let (mut plan, manifest, files) = blocking(plans).await?;
+    validation.manifest = manifest;
+    validation.files = files;
+    validation.errors.append(&mut plan.errors);
+    validation.warnings.append(&mut plan.warnings);
+    validation.skills = plan;
+    Ok(())
 }
 
 async fn post_import_preview(
@@ -2429,6 +2506,7 @@ pub(crate) async fn preview_of(
     body: &mut Value,
 ) -> Result<Value, ApiError> {
     let mut validation = validate_import(state, actor, target.id(), body).await?;
+    plan_skills(state, actor, target, &mut validation).await?;
     let (id, name, action) = match target {
         Target::Existing(company) => {
             let id = json!(company.id.to_string());
@@ -2613,6 +2691,7 @@ async fn prepare_import(
     (issue_plans, issue_rules): (&[Value], &[Value]),
     files: &Map<String, Value>,
     own: &mut ImportedFiles,
+    skills: &ImportedSkills,
 ) -> Result<PreparedImport, ApiError> {
     let picked: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let mut warnings: Vec<String> = Vec::new();
@@ -2704,7 +2783,7 @@ async fn prepare_import(
             &format!("Agent {slug} adapterConfig"),
             &mut warnings,
         );
-        let adapter_config = scrubbed_config.as_object().cloned().unwrap_or_default();
+        let adapter_config = skills.give(agent, &scrubbed_config, &mut warnings);
         if agent
             .get("permissionGrants")
             .and_then(Value::as_array)
@@ -2827,7 +2906,7 @@ async fn prepare_import(
             "capabilities": agent.get("capabilities").cloned().unwrap_or(Value::Null),
             "appearance": appearance,
             "adapter_type": adapter_type,
-            "adapter_config": Value::Object(adapter_config),
+            "adapter_config": adapter_config,
             "runtime_config": runtime_config,
             // Bundle permissions NEVER travel verbatim (Phase 11
             // gap-fix, security HIGH): keys like `canCreateAgents`
@@ -3705,6 +3784,7 @@ pub(crate) async fn bring_in(
     };
     let company_id = target.id();
     let mut validation = validate_import(state, actor, company_id, body).await?;
+    plan_skills(state, actor, &target, &mut validation).await?;
     let overrides = body.get("adapterOverrides").cloned().unwrap_or(Value::Null);
     let mut errors = validation.errors.clone();
     errors.extend(apply_extra_errors(
@@ -3732,9 +3812,10 @@ pub(crate) async fn bring_in(
         }
         own.take_pictures(files, manifest, warnings);
         own.rename_pictures(files, manifest);
-        Ok((validation, own))
+        let new_skills = validation.skills.written(&validation.files);
+        Ok((validation, own, new_skills))
     };
-    let (validation, mut own) = blocking(takes).await?;
+    let (validation, mut own, new_skills) = blocking(takes).await?;
     let existing_agents = state.store.list_agents(company_id).await?;
     let existing_slugs: HashSet<String> = existing_agents.iter().map(agent_slug).collect();
     let mut prepared = prepare_import(
@@ -3757,6 +3838,7 @@ pub(crate) async fn bring_in(
         (&validation.issue_plans, &validation.issue_rules),
         &validation.files,
         &mut own,
+        &validation.skills,
     )
     .await?;
     if !prepared.missing_required.is_empty() {
@@ -3796,6 +3878,7 @@ pub(crate) async fn bring_in(
         projects: &prepared.project_inputs,
         goals: &prepared.goal_inputs,
         issues: &prepared.issue_inputs,
+        skills: &new_skills,
         parts: Some(TaskParts {
             colors: &colors,
             files: &validation.files,
@@ -3862,6 +3945,7 @@ pub(crate) async fn bring_in(
                 "projectCount": results("projects").len(),
                 "issueCount": results("issues").len(),
                 "routineCount": results("routines").len(),
+                "skillCount": new_skills.len(),
                 "warningCount": warnings.len(),
                 "companyAction": if is_new { "created" } else { "none" },
                 "importMode": "agent_safe",
@@ -3898,7 +3982,7 @@ pub(crate) async fn bring_in(
         "projects": shown("projects", "name", &validation.project_plans),
         "goals": shown("goals", "title", &validation.goal_plans),
         "issues": shown("issues", "title", &validation.issue_plans),
-        "skills": [],
+        "skills": validation.skills.told,
         "routines": results("routines"),
         "envInputs": if env_inputs.is_array() { env_inputs.clone() } else { json!([]) },
         "warnings": warnings,

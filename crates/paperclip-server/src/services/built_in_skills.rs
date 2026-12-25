@@ -21,7 +21,7 @@ use crate::AppState;
 use crate::error::ApiError;
 
 /// What the keys of these begin with, and of no others.
-const PREFIX: &str = "paperclipai/paperclip/";
+pub(crate) const PREFIX: &str = "paperclipai/paperclip/";
 const SOURCE: &str = "paperclip_bundled";
 const FOLDER: &str = "Paperclip Core";
 /// For companies that somebody else made, as another server on this database.
@@ -154,6 +154,11 @@ pub(crate) fn of_role(role: &AgentRole, is_first: bool) -> Vec<&'static str> {
         keys.push(FIRST_TASK);
     }
     keys
+}
+
+/// The key and the short name of each one.
+pub(crate) fn names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ALL.iter().map(|skill| (skill.key.as_str(), skill.slug))
 }
 
 pub(crate) fn is_built_in(skill: &Value) -> bool {

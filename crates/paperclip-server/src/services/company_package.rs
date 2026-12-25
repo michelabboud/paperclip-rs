@@ -432,6 +432,12 @@ fn document(raw: &str, room: &mut Room) -> Result<(Value, String), ApiError> {
     Ok((settings(head, room)?, body.to_owned()))
 }
 
+/// Only the settings of a Markdown file. What was read before can be read again.
+pub(crate) fn settings_of(raw: &str) -> Value {
+    let read = document(raw, &mut Room::default());
+    read.map_or(Value::Null, |(settings, _)| settings)
+}
+
 /// Only the text of a Markdown file. Its settings are not read again.
 pub(crate) fn text_below(raw: &str) -> String {
     let raw = raw.replace("\r\n", "\n");
@@ -1289,7 +1295,7 @@ fn require_few(counts: &[(&str, usize)]) -> Result<(), ApiError> {
     for (kind, count) in counts {
         let most = match *kind {
             "agents" => MOST_AGENTS,
-            "projects" | "goals" => MOST_PROJECTS,
+            "projects" | "goals" | "skills" => MOST_PROJECTS,
             _ => MOST_TASKS,
         };
         if *count > most {
@@ -1305,7 +1311,7 @@ fn require_few(counts: &[(&str, usize)]) -> Result<(), ApiError> {
 /// The same for a manifest that somebody sent as such, or that was read here.
 pub(crate) fn require_small(manifest: &Value) -> Result<(), ApiError> {
     let count = |kind| (kind, manifest[kind].as_array().map_or(0, Vec::len));
-    require_few(&["agents", "projects", "goals", "issues"].map(count))?;
+    require_few(&["agents", "projects", "goals", "issues", "skills"].map(count))?;
     if manifest["envInputs"].as_array().map_or(0, Vec::len) > MOST_INPUTS {
         return Err(invalid(format!(
             "One import asks for at most {MOST_INPUTS} variables"
@@ -1425,6 +1431,7 @@ pub(crate) fn read(
         ("agents", agent_paths.len()),
         ("projects", project_paths.len()),
         ("issues", task_paths.len()),
+        ("skills", skill_paths.len()),
     ])?;
     let mut inputs = Vec::new();
     let mut take_inputs = |more: Vec<Value>| {
