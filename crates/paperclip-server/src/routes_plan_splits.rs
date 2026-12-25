@@ -206,3 +206,190 @@ async fn make(
         "newlyCreatedChildIssueIds": new,
     })))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes_summary_slots::tests::{World, status_of};
+
+    impl World {
+        /// A plan on a task, for which somebody is asked. Its version and the
+        /// question.
+        async fn plan(&self, task: Uuid) -> (Uuid, Uuid) {
+            let (revision, card) = (Uuid::new_v4(), Uuid::new_v4());
+            let (company, task) = (self.company.to_string(), task.to_string());
+            let (document, link) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+            let (version, at) = (revision.to_string(), "2026-01-01T00:00:00Z");
+            self.run(
+                "INSERT INTO documents (id, company_id, latest_body, latest_revision_id, \
+                 created_at, updated_at) VALUES (?, ?, 'Two steps.', ?, ?, ?)",
+                &[&document, &company, &version, at, at],
+            )
+            .await;
+            self.run(
+                "INSERT INTO document_revisions (id, company_id, document_id, revision_number, \
+                 format, body, created_at) VALUES (?, ?, ?, 1, 'markdown', 'Two steps.', ?)",
+                &[&version, &company, &document, at],
+            )
+            .await;
+            self.run(
+                "INSERT INTO issue_documents (id, company_id, issue_id, document_id, key, \
+                 created_at, updated_at) VALUES (?, ?, ?, ?, 'plan', ?, ?)",
+                &[&link, &company, &task, &document, at, at],
+            )
+            .await;
+            let target = json!({ "type": "issue_document", "key": "plan", "revisionId": revision });
+            let asked = json!({ "version": 1, "prompt": "Shall I?", "target": target });
+            self.run(
+                "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, payload, \
+                 created_at, updated_at) VALUES (?, ?, ?, 'request_confirmation', ?, ?, ?)",
+                &[
+                    &card.to_string(),
+                    &company,
+                    &task,
+                    &asked.to_string(),
+                    at,
+                    at,
+                ],
+            )
+            .await;
+            (revision, card)
+        }
+
+        async fn accepts(&self, card: Uuid) {
+            self.run(
+                "UPDATE issue_thread_interactions SET status = 'accepted', \
+                 resolved_at = '2026-01-02T00:00:00Z', \
+                 result = '{\"version\":1,\"outcome\":\"accepted\"}' WHERE id = ?",
+                &[&card.to_string()],
+            )
+            .await;
+        }
+
+        async fn splits(
+            &self,
+            by: &Actor,
+            task: Uuid,
+            plan: Uuid,
+            children: &Value,
+        ) -> Result<Value, ApiError> {
+            let body = json!({ "acceptedPlanRevisionId": plan, "children": children });
+            let body = Json(serde_json::from_value(body).unwrap());
+            let state = State(self.state.clone());
+            let answer = split(state, by.clone(), Path(task.to_string()), body).await;
+            answer.map(|Json(told)| told)
+        }
+    }
+
+    fn ids(told: &Value) -> Vec<Uuid> {
+        let all = told.as_array().unwrap().iter();
+        all.map(|id| id.as_str().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_accepted_plan_becomes_tasks_once() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        let given = json!({
+            "title": "Release", "assigneeAgentId": w.writer, "projectId": w.project,
+        });
+        let task = w.files_task(&w.ann, given).await;
+        let (plan, card) = w.plan(task).await;
+        let agent = w.works_for_ann(task).await;
+        let children = json!([
+            {
+                "title": "Build", "description": "Do it.", "assigneeAgentId": w.writer,
+                "acceptanceCriteria": ["It works", " Fast "],
+            },
+            { "title": "Tell", "blockParentUntilDone": true },
+        ]);
+        let refused = w.splits(&agent, task, plan, &children).await;
+        assert_eq!(status_of(refused), 422);
+        w.accepts(card).await;
+        let other = w.splits(&agent, task, Uuid::new_v4(), &children).await;
+        assert_eq!(status_of(other), 422);
+        let many = json!(vec![json!({ "title": "x" }); 26]);
+        for wrong in [
+            json!([]),
+            many,
+            json!([{ "title": "Good" }, { "title": " " }]),
+            json!([{ "title": "Good" }, { "title": 5 }]),
+            json!([{ "title": "Good", "acceptanceCriteria": [""] }]),
+        ] {
+            let refused = w.splits(&agent, task, plan, &wrong).await;
+            assert_eq!(status_of(refused), 422, "{wrong}");
+        }
+        assert_eq!(store.open_children(w.company, task).await.unwrap(), 0);
+
+        let told = w.splits(&agent, task, plan, &children).await.unwrap();
+        assert_eq!(told["decomposition"]["status"], "completed", "{told}");
+        assert_eq!(told["decomposition"]["acceptedInteractionId"], json!(card));
+        let made = ids(&told["childIssueIds"]);
+        assert_eq!(ids(&told["newlyCreatedChildIssueIds"]), made);
+        let first = store.get_issue(made[0]).await.unwrap();
+        assert_eq!(
+            first.description.as_deref(),
+            Some("Do it.\n\n## Acceptance Criteria\n\n- It works\n- Fast")
+        );
+        assert_eq!(first.parent_id, Some(task));
+        assert_eq!(first.project_id, Some(w.project));
+        assert_eq!(w.awaits(made[0]).await, ["issue_assigned"]);
+        let waits_for = store.blockers_of(w.company, task).await.unwrap();
+        assert_eq!(waits_for, [made[1]]);
+
+        // Again, it makes nothing more, and only what is missing.
+        let again = w.splits(&w.ann, task, plan, &children).await.unwrap();
+        assert_eq!(ids(&again["childIssueIds"]), made);
+        assert!(ids(&again["newlyCreatedChildIssueIds"]).is_empty());
+        w.run(
+            "UPDATE issue_plan_decompositions SET status = 'in_flight', child_issue_ids = ?",
+            &[&json!([made[0]]).to_string()],
+        )
+        .await;
+        let rest = w.splits(&w.ann, task, plan, &children).await.unwrap();
+        let new = ids(&rest["newlyCreatedChildIssueIds"]);
+        assert_eq!(ids(&rest["childIssueIds"]), [made[0], new[0]]);
+        let others = json!([{ "title": "Else" }]);
+        let refused = w.splits(&agent, task, plan, &others).await;
+        assert_eq!(status_of(refused), 409);
+
+        let listed = list(
+            State(w.state.clone()),
+            w.ben.clone(),
+            Path(task.to_string()),
+        );
+        let Json(listed) = listed.await.unwrap();
+        assert_eq!(listed[0]["acceptedPlanRevisionNumber"], 1);
+        assert_eq!(listed[0]["requestedChildCount"], 2);
+        assert_eq!(listed[0]["childIssues"][0]["title"], "Build");
+    }
+
+    #[tokio::test]
+    async fn only_who_may_see_a_task_of_a_plan_is_told_of_it() {
+        let w = World::new().await;
+        let task = w.files_task(&w.ann, json!({ "title": "Release" })).await;
+        let (plan, card) = w.plan(task).await;
+        w.accepts(card).await;
+        let children = json!([{ "title": "Secret", "visibility": "private" }, { "title": "Open" }]);
+        let told = w.splits(&w.ann, task, plan, &children).await.unwrap();
+        let made = ids(&told["childIssueIds"]);
+        assert_eq!(made.len(), 2);
+        let again = w.splits(&w.ben, task, plan, &children).await.unwrap();
+        assert_eq!(ids(&again["childIssueIds"]), [made[1]]);
+
+        // An agent that works for somebody else does not decide on it.
+        let own = json!({ "title": "Own", "assigneeAgentId": w.writer });
+        let own = w.files_task(&w.ben, own).await;
+        let mut agent = w.on(own).await;
+        if let Actor::Agent {
+            responsible_user_id,
+            ..
+        } = &mut agent
+        {
+            *responsible_user_id = Uuid::new_v4().to_string();
+        }
+        let refused = w.splits(&agent, task, plan, &children).await;
+        assert_eq!(status_of(refused), 403);
+    }
+}

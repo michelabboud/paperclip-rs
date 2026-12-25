@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An agent makes the tasks of an accepted plan in one call, and none of them
+  twice. A task below another takes over its project and goal, and can have
+  acceptance criteria and hold up the one above.
 - Where an agent is set up it is told whether Codex is signed in on the server's
   machine, and whether you saved a sign-in to Claude. An administrator can start
   the sign-in of Claude Code on that machine.

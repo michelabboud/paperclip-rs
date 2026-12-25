@@ -5699,7 +5699,7 @@ pub(crate) mod tests {
         }
 
         /// Why the runs that wait were asked for, for each task.
-        async fn awaits(&self, task: Uuid) -> Vec<String> {
+        pub(crate) async fn awaits(&self, task: Uuid) -> Vec<String> {
             let sql = "SELECT COALESCE(json_extract(context_snapshot, '$.wakeReason'), '') \
                  FROM heartbeat_runs WHERE issue_id = ? AND status = 'queued' \
                  ORDER BY created_at, id";
@@ -5711,7 +5711,7 @@ pub(crate) mod tests {
         }
 
         /// The agent in its next run, which works for Ann.
-        async fn works_for_ann(&self, task: Uuid) -> Actor {
+        pub(crate) async fn works_for_ann(&self, task: Uuid) -> Actor {
             let mut agent = self.on(task).await;
             if let Actor::Agent {
                 responsible_user_id,

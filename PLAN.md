@@ -28,6 +28,7 @@
 | [docs/plans/parity/p40-agents-give-work.md](docs/plans/parity/p40-agents-give-work.md) | Part of the parity program: agents make tasks for other agents and change what they handed out | running (written 2026-12-25) |
 | [docs/plans/parity/p41-task-monitors.md](docs/plans/parity/p41-task-monitors.md) | Part of the parity program: agents that look again later at what a task waits for | running (written 2026-12-25) |
 | [docs/plans/parity/p42-answers-in-words.md](docs/plans/parity/p42-answers-in-words.md) | Part of the parity program: a person answers a confirmation in a comment | running (written 2026-12-25) |
+| [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | running (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | running (written 2026-12-25) |
 | [docs/plans/parity/p46-agent-secrets.md](docs/plans/parity/p46-agent-secrets.md) | Part of the parity program: company secrets among the variables of an agent | running (written 2026-12-25) |
 | [docs/plans/parity/p45-setup-test.md](docs/plans/parity/p45-setup-test.md) | Part of the parity program: testing whether an agent with certain settings could work | running (written 2026-12-25) |

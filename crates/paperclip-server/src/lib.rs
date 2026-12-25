@@ -1692,6 +1692,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["post"],
         "Create a child issue",
     ),
+    (
+        "/api/issues/{id}/accepted-plan-decompositions",
+        &["get", "post"],
+        "The tasks made from accepted plans, and make them",
+    ),
     ("/api/issues/{id}/checkout", &["post"], "Check out an issue"),
     (
         "/api/issues/{id}/release",
