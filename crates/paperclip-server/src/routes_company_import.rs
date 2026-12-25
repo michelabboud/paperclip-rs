@@ -1011,7 +1011,11 @@ tasks:
             .unwrap();
         let (status, told) = server.sends_json("", &sent(there, "rename")).await;
         assert_eq!((status, &told["skills"]), (200, &json!([])), "{told}");
-        assert!(told["warnings"].to_string().contains("does not let you"));
+        assert!(
+            told["warnings"]
+                .to_string()
+                .contains("rules of the company do not let you")
+        );
         // Two of the package, besides those of Paperclip.
         let all = store
             .list_company_skills(company, Some("fly"))
