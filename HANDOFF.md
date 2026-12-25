@@ -77,12 +77,12 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   secrets reach runs. People answer in words, retry tasks, decide on reviews
   nobody looks at, and vote on what agents write. Agents that are woken spend
   tokens.
-- Waiting, one on top of the other: lane/p53-programs-from-outside (programs
-  that become agents, limited keys; accepted, tests running),
-  lane/p54-channels (channels; being corrected after its review),
-  lane/p55-channel-posts (tasks and posts in channels, and the log of
-  events; being written).
-- The latest migration here is 0163.
+- P53 programs from outside, who they are and their keys: landed 2026-12-25
+  (d5f0f6a).
+- Waiting, one on top of the other: lane/p54-channels, lane/p55-channel-posts,
+  lane/p56-follow-events (all three accepted in review) and
+  lane/p57-answers-and-labels, whose tip has them all. Migrations 0165 to 0167.
+- The latest migration here is 0164.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 

@@ -770,3 +770,6 @@
 - 2026-12-25 — P17b, P17c and P37 to P52 landed (867f8a2; migrations 0158 to
   0163): what tasks and agents do together. Each accepted in review. All tests
   pass but the 7 old ledger pins.
+- 2026-12-25 — P53 landed (d5f0f6a; migration 0164): programs from outside say who
+  they are, and keys can be limited to some actions and channels. Accepted in
+  review. All tests pass but the 7 old ledger pins.

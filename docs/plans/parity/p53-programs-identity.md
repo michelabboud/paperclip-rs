@@ -1,6 +1,6 @@
 # P53 · Programs from outside: who they are
 
-Status: running. Written 2026-12-25. Mode: production. First part of what programs from outside need ("headless" in TS). TS: `routes/headless-identity.ts`,
+Status: landed 2026-12-25 (d5f0f6a). Written 2026-12-25. Mode: production. First part of what programs from outside need ("headless" in TS). TS: `routes/headless-identity.ts`,
 `services/headless-identity.ts`, the first half of `services/headless-common.ts`.
 
 **Goal.** A program that nobody here starts can work in a company: it asks which company and who it is, and it becomes an agent with a key of
