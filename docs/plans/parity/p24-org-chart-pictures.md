@@ -12,6 +12,7 @@ page shows it.
 
 - Agents choose names, and the SVG is opened in a browser: a name must stay text.
 - A company may have many agents, or a line of them that is very long: neither may take much time or the whole stack.
+- A name may have letters of many fonts, or some that no font has: the fonts must not be searched for each.
 - Drawing a PNG takes a processor for a while.
 
 ## Steps
@@ -29,8 +30,9 @@ page shows it.
   most 80 dots are on a card. TS draws them all.
 - **OP-d** A name is shown up to 60 letters.
 - **OP-e** Above several heads is "Organization, Company", not "Organization, Agent".
-- **OP-f** Two PNGs are drawn at once; more wait.
-- **OP-g** Names in a PNG need fonts on the server, as in TS. Without any the server warns and draws no names.
+- **OP-f** Two PNGs are drawn at once. Who waits for more than 10 seconds gets 503.
+- **OP-g** Names in a PNG need fonts on the server, as in TS. Without any the server warns and draws no names (see `RUNBOOK.md`).
+- **OP-h** A picture takes letters from twelve fonts beside the usual one at most.
 
 The picture in the export of a company is in the backlog.
 

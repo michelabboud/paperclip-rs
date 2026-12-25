@@ -19,11 +19,15 @@ const HEARTBEAT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(135);
 // with the CLI forwarding its copy to the server.
 const SHUTDOWN_SIGNAL_REPEAT_WINDOW: Duration = Duration::from_secs(2);
 
+/// Unless `RUST_LOG` says otherwise. Drawing warns of each letter that a font
+/// lacks, and anybody may choose a name.
+const LOGGED: &str = "info,usvg=error,resvg=error,fontdb=error";
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(LOGGED)),
         )
         .init();
 

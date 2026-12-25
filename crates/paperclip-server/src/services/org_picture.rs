@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::sync::{Arc, LazyLock};
+use std::ops::RangeInclusive;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use paperclip_domain::{Agent, AgentRole, AgentStatus};
 use resvg::tiny_skia::{Pixmap, Transform};
@@ -27,6 +28,9 @@ const MOST_LEVELS: usize = 10;
 /// Of the agents that are only a dot on the card of whom they work for.
 const MOST_DOTS: usize = 80;
 const MOST_LETTERS: usize = 60;
+/// That one picture takes for letters which its usual font lacks. Each is read
+/// from the disk.
+const MOST_FONTS: usize = 12;
 
 const CARD_HEIGHT: f64 = 96.0;
 const CARD_WIDTH: f64 = 150.0;
@@ -635,10 +639,93 @@ pub(crate) fn chart_svg(agents: &[Agent], style: &Style) -> String {
     )
 }
 
-/// The fonts of this computer, which are looked for once.
-static FONTS: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
-    let mut fonts = fontdb::Database::new();
-    fonts.load_system_fonts();
+/// The fonts of this computer, and which letters each has. They are read once:
+/// a name can have letters of many fonts, or some that no font has.
+struct Fonts {
+    known: Arc<fontdb::Database>,
+    letters: HashMap<fontdb::ID, Vec<RangeInclusive<u32>>>,
+}
+
+static FONTS: LazyLock<Fonts> = LazyLock::new(Fonts::read);
+
+impl Fonts {
+    fn read() -> Self {
+        let mut fonts = fontdb::Database::new();
+        fonts.load_system_fonts();
+        choose_usual(&mut fonts);
+        let ids: Vec<fontdb::ID> = fonts.faces().map(|face| face.id).collect();
+        let letters = ids.into_iter().filter_map(|id| {
+            let ranges = fonts.with_face_data(id, |data, index| {
+                let font = skrifa::FontRef::from_index(data, index).ok()?;
+                let letters = skrifa::charmap::Charmap::new(&font).mappings();
+                Some(ranges_of(letters.map(|(letter, _)| letter).collect()))
+            });
+            Some((id, ranges??))
+        });
+        Self {
+            letters: letters.collect(),
+            known: Arc::new(fonts),
+        }
+    }
+
+    fn has(&self, font: fontdb::ID, letter: char) -> bool {
+        let letter = u32::from(letter);
+        self.letters.get(&font).is_some_and(|ranges| {
+            let after = ranges.partition_point(|range| *range.end() < letter);
+            ranges
+                .get(after)
+                .is_some_and(|range| range.contains(&letter))
+        })
+    }
+
+    /// The font for a letter that those of `used` lack: one that this picture
+    /// has already, or else the one that looks most like the first of `used`.
+    fn other(
+        &self,
+        letter: char,
+        used: &[fontdb::ID],
+        taken: &mut Vec<fontdb::ID>,
+    ) -> Option<fontdb::ID> {
+        let fits = |id: &fontdb::ID| !used.contains(id) && self.has(*id, letter);
+        if let Some(font) = taken.iter().copied().find(fits) {
+            return Some(font);
+        }
+        if taken.len() == MOST_FONTS {
+            return None;
+        }
+        let usual = self.known.face(*used.first()?)?;
+        let others = self.known.faces().filter(|face| fits(&face.id));
+        let font = others.min_by_key(|face| {
+            let weight = face.weight.0.abs_diff(usual.weight.0);
+            (
+                face.style != usual.style,
+                weight,
+                face.stretch != usual.stretch,
+            )
+        })?;
+        taken.push(font.id);
+        Some(font.id)
+    }
+}
+
+/// These numbers, with those that follow each other as one.
+fn ranges_of(mut letters: Vec<u32>) -> Vec<RangeInclusive<u32>> {
+    letters.sort_unstable();
+    let mut ranges: Vec<RangeInclusive<u32>> = Vec::new();
+    for letter in letters {
+        match ranges.last_mut() {
+            Some(last) if letter <= last.end().saturating_add(1) => {
+                *last = *last.start()..=letter;
+            }
+            _ => ranges.push(letter..=letter),
+        }
+    }
+    ranges
+}
+
+/// Say what stands for `sans-serif` and `monospace`. Without a match for the
+/// usual names a text would not be drawn at all.
+fn choose_usual(fonts: &mut fontdb::Database) {
     let known = |fonts: &fontdb::Database, family: fontdb::Family| {
         let families = &[family];
         let query = fontdb::Query {
@@ -652,30 +739,34 @@ static FONTS: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
         let family = faces.next().and_then(|face| face.families.first());
         family.map(|(name, _)| name.clone())
     };
-    // Without a match for the usual names a text would not be drawn at all.
     let sans = ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Helvetica"];
-    let sans = sans.map(str::to_owned).into_iter();
-    let sans = sans.chain(first(&|_| true));
-    let sans = sans
-        .into_iter()
-        .find(|name| known(&fonts, fontdb::Family::Name(name)));
+    let mut sans = sans.map(str::to_owned).into_iter().chain(first(&|_| true));
+    let sans = sans.find(|name| known(fonts, fontdb::Family::Name(name)));
     let mono = first(&|face| face.monospaced).or_else(|| sans.clone());
-    if !known(&fonts, fontdb::Family::SansSerif) {
+    if !known(fonts, fontdb::Family::SansSerif) {
         match sans {
             Some(name) => fonts.set_sans_serif_family(name),
             None => tracing::warn!("no fonts are installed, so org chart pictures have no names"),
         }
     }
-    if let Some(name) = mono.filter(|_| !known(&fonts, fontdb::Family::Monospace)) {
+    if let Some(name) = mono.filter(|_| !known(fonts, fontdb::Family::Monospace)) {
         fonts.set_monospace_family(name);
     }
-    Arc::new(fonts)
-});
+}
 
 /// A picture that [`chart_svg`] made, as PNG.
 pub(crate) fn chart_png(svg: &str) -> Option<Vec<u8>> {
+    let fonts = &*FONTS;
+    let taken = Mutex::new(Vec::new());
     let options = usvg::Options {
-        fontdb: FONTS.clone(),
+        fontdb: fonts.known.clone(),
+        font_resolver: usvg::FontResolver {
+            select_fallback: Box::new(move |letter, used, _| {
+                let mut taken = taken.lock().unwrap_or_else(PoisonError::into_inner);
+                fonts.other(letter, used, &mut taken)
+            }),
+            ..usvg::FontResolver::default()
+        },
         ..usvg::Options::default()
     };
     let tree = usvg::Tree::from_str(svg, &options);
@@ -798,8 +889,63 @@ mod tests {
     }
 
     #[test]
+    fn never_more_cards_than_there_is_room_for() {
+        let cards = |all: &[Agent]| {
+            let chart = Team::of(all).chart();
+            let placed = Placed::new(&chart, 0.0, 0.0);
+            let mut cards = Vec::new();
+            places(&placed, &mut cards);
+            cards.len()
+        };
+        let ceo = agent("Ann", "ceo", None);
+        let two = team(Some(&ceo), 2);
+        // Under the two are eight, and then nine.
+        let all = |right: usize| {
+            let left = team(Some(&two[0]), 4);
+            let right = team(Some(&two[1]), right);
+            let deep = team(Some(&left[0]), 14);
+            [vec![ceo.clone()], two.clone(), left, right, deep].concat()
+        };
+        assert_eq!(cards(&all(4)), 1 + 2 + 8 + 7);
+        assert_eq!(cards(&all(5)), 1 + 2);
+        // Eight on each level, and more levels than are shown.
+        let mut all = vec![ceo.clone()];
+        let mut above = team(Some(&ceo), 6);
+        for _ in 0..15 {
+            all.extend(above.clone());
+            let next = |above: &Agent| team(Some(above), 1);
+            above = above.iter().flat_map(next).collect();
+        }
+        assert_eq!(cards(&all), 1 + 6 * MOST_LEVELS);
+    }
+
+    #[test]
+    fn names_are_drawn_and_read_no_font_twice() {
+        assert_eq!(ranges_of(vec![5, 1, 2, 3, 2, 9]), [1..=3, 5..=5, 9..=9]);
+        let fonts = &*FONTS;
+        let Some(usual) = fonts.known.faces().find(|face| fonts.has(face.id, 'A')) else {
+            return;
+        };
+        let drawn = |name: &str| {
+            let svg = chart_svg(&[agent(name, "general", None)], &MONOCHROME);
+            chart_png(&svg).unwrap()
+        };
+        assert_ne!(drawn("Ann"), drawn("Bob"));
+        // One that no font has.
+        assert!(!drawn("Ann \u{10fffd}").is_empty());
+        let mut taken = Vec::new();
+        assert_eq!(fonts.other('\u{10fffd}', &[usual.id], &mut taken), None);
+        for letter in ('\u{100}'..'\u{3000}').step_by(7) {
+            if let Some(font) = fonts.other(letter, &[usual.id], &mut taken) {
+                assert!(font != usual.id && fonts.has(font, letter));
+            }
+        }
+        assert!(taken.len() <= MOST_FONTS);
+    }
+
+    #[test]
     fn each_style_makes_a_picture() {
-        let ceo = agent("<script>&\"\u{1}\u{0}", "ceo", None);
+        let ceo = agent("<script>&\"\u{1}\u{0}\u{ffff}\u{fffe}", "ceo", None);
         let mut all = [vec![ceo.clone()], team(Some(&ceo), 40)].concat();
         for role in ["cto", "cmo", "cfo", "qa", "designer", "devops", "general"] {
             all.push(agent(&"é漢".repeat(80), role, Some(&all[1])));

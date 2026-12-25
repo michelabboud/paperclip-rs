@@ -37,7 +37,7 @@ const MOST_UPLOADED: usize = 512 * 1024;
 /// A picture as text in JSON.
 const MOST_BODY: usize = 1024 * 1024;
 const AT_ONCE: usize = 2;
-const WAIT: Duration = Duration::from_secs(10);
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 const RETRY_AFTER: &str = "5";
 /// Of drawn pictures, which are made again when they are asked for later.
 const MOST_KEPT: usize = 16 * 1024 * 1024;
@@ -66,6 +66,14 @@ struct Drawn {
 fn refused(status: StatusCode, why: &str) -> Response {
     let uncached = [(header::CACHE_CONTROL, "no-store")];
     (status, uncached, Json(json!({ "error": why }))).into_response()
+}
+
+/// To try again shortly.
+pub(crate) fn busy(why: &str) -> Response {
+    let mut answer = refused(StatusCode::SERVICE_UNAVAILABLE, why);
+    let after = HeaderValue::from_static(RETRY_AFTER);
+    answer.headers_mut().insert(header::RETRY_AFTER, after);
+    answer
 }
 
 /// Which character is asked for, if there is such a one.
@@ -148,11 +156,7 @@ async fn drawn(
         return refused(StatusCode::BAD_REQUEST, why);
     };
     let Some(drawn) = picture_of(character).await else {
-        let why = "Avatar temporarily unavailable";
-        let mut answer = refused(StatusCode::SERVICE_UNAVAILABLE, why);
-        let after = HeaderValue::from_static(RETRY_AFTER);
-        answer.headers_mut().insert(header::RETRY_AFTER, after);
-        return answer;
+        return busy("Avatar temporarily unavailable");
     };
     let mut headers = HeaderMap::new();
     let forever = "public, max-age=31536000, immutable";
@@ -375,7 +379,8 @@ mod tests {
         let app = crate::app(AppState::new(store, config.unwrap()));
         let path = "/api/agent-avatars/cap-v1/deep-tide/rest.png";
         let shown = told(asked(app.clone(), "GET", path, Vec::new()).await).await;
-        assert_eq!((shown.0, shown.1["content-type"].to_str()), (200, Ok(PNG)));
+        assert_eq!(shown.0, 200);
+        assert_eq!(shown.1["content-type"], PNG);
         let path = format!("/api/companies/{0}/agents/{0}/avatar", Uuid::new_v4());
         let body = json!({ "imageBase64": null }).to_string().into_bytes();
         assert_eq!(asked(app, "PUT", &path, body).await.status(), 401);
