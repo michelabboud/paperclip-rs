@@ -73,6 +73,7 @@ pub mod routine_gates;
 pub mod routine_offers;
 pub mod routine_revisions;
 pub mod routine_variables;
+pub mod run_costs;
 pub mod run_logs;
 pub mod run_retries;
 pub mod scheduled_posts;
@@ -2220,19 +2221,6 @@ impl Store {
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("company {company_id}")))?;
         int(&row, "issue_counter")
-    }
-
-    /// Add spend to the company rollup counters (exact integer sub-cents).
-    pub async fn add_company_spend(&self, company_id: Uuid, sub_cents: i64) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE companies SET spent_sub_cents = spent_sub_cents + ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(sub_cents)
-        .bind(fmt_time(now()))
-        .bind(company_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     // -- agents ----------------------------------------------------------
@@ -4418,18 +4406,6 @@ impl Store {
         .await?;
         Self::clear_primary_agent_on(&mut tx, company_id, agent_id, None).await?;
         tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn add_agent_spend(&self, agent_id: Uuid, sub_cents: i64) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE agents SET spent_sub_cents = spent_sub_cents + ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(sub_cents)
-        .bind(fmt_time(now()))
-        .bind(agent_id.to_string())
-        .execute(&self.pool)
-        .await?;
         Ok(())
     }
 
@@ -13202,6 +13178,7 @@ impl Store {
              stdout_excerpt = COALESCE(?, stdout_excerpt), stderr_excerpt = COALESCE(?, stderr_excerpt), \
              session_id_after = COALESCE(?, session_id_after), \
              error_code = COALESCE(?, error_code), run_token_hash = NULL, run_token_expires_at = NULL, \
+             cost_accounting_pending = CASE WHEN ? = 1 THEN 1 ELSE cost_accounting_pending END, \
              finished_at = ?, updated_at = ? \
              WHERE id = ? AND company_id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
         )
@@ -13215,6 +13192,8 @@ impl Store {
         .bind(result.stderr_excerpt)
         .bind(result.session_after)
         .bind(result.ended.map(run_retries::Ended::code))
+        // It is booked right after, or later when that fails.
+        .bind(i64::from(result.usage.is_some()))
         .bind(&stamp)
         .bind(&stamp)
         .bind(run_id.to_string())

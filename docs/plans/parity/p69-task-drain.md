@@ -20,9 +20,10 @@ and is counted in the same step. What people ask for is saved as always, and sta
 - **TD-c** `pendingWakes` counts what the server is looking through at the moment. A wake of a person is saved with their request and is not counted.
   What goes on by TD-b is only counted with `idle`, as `quiescent` would come and go otherwise.
 - **TD-d** `quiescent` says that no run of an agent and no such look is under way. The answers that the server writes itself with a model, the setup test of an
-  agent and jobs of workspaces are not counted; those end with the server as they always do.
+  agent, jobs of workspaces and a job of a plugin that has begun are not counted; those end with the server as they always do.
 - **TD-e** The reports `upgradeReadiness` and `idleSleepSafety` are for a cloud with runners that outlive the server. They are answered with 501.
 - **TD-f** `POST /instance/task-drain/status` needs a signature of the cloud, which this server does not know: always 403, as in TS for others.
 - **TD-g** Bad requests are 422 here (TS: 400), as everywhere in this server.
 
-**Checks.** Tests in `services/task_drain.rs`, `routes_task_drain.rs` and `services/live_runs.rs`.
+**Checks.** Tests in `services/task_drain.rs`, `routes_task_drain.rs`, `routes_live_runs.rs`, `services/live_runs.rs` and
+`services/agent_timers.rs`.

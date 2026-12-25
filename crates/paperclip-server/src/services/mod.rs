@@ -59,6 +59,7 @@ pub(crate) mod responsibility_rollup;
 pub(crate) mod responsibility_summaries;
 pub(crate) mod routine_env;
 pub mod routines;
+pub mod run_costs;
 pub mod run_folder;
 pub(crate) mod run_instructions;
 pub mod run_retries;

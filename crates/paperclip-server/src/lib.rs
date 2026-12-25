@@ -127,6 +127,7 @@ pub mod routes_responsibility_work;
 pub mod routes_routine_annotations;
 pub mod routes_routine_offers;
 pub mod routes_routines;
+pub mod routes_run_costs;
 pub mod routes_runner;
 pub mod routes_scheduler_heartbeats;
 pub mod routes_schedules;
@@ -448,6 +449,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_issues::routes())
         .merge(routes_attention_run_history::routes())
         .merge(routes_accounting_health::routes())
+        .merge(routes_run_costs::routes())
         .merge(routes_billing_invoices::routes())
         .merge(routes_feedback_reads::routes())
         .merge(routes_queued_comments::routes())
@@ -3154,6 +3156,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/accounting/inspect",
         &["get"],
         "Accounting inspection (board-only)",
+    ),
+    (
+        "/api/companies/{cid}/accounting/retry",
+        &["post"],
+        "Book again what a run cost",
+    ),
+    (
+        "/api/companies/{cid}/costs/retry-accounting",
+        &["post"],
+        "Book again what a run cost",
     ),
     (
         "/api/companies/{cid}/accounting/repair",

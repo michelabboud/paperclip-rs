@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- What a run cost is booked with its tokens, its models and who is billed, and
+  again later when that failed. A run that a plan pays for (Claude, ChatGPT and
+  others without a key) costs nothing more, and no longer uses up a budget.
 - Before an update, who runs the server can have agents finish what they are at
   and begin nothing new, and see when nothing is under way any more
   (`docs/guides/updating-the-server.md`).

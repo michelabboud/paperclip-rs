@@ -29,8 +29,8 @@ use paperclip_db::run_logs::MOST_CHARS;
 use paperclip_db::tree_control::{EXECUTION_LEASE_DURATION, VerifiedComment};
 use paperclip_db::{NewSecretAccessEvent, RunSettlement, Store, StoreError};
 use paperclip_domain::{
-    AgentStatus, ApprovalStatus, ApprovalType, CostEvent, CostStatus, HeartbeatRun,
-    HeartbeatRunStatus, Issue, budget_exceeded, new_id, now,
+    AgentStatus, ApprovalStatus, ApprovalType, HeartbeatRun, HeartbeatRunStatus, Issue,
+    budget_exceeded, now,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -47,6 +47,7 @@ use crate::services::dashboard_guidance;
 use crate::services::fast_responses;
 use crate::services::project_checkout::RunHost;
 use crate::services::routine_env::{SecretUser, add_agent_secrets, add_routine_env, refuse_shown};
+use crate::services::run_costs;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
 use crate::services::run_retries;
@@ -1157,93 +1158,6 @@ fn config_timeout(config: &Value) -> Duration {
     }
 }
 
-/// Cost carried by the last adapter `Usage` payload, in sub-cents
-/// (10^-7-cent units: $1 = 100 cents = 10^9 sub-cents). Accepts an exact
-/// `amountSubCents`, else `costCents` (×10^7), else `costUsd` (×10^9).
-/// Non-positive or non-finite values are not a charge.
-fn usage_cost_sub_cents(usage: &Value) -> i64 {
-    let sub_cents = if let Some(v) = usage.get("amountSubCents").and_then(Value::as_i64) {
-        v
-    } else if let Some(v) = usage
-        .get("amountSubCents")
-        .and_then(Value::as_f64)
-        .filter(|f| f.is_finite())
-    {
-        v.round() as i64
-    } else if let Some(cents) = usage
-        .get("costCents")
-        .and_then(Value::as_f64)
-        .filter(|f| f.is_finite())
-    {
-        (cents * 10_000_000.0).round() as i64
-    } else if let Some(usd) = usage
-        .get("costUsd")
-        .and_then(Value::as_f64)
-        .filter(|f| f.is_finite())
-    {
-        (usd * 1_000_000_000.0).round() as i64
-    } else {
-        0
-    };
-    sub_cents.max(0)
-}
-
-/// Record the cost a run reported on settle: one idempotent cost event
-/// (`run:<run_id>` — a replayed settle cannot double-charge) plus the
-/// agent and company spend rollups the budget gates read.
-async fn record_run_cost(store: &Store, run: &HeartbeatRun, usage: Option<&Value>) {
-    let (Some(usage), amount) = (usage, usage.map(usage_cost_sub_cents).unwrap_or(0)) else {
-        return;
-    };
-    if amount <= 0 {
-        return;
-    }
-    let event = CostEvent {
-        id: new_id(),
-        company_id: run.company_id,
-        agent_id: Some(run.agent_id),
-        issue_id: run.issue_id,
-        heartbeat_run_id: Some(run.id),
-        project_id: None,
-        idempotency_key: Some(format!("run:{}", run.id)),
-        status: CostStatus::Reported,
-        amount_sub_cents: amount,
-        provider: usage
-            .get("provider")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        model: usage
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        // Phase 9 contract 8.3 widening defaults (mechanical
-        // cross-lane compile fix by Lane M; heartbeat records no
-        // breakdown dimensions).
-        biller: None,
-        billing_type: None,
-        goal_id: None,
-        responsible_user_id: None,
-        input_tokens: 0,
-        cached_input_tokens: 0,
-        output_tokens: 0,
-        occurred_at: now(),
-        created_at: now(),
-    };
-    if let Err(err) = store.record_cost(&event).await {
-        tracing::error!(run_id = %run.id, error = %err, "failed to record run cost");
-        return;
-    }
-    if let Err(err) = store.add_agent_spend(run.agent_id, amount).await {
-        tracing::error!(run_id = %run.id, error = %err, "failed to add agent spend");
-        return;
-    }
-    if let Err(err) = store.add_company_spend(run.company_id, amount).await {
-        tracing::error!(run_id = %run.id, error = %err, "failed to add company spend");
-    }
-}
-
 /// Claim and execute at most one queued run for `agent_id`.
 ///
 /// `run_auth` carries the JWT signing context: when `Some`, a run
@@ -2223,6 +2137,8 @@ async fn execute_heartbeat_run(
         usage,
         session: own_session,
     } = done_with;
+    let billed_to = (adapter.type_id(), &ctx.env);
+    let usage = usage.map(|usage| run_costs::complete(usage, billed_to, issue.as_ref()));
     Box::pin(run_skills::clear(host, run)).await;
     // Before the run is over, as the next one of the agent begins with it.
     if let Some(files) = Box::pin(agent_file_copies::collect(store, host, run_id)).await {
@@ -2327,7 +2243,9 @@ async fn execute_heartbeat_run(
     )
     .await;
     drop(lease_guard);
-    record_run_cost(store, run, usage.as_ref()).await;
+    if let Some(usage) = &usage {
+        run_costs::keep_and_book(store, run_id, usage).await;
+    }
     unregister_cancellation(run_id);
     Ok(RunOutcome {
         run: settled?,
@@ -2856,22 +2774,6 @@ mod tests {
             config_timeout(&json!({})),
             Duration::from_secs_f64(DEFAULT_TIMEOUT_SECS)
         );
-    }
-
-    #[test]
-    fn usage_cost_converts_all_key_shapes() {
-        // $1.50 = 150 cents = 1.5e9 sub-cents.
-        assert_eq!(
-            usage_cost_sub_cents(&json!({ "costUsd": 1.5 })),
-            1_500_000_000
-        );
-        assert_eq!(
-            usage_cost_sub_cents(&json!({ "costCents": 150 })),
-            1_500_000_000
-        );
-        assert_eq!(usage_cost_sub_cents(&json!({ "amountSubCents": 42 })), 42);
-        assert_eq!(usage_cost_sub_cents(&json!({ "costUsd": -1.0 })), 0);
-        assert_eq!(usage_cost_sub_cents(&json!({})), 0);
     }
 
     #[test]

@@ -33,6 +33,8 @@ const TYPE_ID: &str = "claude_local";
 const DEFAULT_COMMAND: &str = "claude";
 const BYPASS_FLAG: &str = "--dangerously-skip-permissions";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// More models than this in one run are booked as one.
+const MOST_MODELS: usize = 50;
 
 /// Parsed `claude_local` config (contract sections 5 and 6.1). `command`
 /// is `None` when the key is absent (the vendor default applies) and
@@ -479,6 +481,33 @@ fn model_usage_totals(obj: &Map<String, Value>) -> Option<(u64, u64, u64, Option
     ))
 }
 
+/// Tokens and price of each model, when there are several and all have a price
+/// (TS `claudeModelReceipts`).
+fn usage_by_model(event: &Map<String, Value>) -> Option<Value> {
+    let by_model = event.get("modelUsage")?.as_object()?;
+    if !(2..=MOST_MODELS).contains(&by_model.len()) {
+        return None;
+    }
+    let mut receipts = Vec::new();
+    for (model, entry) in by_model {
+        let entry = entry.as_object()?;
+        let cost = entry.get("costUSD")?.as_f64()?;
+        if !cost.is_finite() || cost < 0.0 || validate_model(model).is_err() {
+            return None;
+        }
+        receipts.push(json!({
+            "model": model,
+            "usage": {
+                "inputTokens": tok(entry, "inputTokens") + tok(entry, "cacheCreationInputTokens"),
+                "cachedInputTokens": tok(entry, "cacheReadInputTokens"),
+                "outputTokens": tok(entry, "outputTokens"),
+            },
+            "costUsd": cost,
+        }));
+    }
+    Some(Value::Array(receipts))
+}
+
 /// Scalars extracted from a terminal `result` event at feed time.
 /// The parser must not retain the whole event `Value`: its `result`
 /// text (and any other bulk fields) can be arbitrarily large, while
@@ -492,6 +521,8 @@ struct FinalResultSummary {
     /// `(input, cached, output)` from the result's `usage` object,
     /// present iff that object was present.
     usage_tokens: Option<(u64, u64, u64)>,
+    /// What each model of several cost, when all of them say it.
+    by_model: Option<Value>,
     error: Option<String>,
 }
 
@@ -503,6 +534,7 @@ impl FinalResultSummary {
                 .and_then(Value::as_f64)
                 .filter(|c| c.is_finite()),
             model_totals: model_usage_totals(event),
+            by_model: usage_by_model(event),
             usage_tokens: event.get("usage").and_then(Value::as_object).map(|usage| {
                 (
                     tok(usage, "input_tokens") + tok(usage, "cache_creation_input_tokens"),
@@ -677,7 +709,11 @@ impl ClaudeParser {
                 } else {
                     self.usage_model()
                 };
-                return Some(usage_value(&fields));
+                let mut usage = usage_value(&fields);
+                if let Some(by_model) = &summary.by_model {
+                    usage["usageByModel"] = by_model.clone();
+                }
+                return Some(usage);
             }
             if let Some((input, cached, output)) = summary.usage_tokens {
                 fields.input_tokens = Some(input);
@@ -936,6 +972,11 @@ mod tests {
         assert_eq!(usage["outputTokens"], json!(11));
         assert_eq!(usage["costUsd"], json!(1.5));
         assert_eq!(usage["amountSubCents"], json!(1_500_000_000));
+        let by_model = usage["usageByModel"].as_array().unwrap();
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(by_model[1]["model"], json!("m-b"));
+        assert_eq!(by_model[1]["costUsd"], json!(0.15));
+        assert_eq!(by_model[1]["usage"]["cachedInputTokens"], json!(3));
     }
 
     #[test]
