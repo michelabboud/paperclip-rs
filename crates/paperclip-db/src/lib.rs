@@ -56,6 +56,7 @@ pub mod routine_gates;
 pub mod routine_offers;
 pub mod routine_revisions;
 pub mod routine_variables;
+pub mod run_logs;
 pub mod secret_removal;
 pub mod sidebar_counts;
 pub mod standing_checks;
@@ -64,6 +65,7 @@ pub mod status_reports;
 pub mod summary_calls;
 pub mod summary_slots;
 pub mod task_documents;
+pub mod task_sessions;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
@@ -713,6 +715,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0149_responsibility_summary_invocations",
         include_str!("../migrations/0149_responsibility_summary_invocations.sql"),
+    ),
+    (
+        "0150_run_logs_and_sessions",
+        include_str!("../migrations/0150_run_logs_and_sessions.sql"),
     ),
 ];
 
@@ -12923,10 +12929,30 @@ impl Store {
         payload: Option<&Value>,
     ) -> StoreResult<i64> {
         let run = self.get_run(run_id).await?;
+        let message = message.map(|m| {
+            paperclip_domain::redaction::redact_text(m)
+                .chars()
+                .take(run_logs::MOST_CHARS)
+                .collect::<String>()
+        });
+        let stamp = fmt_time(now());
+        let logged = match &message {
+            Some(message) if event_type == "log" => {
+                run_logs::line(&stamp, stream, message, 0).len() as i64
+            }
+            _ => 0,
+        };
+        // Of a run that began before logs were counted the length stays unknown.
         let seq_row = sqlx::query(
-            "UPDATE heartbeat_runs SET next_event_seq = next_event_seq + 1, updated_at = ? WHERE id = ? RETURNING next_event_seq",
+            "UPDATE heartbeat_runs SET next_event_seq = next_event_seq + 1, updated_at = ?, \
+               log_bytes = CASE WHEN next_event_seq > ? THEN log_bytes \
+                 WHEN next_event_seq <= 1 THEN ? ELSE log_bytes + ? END \
+             WHERE id = ? RETURNING next_event_seq, log_bytes",
         )
-        .bind(fmt_time(now()))
+        .bind(&stamp)
+        .bind(live_runs::MOST_EVENTS)
+        .bind(logged)
+        .bind(logged)
         .bind(run_id.to_string())
         .fetch_optional(&self.pool)
         .await?
@@ -12936,12 +12962,7 @@ impl Store {
             // Past the per-run event cap: drop the row, return the seq.
             return Ok(seq);
         }
-        let message = message.map(|m| {
-            paperclip_domain::redaction::redact_text(m)
-                .chars()
-                .take(8192)
-                .collect::<String>()
-        });
+        let log_end = opt_int(&seq_row, "log_bytes")?.filter(|_| logged > 0);
         let payload = payload.map(|v| {
             paperclip_domain::redaction::redact_value(v)
                 .to_string()
@@ -12950,8 +12971,8 @@ impl Store {
                 .collect::<String>()
         });
         sqlx::query(
-            "INSERT INTO heartbeat_run_events (id, company_id, run_id, agent_id, seq, event_type, stream, level, message, payload, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO heartbeat_run_events (id, company_id, run_id, agent_id, seq, event_type, stream, level, message, payload, created_at, log_end) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(new_id().to_string())
         .bind(run.company_id.to_string())
@@ -12963,7 +12984,8 @@ impl Store {
         .bind(level)
         .bind(message)
         .bind(payload)
-        .bind(fmt_time(now()))
+        .bind(stamp)
+        .bind(log_end)
         .execute(&self.pool)
         .await?;
         Ok(seq)
@@ -31303,6 +31325,13 @@ impl Store {
                 }
             }
         }
+        // Last, as a run that goes on with one of them may keep it until its
+        // own columns are empty.
+        let mut conn = self.pool.acquire().await?;
+        changed |=
+            task_sessions::forget_sessions_on(&mut conn, company_id, &agent_id, &session_ids)
+                .await?;
+        drop(conn);
         // Documents leg (forgetRunCopies): revisions created by this
         // run under continuation-summary; clear latestBody when the
         // cleared revision is the latest.

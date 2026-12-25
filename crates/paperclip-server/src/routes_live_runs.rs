@@ -319,6 +319,15 @@ mod tests {
             let shown = w.standing_of(&w.ann, task).await;
             let told = &shown["execution"]["cause"];
             assert_eq!(*told == "lost", cause == "lost", "{told}");
+            // Nor in the list of runs, where both tasks are read at once.
+            if cause == "elsewhere" {
+                let queued = w.failed_run(w.writer, Some(other)).await;
+                w.turn(&queued, "queued", "2026-12-25T09:30:00.000Z").await;
+                let seen = w.runs_live(&w.ann, &[]).await.unwrap().0;
+                let mut rows = seen.as_array().unwrap().iter();
+                let row = rows.find(|row| row["id"] == json!(run)).unwrap();
+                assert_eq!(row["execution"]["phase"], "working");
+            }
             assert_ne!(*told, "elsewhere");
         }
 

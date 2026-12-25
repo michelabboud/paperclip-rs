@@ -66,6 +66,7 @@ pub mod status_cards;
 pub(crate) mod status_guidance;
 pub(crate) mod summary_facts;
 pub(crate) mod summary_text;
+pub(crate) mod task_sessions;
 pub mod task_worktree;
 pub(crate) mod text_models;
 pub(crate) mod text_provider;

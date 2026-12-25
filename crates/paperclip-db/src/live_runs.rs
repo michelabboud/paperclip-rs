@@ -72,6 +72,8 @@ pub struct ShownRun {
     pub is_confirmed: bool,
     pub waits_for: Option<WaitsFor>,
     pub last_output: Option<LastOutput>,
+    /// How long its log is.
+    pub log_bytes: Option<i64>,
     pub recovery: Option<Recovery>,
     /// The kinds of the questions that are open on its task, once it is done.
     pub questions: Vec<String>,
@@ -135,6 +137,7 @@ fn shown_from(row: &AnyRow) -> StoreResult<ShownRun> {
         is_confirmed: is("is_confirmed")?,
         waits_for,
         last_output,
+        log_bytes: row.try_get("log_bytes")?,
         recovery: None,
         questions: Vec::new(),
     })
@@ -248,7 +251,7 @@ impl Store {
                    r.wakeup_request_id, r.started_at, r.finished_at, r.created_at, r.updated_at, \
                    r.error_code, r.retry_of_run_id, r.scheduled_retry_at, \
                    CAST(r.scheduled_retry_attempt AS BIGINT) AS retries, r.context_snapshot, \
-                   r.usage_json, r.result_json, r.next_event_seq, \
+                   r.usage_json, r.result_json, r.next_event_seq, r.log_bytes, \
                    CAST(CASE WHEN r.tree_executor_lease_until > {clock} THEN 1 ELSE 0 END \
                      AS BIGINT) AS is_confirmed, \
                    CAST(CASE WHEN r.status = 'queued' AND {FENCED} THEN 1 ELSE 0 END \

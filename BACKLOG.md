@@ -153,3 +153,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Costs · The costs by person file the calls for a responsibility's summary under nobody, though each has a person (as in TS). Source: review of W4-32. Status: open.
 - 2026-12-25 · Runs · `GET /api/companies/{id}/assigned-work-invariant` (how many open tasks of agents have nothing running and nobody to move them) comes with the sweep it reports on, `services/recovery/assigned-work-sweep.ts`. Source: P06. Status: open.
 - 2026-12-25 · Runs · A run at work that says nothing for hours is marked, but nobody can put that off or dismiss it yet (TS `modules/active-run-watchdog`). Source: P06. Status: open.
+- 2026-12-25 · Runs · A run of `cursor_cloud` does not go on with the agent of the last one on its task. That takes a check of its repositories and settings, as in TS `packages/adapters/cursor-cloud`. Source: P17. Status: open.
+- 2026-12-25 · Runs · A run that goes on with a session gets the whole prompt again. TS sends only what is new, which costs fewer tokens. Source: P17. Status: open.
+- 2026-12-25 · Runs · `POST /api/agents/{id}/skills/sync`, `GET /api/agents/{id}/skills`, `/identity`, `/qualify-runner` and `/lifecycle/retry` are the rest of P17. Source: P17. Status: open.

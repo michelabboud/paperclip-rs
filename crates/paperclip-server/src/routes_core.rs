@@ -2861,9 +2861,10 @@ async fn get_heartbeat_run(
     Path(run_id): Path<String>,
 ) -> JsonResult {
     let run_id = path_uuid(&run_id)?;
-    ok(to_json(
-        &require_readable_run(&state.store, &actor, run_id).await?,
-    )?)
+    let run = require_readable_run(&state.store, &actor, run_id).await?;
+    let mut shown = to_json(&run)?;
+    shown["logBytes"] = json!(state.store.run_log_bytes(run_id).await?);
+    ok(shown)
 }
 
 async fn list_heartbeat_run_events(

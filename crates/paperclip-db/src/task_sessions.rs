@@ -1,0 +1,391 @@
+//! The sessions agents go on with from run to run, one for each task, and
+//! how it stands with an agent at work (P17; TS `agent_task_sessions`,
+//! `agent_runtime_state`, `services/heartbeat/run-state.ts`).
+
+use std::collections::BTreeSet;
+
+use paperclip_domain::{HeartbeatRun, new_id, now};
+use serde_json::{Value, json};
+use sqlx::AnyConnection;
+use sqlx::Row;
+use sqlx::any::AnyRow;
+use uuid::Uuid;
+
+use super::automation::ask;
+use super::resource_visibility::{ReadScope, issue_read_condition};
+use super::{Store, StoreResult, fmt_time, int, opt_text, text};
+
+/// What an agent goes on with at its next run on a task.
+#[derive(Debug, Clone)]
+pub struct TaskSession {
+    pub id: String,
+    pub session: String,
+    pub digest: String,
+    pub last_error: Option<String>,
+}
+
+/// The session a run had.
+#[derive(Debug, Clone, Copy)]
+pub struct EndedSession<'a> {
+    pub task: Uuid,
+    pub adapter: &'a str,
+    pub session: &'a str,
+    pub cwd: &'a str,
+    pub digest: &'a str,
+    /// The one it went on with, if it did.
+    pub resumed: Option<&'a str>,
+    pub error: Option<&'a str>,
+}
+
+/// How much a session was used.
+#[derive(Debug, Clone)]
+pub struct SessionUse {
+    pub runs: i64,
+    pub first_at: String,
+    pub last_at: String,
+    pub last_usage: Option<Value>,
+}
+
+fn shown_session(row: &AnyRow) -> StoreResult<Value> {
+    let session = text(row, "session_id")?;
+    Ok(json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "agentId": text(row, "agent_id")?,
+        "adapterType": text(row, "adapter_type")?,
+        "taskKey": text(row, "issue_id")?,
+        "sessionParamsJson": { "sessionId": session, "cwd": text(row, "cwd")? },
+        "sessionDisplayId": session,
+        "lastRunId": opt_text(row, "last_run_id")?,
+        "lastError": opt_text(row, "last_error")?,
+        "goalCapabilityJson": null,
+        "goalJson": null,
+        "goalStatus": null,
+        "goalDesiredState": null,
+        "goalSourceId": null,
+        "goalSourceCursor": null,
+        "goalRevision": 0,
+        "goalObservedAt": null,
+        "createdAt": text(row, "created_at")?,
+        "updatedAt": text(row, "updated_at")?,
+    }))
+}
+
+/// Sessions with these ids are not gone on with, as what was in them is to be
+/// forgotten.
+pub(super) async fn forget_sessions_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    agent: &str,
+    sessions: &[String],
+) -> StoreResult<bool> {
+    let mut forgot = false;
+    for session in sessions {
+        let gone = sqlx::query(
+            "DELETE FROM agent_task_sessions \
+             WHERE company_id = ? AND agent_id = ? AND session_id = ?",
+        )
+        .bind(company.to_string())
+        .bind(agent.to_owned())
+        .bind(session.clone())
+        .execute(&mut *conn)
+        .await?;
+        forgot |= gone.rows_affected() > 0;
+    }
+    Ok(forgot)
+}
+
+impl Store {
+    pub async fn task_session(
+        &self,
+        agent: Uuid,
+        task: Uuid,
+        adapter: &str,
+    ) -> StoreResult<Option<TaskSession>> {
+        let row = sqlx::query(
+            "SELECT id, session_id, settings_digest, last_error FROM agent_task_sessions \
+             WHERE agent_id = ? AND issue_id = ? AND adapter_type = ?",
+        )
+        .bind(agent.to_string())
+        .bind(task.to_string())
+        .bind(adapter.to_owned())
+        .fetch_optional(self.pool())
+        .await?;
+        row.map(|row| {
+            Ok(TaskSession {
+                id: text(&row, "id")?,
+                session: text(&row, "session_id")?,
+                digest: text(&row, "settings_digest")?,
+                last_error: opt_text(&row, "last_error")?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Has a run go on with a session, unless that was forgotten meanwhile.
+    pub async fn resume_session(&self, run: Uuid, from: &TaskSession) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "UPDATE heartbeat_runs SET session_id_before = ? \
+             WHERE id = ? AND status = 'running' AND EXISTS (SELECT 1 FROM agent_task_sessions s \
+               WHERE s.id = ? AND s.session_id = ? AND s.agent_id = heartbeat_runs.agent_id)",
+        )
+        .bind(from.session.clone())
+        .bind(run.to_string())
+        .bind(from.id.clone())
+        .bind(from.session.clone())
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The run does not go on with a session after all.
+    pub async fn leave_session(&self, run: Uuid) -> StoreResult<()> {
+        sqlx::query("UPDATE heartbeat_runs SET session_id_before = NULL WHERE id = ?")
+            .bind(run.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// Keep the session of a run for the next one on its task. Not when it was
+    /// to be forgotten while the run worked.
+    pub async fn keep_session(
+        &self,
+        run: &HeartbeatRun,
+        ended: &EndedSession<'_>,
+    ) -> StoreResult<bool> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        // What was forgotten left no trace on the runs that had it.
+        let noted = sqlx::query(
+            "UPDATE heartbeat_runs SET session_id_after = ? \
+             WHERE id = ? AND status IN ('running', 'cancelled') \
+               AND COALESCE(session_id_before, '') = ? \
+               AND NOT EXISTS (SELECT 1 FROM agent_session_resets x \
+                 WHERE x.agent_id = heartbeat_runs.agent_id \
+                   AND x.reset_at > COALESCE(heartbeat_runs.started_at, ''))",
+        )
+        .bind(ended.session.to_owned())
+        .bind(run.id.to_string())
+        .bind(ended.resumed.unwrap_or_default().to_owned())
+        .execute(&mut *tx)
+        .await?;
+        if noted.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO agent_task_sessions (id, company_id, agent_id, issue_id, adapter_type, \
+               session_id, cwd, settings_digest, last_run_id, last_error, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (agent_id, issue_id, adapter_type) DO UPDATE SET \
+               session_id = excluded.session_id, cwd = excluded.cwd, \
+               settings_digest = excluded.settings_digest, last_run_id = excluded.last_run_id, \
+               last_error = excluded.last_error, updated_at = excluded.updated_at",
+        )
+        .bind(new_id().to_string())
+        .bind(run.company_id.to_string())
+        .bind(run.agent_id.to_string())
+        .bind(ended.task.to_string())
+        .bind(ended.adapter.to_owned())
+        .bind(ended.session.to_owned())
+        .bind(ended.cwd.to_owned())
+        .bind(ended.digest.to_owned())
+        .bind(run.id.to_string())
+        .bind(ended.error.map(str::to_owned))
+        .bind(stamp.clone())
+        .bind(stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// The next run on a task begins a new session.
+    pub async fn drop_session(&self, agent: Uuid, task: Uuid, adapter: &str) -> StoreResult<()> {
+        sqlx::query(
+            "DELETE FROM agent_task_sessions \
+             WHERE agent_id = ? AND issue_id = ? AND adapter_type = ?",
+        )
+        .bind(agent.to_string())
+        .bind(task.to_string())
+        .bind(adapter.to_owned())
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn session_use(&self, agent: Uuid, session: &str) -> StoreResult<Option<SessionUse>> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS runs, MIN(created_at) AS first_at, MAX(created_at) AS last_at, \
+               (SELECT l.usage_json FROM heartbeat_runs l \
+                 WHERE l.session_id_after = ? AND l.agent_id = ? \
+                 ORDER BY l.created_at DESC, l.id DESC LIMIT 1) AS last_usage \
+             FROM heartbeat_runs WHERE session_id_after = ? AND agent_id = ?",
+        )
+        .bind(session.to_owned())
+        .bind(agent.to_string())
+        .bind(session.to_owned())
+        .bind(agent.to_string())
+        .fetch_one(self.pool())
+        .await?;
+        let ends = (opt_text(&row, "first_at")?, opt_text(&row, "last_at")?);
+        let (Some(first_at), Some(last_at)) = ends else {
+            return Ok(None);
+        };
+        let last_usage = opt_text(&row, "last_usage")?;
+        Ok(Some(SessionUse {
+            runs: int(&row, "runs")?,
+            first_at,
+            last_at,
+            last_usage: last_usage.and_then(|text| serde_json::from_str(&text).ok()),
+        }))
+    }
+
+    /// The sessions of an agent on tasks that `scope` may read, the last used
+    /// first.
+    pub async fn task_sessions(
+        &self,
+        company: Uuid,
+        agent: Uuid,
+        scope: &ReadScope,
+    ) -> StoreResult<Vec<Value>> {
+        let readable = issue_read_condition("i", scope);
+        let sql = format!(
+            "SELECT s.* FROM agent_task_sessions s JOIN issues i ON i.id = s.issue_id \
+             WHERE s.company_id = ? AND s.agent_id = ? AND {} \
+             ORDER BY s.updated_at DESC, s.created_at DESC, s.id DESC",
+            readable.sql
+        );
+        let values = [company.to_string(), agent.to_string()].into_iter();
+        let values = values.chain(readable.binds);
+        let rows = ask!(sql, values).fetch_all(self.pool()).await?;
+        rows.iter().map(shown_session).collect()
+    }
+
+    /// Have an agent forget its sessions, all or those of a task by its id or
+    /// number, if `scope` may read it. How many there were.
+    pub async fn reset_sessions(
+        &self,
+        company: Uuid,
+        agent: Uuid,
+        task: Option<&str>,
+        scope: &ReadScope,
+        by: &str,
+    ) -> StoreResult<i64> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO agent_session_resets (agent_id, company_id, reset_at) VALUES (?, ?, ?) \
+             ON CONFLICT (agent_id) DO UPDATE SET reset_at = excluded.reset_at",
+        )
+        .bind(agent.to_string())
+        .bind(company.to_string())
+        .bind(fmt_time(now()))
+        .execute(&mut *tx)
+        .await?;
+        let mut sql =
+            "DELETE FROM agent_task_sessions WHERE company_id = ? AND agent_id = ?".to_owned();
+        let mut values = vec![company.to_string(), agent.to_string()];
+        if let Some(task) = task {
+            let readable = issue_read_condition("i", scope);
+            sql.push_str(&format!(
+                " AND issue_id IN (SELECT i.id FROM issues i WHERE i.company_id = ? \
+                   AND (i.id = ? OR i.identifier = ?) AND {})",
+                readable.sql
+            ));
+            values.extend([
+                company.to_string(),
+                task.to_lowercase(),
+                task.to_uppercase(),
+            ]);
+            values.extend(readable.binds);
+        }
+        let gone = ask!(sql, values).execute(&mut *tx).await?;
+        let details = json!({ "taskKey": task });
+        let about = agent.to_string();
+        let action = "agent.runtime_session_reset";
+        self.log_activity_on(
+            &mut tx, company, "user", by, action, "agent", &about, None, None, &details,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(gone.rows_affected() as i64)
+    }
+
+    /// How it stands with an agent at work: its last run and session, and what
+    /// it used. Of a run that `scope` may not read only the status is told.
+    pub async fn runtime_state(
+        &self,
+        company: Uuid,
+        agent: Uuid,
+        scope: &ReadScope,
+    ) -> StoreResult<Value> {
+        let sessions = self.task_sessions(company, agent, scope).await?;
+        let session = sessions.first();
+        let company_id = company;
+        let (company, agent) = (company.to_string(), agent.to_string());
+        let row = sqlx::query(
+            "SELECT a.adapter_type, a.created_at, x.reset_at FROM agents a \
+             LEFT JOIN agent_session_resets x ON x.agent_id = a.id \
+             WHERE a.id = ? AND a.company_id = ?",
+        )
+        .bind(agent.clone())
+        .bind(company.clone())
+        .fetch_one(self.pool())
+        .await?;
+        let created_at = text(&row, "created_at")?;
+        let reset_at = opt_text(&row, "reset_at")?;
+        let last = sqlx::query(
+            "SELECT id, status, error, finished_at FROM heartbeat_runs \
+             WHERE company_id = ? AND agent_id = ? AND finished_at IS NOT NULL \
+             ORDER BY finished_at DESC, id DESC LIMIT 1",
+        )
+        .bind(company.clone())
+        .bind(agent.clone())
+        .fetch_optional(self.pool())
+        .await?;
+        let ids = match &last {
+            Some(row) => BTreeSet::from([super::parse_uuid("id", &text(row, "id")?)?]),
+            None => BTreeSet::new(),
+        };
+        let shown = self.readable_run_ids(company_id, scope, &ids).await?;
+        let is_hidden = shown.is_empty();
+        let used = sqlx::query(
+            "SELECT CAST(COALESCE(SUM(amount_sub_cents), 0) AS BIGINT) AS amount, \
+               CAST(COALESCE(SUM(input_tokens), 0) AS BIGINT) AS input, \
+               CAST(COALESCE(SUM(output_tokens), 0) AS BIGINT) AS output, \
+               CAST(COALESCE(SUM(cached_input_tokens), 0) AS BIGINT) AS cached \
+             FROM cost_events WHERE company_id = ? AND agent_id = ?",
+        )
+        .bind(company.clone())
+        .bind(agent.clone())
+        .fetch_one(self.pool())
+        .await?;
+        let of_last = |name: &str| match &last {
+            Some(row) => opt_text(row, name),
+            None => Ok(None),
+        };
+        let ended = of_last("finished_at")?;
+        // A reset takes the last error away.
+        let is_past = reset_at.is_some() && ended <= reset_at;
+        let of_session = |key: &str| session.map(|session| session[key].clone());
+        let updated_at = ended.max(reset_at).unwrap_or_else(|| created_at.clone());
+        Ok(json!({
+            "agentId": agent,
+            "companyId": company,
+            "adapterType": text(&row, "adapter_type")?,
+            "sessionId": of_session("sessionDisplayId"),
+            "sessionDisplayId": of_session("sessionDisplayId"),
+            "sessionParamsJson": of_session("sessionParamsJson"),
+            "stateJson": {},
+            "lastRunId": if is_hidden { None } else { of_last("id")? },
+            "lastRunStatus": of_last("status")?,
+            "lastError": if is_past || is_hidden { None } else { of_last("error")? },
+            "totalInputTokens": int(&used, "input")?,
+            "totalOutputTokens": int(&used, "output")?,
+            "totalCachedInputTokens": int(&used, "cached")?,
+            "totalCostCents": super::cost_spend_cents(int(&used, "amount")?),
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+        }))
+    }
+}
