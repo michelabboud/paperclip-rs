@@ -6,19 +6,24 @@
 //! run speaks for the person of the task, who wrote what it is told.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use paperclip_db::StoreError;
 use paperclip_db::channel_pools::{ChannelPool, HandedOut};
+use paperclip_db::channels::ChannelRef;
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_claims::{Claimant, Outside, Pool, Whose};
-use paperclip_domain::IssueStatus;
+use paperclip_db::{StoreError, fmt_time};
+use paperclip_domain::{IssueStatus, now};
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
 use super::authorization::require_read_scope;
-use super::task_giving::{Given, MOST_FOR_OTHERS, MOST_HANDED_ON, may_give};
+use super::task_giving::{
+    Given, MOST_FOR_OTHERS, MOST_HANDED_ON, is_for_its_person, may_give, refuse_to_reach,
+    require_trust,
+};
 use super::task_wakes::MOST_AMONG_AGENTS;
 use super::trust_preset::{agent_has_standard_trust, takes_any_work};
 use crate::AppState;
@@ -29,11 +34,27 @@ use crate::error::ApiError;
 pub(crate) const MOST_AT_ONCE: u32 = 100;
 /// How often all are looked at. What rings the bell is looked at right away.
 const LOOK: Duration = Duration::from_secs(15);
-/// So many tasks that the agent cannot have are passed over in one look.
-const MOST_PASSED: usize = 500;
+/// So many tasks that the agent cannot have are passed over in one look at a
+/// channel, so that others wait only so long. The next look goes on from there.
+const MOST_PASSED: usize = 100;
+/// Then they are looked at again, also if they did not change: what they
+/// depend on can have.
+const FORGET: Duration = Duration::from_secs(600);
 
-/// Why nothing is handed out in some channels, as it was last told.
-type Held = BTreeMap<Uuid, String>;
+/// What is known of a channel from one look to the next.
+#[derive(Default)]
+struct Seen {
+    /// Why nothing is handed out, as it was last told.
+    held: Option<String>,
+    /// The settings that the tasks here were passed over with.
+    settings: String,
+    /// Those that its agent cannot have, and since when.
+    passed: BTreeMap<Uuid, Instant>,
+    /// When it was last looked at.
+    at: String,
+}
+
+type AllSeen = BTreeMap<Uuid, Seen>;
 
 /// Whether somebody can have the tasks of a channel handed to this agent.
 pub(crate) async fn may_have_it(
@@ -78,7 +99,7 @@ fn unless_refused(found: Result<(), ApiError>) -> Result<Result<(), String>, Api
 async fn giver(
     state: &AppState,
     pool: &ChannelPool,
-) -> Result<Result<(Actor, paperclip_db::resource_visibility::ReadScope), String>, ApiError> {
+) -> Result<Result<(Actor, ReadScope), String>, ApiError> {
     let agent = pool.agent.to_string();
     let rules = &pool.rules;
     if !rules.agents.is_empty() && !rules.agents.contains(&agent) {
@@ -102,7 +123,7 @@ async fn giver(
     }
     let scope = require_read_scope(&actor)?;
     // They were put out of it, or it was made private without them.
-    let which = paperclip_db::channels::ChannelRef::Id(pool.channel);
+    let which = ChannelRef::Id(pool.channel);
     let there = state.store.channel(pool.company, &which, &scope).await?;
     if there.is_none() {
         return Ok(Err("Who set it up may not read it any more".to_owned()));
@@ -110,67 +131,90 @@ async fn giver(
     Ok(Ok((actor, scope)))
 }
 
-/// Whether the agent of the pool can have this task, which is free.
+/// For whom the agent of the pool would work on this task, which is free: a
+/// person, or nobody. None when it cannot have it.
 async fn may_go(
     state: &AppState,
     by: &Actor,
     pool: &ChannelPool,
     task: Uuid,
-) -> Result<bool, ApiError> {
+) -> Result<Option<Option<String>>, ApiError> {
     let (store, company, agent) = (&state.store, pool.company, pool.agent);
-    let policies = store
-        .assignment_policies(company, agent, Some(task))
-        .await?;
-    if !policies.iter().all(takes_any_work) {
-        return Ok(false);
+    let policies = store.assignment_policies(company, agent, Some(task));
+    if !policies.await?.iter().all(takes_any_work) {
+        return Ok(None);
     }
-    let people = store.task_people(company, task).await?;
-    let person = people.responsible.or(people.creator);
+    let person = store.task_people(company, task).await?.responsible;
     // Else it would speak for somebody who did not ask for that.
     if person.is_none() && !store.is_nobodys(company, Some(task), None).await? {
-        return Ok(false);
-    }
-    let person = person.unwrap_or_default();
-    let can_read = store.agent_may_work_for(company, agent, &person, task);
-    if !can_read.await? {
-        return Ok(false);
+        return Ok(None);
     }
     // It gives it back each time, and would get it again without end.
-    if store.runs_without_a_person(company, task).await? >= MOST_AMONG_AGENTS {
-        return Ok(false);
+    if store.runs_without_a_person(company, task).await? >= MOST_AMONG_AGENTS
+        || store.times_handed_out(company, task).await? >= MOST_AMONG_AGENTS
+    {
+        return Ok(None);
     }
     // The same with what agents make for each other.
     let made = store.task_made_by(company, task).await?;
     if let Some(run) = made.run
         && store.handed_on(company, run, MOST_HANDED_ON).await? >= MOST_HANDED_ON
     {
-        return Ok(false);
+        return Ok(None);
     }
-    if made.agent.is_some_and(|maker| maker != agent) {
-        let person = Some(person.as_str()).filter(|person| !person.is_empty());
-        if store.made_for_others(company, person).await? >= MOST_FOR_OTHERS {
-            return Ok(false);
-        }
+    if made.agent.is_some_and(|maker| maker != agent)
+        && store.made_for_others(company, person.as_deref()).await? >= MOST_FOR_OTHERS
+    {
+        return Ok(None);
     }
     let issue = store.get_issue(task).await?;
     let given = may_give(state, by, company, Given::Task(&issue), (Some(agent), None)).await;
-    Ok(unless_refused(given)?.is_ok())
+    if unless_refused(given)?.is_err() {
+        return Ok(None);
+    }
+    // It may give itself anything that it may change, which is asked here.
+    if matches!(by, Actor::Agent { .. }) {
+        if !is_for_its_person(state, by, company, (Some(task), false)).await? {
+            return Ok(None);
+        }
+        let place = (task, issue.project_id);
+        let trust = require_trust(state, by, company, place, refuse_to_reach).await;
+        if unless_refused(trust)?.is_err() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(person))
 }
 
-/// Hand out what one channel has, as far as its agent has room. Returns how
-/// many, or why none are.
+/// Hand out what one channel has, as far as its agent has room. Counts them
+/// in `count`. Returns why it does not, if it is not for want of tasks.
 async fn hand_out_from(
     state: &AppState,
     pool: &ChannelPool,
-) -> Result<Result<usize, String>, ApiError> {
+    seen: &mut Seen,
+    count: &mut usize,
+) -> Result<Option<String>, ApiError> {
     let store = &state.store;
     if !store.has_room(pool).await? {
-        return Ok(Ok(0));
+        return Ok(None);
     }
     let (by, scope) = match giver(state, pool).await? {
         Ok(giver) => giver,
-        Err(why) => return Ok(Err(why)),
+        Err(why) => return Ok(Some(why)),
     };
+    let settings = format!("{} {}", pool.queue, pool.came_with);
+    if seen.settings != settings {
+        seen.passed.clear();
+        seen.settings = settings;
+    }
+    let at = fmt_time(now());
+    if !seen.passed.is_empty() {
+        for task in store.tasks_changed_in(pool, &seen.at).await? {
+            seen.passed.remove(&task);
+        }
+        seen.passed.retain(|_, since| since.elapsed() < FORGET);
+    }
+    seen.at = at;
     let nobody = Claimant {
         agent: None,
         user: None,
@@ -184,57 +228,64 @@ async fn hand_out_from(
         labels: Vec::new(),
         with_untrusted: false,
         oldest_first: pool.rules.is_oldest_first,
-        skip: BTreeSet::new(),
+        skip: seen.passed.keys().copied().collect(),
     };
-    let mut count = 0;
-    while ready.skip.len() < MOST_PASSED {
+    let mut passed = 0;
+    while passed < MOST_PASSED && !state.shutdown.is_cancelled() {
         let next = store.free_task(pool.company, &scope, nobody, &ready);
         let Some(task) = next.await? else { break };
-        if may_go(state, &by, pool, task).await? {
-            match store.hand_out(pool, task).await? {
-                HandedOut::Given => {
-                    count += 1;
-                    continue;
-                }
-                HandedOut::Enough => break,
-                HandedOut::Not => {}
+        let given = async {
+            Ok::<_, ApiError>(match may_go(state, &by, pool, task).await? {
+                Some(person) => store.hand_out(pool, task, person.as_deref()).await?,
+                None => HandedOut::Not,
+            })
+        };
+        match given.await {
+            Ok(HandedOut::Given) => {
+                *count += 1;
+                continue;
             }
+            Ok(HandedOut::Enough) => break,
+            Ok(HandedOut::Not) => {}
+            // It does not hold up those behind it.
+            Err(err) => tracing::warn!(%err, %task, "a task could not be handed out"),
         }
+        passed += 1;
         ready.skip.insert(task);
+        seen.passed.insert(task, Instant::now());
     }
-    Ok(Ok(count))
+    Ok(None)
 }
 
 /// Hand out what there is, in one company or in all. Returns how many.
 async fn hand_out(
     state: &AppState,
     company: Option<Uuid>,
-    held: &mut Held,
+    all: &mut AllSeen,
 ) -> Result<usize, StoreError> {
     let mut count = 0;
-    for pool in state.store.channel_pools(company).await? {
-        let why = match hand_out_from(state, &pool).await {
-            Ok(Ok(0)) => None,
-            Ok(Ok(some)) => {
-                count += some;
-                state.log_bell.ring(pool.company);
-                None
-            }
-            Ok(Err(why)) => Some(why),
-            // One that goes wrong does not hold up the others.
-            Err(err) => Some(format!("It went wrong: {err}")),
-        };
-        // Else it would be told every few seconds.
-        match why {
-            None => {
-                held.remove(&pool.channel);
-            }
-            Some(why) if held.get(&pool.channel) == Some(&why) => {}
-            Some(why) => {
-                tracing::warn!(channel = %pool.channel, %why, "a channel hands out no tasks");
-                held.insert(pool.channel, why);
-            }
+    let pools = state.store.channel_pools(company).await?;
+    if company.is_none() {
+        all.retain(|channel, _| pools.iter().any(|pool| pool.channel == *channel));
+    }
+    for pool in pools {
+        if state.shutdown.is_cancelled() {
+            break;
         }
+        let seen = all.entry(pool.channel).or_default();
+        let mut given = 0;
+        let why = hand_out_from(state, &pool, seen, &mut given).await;
+        // One that goes wrong does not hold up the others.
+        let why = why.unwrap_or_else(|err| Some(format!("It went wrong: {err}")));
+        if given > 0 {
+            count += given;
+            state.log_bell.ring(pool.company);
+        }
+        // Else it would be told every few seconds.
+        if let Some(why) = why.as_ref().filter(|why| seen.held.as_ref() != Some(*why)) {
+            tracing::warn!(channel = %pool.channel, %why, "a channel hands out no tasks");
+        }
+        seen.held = why;
     }
     Ok(count)
 }
@@ -259,7 +310,7 @@ pub async fn watch(state: AppState) {
     let mut rings = state.log_bell.listen_to_all();
     let mut tick = tokio::time::interval(LOOK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut held = Held::new();
+    let mut seen = AllSeen::new();
     loop {
         let companies = tokio::select! {
             () = state.shutdown.cancelled() => return,
@@ -271,7 +322,7 @@ pub async fn watch(state: AppState) {
             Some(some) => some.into_iter().map(Some).collect(),
         };
         for company in each {
-            if let Err(err) = hand_out(&state, company, &mut held).await {
+            if let Err(err) = hand_out(&state, company, &mut seen).await {
                 tracing::error!(%err, "tasks of channels are not handed out");
             }
         }
@@ -284,7 +335,7 @@ mod tests {
 
     use super::*;
     use crate::routes_issues::board_user_id;
-    use crate::routes_program_identity::tests::asks;
+    use crate::routes_program_identity::tests::{asks, plain};
     use crate::routes_summary_slots::tests::World;
 
     /// A company with a key of Ann, whose channel `jobs` goes to an agent.
@@ -331,9 +382,9 @@ mod tests {
         }
 
         async fn hands_out(&self) -> usize {
-            let mut held = Held::new();
+            let mut seen = AllSeen::new();
             let company = Some(self.w.company);
-            hand_out(&self.w.state, company, &mut held).await.unwrap()
+            hand_out(&self.w.state, company, &mut seen).await.unwrap()
         }
 
         async fn has(&self, task: Uuid) -> bool {
@@ -442,6 +493,7 @@ mod tests {
                 "UPDATE channels SET archived_at = '2026-01-01T00:00:00.000Z'",
                 "UPDATE channels SET archived_at = NULL",
             ),
+            // Its agent is not in it.
             (
                 "UPDATE channels SET visibility = 'private'",
                 "UPDATE channels SET visibility = 'open'",
@@ -449,6 +501,12 @@ mod tests {
             (
                 "UPDATE company_memberships SET status = 'archived' WHERE principal_type = 'user'",
                 "UPDATE company_memberships SET status = 'active' WHERE principal_type = 'user'",
+            ),
+            (
+                "UPDATE company_memberships SET membership_role = 'viewer' \
+                 WHERE principal_type = 'user'",
+                "UPDATE company_memberships SET membership_role = 'operator' \
+                 WHERE principal_type = 'user'",
             ),
             (
                 "UPDATE board_api_keys SET revoked_at = '2026-01-01T00:00:00.000Z'",
@@ -531,6 +589,89 @@ mod tests {
         assert_eq!(told.0, 201, "{}", told.1);
     }
 
+    #[tokio::test]
+    async fn nobody_is_spoken_for_who_did_not_ask() {
+        let s = Shop::new(100).await;
+        let task = s.files("From Ben", &s.w.ben).await;
+        // Else the run would speak for Ann, who is in the company longest.
+        let ben = board_user_id(&s.w.ben);
+        let sql = "UPDATE company_memberships SET status = ? WHERE principal_id = ?";
+        s.w.run(sql, &["archived", &ben]).await;
+        assert_eq!(s.hands_out().await, 0);
+        assert!(!s.has(task).await);
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM heartbeat_runs")
+            .fetch_one(s.w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(runs, 0);
+        s.w.run(sql, &["active", &ben]).await;
+        assert_eq!(s.hands_out().await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_agent_hands_out_only_what_its_person_wants() {
+        let s = Shop::new(1).await;
+        let tool = json!({ "name": "Tool", "role": "engineer" });
+        let told = s.w.connects(&plain(&s.w.ann), tool).await.unwrap();
+        let tool = told["apiKey"].as_str().unwrap();
+        let at = format!("/api/companies/{}/channels", s.w.company);
+        for (path, to) in [
+            ("own", told["agentId"].clone()),
+            ("others", json!(s.w.writer)),
+        ] {
+            let pool = json!({ "agentId": to, "maxConcurrency": 9 });
+            let new = json!({ "path": path, "queueConfig": { "managedPool": pool } });
+            let made = asks(&s.w, Some(tool), ("POST", &at), new).await;
+            assert_eq!(made.0, 201, "{}", made.1);
+            let channel = made.1["id"].as_str().unwrap().to_owned();
+            let mut tasks = Vec::new();
+            for by in [&s.w.ben, &s.w.ann] {
+                let task = s.w.task("Do it", "todo", by, false).await;
+                let sql = "UPDATE issues SET channel_id = ? WHERE id = ?";
+                s.w.run(sql, &[&channel, &task.to_string()]).await;
+                tasks.push(task);
+            }
+            assert_eq!(s.hands_out().await, 1, "{path}");
+            let store = &s.w.state.store;
+            let ben = store.get_issue(tasks[0]).await.unwrap();
+            assert_eq!(ben.assignee_agent_id, None, "{path}");
+            let ann = store.get_issue(tasks[1]).await.unwrap();
+            assert_eq!(json!(ann.assignee_agent_id), to, "{path}");
+        }
+        // Without trust, it hands out nothing any more, and sets nothing up.
+        s.w.distrust().await;
+        let new = json!({ "path": "more", "queueConfig": { "managedPool": {
+            "agentId": s.w.writer, "maxConcurrency": 1,
+        } } });
+        let told = asks(&s.w, Some(tool), ("POST", &at), new).await;
+        assert_eq!(told.0, 403, "{}", told.1);
+    }
+
+    #[tokio::test]
+    async fn what_is_passed_over_does_not_hold_up_the_rest() {
+        let s = Shop::new(100).await;
+        for _ in 0..=MOST_PASSED {
+            let task = s.files("Not this", &s.w.ann).await;
+            s.set(
+                "UPDATE issues SET execution_policy = \
+                 '{\"authorizationPolicy\":{\"more\":1}}' WHERE id = ?",
+                task,
+            )
+            .await;
+        }
+        let last = s.files("This", &s.w.ann).await;
+        let mut seen = AllSeen::new();
+        let (state, company) = (&s.w.state, Some(s.w.company));
+        assert_eq!(hand_out(state, company, &mut seen).await.unwrap(), 0);
+        assert_eq!(hand_out(state, company, &mut seen).await.unwrap(), 1);
+        assert!(s.has(last).await);
+        // One that changed is looked at again.
+        let sql = "UPDATE issues SET execution_policy = NULL, updated_at = ? \
+             WHERE id = (SELECT id FROM issues WHERE title = 'Not this' LIMIT 1)";
+        s.w.run(sql, &[&fmt_time(now())]).await;
+        assert_eq!(hand_out(state, company, &mut seen).await.unwrap(), 1);
+    }
+
     #[test]
     fn a_policy_can_keep_work_away() {
         for (policy, takes) in [
@@ -551,6 +692,8 @@ mod tests {
                 false,
             ),
             (json!({ "managedBy": "x" }), false),
+            (json!({ "agentVisibility": "private" }), false),
+            (json!({ "trustPreset": null }), false),
             (json!({ "assignmentPolicy": {}, "more": 1 }), false),
             (json!("all"), false),
         ] {

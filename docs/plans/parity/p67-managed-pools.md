@@ -26,6 +26,12 @@ grows, and at all of them every 15 seconds. For each pool it makes that somebody
 - **MP-g** To make a channel with a pool needs the right to manage channels, not only to file.
 - **MP-h** Why a channel hands out nothing is told once in the log of the server, until it is another reason.
 
+- **MP-i** Whoever changes other settings of the channel does not take the pool over: it goes on for who set it up, who is asked for again each time. In TS they
+  have to be allowed to have it themselves.
+- **MP-j** Tasks that the agent cannot have are passed over, 100 in one look at a channel, and looked at again when they change or after ten minutes. In TS
+  each look goes through all of them.
+- **MP-k** A task of somebody who has left the company is not handed out, as its run would speak for somebody else.
+
 This takes the place of CH-h (P54).
 
 **Not here.** Projects that are paused, which there are none of here.

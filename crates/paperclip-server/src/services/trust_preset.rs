@@ -352,7 +352,14 @@ pub(crate) fn takes_any_work(policy: &Value) -> bool {
         TRUST.contains(&key) || WHO.contains(&key) || key == "managedBy"
     };
     let says_something = TRUST.iter().chain(&WHO).any(|key| map.contains_key(*key));
-    if !map.keys().all(is_known) || !says_something || authorization_policy_reason(policy).is_err()
+    let is_read = TRUST.iter().all(|key| map.get(*key) != Some(&Value::Null))
+        && WHO
+            .iter()
+            .all(|key| map.get(*key).is_none_or(Value::is_object));
+    if !map.keys().all(is_known)
+        || !says_something
+        || !is_read
+        || authorization_policy_reason(policy).is_err()
     {
         return false;
     }

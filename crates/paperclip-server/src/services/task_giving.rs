@@ -55,7 +55,7 @@ fn person_of(actor: &Actor) -> Person<'_> {
 
 /// Whether what an agent writes there is worked on for nobody else than the
 /// person it works for now. `task` is the one, or the one above a new one.
-async fn is_for_its_person(
+pub(crate) async fn is_for_its_person(
     state: &AppState,
     actor: &Actor,
     company: Uuid,
