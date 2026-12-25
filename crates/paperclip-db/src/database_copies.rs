@@ -5,7 +5,7 @@ use std::path::Path;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 
-use super::{Store, StoreError, StoreResult, new_id};
+use super::{Store, StoreError, StoreResult};
 
 impl Store {
     /// Which database this is. A copy says the same, and one that was made
@@ -22,7 +22,9 @@ impl Store {
             "UPDATE instance_settings SET database_id = ? \
              WHERE singleton_key = 'default' AND database_id IS NULL",
         )
-        .bind(new_id().simple().to_string())
+        // All of it is by chance, unlike in other ids, as names have only its
+        // beginning.
+        .bind(uuid::Uuid::new_v4().simple().to_string())
         .execute(self.pool())
         .await?;
         Ok(sqlx::query_scalar(ASK).fetch_one(self.pool()).await?)

@@ -6,6 +6,8 @@ moment while others go on working, is read once from front to back, and is
 compressed: `paperclip-<database>-YYYYMMDD-HHMMSS.sqlite.gz`, in UTC. Only the
 user of the server can read it. `<database>` is an id that is in the database
 itself, so that several servers can use one folder, each for its own copies.
+**A server that was set up from a copy of another has the same id, and needs a
+folder of its own.**
 
 **It holds everything that the database has**, among it secrets in their
 encrypted form. **The key for those is not in it, and without the key they are
@@ -35,6 +37,8 @@ copies of this very database are ever removed.
 A copy is not made when less is free on the disk than twice the size of the
 database and 256 MB. None is made in a folder that every user can write to, as
 one of them could read the database there. Let only groups write to it that may.
+Some disks (exFAT, those of Windows) say that of every folder: mount them with
+`umask=077` and as the user of the server.
 
 A server that is stopped while it makes a copy ends when the step it is at is
 done. What it leaves (`.paperclip-copy-…`) is removed a day later.

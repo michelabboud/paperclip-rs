@@ -40,6 +40,8 @@ const MOST_PASSED: usize = 100;
 /// Then they are looked at again, also if they did not change: what they
 /// depend on can have.
 const FORGET: Duration = Duration::from_secs(600);
+/// The same for one with which something went wrong.
+const AGAIN: Duration = Duration::from_secs(60);
 
 /// To save a change takes less than this.
 const SAVING: time::Duration = time::Duration::seconds(30);
@@ -51,7 +53,7 @@ struct Seen {
     held: Option<String>,
     /// The settings that the tasks here were passed over with.
     settings: String,
-    /// Those that its agent cannot have, and since when.
+    /// Those that its agent cannot have, and until when that is believed.
     passed: BTreeMap<Uuid, Instant>,
     /// When it was last looked at.
     at: String,
@@ -216,7 +218,7 @@ async fn hand_out_from(
         for task in store.tasks_changed_in(pool, &seen.at).await? {
             seen.passed.remove(&task);
         }
-        seen.passed.retain(|_, since| since.elapsed() < FORGET);
+        seen.passed.retain(|_, until| Instant::now() < *until);
     }
     seen.at = at;
     let nobody = Claimant {
@@ -244,24 +246,22 @@ async fn hand_out_from(
                 None => HandedOut::Not,
             })
         };
-        match given.await {
+        let again = match given.await {
             Ok(HandedOut::Given) => {
                 *count += 1;
                 continue;
             }
             Ok(HandedOut::Enough) => break,
-            Ok(HandedOut::Not) => {}
-            // It does not hold up those behind it, and is looked at again soon.
+            Ok(HandedOut::Not) => FORGET,
+            // It does not hold up those behind it.
             Err(err) => {
                 tracing::warn!(%err, %task, "a task could not be handed out");
-                passed += 1;
-                ready.skip.insert(task);
-                continue;
+                AGAIN
             }
-        }
+        };
         passed += 1;
         ready.skip.insert(task);
-        seen.passed.insert(task, Instant::now());
+        seen.passed.insert(task, Instant::now() + again);
     }
     Ok(None)
 }

@@ -111,9 +111,10 @@ impl Kept {
         all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
         let first_month = self.first_month(now);
         let (mut weeks, mut months) = (BTreeSet::new(), BTreeSet::new());
+        // What is from later than now does not count for these.
         let mut days = BTreeSet::new();
         let is_gone = |(path, at): (PathBuf, OffsetDateTime)| {
-            let is_last = days.len() < LEAST_DAYS && days.insert(at.date());
+            let is_last = at <= now + SLACK && days.len() < LEAST_DAYS && days.insert(at.date());
             let is_kept = if at >= now - time::Duration::days(self.days) {
                 true
             } else if at >= now - time::Duration::weeks(self.weeks) {
@@ -215,18 +216,22 @@ fn prune(dir: &Path, id: &str, kept: Kept, not: Option<&Path>) -> usize {
 }
 
 /// Remove what a server left that stopped while it made a copy.
-fn remove_parts(dir: &Path) -> std::io::Result<()> {
+fn remove_parts(dir: &Path, id: &str) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if !name.to_str().is_some_and(|name| name.starts_with(PART)) {
+        let Some(name) = name.to_str() else { continue };
+        let is_part = name.starts_with(PART);
+        if !is_part && made_at(name, id).is_none() {
             continue;
         }
+        // An empty one kept the name for a copy.
+        let is_left = |what: &std::fs::Metadata| what.is_file() && (is_part || what.len() == 0);
         let Some(what) = or_gone(entry.metadata())? else {
             continue;
         };
         let age = SystemTime::now().duration_since(what.modified()?);
-        if what.is_file() && age.unwrap_or_default() > LEFT_AFTER {
+        if is_left(&what) && age.unwrap_or_default() > LEFT_AFTER {
             or_gone(std::fs::remove_file(entry.path()))?;
         }
     }
@@ -241,7 +246,7 @@ fn free_in(dir: &Path) -> std::io::Result<u64> {
 
 /// Make the folder, when it is not there. Who else can write to it could put
 /// another file where the copy goes, and read all of the database.
-fn open_folder(dir: &Path) -> std::io::Result<()> {
+fn open_folder(dir: &Path, id: &str) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -249,7 +254,7 @@ fn open_folder(dir: &Path) -> std::io::Result<()> {
     if std::fs::metadata(dir)?.permissions().mode() & 0o002 != 0 {
         return Err(std::io::Error::other("every user can write to it"));
     }
-    remove_parts(dir)
+    remove_parts(dir, id)
 }
 
 /// A file that is not there yet and only this user reads: a copy has all that
@@ -352,7 +357,7 @@ pub(crate) async fn copy(state: &AppState, trigger: Trigger) -> Result<Value, Ap
     let (place, own) = (dir.clone(), id.clone());
     let parts = blocking(move || {
         let cannot = |err: std::io::Error| failed("The folder for backups cannot be used", &err);
-        open_folder(&place).map_err(cannot)?;
+        open_folder(&place, &own).map_err(cannot)?;
         // It is there twice for a moment, once compressed.
         let needed = size.saturating_mul(2).saturating_add(STAYS_FREE);
         let mut free = free_in(&place).map_err(cannot)?;
@@ -675,6 +680,10 @@ mod tests {
         part.set_modified(SystemTime::now() - 2 * LEFT_AFTER)
             .unwrap();
         std::fs::create_dir(dir.join(".paperclip-copy-folder")).unwrap();
+        let empty = File::create(dir.join(put(&w, old).await)).unwrap();
+        empty
+            .set_modified(SystemTime::now() - 2 * LEFT_AFTER)
+            .unwrap();
         let others = [
             // Of the original, of a person, and of another database.
             "paperclip-20250101-000000.sql.gz",
@@ -688,7 +697,7 @@ mod tests {
         }
         let told = copy(&w.state, Trigger::Manual).await.unwrap();
         // The new one is of one day, and two others stay.
-        assert_eq!(told["prunedCount"], 2);
+        assert_eq!(told["prunedCount"], 1);
         let left = names(&dir);
         assert_eq!(left.len(), 1 + 2 + 1 + others.len(), "{left:?}");
         for name in others.into_iter().chain([&*ours[2], &*ours[3]]) {
@@ -719,6 +728,10 @@ mod tests {
         assert_eq!(told["warnings"][0]["code"], "database_backup_missing");
         assert!(copy_if_due(&other).await.unwrap());
         assert_eq!(names(&other.config.backups.dir).len(), 2);
+        // Two that are made at once have others, too, also in short.
+        let (a, b) = (World::new().await, World::new().await);
+        let ids = tokio::join!(short_id(&a.state), short_id(&b.state));
+        assert_ne!(ids.0.unwrap(), ids.1.unwrap());
         // It is the same database wherever it lies.
         let id = one.state.store.database_id().await.unwrap();
         assert_eq!(one.state.store.database_id().await.unwrap(), id);
@@ -794,6 +807,11 @@ mod tests {
         let gone = kept.gone(given, datetime!(2030-01-01 00:00 UTC));
         assert_eq!(gone.len(), all.len() - LEAST_DAYS);
         assert!(!gone.contains(&path(&all[0].0)));
+        // Those of a clock that was ahead do not take their places.
+        let ahead = [1, 2, 3].map(|days| now + time::Duration::days(days));
+        let old = now - time::Duration::days(400);
+        let given = ahead.iter().chain([&old]).map(|at| (path(at), *at));
+        assert!(kept.gone(given.collect(), now).is_empty());
         let january = datetime!(2026-01-10 12:00 UTC);
         let first = kept.first_month(january);
         assert_eq!(first, time::macros::date!(2025 - 12 - 01));
