@@ -6,7 +6,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use paperclip_db::agent_settings::SettingsChange;
 use paperclip_domain::Agent;
 use serde::Deserialize;
@@ -17,6 +17,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
+use crate::routes_agent_file_edits;
 use crate::routes_agent_settings::require_reader;
 use crate::routes_core::{fetch_agent, path_uuid, save_settings};
 use crate::routes_privacy::note_change;
@@ -33,7 +34,28 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/agents/{id}/instructions-bundle",
             get(read_bundle).patch(move_bundle),
         )
-        .route("/api/agents/{id}/instructions-bundle/file", get(read_file))
+        .route(
+            "/api/agents/{id}/instructions-bundle/file",
+            get(read_file)
+                .put(routes_agent_file_edits::put_file)
+                .delete(routes_agent_file_edits::delete_file),
+        )
+        .route(
+            "/api/agents/{id}/instructions-bundle/history",
+            get(routes_agent_file_edits::list_versions),
+        )
+        .route(
+            "/api/agents/{id}/instructions-bundle/revision/{revision}",
+            get(routes_agent_file_edits::read_version),
+        )
+        .route(
+            "/api/agents/{id}/instructions-bundle/diff",
+            get(routes_agent_file_edits::compare),
+        )
+        .route(
+            "/api/agents/{id}/instructions-bundle/restore",
+            post(routes_agent_file_edits::restore),
+        )
 }
 
 pub(crate) fn owner_of(state: &AppState, agent: &Agent) -> Owner {
@@ -54,7 +76,11 @@ pub(crate) fn require_host_right(
 }
 
 /// The agent, when whoever asks may read its instructions.
-async fn readable(state: &AppState, actor: &Actor, id: &str) -> Result<(Agent, Owner), ApiError> {
+pub(crate) async fn readable(
+    state: &AppState,
+    actor: &Actor,
+    id: &str,
+) -> Result<(Agent, Owner), ApiError> {
     let agent = fetch_agent(&state.store, path_uuid(id)?).await?;
     require_reader(state, actor, agent.company_id, Some(agent.id)).await?;
     let owner = owner_of(state, &agent);
@@ -76,7 +102,7 @@ async fn movable(state: &AppState, actor: &Actor, id: &str) -> Result<(Agent, Ow
 
 /// Save where the instructions are. Whoever changed the settings meanwhile
 /// is not overwritten.
-async fn save_place(
+pub(crate) async fn save_place(
     state: &AppState,
     actor: &Actor,
     owner: &Owner,
@@ -149,7 +175,9 @@ async fn read_file(
         let (file, size) = file.await?;
         return Ok(download(&name, file, size));
     }
-    let shown = blocking(move || instructions::file(&owner, &config, &path)).await?;
+    let at = owner.clone();
+    let shown = blocking(move || instructions::file(&at, &config, &path)).await?;
+    let shown = routes_agent_file_edits::with_history(&state, &owner, shown).await?;
     Ok(Json(shown).into_response())
 }
 
@@ -214,11 +242,13 @@ struct PathBody {
     adapter_config_key: Option<String>,
 }
 
-fn said<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Option<String>>, D::Error> {
+pub(crate) fn said<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(from).map(Some)
 }
 
-fn parsed<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, ApiError> {
+pub(crate) fn parsed<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, ApiError> {
     serde_json::from_value(body)
         .map_err(|err| ApiError::validation(format!("invalid request body: {err}")))
 }

@@ -337,6 +337,18 @@ impl Folder {
         written
     }
 
+    pub(crate) fn remove(&self, path: &str) -> FileResult<()> {
+        let Some((folder, name)) = self.parent(path, false)? else {
+            return Ok(());
+        };
+        match unlinkat(&folder, name, UnlinkatFlags::NoRemoveDir) {
+            Ok(()) | Err(Errno::ENOENT) => Ok(()),
+            // A folder of that name.
+            Err(Errno::EISDIR | Errno::EPERM) => Err(FileError::Link),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// The bytes and entries there are, with the limits held to what would
     /// be there with `more` bytes and entries.
     pub(crate) fn require_room(&self, more: u64, entries: usize) -> FileResult<()> {
@@ -478,6 +490,10 @@ mod tests {
             .map(|one| one.path)
             .collect();
         assert_eq!(all, ["AGENTS.md", "deep/er/b.md"]);
+        assert!(folder.remove("deep").is_err());
+        folder.remove("deep/er/b.md").unwrap();
+        folder.remove("deep/er/b.md").unwrap();
+        assert_eq!(folder.list(Leaving::Nothing).unwrap().len(), 1);
         assert!(folder.require_room(MAX_FOLDER_BYTES, 1).is_err());
         assert!(folder.require_room(8, MAX_ENTRIES).is_err());
         folder.require_room(8, 1).unwrap();

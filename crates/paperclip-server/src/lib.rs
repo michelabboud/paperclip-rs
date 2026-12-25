@@ -19,6 +19,7 @@ pub mod responsibility_bars;
 pub mod routes_access;
 pub mod routes_accounting_health;
 pub mod routes_adapters;
+pub mod routes_agent_file_edits;
 pub mod routes_agent_instructions;
 pub mod routes_agent_interactions;
 pub mod routes_agent_permission_grants;
@@ -1086,8 +1087,28 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/agents/{id}/instructions-bundle/file",
+        &["get", "put", "delete"],
+        "Get, save or remove one instruction file of an agent",
+    ),
+    (
+        "/api/agents/{id}/instructions-bundle/history",
         &["get"],
-        "Get one instruction file of an agent",
+        "List saved versions of an instruction file",
+    ),
+    (
+        "/api/agents/{id}/instructions-bundle/revision/{revisionId}",
+        &["get"],
+        "Get a saved version of an instruction file",
+    ),
+    (
+        "/api/agents/{id}/instructions-bundle/diff",
+        &["get"],
+        "Compare two versions of an instruction file",
+    ),
+    (
+        "/api/agents/{id}/instructions-bundle/restore",
+        &["post"],
+        "Go back to a saved version of an instruction file",
     ),
     (
         "/api/agents/{id}/config-revisions",

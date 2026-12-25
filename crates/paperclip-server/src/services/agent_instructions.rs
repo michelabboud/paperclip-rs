@@ -21,7 +21,7 @@ const MODE: &str = "instructionsBundleMode";
 const ROOT: &str = "instructionsRootPath";
 const ENTRY: &str = "instructionsEntryFile";
 const FILE: &str = "instructionsFilePath";
-const PROMPT: &str = "promptTemplate";
+pub(crate) const PROMPT: &str = "promptTemplate";
 const FIRST_PROMPT: &str = "bootstrapPromptTemplate";
 pub(crate) const DEFAULT_ENTRY: &str = "AGENTS.md";
 
@@ -123,7 +123,7 @@ impl Owner {
     }
 }
 
-fn text<'v>(config: &'v Value, key: &str) -> Option<&'v str> {
+pub(crate) fn text<'v>(config: &'v Value, key: &str) -> Option<&'v str> {
     let said = config[key].as_str()?.trim();
     (!said.is_empty()).then_some(said)
 }
@@ -277,6 +277,11 @@ impl Place {
     fn entry_path(&self) -> Option<PathBuf> {
         self.root.as_ref().map(|root| root.join(&self.entry))
     }
+}
+
+/// Whether the settings name the place, not only the disk.
+pub(crate) fn is_said(config: &Value) -> bool {
+    text(config, ROOT).is_some() && Mode::of(&config[MODE]).is_some()
 }
 
 /// Whether these settings read files of the host.

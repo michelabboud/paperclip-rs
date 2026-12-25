@@ -14,6 +14,7 @@
 // grouping them into param structs is deferred churn, not correctness.
 #![allow(clippy::too_many_arguments)]
 
+pub mod agent_file_history;
 pub mod agent_settings;
 pub mod ai_connections;
 pub mod execution_workspace_close;
