@@ -1,6 +1,6 @@
 # W4-22 The versions of a dashboard
 
-Status: running, written 2026-12-25. This is the first part: `GET /companies/:companyId/responsibility-dashboard/versions`
+Status: landed 2026-12-25 (43065e8, 9252c94), written 2026-12-25. This is the first part: `GET /companies/:companyId/responsibility-dashboard/versions`
 and `POST /responsibility-dashboard-versions/:id/restore`, and changes that agents make for a person. The second part is
 the conversation on a dashboard and the changes proposed in it; it has its own section below. TS: `routes/responsibility-dashboard.ts`,
 `services/responsibility-dashboard-versions.ts`, `services/responsibility-agent-changes.ts`. Follows W4-30 and W4-35.

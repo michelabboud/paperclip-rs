@@ -737,3 +737,6 @@
 - 2026-12-25 — first part of W4-22 landed (43065e8; migration 0143): versions of
   a dashboard, and changes that agents make for a person. Reviewed; the two
   findings that could file work wrongly or delete twice are fixed with tests.
+- 2026-12-25 — second part of W4-22 landed (9252c94; migration 0144): changing a
+  dashboard by talking to an agent. Reviewed twice; an answer now wakes the
+  agent of every task, and a proposal that is out of date does nothing.

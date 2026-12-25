@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A person can make or change their dashboard by talking to an agent. It asks
+  what it needs, then proposes changes. The person accepts all or some of them
+  at once, and can go back.
+- An agent goes on with a task when a person answers its questions there.
 - An agent changes the dashboard of the person who asked it to. Each such
   change is saved, and the person can go back to any of the last 30 versions.
   It deletes something for good only when the person has confirmed that.
