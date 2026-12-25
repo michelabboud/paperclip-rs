@@ -18,6 +18,7 @@ pub mod agent_file_copies;
 pub mod agent_file_history;
 pub mod agent_settings;
 pub mod ai_connections;
+pub mod built_in_agents;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
@@ -615,6 +616,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0132_agent_file_copies",
         include_str!("../migrations/0132_agent_file_copies.sql"),
+    ),
+    (
+        "0133_built_in_agents",
+        include_str!("../migrations/0133_built_in_agents.sql"),
     ),
 ];
 

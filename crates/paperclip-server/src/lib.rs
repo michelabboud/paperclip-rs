@@ -31,6 +31,7 @@ pub mod routes_ai_connections;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
 pub mod routes_billing_invoices;
+pub mod routes_built_in_agents;
 pub mod routes_case_annotations;
 pub mod routes_case_documents;
 pub mod routes_cases;
@@ -446,6 +447,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_project_access::routes())
         .merge(routes_agent_settings::routes())
         .merge(routes_agent_instructions::routes())
+        .merge(routes_built_in_agents::routes())
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())
         .merge(routes_tool_cloud_connector::routes())
@@ -1110,6 +1112,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agents/{id}/instructions-bundle/restore",
         &["post"],
         "Go back to a saved version of an instruction file",
+    ),
+    (
+        "/api/companies/{companyId}/built-in-agents",
+        &["get"],
+        "List the built-in agents of a company",
+    ),
+    (
+        "/api/companies/{companyId}/built-in-agents/{key}/status",
+        &["get"],
+        "Get how a company is with a built-in agent",
     ),
     (
         "/api/agents/{id}/config-revisions",

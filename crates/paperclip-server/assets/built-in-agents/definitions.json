@@ -1,0 +1,122 @@
+[
+  {
+    "key": "briefs",
+    "displayName": "Briefs Agent",
+    "featureKeys": ["briefs"],
+    "shortPurpose": "Prepares concise operational briefs for the board and agent company.",
+    "defaultInstructions": "You are Paperclip's built-in Briefs agent. Produce concise, sourced operational briefs that help the board understand current company work, risks, and next actions.",
+    "defaultRole": "general",
+    "allowedAdapterTypes": ["codex_local", "claude_local", "gemini_local", "opencode_local", "process"],
+    "defaultBudgetMonthlyCents": 0
+  },
+  {
+    "key": "learning",
+    "displayName": "Learning Agent",
+    "featureKeys": ["learning"],
+    "shortPurpose": "Maintains reusable company learning from completed work and recurring patterns.",
+    "defaultInstructions": "You are Paperclip's built-in Learning agent. Extract durable lessons from completed work, preserve useful patterns, and keep learning artifacts grounded in source context.",
+    "defaultRole": "general",
+    "allowedAdapterTypes": ["codex_local", "claude_local", "gemini_local", "opencode_local", "process"],
+    "defaultBudgetMonthlyCents": 0
+  },
+  {
+    "key": "reflection-coach",
+    "displayName": "Reflection Coach",
+    "featureKeys": ["reflection-coach"],
+    "shortPurpose": "Runs evidence-backed reflection loops on recent agent work, proposes small instruction and skill improvements, and requests approval before changes are applied.",
+    "defaultRole": "general",
+    "defaultTitle": "Reflection Coach",
+    "defaultIcon": "eye",
+    "defaultPermissions": {
+      "canCreateAgents": false,
+      "canCreateSkills": false,
+      "builtInMutationPolicy": {
+        "requiresDisplayedDiff": true,
+        "requiresAcceptedTaskInteraction": true,
+        "applyInSeparateFollowUpRun": true
+      }
+    },
+    "defaultStatus": "paused",
+    "defaultManager": "single_root_agent",
+    "allowedAdapterTypes": ["claude_local", "codex_local", "gemini_local", "opencode_local", "process"],
+    "defaultBudgetMonthlyCents": 0,
+    "bundle": {
+      "stockVersion": "2026-07-08",
+      "skill": {
+        "skillKey": "reflection-coach",
+        "displayName": "Reflection Coach",
+        "slug": "reflection-coach",
+        "canonicalKey": "paperclipai/bundled/paperclip-operations/reflection-coach"
+      },
+      "routine": {
+        "routineKey": "recent-agent-reflection",
+        "title": "Review recent agent trajectories for coaching proposals",
+        "status": "paused",
+        "priority": "medium",
+        "concurrencyPolicy": "coalesce_if_active",
+        "catchUpPolicy": "skip_missed",
+        "variables": [
+          { "name": "lookbackDays", "label": "Lookback days", "type": "number", "defaultValue": 7, "required": true, "options": [] },
+          { "name": "maxTargetAgents", "label": "Max target agents", "type": "number", "defaultValue": 8, "required": true, "options": [] },
+          {
+            "name": "targetAgentMode",
+            "label": "Target agent mode",
+            "type": "select",
+            "defaultValue": "recent_active",
+            "required": true,
+            "options": ["recent_active", "recent_blocked", "recent_completed"]
+          },
+          { "name": "excludeAgentIds", "label": "Excluded agent ids", "type": "text", "defaultValue": "", "required": false, "options": [] }
+        ],
+        "schedule": { "label": "Weekly reflection review", "cronExpression": "0 9 * * 1", "timezone": "UTC" }
+      }
+    }
+  },
+  {
+    "key": "summarizer",
+    "displayName": "Summarizer",
+    "featureKeys": ["summarizer"],
+    "shortPurpose": "Writes short, human-readable Markdown status summaries into project, workspaces-overview, project-workspace, and execution-workspace summary slots on demand.",
+    "defaultRole": "general",
+    "defaultTitle": "Summarizer",
+    "defaultIcon": "sparkles",
+    "defaultPermissions": { "canCreateAgents": false, "canCreateSkills": false },
+    "defaultStatus": "paused",
+    "defaultManager": "single_root_agent",
+    "allowedAdapterTypes": ["claude_local", "codex_local", "gemini_local", "opencode_local", "process"],
+    "defaultAdapterType": "claude_local",
+    "defaultAdapterConfig": { "model": "claude-haiku-4-5" },
+    "defaultBudgetMonthlyCents": 0,
+    "defaultRuntimeConfig": { "heartbeat": { "maxConcurrentRuns": 1 } },
+    "bundle": {
+      "stockVersion": "2026-08-02",
+      "skill": {
+        "skillKey": "summarize-status",
+        "displayName": "Summarize status",
+        "slug": "summarize-status",
+        "canonicalKey": "paperclipai/bundled/paperclip-operations/summarize-status"
+      },
+      "routine": {
+        "routineKey": "refresh-stale-summaries",
+        "title": "Refresh stale summary slots",
+        "status": "paused",
+        "priority": "medium",
+        "concurrencyPolicy": "coalesce_if_active",
+        "catchUpPolicy": "skip_missed",
+        "variables": [
+          { "name": "staleAfterHours", "label": "Refresh slots older than (hours)", "type": "number", "defaultValue": 24, "required": true, "options": [] },
+          { "name": "maxSlots", "label": "Max slots to refresh per run", "type": "number", "defaultValue": 10, "required": true, "options": [] },
+          {
+            "name": "scopeKinds",
+            "label": "Scope kinds to include",
+            "type": "select",
+            "defaultValue": "all",
+            "required": true,
+            "options": ["all", "project", "workspaces_overview", "project_workspace", "execution_workspace"]
+          }
+        ],
+        "schedule": { "label": "Daily stale-summary refresh", "cronExpression": "0 8 * * *", "timezone": "UTC" }
+      }
+    }
+  }
+]

@@ -32,3 +32,6 @@ an administrator turns on `enableBuiltInAgents`.
   ones while it lists them, for data from before that rule. There is none here, so that reading changes nothing.
 - **B-2. The files are part of the server**, not read from the disk with a copy in the code to fall back on.
 - **B-3. None is made by itself**, as in TS now: a new company begins with its own agents only.
+- **B-4. A question that waits for an answer is shown only to those who may read the task it is in.** TS names that task
+  to everybody in the company. Private tasks are private here too.
+- **B-5. Of the metadata, only what makes the agent a built-in one is shown.** TS shows all of it.

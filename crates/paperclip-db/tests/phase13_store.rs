@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 132);
+        assert_eq!(versions.len(), 133);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -378,6 +378,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[129], "0130_repositories_of_people");
         assert_eq!(versions[130], "0131_agent_config_revisions");
         assert_eq!(versions[131], "0132_agent_file_copies");
+        assert_eq!(versions[132], "0133_built_in_agents");
     });
 }
 
