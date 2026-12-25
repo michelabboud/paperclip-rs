@@ -281,7 +281,8 @@ mod tests {
         };
         let by = doer(&w.ann);
         let store = &w.state.store;
-        let changed = store.rebrand_company(w.company, &change, &by, &json!({}));
+        let details = json!({});
+        let changed = store.rebrand_company(w.company, &change, &by, &details);
         assert!(matches!(changed.await, Err(StoreError::Conflict(_))));
         let closed = w.task("Closed", "todo", &w.ann, true).await;
         w.run(
