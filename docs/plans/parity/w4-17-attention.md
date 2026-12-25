@@ -37,6 +37,9 @@ what can be done.
 - **A-c** Something that was taken back stays for another 90 days. In TS the next pass lays it aside again.
 - **A-d** Those who want to join are shown only to who may admit them. TS shows them, with their addresses, to all.
 - **A-e** The number of tasks that a blocked one holds up counts those that the viewer may read. TS counts all.
+- **A-o** The card of a task does not name a project that its reader may not read, and an alert about the budget of
+  such a project is not shown. TS shows both.
+- **A-p** What was asked of somebody by name is not laid aside by itself.
 - **A-f** This port does not start failed runs again by itself, so the last run of an agent on a task is shown when it
   failed. TS waits until its attempts are used up.
 - **A-g** Not there yet, as what they read is not ported: decision owners of companies and projects and the owner of

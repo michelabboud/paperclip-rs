@@ -126,20 +126,27 @@ pub(crate) async fn viewer(
     if !matches!(actor, Actor::Board { .. }) {
         return Err(ApiError::forbidden("Board access required"));
     }
-    let may_admit = assert_company_permission(state, actor, company, "joins:approve").await;
-    let sees_joins = match may_admit {
-        Ok(()) => true,
-        Err(err) if err.status() == StatusCode::FORBIDDEN => false,
-        Err(err) => return Err(err),
-    };
     Ok((
         company,
         Viewer {
             user: board_user_id(actor),
             scope: require_read_scope(actor)?,
-            sees_joins,
+            sees_joins: sees_joins(state, actor, company).await?,
         },
     ))
+}
+
+/// Who may let others join sees who wants to.
+pub(crate) async fn sees_joins(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+) -> Result<bool, ApiError> {
+    match assert_company_permission(state, actor, company, "joins:approve").await {
+        Ok(()) => Ok(true),
+        Err(err) if err.status() == StatusCode::FORBIDDEN => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// Put what belongs there into the queues that fill themselves. Says whether
@@ -297,7 +304,7 @@ pub(crate) mod tests {
             id
         }
 
-        async fn block(&self, blocker: Uuid, blocked: Uuid) {
+        pub(crate) async fn block(&self, blocker: Uuid, blocked: Uuid) {
             let at = fmt_time(now());
             self.run(
                 "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, type, \
@@ -575,6 +582,73 @@ pub(crate) mod tests {
         .await;
         assert!(w.titles(&w.ben, "all").await.is_empty());
         assert_eq!(w.titles(&w.ann, "all").await, ["Alone"]);
+    }
+
+    #[tokio::test]
+    async fn work_that_hangs_together_is_counted_once() {
+        let w = World::new().await;
+        let end = w.task("End", "todo", &w.ann, false).await;
+        // Each blocks both of the next step, so that the ways double.
+        let mut before = vec![end];
+        for step in 0..5 {
+            let mut next = Vec::new();
+            for side in ["a", "b"] {
+                let title = format!("{step}{side}");
+                next.push(w.task(&title, "blocked", &w.ann, false).await);
+            }
+            for blocker in &before {
+                for blocked in &next {
+                    w.block(*blocker, *blocked).await;
+                }
+            }
+            before = next;
+        }
+        // And round it goes.
+        w.block(before[0], end).await;
+        let ids = [end.to_string()];
+        let held = w.state.store.work_held_up(w.company, &ids).await.unwrap();
+        assert_eq!(held.len(), 10);
+        assert!(
+            held.iter()
+                .all(|(root, id)| *root == ids[0] && *id != ids[0])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_card_does_not_name_a_private_project() {
+        let w = World::new().await;
+        let (company, project) = (w.company.to_string(), w.project.to_string());
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        w.question(task, "suggest_tasks", json!({})).await;
+        let at = ago(0);
+        w.run(
+            "INSERT INTO budget_policies (id, company_id, scope_type, scope_id, window_kind, \
+             amount_cents, created_at, updated_at) VALUES ('p', ?, 'project', ?, 'lifetime', 1, ?, ?)",
+            &[&company, &project, &at, &at],
+        )
+        .await;
+        w.run(
+            "INSERT INTO budget_incidents (id, company_id, policy_id, scope_type, scope_id, metric, \
+             window_kind, window_start, window_end, threshold_type, amount_limit, \
+             amount_observed_sub_cents, created_at, updated_at) \
+             VALUES ('b', ?, 'p', 'project', ?, 'billed_cents', 'lifetime', '', '', 'hard', 1, 0, ?, ?)",
+            &[&company, &project, &at, &at],
+        )
+        .await;
+        let names = |feed: &Value| feed.to_string().contains("Rocket");
+        let feed = w.view(&w.ann, "all").await;
+        assert!(names(&feed));
+        assert_eq!(titles_in(&feed).len(), 2);
+
+        // The task is still theirs, the project is not.
+        w.run(
+            "UPDATE projects SET visibility = 'private' WHERE id = ?",
+            &[&project],
+        )
+        .await;
+        let feed = w.view(&w.ann, "all").await;
+        assert_eq!(titles_in(&feed), ["A question"]);
+        assert!(!names(&feed));
     }
 
     #[tokio::test]

@@ -9,13 +9,14 @@ use paperclip_db::decision_queues::ShelfNotice;
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_domain::{AgentStatus, CompanyStatus, now};
 use serde_json::json;
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::attention::{Card, Viewer, collect};
 use crate::AppState;
+use crate::auth::sha256_hex;
 use crate::error::ApiError;
 
 const INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
@@ -59,6 +60,13 @@ pub async fn watch(state: AppState, shutdown: CancellationToken) {
 /// Lay aside what waited too long in one company, and tell the agents. How
 /// many things that were.
 async fn tidy(store: &Store, company: Uuid) -> Result<usize, ApiError> {
+    let count = lay_all_aside(store, company).await;
+    // Of what was laid aside before, whatever went wrong now.
+    tell(store, company).await?;
+    count
+}
+
+async fn lay_all_aside(store: &Store, company: Uuid) -> Result<usize, ApiError> {
     let everything = Viewer {
         user: String::new(),
         scope: ReadScope::System,
@@ -69,15 +77,31 @@ async fn tidy(store: &Store, company: Uuid) -> Result<usize, ApiError> {
     let mut count = 0;
     for card in &collect(store, company, &everything, now()).await? {
         let marks = &card.marks;
-        if card.activity > until || marks.keep || marks.archived_at.is_some() {
+        // What somebody was asked by name stays with them.
+        let is_kept = marks.keep || card.is_addressed();
+        if card.activity > until || is_kept || marks.archived_at.is_some() {
             continue;
         }
-        let asked_by = asked_by(store, company, card).await?;
-        let is_gone = store.shelve_idle_source(company, &card.source, before, asked_by);
-        count += usize::from(is_gone.await?);
+        match lay_aside(store, company, card, before).await {
+            Ok(is_gone) => count += usize::from(is_gone),
+            // The others are not kept waiting by it.
+            Err(err) => {
+                tracing::error!(%company, card = card.id(), %err, "could not lay a card aside");
+            }
+        }
     }
-    tell(store, company).await?;
     Ok(count)
+}
+
+async fn lay_aside(
+    store: &Store,
+    company: Uuid,
+    card: &Card,
+    before: OffsetDateTime,
+) -> Result<bool, ApiError> {
+    let asked_by = asked_by(store, company, card).await?;
+    let is_gone = store.shelve_idle_source(company, &card.source, before, asked_by);
+    Ok(is_gone.await?)
 }
 
 /// The agent that asked, when it can still be told, and the task.
@@ -138,10 +162,9 @@ async fn tell(store: &Store, company: Uuid) -> Result<(), ApiError> {
             })
             .collect();
         // The same things wake it once, when saving that it knows fails.
-        let first = notices
-            .first()
-            .map(|one| (&one.source_id, one.archive_version));
-        let key = first.map(|(id, version)| format!("attention-shelf:{id}:{version}"));
+        let named = |one: &ShelfNotice| format!("{}:{}", one.source_id, one.archive_version);
+        let all: Vec<_> = notices.iter().map(named).collect();
+        let key = format!("attention-shelf:{}", sha256_hex(&all.join(",")));
         let payload = json!({
             "reason": "attention_auto_archived",
             "issueIds": issues,
@@ -155,7 +178,7 @@ async fn tell(store: &Store, company: Uuid) -> Result<(), ApiError> {
                 "automation",
                 Some("system"),
                 &payload,
-                key.as_deref(),
+                Some(&key),
                 Some("system"),
                 None,
             )
@@ -174,6 +197,7 @@ mod tests {
     use sqlx::Row;
 
     use super::*;
+    use crate::routes_issues::board_user_id;
     use crate::routes_mcp4::fmt_time;
     use crate::routes_summary_slots::tests::World;
 
@@ -228,5 +252,45 @@ mod tests {
         w.run("UPDATE decision_retention SET revived_at = ?", &[&long_ago])
             .await;
         assert_eq!(tidy(store, w.company).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn blocked_work_is_laid_aside_where_it_hangs() {
+        let w = World::new().await;
+        let end = w.task("End", "todo", &w.ann, false).await;
+        let stuck = w.task("Stuck", "blocked", &w.ann, false).await;
+        w.block(end, stuck).await;
+        let other = w.task("Other", "todo", &w.ann, false).await;
+        let long_ago = fmt_time(now() - Duration::days(91));
+        w.run("UPDATE issues SET updated_at = ?", &[&long_ago])
+            .await;
+        // What Ann was asked stays hers, however long she takes.
+        let (id, user) = (Uuid::now_v7().to_string(), board_user_id(&w.ann));
+        let company = w.company.to_string();
+        w.run(
+            "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, status, \
+             continuation_policy, requested_resolver_policy, effective_resolver_policy, \
+             effective_resolver_policy_source, payload, addressee_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, 'suggest_tasks', 'pending', 'none', 'anyone', 'anyone', 'requested', \
+             '{}', ?, ?, ?)",
+            &[
+                &id,
+                &company,
+                &other.to_string(),
+                &user,
+                &long_ago,
+                &long_ago,
+            ],
+        )
+        .await;
+        let store = &w.state.store;
+        assert_eq!(tidy(store, w.company).await.unwrap(), 1);
+        let gone: Vec<String> = sqlx::query_scalar(
+            "SELECT source_id FROM decision_retention WHERE archived_at IS NOT NULL",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(gone, [end.to_string()]);
     }
 }

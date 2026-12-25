@@ -32,6 +32,8 @@ runs. They can be sorted into queues, given a time by which to decide, put off, 
   its own failed runs without a task and the errors of agents, as in TS.
 - **Q-3** Setting something aside is allowed for a source that waits, or that was set aside or kept before. Reviews and
   blocked tasks go by their status here; whether they need a person right now is asked by the feed (D-B).
+- **Q-8** The log names what waits as `kind:id`, and shows the entry only to who may read that source. Entries about
+  join requests are for administrators there.
 - **Q-4** A change and its entry in the activity log are saved together. TS writes the entry afterwards.
 - **Q-5** Adding a queue whose key exists returns that queue unchanged with 200, as in TS.
 - **Q-6** People can take out an entry whose source is gone. Agents get 404 for it, as they could find out in this way
