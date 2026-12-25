@@ -122,3 +122,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · P16 · open · Old copies of agents' files are removed 200 at a time, the oldest first. Should 200 of them be impossible to remove, no other is.
 - 2026-12-25 · W4-19 · open · When the server stops while it brings the routine of a built-in agent up to date, between its text and its schedule, the routine counts as changed by somebody from then on. `reset` settles it. TS has the same.
 - 2026-12-25 · W4-19 · open · `POST /agents/:id/approve` lets an agent work, but leaves its open hire approval open.
+- 2026-12-25 · W4-31 · open · No adapter runs an agent through a managed agent profile yet (`runtime-selection.ts` of TS).
+- 2026-12-25 · W4-36 · open · Cases do not name a workflow yet, and are not handed over along one (`case-handoffs.ts`, `case-workflows.ts` of TS).
