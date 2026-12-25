@@ -34,7 +34,7 @@ No table. TS: `routes/sidebar-badges.ts`, `services/sidebar-badges.ts`, `company
   retry for it.
 - **P-c** The last output is the last `log` event. Of a run with more than 10,000 events the last touch of the run
   counts, as later events are not kept.
-- **P-d** Silence is measured, but nobody can put it off yet (`snoozedUntil` and the evaluation task are null).
+- **P-d** Silence is measured, and can be put off since P19. The evaluation task is always null.
 - **P-e** What woke a run (`triggerDetail`, `wakeupRequestId`) is on the page of a task for people only, as in the chat.
 - **P-g** The inbox for an agent has at most 100 tasks, as that of a person has here; the original gives 500.
 - **P-h** Tokens and costs in the list of a company are numbers; the original has them as texts.

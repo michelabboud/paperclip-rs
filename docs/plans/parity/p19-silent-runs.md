@@ -16,5 +16,7 @@ What differs from TS:
 - **S-b** Runs ask on their task and not while they work, as there is no native runner. So
   `POST /heartbeat-runs/:runId/runtime-requests/:requestId/resolve` always answers that the run takes no answers, which is
   what TS answers for such runs.
+- **S-c** `snoozedUntil` is a day or a time with its offset. TS takes a time without one as that of the server.
+- **S-d** Of several times until which a run was put off the latest is shown; TS shows that of the last decision.
 
 Tests: `routes_live_runs.rs`.

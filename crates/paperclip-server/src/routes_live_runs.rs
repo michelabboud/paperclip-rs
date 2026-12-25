@@ -28,6 +28,9 @@ const MOST_REASON: usize = 4000;
 /// A run that may go on is not told of again for so long.
 const CONTINUE_FOR: Duration = Duration::minutes(30);
 
+/// Of `2026-12-25`.
+const DAY_LENGTH: usize = 10;
+
 type Answer = Result<Json<Value>, ApiError>;
 
 pub fn routes() -> axum::Router<AppState> {
@@ -165,8 +168,12 @@ async fn decide_silence(
     let decision =
         decision.ok_or_else(|| ApiError::bad_request("Unsupported watchdog decision"))?;
     let now = paperclip_domain::now();
-    let until = body["snoozedUntil"].as_str();
-    let until = until.and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok());
+    // A day alone is meant as its begin, in UTC.
+    let until = body["snoozedUntil"].as_str().map(|text| match text.len() {
+        DAY_LENGTH => format!("{text}T00:00:00Z"),
+        _ => text.to_owned(),
+    });
+    let until = until.and_then(|text| OffsetDateTime::parse(&text, &Rfc3339).ok());
     let until = until.and_then(|at| at.checked_to_offset(UtcOffset::UTC));
     let until = until.filter(|until| *until > now && until.year() <= 9999);
     let until =
@@ -177,7 +184,10 @@ async fn decide_silence(
             SilenceDecision::Continue => Some(now + CONTINUE_FOR),
             SilenceDecision::Dismiss => None,
         };
-    if !body["evaluationIssueId"].is_null() {
+    if body["evaluationIssueId"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty())
+    {
         // This server begins no tasks to look into silent runs.
         return Err(ApiError::not_found("Evaluation issue not found"));
     }
@@ -287,10 +297,20 @@ mod tests {
         let noted = decide(&w.ann, later).await.unwrap().0;
         assert_eq!(noted["snoozedUntil"], "2098-12-31T22:00:00.000Z");
         assert_eq!(level().await.0, "snoozed");
-        let fine = json!({ "decision": "dismissed_false_positive" });
+        let day = json!({ "decision": "snooze", "snoozedUntil": "2099-01-01" });
+        let noted = decide(&w.ann, day).await.unwrap().0;
+        assert_eq!(noted["snoozedUntil"], "2099-01-01T00:00:00.000Z");
+        let fine = json!({ "decision": "dismissed_false_positive", "evaluationIssueId": "" });
         decide(&w.ann, fine).await.unwrap();
         assert_eq!(level().await.0, "not_applicable");
 
+        let evaluated = json!({ "decision": "continue", "evaluationIssueId": "x" });
+        assert_eq!(status_of(decide(&w.ann, evaluated).await), 404);
+        let resolve = async |by: &Actor| {
+            let at = Path((run.clone(), "x".to_owned()));
+            status_of(resolve_request(State(w.state.clone()), by.clone(), at).await)
+        };
+        assert_eq!(resolve(&w.ben).await, 404);
         assert_eq!(status_of(decide(&w.ben, go_on.clone()).await), 404);
         assert_eq!(status_of(decide(&Actor::None, go_on.clone()).await), 401);
         let agent = Actor::Agent {
@@ -306,10 +326,23 @@ mod tests {
             &[&open.to_string(), &run],
         )
         .await;
-        assert_eq!(status_of(decide(&agent, go_on).await), 403);
-        let at = Path((run.clone(), "x".to_owned()));
-        let answer = resolve_request(State(w.state.clone()), w.ann.clone(), at).await;
-        assert_eq!(status_of(answer), 409);
+        assert_eq!(status_of(decide(&agent, go_on.clone()).await), 403);
+        assert_eq!(status_of(decide(&w.viewer(), go_on).await), 403);
+        assert_eq!(resolve(&agent).await, 403);
+        assert_eq!(resolve(&w.ann).await, 409);
+        // Those four that were taken, and none that was refused.
+        for table in [
+            "SELECT COUNT(*) FROM heartbeat_run_watchdog_decisions WHERE run_id = ?",
+            "SELECT COUNT(*) FROM activity_log WHERE entity_type = 'heartbeat_run' \
+             AND action LIKE '%watchdog%' AND entity_id = ?",
+        ] {
+            let noted: i64 = sqlx::query_scalar(table)
+                .bind(run.clone())
+                .fetch_one(w.state.store.pool())
+                .await
+                .unwrap();
+            assert_eq!(noted, 4, "{table}");
+        }
     }
 
     fn ids(answer: &Value) -> Vec<&str> {
