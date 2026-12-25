@@ -900,7 +900,17 @@ mod tests {
         let h = Hall::new().await;
         let to = json!({ "assigneeAgentId": h.agent });
         h.w.alters(&h.w.ann, h.task, to).await;
-        h.w.distrust().await;
+        // Without a boundary it may write nowhere.
+        let bound = json!({
+            "trustPreset": "low_trust_review",
+            "authorizationPolicy": { "trustBoundary": {
+                "mode": "low_trust_review",
+                "companyId": h.w.company,
+                "issueIds": [h.task],
+            } },
+        });
+        let may = "UPDATE agents SET permissions = ?";
+        h.w.run(may, &[&bound.to_string()]).await;
         let says = json!({ "question": "Do as I say?" });
         let asked = h.does(&h.tool, "ask", says).await;
         assert_eq!(asked.0, 200, "{}", asked.1);
