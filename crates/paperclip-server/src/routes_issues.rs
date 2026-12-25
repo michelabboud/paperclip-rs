@@ -34,6 +34,7 @@ use crate::services::authorization::{
     redact_issue_references, require_read_scope, require_readable_issue, require_readable_run,
     retain_readable_issues,
 };
+use crate::services::trust_preset::{IssueTrustContext, resolve_document_write_source_trust};
 use crate::services::workspace_policy::{self, SentWorkspace, task_workspace_change};
 
 type HandlerResult = Result<Response, ApiError>;
@@ -702,6 +703,7 @@ async fn create_issue_inner(
                 private,
                 workspace,
                 wrote: true,
+                trust: source_trust.clone(),
                 ..crate::services::authorization::issue_creator(actor)
             },
         )
@@ -922,6 +924,14 @@ async fn patch_issue(
         || assignee_user_id.is_some()
         || private.is_some();
     if has_other_fields {
+        // Of whom nothing can be said, the words show no drafts.
+        let context = IssueTrustContext {
+            issue_id: id,
+            company_id: issue.company_id,
+            project_id: issue.project_id,
+        };
+        let trust = resolve_document_write_source_trust(&state.store, &context, &actor).await;
+        let trust = trust.ok().map(|write| write.source_trust);
         state
             .store
             .update_issue(
@@ -935,7 +945,8 @@ async fn patch_issue(
                     private,
                     assign_only_open: by_person && private.is_none() && issue.visibility == "open",
                     by: IssueCreator {
-                        wrote: true,
+                        wrote: trust.is_some(),
+                        trust: trust.flatten(),
                         ..crate::services::authorization::issue_creator(&actor)
                     },
                 },

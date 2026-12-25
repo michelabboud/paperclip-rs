@@ -1623,6 +1623,8 @@ pub struct IssueCreator {
     pub responsible_user_id: Option<String>,
     /// They wrote the description themselves, and do not only save it.
     pub wrote: bool,
+    /// How far to trust that, if a run without trust did.
+    pub trust: Option<Value>,
     /// They asked for it to be private. What it is placed under can make
     /// it private without that.
     pub private: bool,
@@ -41711,6 +41713,7 @@ impl Store {
         q_like: Option<&str>,
         allowed_issues: &std::collections::BTreeSet<Uuid>,
         fetch_limit: usize,
+        hide_marked: bool,
     ) -> StoreResult<Vec<ArtifactDocumentRow>> {
         let mut sql = String::from(
             "SELECT d.id AS document_id, i.id AS issue_id, \
@@ -41728,6 +41731,13 @@ impl Store {
                AND m.company_id = ? AND m.user_id = ? AND m.starred_at IS NOT NULL \
              WHERE id_doc.company_id = ? AND i.company_id = ?",
         );
+        // Of runs without trust.
+        if hide_marked {
+            sql.push_str(
+                " AND (d.source_trust IS NULL \
+                 OR d.source_trust NOT LIKE '%\"quarantined\"%')",
+            );
+        }
         if project_id.is_some() {
             sql.push_str(" AND i.project_id = ?");
         }
@@ -41810,6 +41820,7 @@ impl Store {
         group_issue_id: Option<Uuid>,
         q_like: Option<&str>,
         allowed_issues: &std::collections::BTreeSet<Uuid>,
+        hide_marked: bool,
     ) -> StoreResult<Vec<ArtifactWorkProductRow>> {
         let mut sql = String::from(
             "SELECT wp.id AS work_product_id, wp.issue_id, \
@@ -41827,6 +41838,13 @@ impl Store {
              WHERE wp.company_id = ? AND wp.type = 'artifact' \
                AND wp.provider = 'paperclip'",
         );
+        // Of runs without trust.
+        if hide_marked {
+            sql.push_str(
+                " AND (wp.source_trust IS NULL \
+                 OR wp.source_trust NOT LIKE '%\"quarantined\"%')",
+            );
+        }
         if project_id.is_some() {
             sql.push_str(" AND wp.project_id = ?");
         }
@@ -41886,6 +41904,7 @@ impl Store {
         group_issue_id: Option<Uuid>,
         q_like: Option<&str>,
         allowed_issues: &std::collections::BTreeSet<Uuid>,
+        hide_marked: bool,
     ) -> StoreResult<Vec<ArtifactAttachmentRow>> {
         let mut sql = String::from(
             "SELECT ia.id AS attachment_id, ia.issue_id, \
@@ -41903,6 +41922,13 @@ impl Store {
              WHERE ia.company_id = ? AND ia.issue_comment_id IS NULL \
                AND a.created_by_agent_id IS NOT NULL",
         );
+        // Of runs without trust.
+        if hide_marked {
+            sql.push_str(
+                " AND (ia.source_trust IS NULL \
+                 OR ia.source_trust NOT LIKE '%\"quarantined\"%')",
+            );
+        }
         if project_id.is_some() {
             sql.push_str(" AND i.project_id = ?");
         }

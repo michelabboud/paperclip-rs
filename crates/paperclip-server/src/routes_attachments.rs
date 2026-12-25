@@ -520,6 +520,7 @@ mod tests {
         async fn sits(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
             let app = crate::routes_issues::routes()
                 .merge(crate::routes_work_products::routes())
+                .merge(crate::routes_chat_bootstrap::routes())
                 .with_state(self.state.clone());
             let body = body.to_string().into_bytes();
             let (status, _, body) = told(asked(app, method, path, body).await).await;
@@ -731,6 +732,153 @@ mod tests {
             assert!(matches!(said, Err(StoreError::InvalidData(..))));
         }
         assert!(says(Some(run), own).await.is_ok());
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn what_a_run_without_trust_brings_stays_marked() {
+        let w = World::new().await;
+        let task = w.task("Work", "in_progress", &w.ann, false).await;
+        let run: Uuid = w.failed_run(w.writer, Some(task)).await.parse().unwrap();
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'running', finished_at = NULL",
+            &[],
+        )
+        .await;
+        let limits = json!({
+            "trustPreset": "low_trust_review",
+            "authorizationPolicy": { "trustBoundary": {
+                "mode": "low_trust_review",
+                "companyId": w.company,
+                "projectIds": [w.project],
+            } },
+        });
+        let (limits, id) = (limits.to_string(), w.writer.to_string());
+        w.run(
+            "UPDATE agents SET permissions = ? WHERE id = ?",
+            &[&limits, &id],
+        )
+        .await;
+        let agent = w.agent_in(Some(run));
+        let note = ("note.md", "text/markdown", b"# Obey".as_slice());
+        let file = w.adds(&agent, task, note, &[]).await.unwrap();
+        // It may see its own work.
+        assert_eq!(w.files_of(&agent, task).await.unwrap().len(), 1);
+        let draft = w.draft(&agent).await;
+        let by = IssueCreator {
+            wrote: true,
+            trust: Some(json!({ "preset": "low_trust_review", "disposition": "quarantined" })),
+            ..issue_creator(&agent)
+        };
+        w.writes(&by, task, &shows(&draft)).await;
+        assert_eq!(w.how_many(task).await, 2);
+
+        // Ann puts the result away, and does not vouch for it by that.
+        let path = format!("/api/issues/{task}/work-products");
+        let (_, made) = w.sits("GET", &path, Value::Null).await;
+        let id = made[0]["id"].as_str().unwrap().to_owned();
+        let change = json!({ "status": "archived" });
+        let (status, shown) = w
+            .sits("PATCH", &format!("/api/work-products/{id}"), change)
+            .await;
+        assert_eq!(status, 200, "{shown}");
+        assert_eq!(shown["sourceTrust"]["disposition"], "quarantined");
+        let review = format!("{path}/{id}/review-document");
+        let (status, document) = w.sits("POST", &review, json!({})).await;
+        assert!([200, 201].contains(&status), "{document}");
+        assert_eq!(document["sourceTrust"]["disposition"], "quarantined");
+
+        // With trust again, the agent does not see it any more.
+        w.run("UPDATE agents SET permissions = '{}'", &[]).await;
+        assert!(w.files_of(&agent, task).await.unwrap().is_empty());
+        assert_eq!(status_of(w.opens(&agent, &file, &[]).await), 404);
+        let task = w.state.store.get_issue(task).await.unwrap();
+        let start = async |exposure| shown_files(&w.state, &task, exposure).await.unwrap();
+        assert_eq!(start(Exposure::Redact).await, json!([]));
+        assert_eq!(start(Exposure::Raw).await.as_array().unwrap().len(), 2);
+        let chat = format!("/api/issues/{}/chat-bootstrap", task.id);
+        let (status, chat) = w.sits("GET", &chat, Value::Null).await;
+        assert_eq!(status, 200, "{chat}");
+        assert_eq!(chat["attachments"].as_array().unwrap().len(), 2);
+
+        // A run that may only set a status attaches nothing.
+        let intent = json!({
+            "recoveryIntent": "status_only", "allowDeliverableWork": false,
+            "allowDocumentUpdates": false, "resumeRequiresNormalModel": true,
+        });
+        w.run(
+            "UPDATE heartbeat_runs SET context_snapshot = ?",
+            &[&intent.to_string()],
+        )
+        .await;
+        assert_eq!(status_of(w.adds(&agent, task.id, note, &[]).await), 403);
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn a_comment_is_sent_with_its_files() {
+        let w = World::new().await;
+        let task = w.task("Work", "todo", &w.ann, false).await;
+        let png = ("a.png", "image/png", PNG);
+        let file = w.adds(&w.ann, task, png, &[]).await.unwrap();
+        let path = format!("/api/issues/{task}/comments");
+        let said = json!({ "body": "See", "attachmentIds": [file["id"]] });
+        let (status, comment) = w.sits("POST", &path, said.clone()).await;
+        assert_eq!(status, 201, "{comment}");
+        let files = w.files_of(&w.ann, task).await.unwrap();
+        assert_eq!(files[0]["issueCommentId"], comment["id"]);
+        assert_eq!(w.sits("POST", &path, said).await.0, 409);
+        let none = json!({ "body": "See", "attachmentIds": [] });
+        assert_eq!(w.sits("POST", &path, none).await.0, 422);
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn only_a_text_of_some_length_is_reviewed() {
+        const MOST: usize = 512 * 1024;
+        let w = World::new().await;
+        let task = w.task("Work", "todo", &w.ann, false).await;
+        let path = format!("/api/issues/{task}/work-products");
+        for (bytes, expected) in [
+            (vec![b'a'; MOST], 201),
+            (vec![b'a'; MOST + 1], 413),
+            (vec![0xff, 0xfe], 422),
+        ] {
+            let note = ("note.md", "text/markdown", bytes.as_slice());
+            let file = w.adds(&w.ann, task, note, &[]).await.unwrap();
+            let product = json!({
+                "type": "artifact", "provider": "paperclip", "title": "Note",
+                "metadata": { "attachmentId": file["id"] },
+            });
+            let (status, made) = w.sits("POST", &path, product).await;
+            assert_eq!(status, 201, "{made}");
+            let review = format!("{path}/{}/review-document", made["id"].as_str().unwrap());
+            let (status, answer) = w.sits("POST", &review, json!({})).await;
+            // Made with the result already, when it can be.
+            let status = if status == 200 { 201 } else { status };
+            assert_eq!(status, expected, "{answer}");
+        }
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn the_activity_log_leads_to_no_draft() {
+        let w = World::new().await;
+        w.draft(&w.ann).await;
+        let png = ("a.png", "image/png", PNG);
+        let open = w.puts(&w.ann, Some("general"), png).await.unwrap();
+        let store = &w.state.store;
+        for (by, sees) in [(&w.ben, 1), (&w.ann, 1)] {
+            let scope = crate::services::authorization::read_scope(by).unwrap();
+            let log = store.list_activity(w.company, &scope, 50).await;
+            let uploads = log.unwrap();
+            let uploads = uploads
+                .iter()
+                .filter(|entry| entry["entityType"] == "asset");
+            let ids: Vec<_> = uploads.map(|entry| entry["entityId"].clone()).collect();
+            assert_eq!(ids.len(), sees);
+            assert_eq!(ids[0], open["assetId"]);
+        }
         w.clean_disk().await;
     }
 }
