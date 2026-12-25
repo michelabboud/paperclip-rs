@@ -395,6 +395,12 @@ impl Folder {
         self.place(path, (false, true), |file| Ok(file.write_all(bytes)?))
     }
 
+    /// The same for a file that somebody may have to run, and that is gone
+    /// after a power loss.
+    pub(crate) fn write_new(&self, path: &str, bytes: &[u8], can_run: bool) -> FileResult<()> {
+        self.place(path, (can_run, false), |file| Ok(file.write_all(bytes)?))
+    }
+
     /// Put a file of this folder at the same place in another one. Gives its
     /// hash and size, or nothing when there is none.
     ///

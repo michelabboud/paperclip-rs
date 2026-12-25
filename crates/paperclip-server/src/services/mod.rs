@@ -7,6 +7,7 @@ pub(crate) mod agent_files;
 pub(crate) mod agent_first_files;
 pub(crate) mod agent_instructions;
 pub(crate) mod agent_pictures;
+pub(crate) mod agent_skills;
 pub mod agent_timers;
 pub mod ai_account_probe;
 pub mod ai_api_key;

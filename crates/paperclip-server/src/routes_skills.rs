@@ -2509,7 +2509,7 @@ fn sha256_hex_first10(value: &str) -> String {
 /// keys keep the bare slug; every other key gets
 /// `{slug}--{sha256(key)[0:10]}`. Derivation only — no
 /// `__runtime__` materialization needed (contract E27-4).
-fn build_skill_runtime_name(key: &str, slug: &str) -> String {
+pub(crate) fn build_skill_runtime_name(key: &str, slug: &str) -> String {
     if key.starts_with("paperclipai/paperclip/") {
         slug.to_owned()
     } else {

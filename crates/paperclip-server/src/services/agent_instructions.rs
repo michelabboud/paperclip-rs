@@ -89,6 +89,13 @@ impl Owner {
         agent.join("file-sync/runs").join(run_id.to_string())
     }
 
+    /// The folder of the skills a run has.
+    pub(crate) fn skills_of(&self, run_id: Uuid) -> PathBuf {
+        let files = self.managed_root();
+        let agent = files.parent().unwrap_or(&self.home);
+        agent.join("run-skills").join(run_id.to_string())
+    }
+
     /// What may be reached through links: the way to the server's own files,
     /// and nothing of a folder of the host.
     fn base_of(&self, root: &Path) -> &Path {
