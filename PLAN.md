@@ -22,6 +22,7 @@
 | [docs/plans/parity/p17-p18-run-log-and-sessions.md](docs/plans/parity/p17-p18-run-log-and-sessions.md) | Part of the parity program: the log of a run, and sessions that agents go on with from run to run | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p17b-agent-skills.md](docs/plans/parity/p17b-agent-skills.md) | The skills of an agent, and giving them to its runs | running (written 2026-12-25) |
 | [docs/plans/parity/p37-task-wakes.md](docs/plans/parity/p37-task-wakes.md) | Part of the parity program: what happens to a task wakes its agent | running (written 2026-12-25) |
+| [docs/plans/parity/p38-run-prompt.md](docs/plans/parity/p38-run-prompt.md) | Part of the parity program: a run is told why it runs, what was said and what for | running (written 2026-12-25) |
 | [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | running (written 2026-12-25) |
 | [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | running (written 2026-12-25) |
 | [docs/plans/parity/p30-link-previews.md](docs/plans/parity/p30-link-previews.md) | Previews of linked pull requests | running (written 2026-12-25) |

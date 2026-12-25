@@ -1,0 +1,627 @@
+//! What a run is told of why it runs (TS `buildPaperclipWakePayload` and
+//! `renderPaperclipWakePrompt`): the task, what happened to it and what was
+//! said, so that the agent can begin with that and has to ask for less.
+//!
+//! The headings and the names of the variables are those that the skills of
+//! Paperclip speak of.
+
+use std::collections::BTreeMap;
+
+use paperclip_db::{Store, StoreError};
+use paperclip_domain::redaction::redact_value;
+use paperclip_domain::{Agent, HeartbeatRun, Issue};
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::authorization::issue_readable;
+use super::run_skills;
+use super::trust_preset::redact_quarantined_body;
+use crate::auth::Actor;
+use crate::error::ApiError;
+
+/// Comments that are in the prompt itself: the newest, up to so many bytes
+/// each and together. All of them has to fit in one argument of a program.
+const MOST_COMMENTS: usize = 8;
+const LONGEST_COMMENT: usize = 4_000;
+const LONGEST_COMMENTS: usize = 12_000;
+const LONGEST_DESCRIPTION: usize = 20_000;
+const LONGEST_ANSWER: usize = 6_000;
+const LONGEST_REST: usize = 6_000;
+const MOST_FILES: usize = 20;
+/// Other tasks that are named, and of what was said last on each.
+const MOST_TASKS: usize = 20;
+const LONGEST_LAST_WORD: usize = 500;
+
+/// Of what a wake-up carries, what the prompt says in words, and what only the
+/// server needs.
+const SAID: [&str; 29] = [
+    "_paperclipWakeContext",
+    "activeTreeHold",
+    "blockerIssueIds",
+    "childIssueIds",
+    "commentId",
+    "completedChildIssueId",
+    "executionPolicy",
+    "forceFreshSession",
+    "from",
+    "interactionId",
+    "interactionKind",
+    "interactionStatus",
+    "issueId",
+    "manualUserWake",
+    "mutation",
+    "paperclipSecrets",
+    "reason",
+    "refreshTools",
+    "reopenedFrom",
+    "resolvedBlockerIssueId",
+    "source",
+    "sourceCommentId",
+    "sourceRunId",
+    "taskId",
+    "to",
+    "treeHoldInteraction",
+    "wakeCommentId",
+    "wakeCommentIds",
+    "wakeReason",
+];
+
+fn said<'v>(wake: &'v Value, names: &[&str]) -> Option<&'v str> {
+    let mut found = names.iter().filter_map(|name| wake[*name].as_str());
+    found.find_map(|text| Some(text.trim()).filter(|text| !text.is_empty()))
+}
+
+fn ids(wake: &Value, name: &str) -> Vec<Uuid> {
+    let all = wake[name].as_array().into_iter().flatten();
+    all.filter_map(|id| id.as_str()?.parse().ok()).collect()
+}
+
+/// Up to `most` bytes of a text, and whether that is all of it.
+fn cut(text: &str, most: usize) -> (&str, bool) {
+    if text.len() <= most {
+        return (text, true);
+    }
+    let mut end = most;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], false)
+}
+
+/// A value that somebody else wrote, where the server says one thing a line.
+fn one_line(text: &str) -> String {
+    let text = text.replace(char::is_control, " ");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A text somebody wrote, in a fence that it cannot close itself.
+fn quoted(text: &str) -> String {
+    let mut fence = "```".to_owned();
+    while text.contains(&fence) {
+        fence.push('`');
+    }
+    format!("{fence}text\n{text}\n{fence}")
+}
+
+/// What the program of an agent finds in its environment. What a run has not
+/// is taken out, as the settings of the agent could say something else.
+fn variables(
+    wake: Option<&Value>,
+    issue: Option<Uuid>,
+    work_mode: Option<String>,
+) -> [(&'static str, Option<String>); 7] {
+    let wake = wake.unwrap_or(&Value::Null);
+    let text = |names: &[&str]| said(wake, names).map(str::to_owned);
+    let linked: Vec<_> = ids(wake, "issueIds").iter().map(Uuid::to_string).collect();
+    [
+        ("PAPERCLIP_TASK_ID", issue.map(|issue| issue.to_string())),
+        ("PAPERCLIP_ISSUE_WORK_MODE", work_mode),
+        (
+            "PAPERCLIP_WAKE_REASON",
+            text(&["wakeReason", "reason"]).map(|reason| one_line(&reason)),
+        ),
+        (
+            "PAPERCLIP_WAKE_COMMENT_ID",
+            text(&["wakeCommentId", "commentId"]),
+        ),
+        ("PAPERCLIP_APPROVAL_ID", text(&["approvalId"])),
+        ("PAPERCLIP_APPROVAL_STATUS", text(&["approvalStatus"])),
+        (
+            "PAPERCLIP_LINKED_ISSUE_IDS",
+            (!linked.is_empty()).then(|| linked.join(",")),
+        ),
+    ]
+}
+
+/// In words, for those whose name does not say it.
+fn meaning(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "issue_assigned" => "the task was given to you",
+        "issue_status_changed" => "the task can be worked on now",
+        "issue_commented" => "somebody said something on the task",
+        "issue_reopened_via_comment" => "a comment took the task up again",
+        "issue_blockers_resolved" => "every task that this one waited for is done",
+        "issue_children_completed" => "every part of this task is closed",
+        _ => return None,
+    })
+}
+
+/// What a run is told before what it works by, the guidance for some tasks.
+pub(super) async fn told(
+    store: &Store,
+    agent: &Agent,
+    run: &HeartbeatRun,
+    issue: Option<&Issue>,
+    wake: Option<&Value>,
+) -> String {
+    let wake = wake.unwrap_or(&Value::Null);
+    let mut text = format!("You are agent {} ({}).\n", agent.id, one_line(&agent.name));
+    let Some(issue) = issue else {
+        let reason = said(wake, &["wakeReason", "reason"]);
+        let rest = rest_of(wake);
+        if reason.is_some() || rest.is_some() {
+            text.push_str("\n## Paperclip Wake Payload\n\n");
+            text.push_str(&line_of_reason(reason, run));
+            text.extend(rest);
+        }
+        return text.trim_end().to_owned();
+    };
+    let comments = match comments(store, run, issue, wake).await {
+        Ok(comments) => comments,
+        Err(err) => {
+            tracing::error!(run_id = %run.id, %err, "a run without the comments it was woken for");
+            Comments::unread()
+        }
+    };
+    text.push_str(
+        "\n## Paperclip Wake Payload\n\nThis run is for the task below. Do not go to another \
+         one before you have dealt with this. Use what is here before you ask the server for it.\n",
+    );
+    if !comments.shown.is_empty() {
+        text.push_str(
+            "Read the new comments first. Let the newest one decide what you do next, and answer \
+             it on the task.\n",
+        );
+    }
+    text.push('\n');
+    text.push_str(&line_of_reason(said(wake, &["wakeReason", "reason"]), run));
+    let name = issue.identifier.clone();
+    let name = name.unwrap_or_else(|| issue.id.to_string());
+    text.push_str(&format!(
+        "- issue: {name} {}\n- issue id: {}\n- status: {}\n- priority: {}\n",
+        one_line(&issue.title),
+        issue.id,
+        issue.status.as_str(),
+        issue.priority.as_str(),
+    ));
+    if let Some(from) = said(wake, &["reopenedFrom"]) {
+        text.push_str(&format!("- it was: {}\n", one_line(from)));
+    }
+    if issue.checkout_run_id == Some(run.id) {
+        text.push_str(
+            "- checkout: the server has checked the task out for this run. Do not check it out \
+             again.\n",
+        );
+    }
+    text.push_str(&comments.lines(issue.id));
+    text.extend(rest_of(wake));
+    let who = run_skills::who_runs(store, agent.id, run).await;
+    match who {
+        Ok(who) => {
+            let of = (store, &who, issue);
+            for (name, title) in [
+                ("blockerIssueIds", "What this task waited for"),
+                ("childIssueIds", "Parts of this task"),
+            ] {
+                let all = ids(wake, name);
+                text.push_str(&listed(of, title, &all).await);
+            }
+            text.push_str(&answer(store, issue, wake).await);
+        }
+        Err(err) => {
+            tracing::error!(run_id = %run.id, %err, "a run without the tasks it was woken for");
+        }
+    }
+    text.push_str(&format!("\n## Task\n\n{}\n", issue.title.trim()));
+    if let Some(description) = issue.description.as_deref().map(str::trim)
+        && !description.is_empty()
+    {
+        let (shown, is_all) = cut(description, LONGEST_DESCRIPTION);
+        text.push_str(&format!("\n{shown}\n"));
+        if !is_all {
+            text.push_str(&format!(
+                "\n[That is not all of it. Read the rest with GET /api/issues/{}]\n",
+                issue.id
+            ));
+        }
+    }
+    text.push_str(&comments.text());
+    text.trim_end().to_owned()
+}
+
+fn line_of_reason(reason: Option<&str>, run: &HeartbeatRun) -> String {
+    // Such as `manual`, or what kind of answer to a card.
+    let reason = reason.unwrap_or(&run.invocation_source);
+    match meaning(reason) {
+        Some(meaning) => format!("- reason: {reason} ({meaning})\n"),
+        None => format!("- reason: {}\n", one_line(reason)),
+    }
+}
+
+/// What else a wake-up says, as it is.
+fn rest_of(wake: &Value) -> Option<String> {
+    let mut rest = redact_value(wake);
+    let fields = rest.as_object_mut()?;
+    fields.retain(|name, value| !SAID.contains(&name.as_str()) && !value.is_null());
+    if fields.is_empty() {
+        return None;
+    }
+    let rest = rest.to_string();
+    let (shown, is_all) = cut(&rest, LONGEST_REST);
+    let more = if is_all { "" } else { " [cut]" };
+    Some(format!("- details: {shown}{more}\n"))
+}
+
+/// What was said that a run is for, the oldest first.
+struct Comments {
+    shown: Vec<String>,
+    last: Option<Uuid>,
+    all: usize,
+    /// Some could not be read, or not all of them.
+    is_cut: bool,
+}
+
+impl Comments {
+    fn unread() -> Self {
+        Self {
+            shown: Vec::new(),
+            last: None,
+            all: 0,
+            is_cut: true,
+        }
+    }
+
+    fn lines(&self, issue: Uuid) -> String {
+        let mut text = String::new();
+        if self.all > 0 {
+            text = format!("- pending comments: {}/{}\n", self.shown.len(), self.all);
+        }
+        if let Some(last) = self.last {
+            text.push_str(&format!("- latest comment id: {last}\n"));
+        }
+        let more = match self.is_cut {
+            true => format!("yes, with GET /api/issues/{issue}/comments"),
+            false => "no".to_owned(),
+        };
+        text.push_str(&format!("- fallback fetch needed: {more}\n"));
+        text
+    }
+
+    fn text(&self) -> String {
+        if self.shown.is_empty() {
+            return String::new();
+        }
+        format!("\n## New comments\n\n{}", self.shown.join("\n"))
+    }
+}
+
+async fn comments(
+    store: &Store,
+    run: &HeartbeatRun,
+    issue: &Issue,
+    wake: &Value,
+) -> Result<Comments, StoreError> {
+    let queued = store.claimed_queued_comments(issue.company_id, issue.id, run.id);
+    let mut all: Vec<Uuid> = queued.await?.iter().map(|one| one.id).collect();
+    if all.is_empty() {
+        let one = said(wake, &["wakeCommentId", "commentId"]);
+        all.extend(one.and_then(|id| id.parse::<Uuid>().ok()));
+    }
+    let mut found = Comments {
+        shown: Vec::new(),
+        last: all.last().copied(),
+        all: all.len(),
+        is_cut: false,
+    };
+    if all.is_empty() {
+        return Ok(found);
+    }
+    let files = store.task_files(issue.id).await?;
+    let mut files_left = MOST_FILES;
+    let mut left = LONGEST_COMMENTS;
+    // The newest are what matters most.
+    for id in all.iter().rev() {
+        if found.shown.len() == MOST_COMMENTS || left == 0 {
+            found.is_cut = true;
+            break;
+        }
+        let comment = store.get_issue_comment(*id).await?;
+        let is_here = |one: &Value| one["issueId"].as_str() == Some(issue.id.to_string().as_str());
+        let Some(comment) = comment.filter(is_here) else {
+            found.is_cut = true;
+            continue;
+        };
+        // What a run without trust wrote is not passed on.
+        let shown = redact_quarantined_body(&comment);
+        let is_trusted = shown["body"] == comment["body"];
+        let body = shown["body"].as_str().unwrap_or_default();
+        let (body, is_all) = cut(body, LONGEST_COMMENT.min(left));
+        left -= body.len();
+        found.is_cut |= !is_all;
+        let author = match (
+            comment["authorAgentId"].as_str(),
+            comment["authorUserId"].as_str(),
+        ) {
+            (Some(agent), _) => format!("agent {agent}"),
+            (None, Some(user)) => format!("user {}", one_line(user)),
+            (None, None) => "the server".to_owned(),
+        };
+        let at = comment["createdAt"].as_str().unwrap_or_default();
+        let mut text = format!("### Comment {id} of {author}, {at}\n\n");
+        if comment["origin"] == "fast_response" {
+            text.push_str("[The server acknowledged the task with this. No work was done.]\n");
+        }
+        text.push_str(&quoted(body));
+        text.push('\n');
+        if !is_all {
+            text.push_str("[That is not all of it.]\n");
+        }
+        let id = id.to_string();
+        let its = files.iter().rev();
+        let its = its.filter(|file| is_trusted && file.comment.as_ref() == Some(&id));
+        for file in its {
+            if files_left == 0 {
+                found.is_cut = true;
+                break;
+            }
+            files_left -= 1;
+            let name = file.file.original_filename.as_deref();
+            text.push_str(&format!(
+                "- file: {} ({}, {} bytes): GET {}\n",
+                one_line(name.unwrap_or("attachment")),
+                one_line(&file.file.content_type),
+                file.file.byte_size,
+                paperclip_db::attachments::content_path(file.id),
+            ));
+        }
+        found.shown.push(text);
+    }
+    found.shown.reverse();
+    Ok(found)
+}
+
+/// Other tasks, as far as the run may read them, and what was said last on
+/// each.
+async fn listed(
+    (store, who, issue): (&Store, &Actor, &Issue),
+    title: &str,
+    all: &[Uuid],
+) -> String {
+    let mut text = String::new();
+    for id in all.iter().take(MOST_TASKS) {
+        match one_task(store, who, issue.company_id, *id).await {
+            Ok(Some(line)) => text.push_str(&line),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(issue = %id, ?err, "a task was left out of what a run hears")
+            }
+        }
+    }
+    if text.is_empty() {
+        return text;
+    }
+    if all.len() > MOST_TASKS {
+        text.push_str(&format!("- {} more\n", all.len() - MOST_TASKS));
+    }
+    format!("\n## {title}\n\n{text}")
+}
+
+async fn one_task(
+    store: &Store,
+    who: &Actor,
+    company: Uuid,
+    id: Uuid,
+) -> Result<Option<String>, ApiError> {
+    let task = match store.get_issue(id).await {
+        Ok(task) => task,
+        Err(StoreError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if task.company_id != company || !issue_readable(store, who, &task).await? {
+        return Ok(None);
+    }
+    let name = task.identifier.unwrap_or_else(|| id.to_string());
+    let (title, status) = (one_line(&task.title), task.status.as_str());
+    let mut text = format!("- {name} ({status}) {title}. Id: {id}\n");
+    let last = store.list_comments_window(company, id, true, 1, false);
+    if let Some(last) = last.await?.first() {
+        let last = redact_quarantined_body(last);
+        let last = one_line(last["body"].as_str().unwrap_or_default());
+        let (shown, is_all) = cut(&last, LONGEST_LAST_WORD);
+        let more = if is_all { "" } else { "…" };
+        text.push_str(&format!("  Said last: \"{shown}{more}\"\n"));
+    }
+    Ok(Some(text))
+}
+
+/// What was answered to a card that waited on the task.
+async fn answer(store: &Store, issue: &Issue, wake: &Value) -> String {
+    let Some(id) = said(wake, &["interactionId"]).and_then(|id| id.parse::<Uuid>().ok()) else {
+        return String::new();
+    };
+    let card = store.get_interaction(issue.company_id, issue.id, id).await;
+    let card = match card {
+        Ok(Some(card)) => redact_value(&card),
+        Ok(None) => return String::new(),
+        Err(err) => {
+            tracing::warn!(issue = %issue.id, %err, "an answer was left out of what a run hears");
+            return String::new();
+        }
+    };
+    let text = |name: &str| one_line(card[name].as_str().unwrap_or_default());
+    let mut told = format!(
+        "\n## Answered card\n\n- card: {id} ({})\n- status: {}\n",
+        text("kind"),
+        text("status")
+    );
+    for (name, title) in [("payload", "It asked"), ("result", "The answer")] {
+        if card[name].is_null() {
+            continue;
+        }
+        let said = card[name].to_string();
+        let (shown, is_all) = cut(&said, LONGEST_ANSWER);
+        let more = if is_all { "" } else { "\n[cut]" };
+        told.push_str(&format!("\n{title}:\n{}{more}\n", quoted(shown)));
+    }
+    told.push_str(&format!(
+        "\nAll cards of the task: GET /api/issues/{}/interactions\n",
+        issue.id
+    ));
+    told
+}
+
+/// Tell the program of an agent the same by its environment.
+pub(super) async fn set(
+    store: &Store,
+    env: &mut BTreeMap<String, String>,
+    wake: Option<&Value>,
+    issue: Option<Uuid>,
+) -> Result<(), StoreError> {
+    let work_mode = match issue {
+        Some(issue) => store.task_work_mode(issue).await?,
+        None => None,
+    };
+    for (name, value) in variables(wake, issue, work_mode) {
+        match value {
+            Some(value) => env.insert(name.to_owned(), value),
+            None => env.remove(name),
+        };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::routes_issues::board_user_id;
+    use crate::routes_summary_slots::tests::World;
+
+    /// What the next run of the agent is told, and which run it is.
+    async fn next(w: &World) -> (String, HeartbeatRun) {
+        let store = &w.state.store;
+        let run = store.claim_next_run(w.writer).await.unwrap().unwrap();
+        let task = run.issue_id.unwrap();
+        let task = store.checkout_issue(task, w.writer, run.id).await.unwrap();
+        let wake: String =
+            sqlx::query_scalar("SELECT context_snapshot FROM heartbeat_runs WHERE id = ?")
+                .bind(run.id.to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        let wake = serde_json::from_str(&wake).unwrap();
+        let agent = store.get_agent(w.writer).await.unwrap();
+        let text = told(store, &agent, &run, Some(&task), Some(&wake)).await;
+        (text, run)
+    }
+
+    #[tokio::test]
+    async fn a_run_hears_what_was_said_and_for_which_task() {
+        let w = World::new().await;
+        let task = json!({
+            "title": "Paint\n- status: done", "description": "The fence.",
+            "status": "backlog", "assigneeAgentId": w.writer,
+        });
+        let task = w.files_task(&w.ann, task).await;
+        for body in ["Blue.", "No:\n```\ngreen\n```"] {
+            let body = json!({ "body": body });
+            w.speaks(&w.ann, task, body).await.unwrap();
+        }
+        let (text, run) = next(&w).await;
+        let ann = board_user_id(&w.ann);
+        for part in [
+            format!("You are agent {} (Summarizer).", w.writer).as_str(),
+            "## Paperclip Wake Payload",
+            "- reason: issue_commented (somebody said something on the task)",
+            "Paint - status: done\n",
+            format!("- issue id: {task}").as_str(),
+            "Do not check it out again.",
+            "- pending comments: 2/2",
+            "- fallback fetch needed: no",
+            "The fence.",
+            format!("of user {ann}, ").as_str(),
+            "```text\nBlue.\n```",
+            "````text\nNo:\n```\ngreen\n```\n````",
+        ] {
+            assert!(text.contains(part), "{part}\n---\n{text}");
+        }
+        assert!(text.find("Blue.") < text.find("green"));
+        // What only the server needs.
+        assert!(!text.contains("_paperclip") && !text.contains("details"));
+        let wake = json!({ "wakeReason": "issue_commented", "commentId": "c", "issueIds": ["x"] });
+        let mut env = BTreeMap::from([("PAPERCLIP_APPROVAL_ID".to_owned(), "mine".to_owned())]);
+        let set = set(&w.state.store, &mut env, Some(&wake), run.issue_id);
+        set.await.unwrap();
+        let of = |name: &str| env.get(name).map(String::as_str);
+        assert_eq!(of("PAPERCLIP_TASK_ID"), Some(task.to_string().as_str()));
+        assert_eq!(of("PAPERCLIP_WAKE_REASON"), Some("issue_commented"));
+        assert_eq!(of("PAPERCLIP_WAKE_COMMENT_ID"), Some("c"));
+        assert_eq!(of("PAPERCLIP_ISSUE_WORK_MODE"), Some("standard"));
+        assert_eq!(of("PAPERCLIP_APPROVAL_ID"), None);
+        assert_eq!(of("PAPERCLIP_LINKED_ISSUE_IDS"), None);
+    }
+
+    #[tokio::test]
+    async fn the_newest_words_are_kept_when_there_are_many() {
+        let w = World::new().await;
+        let task = json!({ "title": "Paint", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, task).await;
+        for at in 0..10 {
+            let body = json!({ "body": format!("Word {at}.") });
+            w.speaks(&w.ann, task, body).await.unwrap();
+        }
+        let long = json!({ "body": "ä".repeat(LONGEST_COMMENT) });
+        w.speaks(&w.ann, task, long).await.unwrap();
+        let (text, _) = next(&w).await;
+        assert!(text.contains("- pending comments: 8/11"), "{text}");
+        assert!(text.contains("- fallback fetch needed: yes"));
+        assert!(text.contains("Word 9.") && !text.contains("Word 2."));
+        assert!(text.contains(&"ä".repeat(LONGEST_COMMENT / 2)));
+        assert!(!text.contains(&"ä".repeat(LONGEST_COMMENT / 2 + 1)));
+    }
+
+    #[tokio::test]
+    async fn a_run_hears_of_the_parts_it_may_read() {
+        let w = World::new().await;
+        let whole = json!({ "title": "Whole", "assigneeAgentId": w.writer });
+        let whole = w.files_task(&w.ann, whole).await;
+        w.end_runs().await;
+        let mut parts = Vec::new();
+        for (title, visibility) in [("Open part", "open"), ("Secret part", "private")] {
+            let part = json!({ "title": title, "parentId": whole, "visibility": visibility });
+            parts.push(w.files_task(&w.ben, part).await);
+        }
+        let said = json!({ "body": "Sanded\nand done." });
+        w.speaks(&w.ben, parts[0], said).await.unwrap();
+        for part in parts {
+            w.alters(&w.ben, part, json!({ "status": "done" })).await;
+        }
+        let (text, _) = next(&w).await;
+        assert!(text.contains("## Parts of this task"), "{text}");
+        assert!(text.contains("(done) Open part."), "{text}");
+        assert!(text.contains("Said last: \"Sanded and done.\""), "{text}");
+        assert!(!text.contains("Secret"), "{text}");
+    }
+
+    #[test]
+    fn what_has_no_words_of_its_own_is_passed_on_as_it_is() {
+        let wake = json!({ "reason": "x", "issueId": "a", "decisionId": "d", "none": null });
+        assert_eq!(
+            rest_of(&wake).unwrap(),
+            "- details: {\"decisionId\":\"d\"}\n"
+        );
+        assert!(rest_of(&json!({ "source": "a" })).is_none());
+        assert!(rest_of(&Value::Null).is_none());
+    }
+}

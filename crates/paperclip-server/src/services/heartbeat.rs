@@ -51,6 +51,7 @@ use crate::services::run_instructions;
 use crate::services::run_services;
 use crate::services::run_skills;
 use crate::services::run_token;
+use crate::services::run_wake;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
 use crate::services::standing_checks;
 use crate::services::status_guidance;
@@ -570,25 +571,6 @@ async fn task_guidance(
         return Ok(Some(told));
     }
     status_guidance::for_run(store, run, issue, is_local).await
-}
-
-/// Prompt = context-snapshot JSON, then issue title/description if any.
-fn build_prompt(snapshot: Option<&Value>, issue: Option<&Issue>) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(snap) = snapshot
-        && !snap.is_null()
-    {
-        parts.push(snap.to_string());
-    }
-    if let Some(issue) = issue {
-        parts.push(issue.title.clone());
-        if let Some(desc) = &issue.description
-            && !desc.is_empty()
-        {
-            parts.push(desc.clone());
-        }
-    }
-    parts.join("\n\n")
 }
 
 /// `adapter_config.env` object, texts only, bare or as `{type: plain}`,
@@ -1373,12 +1355,13 @@ struct PreparedHeartbeatExecution {
     adapter: Arc<dyn Adapter>,
     ctx: ExecCtx,
     issue: Option<Issue>,
-    snapshot: Option<Value>,
     admitted: HeartbeatRun,
     interaction_comment: Option<VerifiedComment>,
     session: Option<SessionPlan>,
     /// What the prompt begins with.
     instructions: String,
+    /// Why it runs, and for what.
+    wake: String,
     admitted_at: Instant,
 }
 
@@ -1802,6 +1785,8 @@ async fn prepare_heartbeat_execution(
             None => ctx.env.remove(key),
         };
     }
+    let task = issue.as_ref().map(|issue| issue.id);
+    run_wake::set(store, &mut ctx.env, snapshot.as_ref(), task).await?;
     if let Some(home) = &told.home {
         let home = home.to_string_lossy().into_owned();
         ctx.env.insert(AGENT_HOME_ENV.to_owned(), home);
@@ -1840,15 +1825,20 @@ async fn prepare_heartbeat_execution(
             budget_blocked: false,
         }));
     }
+    let wake = match &interaction_comment {
+        None => run_wake::told(store, &agent, run, issue.as_ref(), snapshot.as_ref()).await,
+        // It hears only that comment.
+        Some(_) => String::new(),
+    };
     Ok(ControlFlow::Continue(PreparedHeartbeatExecution {
         adapter,
         ctx,
         issue,
-        snapshot,
         admitted,
         interaction_comment,
         session,
         instructions: told.text + &skills.text,
+        wake,
         admitted_at,
     }))
 }
@@ -2028,11 +2018,11 @@ async fn execute_heartbeat_run(
         adapter,
         mut ctx,
         issue,
-        snapshot,
         admitted,
         interaction_comment,
         mut session,
         instructions,
+        wake,
         admitted_at,
     } = prepared;
     let cancellation = ctx.cancellation.clone();
@@ -2072,34 +2062,7 @@ async fn execute_heartbeat_run(
             comment.body,
         );
     } else {
-        let base_prompt = build_prompt(snapshot.as_ref(), issue.as_ref());
-        // W2-12: claimed queued comments ride along in the normal
-        // prompt only; the verified-interaction branch above keeps
-        // its paused-work prompt untouched.
-        ctx.prompt = match issue.as_ref() {
-            Some(issue_ref) => match store
-                .claimed_queued_comments(issue_ref.company_id, issue_ref.id, run.id)
-                .await
-            {
-                Ok(comments) if !comments.is_empty() => {
-                    let mut prompt = base_prompt;
-                    prompt.push_str("\n\nQueued comments:\n");
-                    for comment in &comments {
-                        let redacted = crate::services::trust_preset::redact_quarantined_body(
-                            &serde_json::json!({
-                                "body": comment.body,
-                                "sourceTrust": comment.source_trust,
-                            }),
-                        );
-                        let body = redacted["body"].as_str().unwrap_or_default();
-                        prompt.push_str(&format!("\n{}: {}", comment.id, body));
-                    }
-                    prompt
-                }
-                _ => base_prompt,
-            },
-            None => base_prompt,
-        };
+        ctx.prompt = wake;
         if issue.is_none() && run.invocation_source == "timer" {
             ctx.prompt.push_str("\n\n");
             ctx.prompt.push_str(TIMER_PROMPT);

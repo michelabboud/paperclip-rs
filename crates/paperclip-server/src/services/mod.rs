@@ -54,6 +54,7 @@ pub(crate) mod run_instructions;
 pub mod run_services;
 pub(crate) mod run_skills;
 pub mod run_token;
+pub(crate) mod run_wake;
 pub mod runtime_tools_token;
 pub mod secrets;
 pub(crate) mod shared_account;

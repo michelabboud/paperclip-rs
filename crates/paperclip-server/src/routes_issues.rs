@@ -5062,13 +5062,13 @@ mod issue_visibility_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::routes_summary_slots::tests::{World, status_of};
 
     impl World {
         /// A task as a person sends it, and what they get back.
-        async fn files_task(&self, by: &Actor, body: Value) -> Uuid {
+        pub(crate) async fn files_task(&self, by: &Actor, body: Value) -> Uuid {
             let company = Path(self.company.to_string());
             let body = Json(serde_json::from_value(body).unwrap());
             let made = create_issue(State(self.state.clone()), by.clone(), company, body).await;
@@ -5078,7 +5078,7 @@ mod tests {
             made["id"].as_str().unwrap().parse().unwrap()
         }
 
-        async fn alters(&self, by: &Actor, task: Uuid, body: Value) {
+        pub(crate) async fn alters(&self, by: &Actor, task: Uuid, body: Value) {
             let (task, body) = (
                 Path(task.to_string()),
                 serde_json::from_value(body).unwrap(),
@@ -5089,7 +5089,7 @@ mod tests {
                 .unwrap();
         }
 
-        async fn speaks(&self, by: &Actor, task: Uuid, body: Value) -> HandlerResult {
+        pub(crate) async fn speaks(&self, by: &Actor, task: Uuid, body: Value) -> HandlerResult {
             let (task, body) = (
                 Path(task.to_string()),
                 serde_json::from_value(body).unwrap(),

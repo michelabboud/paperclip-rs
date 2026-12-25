@@ -104,6 +104,26 @@ pub(super) async fn given(
     given
 }
 
+/// The agent of a run with what its task lets it read, as when it asks the
+/// server.
+pub(super) async fn who_runs(
+    store: &Store,
+    agent_id: Uuid,
+    run: &HeartbeatRun,
+) -> Result<Actor, StoreError> {
+    let works_for = match store.rules_of_run(run.id).await?.reads_open_only {
+        true => EVERYBODY.to_owned(),
+        false => run.responsible_user_id.clone().unwrap_or_default(),
+    };
+    Ok(Actor::Agent {
+        agent_id,
+        company_id: run.company_id,
+        responsible_user_id: works_for,
+        run_id: Some(run.id),
+        relayed_human_user_id: None,
+    })
+}
+
 async fn give(
     store: &Store,
     owner: &Owner,
@@ -111,18 +131,7 @@ async fn give(
     run: &HeartbeatRun,
     given: &mut Given,
 ) -> Result<(), ApiError> {
-    // What its task lets it read, as when it asks the server.
-    let works_for = match store.rules_of_run(run.id).await?.reads_open_only {
-        true => EVERYBODY.to_owned(),
-        false => run.responsible_user_id.clone().unwrap_or_default(),
-    };
-    let actor = Actor::Agent {
-        agent_id: agent.id,
-        company_id: agent.company_id,
-        responsible_user_id: works_for,
-        run_id: Some(run.id),
-        relayed_human_user_id: None,
-    };
+    let actor = who_runs(store, agent.id, run).await?;
     let library = Library::seen_by(store, &actor, agent.company_id).await?;
     let may_pin = may_pin(store).await?;
     let choices = library.choices(&agent.adapter_config);
