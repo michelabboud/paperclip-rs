@@ -709,25 +709,25 @@ mod tests {
     use crate::routes_summary_slots::tests::{World, status_of};
 
     impl World {
-        fn card(&self, kind: &str, id: &str) -> CardPath {
+        fn path_of(&self, kind: &str, id: &str) -> CardPath {
             Path((self.company.to_string(), kind.to_owned(), id.to_owned()))
         }
 
         async fn claim(&self, by: &Actor, id: &str) -> Answer {
-            let path = self.card("issue_thread_interaction", id);
+            let path = self.path_of("issue_thread_interaction", id);
             claim(State(self.state.clone()), by.clone(), path).await
         }
 
-        async fn close(&self, by: &Actor, (kind, id): (&str, &str), body: Value) -> Answer {
+        async fn put_away(&self, by: &Actor, (kind, id): (&str, &str), body: Value) -> Answer {
             let body = serde_json::from_value(body).unwrap();
-            let path = self.card(kind, id);
+            let path = self.path_of(kind, id);
             close(State(self.state.clone()), by.clone(), path, Ok(Json(body))).await
         }
 
         async fn give(&self, by: &Actor, id: &str, to: &str) -> Answer {
             let body = json!({ "userId": to, "reason": "You know this" });
             let body = serde_json::from_value(body).unwrap();
-            let path = self.card("issue_thread_interaction", id);
+            let path = self.path_of("issue_thread_interaction", id);
             transfer(State(self.state.clone()), by.clone(), path, Ok(Json(body))).await
         }
 
@@ -833,7 +833,7 @@ mod tests {
         assert_eq!(status_of(w.claim(&w.ben, &private).await), 404);
         let body = json!({ "mode": "withdraw" });
         let card = (QUESTION, private.as_str());
-        assert_eq!(status_of(w.close(&w.ben, card, body).await), 404);
+        assert_eq!(status_of(w.put_away(&w.ben, card, body).await), 404);
         assert_eq!(status_of(w.give(&w.ben, &private, &ben).await), 404);
         // And nobody can be given what they may not read.
         assert_eq!(status_of(w.give(&w.ann, &private, &ben).await), 422);
@@ -898,11 +898,11 @@ mod tests {
         let id = w.question(task, "suggest_tasks", ask).await;
         let back = json!({ "mode": "withdraw", "reason": " Not needed " });
         let card = (QUESTION, id.as_str());
-        let closed = w.close(&w.ben, card, back.clone()).await.unwrap();
+        let closed = w.put_away(&w.ben, card, back.clone()).await.unwrap();
         assert_eq!(closed["issueId"], json!(task));
         assert!(w.titles(&w.ann, "all").await.is_empty());
         let Err(ApiError::Detailed { code, details, .. }) =
-            w.close(&w.ann, card, back.clone()).await
+            w.put_away(&w.ann, card, back.clone()).await
         else {
             panic!("it was closed before");
         };
@@ -926,10 +926,10 @@ mod tests {
 
         let approval = w.approval(None).await;
         let card = ("approval", approval.as_str());
-        w.close(&w.ben, card, back.clone()).await.unwrap();
+        w.put_away(&w.ben, card, back.clone()).await.unwrap();
         let kept = store.get_approval(approval.parse().unwrap()).await.unwrap();
         assert_eq!(kept.status, ApprovalStatus::Cancelled);
-        assert_eq!(status_of(w.close(&w.ben, card, back.clone()).await), 409);
+        assert_eq!(status_of(w.put_away(&w.ben, card, back.clone()).await), 409);
 
         // A new agent is decided on, and other cards are no requests.
         let hire = w.approval(None).await;
@@ -939,10 +939,10 @@ mod tests {
         )
         .await;
         let card = ("approval", hire.as_str());
-        assert_eq!(status_of(w.close(&w.ben, card, back.clone()).await), 422);
+        assert_eq!(status_of(w.put_away(&w.ben, card, back.clone()).await), 422);
         let task = task.to_string();
         let card = ("review", task.as_str());
-        assert_eq!(status_of(w.close(&w.ben, card, back).await), 422);
+        assert_eq!(status_of(w.put_away(&w.ben, card, back).await), 422);
     }
 
     #[tokio::test]
@@ -952,7 +952,7 @@ mod tests {
         let ask = json!({ "title": "Who knows?", "payload": {} });
         let id = w.question(task, "suggest_tasks", ask).await;
         let card = (QUESTION, id.as_str());
-        w.close(&w.ann, card, json!({ "mode": "archive" }))
+        w.put_away(&w.ann, card, json!({ "mode": "archive" }))
             .await
             .unwrap();
         assert!(w.titles(&w.ann, "all").await.is_empty());
@@ -961,7 +961,7 @@ mod tests {
 
         let later = fmt_time(now() + Duration::hours(1));
         let snooze = json!({ "mode": "snooze", "until": later });
-        let closed = w.close(&w.ben, card, snooze).await.unwrap();
+        let closed = w.put_away(&w.ben, card, snooze).await.unwrap();
         assert_eq!(closed["until"], json!(later));
         assert_eq!(w.titles(&w.ben, "waiting").await, ["Who knows?"]);
 
@@ -975,14 +975,14 @@ mod tests {
             json!({ "mode": "archive", "reason": "x".repeat(LONGEST_REASON + 1) }),
         ] {
             assert_eq!(
-                status_of(w.close(&w.ann, card, wrong.clone()).await),
+                status_of(w.put_away(&w.ann, card, wrong.clone()).await),
                 400,
                 "{wrong}"
             );
         }
         let nothing = Uuid::now_v7().to_string();
         let card = (QUESTION, nothing.as_str());
-        let answer = w.close(&w.ann, card, json!({ "mode": "archive" })).await;
+        let answer = w.put_away(&w.ann, card, json!({ "mode": "archive" })).await;
         assert_eq!(status_of(answer), 404);
     }
 }
