@@ -25,7 +25,7 @@ use crate::routes_attachments::is_for_reader;
 use crate::routes_core::path_uuid;
 use crate::routes_issues::board_user_id;
 use crate::services::agent_files::{blocking, to_the_end};
-use crate::services::authorization::require_read_scope;
+use crate::services::authorization::{issue_creator, require_read_scope};
 use crate::services::storage::{PROVIDER, Storage, namespace};
 use crate::services::{file_types, svg};
 
@@ -35,6 +35,7 @@ const MOST_NAMESPACE: usize = 120;
 const MOST_NAME: usize = 255;
 /// Below `assets`, as the database knows it.
 const LOGOS: &str = "companies";
+const NO_SVG: &str = "SVG could not be sanitized: it is no SVG, or has more than 1 MB";
 const LOGO_TYPES: [&str; 6] = [
     "image/png",
     "image/jpeg",
@@ -198,7 +199,7 @@ async fn keep(
     if file.kind == file_types::SVG {
         let raw = std::mem::take(&mut file.bytes);
         let clean = blocking(move || Ok(svg::clean(&raw))).await?;
-        let clean = clean.ok_or_else(|| ApiError::validation("SVG could not be sanitized"))?;
+        let clean = clean.ok_or_else(|| ApiError::validation(NO_SVG))?;
         file.bytes = clean.into_bytes();
     }
     if file.bytes.is_empty() {
@@ -208,13 +209,8 @@ async fn keep(
     let space = format!("assets/{space}");
     let mut asset = stored(state, actor, company, &space, file).await?;
     // An agent works for somebody, whose file it is too.
-    if let Actor::Agent {
-        responsible_user_id,
-        ..
-    } = actor
-    {
-        let person = Some(responsible_user_id.clone()).filter(|id| !id.is_empty());
-        asset.created_by_user_id = person;
+    if matches!(actor, Actor::Agent { .. }) {
+        asset.created_by_user_id = issue_creator(actor).responsible_user_id;
     }
     let mut details = json!({
         "contentType": asset.content_type,

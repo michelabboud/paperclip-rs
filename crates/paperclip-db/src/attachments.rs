@@ -228,8 +228,8 @@ pub(super) async fn take_drafts_on(
         // A file belongs to one task, so nobody can take it from there.
         let sql = format!(
             "INSERT INTO issue_attachments (id, company_id, issue_id, asset_id, issue_level, \
-               created_at, updated_at) \
-             SELECT ?, a.company_id, ?, a.id, 1, ?, ? FROM assets a \
+               source_trust, created_at, updated_at) \
+             SELECT ?, a.company_id, ?, a.id, 1, ?, ?, ? FROM assets a \
              WHERE a.id = ? AND a.company_id = ? AND a.{column} = ? AND a.object_key LIKE ? \
                AND (a.created_by_agent_id IS NULL OR a.created_by_user_id IS NULL \
                  OR a.created_by_user_id = ?) \
@@ -238,6 +238,7 @@ pub(super) async fn take_drafts_on(
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(new_id().to_string())
             .bind(issue.to_string())
+            .bind(by.trust.as_ref().map(Value::to_string))
             .bind(stamp.clone())
             .bind(stamp)
             .bind(file.to_string())

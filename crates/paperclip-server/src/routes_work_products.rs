@@ -1742,7 +1742,9 @@ async fn patch_work_product(
         if !existing_trust.is_null() && !is_low_trust_quarantined(Some(&existing_trust)) {
             existing_trust.clone()
         } else {
-            write_trust.source_trust.clone().unwrap_or(Value::Null)
+            // Who changes something else does not vouch for it.
+            let trust = write_trust.source_trust.clone();
+            trust.unwrap_or_else(|| existing_trust.clone())
         };
     fields.insert("sourceTrust".to_owned(), effective_trust.clone());
     canonicalize_attachment(&state, &issue, &mut fields, Some(&existing), false).await?;

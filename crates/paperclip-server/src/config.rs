@@ -389,7 +389,7 @@ impl Config {
             }
         };
         let instance = paperclip_home.join("instances").join(&instance_id);
-        let storage_dir = storage_dir(&get, file, instance.join("data").join("storage"));
+        let storage_dir = storage_dir(get, file, instance.join("data").join("storage"));
         let secrets_master_key = get("PAPERCLIP_SECRETS_MASTER_KEY");
         if let Some(value) = &secrets_master_key {
             let trimmed = value.trim();

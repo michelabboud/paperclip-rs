@@ -743,6 +743,7 @@ async fn list_company_artifacts(
     } else {
         1000
     };
+    let hide_marked = matches!(actor, Actor::Agent { .. });
     let mut items: Vec<ArtifactItem> = Vec::new();
 
     if query.kind == "all" || query.kind == "document" {
@@ -762,6 +763,7 @@ async fn list_company_artifacts(
                 query.q_like.as_deref(),
                 &allowed,
                 fetch_limit,
+                hide_marked,
             )
             .await
             .map_err(ApiError::from)?;
@@ -779,6 +781,7 @@ async fn list_company_artifacts(
                 query.group_issue_id,
                 query.q_like.as_deref(),
                 &allowed,
+                hide_marked,
             )
             .await
             .map_err(ApiError::from)?;
@@ -831,6 +834,7 @@ async fn list_company_artifacts(
                 query.group_issue_id,
                 query.q_like.as_deref(),
                 &allowed,
+                hide_marked,
             )
             .await
             .map_err(ApiError::from)?;
