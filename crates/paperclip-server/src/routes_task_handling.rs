@@ -22,7 +22,7 @@ use crate::error::ApiError;
 use crate::routes_agent_instructions::{parsed, said};
 use crate::routes_issues::{
     CommentBody, ReadyComment, change_task, file_comment, load_issue_by_ref, program_task,
-    ready_comment,
+    ready_comment, refuse_to_block, require_trust_of,
 };
 use crate::routes_program_channels::agent_meant;
 use crate::routes_program_posts::{event_actor, filed_view, wrong};
@@ -30,7 +30,7 @@ use crate::routes_task_claims::{
     Ending, claim_refused, filled, lost, may_work_on, proof, task_paused,
 };
 use crate::services::agent_files::to_the_end;
-use crate::services::authorization::require_read_scope;
+use crate::services::authorization::{issue_creator, require_read_scope};
 use crate::services::program_labels::MOST_LABELS;
 use crate::services::programs::{Caller, Program};
 use crate::services::{task_blockers, task_wakes};
@@ -55,6 +55,8 @@ struct Doing {
     caller: Caller,
     program: Program,
     issue: Issue,
+    /// Whether nobody had it and it could be begun.
+    was_ready: bool,
 }
 
 impl Doing {
@@ -65,7 +67,9 @@ impl Doing {
         action: &str,
     ) -> Result<Self, ApiError> {
         let (issue, program) = program_task(&state, &caller, named, action).await?;
+        let was_ready = state.store.is_ready_task(issue.id).await?;
         Ok(Self {
+            was_ready,
             state,
             caller,
             program,
@@ -102,28 +106,27 @@ impl Doing {
     }
 
     /// Tell what was done, and what they say about it.
-    async fn tell(
-        &self,
-        kind: &'static str,
-        payload: Value,
-        says: Option<ReadyComment>,
-    ) -> Result<(), ApiError> {
+    async fn tell(&self, kind: &'static str, payload: Value, says: Option<ReadyComment>) {
         let (state, issue) = (&self.state, &self.issue);
         let on = (issue.company_id, issue.id);
         // It is done by then, whatever becomes of telling it.
         let told = state
             .store
-            .tell_of_task(on, &self.by(), kind, payload)
+            .tell_of_task(on, &self.by(), (kind, payload), self.was_ready)
             .await;
         if let Err(err) = told {
             tracing::error!(%err, issue = %issue.id, kind, "the log does not tell what was done");
         }
         state.log_bell.ring(issue.company_id);
         if let Some(ready) = says {
-            let now = state.store.get_issue(issue.id).await?;
-            file_comment(state, self.actor(), &now, ready, false).await?;
+            let said = async {
+                let now = state.store.get_issue(issue.id).await?;
+                file_comment(state, self.actor(), &now, ready, false).await
+            };
+            if let Err(err) = said.await {
+                tracing::error!(%err, issue = %issue.id, kind, "what was said with it is lost");
+            }
         }
-        Ok(())
     }
 
     async fn view(&self) -> Result<Json<Value>, ApiError> {
@@ -197,11 +200,12 @@ async fn assign(
     if is_left || is_begun {
         change["status"] = json!(IssueStatus::Todo);
     }
+    let claims = (!body.force).then_some(work.epoch);
     to_the_end(async move {
-        change_task(&doing.state, doing.actor(), doing.issue.id, change).await?;
+        change_task(&doing.state, doing.actor(), doing.issue.id, change, claims).await?;
         let after = doing.state.store.get_issue(doing.issue.id).await?;
         let payload = json!({ "assigneeAgentId": agent, "status": after.status });
-        doing.tell("task.assigned", payload, says).await?;
+        doing.tell("task.assigned", payload, says).await;
         doing.view().await
     })
     .await
@@ -260,10 +264,11 @@ async fn cancel(
         return doing.view().await;
     }
     let says = doing.ready(reason).await?;
+    let claims = (!body.force).then_some(work.epoch);
     to_the_end(async move {
         let change = json!({ "status": IssueStatus::Cancelled });
-        change_task(&doing.state, doing.actor(), doing.issue.id, change).await?;
-        doing.tell("task.cancelled", json!({}), says).await?;
+        change_task(&doing.state, doing.actor(), doing.issue.id, change, claims).await?;
+        doing.tell("task.cancelled", json!({}), says).await;
         doing.view().await
     })
     .await
@@ -333,10 +338,11 @@ async fn reopen(
     to_the_end(async move {
         if before != status {
             let change = json!({ "status": status });
-            change_task(&doing.state, doing.actor(), doing.issue.id, change).await?;
+            let claims = Some(work.epoch);
+            change_task(&doing.state, doing.actor(), doing.issue.id, change, claims).await?;
         }
         let payload = json!({ "previousStatus": before, "status": status });
-        doing.tell("task.reopened", payload, says).await?;
+        doing.tell("task.reopened", payload, says).await;
         doing.view().await
     })
     .await
@@ -451,8 +457,10 @@ async fn change_dependencies(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let doing = Doing::begin(state, caller, &id, "tasks.dependencies").await?;
+    let mut doing = Doing::begin(state, caller, &id, "tasks.dependencies").await?;
     let body: DependenciesBody = parsed(body)?;
+    // Also of who has it now: else it could go on without what it waits for.
+    require_trust_of(&doing.state, doing.actor(), &doing.issue, refuse_to_block).await?;
     let (added, removed) = (
         meant(&doing, &body.add).await?,
         meant(&doing, &body.remove).await?,
@@ -489,9 +497,10 @@ async fn change_dependencies(
         (None, says)
     };
     let after_it = doing.ready(after_it).await?;
+    // With the end of the claim, it was told already whether it can be begun.
+    doing.was_ready |= gives_back;
     to_the_end(async move {
         let state = &doing.state;
-        task_blockers::save(state, doing.actor(), &doing.issue, &blockers).await?;
         if gives_back {
             let ending = Ending {
                 by: doing.by(),
@@ -504,13 +513,21 @@ async fn change_dependencies(
                     },
                     channel: None,
                     agent: None,
+                    assign_only_open: false,
                     priority: None,
+                    blockers: blockers.change(),
+                    by: issue_creator(doing.actor()),
                 })),
                 says: with_it,
                 issue: doing.issue.clone(),
                 caller: doing.caller.clone(),
             };
             ending.save(state).await?;
+            if blockers.is_change() {
+                task_blockers::file(state, doing.actor(), &doing.issue, &blockers).await;
+            }
+        } else {
+            task_blockers::save(state, doing.actor(), &doing.issue, &blockers).await?;
         }
         let after = state.store.get_issue(doing.issue.id).await?;
         // Which they are is not told, as not everyone who reads this task
@@ -518,7 +535,7 @@ async fn change_dependencies(
         let payload = json!({ "status": after.status });
         doing
             .tell("task.dependencies_changed", payload, after_it)
-            .await?;
+            .await;
         if was_waiting && !blockers.is_waiting {
             task_wakes::let_go(state, doing.actor(), &after).await;
         }
@@ -689,6 +706,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_without_trust_moves_nothing_on() {
+        let d = Desk::new().await;
+        let review = d.files("Review", "todo").await;
+        let own = d.files("Own", "todo").await;
+        let to = json!({ "assigneeAgentId": d.agent, "blockedByIssueIds": [review] });
+        d.w.alters(&d.w.ann, own, to).await;
+        d.w.distrust().await;
+        for (what, body) in [
+            ("dependencies", json!({ "remove": [review] })),
+            ("handoff", json!({ "unassign": true })),
+            ("handoff", json!({ "channel": "ops" })),
+            ("assign", json!({ "unassign": true })),
+        ] {
+            let done = d.does(&d.tool, own, what, body.clone()).await;
+            assert_eq!(done.0, 403, "{what} {body}: {}", done.1);
+        }
+        let store = &d.w.state.store;
+        assert_eq!(store.blockers_of(d.w.company, own).await.unwrap(), [review]);
+        let now = store.get_issue(own).await.unwrap();
+        assert_eq!(now.assignee_agent_id, Some(d.agent));
+    }
+
+    #[tokio::test]
+    async fn an_agent_hands_on_only_so_many_tasks_of_others() {
+        let d = Desk::new().await;
+        let mut done = Vec::new();
+        for at in 0..21 {
+            let task = d.files(&format!("Task {at}"), "todo").await;
+            let to = json!({ "channel": "team/b" });
+            done.push(d.does(&d.tool, task, "handoff", to).await.0);
+        }
+        assert_eq!(done[..20], [200; 20]);
+        assert_eq!(done[20], 429);
+    }
+
+    #[tokio::test]
+    async fn a_task_is_taken_from_who_works_on_it_for_all() {
+        let d = Desk::new().await;
+        assert_eq!(d.claims(&d.tool).await.0, 200);
+        let body = json!({ "unassign": true, "force": true });
+        let free = d.does(&d.ann, d.task, "assign", body).await;
+        assert_eq!(
+            (free.0, &free.1["status"]),
+            (200, &json!("todo")),
+            "{}",
+            free.1
+        );
+        assert_eq!(id_in(&d.claims(&d.ann).await.1["issue"]["id"]), d.task);
+    }
+
+    #[tokio::test]
+    async fn who_took_a_task_meanwhile_keeps_it() {
+        let d = Desk::new().await;
+        let store = &d.w.state.store;
+        let before = store.work_on(d.w.company, d.task).await.unwrap();
+        assert_eq!(d.claims(&d.tool).await.0, 200);
+        for change in [
+            json!({ "status": "cancelled" }),
+            json!({ "status": "backlog" }),
+            json!({ "assigneeAgentId": d.w.writer }),
+        ] {
+            let ann = &d.w.ann;
+            let done = change_task(&d.w.state, ann, d.task, change, Some(before.epoch)).await;
+            assert_eq!(done.unwrap_err().status(), StatusCode::CONFLICT);
+            let now = store.get_issue(d.task).await.unwrap();
+            assert_eq!(now.status, IssueStatus::InProgress);
+            assert_eq!(now.assignee_agent_id, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_is_told_to_be_ready_once() {
+        let d = Desk::new().await;
+        let told = async || -> i64 {
+            let sql = "SELECT COUNT(*) FROM board_events WHERE event_type = 'task.ready'";
+            let pool = d.w.state.store.pool();
+            sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+        };
+        let before = told().await;
+        let same = d.does(&d.ann, d.task, "dependencies", json!({})).await;
+        assert_eq!(same.0, 200, "{}", same.1);
+        assert_eq!(told().await, before);
+        let mine = d.claims(&d.tool).await.1;
+        let back = json!({ "releaseLease": true, "claimToken": mine["claimToken"] });
+        let back = d.does(&d.tool, d.task, "dependencies", back).await;
+        assert_eq!(back.0, 200, "{}", back.1);
+        assert_eq!(told().await, before + 1);
+    }
+
+    #[tokio::test]
+    async fn who_was_handed_a_private_task_may_go_on_reading_it() {
+        let d = Desk::new().await;
+        let private = json!({ "visibility": "private" });
+        d.w.alters(&d.w.ann, d.task, private).await;
+        let at = format!("/api/issues/{}", d.task);
+        let reads = async || asks(&d.w, Some(&d.tool), ("GET", &at), json!({})).await.0;
+        assert_eq!(reads().await, 404);
+        let to = json!({ "assignee": "@tool" });
+        let given = d.does(&d.ann, d.task, "handoff", to).await;
+        assert_eq!(given.0, 200, "{}", given.1);
+        assert_eq!(reads().await, 200);
+        let writer = json!({ "assigneeAgentId": d.w.writer });
+        d.w.alters(&d.w.ann, d.task, writer).await;
+        assert_eq!(reads().await, 200);
+    }
+
+    #[tokio::test]
     async fn a_limited_key_does_only_what_it_may() {
         let d = Desk::new().await;
         let scopes = json!({ "channels": ["team/a"], "actions": ["read", "tasks.cancel"] });
@@ -707,6 +831,12 @@ mod tests {
             "{}",
             told.1
         );
+        let scopes = json!({ "channels": ["team/a"], "actions": ["tasks.dependencies"] });
+        let waits = d.w.limited_key(Some(scopes), None).await;
+        for body in [json!({ "add": [board] }), json!({ "remove": [board] })] {
+            let told = d.does(&waits, d.task, "dependencies", body).await;
+            assert_eq!(told.0, 404, "{}", told.1);
+        }
         assert_eq!(d.does(&key, board, "cancel", json!({})).await.0, 403);
         assert_eq!(d.does(&key, d.task, "cancel", json!({})).await.0, 200);
     }

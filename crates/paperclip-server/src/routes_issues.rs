@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::routes_agent_instructions::said;
 use crate::routes_attachments::{files_in, forget_files};
 use crate::routes_inbox_agent_policy::inbox_target;
 use crate::routes_privacy::note_change;
@@ -389,9 +390,13 @@ fn with_criteria(
 #[serde(rename_all = "camelCase")]
 struct PatchIssueBody {
     title: Option<String>,
+    // With null, there is none from then on.
+    #[serde(default, deserialize_with = "said")]
     description: Option<Option<String>>,
     priority: Option<String>,
+    #[serde(default, deserialize_with = "said")]
     assignee_agent_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "said")]
     assignee_user_id: Option<Option<String>>,
     status: Option<String>,
     visibility: Option<String>,
@@ -424,6 +429,9 @@ struct PatchIssueBody {
     execution_workspace_id: Option<Value>,
     workspace_selection: Option<Value>,
     inherit_execution_workspace_from_issue_id: Option<Value>,
+    /// Only if nobody took the task since its claims counted so many.
+    #[serde(skip)]
+    claims: Option<i64>,
 }
 
 /// Present-null → `Some(None)`; present value → `Some(Some(v))`;
@@ -785,7 +793,7 @@ pub(crate) async fn sync_issue_title_description(
 }
 
 /// What a task waits for steers other work.
-fn refuse_to_block() -> ApiError {
+pub(crate) fn refuse_to_block() -> ApiError {
     ApiError::forbidden("A run that is not trusted cannot decide what a task waits for")
 }
 
@@ -794,7 +802,7 @@ fn refuse_to_resume() -> ApiError {
 }
 
 /// Refuse what a run without trust may not do to a task.
-async fn require_trust_of(
+pub(crate) async fn require_trust_of(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -1213,9 +1221,11 @@ pub(crate) async fn change_task(
     actor: &Actor,
     id: Uuid,
     change: Value,
+    claims: Option<i64>,
 ) -> Result<(), ApiError> {
-    let change = serde_json::from_value(change);
-    let change = change.map_err(|err| ApiError::internal(err.to_string()))?;
+    let change = serde_json::from_value::<PatchIssueBody>(change);
+    let mut change = change.map_err(|err| ApiError::internal(err.to_string()))?;
+    change.claims = claims;
     change_issue(state.clone(), actor.clone(), id.to_string(), change)
         .await
         .map(|_| ())
@@ -1458,6 +1468,7 @@ async fn change_issue(
                     assignee_user_id,
                     private,
                     assign_only_open: reassigned && private.is_none() && issue.visibility == "open",
+                    claims: body.claims,
                     by: IssueCreator {
                         wrote: trust.is_some(),
                         trust: trust.flatten(),
@@ -1490,11 +1501,13 @@ async fn change_issue(
         if let Some(blockers) = &blockers {
             task_blockers::save(&state, &actor, &issue, blockers).await?;
         }
+        // To take it from somebody ends their claim, which counts too.
+        let claims = body.claims.filter(|_| !has_other_fields);
         if status == Some(IssueStatus::Cancelled) {
             // The outgoing assignee can still be running after releasing checkout.
             if let Some(run_id) = state
                 .store
-                .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id)
+                .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id, claims)
                 .await?
             {
                 heartbeat::signal_cancel(&run_id);
@@ -1505,11 +1518,16 @@ async fn change_issue(
             } else {
                 None
             };
-            state
-                .store
-                .set_issue_status(id, new_status, stamp)
-                .await
-                .map_err(ApiError::from)?;
+            let store = &state.store;
+            match claims {
+                Some(claims) => {
+                    let set = store.set_unclaimed_status(id, new_status, stamp, claims);
+                    set.await?;
+                }
+                None => {
+                    store.set_issue_status(id, new_status, stamp).await?;
+                }
+            }
         }
         if workspace != TaskWorkspaceChange::default() {
             let store = &state.store;

@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use paperclip_db::board_events::{BoardEvent, EventPage, EventQuery, event_cursor, event_seq};
+use paperclip_db::board_events::{
+    BoardEvent, COMMENT_WORDS, EventPage, EventQuery, event_cursor, event_seq,
+};
 use paperclip_db::channel_posts::LabelFilter;
 use paperclip_db::resource_visibility::ReadScope;
 use serde_json::{Value, json};
@@ -322,7 +324,7 @@ impl Follower {
                     event.payload["body"] = json!(LOW_TRUST_QUARANTINED_BODY);
                 }
                 event.payload["labels"] = json!({});
-                for said in ["reason", "prUrl"] {
+                for said in COMMENT_WORDS {
                     if event.payload.get(said).is_some() {
                         event.payload[said] = json!(LOW_TRUST_QUARANTINED_BODY);
                     }

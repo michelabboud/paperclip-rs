@@ -5365,15 +5365,35 @@ impl Store {
         self.get_issue(issue_id).await
     }
 
+    /// The same, unless somebody took the task since its claims counted so
+    /// many.
+    pub async fn set_unclaimed_status(
+        &self,
+        issue_id: Uuid,
+        status: IssueStatus,
+        stamp_field: Option<OffsetDateTime>,
+        claims: i64,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        task_claims::refuse_new_claim_on(&mut tx, issue_id, Some(claims)).await?;
+        let stamp = fmt_time(now());
+        Self::write_issue_status(&mut *tx, issue_id, status, stamp_field, &stamp).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// An issue PATCH to cancelled stops the target's active run. The caller
     /// signals the executor after the status and run stop commit together.
+    /// With `claims`, not if somebody took the task since these were so many.
     pub async fn cancel_issue_from_patch(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
         previous_assignee: Option<Uuid>,
+        claims: Option<i64>,
     ) -> StoreResult<Option<Uuid>> {
         let mut tx = self.begin_tree_write(company_id).await?;
+        task_claims::refuse_new_claim_on(&mut tx, issue_id, claims).await?;
         let issue = Self::get_issue_on(&mut *tx, issue_id).await?;
         if issue.company_id != company_id {
             return Err(StoreError::NotFound(format!("issue {issue_id}")));
@@ -16741,6 +16761,8 @@ pub struct IssueUpdate {
     /// Refuse a new assignee if the task has become private meanwhile:
     /// nobody checked whether the caller manages its access.
     pub assign_only_open: bool,
+    /// Refuse it if somebody took the task since its claims counted so many.
+    pub claims: Option<i64>,
     /// Who changes it.
     pub by: IssueCreator,
 }
@@ -17207,6 +17229,7 @@ impl Store {
         let company_id = self.get_issue(id).await?.company_id;
         let mut tx = self.begin_tree_write(company_id).await?;
         let cur = Self::get_issue_on(&mut *tx, id).await?;
+        task_claims::refuse_new_claim_on(&mut tx, id, upd.claims).await?;
         let assignee = upd.assignee_agent_id.flatten();
         Self::validate_same_company_ref_tx(
             &mut tx,

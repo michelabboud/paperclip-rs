@@ -29,6 +29,7 @@ who follows the log.
 - **CL-h** Tasks in channels that were put away are only taken by name.
 - **CL-j** What an agent without trust says when it ends a claim is marked in the log as its comments are, and is not in the feed.
 - **CL-k** Whoever waits is told only at the end that they may not take what is there, as something else can come.
+- **CL-l** Deleting the comment with which a claim ended also takes its words out of the log. The feed names only the comment.
 - **CL-i** That claims run out is in the feed too. One waits at most two minutes for a task, and the key is checked again at each look.
 
 **Not here.** Results with schemas, and reviews that have to be there before a task is done: these

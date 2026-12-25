@@ -187,6 +187,9 @@ impl Place {
     }
 }
 
+/// What else than a comment itself can say what is in it.
+pub const COMMENT_WORDS: [&str; 2] = ["reason", "prUrl"];
+
 /// A comment was made. It is told where the task is in a channel, or a program
 /// made it. What the server itself says is not. One that is not trusted is
 /// marked (`quarantined`), as not everyone may be shown what it says.
@@ -267,8 +270,23 @@ pub(crate) async fn retell_comment_on(
     .bind(i64::from(body.is_some()))
     .bind(comment.to_string())
     .bind(comment.to_string())
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    // What was done with it says the same, in the words of then.
+    let words: String = (COMMENT_WORDS.iter())
+        .map(|name| format!(", '$.{name}'"))
+        .collect();
+    let sql = format!(
+        "UPDATE board_events SET payload = JSON_REMOVE(payload{words}) \
+         WHERE event_type <> 'comment.posted' \
+           AND issue_id = (SELECT issue_id FROM issue_comments WHERE id = ?) \
+           AND JSON_EXTRACT(payload, '$.commentId') = ?"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(comment.to_string())
+        .bind(comment.to_string())
+        .execute(conn)
+        .await?;
     Ok(())
 }
 

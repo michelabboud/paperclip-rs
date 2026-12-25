@@ -133,7 +133,7 @@ impl Store {
              LEFT JOIN issues i ON i.id = a.entity_id \
              WHERE a.company_id = ? AND a.entity_type = 'issue' \
              AND a.action IN ('issue.updated', 'issue.comment_added', 'issue.blockers_updated', \
-               'issue.kv_labels_updated') \
+               'issue.kv_labels_updated', 'issue.handed_off', 'issue.completed') \
              AND JSON_EXTRACT(a.details, '$.onClaim') IS NULL";
         const MADE: &str = "SELECT COUNT(*) FROM activity_log a WHERE a.company_id = ? \
              AND a.entity_type = 'issue' AND a.action IN";

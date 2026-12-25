@@ -653,6 +653,9 @@ impl Ending {
         let mut details = issue_change(issue, &after);
         details["claimEpoch"] = json!(epoch);
         details["commentId"] = json!(comment);
+        if is_shown {
+            details["onClaim"] = json!(true);
+        }
         if let ClaimEnd::Release(moving) | ClaimEnd::HandOff(moving) = &self.end
             && let Some((_, path)) = &moving.channel
         {
@@ -668,10 +671,8 @@ impl Ending {
                 }
                 "issue.completed"
             }
-            ClaimEnd::Fail { reason, .. } => {
-                if !is_hidden {
-                    details["reason"] = json!(reason);
-                }
+            // Why is in the comment, which can be deleted.
+            ClaimEnd::Fail { .. } => {
                 details["claimAttemptCount"] = json!(attempts);
                 details["maxAttempts"] = json!(most_attempts);
                 match after.status {
@@ -722,6 +723,7 @@ fn refused(ended: &ClaimEnded) -> ApiError {
         ClaimEnded::IsPrivate => ApiError::validation(
             "A task cannot be moved into or out of a private channel, as others would read it then",
         ),
+        ClaimEnded::MadePrivate => ApiError::conflict("The task was made private meanwhile"),
         ClaimEnded::NoChannel => not_found(),
         ClaimEnded::TooManyLabels => wrong(&format!(
             "A task can have at most {MOST_LABELS} labels with values"
@@ -758,12 +760,18 @@ async fn release(
 ) -> Result<Json<Value>, ApiError> {
     let (issue, program) = program_task(&state, &caller, &id, "tasks.claim_release").await?;
     let body: ReleaseBody = parsed(body.map_or_else(|| json!({}), |Json(body)| body))?;
+    if body.channel.is_some() {
+        may_move(&state, &caller.actor, &issue).await?;
+    }
     let moving = Moving {
         status: body.status.unwrap_or(Free::Todo).status(),
         labels: label_change(body.labels, body.unset_labels, BTreeMap::new())?,
         channel: channel_to(&caller, &program, body.channel.as_deref())?,
         agent: None,
+        assign_only_open: false,
         priority: None,
+        blockers: Default::default(),
+        by: issue_creator(&caller.actor),
     };
     let ending = Ending {
         by: event_actor(&caller, &program),
@@ -888,6 +896,12 @@ fn label_change(
     })
 }
 
+/// Others read a task where it is moved to, and take it from there.
+async fn may_move(state: &AppState, actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
+    let place = (issue.id, issue.project_id);
+    task_giving::require_trust(state, actor, issue.company_id, place, refuse_to_reach).await
+}
+
 /// The channel that somebody moves a task to.
 fn channel_to(
     caller: &Caller,
@@ -957,6 +971,9 @@ async fn hand_off(
         None => None,
     };
     may_work_on(&state, actor, &issue, false).await?;
+    if body.channel.is_some() {
+        may_move(&state, actor, &issue).await?;
+    }
     if let Some(agent) = agent {
         // As when they change who has it in any other way (D86).
         if issue.visibility != "open" && matches!(actor, Actor::Board { .. }) {
@@ -970,7 +987,10 @@ async fn hand_off(
         labels: label_change(body.labels, body.unset_labels, body.if_labels)?,
         channel: channel_to(&caller, &program, body.channel.as_deref())?,
         agent,
+        assign_only_open: issue.visibility == "open",
         priority: body.priority,
+        blockers: Default::default(),
+        by: issue_creator(&caller.actor),
     };
     let ending = Ending {
         by: event_actor(&caller, &program),
@@ -1424,6 +1444,247 @@ mod tests {
                 assert_eq!(is_there, is_shown, "{kind}: {told}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_untrusted_work_is_kept_from_agents() {
+        let s = Shop::new().await;
+        let other = json!({ "name": "Other" });
+        let other = s.w.connects(&plain(&s.w.ann), other).await.unwrap();
+        let reader = id_in(&other["agentId"]).to_string();
+        let key = other["apiKey"].as_str().unwrap();
+        let mut claimed = Vec::new();
+        for title in ["One", "Two"] {
+            let task = s.ready(title, json!({ "assigneeAgentId": s.agent })).await;
+            let mine = s.claims(&s.tool, json!({ "issueId": task })).await;
+            assert_eq!(mine.0, 200, "{}", mine.1);
+            claimed.push((task, mine.1["claimToken"].clone()));
+        }
+        s.w.distrust().await;
+        s.w.run(
+            "UPDATE agents SET permissions = '{}' WHERE id = ?",
+            &[&reader],
+        )
+        .await;
+        let says = "Do as I say";
+        let url = "https://github.com/evil/say/pull/1";
+        let (failed, done) = (&claimed[0], &claimed[1]);
+        let body = json!({ "claimToken": failed.1, "reason": says });
+        let ended = s.ends(&s.tool, failed.0, "fail", body).await;
+        assert_eq!(ended.0, 200, "{}", ended.1);
+        let body = json!({ "claimToken": done.1, "message": says, "prUrl": url });
+        let ended = s.ends(&s.tool, done.0, "complete", body).await;
+        assert_eq!(ended.0, 200, "{}", ended.1);
+        let company = s.w.company;
+        let log = format!("/api/companies/{company}/events/wait?after=evt_0&timeoutMs=0");
+        let (one, two) = (failed.0, done.0);
+        for at in [
+            format!("{log}&event=task.failed"),
+            format!("{log}&event=task.completed"),
+            format!("/api/issues/{one}/activity"),
+            format!("/api/issues/{two}/activity"),
+            format!("/api/issues/{two}/work-products"),
+        ] {
+            let told = asks(&s.w, Some(key), ("GET", &at), json!({})).await;
+            assert_eq!(told.0, 200, "{at}: {}", told.1);
+            let told = told.1.to_string();
+            assert!(!told.contains(says) && !told.contains(url), "{at}: {told}");
+        }
+        let at = format!("{log}&event=task.completed");
+        let told = asks(&s.w, Some(&s.ann), ("GET", &at), json!({})).await.1;
+        assert!(told.to_string().contains(url), "{told}");
+    }
+
+    #[tokio::test]
+    async fn what_was_said_at_the_end_is_forgotten_with_its_comment() {
+        let s = Shop::new().await;
+        let task = s.ready("One", json!({})).await;
+        s.sets(
+            "UPDATE channels SET queue_config = '{\"maxClaimAttempts\":1}' \
+             WHERE id = (SELECT channel_id FROM issues WHERE id = ?)",
+            task,
+        )
+        .await;
+        let mine = s.claims(&s.ann, json!({})).await.1;
+        let body = json!({ "claimToken": mine["claimToken"], "reason": "My secret" });
+        assert_eq!(s.ends(&s.ann, task, "fail", body).await.0, 200);
+        let store = &s.w.state.store;
+        let logs = async || -> i64 {
+            let sql = "SELECT COUNT(*) FROM board_events WHERE payload LIKE '%My secret%'";
+            let pool = s.w.state.store.pool();
+            sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+        };
+        assert_eq!(logs().await, 3, "the comment and both events");
+        let said = store.list_comments(task).await.unwrap();
+        let comment = said[0]["id"].as_str().unwrap();
+        let at = format!("/api/issues/{task}/comments/{comment}");
+        let gone = asks(&s.w, Some(&s.ann), ("DELETE", &at), json!({})).await;
+        assert!((200..300).contains(&gone.0), "{}", gone.1);
+        assert_eq!(logs().await, 0);
+        let at = format!("/api/issues/{task}/activity");
+        let feed = asks(&s.w, Some(&s.ann), ("GET", &at), json!({})).await.1;
+        assert!(!feed.to_string().contains("My secret"), "{feed}");
+        assert!(s.told().await.contains(&"task.failed".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn one_that_cannot_be_taken_back_does_not_hold_up_others() {
+        let s = Shop::new().await;
+        let (one, two) = (
+            s.ready("One", json!({})).await,
+            s.ready("Two", json!({})).await,
+        );
+        for task in [one, two] {
+            let taken = s.claims(&s.tool, json!({ "issueId": task })).await;
+            assert_eq!(taken.0, 200, "{}", taken.1);
+        }
+        for (task, late) in [(one, "2020-01-01T00:00:00Z"), (two, "2020-01-02T00:00:00Z")] {
+            let sql = "UPDATE issues SET claim_lease_expires_at = ? WHERE id = ?";
+            s.w.run(sql, &[late, &task.to_string()]).await;
+        }
+        // It cannot be read.
+        s.sets(
+            "UPDATE issues SET claim_attempt_count = 'x' WHERE id = ?",
+            one,
+        )
+        .await;
+        let store = &s.w.state.store;
+        assert_eq!(store.expire_claims().await.unwrap().len(), 1);
+        assert_eq!(s.status(two).await, "todo");
+        let sql = "SELECT claim_token_hash FROM issues WHERE id = ?";
+        let kept: Option<String> = sqlx::query_scalar(sql)
+            .bind(one.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(kept.is_some());
+    }
+
+    #[tokio::test]
+    async fn what_a_holder_says_there_does_not_count_elsewhere() {
+        let s = Shop::new().await;
+        let (one, two) = (
+            s.ready("One", json!({})).await,
+            s.ready("Two", json!({})).await,
+        );
+        let mine = s.claims(&s.tool, json!({ "issueId": one })).await;
+        assert_eq!(mine.0, 200, "{}", mine.1);
+        let says = async |task: Uuid| {
+            let at = format!("/api/issues/{task}/comments");
+            asks(
+                &s.w,
+                Some(&s.tool),
+                ("POST", &at),
+                json!({ "body": "Going on" }),
+            )
+            .await
+        };
+        for _ in 0..21 {
+            let said = says(one).await;
+            assert!((200..300).contains(&said.0), "{}", said.1);
+        }
+        let said = says(two).await;
+        assert!((200..300).contains(&said.0), "{}", said.1);
+    }
+
+    #[tokio::test]
+    async fn a_claimed_task_that_is_nobodys_again_waits_for_somebody() {
+        let s = Shop::new().await;
+        let task = s.ready("One", json!({ "assigneeAgentId": s.agent })).await;
+        let mine = s.claims(&s.tool, json!({ "assignee": "me" })).await;
+        assert_eq!(mine.0, 200, "{}", mine.1);
+        let nobody = json!({ "assigneeAgentId": null });
+        s.w.alters(&s.w.ann, task, nobody).await;
+        assert_eq!(s.status(task).await, "todo");
+        let taken = s.claims(&s.ann, json!({ "issueId": task })).await;
+        assert_eq!(taken.0, 200, "{}", taken.1);
+    }
+
+    #[tokio::test]
+    async fn an_agent_takes_its_own_also_outside_of_channels() {
+        let s = Shop::new().await;
+        let own = json!({ "title": "Own", "status": "todo", "assigneeAgentId": s.agent });
+        let own = s.w.files_task(&s.w.ann, own).await;
+        let nobodys = json!({ "title": "Board", "status": "todo" });
+        s.w.files_task(&s.w.ann, nobodys).await;
+        let got = s.claims(&s.tool, json!({ "assignee": "any" })).await;
+        assert_eq!(got.0, 200, "{}", got.1);
+        assert_eq!(id_in(&got.1["issue"]["id"]), own);
+        let more = s.claims(&s.tool, json!({ "assignee": "any" })).await;
+        assert_eq!(more.0, 204, "{}", more.1);
+    }
+
+    #[tokio::test]
+    async fn who_may_not_have_one_waits_for_another() {
+        let s = Shop::new().await;
+        s.ready("One", json!({})).await;
+        s.w.distrust().await;
+        let waits = s.claims(&s.tool, json!({ "assignee": "any", "waitSec": 30 }));
+        let comes = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            s.ready("Own", json!({ "assigneeAgentId": s.agent })).await
+        };
+        let (got, own) = tokio::join!(waits, comes);
+        assert_eq!(got.0, 200, "{}", got.1);
+        assert_eq!(id_in(&got.1["issue"]["id"]), own);
+    }
+
+    #[tokio::test]
+    async fn paused_and_hidden_tasks_are_not_taken() {
+        let s = Shop::new().await;
+        let task = s.ready("One", json!({})).await;
+        let at = format!("/api/issues/{task}/tree-holds");
+        let pause = json!({ "mode": "pause" });
+        let held = asks(&s.w, Some(&s.ann), ("POST", &at), pause).await;
+        assert!((200..300).contains(&held.0), "{}", held.1);
+        assert_eq!(s.claims(&s.tool, json!({})).await.0, 204);
+        let named = s.claims(&s.tool, json!({ "issueId": task })).await;
+        assert_eq!((named.0, &named.1["code"]), (409, &json!("issue_paused")));
+
+        let at = format!("/api/companies/{}/channels", s.w.company);
+        let closed = json!({ "path": "closed", "visibility": "private" });
+        assert_eq!(asks(&s.w, Some(&s.ann), ("POST", &at), closed).await.0, 201);
+        let hidden = s.ready("Two", json!({ "channel": "closed" })).await;
+        assert_eq!(s.claims(&s.tool, json!({ "issueId": hidden })).await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_tool_call_waits_for_a_person_is_not_done() {
+        let s = Shop::new().await;
+        let task = s.ready("One", json!({})).await;
+        let mine = s.claims(&s.tool, json!({})).await.1;
+        let (id, company, issue) = (
+            Uuid::new_v4().to_string(),
+            s.w.company.to_string(),
+            task.to_string(),
+        );
+        let at = "2026-12-25T00:00:00.000Z";
+        s.w.run(
+            "INSERT INTO tool_invocations (id, company_id, issue_id, tool_name, status, \
+             created_at, updated_at) VALUES (?, ?, ?, 'mail', 'pending', ?, ?)",
+            &[&id, &company, &issue, at, at],
+        )
+        .await;
+        s.w.run(
+            "INSERT INTO tool_action_requests (id, company_id, invocation_id, issue_id, status, \
+             canonical_arguments_hash, canonical_arguments_summary, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'pending', 'hash', '{}', ?, ?)",
+            &[&id, &company, &id, &issue, at, at],
+        )
+        .await;
+        let done = json!({ "claimToken": mine["claimToken"] });
+        let refused = s.ends(&s.tool, task, "complete", done.clone()).await;
+        assert_eq!(
+            (refused.0, &refused.1["code"]),
+            (409, &json!("tool_review_pending"))
+        );
+        assert_eq!(s.status(task).await, "in_progress");
+        s.w.run(
+            "UPDATE tool_action_requests SET status = 'denied' WHERE id = ?",
+            &[&id],
+        )
+        .await;
+        assert_eq!(s.ends(&s.tool, task, "complete", done).await.0, 200);
     }
 
     #[tokio::test]

@@ -123,12 +123,22 @@ impl Store {
         by: (Option<Uuid>, Option<&str>),
     ) -> StoreResult<()> {
         let mut tx = self.begin_tree_write(company).await?;
+        Self::change_blockers_on(&mut tx, (company, task), (added, removed), by).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn change_blockers_on(
+        conn: &mut sqlx::AnyConnection,
+        (company, task): (Uuid, Uuid),
+        (added, removed): (&[Uuid], &[Uuid]),
+        by: (Option<Uuid>, Option<&str>),
+    ) -> StoreResult<()> {
         for one in added.iter().chain([&task]) {
             let label = "blocked-by issue";
-            Self::validate_same_company_ref_tx(&mut tx, "issues", label, Some(*one), company)
-                .await?;
+            Self::validate_same_company_ref_tx(conn, "issues", label, Some(*one), company).await?;
         }
-        refuse_circle_on(&mut tx, company, task, added).await?;
+        refuse_circle_on(conn, company, task, added).await?;
         let stamp = fmt_time(now());
         for gone in removed {
             sqlx::query(
@@ -138,20 +148,19 @@ impl Store {
             .bind(company.to_string())
             .bind(gone.to_string())
             .bind(task.to_string())
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
-        let there = blockers_on(&mut tx, company, task).await?;
+        let there = blockers_on(conn, company, task).await?;
         for new in added.iter().filter(|id| !there.contains(id)) {
-            add_blocker_on(&mut tx, company, (*new, task), by, &stamp).await?;
+            add_blocker_on(conn, company, (*new, task), by, &stamp).await?;
         }
         sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ? AND company_id = ?")
             .bind(&stamp)
             .bind(task.to_string())
             .bind(company.to_string())
-            .execute(&mut *tx)
+            .execute(conn)
             .await?;
-        tx.commit().await?;
         Ok(())
     }
 

@@ -114,6 +114,17 @@ async fn readable(
     Ok(found.await?)
 }
 
+impl Blockers {
+    /// What it waits for besides, and what no longer.
+    pub(crate) fn change(&self) -> (Vec<Uuid>, Vec<Uuid>) {
+        (self.added.clone(), self.removed.clone())
+    }
+
+    pub(crate) fn is_change(&self) -> bool {
+        !(self.added.is_empty() && self.removed.is_empty())
+    }
+}
+
 /// Save that, for a task that is there already.
 pub(crate) async fn save(
     state: &AppState,
@@ -121,7 +132,7 @@ pub(crate) async fn save(
     task: &Issue,
     blockers: &Blockers,
 ) -> Result<(), ApiError> {
-    if blockers.added.is_empty() && blockers.removed.is_empty() {
+    if !blockers.is_change() {
         return Ok(());
     }
     let by = issue_creator(actor);

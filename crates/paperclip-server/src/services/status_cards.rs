@@ -229,7 +229,10 @@ async fn drop_task(state: &AppState, company: Uuid, task: Option<Uuid>) {
         return;
     }
     let agent = issue.assignee_agent_id;
-    match store.cancel_issue_from_patch(company, task, agent).await {
+    match store
+        .cancel_issue_from_patch(company, task, agent, None)
+        .await
+    {
         Ok(Some(run)) => {
             super::heartbeat::signal_cancel(&run);
         }

@@ -239,6 +239,10 @@ pub(crate) enum Given<'a> {
     },
 }
 
+fn has_somebody(task: &Issue) -> bool {
+    task.assignee_agent_id.is_some() || task.assignee_user_id.is_some()
+}
+
 /// Whether a task can be given to an agent or a person.
 pub(crate) async fn may_give(
     state: &AppState,
@@ -294,7 +298,17 @@ pub(crate) async fn may_give(
     {
         return Err(refuse_to_act_for_another());
     }
-    if to_agent == Some(*agent_id) || (to_agent.is_none() && to_person.is_none()) {
+    if to_agent.is_none() && to_person.is_none() {
+        // What nobody has, anybody can take, and does what it says there.
+        return match given {
+            Given::Task(task) if has_somebody(task) => {
+                let place = (task.id, task.project_id);
+                require_trust(state, actor, company, place, refuse_to_reach).await
+            }
+            _ => Ok(()),
+        };
+    }
+    if to_agent == Some(*agent_id) {
         return Ok(());
     }
     let (task, below, project) = match given {

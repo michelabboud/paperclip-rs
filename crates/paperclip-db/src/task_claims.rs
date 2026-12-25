@@ -16,8 +16,12 @@ use super::board_events::{
 };
 use super::channel_posts::{LabelFilter, label_conditions, put_in_channel_on};
 use super::channels::{ChannelUser, channel_for_post_on};
+use super::issue_privacy::share_with_assignee_on;
 use super::resource_visibility::{ReadScope, issue_read_condition};
-use super::{NewComment, Store, StoreResult, fmt_time, int, opt_text, parse_uuid, text};
+use super::{
+    IssueCreator, NewComment, Store, StoreError, StoreResult, fmt_time, int, opt_text, parse_uuid,
+    text,
+};
 
 /// So often a task is taken without an end before somebody has to look at it.
 const USUAL_ATTEMPTS: i64 = 3;
@@ -121,7 +125,12 @@ pub struct Moving {
     pub channel: Option<(ChannelUser, String)>,
     /// To an agent, or to nobody.
     pub agent: Option<Option<Uuid>>,
+    /// Not to an agent if the task was made private meanwhile.
+    pub assign_only_open: bool,
     pub priority: Option<IssuePriority>,
+    /// What it waits for from now on besides, and what no longer.
+    pub blockers: (Vec<Uuid>, Vec<Uuid>),
+    pub by: IssueCreator,
 }
 
 /// How a claim ends.
@@ -163,6 +172,8 @@ pub enum ClaimEnded {
     OtherLabels(Vec<String>),
     /// Tasks move only between open channels: who reads them would change.
     IsPrivate,
+    /// Whoever would get the task could read it then, which nobody allowed.
+    MadePrivate,
     NoChannel,
     /// By its id, what somebody has to allow first.
     WaitsForTool(Uuid),
@@ -267,6 +278,25 @@ async fn held_on(
     })
 }
 
+/// Refuse to go on if somebody took a task since its claims counted so many.
+pub(crate) async fn refuse_new_claim_on(
+    conn: &mut AnyConnection,
+    task: Uuid,
+    claims: Option<i64>,
+) -> StoreResult<()> {
+    let Some(claims) = claims else { return Ok(()) };
+    let now: i64 = sqlx::query_scalar("SELECT claim_epoch FROM issues WHERE id = ?")
+        .bind(task.to_string())
+        .fetch_one(conn)
+        .await?;
+    if now == claims {
+        return Ok(());
+    }
+    Err(StoreError::Conflict(
+        "Somebody took or gave back this task meanwhile".to_owned(),
+    ))
+}
+
 /// Nobody has a task from then on, and it is so.
 async fn let_go_on(
     conn: &mut AnyConnection,
@@ -308,23 +338,28 @@ async fn tell_on(
     append_on(conn, company, by, place.event(task, kind, payload)).await
 }
 
-/// Tell that a task can be begun, if it can.
-async fn tell_ready_on(
-    conn: &mut AnyConnection,
-    on: (Uuid, Uuid),
-    by: &EventActor,
-) -> StoreResult<Option<i64>> {
-    let is_ready: i64 = sqlx::query_scalar(
+/// Whether nobody has a task and it can be begun.
+async fn is_ready_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<bool> {
+    let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM issues i WHERE i.id = ? AND i.status = 'todo' \
          AND i.assignee_agent_id IS NULL AND i.assignee_user_id IS NULL AND i.hidden_at IS NULL \
          AND NOT EXISTS (SELECT 1 FROM issue_relations r JOIN issues b ON b.id = r.issue_id \
            WHERE r.company_id = i.company_id AND r.type = 'blocks' \
              AND r.related_issue_id = i.id AND b.status <> 'done')",
     )
-    .bind(on.1.to_string())
-    .fetch_one(&mut *conn)
+    .bind(task.to_string())
+    .fetch_one(conn)
     .await?;
-    if is_ready == 0 {
+    Ok(count > 0)
+}
+
+/// Tell that a task can be begun, if it can.
+async fn tell_ready_on(
+    conn: &mut AnyConnection,
+    on: (Uuid, Uuid),
+    by: &EventActor,
+) -> StoreResult<Option<i64>> {
+    if !is_ready_on(conn, on.1).await? {
         return Ok(None);
     }
     let seq = tell_on(conn, on, by, "task.ready", json!({})).await?;
@@ -571,23 +606,38 @@ impl Store {
                 return Ok(ClaimEnded::WaitsForTool(parse_uuid("id", &id)?));
             }
         }
-        // What they say is told with the end of the claim too.
         let trust = comment.and_then(|new| new.source_trust);
+        let comment = match comment {
+            Some(new) => Some(Self::create_comment_on(&mut tx, new).await?),
+            None => None,
+        };
+        // What they say is told with the end of the claim too, until the
+        // comment is deleted.
         let mark = |mut payload: Value| {
+            if let Some(comment) = &comment {
+                payload["commentId"] = json!(comment);
+            }
             if trust.is_some_and(|trust| trust["disposition"] == "quarantined") {
                 payload["quarantined"] = json!(true);
             }
             payload
-        };
-        let comment = match comment {
-            Some(new) => Some(Self::create_comment_on(&mut tx, new).await?),
-            None => None,
         };
         let on = (company, task);
         let mut epoch = held.epoch;
         let seq = match end {
             ClaimEnd::Release(moving) | ClaimEnd::HandOff(moving) => {
                 let from = place_on(&mut tx, task).await?;
+                let (added, removed) = &moving.blockers;
+                if !added.is_empty() || !removed.is_empty() {
+                    let who = (moving.by.agent_id, moving.by.user_id.as_deref());
+                    Self::change_blockers_on(
+                        &mut tx,
+                        on,
+                        (added.as_slice(), removed.as_slice()),
+                        who,
+                    )
+                    .await?;
+                }
                 match change_labels_on(&mut tx, on, by, &moving.labels).await? {
                     LabelsDone::TooMany => return Ok(ClaimEnded::TooManyLabels),
                     LabelsDone::Conflict { names, .. } => {
@@ -600,6 +650,17 @@ impl Store {
                 epoch += less;
                 let_go_on(&mut tx, task, moving.status, (less, held.attempts - less)).await?;
                 if let Some(agent) = moving.agent {
+                    if moving.assign_only_open {
+                        let private: i64 = sqlx::query_scalar(
+                            "SELECT COUNT(*) FROM issues WHERE id = ? AND visibility <> 'open'",
+                        )
+                        .bind(task.to_string())
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        if private > 0 {
+                            return Ok(ClaimEnded::MadePrivate);
+                        }
+                    }
                     sqlx::query(
                         "UPDATE issues SET assignee_agent_id = ?, assignee_user_id = NULL \
                          WHERE id = ?",
@@ -608,6 +669,7 @@ impl Store {
                     .bind(task.to_string())
                     .execute(&mut *tx)
                     .await?;
+                    share_with_assignee_on(&mut tx, task, &moving.by).await?;
                 }
                 if let Some(priority) = moving.priority {
                     sqlx::query("UPDATE issues SET priority = ? WHERE id = ?")
@@ -830,17 +892,24 @@ impl Store {
         })
     }
 
-    /// Tell what was done to a task, and whether it can be begun since.
+    /// Whether nobody has a task and it can be begun.
+    pub async fn is_ready_task(&self, task: Uuid) -> StoreResult<bool> {
+        let mut conn = self.pool().acquire().await?;
+        is_ready_on(&mut conn, task).await
+    }
+
+    /// Tell what was done to a task, and that it can be begun if it could not
+    /// before.
     pub async fn tell_of_task(
         &self,
         on: (Uuid, Uuid),
         by: &EventActor,
-        kind: &'static str,
-        payload: Value,
+        (kind, payload): (&'static str, Value),
+        was_ready: bool,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         tell_on(&mut tx, on, by, kind, payload).await?;
-        if !["task.cancelled", "task.completed"].contains(&kind) {
+        if !was_ready {
             tell_ready_on(&mut tx, on, by).await?;
         }
         tx.commit().await?;

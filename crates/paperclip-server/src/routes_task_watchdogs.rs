@@ -227,6 +227,10 @@ mod tests {
         .await;
         assert_eq!(w.looks().await, 0, "the task is gone");
         w.run("UPDATE issues SET hidden_at = NULL", &[]).await;
+        let claims = "UPDATE issues SET claim_token_hash = NULLIF(?, '') WHERE id = ?";
+        w.run(claims, &["x", &part.to_string()]).await;
+        assert_eq!(w.looks().await, 0, "a program works on it");
+        w.run(claims, &["", &part.to_string()]).await;
         assert_eq!(w.looks().await, 1);
     }
 
