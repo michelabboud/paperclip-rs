@@ -1,6 +1,6 @@
 # P69 · Hold back new work before an update
 
-Status: running. Written 2026-12-25. Mode: production. W2-51 of wave 2. TS: `services/task-admission.ts`, `routes/instance-settings.ts`
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. W2-51 of wave 2. TS: `services/task-admission.ts`, `routes/instance-settings.ts`
 (`/instance/task-drain`), `services/scheduled-work.ts`, `services/execution-projection.ts`.
 
 **Goal.** Who runs the server can have it finish what agents are at and begin nothing new, see when nothing is under way any more, and update it then.

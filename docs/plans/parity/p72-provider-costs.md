@@ -1,6 +1,6 @@
 # P72 · What a provider says that projects cost
 
-Status: running. Written 2026-12-25. Mode: production. W2-29 of wave 2. TS: `services/provider-billing-import.ts`, `routes/costs.ts`
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. W2-29 of wave 2. TS: `services/provider-billing-import.ts`, `routes/costs.ts`
 (`/accounting/provider-costs/import`), `providerMetadata` of secrets.
 
 **Goal.** An admin has the server read from OpenAI or Anthropic what the projects or workspaces of the company really cost, day by day, so that it stands

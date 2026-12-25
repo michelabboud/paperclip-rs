@@ -784,3 +784,9 @@
   tasks and wait for the answer, have something posted later, and send data that
   is as a schema says. Each accepted in review. All tests pass but the 7 old
   ledger pins; one test of P62 expected too much and is corrected.
+- 2026-12-25 — P63 to P73 landed (70e308b; migrations 0171 to 0176): programs make,
+  read and change many tasks and keep data on the board, the server hands tasks of
+  a channel out, copies its database by itself and holds work back before an
+  update, and costs are booked once, corrected with a reason, read from providers
+  and told apart by subscription. Each accepted in review. All tests pass but the 7
+  old ledger pins.

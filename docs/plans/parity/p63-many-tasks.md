@@ -1,6 +1,6 @@
 # P63 · Many tasks at once
 
-Status: running. Written 2026-12-25. Mode: production. Eleventh part of what programs from outside need. TS: `createBatchIssuesPlan` in
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. Eleventh part of what programs from outside need. TS: `createBatchIssuesPlan` in
 `services/headless-labels-batch.ts` and `packages/shared/src/headless/plans.ts`.
 
 **Goal.** A program lays out a piece of work as tasks that wait for each other, and makes all of them in one go or none.

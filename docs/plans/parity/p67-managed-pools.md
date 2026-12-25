@@ -1,6 +1,6 @@
 # P67 · Channels that hand their tasks to an agent
 
-Status: running. Written 2026-12-25. Mode: production. Fifteenth and last part of what programs from outside need. TS:
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. Fifteenth and last part of what programs from outside need. TS:
 `services/headless-managed-pool.ts`, `services/headless-managed-pool-worker.ts`, `services/headless-channel-admin.ts`.
 
 **Goal.** A channel can have a pool: an agent that is given each ready task in it, so many at a time, without anybody asking. So a program files work, and

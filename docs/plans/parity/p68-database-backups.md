@@ -1,6 +1,6 @@
 # P68 · Backups of the database
 
-Status: running. Written 2026-12-25. Mode: production. W2-53 of wave 2. TS: `routes/instance-database-backups.ts`, `services/database-backup-owner.ts`,
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. W2-53 of wave 2. TS: `routes/instance-database-backups.ts`, `services/database-backup-owner.ts`,
 `services/database-backup-work.ts`, `services/database-backup-health.ts`, `packages/db/src/backup-lib.ts`.
 
 **Goal.** The server copies its database by itself and when an administrator asks, removes old copies as the settings say, and tells in `/api/health` when

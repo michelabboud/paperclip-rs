@@ -41,17 +41,17 @@
 | [docs/plans/parity/p60-questions.md](docs/plans/parity/p60-questions.md) | Programs ask on tasks, which wait for the answer, and answer | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p61-schedules.md](docs/plans/parity/p61-schedules.md) | Programs and people have something posted later, once or again and again | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p62-schemas.md](docs/plans/parity/p62-schemas.md) | Programs send data along that has to be as a schema says, also as the result of a task | landed 2026-12-25 (written 2026-12-25) |
-| [docs/plans/parity/p63-many-tasks.md](docs/plans/parity/p63-many-tasks.md) | Programs make many tasks at once that wait for each other | running (written 2026-12-25) |
-| [docs/plans/parity/p64-reading-tasks.md](docs/plans/parity/p64-reading-tasks.md) | Programs list tasks and read one with all that was said on it | running (written 2026-12-25) |
-| [docs/plans/parity/p65-changing-tasks.md](docs/plans/parity/p65-changing-tasks.md) | Programs make tasks of what was said in a channel, and change tasks | running (written 2026-12-25) |
-| [docs/plans/parity/p66-data-on-the-board.md](docs/plans/parity/p66-data-on-the-board.md) | Labels, data, results and channels of tasks on the board, and data written into texts | running (written 2026-12-25) |
-| [docs/plans/parity/p67-managed-pools.md](docs/plans/parity/p67-managed-pools.md) | Channels whose ready tasks the server hands to an agent | running (written 2026-12-25) |
-| [docs/plans/parity/p68-database-backups.md](docs/plans/parity/p68-database-backups.md) | The server copies its database by itself, and removes old copies | running (written 2026-12-25) |
-| [docs/plans/parity/p69-task-drain.md](docs/plans/parity/p69-task-drain.md) | New work of agents is held back before an update | running (written 2026-12-25) |
-| [docs/plans/parity/p70-booking-runs.md](docs/plans/parity/p70-booking-runs.md) | What a run cost is booked once and for sure, with its tokens and who pays | running (written 2026-12-25) |
-| [docs/plans/parity/p71-cost-corrections.md](docs/plans/parity/p71-cost-corrections.md) | Costs are corrected with a reason, also from an invoice | running (written 2026-12-25) |
-| [docs/plans/parity/p72-provider-costs.md](docs/plans/parity/p72-provider-costs.md) | What OpenAI or Anthropic say that projects cost is read and booked | running (written 2026-12-25) |
-| [docs/plans/parity/p73-subscriptions.md](docs/plans/parity/p73-subscriptions.md) | What plans cost by the month, whose they are, and how much of them is used up | running (written 2026-12-25) |
+| [docs/plans/parity/p63-many-tasks.md](docs/plans/parity/p63-many-tasks.md) | Programs make many tasks at once that wait for each other | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p64-reading-tasks.md](docs/plans/parity/p64-reading-tasks.md) | Programs list tasks and read one with all that was said on it | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p65-changing-tasks.md](docs/plans/parity/p65-changing-tasks.md) | Programs make tasks of what was said in a channel, and change tasks | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p66-data-on-the-board.md](docs/plans/parity/p66-data-on-the-board.md) | Labels, data, results and channels of tasks on the board, and data written into texts | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p67-managed-pools.md](docs/plans/parity/p67-managed-pools.md) | Channels whose ready tasks the server hands to an agent | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p68-database-backups.md](docs/plans/parity/p68-database-backups.md) | The server copies its database by itself, and removes old copies | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p69-task-drain.md](docs/plans/parity/p69-task-drain.md) | New work of agents is held back before an update | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p70-booking-runs.md](docs/plans/parity/p70-booking-runs.md) | What a run cost is booked once and for sure, with its tokens and who pays | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p71-cost-corrections.md](docs/plans/parity/p71-cost-corrections.md) | Costs are corrected with a reason, also from an invoice | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p72-provider-costs.md](docs/plans/parity/p72-provider-costs.md) | What OpenAI or Anthropic say that projects cost is read and booked | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p73-subscriptions.md](docs/plans/parity/p73-subscriptions.md) | What plans cost by the month, whose they are, and how much of them is used up | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p74-accounts-of-runs.md](docs/plans/parity/p74-accounts-of-runs.md) | Agents work with the AI accounts of the company | running (written 2026-12-25) |
 | [docs/plans/parity/p75-sign-in-to-plans.md](docs/plans/parity/p75-sign-in-to-plans.md) | Sign in to a plan of Claude, ChatGPT or Grok | running (written 2026-12-25) |
 | [docs/plans/parity/p76-accounts-that-stop-working.md](docs/plans/parity/p76-accounts-that-stop-working.md) | An AI account that stops working is marked, and its person asked to sign in | running (written 2026-12-25) |

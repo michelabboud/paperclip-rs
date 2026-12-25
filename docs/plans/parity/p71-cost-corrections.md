@@ -1,6 +1,6 @@
 # P71 · Costs are corrected, with a reason
 
-Status: running. Written 2026-12-25. Mode: production. W2-29 of wave 2. TS: `services/accounting-corrections.ts`, `services/billing-reconciliation.ts`
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. W2-29 of wave 2. TS: `services/accounting-corrections.ts`, `services/billing-reconciliation.ts`
 (`adjust`, `adjustments`), `routes/costs.ts`.
 
 **Goal.** Who looks after the costs of a company says what one really was, when an invoice or a price list says something else than the program did. What it

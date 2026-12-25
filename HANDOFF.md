@@ -85,10 +85,17 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   2026-12-25 (27012d0). Migration 0168.
 - P60 questions, P61 schedules and P62 schemas for programs: landed 2026-12-25
   (2d7c828). Migrations 0169 and 0170.
-- Waiting, each on top of the one before: lane/p63-many-tasks (0171),
-  p64-reading-tasks and p65-changing-tasks, all accepted in review, and
-  p66-data-on-the-board, in review.
-- The latest migration here is 0170.
+- P63 to P67 for programs and the board (many tasks at once, reading and
+  changing tasks, data on the board, channels whose tasks the server hands
+  out), P68 copies of the database, P69 holding new work back before an
+  update, and P70 to P73 costs (booking, corrections, what providers say,
+  subscriptions): landed 2026-12-25 (70e308b). Migrations 0171 to 0176. The
+  server copies its database every hour unless
+  PAPERCLIP_DB_BACKUP_ENABLED=false.
+- Waiting, each on top of the one before: lane/p74-accounts-of-runs and
+  p75-sign-in-to-plans (0177), both accepted in review and in their tests;
+  p76-accounts-that-stop-working, in review; p77-used-up-accounts, begun.
+- The latest migration here is 0176.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
@@ -129,6 +136,6 @@ before the next slice builds on it.
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
   crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0157.
+  0176.
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.
