@@ -20,6 +20,7 @@ pub mod agent_settings;
 pub mod ai_connections;
 pub mod attention;
 pub mod built_in_agents;
+pub mod dashboard_talks;
 pub mod decision_history;
 pub mod decision_queues;
 pub mod decision_training;
@@ -672,6 +673,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0143_dashboard_versions",
         include_str!("../migrations/0143_dashboard_versions.sql"),
+    ),
+    (
+        "0144_dashboard_talks",
+        include_str!("../migrations/0144_dashboard_talks.sql"),
     ),
 ];
 

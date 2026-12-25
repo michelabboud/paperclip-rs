@@ -556,7 +556,8 @@ impl Store {
         let made = match person {
             LOCAL_BOARD => {
                 "COALESCE(i.created_by_user_id, ?) = 'local-board' \
-                 AND i.created_by_agent_id IS NULL AND i.origin_kind = 'manual'"
+                 AND i.created_by_agent_id IS NULL \
+                 AND i.origin_kind IN ('manual', 'responsibility_dashboard')"
             }
             _ => "i.created_by_user_id = ?",
         };

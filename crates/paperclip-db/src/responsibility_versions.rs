@@ -89,7 +89,7 @@ impl Duty {
 
 /// A dashboard at one moment: the active responsibilities, and the areas.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-struct Snapshot {
+pub(super) struct Snapshot {
     areas: Vec<Area>,
     responsibilities: Vec<Duty>,
 }
@@ -128,11 +128,13 @@ pub struct Restored {
 
 /// Why and by whom a version is saved.
 #[derive(Debug, Clone, Default)]
-struct Cause<'a> {
-    cause: &'a str,
-    user: Option<&'a str>,
-    agent: Option<Uuid>,
-    restored: Option<Uuid>,
+pub(super) struct Cause<'a> {
+    pub(super) cause: &'a str,
+    pub(super) user: Option<&'a str>,
+    pub(super) agent: Option<Uuid>,
+    pub(super) restored: Option<Uuid>,
+    /// The conversation and the card in it on which it was accepted.
+    pub(super) card: Option<(Uuid, Uuid)>,
 }
 
 fn version_from(row: &AnyRow) -> StoreResult<Version> {
@@ -204,7 +206,7 @@ impl Store {
     }
 
     /// SQLite has one writer at a time as it is.
-    async fn lock_dashboard(
+    pub(super) async fn lock_dashboard(
         &self,
         conn: &mut AnyConnection,
         company: Uuid,
@@ -221,6 +223,16 @@ impl Store {
 
     /// The versions of a dashboard, the newest first.
     pub async fn dashboard_versions(&self, company: Uuid, owner: &str) -> StoreResult<Vec<Value>> {
+        self.dashboard_versions_up_to(company, owner, MOST_VERSIONS)
+            .await
+    }
+
+    pub(super) async fn dashboard_versions_up_to(
+        &self,
+        company: Uuid,
+        owner: &str,
+        most: i64,
+    ) -> StoreResult<Vec<Value>> {
         let sql = format!(
             "SELECT {VERSION} FROM responsibility_dashboard_versions \
              WHERE company_id = ? AND owner_user_id = ? \
@@ -229,7 +241,7 @@ impl Store {
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(company.to_string())
             .bind(owner.to_owned())
-            .bind(MOST_VERSIONS)
+            .bind(most)
             .fetch_all(self.pool())
             .await?;
         let shown = rows.iter().map(|row| Ok(version_from(row)?.shown));
@@ -296,6 +308,7 @@ impl Store {
             user: Some(user),
             agent: None,
             restored: version_on(&mut tx, version.id).await?.map(|it| it.id),
+            card: None,
         };
         let (version, is_changed) = save_on(&mut tx, company, owner, after, &cause).await?;
         tx.commit().await?;
@@ -449,7 +462,7 @@ async fn version_on(conn: &mut AnyConnection, id: Uuid) -> StoreResult<Option<Ve
 
 /// The dashboard as it is, with every area that is not archived, and those
 /// that hold something or are in `touched`.
-async fn snapshot_on(
+pub(super) async fn snapshot_on(
     conn: &mut AnyConnection,
     company: Uuid,
     owner: &str,
@@ -538,7 +551,7 @@ const KINDS: [WorkKind; 4] = [
     WorkKind::Skill,
 ];
 
-async fn checkpoint_on(
+pub(super) async fn checkpoint_on(
     conn: &mut AnyConnection,
     company: Uuid,
     owner: &str,
@@ -552,7 +565,7 @@ async fn checkpoint_on(
 /// Save `snapshot` as the newest version, unless the newest one is the same.
 /// Returns the newest, and whether it is new. The oldest go when there are
 /// too many.
-async fn save_on(
+pub(super) async fn save_on(
     conn: &mut AnyConnection,
     company: Uuid,
     owner: &str,
@@ -585,8 +598,8 @@ async fn save_on(
     let snapshot = serde_json::to_string(&snapshot)
         .map_err(|err| StoreError::InvalidData("snapshot".to_owned(), err.to_string()))?;
     let insert = format!(
-        "INSERT INTO responsibility_dashboard_versions ({VERSION}) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?) RETURNING {VERSION}"
+        "INSERT INTO responsibility_dashboard_versions ({VERSION}, issue_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING {VERSION}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(insert))
         .bind(id.to_string())
@@ -597,9 +610,11 @@ async fn save_on(
         .bind(snapshot)
         .bind(cause.user.map(str::to_owned))
         .bind(cause.agent.map(|id| id.to_string()))
+        .bind(cause.card.map(|(_, card)| card.to_string()))
         .bind(previous.map(|id| id.to_string()))
         .bind(cause.restored.map(|id| id.to_string()))
         .bind(fmt_time(at))
+        .bind(cause.card.map(|(issue, _)| issue.to_string()))
         .fetch_one(&mut *conn)
         .await?;
     sqlx::query(
@@ -1142,22 +1157,8 @@ impl Back<'_> {
         self.note("responsibility.updated", "responsibility", duty, details)
     }
 
-    /// Archive an area that holds nothing that is proposed or active.
     async fn archive_empty(&mut self, area: &str) -> StoreResult<()> {
-        let title: Option<String> = sqlx::query_scalar(
-            "UPDATE responsibility_areas SET status = 'archived', updated_at = ? \
-             WHERE id = ? AND company_id = ? AND owner_user_id = ? AND status <> 'archived' \
-               AND NOT EXISTS (SELECT 1 FROM responsibilities r \
-                 WHERE r.area_id = responsibility_areas.id \
-                   AND r.status IN ('proposed', 'active')) \
-             RETURNING title",
-        )
-        .bind(fmt_time(now()))
-        .bind(area.to_owned())
-        .bind(self.company.to_string())
-        .bind(self.owner.to_owned())
-        .fetch_optional(&mut *self.conn)
-        .await?;
+        let title = archive_empty_on(self.conn, self.company, self.owner, area).await?;
         let Some(title) = title else {
             return Ok(());
         };
@@ -1169,6 +1170,30 @@ impl Back<'_> {
             details,
         )
     }
+}
+
+/// Archive an area that holds nothing that is proposed or active. Returns its
+/// title when it is archived by that.
+pub(super) async fn archive_empty_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    owner: &str,
+    area: &str,
+) -> StoreResult<Option<String>> {
+    let title = sqlx::query_scalar(
+        "UPDATE responsibility_areas SET status = 'archived', updated_at = ? \
+         WHERE id = ? AND company_id = ? AND owner_user_id = ? AND status <> 'archived' \
+           AND NOT EXISTS (SELECT 1 FROM responsibilities r \
+             WHERE r.area_id = responsibility_areas.id AND r.status IN ('proposed', 'active')) \
+         RETURNING title",
+    )
+    .bind(fmt_time(now()))
+    .bind(area.to_owned())
+    .bind(company.to_string())
+    .bind(owner.to_owned())
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(title)
 }
 
 /// The names of what changed.
