@@ -15,7 +15,7 @@ use crate::routes_ai_connections::catalog_entry;
 use crate::routes_connection_intents::{create_intent_card, resolve_service, task_of_run};
 
 /// The provider does not take the sign-in of this account any more. False when
-/// it has another one by now.
+/// it has another one by now, or may have once another run has ended.
 pub(crate) async fn mark(
     store: &Store,
     account: &Ready,
@@ -36,7 +36,10 @@ pub(crate) async fn mark(
         run_id: run.map(|run| run.id),
     };
     let of = account.chosen.ids();
-    Ok(store.refuse_ai_sign_in(company, of, seen, &by).await?)
+    // Programs renew the one in a file, after which the old one is refused.
+    let may_be_renewed = account.chosen.has_file();
+    let marked = store.refuse_ai_sign_in(company, of, seen, may_be_renewed, &by);
+    Ok(marked.await?)
 }
 
 /// An agent and the account it works with.
@@ -241,6 +244,10 @@ async fn card_for(
     }
     let id = card["id"].as_str().and_then(|id| id.parse::<Uuid>().ok());
     let id = id.ok_or_else(|| ApiError::internal("a request to connect has no id"))?;
+    if card["sourceRunId"] != run.id.to_string() {
+        // It was asked for by an earlier run, and is on file already.
+        return Ok(Some(id));
+    }
     let details = json!({
         "interactionId": id, "interactionKind": "connection_intent", "purpose": "ai",
     });
@@ -264,17 +271,18 @@ async fn card_for(
 mod tests {
     use axum::extract::{Path, State};
     use axum::{Json, response::Response};
+    use paperclip_db::ai_connections::AiCredentialMaterial;
     use paperclip_domain::HeartbeatRun;
 
     use super::*;
     use crate::auth::Actor;
     use crate::routes_ai_connections::tests::post;
     use crate::routes_connection_intents::{
-        adopt_handler, complete_handler, setup_options_handler,
+        adopt_handler, complete_handler, decline_handler, setup_options_handler,
     };
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::World;
-    use crate::services::run_accounts::tests::{TALKS, names, own, works_for, world};
+    use crate::services::run_accounts::tests::{TALKS, names, own, works_for, works_on, world};
 
     async fn told(answer: Result<Response, ApiError>) -> Result<Value, ApiError> {
         let body = axum::body::to_bytes(answer?.into_body(), usize::MAX).await;
@@ -441,7 +449,7 @@ mod tests {
         let marks = async |company: Uuid, seen: (Uuid, i64)| {
             let store = &w.state.store;
             store
-                .refuse_ai_sign_in(company, of, seen, &by)
+                .refuse_ai_sign_in(company, of, seen, false, &by)
                 .await
                 .unwrap()
         };
@@ -452,6 +460,175 @@ mod tests {
         assert!(marks(w.company, (secret, version)).await);
         // It does not work already.
         assert!(!marks(w.company, (secret, version)).await);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_is_renewed_undoes_the_mark() {
+        let (w, _) = world("claude_local", TALKS).await;
+        names(&w, own("anthropic")).await;
+        let mut body = mine("k");
+        body["allAgents"] = json!(true);
+        let account = post(&w.state, w.ann.clone(), w.company, body);
+        let account = account.await.unwrap();
+        let run = works_for(&w, &w.ann).await;
+        assert_eq!(run.status, HeartbeatRunStatus::Succeeded, "{:?}", run.error);
+        let (secret, version): (String, i64) =
+            sqlx::query_as("SELECT id, version FROM company_secrets")
+                .fetch_one(w.state.store.pool())
+                .await
+                .unwrap();
+        let seen = (secret.parse::<Uuid>().unwrap(), version);
+        let grant = account["grantId"].as_str().unwrap();
+        let of = (account["connectionId"].as_str().unwrap(), grant);
+        let marks = async |unless_lent: bool, by_run: Option<Uuid>| {
+            let by = AiActor {
+                kind: "system",
+                id: "heartbeat",
+                agent_id: None,
+                run_id: by_run,
+            };
+            let store = &w.state.store;
+            let marked = store.refuse_ai_sign_in(w.company, of, seen, unless_lent, &by);
+            marked.await.unwrap()
+        };
+        let renews = async |seen: (Uuid, i64)| {
+            let material = AiCredentialMaterial {
+                ciphertext: "c".to_owned(),
+                value_sha256: "v".to_owned(),
+                fingerprint_sha256: "f".to_owned(),
+            };
+            let store = &w.state.store;
+            let renewed = store.renew_ai_credential(w.company, grant, seen, &material);
+            renewed.await.unwrap()
+        };
+        w.run("UPDATE heartbeat_runs SET status = 'running'", &[])
+            .await;
+        // The other one may have renewed it.
+        assert!(!marks(true, None).await);
+        assert_eq!(w.how_it_is().await, ("active".to_owned(), "ok".to_owned()));
+        // It is not another one for itself.
+        assert!(marks(true, Some(run.id)).await);
+        assert_eq!(w.how_it_is().await.0, "needs_reauthorization");
+        assert!(!renews((seen.0, version + 1)).await);
+        assert!(renews(seen).await);
+        assert_eq!(w.how_it_is().await, ("active".to_owned(), "ok".to_owned()));
+        // One that was taken away stays so.
+        w.run("UPDATE connection_grants SET status = 'revoked'", &[])
+            .await;
+        assert!(!renews((seen.0, version + 1)).await);
+        assert_eq!(w.how_it_is().await.0, "revoked");
+    }
+
+    #[tokio::test]
+    async fn nobody_is_asked_twice_nor_after_saying_no() {
+        let (w, _) = world("claude_local", &takes("new")).await;
+        let task = w.task("Do it", "todo", &w.ann, false).await;
+        for _ in 0..2 {
+            let run = works_on(&w, task, &w.ann, &json!({})).await;
+            assert_eq!(run.status, HeartbeatRunStatus::Failed);
+            w.end_runs().await;
+        }
+        let cards = w.cards().await;
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        let sql = "SELECT COUNT(*) FROM activity_log \
+                   WHERE action = 'issue.thread_interaction_created'";
+        let filed: i64 = sqlx::query_scalar(sql)
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(filed, 1);
+        let card = &cards[0].0;
+        let at = Path(card.clone());
+        let no = decline_handler(State(w.state.clone()), w.ann.clone(), at, None).await;
+        assert_eq!(told(no).await.unwrap()["status"], "rejected");
+        w.end_runs().await;
+        let run = works_on(&w, task, &w.ann, &json!({ "interactionId": card })).await;
+        assert_eq!(run.status, HeartbeatRunStatus::Failed);
+        assert_eq!(w.cards().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_shared_account_is_signed_in_to_by_whoever_made_it() {
+        let (w, _) = world("claude_local", &takes("new")).await;
+        let mut body = mine("old");
+        body["ownership"] = json!("shared");
+        body["agentIds"] = json!([w.writer]);
+        let account = post(&w.state, w.ann.clone(), w.company, body.clone());
+        let account = account.await.unwrap();
+        names(
+            &w,
+            json!({
+                "provider": "anthropic", "method": "api_key", "mode": "shared",
+                "connectionId": account["connectionId"], "grantId": account["grantId"],
+            }),
+        )
+        .await;
+        works_for(&w, &w.ben).await;
+        let (card, asked) = w.cards().await.remove(0);
+        assert_eq!(asked["person"], board_user_id(&w.ben));
+        let options = w.options(&w.ben, &card).await.unwrap();
+        assert_eq!(options["aiRepair"]["canReconnect"], false);
+        body["apiKey"] = json!("new");
+        body["connectionId"] = account["connectionId"].clone();
+        post(&w.state, w.ann.clone(), w.company, body)
+            .await
+            .unwrap();
+        let options = w.options(&w.ben, &card).await.unwrap();
+        assert_eq!(
+            options["existingConnections"][0]["id"],
+            account["connectionId"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_only_takes_an_account_it_says_hello_with() {
+        let does = takes("new").replace("\"done\"", "\"Hello\"");
+        let (w, given) = world("claude_local", &does).await;
+        // Only the usual program is asked.
+        let base = given.parent().unwrap();
+        std::fs::rename(base.join("program"), base.join("claude")).unwrap();
+        w.run(
+            "UPDATE agents SET adapter_config = replace(adapter_config, '/program\"', '/claude\"')",
+            &[],
+        )
+        .await;
+        let run = works_for(&w, &w.ann).await;
+        assert_eq!(
+            w.code_of(&run).await.as_deref(),
+            Some("claude_auth_required")
+        );
+        let (card, _) = w.cards().await.remove(0);
+        let mut body = mine("old");
+        let account = post(&w.state, w.ann.clone(), w.company, body.clone());
+        let account = account.await.unwrap();
+        let connection = account["connectionId"].clone();
+        let refused = w.adopts(&w.ann, &card, &connection).await.unwrap_err();
+        assert_eq!(refused.status(), 422, "{refused}");
+        // The test marks it as a run would.
+        assert_eq!(w.how_it_is().await.0, "needs_reauthorization");
+        let agent = w.state.store.get_agent(w.writer).await.unwrap();
+        assert!(agent.runtime_config[SETTING].is_null());
+
+        body["apiKey"] = json!("new");
+        body["connectionId"] = connection.clone();
+        post(&w.state, w.ann.clone(), w.company, body)
+            .await
+            .unwrap();
+        // That needs the right to change the agent.
+        let role = "UPDATE company_memberships SET membership_role = ?";
+        w.run(role, &["viewer"]).await;
+        let may_not = w.adopts(&w.ann, &card, &connection).await.unwrap_err();
+        assert_eq!(may_not.status(), 403);
+        w.run(role, &["admin"]).await;
+        w.run("UPDATE issues SET assignee_agent_id = NULL", &[])
+            .await;
+        let gone = w.adopts(&w.ann, &card, &connection).await.unwrap_err();
+        assert_eq!(gone.status(), 409);
+        let writer = w.writer.to_string();
+        w.run("UPDATE issues SET assignee_agent_id = ?", &[&writer])
+            .await;
+        let done = w.adopts(&w.ann, &card, &connection).await.unwrap();
+        assert_eq!(done["status"], "accepted");
     }
 
     #[tokio::test]
