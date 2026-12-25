@@ -26,7 +26,7 @@ use crate::services::skill_publish::scan_api_error;
 
 pub(crate) const LONGEST_LINK: usize = 2048;
 /// For one preview, waiting for others included.
-const TIME: Duration = Duration::from_secs(5);
+const TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 const AT_ONCE: usize = 32;
 /// Sign-ins that are tried for one pull request.
 const MOST_SIGN_INS: usize = 3;

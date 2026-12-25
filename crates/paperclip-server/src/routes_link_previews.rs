@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(w.follows(&w.ben, &open).await["preview"], *preview);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn what_was_known_stays_while_github_is_away() {
         let w = World::with_token().await;
         let before = w.follows(&w.ann, &GitHub::default()).await;
