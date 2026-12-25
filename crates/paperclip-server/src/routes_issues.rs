@@ -5248,6 +5248,12 @@ mod tests {
         assert!(!store.wait_for_task(w.company, task, one).await.unwrap());
         assert!(store.wait_for_task(w.company, task, two).await.unwrap());
         assert!(store.claim_next_run(w.writer).await.unwrap().is_none());
+        let id = two.to_string();
+        // Whom it speaks for is open again, as somebody can still join it.
+        let decided = store.list_run_identity_contexts(w.company, &id).await;
+        assert!(decided.unwrap().is_empty());
+        let said = json!({ "body": "Two coats." });
+        w.speaks(&w.ann, task, said).await.unwrap();
 
         // It is next, and still knows what was said.
         w.run(
@@ -5257,8 +5263,11 @@ mod tests {
         .await;
         let next = store.claim_next_run(w.writer).await.unwrap().unwrap();
         assert_eq!(next.id, two);
+        let decided = store.list_run_identity_contexts(w.company, &id).await;
+        assert_eq!(decided.unwrap().len(), 1);
         let told = store.claimed_queued_comments(w.company, task, two).await;
-        assert_eq!(told.unwrap()[0].body, "Blue, please.");
+        let told: Vec<_> = told.unwrap().into_iter().map(|one| one.body).collect();
+        assert_eq!(told, ["Blue, please.", "Two coats."]);
     }
 
     #[tokio::test]
