@@ -477,8 +477,15 @@ fn remove_tree(folder: &OwnedFd, name: &CStr, depth: usize) -> FileResult<()> {
             names.push(name.to_owned());
         }
     }
+    // One that cannot be removed does not keep the others.
+    let mut failed = None;
     for name in names {
-        remove_tree(&inner, &name, depth + 1)?;
+        if let Err(err) = remove_tree(&inner, &name, depth + 1) {
+            failed.get_or_insert(err);
+        }
+    }
+    if let Some(err) = failed {
+        return Err(err);
     }
     match unlinkat(folder, name, UnlinkatFlags::RemoveDir) {
         Ok(()) | Err(Errno::ENOENT) => Ok(()),
