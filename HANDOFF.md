@@ -52,11 +52,12 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
 - W4-22 versions of a dashboard, and changing it by talking to an agent:
   landed 2026-12-25 (43065e8, 9252c94).
 - W4-27 and W4-09 status reports: landed 2026-12-25 (e958a2e).
-- Waiting to land, each on the one before: W4-26 agreeing on a bar
-  (lane/w4-26-bar-conversations), W4-29 offers to repeat a task, W4-21
-  timers and automation (lane/w4-21-automation-talks), W4-25 the decision
-  model (being built).
-- The latest migration here is 0145; the waiting lanes go up to 0146.
+- W4-26 agreeing on a bar: landed 2026-12-25 (b137055).
+- Waiting to land, each on the one before: W4-29 offers to repeat a task and
+  W4-21 timers and automation (lane/w4-21-automation-talks), W4-25 the
+  decision model (lane/w4-25-decision-model), W4-23 fast responses
+  (lane/w4-23-fast-responses, in review).
+- The latest migration here is 0145; the waiting lanes go up to 0147.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 

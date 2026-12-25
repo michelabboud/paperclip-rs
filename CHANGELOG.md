@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A person can agree with an agent, by talking to it, on how a responsibility
+  is measured and what counts as good.
 - An agent or a person can say in words how a responsibility stands, and one
   can ask for a new report.
 - A person can make or change their dashboard by talking to an agent. It asks
