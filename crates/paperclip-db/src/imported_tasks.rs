@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::assets::{Asset, insert_asset_on};
 use super::routine_changes::{NewRoutine, default_person_on, insert_routine_on};
-use super::routine_revisions::{NewRoutineTrigger, add_trigger_on};
+use super::routine_revisions::{NewRoutineTrigger, append_on, insert_trigger_on};
 use super::{IssueCreator, StoreError, StoreResult, text};
 
 const LABEL_COLOR: &str = "#6366f1";
@@ -417,7 +417,10 @@ impl<'a> Contents<'a> {
                 next_run_at: Some(next),
                 ..NewRoutineTrigger::default()
             };
-            add_trigger_on(conn, self.company, id, &new, by).await?;
+            insert_trigger_on(conn, self.company, id, &new, by).await?;
+        }
+        if items(routine, "triggers").next().is_some() {
+            append_on(conn, id, by, "Created schedule triggers").await?;
         }
         Ok(json!({
             "slug": slug, "id": id, "action": "created", "title": title, "status": status,

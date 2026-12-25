@@ -293,10 +293,11 @@ impl ImportedFiles {
                 *text = Value::String(new);
             }
         };
-        let is_kept = |path: &str| self.wanted.iter().any(|one| one.path == path);
+        // Whatever is kept stays as it is. The others are blobs.
+        let logo = self.wanted.iter().find(|one| Some(one.id) == self.logo);
+        let logo = logo.map(|logo| logo.path.as_str());
         for (path, content) in files.iter_mut() {
-            // Whatever is kept stays as it is.
-            if content.is_string() && !path.starts_with(BLOBS) && !is_kept(path) {
+            if content.is_string() && !path.starts_with(BLOBS) && Some(path.as_str()) != logo {
                 rename(content);
             }
         }
@@ -406,6 +407,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::auth::BoardSource;
+    use crate::routes_company_import::tests::files_in;
 
     const OLD: &str = "0190A000-0000-7000-8000-000000000001";
 
@@ -479,7 +482,7 @@ mod tests {
         let link = |id: &str| format!("![x](/api/assets/{id}/content)");
         let other = "0190a000-0000-7000-8000-000000000002";
         let mut files = json!({
-            blob(&sha256): "png", blob(&bad): "<svg><!ENTITY",
+            (blob(&sha256)): "png", (blob(&bad)): "<svg><!ENTITY",
             "plan.md": format!("{} {}", link(OLD), link(other)),
             "logo.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>x</script></svg>",
         });
@@ -507,5 +510,38 @@ mod tests {
         let logo = own.wanted.iter().find(|one| Some(one.id) == own.logo);
         let logo = logo.unwrap().clean.clone().unwrap();
         assert!(!String::from_utf8(logo).unwrap().contains("script"));
+    }
+
+    #[tokio::test]
+    async fn files_of_a_failed_import_go_again() {
+        let home = std::env::temp_dir().canonicalize().unwrap();
+        let home = home.join(format!("paperclip-p83-{}", Uuid::new_v4()));
+        let of = home.to_string_lossy().into_owned();
+        let config = Config::from_getter(|key| (key == "PAPERCLIP_HOME").then(|| of.clone()));
+        let store = paperclip_db::Store::connect_memory().await.unwrap();
+        let state = AppState::new(store, config.unwrap());
+        let actor = Actor::Board {
+            user_id: Uuid::nil(),
+            source: BoardSource::LocalImplicit,
+            company_scope: None,
+            instance_admin: true,
+            memberships: vec![],
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: false,
+        };
+        let mut files = Map::new();
+        files.insert(blob("a"), json!("hi"));
+        files.insert(blob("b"), json!("ho"));
+        let mut own = ImportedFiles::of(&files, &state.config);
+        for name in ["a", "b"] {
+            own.attach(&files, name, of_text("issues/x")).unwrap();
+        }
+        let company = Uuid::new_v4();
+        let kept = own.keep(&state, &actor, company, &files).await.unwrap();
+        assert_eq!((kept.len(), files_in(&home)), (2, 2));
+        take_back(&state, company, &kept).await;
+        assert_eq!(files_in(&home), 0);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

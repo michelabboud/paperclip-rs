@@ -62,7 +62,7 @@ use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::Owner;
 use crate::services::authorization::issue_creator;
 use crate::services::built_in_skills;
-use crate::services::company_package::{self, clean_path};
+use crate::services::company_package::{self, MOST_WARNINGS, clean_path};
 use crate::services::imported_files::{ImportedFiles, take_back, wrong_blobs};
 use crate::services::imported_tasks::{Reads, Rules, colors, repeats};
 
@@ -2292,7 +2292,7 @@ async fn validate_import(
     // projects/goals precedent; recorded divergence from the
     // upstream dead-loop no-op, A19-5).
     let mut issue_plans: Vec<Value> = Vec::new();
-    let (mut rules, mut issue_rules) = (Rules::default(), Vec::new());
+    let mut repeated = Vec::new();
     if include["issues"].as_bool() == Some(true) {
         let manifest_issues = manifest_value["issues"].as_array();
         for entry in manifest_issues.into_iter().flatten() {
@@ -2303,13 +2303,10 @@ async fn validate_import(
             }
             let title = trimmed_string(entry, "title").unwrap_or_else(|| slug.clone());
             let recurring = repeats(entry);
-            issue_rules.push(match recurring {
-                true => {
-                    let planned = name_overrides.get(&slug).unwrap_or(&title);
-                    rules.read(entry, &slug, planned)
-                }
-                false => Value::Null,
-            });
+            if recurring {
+                let planned = name_overrides.get(&slug).unwrap_or(&title).clone();
+                repeated.push((issue_plans.len(), entry.clone(), slug.clone(), planned));
+            }
             if entry
                 .get("executionWorkspaceSettings")
                 .is_some_and(|v| !v.is_null())
@@ -2350,8 +2347,18 @@ async fn validate_import(
             }
         }
     }
-    errors.append(&mut rules.errors);
-    warnings.append(&mut rules.warnings);
+    let mut issue_rules = vec![Value::Null; issue_plans.len()];
+    // Looking for when each is due takes a while.
+    let reads = move || {
+        let mut rules = Rules::default();
+        for (at, entry, slug, planned) in repeated {
+            issue_rules[at] = rules.read(&entry, &slug, &planned);
+        }
+        Ok((issue_rules, rules))
+    };
+    let (issue_rules, rules) = blocking(reads).await?;
+    errors.extend(rules.errors);
+    warnings.extend(rules.warnings);
     Ok(ImportValidation {
         errors,
         warnings,
@@ -2386,6 +2393,15 @@ async fn post_import_preview(
         show(&state, &actor, &target, body, room).await
     };
     to_the_end(shows).await
+}
+
+/// Tell only as many as somebody can read.
+fn few(warnings: &mut Vec<String>) {
+    let more = warnings.len().saturating_sub(MOST_WARNINGS);
+    if more > 0 {
+        warnings.truncate(MOST_WARNINGS);
+        warnings.push(format!("{more} more warnings are left out."));
+    }
 }
 
 /// Leave out what is in files as soon as all together are too large to be shown.
@@ -2423,6 +2439,7 @@ pub(crate) async fn preview_of(
             (Value::Null, name, "create")
         }
     };
+    few(&mut validation.warnings);
     let env_inputs = validation
         .manifest
         .get("envInputs")
@@ -3701,7 +3718,7 @@ pub(crate) async fn bring_in(
     let secret_values = sent_map(body, "secretValues")?;
     let name_overrides = sent_map(body, "nameOverrides")?;
     let takes_logo = matches!(target, Target::New { .. }) && validation.include["company"] == true;
-    let config = std::sync::Arc::clone(&state.config);
+    let config = state.config.clone();
     let takes = move || {
         let ImportValidation {
             files,
@@ -3818,10 +3835,12 @@ pub(crate) async fn bring_in(
         built_in_skills::company_made();
     }
     let results = |kind: &str| applied[kind].as_array().map_or(&[][..], Vec::as_slice);
-    let mut warnings = validation.warnings;
+    // Those of the database are few and are about all tasks, so they come first.
+    let said = results("warnings").iter().filter_map(Value::as_str);
+    let mut warnings: Vec<String> = said.map(str::to_owned).collect();
+    warnings.extend(validation.warnings);
     warnings.append(&mut prepared.warnings);
-    let more = results("warnings").iter().filter_map(Value::as_str);
-    warnings.extend(more.map(str::to_owned));
+    few(&mut warnings);
     // Activity parity (upstream logs company.imported after apply;
     // failure there never un-commits the import).
     let entity_id = company_id.to_string();

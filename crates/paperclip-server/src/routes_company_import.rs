@@ -700,6 +700,9 @@ routines:
       - kind: schedule
         cronExpression: \"0 9 * * *\"
         timezone: Europe/Berlin
+      - kind: schedule
+        cronExpression: \"0 17 */2 * *\"
+        timezone: UTC
 ";
 
     /// A package whose tasks have all that comes along.
@@ -789,11 +792,17 @@ routines:
         assert_eq!(count("issue_inbox_archives", launch).await, 1);
         assert_eq!(count("issue_inbox_archives", named("after")).await, 1);
         let triggers = store.list_routine_triggers(id(daily)).await.unwrap();
-        let triggers = json!(triggers);
-        assert_eq!(triggers[0]["cronExpression"], "0 9 * * *");
-        assert!(triggers[0]["nextRunAt"].is_string(), "{triggers}");
+        assert_eq!(triggers.len(), 2);
+        for cron in ["0 9 * * *", "0 17 */2 * *"] {
+            let trigger = triggers.iter().find(|one| one["cronExpression"] == cron);
+            assert!(trigger.unwrap()["nextRunAt"].is_string(), "{triggers:?}");
+        }
         let triggers = json!(store.list_routine_triggers(id(weekly)).await.unwrap());
         assert_eq!(triggers[0]["cronExpression"], "30 8 * * 4");
+
+        // However many schedules there are, a version holds the whole of it.
+        let revisions = store.list_routine_revisions(company, id(daily)).await;
+        assert_eq!(revisions.unwrap().len(), 2);
 
         // Once more into the same company, whose labels stay as they are.
         sqlx::query("UPDATE labels SET color = '#00ff00' WHERE name = 'bug'")
@@ -822,6 +831,92 @@ routines:
                 .replace("0 9 * * *", "0 9 31 2 *")
         );
         assert_eq!(server.sends_json("", &wrong).await.0, 422);
+        assert_eq!(store.list_companies().await.unwrap().len(), 1);
+    }
+
+    const FILES: &str = "
+  logoPath: images/logo.png
+embeddedAssets:
+  - assetId: 0190a000-0000-7000-8000-000000000001
+    sha256: PICTURE
+    contentType: image/png
+tasks:
+  launch:
+    comments:
+      - body: See this
+    attachments:
+      - sha256: NOTES
+        contentType: text/plain
+        originalFilename: notes.txt
+        commentIndex: 0
+      - sha256: NOTES
+        contentType: text/plain
+        originalFilename: again.txt
+    workProducts:
+      - type: artifact
+        provider: paperclip
+        title: Notes
+        metadata: {\"originalFilename\": \"again.txt\", \"byteSize\": 5}
+";
+
+    #[tokio::test]
+    async fn files_and_pictures_come_along() {
+        let server = Server::new(&[]).await;
+        let hash = |bytes: &str| hex(&Sha256::digest(bytes));
+        let (picture, notes) = (hash("picture"), hash("notes"));
+        let more = FILES.replace("PICTURE", &picture).replace("NOTES", &notes);
+        let old = "/api/assets/0190a000-0000-7000-8000-000000000001/content";
+        let mut files = files();
+        // What stands last there is the company.
+        files[".paperclip.yaml"] = json!(format!("{}{more}", SETTINGS.trim_end()));
+        files["images/logo.png"] =
+            json!({ "encoding": "base64", "data": "bG9nbw==", "contentType": "image/png" });
+        files[format!("blobs/{picture}")] = json!("picture");
+        files[format!("blobs/{notes}")] = json!("notes");
+        files["tasks/launch/TASK.md"] = json!(format!("---\nname: Launch\n---\n![x]({old})"));
+        let mut sent = json!({
+            "source": { "type": "inline", "files": files },
+            "include": { "issues": true }, "target": { "mode": "new_company" },
+        });
+        let (status, told) = server.sends_json("", &sent).await;
+        assert_eq!(status, 200, "{told}");
+        let store = &server.state.store;
+        let id = |of: &Value| Uuid::parse_str(of.as_str().unwrap()).unwrap();
+        let company = id(&told["companyId"]);
+        let logo = store.company_logo(company).await.unwrap().unwrap();
+        assert!(logo.is_logo());
+        let task = id(&told["issues"][0]["id"]);
+        let words = store.get_issue(task).await.unwrap().description.unwrap();
+        let begin = "![x](/api/assets/";
+        assert!(words.starts_with(begin) && !words.contains(old), "{words}");
+        let shown = Uuid::parse_str(&words[begin.len()..][..36]).unwrap();
+        let shown = store.asset(shown).await.unwrap().unwrap();
+        assert_eq!(shown.sha256, picture);
+        let attached = store.task_files(task).await.unwrap();
+        assert_eq!(attached.len(), 2);
+        let named = |name: &str| {
+            let mut all = attached.iter();
+            all.find(|one| one.file.original_filename.as_deref() == Some(name))
+                .unwrap()
+        };
+        let comments = store.list_comments(task).await.unwrap();
+        assert_eq!(
+            named("notes.txt").comment.as_deref(),
+            comments[0]["id"].as_str()
+        );
+        assert_eq!(named("again.txt").comment, None);
+        let product: String =
+            sqlx::query_scalar("SELECT external_id FROM issue_work_products WHERE issue_id = ?")
+                .bind(task.to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(product, named("again.txt").id.to_string());
+
+        // One that is not what its name says stops all of it.
+        sent["source"]["files"][format!("blobs/{notes}")] = json!("nodes");
+        let (status, told) = server.sends_json("", &sent).await;
+        assert_eq!(status, 422, "{told}");
         assert_eq!(store.list_companies().await.unwrap().len(), 1);
     }
 
