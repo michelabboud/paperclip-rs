@@ -40,6 +40,7 @@ use crate::services::authorization::{
     redact_issue_references, require_read_scope, require_readable_issue, require_readable_run,
     retain_readable_issues,
 };
+use crate::services::post_schemas::{checked_blocks, in_words, said_blocks};
 use crate::services::program_labels;
 use crate::services::programs::{Caller, Program, scope_denied};
 use crate::services::task_blockers::{self, Blockers};
