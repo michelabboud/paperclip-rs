@@ -27,10 +27,16 @@ watched one, or its last one again, and is woken with the mandate. It has looked
 - **WD-f** What it says on a watched task is not held back once work goes on there. Only changes are.
 - **WD-g** An open task whose parts are all closed is an end of the tree. In TS it is none, so that its standstill is looked at only once.
 - **WD-h** Another agent or person gets a new review task, as the last one can say what only the others may read.
+- **WD-j** Every request of its run that changes a task is looked at where the run is recognised, so that no address is left out. Outside the
+  tree all of them are refused, also those for documents and files. What it says or leaves there may come later (WD-f); a comment that puts a
+  task back to work is a change.
+- **WD-k** A review that is only "in review" once its run has ended counts as looked at. In TS it is opened again.
+- **WD-l** An agent that could not look at a private task cannot be set, instead of being silent.
+- **WD-m** For nobody in particular (the local operator), the task it looks in belongs to whom the watched one does, as for any new task.
 - **WD-i** The task of a watchdog is no part of the watched one: its agent is not woken because that one was closed.
 
 **Not here (BACKLOG).** The follow-up for a bug of Paperclip outside the tree (`watchdogDiscovery`), and that the tasks a watchdog makes wait for
-each other. The mandate says to describe such a bug on the review task instead. Documents, files and work products are held by the ordinary
-rights of the agent, not by the tree.
+each other. The mandate says to describe such a bug on the review task instead. After the first of several repairs something goes on in the tree,
+so that the others wait until it stands still again (as in TS).
 
 **Checks.** Tests in `task_watchdogs.rs` (store) and `routes_task_watchdogs.rs`.

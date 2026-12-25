@@ -39,7 +39,7 @@ use crate::services::authorization::{
 };
 use crate::services::task_blockers::{self, Blockers};
 use crate::services::task_giving::Given;
-use crate::services::task_watchdogs::{ReadyWatchdog, WatchdogBody};
+use crate::services::task_watchdogs::WatchdogBody;
 use crate::services::trust_preset::{
     IssueTrustContext, WriteTrust, resolve_document_write_source_trust,
 };
@@ -767,7 +767,6 @@ pub(crate) struct ReadyIssue {
     creator: IssueCreator,
     blockers: Blockers,
     is_child: bool,
-    watchdog: Option<ReadyWatchdog>,
 }
 
 /// Whether all of these can also be saved, as some of what can be wrong with a
@@ -965,11 +964,11 @@ pub(crate) async fn ready_issue(
             wrote: true,
             trust: source_trust,
             blocks_parent,
+            watchdog,
             ..crate::services::authorization::issue_creator(actor)
         },
         blockers,
         is_child: parent_override.is_some(),
-        watchdog,
     })
 }
 
@@ -986,7 +985,6 @@ pub(crate) async fn save_issue(
         creator,
         blockers,
         is_child,
-        watchdog,
     } = ready;
     let trust = creator.trust.as_ref();
     let saved = state
@@ -1017,8 +1015,8 @@ pub(crate) async fn save_issue(
     // RS1: sync title + description references for the new issue.
     let synced = sync_issue_title_description(state, &issue).await;
     task_wakes::created(state, actor, &issue).await;
-    if let Some(watchdog) = watchdog {
-        task_watchdogs::set(state, actor, &issue, &watchdog).await?;
+    if creator.watchdog.is_some() {
+        task_watchdogs::note_new(state, actor, &issue).await;
     }
     synced?;
     Ok(issue)
@@ -1070,7 +1068,7 @@ async fn note_status(state: &AppState, actor: &Actor, action: &str, before: &Iss
     note_change(state, actor, now.company_id, action, entity, &details).await;
 }
 
-async fn create_issue(
+pub(crate) async fn create_issue(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
@@ -2162,6 +2160,9 @@ async fn speak(
     let store = &state.store;
     let is_waiting = store.waits_for_tasks(issue.company_id, issue.id).await?;
     let takes_up = ready.takes_up(state, actor, issue, is_waiting).await?;
+    if takes_up {
+        task_watchdogs::may_change(state, actor, issue).await?;
+    }
     if ready.interrupt {
         // A run is stopped only for what can be said.
         let could = store.check_comment(&ready.of(issue)).await;

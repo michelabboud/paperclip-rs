@@ -31,3 +31,8 @@ CREATE TABLE IF NOT EXISTS issue_watchdogs (
 
 CREATE INDEX IF NOT EXISTS issue_watchdogs_active_idx
   ON issue_watchdogs (status) WHERE status = 'active';
+
+-- What is about to begin on a task is asked for every task that is watched.
+CREATE INDEX IF NOT EXISTS agent_wakeup_requests_open_idx
+  ON agent_wakeup_requests (company_id)
+  WHERE status IN ('queued', 'deferred_issue_execution');

@@ -287,6 +287,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_address_of_a_task_holds_a_watchdog_to_what_it_watches() {
+        use axum::http::Method;
+        let w = World::new().await;
+        let (task, part) = w.watched().await;
+        let other = w.task("Another", "todo", &w.ann, false).await;
+        let (review, agent) = w.watches(task).await;
+        let Actor::Agent {
+            run_id: Some(run), ..
+        } = agent
+        else {
+            panic!("a run was expected");
+        };
+        let asks = async |task: Uuid, method: Method, what: &str| {
+            let path = format!("/api/issues/{task}{what}");
+            status_of(task_watchdogs::may_ask(&w.state, run, &method, &path).await)
+        };
+        for what in [
+            "",
+            "/checkout",
+            "/release",
+            "/monitor/check-now",
+            "/interactions",
+            "/interactions/x/accept",
+            "/comments",
+            "/documents/plan",
+            "/not-made-yet",
+        ] {
+            assert_eq!(asks(other, Method::POST, what).await, 403, "{what}");
+            assert_eq!(asks(Uuid::new_v4(), Method::POST, what).await, 403);
+            assert_eq!(asks(part, Method::POST, what).await, 200, "{what}");
+            assert_eq!(asks(review, Method::POST, what).await, 200, "{what}");
+        }
+        assert_eq!(asks(other, Method::GET, "").await, 200);
+        // Once it is not as it was, only what is said can still be left there.
+        w.alters(&w.ann, part, json!({ "status": "blocked" })).await;
+        assert_eq!(asks(part, Method::POST, "/checkout").await, 409);
+        assert_eq!(asks(part, Method::PATCH, "").await, 409);
+        assert_eq!(asks(part, Method::POST, "/comments").await, 200);
+        let words = json!({ "body": "Go on", "resume": true });
+        w.alters(&w.ann, part, json!({ "status": "done" })).await;
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&w.writer.to_string(), &part.to_string()],
+        )
+        .await;
+        let said = w.speaks(&agent, part, words).await;
+        assert_eq!(status_of(said), 409);
+        assert_eq!(asks(review, Method::PATCH, "").await, 200);
+    }
+
+    #[tokio::test]
+    async fn a_review_that_only_says_something_is_over_too() {
+        let w = World::new().await;
+        let (task, part) = w.watched().await;
+        let (review, _) = w.watches(task).await;
+        w.run(
+            "UPDATE issues SET status = 'in_review' WHERE id = ?",
+            &[&review.to_string()],
+        )
+        .await;
+        w.lets_go().await;
+        for _ in 0..3 {
+            assert_eq!(w.looks().await, 0);
+        }
+        let set = w.guard_of(&w.ann, task).await;
+        assert_eq!(set["triggerCount"], 1);
+        assert_eq!(
+            set["lastReviewedFingerprint"],
+            set["lastObservedFingerprint"]
+        );
+        w.alters(&w.ann, part, json!({ "status": "blocked" })).await;
+        assert_eq!(w.looks().await, 1);
+    }
+
+    #[tokio::test]
+    async fn what_agents_file_does_not_keep_a_watchdog_from_looking() {
+        let w = World::new().await;
+        let (task, _) = w.watched().await;
+        for _ in 0..24 {
+            let filed = w.state.store.log_activity(
+                w.company,
+                "agent",
+                &w.writer.to_string(),
+                "issue.task_watchdog_triggered",
+                "issue",
+                &task.to_string(),
+                Some(w.writer),
+                None,
+                &json!({}),
+            );
+            filed.await.unwrap();
+        }
+        assert_eq!(w.looks().await, 1);
+    }
+
+    #[tokio::test]
+    async fn no_task_is_made_with_a_watchdog_that_could_not_look() {
+        let w = World::new().await;
+        let new = json!({
+            "title": "Secret", "visibility": "private", "watchdog": { "agentId": w.writer },
+        });
+        let body = Json(serde_json::from_value(new).unwrap());
+        let at = Path(w.company.to_string());
+        let made =
+            crate::routes_issues::create_issue(State(w.state.clone()), w.ann.clone(), at, body);
+        assert_eq!(status_of(made.await), 409);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues")
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
     async fn a_new_task_can_have_a_watchdog_from_the_start() {
         let w = World::new().await;
         let new = json!({ "title": "Build it", "watchdog": { "agentId": w.writer } });

@@ -4,8 +4,8 @@
 
 use std::time::Duration;
 
-use axum::http::StatusCode;
-use paperclip_db::task_watchdogs::{Setter, Trigger, Watch, Watchdog};
+use axum::http::{Method, StatusCode};
+use paperclip_db::task_watchdogs::{NewWatchdog, Setter, Trigger, Watch, Watchdog};
 use paperclip_db::{Store, StoreError};
 use paperclip_domain::{Issue, now};
 use serde::Deserialize;
@@ -23,7 +23,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_privacy::note_change;
-use crate::services::authorization::issue_creator;
+use crate::services::authorization::{agent_person, issue_creator};
 
 const LONGEST_INSTRUCTIONS: usize = 10_000;
 
@@ -68,19 +68,13 @@ impl WatchdogBody {
     }
 }
 
-/// One that may be set.
-#[derive(Debug, Clone)]
-pub(crate) struct ReadyWatchdog {
-    agent: Uuid,
-    instructions: Option<String>,
-}
-
 fn setter(actor: &Actor) -> Setter {
     let by = issue_creator(actor);
     Setter {
         agent: by.agent_id,
         run: by.run_id,
-        person: by.user_id.clone().or(by.responsible_user_id),
+        // Not a name that stands for nobody, as that of the local operator.
+        person: (by.user_id.clone().or(by.responsible_user_id)).and_then(|id| agent_person(&id)),
         user: match actor {
             Actor::Board { .. } => Some(crate::routes_issues::board_user_id(actor)),
             _ => None,
@@ -95,7 +89,7 @@ pub(crate) async fn ready(
     company: Uuid,
     (task, project): (Option<Uuid>, Option<Uuid>),
     body: WatchdogBody,
-) -> Result<ReadyWatchdog, ApiError> {
+) -> Result<NewWatchdog, ApiError> {
     refuse_watchdogs(state, actor).await?;
     let instructions = body.instructions.as_deref().map(str::trim);
     let instructions = instructions.filter(|text| !text.is_empty());
@@ -128,9 +122,10 @@ pub(crate) async fn ready(
     let to = (Some(body.agent_id), None);
     task_giving::may_give(state, actor, company, new, to).await?;
     task_giving::may_reach(state, actor, company, None).await?;
-    Ok(ReadyWatchdog {
+    Ok(NewWatchdog {
         agent: body.agent_id,
         instructions: instructions.map(str::to_owned),
+        by: setter(actor),
     })
 }
 
@@ -170,29 +165,49 @@ pub(crate) async fn set(
     state: &AppState,
     actor: &Actor,
     task: &Issue,
-    ready: &ReadyWatchdog,
+    ready: &NewWatchdog,
 ) -> Result<Watchdog, ApiError> {
     let store = &state.store;
     let before = store.task_watchdog(task.id).await?;
     let place = (task.company_id, task.id);
-    let instructions = ready.instructions.as_deref();
-    let by = setter(actor);
-    let saved = store.set_task_watchdog(place, ready.agent, instructions, &by);
-    let (now, is_new) = saved.await?;
+    let (now, is_new) = store.set_task_watchdog(place, ready).await?;
     let action = match is_new {
         true => "issue.watchdog_created",
         false => "issue.watchdog_updated",
     };
     let had = before.and_then(|before| before.instructions);
+    note(state, actor, task, action, &now, had != now.instructions).await;
+    Ok(now)
+}
+
+async fn note(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+    action: &str,
+    now: &Watchdog,
+    says_else: bool,
+) {
     let details = json!({
         "identifier": task.identifier,
         "watchdogId": now.id,
         "watchdogAgentId": now.agent,
-        "instructionsChanged": had != now.instructions,
+        "instructionsChanged": says_else,
     });
     let entity = ("issue", task.id);
     note_change(state, actor, task.company_id, action, entity, &details).await;
-    Ok(now)
+}
+
+/// File the one that a new task was made with.
+pub(crate) async fn note_new(state: &AppState, actor: &Actor, task: &Issue) {
+    match state.store.task_watchdog(task.id).await {
+        Ok(Some(now)) => {
+            let says = now.instructions.is_some();
+            note(state, actor, task, "issue.watchdog_created", &now, says).await;
+        }
+        Ok(None) => {}
+        Err(err) => tracing::error!(%err, issue = %task.id, "a new watchdog is not on file"),
+    }
 }
 
 pub(crate) async fn end(state: &AppState, actor: &Actor, task: &Issue) -> Result<(), ApiError> {
@@ -250,9 +265,7 @@ async fn stays_in(
         ));
     }
     if !store.is_watched_with(company, watch.task, task).await? {
-        return Err(ApiError::forbidden(
-            "Task-watchdog runs can only mutate the watched issue subtree.",
-        ));
+        return Err(refuse_elsewhere());
     }
     let is_as_it_was = !changes
         || store
@@ -268,6 +281,55 @@ async fn stays_in(
         "task_watchdog_stale",
         json!({ "watchedIssueId": watch.task, "runStopFingerprint": watch.fingerprint }),
     ))
+}
+
+/// What may be done on a watched task also once something goes on there: to say
+/// something, and to leave there what was found.
+const ALWAYS: [&str; 7] = [
+    "attachments",
+    "comments",
+    "documents",
+    "feedback-votes",
+    "inbox-archive",
+    "read",
+    "work-products",
+];
+
+/// Whether a run may ask for this, as far as it looks for a watchdog. That is
+/// asked of every request of a run, so that no address of a task is left out.
+/// What makes tasks or puts them back to work asks more where it does so.
+pub(crate) async fn may_ask(
+    state: &AppState,
+    run: Uuid,
+    method: &Method,
+    path: &str,
+) -> Result<(), ApiError> {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return Ok(());
+    }
+    let Some(rest) = path.strip_prefix("/api/issues/") else {
+        return Ok(());
+    };
+    let Some(watch) = state.store.watch_of_run(run).await? else {
+        return Ok(());
+    };
+    let mut parts = rest.split('/');
+    let name = parts.next().unwrap_or_default();
+    let (task, company) = match state.store.get_issue_by_ref(name).await {
+        Ok(task) => (task.id, task.company_id),
+        // It is not told whether that is there.
+        Err(StoreError::NotFound(_)) => return Err(refuse_elsewhere()),
+        Err(err) => return Err(err.into()),
+    };
+    if task == watch.review {
+        return Ok(());
+    }
+    let changes = !parts.next().is_some_and(|what| ALWAYS.contains(&what));
+    stays_in(state, company, &watch, task, changes).await
+}
+
+fn refuse_elsewhere() -> ApiError {
+    ApiError::forbidden("Task-watchdog runs can only mutate the watched issue subtree.")
 }
 
 /// Whether a run may change a task, as far as it looks for a watchdog.
@@ -413,5 +475,24 @@ pub async fn watch(state: AppState, every: Duration, shutdown: CancellationToken
             Ok(count) => tracing::info!(count, "watchdogs look at what stands still"),
             Err(err) => tracing::error!(%err, "could not look what is watched"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_local_operator_is_nobody_to_look_for() {
+        let agent = |person: &str| Actor::Agent {
+            agent_id: Uuid::nil(),
+            company_id: Uuid::nil(),
+            responsible_user_id: person.to_owned(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        assert_eq!(setter(&agent("local-board")).person, None);
+        let person = Uuid::new_v4().to_string();
+        assert_eq!(setter(&agent(&person)).person, Some(person));
     }
 }

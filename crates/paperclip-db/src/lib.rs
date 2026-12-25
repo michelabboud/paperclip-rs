@@ -1694,6 +1694,8 @@ pub struct IssueCreator {
     pub blocks_parent: bool,
     /// The place it has in an accepted plan.
     pub part_of: Option<plan_splits::PlanPart>,
+    /// Who watches it from the start.
+    pub watchdog: Option<task_watchdogs::NewWatchdog>,
 }
 
 impl IssueCreator {
@@ -4754,6 +4756,9 @@ impl Store {
         }
         if let Some(part) = &creator.part_of {
             plan_splits::add_part_on(conn, part, id, &stamp).await?;
+        }
+        if let Some(watchdog) = &creator.watchdog {
+            Self::set_watchdog_on(conn, (company_id, id), watchdog).await?;
         }
         Ok(id)
     }
