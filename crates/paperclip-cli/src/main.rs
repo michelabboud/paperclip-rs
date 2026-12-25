@@ -301,28 +301,28 @@ enum ServiceAction {
 
 #[derive(Debug, Clone, Args)]
 struct CostRangeArgs {
-    /// `all` or `month` (upstream cost range period).
+    /// `all` or `month`. Without it and without dates it is this month.
     #[arg(long)]
     period: Option<String>,
     /// ISO date/datetime lower bound.
     #[arg(long)]
     from: Option<String>,
-    /// ISO date/datetime upper bound.
+    /// ISO date/datetime upper bound. A date covers that whole day.
     #[arg(long)]
     to: Option<String>,
-    /// Max rows (1..=500, default 100 on list reads).
+    /// Max rows (1..=500; all of them without it).
     #[arg(long)]
     limit: Option<u32>,
 }
 
 #[derive(Debug, Subcommand)]
 enum CostAction {
-    /// Legacy company cost summary (GET .../costs/summary).
+    /// What the company spent, beside its budget (GET .../costs/summary).
     Summary {
         #[command(flatten)]
         range: CostRangeArgs,
     },
-    /// Legacy costs grouped by agent (GET .../costs/by-agent).
+    /// Costs grouped by agent (GET .../costs/by-agent).
     ByAgent {
         #[command(flatten)]
         range: CostRangeArgs,
@@ -377,7 +377,7 @@ enum BudgetAction {
         /// Scope id (company/agent/project id).
         #[arg(long = "scope-id")]
         scope_id: Option<String>,
-        /// Window kind (default `calendar_month_utc` upstream).
+        /// What time it is for: calendar_month_utc (default) or lifetime.
         #[arg(long = "window-kind")]
         window_kind: Option<String>,
         /// Budget amount in cents.
@@ -386,18 +386,18 @@ enum BudgetAction {
         /// Warn threshold percent (1..=99).
         #[arg(long = "warn-percent")]
         warn_percent: Option<i64>,
-        /// Hard-stop enabled (default: amount > 0).
+        /// Stop work at the limit. Always on with an amount; to only be
+        /// warned, send `hardStopEnabled: false` with --payload-json.
         #[arg(long = "hard-stop")]
         hard_stop: bool,
     },
-    /// PATCH company budget (also upserts the company policy row
-    /// server-side; response unchanged).
+    /// Set what the company may spend in a month (0 is no limit).
     CompanyUpdate {
         /// Monthly budget in cents.
         #[arg(long = "monthly-cents")]
         monthly_cents: i64,
     },
-    /// PATCH agent budget.
+    /// Set what an agent may spend in a month (0 is no limit).
     AgentUpdate {
         /// Agent id.
         #[arg(value_name = "ID")]
@@ -406,13 +406,22 @@ enum BudgetAction {
         #[arg(long = "monthly-cents")]
         monthly_cents: i64,
     },
-    /// Resolve a budget incident (status flip only; approval and
-    /// attention side-effects are deferred).
+    /// Answer that a budget was used up: raise it with --amount-cents, or
+    /// keep its scope paused with --keep-paused.
     IncidentResolve {
         /// Budget incident id.
         #[arg(value_name = "ID")]
         incident_id: String,
-        /// Full JSON request body (optional; default `{}`).
+        /// The new budget in cents; work goes on.
+        #[arg(long = "amount-cents", conflicts_with = "keep_paused")]
+        amount_cents: Option<i64>,
+        /// Leave it as it is.
+        #[arg(long = "keep-paused")]
+        keep_paused: bool,
+        /// Why.
+        #[arg(long)]
+        note: Option<String>,
+        /// Full JSON request body, in place of the flags.
         #[arg(long = "payload-json", value_name = "JSON")]
         payload_json: Option<String>,
     },
@@ -1419,10 +1428,22 @@ async fn cmd_client(global: &Global, command: &Command) -> anyhow::Result<i32> {
             ),
             BudgetAction::IncidentResolve {
                 incident_id,
+                amount_cents,
+                keep_paused,
+                note,
                 payload_json,
             } => {
                 let cid = resolve_company(global, None)?;
-                let body = parse_payload_json(payload_json)?;
+                let body = match (payload_json, amount_cents, keep_paused) {
+                    (Some(_), _, _) => parse_payload_json(payload_json)?,
+                    (None, Some(cents), _) => json!({
+                        "action": "raise_budget_and_resume",
+                        "amount": cents,
+                        "decisionNote": note,
+                    }),
+                    (None, None, true) => json!({ "action": "keep_paused", "decisionNote": note }),
+                    (None, None, false) => bail!("say --amount-cents or --keep-paused"),
+                };
                 print_value(
                     &client
                         .post_json(

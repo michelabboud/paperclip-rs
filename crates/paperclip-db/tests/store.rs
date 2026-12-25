@@ -15,6 +15,7 @@
 
 use std::future::Future;
 
+use paperclip_db::budgets::{Answer, BudgetChange, MONTHLY, Scope};
 use paperclip_db::{NewIssue, Store, StoreError};
 use paperclip_domain::{
     AdapterType, Agent, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, Company, CostEvent,
@@ -649,7 +650,10 @@ fn costs_are_idempotent_by_key_and_counted_once() {
         assert_eq!(retry_id, event_id);
 
         // Summary counts the charge exactly once.
-        let summary = store.cost_summary(company.id).await.expect("cost summary");
+        let summary = store
+            .cost_summary(company.id, (None, None))
+            .await
+            .expect("cost summary");
         assert_eq!(summary["totalAmountSubCents"], json!(AMOUNT));
 
         // The charge occurred now, so it is inside this month's spend.
@@ -1782,7 +1786,7 @@ fn cost_breakdowns_group_range_and_money_pin() {
         assert_eq!(ranged_openai["spendCentsExact"], json!("1.5000000"));
 
         let by_biller = store
-            .costs_by_biller(company.id, None, None)
+            .costs_by_biller(company.id, (None, None))
             .await
             .expect("by biller");
         let acme = by_biller
@@ -1791,6 +1795,26 @@ fn cost_breakdowns_group_range_and_money_pin() {
             .expect("acme row");
         assert_eq!(acme["providerCount"], json!(2));
         assert_eq!(acme["modelCount"], json!(2));
+        assert_eq!(acme["costCents"], json!(2.7));
+        assert_eq!(acme["subscriptionInputTokens"], json!(50));
+        assert_eq!(acme["subscriptionOutputTokens"], json!(5));
+
+        // Each report comes to the same sum.
+        let whole = store.cost_summary(company.id, (None, None)).await;
+        let whole = whole.expect("summary");
+        assert_eq!(whole["spendCentsExact"], json!("3.6000000"));
+        assert_eq!(whole["eventCount"], json!(4));
+        assert_eq!(whole["estimatedEventCount"], json!(1));
+        assert_eq!(whole["pricingComplete"], json!(true));
+        let by_agent = store.costs_by_agent(company.id, (None, None)).await;
+        let by_agent = by_agent.expect("by agent");
+        assert_eq!(by_agent.len(), 1);
+        assert_eq!(by_agent[0]["agentName"], json!("Spender"));
+        assert_eq!(by_agent[0]["costCents"], whole["spendCents"]);
+        assert_eq!(by_agent[0]["inputTokens"], json!(120));
+        assert_eq!(by_agent[0]["subscriptionInputTokens"], json!(50));
+        let recent = store.costs_by_agent(company.id, (Some(&since), None)).await;
+        assert_eq!(recent.expect("ranged")[0]["costCents"], json!(2.0));
 
         let by_project = store
             .costs_by_project(
@@ -1853,14 +1877,14 @@ fn budget_overview_counts_and_resolve_lifecycle() {
             .await
             .expect("pause agent");
         let policy = store
-            .upsert_budget_policy(
+            .set_budget(
                 company.id,
-                "agent",
-                &agent.id.to_string(),
-                "month",
-                1000,
-                80,
-                true,
+                (Scope::Agent, agent.id, MONTHLY),
+                &BudgetChange {
+                    cents: Some(1000),
+                    ..BudgetChange::default()
+                },
+                None,
             )
             .await
             .expect("policy");
@@ -1893,7 +1917,7 @@ fn budget_overview_counts_and_resolve_lifecycle() {
                 policy_id,
                 "agent",
                 &agent.id.to_string(),
-                "month",
+                MONTHLY,
                 start,
                 end,
                 "hard_stop",
@@ -1920,11 +1944,14 @@ fn budget_overview_counts_and_resolve_lifecycle() {
         );
         assert_eq!(overview["pendingApprovalCount"], json!(1));
 
-        let resolved = store
-            .resolve_budget_incident(company.id, incident_id)
-            .await
-            .expect("resolve");
-        assert_eq!(resolved["status"], json!("resolved"));
+        let keep = async |incident| {
+            store
+                .answer_incident(company.id, incident, Answer::KeepPaused, ("ann", None))
+                .await
+        };
+        let resolved = keep(incident_id).await.expect("resolve");
+        assert_eq!(resolved["status"], json!("dismissed"));
+        assert_eq!(resolved["approvalStatus"], json!("rejected"));
         assert!(resolved["resolvedAt"].is_string());
         assert!(
             store
@@ -1933,13 +1960,11 @@ fn budget_overview_counts_and_resolve_lifecycle() {
                 .expect("open after resolve")
                 .is_empty()
         );
-        let again = store
-            .resolve_budget_incident(company.id, incident_id)
+        let again = keep(incident_id)
             .await
             .expect_err("double resolve rejected");
         assert!(matches!(again, StoreError::Conflict(_)), "{again:?}");
-        let absent = store
-            .resolve_budget_incident(company.id, Uuid::now_v7())
+        let absent = keep(Uuid::now_v7())
             .await
             .expect_err("absent resolve rejected");
         assert!(matches!(absent, StoreError::NotFound(_)), "{absent:?}");

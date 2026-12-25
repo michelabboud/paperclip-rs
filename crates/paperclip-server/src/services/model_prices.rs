@@ -7,6 +7,9 @@
 
 use super::text_provider::Used;
 
+/// When these were the prices.
+pub const PRICES_OF: &str = "openai-2026-09-30, anthropic-2026-12-03";
+
 /// For each token, in the smallest unit of money here: reading, reading from
 /// the cache, writing to the cache, writing. A dollar for a million tokens is
 /// 1,000 of these for one.
@@ -85,6 +88,16 @@ pub fn price(provider: &str, model: &str, used: Used) -> Option<i64> {
         .try_fold(0_i64, |sum, one| sum.checked_add(one?))
 }
 
+/// Whether the prices of this very model are known, or only those of its family.
+pub fn is_listed(provider: &str, model: &str) -> bool {
+    let (list, model) = match provider {
+        "openai" => (OPENAI, model.to_owned()),
+        "anthropic" => (ANTHROPIC, model.trim().to_lowercase()),
+        _ => return false,
+    };
+    list.iter().any(|(name, _)| *name == model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +115,8 @@ mod tests {
         // The dearest of its family.
         let dear = 500 * 1_000 + 200 * 100 + 300 * 2_000 + 100 * 5_000;
         assert_eq!(price("anthropic", "claude-haiku-9", used), Some(dear));
+        assert!(!is_listed("anthropic", "claude-haiku-9"));
+        assert!(is_listed("anthropic", "Claude-Opus-5-5") && is_listed("openai", "gpt-6-sol"));
         assert_eq!(price("openai", "gpt-9", used), None);
         assert_eq!(price("google", "gemini-3-flash", used), None);
         assert_eq!(price("openai", "gpt-6-luna", Used::default()), None);

@@ -18,6 +18,7 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
 use paperclip_db::agent_settings::SettingsChange;
 use paperclip_db::assets::{Asset, Branding};
+use paperclip_db::budgets::{Answer, Scope};
 use paperclip_db::built_in_agents::NewBuiltIn;
 use paperclip_db::fast_responses::FastTurn;
 use paperclip_db::{
@@ -39,6 +40,7 @@ use crate::routes_access::assert_company_permission;
 use crate::routes_agent_instructions::{owner_of, reads_instructions, require_host_right};
 use crate::routes_agent_settings::{fingerprint, settings_as_read};
 use crate::routes_assets::{change_branding, company_with_logo, logo_id, require_logo, with_logo};
+use crate::routes_budgets::{amount, limit_month, monthly};
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
 use crate::services::agent_accounts;
@@ -452,13 +454,7 @@ async fn patch_company(
     let description = present_str(&body, "description")?;
     let status: Option<CompanyStatus> = opt_enum(&body, "status")?;
     let budget = opt_i64(&body, "budgetMonthlyCents")?;
-    if let Some(budget) = budget
-        && budget < 0
-    {
-        return Err(ApiError::validation(
-            "budgetMonthlyCents must not be negative",
-        ));
-    }
+    budget.map(amount).transpose()?;
     let require_board = opt_bool(&body, "requireBoardApprovalForNewAgents")?;
     let logo = body.get("logoAssetId").map(logo_id).transpose()?;
     if let Some(Some(logo)) = logo {
@@ -475,6 +471,11 @@ async fn patch_company(
             require_board,
         )
         .await?;
+    if let Some(cents) = budget {
+        // Only the board gets here with one.
+        let by = board_user_id(&actor);
+        limit_month(&state, cid, (Scope::Company, cid), cents, Some(&by)).await?;
+    }
     // Last, as the logo before is gone then.
     if let Some(logo) = logo {
         let change = Branding {
@@ -1383,7 +1384,7 @@ pub(crate) async fn hire(
     let title = present_str(&body, "title")?;
     let reports_to = present_uuid(&body, "reportsTo")?;
     let capabilities = present_str(&body, "capabilities")?;
-    let budget = opt_i64(&body, "budgetMonthlyCents")?;
+    let budget = agent_budget(&body)?;
     let appearance = present_appearance(&body)?;
     if appearance
         .as_ref()
@@ -1474,6 +1475,13 @@ pub(crate) async fn hire(
             return Err(err.into());
         }
     };
+    if let Some(cents) = budget.filter(|cents| *cents > 0) {
+        let by = actor.is_board().then_some(created_by.as_str());
+        // It is there already, and what it may spend holds also without this.
+        if let Err(err) = limit_month(state, cid, (Scope::Agent, agent.id), cents, by).await {
+            tracing::error!(agent_id = %agent.id, %err, "the budget of a new agent was not set");
+        }
+    }
     let entity = ("agent", agent.id);
     note_change(state, actor, cid, "agent.created", entity, &json!({})).await;
     Ok(agent)
@@ -1571,6 +1579,8 @@ pub(crate) async fn save_settings_with(
     change: SettingsChange,
 ) -> Result<paperclip_domain::Agent, ApiError> {
     let id = agent.id;
+    let by = change.by.user_id.clone();
+    let by = by.or_else(|| change.by.is_operator.then(|| "local-board".to_owned()));
     let status: Option<AgentStatus> = opt_enum(body, "status")?;
     // E: pending_approval is entered only via the hire gate, never PATCH.
     if status == Some(AgentStatus::PendingApproval) {
@@ -1618,7 +1628,7 @@ pub(crate) async fn save_settings_with(
         ),
         None => None,
     };
-    let budget = opt_i64(body, "budgetMonthlyCents")?;
+    let budget = agent_budget(body)?;
     let appearance = present_appearance(body)?;
     let picture = appearance
         .as_ref()
@@ -1669,35 +1679,25 @@ pub(crate) async fn save_settings_with(
     };
     // Also when it is the same: the limit may be missing.
     if let Some(cents) = budget {
-        limit_spending(state, agent, cents).await?;
+        let of = (Scope::Agent, id);
+        limit_month(state, agent.company_id, of, cents, by.as_deref()).await?;
+        // It can be paused for it now, or go on.
+        return Ok(state.store.get_agent(id).await?);
     }
     Ok(updated)
+}
+
+/// What an agent may spend in a month, when that is said.
+fn agent_budget(body: &Value) -> Result<Option<i64>, ApiError> {
+    let budget = opt_i64(body, "budgetMonthlyCents")?;
+    // One below zero is refused as a conflict later on.
+    budget.filter(|cents| *cents > 0).map(amount).transpose()?;
+    Ok(budget)
 }
 
 /// Nothing but an approval lets an agent out of waiting for one.
 fn waits_for_approval() -> ApiError {
     ApiError::conflict("The agent waits for its approval; approve or terminate it")
-}
-
-/// The limit that goes with an agent's monthly budget.
-pub(crate) async fn limit_spending(
-    state: &AppState,
-    agent: &paperclip_domain::Agent,
-    monthly_cents: i64,
-) -> Result<(), ApiError> {
-    state
-        .store
-        .upsert_budget_policy(
-            agent.company_id,
-            "agent",
-            &agent.id.to_string(),
-            "month",
-            monthly_cents,
-            80,
-            monthly_cents > 0,
-        )
-        .await?;
-    Ok(())
 }
 
 pub(crate) async fn patch_agent(
@@ -1810,12 +1810,8 @@ async fn patch_agent_budget(
     let agent = fetch_agent(&state.store, id).await?;
     require_company_board(&actor, agent.company_id)?;
     object(&body)?;
-    let monthly_cents = opt_i64(&body, "monthlyCents")?
-        .ok_or_else(|| ApiError::validation("missing or invalid required field: monthlyCents"))?;
-    if monthly_cents < 0 {
-        return Err(ApiError::validation("monthlyCents must not be negative"));
-    }
-    let updated = state
+    let monthly_cents = monthly(&body)?;
+    state
         .store
         .update_agent(
             id,
@@ -1829,9 +1825,17 @@ async fn patch_agent_budget(
             },
         )
         .await?;
-    // Phase 9 B1 additive side-write: also upsert the agent policy
-    // row. Response is unchanged; a failed side-write is loud.
-    limit_spending(&state, &agent, monthly_cents).await?;
+    let (company, by) = (agent.company_id, board_user_id(&actor));
+    limit_month(
+        &state,
+        company,
+        (Scope::Agent, id),
+        monthly_cents,
+        Some(&by),
+    )
+    .await?;
+    // It can be paused for it now, or go on.
+    let updated = state.store.get_agent(id).await?;
     let details = json!({ "changedKeys": ["budgetMonthlyCents"] });
     let entity = ("agent", id);
     note_change(
@@ -1917,7 +1921,7 @@ async fn agent_pause(
     if agent.status == AgentStatus::PendingApproval {
         return Err(waits_for_approval());
     }
-    transition_agent(
+    let paused = transition_agent(
         &state,
         &actor,
         &id,
@@ -1925,7 +1929,9 @@ async fn agent_pause(
         AgentStatus::Paused,
         "agent.paused",
     )
-    .await
+    .await?;
+    state.store.hold_by_hand(uuid).await?;
+    Ok(paused)
 }
 
 pub(crate) async fn agent_resume(
@@ -2747,6 +2753,23 @@ async fn decide(
             return Err(ApiError::unauthorized("authentication required"));
         }
     };
+    // A budget that was used up needs another amount, which nobody says here.
+    let is_answer = matches!(
+        decision,
+        ApprovalStatus::Approved | ApprovalStatus::Rejected
+    );
+    let used_up = match is_answer {
+        true => {
+            let company = state.store.get_approval(id).await?.company_id;
+            state.store.incident_asked_by(company, id).await?
+        }
+        false => None,
+    };
+    if used_up.is_some() && decision == ApprovalStatus::Approved {
+        return Err(ApiError::conflict(
+            "Raise the budget instead: it was used up, and nothing goes on without another amount",
+        ));
+    }
     let decided = match state
         .store
         .decide_approval(id, decision, &decided_by, note)
@@ -2797,6 +2820,17 @@ async fn decide(
     // it. The decision itself is already durable; a hook failure is
     // logged loudly but does not un-decide the approval.
     apply_hire_hook(state, &decided).await;
+    // Whoever says no to more keeps it paused.
+    if let Some(incident) = used_up {
+        let by = (decided_by.as_str(), note);
+        let kept =
+            state
+                .store
+                .answer_incident(decided.company_id, incident, Answer::KeepPaused, by);
+        if let Err(err) = kept.await {
+            tracing::error!(%err, %incident, "a budget that stays used up was not closed");
+        }
+    }
     // C: an approved budget override resumes the requesting agent.
     if decided.approval_type == ApprovalType::BudgetOverrideRequired
         && decided.status == ApprovalStatus::Approved

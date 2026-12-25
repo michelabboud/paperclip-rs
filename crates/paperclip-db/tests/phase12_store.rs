@@ -1217,7 +1217,7 @@ fn import_apply_projects_happy_skip_and_rollback() {
             "workspaces": [
                 { "key": "ws-main", "name": "Main", "cwd": "/tmp/ws", "is_primary": true },
             ],
-            "execution_workspace_policy": { "defaultWorkspaceId": "ws-main" },
+            "execution_workspace_policy": { "defaultProjectWorkspaceKey": "ws-main" },
         })];
         let out = store
             .import_apply_atomic(
@@ -1264,7 +1264,7 @@ fn import_apply_projects_happy_skip_and_rollback() {
         .map(|id| json!(id))
         .collect();
         assert_eq!(workspaces.len(), 1);
-        assert_eq!(policy["defaultWorkspaceId"], workspaces[0]);
+        assert_eq!(policy["defaultProjectWorkspaceId"], workspaces[0]);
         // Secret env minted a project binding.
         let binding_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM company_secret_bindings \

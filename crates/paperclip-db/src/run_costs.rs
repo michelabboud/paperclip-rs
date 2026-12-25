@@ -145,7 +145,11 @@ fn bill(usage: &Value, is_model: bool) -> Bill {
         biller: word(&usage["biller"]).unwrap_or_else(|| provider.clone()),
         provider,
         billing,
-        status: if is_unpriced { "unpriced" } else { "reported" },
+        status: match usage["costStatus"].as_str() {
+            _ if is_unpriced => "unpriced",
+            Some("estimated") => "estimated",
+            _ => "reported",
+        },
         parts,
     }
 }
@@ -192,7 +196,8 @@ pub(super) async fn add_spent_on(
 
 impl Store {
     /// Book what a run cost. False is one with nothing to book: it is not
-    /// over, or was booked before.
+    /// over, or was booked before. Whoever does this lets the budgets be judged
+    /// after.
     pub async fn book_run(&self, run: Uuid) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
         let sql = format!(
@@ -220,6 +225,8 @@ impl Store {
             _ => opt_text(&row, "issue_id")?,
         };
         let project = word(&scope["projectId"]);
+        let pricing = usage["pricingProvenance"].as_object();
+        let pricing = pricing.map(|pricing| json!(pricing).to_string());
         let mut spent = 0_i64;
         for (key, part) in &bill.parts {
             let key = format!("heartbeat:{run}:{key}");
@@ -233,10 +240,10 @@ impl Store {
                    heartbeat_run_id, idempotency_key, receipt_hash, provider, biller, billing_type, \
                    cost_status, model, input_tokens, cached_input_tokens, output_tokens, \
                    amount_sub_cents, reported_amount_sub_cents, provider_request_id, occurred_at, \
-                   created_at, subscription_id) \
+                   created_at, pricing_json, subscription_id) \
                  VALUES (?, ?, ?, (SELECT id FROM issues WHERE id = ? AND company_id = ?), \
                    (SELECT id FROM projects WHERE id = ? AND company_id = ?), \
-                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
                    (SELECT id FROM ai_subscriptions WHERE id = ? AND company_id = ?)) \
                  ON CONFLICT (company_id, idempotency_key) DO NOTHING",
             )
@@ -263,6 +270,7 @@ impl Store {
             .bind(word(&usage["providerRequestId"]))
             .bind(at.clone())
             .bind(fmt_time(now()))
+            .bind(pricing.clone())
             .bind(word(&usage["subscriptionId"]))
             .bind(company.clone())
             .execute(&mut *tx)
@@ -272,6 +280,7 @@ impl Store {
             }
         }
         add_spent_on(&mut tx, &company, Some(&agent), spent).await?;
+        super::budgets::let_go_on(&mut tx, &run.to_string(), "settled").await?;
         // Nothing was counted elsewhere before: earlier costs are booked, too.
         sqlx::query(
             "INSERT INTO accounting_runtime_baselines (agent_id, company_id, amount_sub_cents, \
@@ -296,6 +305,32 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// What a session of an agent had used after the last of its other runs, for
+    /// a program that tells of all of it.
+    pub async fn session_totals(
+        &self,
+        (company, agent, run): (Uuid, Uuid, Uuid),
+        session: &str,
+    ) -> StoreResult<Option<Value>> {
+        let totals: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(usage_json, '$.sessionTotals') FROM heartbeat_runs \
+             WHERE company_id = ? AND agent_id = ? AND id <> ? \
+               AND CASE WHEN json_valid(usage_json) \
+                 THEN json_extract(usage_json, '$.sessionTotals.session') END = ? \
+             ORDER BY COALESCE(finished_at, created_at) DESC, id DESC LIMIT 1",
+        )
+        .bind(company.to_string())
+        .bind(agent.to_string())
+        .bind(run.to_string())
+        .bind(session.to_owned())
+        .fetch_optional(self.pool())
+        .await?;
+        totals
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|err| StoreError::InvalidData("usage_json".to_owned(), err.to_string()))
     }
 
     /// Keep what a run reported that this server could not end itself, as when

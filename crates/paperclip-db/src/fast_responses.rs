@@ -9,7 +9,7 @@ use sqlx::{AnyConnection, Row as _};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::agent_timers::spent_on;
+use super::budgets::block_on;
 use super::decision_model::LAST_DAY;
 use super::model_calls::{
     Booking, INTERRUPTED, Kind, Opened, Receipt, Settled, book_on, is_given_on, is_same_on,
@@ -493,7 +493,7 @@ impl Store {
         {
             return Ok(None);
         }
-        let spent = spent_on(&mut tx, request.company, request.agent, started_at).await?;
+        let spent = block_on(&mut tx, request.company, request.agent, started_at).await?;
         if spent.is_some() {
             return Ok(None);
         }

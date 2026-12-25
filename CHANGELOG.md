@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- Budgets hold: that of the company, of an agent and of a project each count for all
+  runs, for a month or for all time. `reservationCents` holds money for a run while it
+  works, so that several at once do not pass a limit together. There is a warning
+  before the end, then a stop with a question to the board, and after a raise or in the
+  next month work goes on. An answer to a used-up budget says `raise_budget_and_resume`
+  with an amount, or `keep_paused`.
+- Until now the limit of an agent, and one of the company set with
+  `budget policy-upsert`, counted only for the runs of a timer. They count for all runs
+  after this update, so look at them first.
+- Agents that work over ACP (`engine: "acp"`) use the model and effort of their
+  settings, which were passed over before. What they cost is booked, also when they
+  are stopped. A Codex session that is named in the settings can go on.
+- The pages of costs show all they are made for: money, budget and tokens of each
+  agent, model and provider, for a period. Without one, a report is of this month.
+  `GET …/costs/by-agent` answers a list.
+- Runs of Codex that are paid by use, and those of Claude that were stopped, are
+  booked with an estimate from the list prices, so that budgets count them. A run
+  of Codex that goes on with a session counts only what it used itself.
+- A date as the end of a period of a cost report covers that day in all reports, and
+  a wrong period is answered with 400.
+- A key of a person that is only for some things tests no agent with an AI account.
+- A new agent can be tested with an AI account of the company before it is made, by
+  whoever may give it that account.
+- The limits of a ChatGPT plan are shown also when no agent used it for days: the
+  server renews its sign-in then.
+- A company can be brought in from a public repository on GitHub, by its address, a
+  folder in it, or a branch, tag or commit.
+- An export of a company is a package now, with its agents, their instructions, its
+  skills, logo and pictures, and can be brought in again here or in the original.
+  Projects, tasks with all they have, and routines come along when they are
+  asked for, as far as whoever exports may open them.
 - Skills of a package come along when it is brought in, and its agents have those
   that the package gives them. The rules of the company for skills count here too.
 - Attachments, pictures in texts and the logo of a package come along when it is

@@ -12,7 +12,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{get, post, put};
 use paperclip_db::channel_posts::{NewPost, Posted};
 use paperclip_db::channels::ChannelRef;
 use paperclip_db::program_changes::ProgramChange;
@@ -123,19 +123,6 @@ pub fn routes() -> axum::Router<AppState> {
             get(issue_cost_summary),
         )
         .route("/api/issues/{id}/cost-summary", get(issue_cost_subtree))
-        .route(
-            "/api/companies/{cid}/budgets/overview",
-            get(budget_overview),
-        )
-        .route(
-            "/api/companies/{cid}/budgets/policies",
-            post(upsert_budget_policy),
-        )
-        .route(
-            "/api/companies/{cid}/budget-incidents/{incidentId}/resolve",
-            post(resolve_budget_incident),
-        )
-        .route("/api/companies/{cid}/budgets", patch(patch_company_budget))
         .route("/api/companies/{cid}/cost-events", post(create_cost_event))
         // Phase 10 Tier B2 finance events (board-only; migration
         // 0021). CLI finance verbs stay deferred loud.
@@ -672,12 +659,6 @@ impl PatchIssueBody {
             || self.workspace_selection.is_some()
             || self.inherit_execution_workspace_from_issue_id.is_some()
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BudgetBody {
-    monthly_cents: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -3163,14 +3144,13 @@ async fn cost_summary(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
-    let summary = state
-        .store
-        .cost_summary(cid)
-        .await
-        .map_err(ApiError::from)?;
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let period = (from.as_deref(), to.as_deref());
+    let summary = state.store.cost_summary(cid, period).await?;
     Ok(json_response(StatusCode::OK, summary))
 }
 
@@ -3178,62 +3158,14 @@ async fn costs_by_agent(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
-    let summary = state
-        .store
-        .cost_summary(cid)
-        .await
-        .map_err(ApiError::from)?;
-    let by_agent = summary
-        .get("byAgent")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    Ok(json_response(
-        StatusCode::OK,
-        json!({ "byAgent": by_agent }),
-    ))
-}
-
-async fn patch_company_budget(
-    State(state): State<AppState>,
-    actor: Actor,
-    Path(cid): Path<String>,
-    Json(body): Json<BudgetBody>,
-) -> HandlerResult {
-    let cid = path_uuid(&cid)?;
-    actor.require_company(cid)?;
-    actor.require_board()?;
-    let Some(monthly_cents) = body.monthly_cents else {
-        return Err(validation("monthlyCents is required"));
-    };
-    if monthly_cents < 0 {
-        return Err(validation("monthlyCents must not be negative"));
-    }
-    let company = state
-        .store
-        .set_company_budget(cid, monthly_cents)
-        .await
-        .map_err(ApiError::from)?;
-    // Phase 9 B1 additive side-write: also upsert the company policy
-    // row. Response is unchanged; a failed side-write is loud.
-    state
-        .store
-        .upsert_budget_policy(
-            cid,
-            "company",
-            &cid.to_string(),
-            "month",
-            monthly_cents,
-            80,
-            monthly_cents > 0,
-        )
-        .await
-        .map_err(ApiError::from)?;
-    let value = serde_json::to_value(&company)
-        .map_err(|e| ApiError::internal(format!("company serialize: {e}")))?;
-    Ok(json_response(StatusCode::OK, value))
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let period = (from.as_deref(), to.as_deref());
+    let rows = state.store.costs_by_agent(cid, period).await?;
+    Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
 async fn create_cost_event(
@@ -3365,6 +3297,7 @@ async fn create_cost_event(
         .record_cost(&event)
         .await
         .map_err(ApiError::from)?;
+    crate::services::run_costs::judge(&state.store, cid).await;
     Ok(json_response(
         StatusCode::CREATED,
         json!({ "id": id.to_string() }),
@@ -3483,10 +3416,22 @@ pub(crate) fn parse_cost_limit(query: &HashMap<String, String>) -> Result<usize,
     }
 }
 
-/// Date bound for cost reports (W2-26): a calendar date lands at
-/// UTC midnight on either side; anything else must be RFC 3339
-/// with an offset. Failures are 400 `invalid '<field>' date`
-/// (unlike the finance parser's 422 end-of-day normalization).
+/// How many rows of a report of costs are told: all, unless less is asked for.
+/// Those that are left out would be missing from its sums.
+fn most_costs(query: &HashMap<String, String>) -> Result<usize, ApiError> {
+    let is_said = query.get("limit").is_some_and(|raw| !raw.trim().is_empty());
+    if is_said {
+        parse_cost_limit(query)
+    } else {
+        Ok(usize::MAX)
+    }
+}
+
+/// Date bound for cost reports (W2-26): a calendar date begins at
+/// UTC midnight, and as `to` it covers its whole day (in TS it ends
+/// before that day); anything else must be RFC 3339 with an offset.
+/// Failures are 400 `invalid '<field>' date` (the finance parser's
+/// are 422).
 fn report_date_bound(raw: &str, field: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     let invalid = || ApiError::bad_request(format!("invalid '{field}' date"));
@@ -3496,8 +3441,13 @@ fn report_date_bound(raw: &str, field: &str) -> Result<String, ApiError> {
             &time::macros::format_description!("[year]-[month]-[day]"),
         )
     {
+        let at = if field == "to" {
+            "23:59:59.999"
+        } else {
+            "00:00:00.000"
+        };
         return Ok(format!(
-            "{}T00:00:00.000Z",
+            "{}T{at}Z",
             date.format(&time::macros::format_description!("[year]-[month]-[day]"))
                 .map_err(|_| invalid())?
         ));
@@ -3767,14 +3717,14 @@ async fn costs_by_agent_model(
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     require_board_company(&actor, cid)?;
-    let (from, to) = parse_cost_range(&query)?;
-    let limit = parse_cost_limit(&query)?;
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let most = most_costs(&query)?;
     let mut rows = state
         .store
         .costs_by_agent_model(cid, from.as_deref(), to.as_deref())
         .await
         .map_err(ApiError::from)?;
-    rows.truncate(limit);
+    rows.truncate(most);
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
@@ -3786,14 +3736,14 @@ async fn costs_by_provider(
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     require_board_company(&actor, cid)?;
-    let (from, to) = parse_cost_range(&query)?;
-    let limit = parse_cost_limit(&query)?;
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let most = most_costs(&query)?;
     let mut rows = state
         .store
-        .costs_by_provider(cid, from.as_deref(), to.as_deref())
+        .costs_by_provider(cid, (from.as_deref(), to.as_deref()))
         .await
         .map_err(ApiError::from)?;
-    rows.truncate(limit);
+    rows.truncate(most);
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
@@ -3805,14 +3755,14 @@ async fn costs_by_biller(
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     require_board_company(&actor, cid)?;
-    let (from, to) = parse_cost_range(&query)?;
-    let limit = parse_cost_limit(&query)?;
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let most = most_costs(&query)?;
     let mut rows = state
         .store
-        .costs_by_biller(cid, from.as_deref(), to.as_deref())
+        .costs_by_biller(cid, (from.as_deref(), to.as_deref()))
         .await
         .map_err(ApiError::from)?;
-    rows.truncate(limit);
+    rows.truncate(most);
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
@@ -3824,8 +3774,8 @@ async fn costs_by_project(
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     require_board_company(&actor, cid)?;
-    let (from, to) = parse_cost_range(&query)?;
-    let limit = parse_cost_limit(&query)?;
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let most = most_costs(&query)?;
     let scope =
         read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
     let mut rows = state
@@ -3833,7 +3783,7 @@ async fn costs_by_project(
         .costs_by_project(cid, &scope, from.as_deref(), to.as_deref())
         .await
         .map_err(ApiError::from)?;
-    rows.truncate(limit);
+    rows.truncate(most);
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
@@ -3966,124 +3916,6 @@ async fn issue_cost_summary(
         .await
         .map_err(ApiError::from)?;
     Ok(json_response(StatusCode::OK, summary))
-}
-
-async fn budget_overview(
-    State(state): State<AppState>,
-    actor: Actor,
-    Path(cid): Path<String>,
-) -> HandlerResult {
-    let cid = path_uuid(&cid)?;
-    require_board_company(&actor, cid)?;
-    let overview = state
-        .store
-        .budget_overview(cid)
-        .await
-        .map_err(ApiError::from)?;
-    Ok(json_response(StatusCode::OK, overview))
-}
-
-/// How long a limit is for when nothing is said.
-const MONTHLY: &str = "calendar_month_utc";
-/// `month` is what the short routes for a budget write.
-const WINDOW_KINDS: [&str; 3] = [MONTHLY, "month", "lifetime"];
-
-pub(crate) async fn upsert_budget_policy(
-    State(state): State<AppState>,
-    actor: Actor,
-    Path(cid): Path<String>,
-    Json(body): Json<Value>,
-) -> HandlerResult {
-    let cid = path_uuid(&cid)?;
-    require_board_company(&actor, cid)?;
-    let scope_type = body
-        .get("scopeType")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| validation("scopeType is required"))?;
-    if !matches!(scope_type, "company" | "agent" | "project") {
-        return Err(validation(format!(
-            "invalid scopeType {scope_type:?} (expected company, agent or project)"
-        )));
-    }
-    let scope_id = body
-        .get("scopeId")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| validation("scopeId is required"))?;
-    if Uuid::parse_str(scope_id).is_err() {
-        return Err(validation("scopeId must be a UUID"));
-    }
-    if let Some(metric) = body.get("metric").and_then(|v| v.as_str())
-        && metric != "billed_cents"
-    {
-        return Err(validation(format!(
-            "invalid metric {metric:?} (expected billed_cents)"
-        )));
-    }
-    let window_kind = body
-        .get("windowKind")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(MONTHLY);
-    if !WINDOW_KINDS.contains(&window_kind) {
-        return Err(validation(format!(
-            "invalid windowKind {window_kind:?} (expected {MONTHLY} or lifetime)"
-        )));
-    }
-    let amount_cents = body
-        .get("amountCents")
-        .or_else(|| body.get("amount"))
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| validation("amountCents is required"))?;
-    if amount_cents < 0 {
-        return Err(validation("amountCents must not be negative"));
-    }
-    let warn_percent = match body.get("warnPercent") {
-        None => 80,
-        Some(v) => v
-            .as_i64()
-            .filter(|n| (1..=99).contains(n))
-            .ok_or_else(|| validation("warnPercent must be an integer in 1..=99"))?,
-    };
-    let hard_stop = body
-        .get("hardStopEnabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(amount_cents > 0);
-    let policy = state
-        .store
-        .upsert_budget_policy(
-            cid,
-            scope_type,
-            scope_id,
-            window_kind,
-            amount_cents,
-            warn_percent,
-            hard_stop,
-        )
-        .await
-        .map_err(ApiError::from)?;
-    Ok(json_response(StatusCode::OK, policy))
-}
-
-async fn resolve_budget_incident(
-    State(state): State<AppState>,
-    actor: Actor,
-    Path((cid, incident_id)): Path<(String, String)>,
-    Json(_body): Json<Value>,
-) -> HandlerResult {
-    let cid = path_uuid(&cid)?;
-    require_board_company(&actor, cid)?;
-    let incident_id = path_uuid(&incident_id)?;
-    // Status flip only: approval/attention side-effects are deferred
-    // loud (contract section 8.3); body fields beyond this endpoint
-    // are accepted and ignored this phase.
-    let incident = state
-        .store
-        .resolve_budget_incident(cid, incident_id)
-        .await
-        .map_err(ApiError::from)?;
-    Ok(json_response(StatusCode::OK, incident))
 }
 
 // -- Phase 10 Tier B2 finance events (board-only) -------------------------

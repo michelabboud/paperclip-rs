@@ -32,8 +32,9 @@ const SETTLED: time::Duration = time::Duration::minutes(1);
 /// How long somebody waits for whoever renews.
 const WAIT: Duration = Duration::from_secs(30);
 const LOOK_AGAIN: Duration = Duration::from_millis(500);
-/// For the renewals that go on when the server is told to stop.
-const DRAIN: Duration = Duration::from_secs(35);
+/// For the renewals that go on when the server is told to stop. One of ChatGPT
+/// may take a minute, and is saved then.
+const DRAIN: Duration = Duration::from_secs(75);
 
 /// Those that go on, whoever waits for them.
 static RENEWING: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
@@ -334,7 +335,7 @@ pub async fn finish() {
     if tokio::time::timeout(DRAIN, RENEWING.wait()).await.is_err() {
         tracing::error!(
             remaining = RENEWING.len(),
-            "GitHub sign-ins were not renewed in time. Those have to sign in again"
+            "sign-ins were not renewed in time. Those have to sign in again"
         );
     }
 }

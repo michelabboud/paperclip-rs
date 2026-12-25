@@ -171,8 +171,8 @@ pub(crate) struct Account {
     /// Who may use it.
     pub(crate) person: String,
     pub(crate) who: Opener,
-    /// It is theirs, and the agent may not use it yet.
-    pub(crate) is_trial: bool,
+    /// Which agent has to have it, as one that is only tried need not yet.
+    pub(crate) agent: ForAgent,
 }
 
 /// A folder of its own for a test, which goes with it.
@@ -365,7 +365,7 @@ async fn account_of(state: &AppState, trial: &mut Trial) -> Result<Option<Chosen
     let Some(Account {
         named,
         person,
-        is_trial,
+        agent,
         ..
     }) = &trial.account
     else {
@@ -373,10 +373,7 @@ async fn account_of(state: &AppState, trial: &mut Trial) -> Result<Option<Chosen
     };
     let asking = Asking {
         company: trial.company,
-        agent: match trial.agent.filter(|_| !is_trial) {
-            Some(agent) => ForAgent::One(agent),
-            None => ForAgent::New,
-        },
+        agent: *agent,
         person: Some(person),
         is_local: state.config.is_local_trusted(),
         adapter: trial.kind,

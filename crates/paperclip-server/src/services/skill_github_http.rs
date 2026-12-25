@@ -660,6 +660,14 @@ impl GitSkillSnapshot for OwnedPermitSnapshot {
         self.inner.read_blob(e, cancel).await
     }
 
+    async fn read_large(
+        &self,
+        e: &TreeEntry,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, ScanError> {
+        self.inner.read_large(e, cancel).await
+    }
+
     async fn read_blobs(
         &self,
         es: &[TreeEntry],

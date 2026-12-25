@@ -241,6 +241,14 @@ pub(crate) mod tests {
         person: &crate::auth::Actor,
         why: &Value,
     ) -> HeartbeatRun {
+        let run = waits_for(w, task, person, why).await;
+        let done = runs_next(w).await;
+        assert_eq!(done.id, run);
+        done
+    }
+
+    /// Have a run on this task wait to begin.
+    async fn waits_for(w: &World, task: Uuid, person: &crate::auth::Actor, why: &Value) -> Uuid {
         let (agent, text) = (w.writer.to_string(), task.to_string());
         w.run(
             "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
@@ -267,19 +275,20 @@ pub(crate) mod tests {
             &[&person, &id],
         )
         .await;
-        let done = runs_next(w).await;
-        assert_eq!(done.id, run.id);
-        done
+        run.id
     }
 
     /// Run what is queued first.
     pub(crate) async fn runs_next(w: &World) -> HeartbeatRun {
+        runs_until(w, &CancellationToken::new()).await
+    }
+
+    async fn runs_until(w: &World, on: &CancellationToken) -> HeartbeatRun {
         let store = &w.state.store;
         let host = RunHost::at(&w.state.config.paperclip_home);
         let provider = global_provider(&w.state.config).ok();
-        let (types, on) = (Registry::new(), CancellationToken::new());
-        let done =
-            run_once_with_shutdown(store, &types, w.writer, None, provider, Some(&host), &on);
+        let types = Registry::new();
+        let done = run_once_with_shutdown(store, &types, w.writer, None, provider, Some(&host), on);
         done.await.unwrap().expect("one queued run").run
     }
 
@@ -356,6 +365,112 @@ pub(crate) mod tests {
         let why = run.error.unwrap();
         assert!(why.contains("choose your personal default"), "{why}");
         assert!(!told.exists());
+    }
+
+    #[tokio::test]
+    async fn a_run_that_goes_on_with_a_session_pays_only_for_itself() {
+        // It tells what the whole session used, as Codex does.
+        let does = "echo x >> \"$(dirname \"$0\")/times\"\n\
+            t=$(wc -l < \"$(dirname \"$0\")/times\")\n\
+            echo '{\"type\":\"thread.started\",\"thread_id\":\"talk-1\"}'\n\
+            echo '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}'\n\
+            echo \"{\\\"type\\\":\\\"turn.completed\\\",\\\"usage\\\":{\\\"input_tokens\\\":$((t * 1000)),\
+            \\\"cached_input_tokens\\\":$((t * 200)),\\\"output_tokens\\\":$((t * 100))}}\"";
+        let (w, told) = world("codex_local", does).await;
+        w.run(
+            "UPDATE agents SET adapter_config = json_set(adapter_config, '$.model', 'gpt-6-sol')",
+            &[],
+        )
+        .await;
+        names(&w, own("openai")).await;
+        let body = json!({
+            "provider": "openai", "method": "api_key", "name": "Mine",
+            "ownership": "personal", "apiKey": "key-of-ann", "allAgents": true,
+        });
+        let saved = post(&w.state, w.ann.clone(), w.company, body);
+        saved.await.unwrap();
+        let task = w.task("Do it", "todo", &w.ann, false).await;
+        for times in 1..4 {
+            let run = works_on(&w, task, &w.ann, &json!({})).await;
+            assert_eq!(run.status, HeartbeatRunStatus::Succeeded, "{:?}", run.error);
+            let said = std::fs::read_to_string(&told).unwrap();
+            assert_eq!(said.contains("resume talk-1"), times > 1, "{said}");
+        }
+        type Booked = (i64, i64, i64, i64, String, Option<String>);
+        let booked: Vec<Booked> = sqlx::query_as(
+            "SELECT input_tokens, cached_input_tokens, output_tokens, amount_sub_cents, \
+               cost_status, pricing_json FROM cost_events",
+        )
+        .fetch_all(w.state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(booked.len(), 3, "{booked:?}");
+        // 800 x $2, 200 x $0.2 and 100 x $10, each for a million.
+        for (input, cached, output, sum, status, pricing) in &booked {
+            assert_eq!((*input, *cached, *output), (800, 200, 100), "{booked:?}");
+            assert_eq!((*sum, status.as_str()), (2_640_000, "estimated"));
+            assert!(pricing.as_ref().unwrap().contains("rate_card"));
+        }
+        let spent: i64 = sqlx::query_scalar("SELECT spent_sub_cents FROM companies WHERE id = ?")
+            .bind(w.company.to_string())
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(spent, 3 * 2_640_000);
+
+        // Nothing is known of the runs before, as they are from an older server.
+        w.run(
+            "UPDATE heartbeat_runs SET usage_json = json_remove(usage_json, '$.sessionTotals')",
+            &[],
+        )
+        .await;
+        for status in ["unpriced", "estimated"] {
+            let run = works_on(&w, task, &w.ann, &json!({})).await;
+            let booked: (String, i64) = sqlx::query_as(
+                "SELECT cost_status, amount_sub_cents FROM cost_events WHERE heartbeat_run_id = ?",
+            )
+            .bind(run.id.to_string())
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+            let sum = if status == "estimated" { 2_640_000 } else { 0 };
+            assert_eq!(booked, (status.to_owned(), sum));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_is_called_off_before_it_has_its_account_starts_nothing() {
+        let (w, told) = world("claude_local", TALKS).await;
+        names(&w, own("anthropic")).await;
+        let body = json!({
+            "provider": "anthropic", "method": "api_key", "name": "Mine",
+            "ownership": "personal", "apiKey": "key-of-ann", "agentIds": [w.writer],
+        });
+        let saved = post(&w.state, w.ann.clone(), w.company, body);
+        let saved = saved.await.unwrap();
+        let task = w.task("Do it", "todo", &w.ann, false).await;
+        let run = waits_for(&w, task, &w.ann, &json!({})).await;
+        // Its sign-in is just renewed.
+        let grant = saved["grantId"].as_str().unwrap();
+        let turn = super::super::plan_renewal::turn_of(grant).await;
+        let on = CancellationToken::new();
+        let owner = Owner::new(&w.state.config.paperclip_home, w.company, w.writer);
+        let folder = owner.account_of(run);
+        let stops = async {
+            let waits = async {
+                while !folder.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(20), waits);
+            waited.await.expect("it should get as far as its account");
+            on.cancel();
+        };
+        let (done, ()) = tokio::join!(runs_until(&w, &on), stops);
+        drop(turn);
+        assert_eq!(done.id, run);
+        assert_ne!(done.status, HeartbeatRunStatus::Succeeded);
+        assert!(!told.exists() && !folder.exists());
     }
 
     #[tokio::test]
@@ -676,12 +791,35 @@ pub(crate) mod tests {
         }
         let refused = hires(&key, own("anthropic")).await.unwrap_err();
         assert_eq!(refused.status(), 403);
+        let body = json!({ "aiConnection": own("anthropic") });
+        let refused = w.tests(&key, "claude_local", body).await.unwrap_err();
+        assert_eq!(refused.status(), 403);
+        // Nor that of an agent that has one.
+        let body = json!({ "agentId": first });
+        let refused = w.tests(&key, "claude_local", body).await.unwrap_err();
+        assert!(refused.to_string().contains("Scoped"), "{refused}");
+        // One that is there has to have the account, also for who could give it.
+        let without = hires(&w.ann, Value::Null).await.unwrap();
+        let body = json!({ "agentId": without, "aiConnection": one(&shared, "shared") });
+        let told = w.tests(&w.ann, "claude_local", body).await.unwrap();
+        assert!(
+            told.to_string().contains("ai_connection_unavailable"),
+            "{told}"
+        );
         hires(&key, Value::Null).await.unwrap();
     }
 
     #[tokio::test]
     async fn only_some_give_a_new_agent_an_account_of_the_company() {
         let (w, _) = world("claude_local", "true").await;
+        let base = w.state.config.paperclip_home.join("work");
+        let (program, given) = (base.join("claude"), base.join("given"));
+        let script = format!(
+            "#!/bin/sh\ncat > /dev/null\necho \"$ANTHROPIC_API_KEY\" > '{}'\n",
+            given.display()
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
         let store = &w.state.store;
         let company = store.get_company(w.company).await.unwrap();
         let body = json!({
@@ -698,10 +836,23 @@ pub(crate) mod tests {
             });
             let body = json!({
                 "name": "New", "adapterType": "claude_local",
-                "runtimeConfig": { SETTING: account },
+                "runtimeConfig": { SETTING: &account },
             });
             let new = crate::routes_core::hire(&w.state, &w.ben, &company, body, None).await;
-            new.map_or_else(|err| err.status().as_u16(), |_| 200)
+            let made = new.map_or_else(|err| err.status().as_u16(), |_| 200);
+            // The test of the same settings goes with it.
+            let _ = std::fs::remove_file(&given);
+            let body = json!({ "aiConnection": account, "adapterConfig": { "command": program } });
+            match w.tests(&w.ben, "claude_local", body).await {
+                Err(err) => assert_eq!(err.status().as_u16(), made),
+                Ok(told) => {
+                    let is_refused = told.to_string().contains("ai_connection_unavailable");
+                    assert_eq!(is_refused, made == 403, "{told}");
+                    let given = std::fs::read_to_string(&given).unwrap_or_default();
+                    assert_eq!(given.contains("for-all"), made == 200, "{told}");
+                }
+            }
+            made
         };
         let ben = board_user_id(&w.ben);
         let is_a = async |role: &str| {

@@ -13,6 +13,9 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::model_prices::{PRICES_OF, is_listed, price};
+use super::text_provider::Used;
+
 /// How often it is looked for runs that could not be booked, or were left so by
 /// a server that stopped.
 const EVERY: Duration = Duration::from_secs(60);
@@ -24,6 +27,10 @@ const LONGEST_WAIT: Duration = Duration::from_secs(2);
 /// Paid by what is used.
 const METERED: &str = "metered_api";
 const UNKNOWN: &str = "unknown";
+/// What a run is said to have used is of earlier ones, too.
+const WHOLE_SESSION: &str = "session";
+/// It used more than it is said to.
+const LAST_REQUEST: &str = "last_request";
 
 type Env = BTreeMap<String, String>;
 
@@ -189,6 +196,123 @@ fn in_books(said: &str) -> &'static str {
     }
 }
 
+/// What a program tells of a whole session.
+const COUNTS: [&str; 4] = [
+    "inputTokens",
+    "cachedInputTokens",
+    "outputTokens",
+    "cacheCreationInputTokens",
+];
+
+/// Take off what earlier runs used, when a program told of its whole session
+/// (Codex up to 0.180 at least; TS books it again with each run). `resumed` is
+/// the session that this run went on with.
+pub(crate) async fn only_of_this(
+    store: &Store,
+    (company, agent, run): (Uuid, Uuid, Uuid),
+    resumed: Option<&str>,
+    usage: &mut Value,
+) {
+    let Some(totals) = usage.get("sessionTotals").cloned() else {
+        return;
+    };
+    let Some(session) = totals["session"].as_str() else {
+        return;
+    };
+    let before = match store.session_totals((company, agent, run), session).await {
+        Ok(before) => before,
+        Err(err) => {
+            tracing::error!(%run, %err, "what a session used before is not known");
+            None
+        }
+    };
+    let Some(before) = before else {
+        // Also when it has another name now, as it can begin with all of that.
+        if resumed.is_some() {
+            usage["usageBasis"] = json!(WHOLE_SESSION);
+        }
+        return;
+    };
+    // Not every version tells all of them.
+    let both = COUNTS.iter().filter_map(|key| {
+        let (now, before) = (totals[*key].as_i64(), before[*key].as_i64());
+        Some((*key, now?.checked_sub(before?)?))
+    });
+    let both: Vec<_> = both.collect();
+    // Less than before is a count that began again.
+    if both.iter().any(|(_, more)| *more < 0) {
+        return;
+    }
+    for key in COUNTS {
+        let more = both.iter().find(|(known, _)| *known == key);
+        match more {
+            Some((_, more)) => usage[key] = json!(more),
+            None if totals[key].is_null() => {}
+            None => usage[key] = Value::Null,
+        }
+    }
+}
+
+/// What the list prices of its maker come to for a run whose program did not say
+/// what it cost (TS `priceCodexReceipt`, `priceAnthropicReceipt`,
+/// `estimateLostReceipt`). Of one that was stopped it is the least it can be.
+/// Only for what the maker bills for by use: others have prices of their own.
+/// With it comes what it rests on.
+fn estimate(usage: &Value) -> Option<(i64, String)> {
+    let provider = usage["provider"].as_str()?;
+    let of_models = [&usage["usageByModel"], &usage["models"]];
+    let is_one_model = of_models
+        .iter()
+        .all(|list| list.as_array().is_none_or(Vec::is_empty));
+    if usage["billingType"] != METERED || usage["biller"] != provider || !is_one_model {
+        return None;
+    }
+    if usage["usageBasis"] == WHOLE_SESSION {
+        return None;
+    }
+    let count = |key: &str| usage[key].as_i64().filter(|count| *count >= 0);
+    // From the cache it costs a tenth or less.
+    let from_cache = count("cachedInputTokens")?;
+    let written = count("cacheCreationInputTokens");
+    // What is written to its cache costs twice as much, so that it has to be known.
+    if provider == "anthropic" && written.is_none() {
+        return None;
+    }
+    let (input, output) = (count("inputTokens")?, count("outputTokens")?);
+    let all = input.checked_add(from_cache)?;
+    if all == 0 && output == 0 {
+        return None;
+    }
+    let used = Used {
+        input: Some(all),
+        output: Some(output),
+        from_cache,
+        to_cache: written.unwrap_or(0),
+    };
+    let model = usage["model"].as_str()?;
+    let sum = price(provider, model, used)?;
+    let (sum, tier) = match usage["serviceTier"].as_str() {
+        None | Some("standard" | "default") => (sum, "standard"),
+        Some("fast" | "priority") if provider == "openai" => (sum.checked_mul(2)?, "fast"),
+        Some(_) => return None,
+    };
+    let mut why = format!("The list prices of the provider for {tier} use; not an invoice");
+    if !is_listed(provider, model) {
+        why.push_str(". This model is not in the list, so that the most of its family is taken");
+    }
+    if usage["usageBasis"] == LAST_REQUEST {
+        why.push_str(". Only the last request is known, so that it was more");
+    } else if usage["complete"] == false {
+        why.push_str(". The run did not end by itself, so that it can have been more");
+    }
+    Some((sum, why))
+}
+
+fn dollars(sub_cents: i64) -> String {
+    let (dollars, rest) = (sub_cents / 1_000_000_000, sub_cents % 1_000_000_000);
+    format!("{dollars}.{rest:09}")
+}
+
 /// Add to what an adapter reported who is billed for it and where it worked.
 pub(crate) fn complete(
     mut usage: Value,
@@ -221,8 +345,29 @@ pub(crate) fn complete(
         && usage["costUsdExact"].is_null()
         && let Some(sum) = reported_sub_cents(&usage)
     {
-        let (dollars, rest) = (sum / 1_000_000_000, sum % 1_000_000_000);
-        usage["costUsdExact"] = json!(format!("{dollars}.{rest:09}"));
+        usage["costUsdExact"] = json!(dollars(sum));
+    }
+    // Only the server says these.
+    usage["costStatus"] = Value::Null;
+    usage["pricingProvenance"] = Value::Null;
+    let said = ["costUsd", "costUsdExact", "amountSubCents", "costCents"];
+    if said.iter().all(|key| usage[*key].is_null())
+        && let Some((sum, why)) = estimate(&usage)
+    {
+        usage["costUsdExact"] = json!(dollars(sum));
+        usage["costStatus"] = json!("estimated");
+        usage["pricingProvenance"] = json!({
+            "source": "rate_card",
+            "version": PRICES_OF,
+            "evidence": why,
+        });
+    } else if usage["usageBasis"] == WHOLE_SESSION && reported_sub_cents(&usage).is_none() {
+        // That is known, so no budget waits for somebody to price it.
+        usage["pricingProvenance"] = json!({
+            "source": UNKNOWN,
+            "evidence": "The program told of its whole session, and what of it was used before \
+                         is not known",
+        });
     }
     usage["ledgerScope"] = json!({
         "issueId": issue.map(|issue| issue.id),
@@ -240,7 +385,40 @@ pub(crate) async fn book(store: &Store, run: Uuid) -> Result<bool, StoreError> {
             tracing::error!(%run, %err, "nor could it be noted");
         }
     }
+    if matches!(booked, Ok(true)) {
+        match store.company_of_run(run).await {
+            Ok(Some(company)) => judge(store, company).await,
+            Ok(None) => {}
+            Err(err) => tracing::error!(%run, %err, "whose budgets a run counts for is not known"),
+        }
+    }
     booked
+}
+
+/// Warn, pause and let go on by what the budgets of a company say now. What
+/// fails is done within a minute; no run begins past a limit until then.
+pub(crate) async fn judge(store: &Store, company: Uuid) {
+    if let Err(err) = store.judge_budgets(company, now()).await {
+        tracing::error!(%company, %err, "the budgets of a company could not be judged");
+    }
+}
+
+/// The same for all, as a month ends without anything being booked.
+async fn judge_all(store: &Store, shutdown: &CancellationToken) {
+    if let Err(err) = store.let_go_of_leftovers().await {
+        tracing::error!(%err, "what is held for runs that are over could not be freed");
+    }
+    match store.companies_with_budgets().await {
+        Ok(companies) => {
+            for company in companies {
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                judge(store, company).await;
+            }
+        }
+        Err(err) => tracing::error!(%err, "could not look who has a budget"),
+    }
 }
 
 /// Book a run that this server has ended, or tried to: others can have ended
@@ -266,7 +444,7 @@ pub(crate) async fn keep_and_book(store: &Store, run: Uuid, usage: &Value) {
     let _ = book(store, run).await;
 }
 
-/// Book what was left, until the server stops.
+/// Book what was left and judge the budgets, until the server stops.
 pub async fn watch(store: Store, shutdown: CancellationToken) {
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -275,13 +453,10 @@ pub async fn watch(store: Store, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
-        let runs = match store.runs_to_book(now()).await {
-            Ok(runs) => runs,
-            Err(err) => {
-                tracing::error!(%err, "could not look which runs are not booked");
-                continue;
-            }
-        };
+        let runs = store.runs_to_book(now()).await.unwrap_or_else(|err| {
+            tracing::error!(%err, "could not look which runs are not booked");
+            Vec::new()
+        });
         for run in runs {
             if shutdown.is_cancelled() {
                 return;
@@ -289,6 +464,7 @@ pub async fn watch(store: Store, shutdown: CancellationToken) {
             // Told already.
             let _ = book(&store, run).await;
         }
+        judge_all(&store, &shutdown).await;
     }
 }
 
@@ -431,6 +607,80 @@ mod tests {
         let said = json!({ "provider": "anthropic", "costUsd": 1, "apiKeySource": "apiKeyHelper" });
         let told = complete(said, ("claude_local", &env(&[])), None);
         assert_eq!(told["billingType"], METERED);
+    }
+
+    #[test]
+    fn what_nobody_priced_is_estimated_when_its_maker_bills_for_it() {
+        let paid = env(&[("OPENAI_API_KEY", "x"), ("ANTHROPIC_API_KEY", "x")]);
+        let codex = |model: &str| {
+            json!({
+                "provider": "openai", "model": model, "inputTokens": 1_000,
+                "cachedInputTokens": 200, "outputTokens": 100, "costUsd": null,
+            })
+        };
+        let told = complete(codex("gpt-6-sol"), ("codex_local", &paid), None);
+        // 1,000 x $2, 200 x $0.2 and 100 x $10, each for a million.
+        assert_eq!(told["costUsdExact"], "0.003040000", "{told}");
+        assert_eq!(told["costStatus"], "estimated");
+        let mut fast = codex("gpt-6-sol");
+        fast["serviceTier"] = json!("fast");
+        let told = complete(fast, ("codex_local", &paid), None);
+        assert_eq!(told["costUsdExact"], "0.006080000", "{told}");
+        let why = told["pricingProvenance"]["evidence"].as_str().unwrap();
+        assert!(why.contains("fast use"), "{why}");
+        let mut last = codex("gpt-6-sol");
+        last["usageBasis"] = json!(LAST_REQUEST);
+        let told = complete(last, ("codex_local", &paid), None);
+        assert_eq!(told["costUsdExact"], "0.003040000", "{told}");
+        let why = told["pricingProvenance"]["evidence"].as_str().unwrap();
+        assert!(why.contains("it was more"), "{why}");
+        // What cannot be known: earlier runs are in it, how fast it was, what came
+        // from the cache, and which model did what.
+        for (key, value) in [
+            ("usageBasis", json!("session")),
+            ("serviceTier", json!("flex")),
+            ("cachedInputTokens", Value::Null),
+            ("models", json!(["gpt-6-sol", "gpt-6-luna"])),
+        ] {
+            let mut odd = codex("gpt-6-sol");
+            odd[key] = value;
+            let told = complete(odd, ("codex_local", &paid), None);
+            assert!(told["costUsdExact"].is_null(), "{key} {told}");
+            // Nobody has to price what cannot be known.
+            let is_known = key == "usageBasis";
+            assert_eq!(told["pricingProvenance"].is_object(), is_known, "{key}");
+        }
+        // A plan, a model without a price, and somebody between.
+        let other = env(&[("OPENAI_API_KEY", "x"), ("OPENAI_BASE_URL", "http://mine")]);
+        for (model, env) in [
+            ("gpt-6-sol", &env(&[])),
+            ("gpt-9", &paid),
+            ("gpt-6-sol", &other),
+        ] {
+            let told = complete(codex(model), ("codex_local", env), None);
+            assert!(told["costUsdExact"].is_null(), "{told}");
+            assert!(told["costStatus"].is_null(), "{told}");
+        }
+        // Claude says it itself, unless it was stopped.
+        let mut stopped = json!({
+            "provider": "anthropic", "model": "claude-opus-5-5", "inputTokens": 700,
+            "cacheReadInputTokens": 200, "outputTokens": 100, "costUsd": null,
+        });
+        let told = complete(stopped.clone(), ("claude_local", &paid), None);
+        assert!(told["costUsdExact"].is_null(), "{told}");
+        stopped["cacheCreationInputTokens"] = json!(300);
+        let told = complete(stopped.clone(), ("claude_local", &paid), None);
+        // 400 x $4, 200 x $0.2, 300 x $8 and 100 x $20.
+        assert_eq!(told["costUsdExact"], "0.006040000", "{told}");
+        stopped["model"] = json!("claude-opus-9");
+        stopped["complete"] = json!(false);
+        let told = complete(stopped.clone(), ("claude_local", &paid), None);
+        let why = told["pricingProvenance"]["evidence"].as_str().unwrap();
+        assert!(why.contains("family") && why.contains("more"), "{why}");
+        stopped["costUsd"] = json!(1);
+        stopped["costStatus"] = json!("estimated");
+        let told = complete(stopped, ("claude_local", &paid), None);
+        assert!(told["costStatus"].is_null() && told["costUsdExact"].is_null());
     }
 
     #[test]

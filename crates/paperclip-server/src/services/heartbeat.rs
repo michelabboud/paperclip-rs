@@ -1,10 +1,7 @@
 //! Heartbeat service: wake → claim → checkout → execute → settle.
 //!
-//! Phase-1 budget admission evaluates the **company axis only**
-//! (`company.budget_monthly_cents` vs `Store::spent_this_month`). There is
-//! deliberately no policy-scope budget evaluation here yet — agent/policy
-//! scopes are a later phase (see the modular phases plan, §2.4). Runs by a
-//! timer, that nobody asked for, keep to all of them (`Store::agent_spent`).
+//! What budgets allow is asked once, when a run begins (`Store::admit_run`):
+//! those of the company, of its agent and of the project of its task.
 //!
 //! Two store/domain gaps shape this module (noted, not patched here):
 //! - `HeartbeatRun` has no `context_snapshot` field, so the wakeup payload
@@ -24,14 +21,11 @@ use paperclip_adapters::{
     AGENT_HOME_ENV, API_URL_ENV, Adapter, AdapterError, AdapterEvent, ExecCtx, ExecResult,
     LocalChild, LocalChildSpawn, LocalSpawnGuard, Registry, terminate_group,
 };
-use paperclip_db::agent_timers::Spent;
+use paperclip_db::budgets::Admission;
 use paperclip_db::run_logs::MOST_CHARS;
 use paperclip_db::tree_control::{EXECUTION_LEASE_DURATION, VerifiedComment};
 use paperclip_db::{NewSecretAccessEvent, RunSettlement, Store, StoreError};
-use paperclip_domain::{
-    AgentStatus, ApprovalStatus, ApprovalType, HeartbeatRun, HeartbeatRunStatus, Issue,
-    budget_exceeded, now,
-};
+use paperclip_domain::{AgentStatus, HeartbeatRun, HeartbeatRunStatus, Issue, now};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
@@ -228,7 +222,7 @@ impl From<AdapterError> for ServiceError {
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
     pub run: HeartbeatRun,
-    /// True when the run was stopped by the company budget hard-stop.
+    /// True when a budget did not let the run begin.
     pub budget_blocked: bool,
 }
 
@@ -1396,72 +1390,28 @@ async fn prepare_heartbeat_execution(
     let low_trust_allowed_bindings =
         low_trust_bindings_from_policy(retain_outcome.execution_policy.as_ref());
 
-    // Budget admission, company axis only (Phase 1; no policy scopes yet).
-    let company = store.get_company(run.company_id).await?;
     // Nobody asked for a run by the timer, so it does not go on when the
-    // company or the agent may not since it was queued.
-    let is_timer = run.invocation_source == "timer";
-    let is_active = company.status == paperclip_domain::CompanyStatus::Active;
-    let reached = match is_timer && is_active {
-        true => store.agent_spent(run.company_id, agent_id).await?,
-        false => None,
-    };
-    let why = match reached {
-        _ if is_timer && !is_active => Some("company_not_active"),
-        Some(Spent::Agent) => Some("budget_exceeded"),
-        _ => None,
-    };
-    if let Some(why) = why {
-        let settled = settle_cancelled(store, run.id, why).await?;
+    // company stopped since it was queued.
+    if run.invocation_source == "timer" {
+        let company = store.get_company(run.company_id).await?;
+        if company.status != paperclip_domain::CompanyStatus::Active {
+            return Ok(ControlFlow::Break(RunOutcome {
+                run: settle_cancelled(store, run.id, "company_not_active").await?,
+                budget_blocked: false,
+            }));
+        }
+    }
+    let admission = store.admit_run(run, now()).await?;
+    if let Admission::Over(block) = &admission {
+        note(store, run.id, "warn", &block.reason).await;
         return Ok(ControlFlow::Break(RunOutcome {
-            run: settled,
-            budget_blocked: why == "budget_exceeded",
+            run: settle_cancelled(store, run.id, "budget_exceeded").await?,
+            budget_blocked: true,
         }));
     }
-    let spent = store.spent_this_month(run.company_id).await?;
-    let over = match reached {
-        Some(Spent::Company {
-            limit_cents,
-            spent_sub_cents,
-        }) => Some((limit_cents, spent_sub_cents)),
-        _ => budget_exceeded(company.budget_monthly_cents, spent)
-            .then_some((company.budget_monthly_cents, spent)),
-    };
-    if let Some((limit, spent)) = over {
-        let settled = settle_cancelled(store, run.id, "budget_exceeded").await?;
-        store
-            .pause_agent_for_budget(run.company_id, agent_id)
-            .await?;
-        // Dedupe: at most one pending budget-override approval per agent;
-        // later blocked runs only re-pause and settle cancelled.
-        let pending = store
-            .list_approvals(
-                run.company_id,
-                &paperclip_db::resource_visibility::ReadScope::System,
-                Some(ApprovalStatus::Pending),
-            )
-            .await?;
-        let already_pending = pending.iter().any(|approval| {
-            approval.approval_type == ApprovalType::BudgetOverrideRequired
-                && approval.requested_by_agent_id == Some(agent_id)
-        });
-        if !already_pending {
-            store
-                .create_approval(
-                    run.company_id,
-                    ApprovalType::BudgetOverrideRequired,
-                    Some(agent_id),
-                    None,
-                    &json!({
-                        "runId": run.id.to_string(),
-                        "budgetMonthlyCents": limit,
-                        "spentSubCents": spent,
-                    }),
-                )
-                .await?;
-        }
+    if admission == Admission::Later {
         return Ok(ControlFlow::Break(RunOutcome {
-            run: settled,
+            run: store.wait_for_money(run.id).await?,
             budget_blocked: true,
         }));
     }
@@ -1809,9 +1759,16 @@ async fn prepare_heartbeat_execution(
             is_trusted,
             &mut ctx,
         );
-        match Box::pin(lent).await {
-            Ok(ready) => account = Some(ready),
-            Err(err) => return not_lent(store, run, host, &err).await,
+        // Its sign-in may just be renewed, which can take a minute. A run that is
+        // called off meanwhile goes on without one, and starts nothing below.
+        let lent = tokio::select! {
+            lent = Box::pin(lent) => Some(lent),
+            () = cancellation.cancelled() => None,
+        };
+        match lent {
+            Some(Ok(ready)) => account = Some(ready),
+            Some(Err(err)) => return not_lent(store, run, host, &err).await,
+            None => {}
         }
     }
     let task = issue.as_ref().map(|issue| issue.id);
@@ -2214,6 +2171,17 @@ async fn execute_heartbeat_run(
         session: own_session,
     } = done_with;
     let billed_to = (adapter.type_id(), &ctx.env);
+    let mut usage = usage;
+    if let Some(usage) = &mut usage {
+        let resumed = ctx.config[SESSION].as_str();
+        run_costs::only_of_this(
+            store,
+            (run.company_id, run.agent_id, run_id),
+            resumed,
+            usage,
+        )
+        .await;
+    }
     let usage = usage.map(|mut usage| {
         run_accounts::bill(account.as_ref(), &mut usage);
         run_costs::complete(usage, billed_to, issue.as_ref())

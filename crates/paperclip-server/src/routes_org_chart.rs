@@ -121,6 +121,22 @@ fn picture(kind: &'static str, bytes: Vec<u8>) -> Response {
     (headers, bytes).into_response()
 }
 
+/// A picture of these agents, in its turn. None when too many wait.
+pub(crate) async fn drawn(
+    agents: &[Agent],
+    style: Option<&str>,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    let svg = chart_svg(agents, Style::named(style));
+    let Ok(Ok(turn)) = tokio::time::timeout(WAIT, DRAWS.acquire()).await else {
+        return Ok(None);
+    };
+    let png = blocking(move || {
+        let _turn = turn;
+        chart_png(&svg).ok_or_else(|| ApiError::internal("the org chart was not drawn"))
+    });
+    png.await.map(Some)
+}
+
 async fn get_org_svg(
     State(state): State<AppState>,
     actor: Actor,
@@ -139,15 +155,10 @@ async fn get_org_png(
     Query(wanted): Query<Wanted>,
 ) -> HandlerResult {
     let agents = readable_agents(&state, &actor, &cid).await?;
-    let svg = chart_svg(&agents, Style::named(wanted.style.as_deref()));
-    let Ok(Ok(turn)) = tokio::time::timeout(WAIT, DRAWS.acquire()).await else {
-        return Ok(busy("Org chart temporarily unavailable"));
-    };
-    let png = blocking(move || {
-        let _turn = turn;
-        chart_png(&svg).ok_or_else(|| ApiError::internal("the org chart was not drawn"))
-    });
-    Ok(picture("image/png", png.await?))
+    Ok(match drawn(&agents, wanted.style.as_deref()).await? {
+        Some(png) => picture("image/png", png),
+        None => busy("Org chart temporarily unavailable"),
+    })
 }
 
 #[cfg(test)]

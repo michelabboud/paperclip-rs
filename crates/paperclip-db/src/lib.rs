@@ -29,12 +29,14 @@ pub mod automation;
 pub mod automation_talks;
 pub mod bar_talks;
 pub mod board_events;
+pub mod budgets;
 pub mod built_in_agents;
 pub mod case_attachments;
 pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
 mod cost_corrections;
+mod cost_reports;
 pub mod dashboard_talks;
 pub mod database_copies;
 pub mod decision_history;
@@ -43,6 +45,7 @@ pub mod decision_queues;
 pub mod decision_training;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
+pub mod exported_tasks;
 pub mod external_objects;
 pub mod fast_responses;
 pub mod feedback_votes;
@@ -873,6 +876,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0178_import_transfers",
         include_str!("../migrations/0178_import_transfers.sql"),
+    ),
+    (
+        "0179_budgets_that_hold",
+        include_str!("../migrations/0179_budgets_that_hold.sql"),
     ),
 ];
 
@@ -1998,6 +2005,10 @@ fn budget_incident_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "thresholdType": text(row, "threshold_type")?,
         "amountLimitCents": int(row, "amount_limit")?,
         "amountObservedSubCents": int(row, "amount_observed_sub_cents")?,
+        // As the original calls them.
+        "metric": text(row, "metric")?,
+        "amountLimit": int(row, "amount_limit")?,
+        "amountObserved": cost_spend_cents(int(row, "amount_observed_sub_cents")?),
         "status": text(row, "status")?,
         "approvalId": opt_text(row, "approval_id")?,
         "approvalStatus": opt_text(row, "approval_status")?,
@@ -3201,29 +3212,6 @@ impl Store {
             std::collections::HashMap<String, String>,
         > = std::collections::HashMap::new();
         if !project_inputs.is_empty() {
-            fn hydrate_workspace_keys(
-                value: &mut Value,
-                keys: &std::collections::HashMap<String, String>,
-            ) {
-                match value {
-                    Value::String(text) => {
-                        if let Some(id) = keys.get(text.as_str()) {
-                            *text = id.clone();
-                        }
-                    }
-                    Value::Array(items) => {
-                        for item in items {
-                            hydrate_workspace_keys(item, keys);
-                        }
-                    }
-                    Value::Object(map) => {
-                        for item in map.values_mut() {
-                            hydrate_workspace_keys(item, keys);
-                        }
-                    }
-                    _ => {}
-                }
-            }
             // Only projects the caller may read can be matched by name.
             let existing_projects =
                 readable_projects_tx(&mut tx, company_id, scope, "id, name").await?;
@@ -3442,9 +3430,9 @@ impl Store {
                     .unwrap_or("open");
                 sqlx::query(
                     "INSERT INTO projects (id, company_id, goal_id, name, description, \
-                     visibility, status, lead_agent_id, color, icon, env, \
+                     visibility, status, lead_agent_id, target_date, color, icon, env, \
                      execution_workspace_policy, created_at, updated_at) \
-                     VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                     VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
                 )
                 .bind(&project_id)
                 .bind(company_id.to_string())
@@ -3453,6 +3441,7 @@ impl Store {
                 .bind(visibility)
                 .bind(status)
                 .bind(&lead_agent_id)
+                .bind(input.get("target_date").and_then(Value::as_str))
                 .bind(input.get("color").and_then(Value::as_str))
                 .bind(input.get("icon").and_then(Value::as_str))
                 .bind(&env_text)
@@ -3525,8 +3514,7 @@ impl Store {
                     .cloned()
                     .filter(|value| !value.is_null());
                 if let Some(policy_value) = policy.as_mut() {
-                    hydrate_workspace_keys(policy_value, &workspace_keys);
-                    task_workspace::settle_imported_policy(policy_value);
+                    task_workspace::settle_imported_policy(policy_value, &workspace_keys);
                 }
                 if let Some(policy_value) = &policy {
                     sqlx::query("UPDATE projects SET execution_workspace_policy = ?, workspace_refs_unconfirmed = 1 WHERE id = ?")
@@ -13492,35 +13480,6 @@ impl Store {
         Ok(event.id)
     }
 
-    pub async fn cost_summary(&self, company_id: Uuid) -> StoreResult<Value> {
-        let total_row = sqlx::query(
-            "SELECT COALESCE(SUM(amount_sub_cents), 0) AS total FROM cost_events WHERE company_id = ?",
-        )
-        .bind(company_id.to_string())
-        .fetch_one(&self.pool)
-        .await?;
-        let total = int(&total_row, "total")?;
-        let by_agent = sqlx::query(
-            "SELECT agent_id, COALESCE(SUM(amount_sub_cents), 0) AS total FROM cost_events \
-             WHERE company_id = ? GROUP BY agent_id ORDER BY total DESC",
-        )
-        .bind(company_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-        let mut agents = Vec::new();
-        for row in &by_agent {
-            agents.push(serde_json::json!({
-                "agentId": opt_text(row, "agent_id")?,
-                "amountSubCents": int(row, "total")?,
-            }));
-        }
-        Ok(serde_json::json!({
-            "companyId": company_id.to_string(),
-            "totalAmountSubCents": total,
-            "byAgent": agents,
-        }))
-    }
-
     pub async fn spent_this_month(&self, company_id: Uuid) -> StoreResult<i64> {
         let stamp = now();
         let month_start = format!(
@@ -13540,8 +13499,7 @@ impl Store {
 
     // -- budget breakdowns Tier B1 (Phase 9 contract section 8.3) ---------
     //
-    // Additive reads over `cost_events`; the legacy `cost_summary`
-    // shape above is unchanged. Money rows carry the i64 sub-cent
+    // Reads over `cost_events`; more are in `cost_reports`. Money rows carry the i64 sub-cent
     // sum plus the pinned exact rendering (`spendCentsExact`, 7
     // fractional digits) and its f64 display parse (`spendCents`).
     // Range bounds arrive as RFC3339 strings (route layer owns the
@@ -13603,119 +13561,8 @@ impl Store {
                 "cachedInputTokens": int(row, "cached_tokens")?,
                 "outputTokens": int(row, "output_tokens")?,
                 "amountSubCents": amount,
-                "spendCentsExact": cost_exact_cents(amount),
-                "spendCents": cost_spend_cents(amount),
-            }));
-        }
-        Ok(out)
-    }
-
-    pub async fn costs_by_provider(
-        &self,
-        company_id: Uuid,
-        from: Option<&str>,
-        to: Option<&str>,
-    ) -> StoreResult<Vec<Value>> {
-        let (from, to) = cost_range_bounds(from, to)?;
-        let rows = sqlx::query(
-            "SELECT ce.provider AS provider, ce.biller AS biller, ce.billing_type AS billing_type, ce.model AS model, \
-             COUNT(*) AS event_count, \
-             COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
-             COALESCE(SUM(CASE WHEN ce.cost_status = 'unpriced' AND ce.billing_type <> 'subscription_included' THEN 1 ELSE 0 END), 0) AS unpriced_count, \
-             COALESCE(SUM(CASE WHEN ce.receipt_hash IS NULL AND ce.provider = 'openai' \
-             AND ce.model NOT LIKE 'openai/_%' \
-             THEN CASE WHEN ce.input_tokens - ce.cached_input_tokens < 0 THEN 0 \
-             ELSE ce.input_tokens - ce.cached_input_tokens END ELSE ce.input_tokens END), 0) AS input_tokens, \
-             COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_tokens, \
-             COALESCE(SUM(ce.output_tokens), 0) AS output_tokens, \
-             COUNT(DISTINCT CASE WHEN ce.billing_type = 'metered_api' THEN ce.heartbeat_run_id END) AS api_runs, \
-             COUNT(DISTINCT CASE WHEN ce.billing_type IN ('subscription_included', 'subscription_overage') THEN ce.heartbeat_run_id END) AS sub_runs, \
-             COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
-             FROM cost_events ce \
-             WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
-             GROUP BY ce.provider, ce.biller, ce.billing_type, ce.model \
-             ORDER BY amount DESC, ce.provider ASC, ce.biller ASC, ce.billing_type ASC, ce.model ASC",
-        )
-        .bind(company_id.to_string())
-        .bind(from.clone())
-        .bind(from)
-        .bind(to.clone())
-        .bind(to)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let amount = int(row, "amount")?;
-            out.push(serde_json::json!({
-                "provider": text(row, "provider")?,
-                "biller": text(row, "biller")?,
-                "billingType": text(row, "billing_type")?,
-                "model": text(row, "model")?,
-                "eventCount": int(row, "event_count")?,
-                "estimatedEventCount": int(row, "estimated_count")?,
-                "unpricedEventCount": int(row, "unpriced_count")?,
-                "inputTokens": int(row, "input_tokens")?,
-                "cachedInputTokens": int(row, "cached_tokens")?,
-                "outputTokens": int(row, "output_tokens")?,
-                "apiRunCount": int(row, "api_runs")?,
-                "subscriptionRunCount": int(row, "sub_runs")?,
-                "amountSubCents": amount,
-                "spendCentsExact": cost_exact_cents(amount),
-                "spendCents": cost_spend_cents(amount),
-            }));
-        }
-        Ok(out)
-    }
-
-    pub async fn costs_by_biller(
-        &self,
-        company_id: Uuid,
-        from: Option<&str>,
-        to: Option<&str>,
-    ) -> StoreResult<Vec<Value>> {
-        let (from, to) = cost_range_bounds(from, to)?;
-        let rows = sqlx::query(
-            "SELECT ce.biller AS biller, COUNT(*) AS event_count, \
-             COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
-             COALESCE(SUM(CASE WHEN ce.cost_status = 'unpriced' AND ce.billing_type <> 'subscription_included' THEN 1 ELSE 0 END), 0) AS unpriced_count, \
-             COALESCE(SUM(CASE WHEN ce.receipt_hash IS NULL AND ce.provider = 'openai' \
-             AND ce.model NOT LIKE 'openai/_%' \
-             THEN CASE WHEN ce.input_tokens - ce.cached_input_tokens < 0 THEN 0 \
-             ELSE ce.input_tokens - ce.cached_input_tokens END ELSE ce.input_tokens END), 0) AS input_tokens, \
-             COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_tokens, \
-             COALESCE(SUM(ce.output_tokens), 0) AS output_tokens, \
-             COUNT(DISTINCT CASE WHEN ce.billing_type = 'metered_api' THEN ce.heartbeat_run_id END) AS api_runs, \
-             COUNT(DISTINCT CASE WHEN ce.billing_type IN ('subscription_included', 'subscription_overage') THEN ce.heartbeat_run_id END) AS sub_runs, \
-             COUNT(DISTINCT ce.provider) AS provider_count, \
-             COUNT(DISTINCT ce.model) AS model_count, \
-             COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
-             FROM cost_events ce \
-             WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
-             GROUP BY ce.biller ORDER BY amount DESC, ce.biller ASC",
-        )
-        .bind(company_id.to_string())
-        .bind(from.clone())
-        .bind(from)
-        .bind(to.clone())
-        .bind(to)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let amount = int(row, "amount")?;
-            out.push(serde_json::json!({
-                "biller": text(row, "biller")?,
-                "eventCount": int(row, "event_count")?,
-                "estimatedEventCount": int(row, "estimated_count")?,
-                "unpricedEventCount": int(row, "unpriced_count")?,
-                "inputTokens": int(row, "input_tokens")?,
-                "cachedInputTokens": int(row, "cached_tokens")?,
-                "outputTokens": int(row, "output_tokens")?,
-                "apiRunCount": int(row, "api_runs")?,
-                "subscriptionRunCount": int(row, "sub_runs")?,
-                "providerCount": int(row, "provider_count")?,
-                "modelCount": int(row, "model_count")?,
-                "amountSubCents": amount,
+                "costCents": cost_spend_cents(amount),
+                "costCentsExact": cost_exact_cents(amount),
                 "spendCentsExact": cost_exact_cents(amount),
                 "spendCents": cost_spend_cents(amount),
             }));
@@ -13775,6 +13622,8 @@ impl Store {
                 "cachedInputTokens": int(row, "cached_tokens")?,
                 "outputTokens": int(row, "output_tokens")?,
                 "amountSubCents": amount,
+                "costCents": cost_spend_cents(amount),
+                "costCentsExact": cost_exact_cents(amount),
                 "spendCentsExact": cost_exact_cents(amount),
                 "spendCents": cost_spend_cents(amount),
             }));
@@ -13821,6 +13670,8 @@ impl Store {
                     "cachedInputTokens": int(row, "cached_tokens")?,
                     "outputTokens": int(row, "output_tokens")?,
                     "amountSubCents": amount,
+                    "costCents": cost_spend_cents(amount),
+                    "costCentsExact": cost_exact_cents(amount),
                     "spendCentsExact": cost_exact_cents(amount),
                     "spendCents": cost_spend_cents(amount),
                 }));
@@ -13858,6 +13709,8 @@ impl Store {
             "cachedInputTokens": int(&row, "cached_tokens")?,
             "outputTokens": int(&row, "output_tokens")?,
             "amountSubCents": amount,
+            "costCents": cost_spend_cents(amount),
+            "costCentsExact": cost_exact_cents(amount),
             "spendCentsExact": cost_exact_cents(amount),
             "spendCents": cost_spend_cents(amount),
         }))
@@ -16544,58 +16397,6 @@ impl Store {
 
     // -- budget policies & incidents -----------------------------------------
 
-    pub async fn upsert_budget_policy(
-        &self,
-        company_id: Uuid,
-        scope_type: &str,
-        scope_id: &str,
-        window_kind: &str,
-        amount_cents: i64,
-        warn_percent: i64,
-        hard_stop_enabled: bool,
-    ) -> StoreResult<Value> {
-        let id = new_id();
-        let stamp = fmt_time(now());
-        sqlx::query(
-            "INSERT INTO budget_policies (id, company_id, scope_type, scope_id, window_kind, amount_cents, warn_percent, hard_stop_enabled, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (company_id, scope_type, scope_id, metric, window_kind) DO UPDATE SET \
-               amount_cents = excluded.amount_cents, warn_percent = excluded.warn_percent, \
-               hard_stop_enabled = excluded.hard_stop_enabled, updated_at = excluded.updated_at",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(scope_type)
-        .bind(scope_id)
-        .bind(window_kind)
-        .bind(amount_cents)
-        .bind(warn_percent)
-        .bind(hard_stop_enabled as i64)
-        .bind(&stamp)
-        .bind(&stamp)
-        .execute(&self.pool)
-        .await?;
-        let row = sqlx::query(
-            "SELECT id,company_id,scope_type,scope_id,metric,window_kind,amount_cents,warn_percent,hard_stop_enabled,unpriced_usage_policy,notify_enabled,is_active,enforcement_version,created_by_user_id,updated_by_user_id,created_at,updated_at FROM budget_policies WHERE company_id = ? AND scope_type = ? AND scope_id = ? AND metric = 'billed_cents' AND window_kind = ?",
-        )
-        .bind(company_id.to_string())
-        .bind(scope_type)
-        .bind(scope_id)
-        .bind(window_kind)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(serde_json::json!({
-            "id": text(&row, "id")?,
-            "companyId": text(&row, "company_id")?,
-            "scopeType": text(&row, "scope_type")?,
-            "scopeId": text(&row, "scope_id")?,
-            "windowKind": text(&row, "window_kind")?,
-            "amountCents": int(&row, "amount_cents")?,
-            "warnPercent": int(&row, "warn_percent")?,
-            "hardStopEnabled": int(&row, "hard_stop_enabled")? != 0,
-        }))
-    }
-
     pub async fn list_budget_policies(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
             "SELECT id,company_id,scope_type,scope_id,metric,window_kind,amount_cents,warn_percent,hard_stop_enabled,unpriced_usage_policy,notify_enabled,is_active,enforcement_version,created_by_user_id,updated_by_user_id,created_at,updated_at FROM budget_policies WHERE company_id = ? ORDER BY created_at, id",
@@ -16674,6 +16475,14 @@ impl Store {
     /// contract section 8.3). `approvalStatus` is the joined
     /// approval's status (`null` with no approval).
     pub async fn list_open_budget_incidents(&self, company_id: Uuid) -> StoreResult<Vec<Value>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::open_incidents_on(&mut conn, company_id).await
+    }
+
+    async fn open_incidents_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+    ) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
             "SELECT bi.id, bi.company_id, bi.policy_id, bi.scope_type, bi.scope_id, bi.metric, bi.window_kind, bi.window_start, bi.window_end, bi.threshold_type, bi.amount_limit, bi.amount_observed_sub_cents, bi.status, bi.approval_id, bi.resolved_at, bi.created_at, bi.updated_at, a.status AS approval_status FROM budget_incidents bi \
              LEFT JOIN approvals a ON a.id = bi.approval_id \
@@ -16681,49 +16490,16 @@ impl Store {
              ORDER BY bi.created_at ASC, bi.id ASC",
         )
         .bind(company_id.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(conn)
         .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(budget_incident_from(row)?);
-        }
-        Ok(out)
+        rows.iter().map(budget_incident_from).collect()
     }
 
-    /// Resolve one open incident (status flip only; approval and
-    /// attention side-effects stay deferred, contract section
-    /// 8.3). Absent or cross-company → `NotFound`; present but not
-    /// open → `Conflict`.
-    pub async fn resolve_budget_incident(
-        &self,
+    async fn incident_on(
+        conn: &mut sqlx::AnyConnection,
         company_id: Uuid,
         incident_id: Uuid,
     ) -> StoreResult<Value> {
-        let stamp = fmt_time(now());
-        let result = sqlx::query(
-            "UPDATE budget_incidents SET status = 'resolved', resolved_at = ?, updated_at = ? \
-             WHERE id = ? AND company_id = ? AND status = 'open'",
-        )
-        .bind(&stamp)
-        .bind(&stamp)
-        .bind(incident_id.to_string())
-        .bind(company_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() == 0 {
-            let existing =
-                sqlx::query("SELECT status FROM budget_incidents WHERE id = ? AND company_id = ?")
-                    .bind(incident_id.to_string())
-                    .bind(company_id.to_string())
-                    .fetch_optional(&self.pool)
-                    .await?;
-            return Err(match existing {
-                Some(_) => {
-                    StoreError::Conflict(format!("budget incident {incident_id} is not open"))
-                }
-                None => StoreError::NotFound(format!("budget incident {incident_id}")),
-            });
-        }
         let row = sqlx::query(
             "SELECT bi.id, bi.company_id, bi.policy_id, bi.scope_type, bi.scope_id, bi.metric, bi.window_kind, bi.window_start, bi.window_end, bi.threshold_type, bi.amount_limit, bi.amount_observed_sub_cents, bi.status, bi.approval_id, bi.resolved_at, bi.created_at, bi.updated_at, a.status AS approval_status FROM budget_incidents bi \
              LEFT JOIN approvals a ON a.id = bi.approval_id \
@@ -16731,54 +16507,9 @@ impl Store {
         )
         .bind(incident_id.to_string())
         .bind(company_id.to_string())
-        .fetch_one(&self.pool)
+        .fetch_one(conn)
         .await?;
         budget_incident_from(&row)
-    }
-
-    /// Bounded overview (Phase 9 contract sections 2.5/8.3):
-    /// policies and open incidents verbatim, plus paused-scope
-    /// and pending-approval counts. Paused means the policy's
-    /// scope record is currently paused (agent `status='paused'`;
-    /// projects carry no pause substrate in Rust today, so that
-    /// join reads zero until a writer exists — never invented).
-    /// Budget enforcement evaluation itself stays deferred.
-    pub async fn budget_overview(&self, company_id: Uuid) -> StoreResult<Value> {
-        let company_text = company_id.to_string();
-        let policies = self.list_budget_policies(company_id).await?;
-        let active_incidents = self.list_open_budget_incidents(company_id).await?;
-        let paused_agents = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(DISTINCT bp.scope_id) FROM budget_policies bp \
-             JOIN agents a ON a.id = bp.scope_id AND a.company_id = bp.company_id \
-             WHERE bp.company_id = ? AND bp.scope_type = 'agent' AND a.status = 'paused'",
-        )
-        .bind(&company_text)
-        .fetch_one(&self.pool)
-        .await?;
-        let paused_projects = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(DISTINCT bp.scope_id) FROM budget_policies bp \
-             JOIN projects p ON p.id = bp.scope_id AND p.company_id = bp.company_id \
-             WHERE bp.company_id = ? AND bp.scope_type = 'project' AND p.status = 'paused'",
-        )
-        .bind(&company_text)
-        .fetch_one(&self.pool)
-        .await?;
-        let pending_approvals = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM budget_incidents bi \
-             JOIN approvals a ON a.id = bi.approval_id \
-             WHERE bi.company_id = ? AND bi.status = 'open' AND a.status = 'pending'",
-        )
-        .bind(&company_text)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(serde_json::json!({
-            "companyId": company_text,
-            "policies": policies,
-            "activeIncidents": active_incidents,
-            "pausedAgentCount": paused_agents,
-            "pausedProjectCount": paused_projects,
-            "pendingApprovalCount": pending_approvals,
-        }))
     }
 }
 
@@ -16951,11 +16682,6 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(Some(("active".to_owned(), true)))
-    }
-
-    pub async fn set_company_budget(&self, id: Uuid, monthly_cents: i64) -> StoreResult<Company> {
-        self.update_company(id, None, None, None, Some(monthly_cents), None)
-            .await
     }
 
     /// Archive is the Phase-1 company delete: children keep FK integrity

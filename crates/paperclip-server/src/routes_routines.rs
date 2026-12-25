@@ -135,7 +135,7 @@ async fn load_routine(state: &AppState, actor: &Actor, id: Uuid) -> Result<Value
 
 /// Routine rows as this caller may see them: the project or parent task
 /// they work in is named only to whoever may read it.
-async fn shown(
+pub(crate) async fn shown(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,

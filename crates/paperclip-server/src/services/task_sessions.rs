@@ -104,7 +104,10 @@ impl Limits {
         let at = |text: &str| OffsetDateTime::parse(text, &Rfc3339).ok();
         let age = at(&used.last_at).zip(at(&used.first_at));
         let age = age.map_or(0, |(last, first)| (last - first).whole_seconds() / HOUR);
-        let tokens = used.last_usage.as_ref().map_or(0, input_tokens);
+        let tokens = used.last_usage.as_ref().map_or(0, |usage| {
+            // Of the whole session, where the program tells that.
+            input_tokens(usage.get("sessionTotals").unwrap_or(usage))
+        });
         if self.runs > 0 && used.runs > self.runs {
             return Some(format!("it had {} runs", used.runs));
         }

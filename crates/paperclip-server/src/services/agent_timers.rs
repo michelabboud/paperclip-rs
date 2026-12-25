@@ -67,7 +67,7 @@ pub async fn watch(store: Store, drain: TaskDrain, every: Duration, shutdown: Ca
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes_issues::upsert_budget_policy;
+    use crate::routes_budgets;
     use crate::routes_summary_slots::tests::World;
     use crate::services::heartbeat::run_once;
     use crate::services::task_drain::Drain;
@@ -75,7 +75,7 @@ mod tests {
     use axum::extract::{Path, State};
     use axum::response::IntoResponse;
     use paperclip_adapters::Registry;
-    use paperclip_db::agent_timers::Spent;
+    use paperclip_db::budgets::Scope;
     use paperclip_domain::{HeartbeatRunStatus, now};
     use serde_json::{Value, json};
 
@@ -92,10 +92,9 @@ mod tests {
 
         /// Set a limit as the CLI does.
         async fn limited(&self, body: Value) -> u16 {
-            let (state, path) = (State(self.state.clone()), Path(self.company.to_string()));
-            let done = upsert_budget_policy(state, self.ann.clone(), path, Json(body)).await;
-            match done {
-                Ok(done) => done.status().as_u16(),
+            let (state, path) = (State(self.state.clone()), Path(self.company));
+            match routes_budgets::set(state, self.ann.clone(), path, Json(body)).await {
+                Ok(_) => 200,
                 Err(err) => err.into_response().status().as_u16(),
             }
         }
@@ -235,7 +234,9 @@ mod tests {
         // So does a limit that is set by itself, of each kind.
         let id = w.writer.to_string();
         let own = |more: Value| {
-            let mut body = json!({ "scopeType": "agent", "scopeId": id, "amountCents": 1 });
+            let mut body = json!({
+                "scopeType": "agent", "scopeId": id, "amountCents": 1, "hardStopEnabled": true,
+            });
             let more = more.as_object().cloned().unwrap();
             body.as_object_mut().unwrap().extend(more);
             body
@@ -247,8 +248,8 @@ mod tests {
         ] {
             assert_eq!(w.limited(own(kind.clone())).await, 200);
             assert_eq!(w.woken().await, 0, "{kind}");
-            let spent = store.agent_spent(w.company, w.writer).await.unwrap();
-            assert_eq!(spent, Some(Spent::Agent));
+            let block = store.budget_block(w.company, w.writer).await.unwrap();
+            assert_eq!(block.unwrap().scope, Scope::Agent);
             let mut off = own(kind);
             off["hardStopEnabled"] = json!(false);
             assert_eq!(w.limited(off).await, 200);
@@ -274,10 +275,10 @@ mod tests {
             &[&w.company.to_string(), &w.writer.to_string(), &at, &at],
         )
         .await;
-        let limit = json!({ "scopeType": "company", "scopeId": w.company, "amountCents": 1 });
-        assert_eq!(w.limited(limit).await, 200);
         w.set_timer(TEN_MINUTES).await;
         assert_eq!(w.woken().await, 1);
+        let limit = json!({ "scopeType": "company", "scopeId": w.company, "amountCents": 1 });
+        assert_eq!(w.limited(limit).await, 200);
         let done = run_once(store, &Registry::new(), w.writer, None, None).await;
         let done = done.unwrap().unwrap();
         assert!(done.budget_blocked);
@@ -287,7 +288,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(asked, 1);
-        // Its agent is paused, so it is not asked again and again.
+        // Nor does it wake again and again.
         w.set_timer(TEN_MINUTES).await;
         assert_eq!(w.woken().await, 0);
     }

@@ -346,13 +346,18 @@ pub(crate) async fn show(
     let shown = state.imports.room_to_show()?;
     let told = preview_of(state, actor, target, &mut body).await?;
     drop(body);
-    let text = blocking(move || written(told, LARGEST_ANSWER)).await?;
+    let text = blocking(move || written(told)).await?;
     drop(room);
+    Ok(answered(text, shown))
+}
+
+/// Sends a large answer. It is in memory until somebody read it, and the room
+/// for it is taken until then.
+pub(crate) fn answered(text: Vec<u8>, shown: OwnedSemaphorePermit) -> Response {
     let length = text.len();
     // Somebody who does not read it must not keep it in memory.
     let (sends, comes) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(async move {
-        let _shown = shown;
+    let sends_all = async move {
         for part in text.chunks(AT_A_TIME) {
             // A copy, as a connection may hold a part for long after this, and
             // a piece of the whole would keep all of it.
@@ -361,6 +366,11 @@ pub(crate) async fn show(
                 return;
             }
         }
+    };
+    tokio::spawn(async move {
+        let _shown = shown;
+        // Also not by reading it as slowly as they can.
+        let _ = tokio::time::timeout(LONGEST_UPLOAD, sends_all).await;
     });
     let parts = futures::stream::unfold(comes, |mut comes| async move {
         let part = comes.recv().await?;
@@ -371,7 +381,7 @@ pub(crate) async fn show(
         (CONTENT_TYPE, "application/json".to_owned()),
         (CONTENT_LENGTH, length.to_string()),
     ];
-    Ok((head, Body::from_stream(parts)).into_response())
+    (head, Body::from_stream(parts)).into_response()
 }
 
 /// A text that does not get longer than it may.
@@ -396,7 +406,24 @@ impl Write for Short {
 
 /// Write what a package would bring in. Where that is too long, long texts are
 /// cut: a package can have a book in each of its tasks.
-fn written(mut told: Value, most: usize) -> Result<Vec<u8>, ApiError> {
+pub(crate) fn written(told: Value) -> Result<Vec<u8>, ApiError> {
+    shortened(told, LARGEST_ANSWER)
+}
+
+/// Write an answer as it is, or say that it is too large.
+pub(crate) fn whole(told: &Value, most: usize) -> Result<Vec<u8>, ApiError> {
+    let text = Vec::new();
+    let mut short = Short { text, most };
+    match serde_json::to_writer(&mut short, told) {
+        Ok(()) => Ok(short.text),
+        Err(err) if err.is_io() => Err(ApiError::PayloadTooLarge(
+            "The package is too large. Choose less of the company.".to_owned(),
+        )),
+        Err(err) => Err(ApiError::internal(err.to_string())),
+    }
+}
+
+fn shortened(mut told: Value, most: usize) -> Result<Vec<u8>, ApiError> {
     for is_cut in [false, true] {
         if is_cut {
             cut_texts(&mut told["manifest"]);
@@ -1247,7 +1274,7 @@ tasks:
             })
         };
         let reads = |told: Value, most: usize| -> Value {
-            serde_json::from_slice(&written(told, most).unwrap()).unwrap()
+            serde_json::from_slice(&shortened(told, most).unwrap()).unwrap()
         };
         let small = told("x".to_owned(), "y");
         assert_eq!(reads(small.clone(), 10_000), small);
@@ -1265,7 +1292,7 @@ tasks:
         }
         let many = vec![json!("x".repeat(LONGEST_SHOWN)); 3];
         let many = json!({ "manifest": many, "files": {}, "warnings": [] });
-        assert_eq!(written(many, 3500).unwrap_err().status().as_u16(), 413);
+        assert_eq!(shortened(many, 3500).unwrap_err().status().as_u16(), 413);
     }
 
     #[tokio::test]

@@ -21,8 +21,7 @@ use crate::routes_access::assert_company_permission;
 use crate::routes_agent_instructions::{owner_of, require_host_right};
 use crate::routes_agent_settings::settings_as_read;
 use crate::routes_core::{
-    fetch_agent, hire, limit_spending, reject_credential_adapter_config, save_settings_with,
-    unmask_settings,
+    fetch_agent, hire, reject_credential_adapter_config, save_settings_with, unmask_settings,
 };
 use crate::routes_github_oauth::rfc3339_now;
 use crate::routes_skills::deliver_catalog_skill;
@@ -267,11 +266,7 @@ async fn make(
             )
         }),
     };
-    let agent = Box::pin(hire(state, actor, company, body, Some(&new))).await?;
-    if budget > 0 {
-        limit_spending(state, &agent, budget).await?;
-    }
-    Ok(agent)
+    Box::pin(hire(state, actor, company, body, Some(&new))).await
 }
 
 /// Whom a built-in agent reports to.

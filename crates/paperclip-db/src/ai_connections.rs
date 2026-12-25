@@ -367,6 +367,34 @@ impl Store {
         Ok(true)
     }
 
+    /// Whether a run may work with the sign-in of this account to ChatGPT, or is
+    /// about to. It is only noted with a run which account it has after it got it.
+    /// One that broke off after `since` may have left a newer sign-in that is not
+    /// saved yet.
+    pub async fn may_be_lent(
+        &self,
+        company: Uuid,
+        grant: &str,
+        since: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM heartbeat_runs r \
+             JOIN agents a ON a.id = r.agent_id AND a.company_id = r.company_id \
+             WHERE r.company_id = ?1 AND ((r.status IN ('queued', 'running') \
+                 AND (json_extract(r.context_snapshot, '$.aiConnection.grantId') = ?2 \
+                   OR json_extract(a.runtime_config, '$.aiConnection.provider') = 'openai' \
+                   OR a.adapter_type = 'codex_local')) \
+               OR (r.status <> 'succeeded' AND r.finished_at > ?3 \
+                 AND json_extract(r.context_snapshot, '$.aiConnection.grantId') = ?2)) LIMIT 1",
+        )
+        .bind(company.to_string())
+        .bind(grant.to_owned())
+        .bind(fmt_time(since))
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(found.is_some())
+    }
+
     /// The run that was made last for a task.
     pub async fn latest_run_of_task(&self, company: Uuid, task: Uuid) -> StoreResult<Option<Uuid>> {
         let id: Option<String> = sqlx::query_scalar(

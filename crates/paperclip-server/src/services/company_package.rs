@@ -34,16 +34,16 @@ pub(crate) const LONGEST_PATH: usize = 1000;
 const MOST_AGENTS: usize = 1000;
 /// The same of projects, and of goals.
 const MOST_PROJECTS: usize = 1000;
-const MOST_TASKS: usize = 20_000;
+pub(crate) const MOST_TASKS: usize = 20_000;
 /// Comments, documents, workspaces and all else that settings have many of.
 /// Little of it becomes a lot, as what is not said is written down too.
 const MOST_PARTS: usize = 250_000;
 /// Those, and each single thing that settings say.
 const MOST_VALUES: usize = 2_000_000;
 /// Of all files together. Most of it is what comments say.
-const LARGEST_SETTINGS: usize = 64 * 1024 * 1024;
+pub(crate) const LARGEST_SETTINGS: usize = 64 * 1024 * 1024;
 /// Of what stands above the text of one Markdown file.
-const LARGEST_HEAD: usize = 256 * 1024;
+pub(crate) const LARGEST_HEAD: usize = 256 * 1024;
 /// Of a list or an object that is written as JSON. It is read at once.
 const LARGEST_INLINE: usize = 1024 * 1024;
 const MOST_INPUTS: usize = 10_000;
@@ -55,7 +55,7 @@ pub(crate) const MOST_WARNINGS: usize = 500;
 /// Up to here a number of JavaScript is exact.
 const LARGEST_WHOLE: f64 = 9_007_199_254_740_992.0;
 
-const COMPANY: &str = "COMPANY.md";
+pub(crate) const COMPANY: &str = "COMPANY.md";
 const AGENT: &str = "AGENTS.md";
 const PROJECT: &str = "PROJECT.md";
 const TASK: &str = "TASK.md";
@@ -436,6 +436,11 @@ fn document(raw: &str, room: &mut Room) -> Result<(Value, String), ApiError> {
 pub(crate) fn settings_of(raw: &str) -> Value {
     let read = document(raw, &mut Room::default());
     read.map_or(Value::Null, |(settings, _)| settings)
+}
+
+/// The settings of a package that stand in a file of their own.
+pub(crate) fn settings_in(raw: &str) -> Value {
+    settings(raw, &mut Room::default()).unwrap_or_default()
 }
 
 /// Only the text of a Markdown file. Its settings are not read again.
@@ -1019,7 +1024,7 @@ fn is_only_of(value: &Value, known: &[&str]) -> bool {
 }
 
 /// How a comment is shown, with all that is not said. `None` when it is wrong.
-fn presentation(value: &Value) -> Option<Value> {
+pub(crate) fn presentation(value: &Value) -> Option<Value> {
     const FIELDS: [&str; 5] = ["kind", "tone", "title", "detailsDefaultOpen", "density"];
     let one_of = |key: &str, all: &[&str]| match &value[key] {
         Value::Null => value.get(key).is_none(),
@@ -1046,7 +1051,7 @@ fn presentation(value: &Value) -> Option<Value> {
 }
 
 /// What a comment keeps besides its text. `None` when it is wrong.
-fn comment_metadata(value: &Value) -> Option<Value> {
+pub(crate) fn comment_metadata(value: &Value) -> Option<Value> {
     const FIELDS: [&str; 10] = [
         "version",
         "chatMessage",
@@ -1403,6 +1408,7 @@ pub(crate) fn read(
     let mut warnings = Warnings::default();
     let company = &more["company"];
     let logo = text(&company["logoPath"]).or_else(|| text(&company["logo"]));
+    let logo = logo.map(|path| clean_path(&path));
     if let Some(logo) = logo.as_deref().filter(|logo| !files.contains_key(*logo)) {
         warnings.push(format!(
             "Referenced company logo file is missing from package: {logo}"

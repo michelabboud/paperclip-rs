@@ -1,6 +1,8 @@
 //! Where somebody wants a task to be worked on (W2-40 E2b).
 
-use serde_json::Value;
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
@@ -46,11 +48,18 @@ pub struct TaskWorkspaceChange {
 }
 
 /// What a package brings along about a project. It names no command that runs
-/// here and no folder of this host.
-pub(super) fn settle_imported_policy(policy: &mut Value) {
+/// here and no folder of this host. A package knows its workspaces by keys, which
+/// have these ids here.
+pub(super) fn settle_imported_policy(policy: &mut Value, workspaces: &HashMap<String, String>) {
     let Some(parts) = policy.as_object_mut() else {
         return;
     };
+    parts.remove("defaultProjectWorkspaceId");
+    let usual = parts.remove("defaultProjectWorkspaceKey");
+    let usual = usual.as_ref().and_then(Value::as_str);
+    if let Some(id) = usual.and_then(|key| workspaces.get(key)) {
+        parts.insert("defaultProjectWorkspaceId".to_owned(), json!(id));
+    }
     parts.remove("workspaceRuntime");
     let strategy = parts.get_mut("workspaceStrategy");
     if let Some(strategy) = strategy.and_then(Value::as_object_mut) {
@@ -367,28 +376,32 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
 
     use super::*;
 
     #[test]
     fn a_package_names_no_command() {
+        let ids = HashMap::from([("main".to_owned(), "its id".to_owned())]);
         let mut policy = json!({
-            "enabled": true,
+            "enabled": true, "defaultProjectWorkspaceKey": "main",
             "workspaceRuntime": { "services": [{ "command": "x" }] },
             "workspaceStrategy": {
                 "type": "git_worktree", "baseRef": "main", "worktreeParentDir": "/x",
                 "provisionCommand": "x", "runtimeProvisionCommand": "x", "teardownCommand": "x",
             },
         });
-        settle_imported_policy(&mut policy);
+        settle_imported_policy(&mut policy, &ids);
         let left = json!({
-            "enabled": true,
+            "enabled": true, "defaultProjectWorkspaceId": "its id",
             "workspaceStrategy": { "type": "git_worktree", "baseRef": "main" },
         });
         assert_eq!(policy, left);
+        // The ids of another company say nothing here.
+        let mut other = json!({ "defaultProjectWorkspaceId": "x", "enabled": true });
+        settle_imported_policy(&mut other, &ids);
+        assert_eq!(other, json!({ "enabled": true }));
         let mut odd = json!("x");
-        settle_imported_policy(&mut odd);
+        settle_imported_policy(&mut odd, &ids);
         assert_eq!(odd, json!("x"));
     }
 }

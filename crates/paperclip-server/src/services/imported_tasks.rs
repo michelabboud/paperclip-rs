@@ -31,9 +31,9 @@ use crate::services::task_monitors::LONGEST_NOTES;
 const LONGEST_LABEL: usize = 48;
 const LONGEST_TITLE: usize = 200;
 /// In one package. The next time of each is looked for.
-const MOST_SCHEDULES: usize = 1000;
+pub(crate) const MOST_SCHEDULES: usize = 1000;
 /// Of one routine. Each version of it holds all of them.
-const MOST_OF_ONE: usize = 50;
+pub(crate) const MOST_OF_ONE: usize = 50;
 /// After so many no more times are looked for.
 const ENOUGH_ERRORS: usize = 20;
 /// What only means something where a package was made.
@@ -381,7 +381,7 @@ impl Rules {
     }
 }
 
-fn schedule(trigger: &Value) -> Result<Value, String> {
+pub(crate) fn schedule(trigger: &Value) -> Result<Value, String> {
     let (cron, zone) = (text(&trigger["cronExpression"]), text(&trigger["timezone"]));
     let Some((cron, zone)) = cron.zip(zone) else {
         return Err("has a schedule trigger missing cronExpression/timezone.".to_owned());

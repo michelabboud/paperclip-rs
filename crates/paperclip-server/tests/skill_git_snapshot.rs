@@ -581,3 +581,31 @@ fn parse_progress_reports_only_numeric_progress() {
     assert_eq!(progress.received_bytes, None);
     assert!(parse_git_download_progress("fatal: token=secret error").is_none());
 }
+
+/// Packages are taken from the first branch, whatever it is called, and may
+/// have files that are larger than those of a skill.
+#[tokio::test]
+async fn the_first_branch_and_a_large_file() {
+    let _lock = test_lock().lock().await;
+    if !git_available() {
+        assert_missing_git_enoent().await;
+        return;
+    }
+    let fixture = make_fixture();
+    let work = fixture.root.join("work");
+    let size = 2 * 1024 * 1024;
+    std::fs::write(work.join("large.txt"), "x".repeat(size)).expect("large file");
+    git(&work, &["add", "large.txt"]);
+    let (name, email) = ("user.name=Test", "user.email=test@example.test");
+    git(&work, &["-c", name, "-c", email, "commit", "-m", "Large"]);
+    git(&work, &["branch", "-m", "trunk"]);
+    let url = format!("file://{}", work.display());
+    let snapshot = open_git_skill_snapshot(file_input(&url, "HEAD", None), None, allow_opts());
+    let snapshot = snapshot.await.expect("open the first branch");
+    let large = find_entry(snapshot.entries(), "large.txt");
+    let cancel = CancellationToken::new();
+    assert!(snapshot.read_blob(large, &cancel).await.is_err());
+    let bytes = snapshot.read_large(large, &cancel).await;
+    assert_eq!(bytes.expect("read the large file").len(), size);
+    snapshot.release().await.expect("release");
+}

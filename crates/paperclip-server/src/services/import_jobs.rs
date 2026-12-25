@@ -20,6 +20,10 @@ const KEPT_FOR: Duration = Duration::HOUR;
 const MOST_KEPT: usize = 100;
 /// A package is in memory while it is brought in, and more than once.
 const AT_ONCE: usize = 2;
+/// The same of those that are made here.
+const EXPORTS_AT_ONCE: usize = 2;
+/// Those that are sent. They are larger than what is shown of a package.
+const EXPORTS_SENT_AT_ONCE: usize = 3;
 /// Answers that somebody still reads. They are in memory until then.
 const SHOWN_AT_ONCE: usize = 8;
 const RETRY_AFTER_MS: u32 = 1000;
@@ -39,6 +43,8 @@ pub(crate) struct ImportJobs {
     jobs: Mutex<HashMap<String, Job>>,
     room: Arc<Semaphore>,
     shown: Arc<Semaphore>,
+    exports: Arc<Semaphore>,
+    sent: Arc<Semaphore>,
     pub(crate) uploads: Arc<Uploads>,
 }
 
@@ -48,6 +54,8 @@ impl Default for ImportJobs {
             jobs: Mutex::default(),
             room: Arc::new(Semaphore::new(AT_ONCE)),
             shown: Arc::new(Semaphore::new(SHOWN_AT_ONCE)),
+            exports: Arc::new(Semaphore::new(EXPORTS_AT_ONCE)),
+            sent: Arc::new(Semaphore::new(EXPORTS_SENT_AT_ONCE)),
             uploads: Arc::default(),
         }
     }
@@ -117,6 +125,17 @@ impl ImportJobs {
     /// The same for one more answer that shows a package.
     pub(crate) fn room_to_show(&self) -> Result<OwnedSemaphorePermit, ApiError> {
         Self::take(&self.shown, "Others are looking at packages.")
+    }
+
+    /// The same for one more package that is made, and for sending it.
+    pub(crate) fn room_to_export(
+        &self,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), ApiError> {
+        let why = "Other companies are being exported.";
+        Ok((
+            Self::take(&self.exports, why)?,
+            Self::take(&self.sent, why)?,
+        ))
     }
 
     fn take(of: &Arc<Semaphore>, why: &str) -> Result<OwnedSemaphorePermit, ApiError> {

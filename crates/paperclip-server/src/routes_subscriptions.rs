@@ -240,11 +240,32 @@ mod tests {
         profile: Mutex<Value>,
         usage: Mutex<Value>,
         asked: Mutex<usize>,
+        /// A token that ran out, and what is given for the next ones.
+        ran_out: Mutex<String>,
+        given: Mutex<Vec<Value>>,
+        exchanged: Mutex<Vec<String>>,
+        /// So long an exchange takes.
+        takes: Mutex<std::time::Duration>,
     }
 
     impl AiAccountReader for Providers {
+        fn renew(self: Arc<Self>, refresh_token: String) -> ProbeFuture {
+            self.exchanged.lock().unwrap().push(refresh_token);
+            let given = self.given.lock().unwrap().pop();
+            let given = given.and_then(|given| given.as_object().cloned());
+            let takes = *self.takes.lock().unwrap();
+            Box::pin(async move {
+                tokio::time::sleep(takes).await;
+                given.ok_or(ProbeFailure::AuthenticationRequired)
+            })
+        }
+
         fn read(self: Arc<Self>, request: ProbeRequest) -> ProbeFuture {
             *self.asked.lock().unwrap() += 1;
+            let token = format!("Bearer {}", self.ran_out.lock().unwrap());
+            if request.headers.iter().any(|(_, value)| *value == token) {
+                return Box::pin(async { Err(ProbeFailure::AuthenticationRequired) });
+            }
             let is_profile = request.url.ends_with("/profile");
             let told = if is_profile {
                 &self.profile
@@ -519,6 +540,125 @@ mod tests {
             .1;
         assert_eq!(ben.as_array().unwrap().len(), 2, "{ben}");
         assert!(!ben.to_string().contains("hers"));
+    }
+
+    /// A plan of ChatGPT that ran out.
+    async fn ran_out() -> Plans {
+        let p = Plans::new().await;
+        p.connects(&p.ann, "hers", "personal", "openai").await;
+        // Only one that has a folder of its own is used.
+        let isolated = "UPDATE tool_connections SET config = \
+             json_set(config, '$.aiIsolatedSubscription', json('true'))";
+        p.w.run(isolated, &[]).await;
+        let auth = json!({ "tokens": {
+            "access_token": "old", "refresh_token": "once", "account_id": "space",
+        } });
+        let provider = crate::services::secrets::global_provider(&p.w.state.config).unwrap();
+        let company = p.w.company.to_string();
+        let sealed = provider.encrypt(&company, &auth.to_string()).unwrap();
+        p.w.run("UPDATE company_secrets SET ciphertext = ?", &[&sealed])
+            .await;
+        *p.providers.ran_out.lock().unwrap() = "old".to_owned();
+        *p.providers.usage.lock().unwrap() = json!({
+            "rate_limit": { "primary_window": { "used_percent": 5 } },
+        });
+        p
+    }
+
+    async fn limits_of(p: &Plans) -> Value {
+        let told = p
+            .asks(&p.ann, "GET", "costs/quota-windows", json!({}))
+            .await;
+        told.1[0].clone()
+    }
+
+    async fn saved_by(p: &Plans) -> Value {
+        let sealed: String = sqlx::query_scalar("SELECT ciphertext FROM company_secrets")
+            .fetch_one(p.w.state.store.pool())
+            .await
+            .unwrap();
+        let provider = crate::services::secrets::global_provider(&p.w.state.config).unwrap();
+        let saved = provider.decrypt(&p.w.company.to_string(), &sealed).unwrap();
+        serde_json::from_str(&saved).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_server_ends_after_a_renewal_that_nobody_waits_for() {
+        let p = ran_out().await;
+        let given = json!({ "access_token": "new", "refresh_token": "next" });
+        p.providers.given.lock().unwrap().push(given);
+        *p.providers.takes.lock().unwrap() = std::time::Duration::from_secs(2);
+        let has_begun = async {
+            while p.providers.exchanged.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            told = limits_of(&p) => panic!("it should still wait: {told}"),
+            () = has_begun => {}
+        }
+        assert_eq!(saved_by(&p).await["tokens"]["refresh_token"], "once");
+        crate::services::github_renewal::finish().await;
+        assert_eq!(saved_by(&p).await["tokens"]["refresh_token"], "next");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_ran_out_is_renewed_and_kept() {
+        let p = ran_out().await;
+        let given = json!({ "access_token": "new", "refresh_token": "next" });
+        p.providers.given.lock().unwrap().push(given);
+        let (told, too) = tokio::join!(limits_of(&p), limits_of(&p));
+        for told in [&told, &too] {
+            assert_eq!(told["windows"][0]["usedPercent"], 5.0, "{told}");
+        }
+        assert_eq!(*p.providers.exchanged.lock().unwrap(), ["once"]);
+        assert_eq!(limits_of(&p).await["accountKey"], told["accountKey"]);
+        assert_eq!(
+            saved_by(&p).await["tokens"],
+            json!({ "access_token": "new", "refresh_token": "next", "account_id": "space" })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_is_not_taken_from_a_run() {
+        let p = ran_out().await;
+        let company = p.w.company.to_string();
+        let run = "INSERT INTO heartbeat_runs (id, company_id, agent_id, status, created_at, \
+                   updated_at, context_snapshot) VALUES (?, ?, ?, 'running', ?, ?, ?)";
+        let at = "2026-01-01T00:00:00Z";
+        let grant: String = sqlx::query_scalar("SELECT id FROM connection_grants")
+            .fetch_one(p.w.state.store.pool())
+            .await
+            .unwrap();
+        let about = json!({ "aiConnection": { "grantId": grant } }).to_string();
+        let (id, writer) = (Uuid::new_v4().to_string(), p.w.writer.to_string());
+        p.w.run(run, &[&id, &company, &writer, at, at, &about])
+            .await;
+        assert_eq!(limits_of(&p).await["errorFamily"], "provider_unavailable");
+        assert!(p.providers.exchanged.lock().unwrap().is_empty());
+        // It was called off, and its program ends just now.
+        let end = "UPDATE heartbeat_runs SET status = 'cancelled'";
+        p.w.run(end, &[]).await;
+        let lent = crate::services::plan_renewal::Lent::of(&grant);
+        p.w.state.plan_limits.forget();
+        assert_eq!(limits_of(&p).await["errorFamily"], "provider_unavailable");
+        drop(lent);
+        // One that broke off may have left a newer one.
+        let end = "UPDATE heartbeat_runs SET status = 'failed', finished_at = ?";
+        let just_now = paperclip_db::fmt_time(paperclip_domain::now());
+        p.w.run(end, &[&just_now]).await;
+        p.w.state.plan_limits.forget();
+        assert_eq!(limits_of(&p).await["errorFamily"], "provider_unavailable");
+        assert!(p.providers.exchanged.lock().unwrap().is_empty());
+        // It is over, but nobody can renew this one.
+        p.w.run("UPDATE heartbeat_runs SET status = 'succeeded'", &[])
+            .await;
+        p.w.state.plan_limits.forget();
+        assert_eq!(
+            limits_of(&p).await["errorFamily"],
+            "authentication_required"
+        );
+        assert_eq!(p.providers.exchanged.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

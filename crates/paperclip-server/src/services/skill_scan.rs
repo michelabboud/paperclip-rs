@@ -245,6 +245,14 @@ pub trait GitSkillSnapshot: Send + Sync {
         e: &TreeEntry,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, ScanError>;
+    /// A file that is larger than one of a skill may be.
+    async fn read_large(
+        &self,
+        e: &TreeEntry,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, ScanError> {
+        self.read_blob(e, cancel).await
+    }
     async fn read_blobs(
         &self,
         es: &[TreeEntry],

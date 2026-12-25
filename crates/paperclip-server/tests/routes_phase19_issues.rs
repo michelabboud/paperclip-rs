@@ -1040,11 +1040,9 @@ async fn preview_and_apply_issues_noop_shapes() {
     assert_eq!(issues_of(&store, company.id).await.len(), 0);
 }
 
-/// Export stays deferred loud (pin 6): `include.issues=true`
-/// answers 422 with the pinned message; explicit false is
-/// accepted.
+/// Tasks are exported when they are asked for (P86).
 #[tokio::test]
-async fn export_issues_stays_deferred_loud_422() {
+async fn export_issues_only_when_asked() {
     let (router, store) = setup().await;
     let company = store.create_company("Acme", "ACM").await.expect("company");
     let uri = format!("/api/companies/{}/export", company.id);
@@ -1055,14 +1053,8 @@ async fn export_issues_stays_deferred_loud_422() {
         json!({ "include": { "issues": true } }),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .expect("error text")
-            .contains("include.issues export is deferred in the bounded portability slice"),
-        "{body}"
-    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["manifest"]["issues"], json!([]));
     let (status, body) = send(
         &router,
         Method::POST,

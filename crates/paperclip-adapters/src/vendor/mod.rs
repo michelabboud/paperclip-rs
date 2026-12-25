@@ -9,6 +9,7 @@
 //! `cli_common` (shared child runner, line reader, config helpers,
 //! usage/meta builders) and this file are owned by the core lane.
 
+mod acp_choices;
 pub mod acp_engine;
 pub mod acpx_local;
 pub mod claude;

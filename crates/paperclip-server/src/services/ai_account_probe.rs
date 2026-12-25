@@ -18,6 +18,8 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longer, as the answer must not get lost.
+const RENEWAL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const LABEL_MAX: usize = 254;
 const ACCESS_TOKEN_MAX: usize = 32_768;
@@ -27,6 +29,9 @@ const ONE_DAY: i64 = 86_400;
 const ONE_WEEK: i64 = 604_800;
 
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CODEX_RENEWAL_URL: &str = "https://auth.openai.com/oauth/token";
+/// Of the Codex program, for which people signed in.
+const CODEX_CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_ACCOUNTS_URL: &str = "https://chatgpt.com/backend-api/wham/accounts/check";
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
@@ -109,6 +114,11 @@ pub type ProbeFuture =
 /// [`HttpAiAccountReader`]; tests assign a fake on `AppState`.
 pub trait AiAccountReader: Send + Sync {
     fn read(self: Arc<Self>, request: ProbeRequest) -> ProbeFuture;
+
+    /// Exchange what a sign-in to ChatGPT is renewed with. It works once.
+    fn renew(self: Arc<Self>, _refresh_token: String) -> ProbeFuture {
+        Box::pin(async { Err(ProbeFailure::ProviderUnavailable) })
+    }
 }
 
 pub struct HttpAiAccountReader;
@@ -127,13 +137,7 @@ async fn fetch_object(
         value.set_sensitive(true);
         header_map.insert(HeaderName::from_static(name), value);
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(timeout)
-        .build()
-        .map_err(|_| unavailable)?;
-    let mut response = client
+    let response = client(timeout)?
         .get(url)
         .headers(header_map)
         .send()
@@ -146,6 +150,34 @@ async fn fetch_object(
         429 => return Err(ProbeFailure::RateLimited),
         _ => return Err(unavailable),
     }
+    object_of(response).await
+}
+
+fn client(timeout: Duration) -> Result<reqwest::Client, ProbeFailure> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(timeout)
+        .build();
+    client.map_err(|_| ProbeFailure::ProviderUnavailable)
+}
+
+/// As the Codex program does it (openai/codex, `login/src/auth/manager.rs`).
+async fn exchange(url: &str, refresh_token: &str) -> Result<Map<String, Value>, ProbeFailure> {
+    let unavailable = ProbeFailure::ProviderUnavailable;
+    let asked = json!({
+        "client_id": CODEX_CLIENT, "grant_type": "refresh_token", "refresh_token": refresh_token,
+    });
+    let asks = client(RENEWAL_TIMEOUT)?.post(url).json(&asked).send();
+    let response = asks.await.map_err(|_| unavailable)?;
+    match response.status().as_u16() {
+        200..=299 => object_of(response).await,
+        400 | 401 => Err(ProbeFailure::AuthenticationRequired),
+        _ => Err(unavailable),
+    }
+}
+
+async fn object_of(mut response: reqwest::Response) -> Result<Map<String, Value>, ProbeFailure> {
     let invalid = ProbeFailure::InvalidResponse;
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| invalid)? {
@@ -160,6 +192,10 @@ async fn fetch_object(
 impl AiAccountReader for HttpAiAccountReader {
     fn read(self: Arc<Self>, request: ProbeRequest) -> ProbeFuture {
         Box::pin(async move { fetch_object(request.url, &request.headers, PROBE_TIMEOUT).await })
+    }
+
+    fn renew(self: Arc<Self>, refresh_token: String) -> ProbeFuture {
+        Box::pin(async move { exchange(CODEX_RENEWAL_URL, &refresh_token).await })
     }
 }
 
@@ -1117,7 +1153,8 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn fetch(reply: String) -> (Result<Map<String, Value>, ProbeFailure>, String) {
+    /// A server that gives this answer once, and what it was asked.
+    async fn serves(reply: String) -> (String, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1126,7 +1163,16 @@ mod tests {
             let (mut socket, _) = listener.accept().await.expect("accept");
             let mut request = Vec::new();
             let mut buf = [0u8; 1024];
-            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let is_whole = |request: &[u8]| {
+                let request = String::from_utf8_lossy(request).to_lowercase();
+                let Some((head, body)) = request.split_once("\r\n\r\n") else {
+                    return false;
+                };
+                let length = head.split_once("content-length: ");
+                let length = length.and_then(|(_, rest)| rest.lines().next()?.parse().ok());
+                body.len() >= length.unwrap_or(0)
+            };
+            while !is_whole(&request) {
                 let n = socket.read(&mut buf).await.expect("read");
                 if n == 0 {
                     break;
@@ -1138,6 +1184,11 @@ mod tests {
             let _ = socket.shutdown().await;
             String::from_utf8_lossy(&request).to_lowercase()
         });
+        (url, task)
+    }
+
+    async fn fetch(reply: String) -> (Result<Map<String, Value>, ProbeFailure>, String) {
+        let (url, task) = serves(reply).await;
         let headers = [("authorization", "Bearer t".to_owned())];
         let result = fetch_object(&url, &headers, Duration::from_secs(5)).await;
         (result, task.await.expect("server"))
@@ -1174,6 +1225,34 @@ mod tests {
             (reply("200 OK", &oversized), ProbeFailure::InvalidResponse),
         ] {
             assert_eq!(fetch(raw).await.0, Err(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_is_exchanged_once() {
+        for (raw, given) in [
+            (reply("200 OK", r#"{"access_token":"new"}"#), Ok("new")),
+            (
+                reply("400 Bad Request", "used"),
+                Err(ProbeFailure::AuthenticationRequired),
+            ),
+            (
+                reply("502 Bad Gateway", ""),
+                Err(ProbeFailure::ProviderUnavailable),
+            ),
+        ] {
+            let (url, task) = serves(raw).await;
+            let told = exchange(&url, "once").await;
+            let told = told.map(|told| told["access_token"].clone());
+            assert_eq!(told, given.map(|token| json!(token)));
+            let asked = task.await.expect("server");
+            assert!(asked.starts_with("post "), "{asked}");
+            for part in [
+                r#""grant_type":"refresh_token""#,
+                r#""refresh_token":"once""#,
+            ] {
+                assert!(asked.contains(part), "{asked}");
+            }
         }
     }
 

@@ -34,7 +34,7 @@ use crate::routes_core::{
 use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
 use crate::services::adapter_models::{self, AdapterModels, Model};
-use crate::services::agent_accounts::{Named, SETTING, person_of};
+use crate::services::agent_accounts::{ForAgent, Named, SETTING, for_new, person_of, whole_key};
 use crate::services::agent_config::unmasked;
 use crate::services::agent_instructions::Owner;
 use crate::services::setup_test;
@@ -311,6 +311,21 @@ async fn test_setup(
             ));
         }
     }
+    let account = match account {
+        None => None,
+        Some(named) => {
+            whole_key(&actor)?;
+            Some(setup_test::Account {
+                agent: match &agent {
+                    Some(agent) => ForAgent::One(agent.id),
+                    None => for_new(&state, &actor, company, &named).await?,
+                },
+                named,
+                who: opener_of(&actor, &person_of(&actor)),
+                person: person_of(&actor),
+            })
+        }
+    };
     let trial = setup_test::Trial {
         company,
         kind,
@@ -318,12 +333,7 @@ async fn test_setup(
         agent: agent.as_ref().map(|agent| agent.id),
         person: board_user_id(&actor),
         keys,
-        account: account.map(|named| setup_test::Account {
-            named,
-            who: opener_of(&actor, &person_of(&actor)),
-            person: person_of(&actor),
-            is_trial: false,
-        }),
+        account,
     };
     // Filed before anything is started, as whoever asked can go away while it
     // runs.
@@ -922,7 +932,12 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
     impl World {
-        async fn tests(&self, by: &Actor, type_id: &str, body: Value) -> Result<Value, ApiError> {
+        pub(crate) async fn tests(
+            &self,
+            by: &Actor,
+            type_id: &str,
+            body: Value,
+        ) -> Result<Value, ApiError> {
             let at = Path((self.company.to_string(), type_id.to_owned()));
             let body = Json(serde_json::from_value(body).unwrap());
             let answer = test_setup(State(self.state.clone()), by.clone(), at, body);

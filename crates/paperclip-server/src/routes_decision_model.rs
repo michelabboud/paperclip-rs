@@ -358,6 +358,7 @@ mod tests {
     use crate::services::decision_provider::tests::from_openai;
     use crate::services::model_http::tests::Canned;
     use crate::services::model_http::{Lost, Reply};
+    use paperclip_db::budgets::{BudgetChange, LIFETIME, Scope};
     use std::sync::Arc;
 
     struct Office {
@@ -580,11 +581,12 @@ mod tests {
         assert!(o.past().await.is_empty());
 
         // The company has a limit, and the first question goes over it.
-        let id = o.company.to_string();
-        let limit = o
-            .state
-            .store
-            .upsert_budget_policy(o.company, "company", &id, "lifetime", 1, 80, true);
+        let limit = BudgetChange {
+            cents: Some(1),
+            ..BudgetChange::default()
+        };
+        let of = (Scope::Company, o.company, LIFETIME);
+        let limit = o.state.store.set_budget(o.company, of, &limit, None);
         limit.await.unwrap();
         assert_eq!(o.try_it(&o.owner).await.unwrap()["status"], "succeeded");
         o.sql("UPDATE cost_events SET amount_sub_cents = 10000000")

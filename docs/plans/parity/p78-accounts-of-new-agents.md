@@ -28,6 +28,5 @@ a sign-in of a plan that a program renewed while the server was killed is saved 
 - **AY-e** As in TS, an agent is refused when whoever makes it is no member of the company, or when their own account does not go with its program and model.
 
 **Known limits.** A run that begins before the server has looked at the folders still gets the old sign-in, and is refused; the mark goes when the new one is saved.
-The test of settings before an agent is made refuses an account of the company that not all agents have.
 
 **Checks.** `services/run_accounts.rs`.

@@ -32,7 +32,9 @@ async fn setup() -> (AppState, paperclip_db::Store) {
 }
 
 fn router(state: AppState) -> axum::Router {
-    routes_issues::routes().with_state(state)
+    routes_issues::routes()
+        .merge(paperclip_server::routes_budgets::routes())
+        .with_state(state)
 }
 
 async fn send(
@@ -455,7 +457,7 @@ async fn cost_summary_and_dashboard_counts() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{by_agent}");
-    assert_eq!(by_agent["byAgent"][0]["amountSubCents"], 5_000_000);
+    assert_eq!(by_agent[0]["amountSubCents"], 5_000_000);
 
     let (status, dash) = send(
         router(state),
@@ -738,6 +740,42 @@ async fn budget_breakdowns_board_only_with_exact_money() {
     .await;
     assert_eq!(status, StatusCode::OK, "{by_biller}");
     assert_eq!(by_biller[0]["biller"], "openai-billing");
+    assert_eq!(by_biller[0]["costCents"], 2.0);
+
+    // The pages read these names, and a period.
+    let read = async |at: &str| {
+        let at = format!("/api/companies/{company_id}/costs/{at}");
+        let (status, told) = send(router(board_state.clone()), "GET", &at, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{at} {told}");
+        told
+    };
+    let summary = read("summary?period=all").await;
+    assert_eq!(summary["spendCents"], 2.0, "{summary}");
+    assert_eq!(summary["eventCount"], 2, "{summary}");
+    assert_eq!(summary["budgetCents"], 0, "{summary}");
+    let by_agent = read("by-agent").await;
+    assert_eq!(by_agent[0]["agentId"], agent_id.to_string(), "{by_agent}");
+    assert_eq!(by_agent[0]["agentName"], agent.name, "{by_agent}");
+    assert_eq!(by_agent[0]["agentAppearance"], json!(agent.appearance));
+    assert_eq!(by_agent[0]["costCentsExact"], "2.0000000", "{by_agent}");
+    for report in ["by-agent", "by-agent-model", "by-provider", "by-project"] {
+        let all = read(report).await;
+        assert_eq!(all[0]["costCents"], 2.0, "{report} {all}");
+        let before = read(&format!("{report}?to=2020-01-01")).await;
+        assert_eq!(before, json!([]), "{report}");
+    }
+    // A day as its end is all of that day.
+    sqlx::query("UPDATE cost_events SET occurred_at = '2026-03-31T18:00:00.000Z'")
+        .execute(board_state.store.pool())
+        .await
+        .expect("move the costs");
+    for (period, costs) in [
+        ("from=2026-03-31&to=2026-03-31", 2.0),
+        ("from=2026-03-01&to=2026-03-30", 0.0),
+    ] {
+        let summary = read(&format!("summary?{period}")).await;
+        assert_eq!(summary["spendCents"], costs, "{period} {summary}");
+    }
 
     // Range validation: invalid period/limit fail; all+from fails.
     let (status, _) = send(
@@ -748,7 +786,7 @@ async fn budget_breakdowns_board_only_with_exact_money() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = send(
         router(board_state.clone()),
         "GET",
@@ -757,7 +795,7 @@ async fn budget_breakdowns_board_only_with_exact_money() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = send(
         router(board_state.clone()),
         "GET",
@@ -837,7 +875,7 @@ async fn budget_policy_overview_patch_sidewrite_and_incident_resolve() {
             policy_id,
             "agent",
             &agent_id.to_string(),
-            "month",
+            "calendar_month_utc",
             now,
             now + time::Duration::days(30),
             "hard",
@@ -856,7 +894,7 @@ async fn budget_policy_overview_patch_sidewrite_and_incident_resolve() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resolved}");
-    assert_eq!(resolved["status"], "resolved");
+    assert_eq!(resolved["status"], "dismissed");
 }
 
 #[tokio::test]

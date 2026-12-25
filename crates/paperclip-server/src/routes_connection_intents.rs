@@ -45,7 +45,7 @@ use crate::routes_core::save_settings;
 use crate::routes_github_oauth::rfc3339_now;
 use crate::routes_privacy::note_change;
 use crate::services::account_requests::{self, Managed};
-use crate::services::agent_accounts::{Chosen, Named, SETTING};
+use crate::services::agent_accounts::{Chosen, ForAgent, Named, SETTING};
 use crate::services::authorization::issue_creator;
 use crate::services::runtime_tools_token::{
     CONNECTION_INTENTS_SCOPE, GITHUB_CREDENTIALS_SCOPE, RuntimeToolsClaims,
@@ -4371,7 +4371,7 @@ async fn says_hello_with(
             named: managed.named.clone(),
             person: person.to_owned(),
             who: opener_of(actor, person),
-            is_trial: true,
+            agent: ForAgent::New,
         }),
     };
     let stop = state.shutdown.child_token();
