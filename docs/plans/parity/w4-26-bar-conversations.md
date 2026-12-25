@@ -1,6 +1,6 @@
 # W4-26 Agreeing with an agent how a responsibility is measured
 
-Status: running, written 2026-12-25. Follows W4-22, W4-27 and W4-35. TS: `routes/responsibility-bars.ts`,
+Status: landed 2026-12-25 (b137055), written 2026-12-25. Follows W4-22, W4-27 and W4-35. TS: `routes/responsibility-bars.ts`,
 `services/responsibility-bars.ts`, `services/responsibility-bar-guidance.ts`, and `createBarProposal` and
 `resolveBarProposal` of `services/issue-thread-interactions.ts`.
 

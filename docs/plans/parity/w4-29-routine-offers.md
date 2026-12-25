@@ -1,6 +1,6 @@
 # W4-29 Making a routine of a finished task
 
-Status: running, written 2026-12-25. Follows W4-22 and W4-26. TS: `routes/routine-suggestions.ts`,
+Status: landed 2026-12-25 (462ea01), written 2026-12-25. Follows W4-22 and W4-26. TS: `routes/routine-suggestions.ts`,
 `services/routine-suggestions.ts`, and `routine-suggestions.ts` and
 `responsibility-automation.ts` of the shared package.
 

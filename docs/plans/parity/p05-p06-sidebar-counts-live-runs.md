@@ -1,6 +1,6 @@
 # P05 and P06: counts in the sidebar, and the runs that work now
 
-Status: running, 2026-12-25. Mode: production.
+Status: landed 2026-12-25 (5034e0c). Mode: production.
 
 ## What it does
 

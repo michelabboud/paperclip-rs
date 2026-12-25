@@ -1,6 +1,6 @@
 # W4-23 Short acknowledgements by a quick model
 
-Status: running, written 2026-12-25. Follows W4-25, with which it shares the account, the booking and the calls. TS:
+Status: landed 2026-12-25 (fcd6408), written 2026-12-25. Follows W4-25, with which it shares the account, the booking and the calls. TS:
 `routes/fast-responses.ts`, `services/fast-responses.ts`, `services/fast-response-provider.ts`,
 `services/fast-response-models.ts`, `services/openrouter-models.ts`, `packages/shared/src/fast-response.ts`.
 

@@ -1,6 +1,6 @@
 # W4-25 The model that answers small questions
 
-Status: running, written 2026-12-25. Follows W5-20 (AI connections) and the limits of W4-21. TS: `routes/decision-models.ts`,
+Status: landed 2026-12-25 (33a46be), written 2026-12-25. Follows W5-20 (AI connections) and the limits of W4-21. TS: `routes/decision-models.ts`,
 `services/decision-models.ts`, `services/decision-model-provider.ts`, `packages/shared/src/decision-models.ts`.
 
 `GET` and `PUT /companies/:companyId/decision-model`, `GET …/availability`, `POST …/test`, `GET …/history`.

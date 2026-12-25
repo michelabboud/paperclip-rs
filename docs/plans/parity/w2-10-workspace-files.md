@@ -1,6 +1,6 @@
 # W2-10 Files of workspaces
 
-Status: running, written 2026-12-25. Follows W2-09. TS: `routes/file-resources.ts`,
+Status: landed 2026-12-25 (f4317a3), written 2026-12-25. Follows W2-09. TS: `routes/file-resources.ts`,
 `services/workspace-file-resources.ts`.
 
 ## Goal

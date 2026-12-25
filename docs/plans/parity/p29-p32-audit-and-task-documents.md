@@ -1,6 +1,6 @@
 # P29 and P32: the audit of actions, and the documents of many tasks
 
-Status: running, 2026-12-25. Mode: production.
+Status: landed 2026-12-25 (1c906ab), written 2026-12-25. Mode: production.
 
 ## What it does
 

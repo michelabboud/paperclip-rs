@@ -740,3 +740,27 @@
 - 2026-12-25 — second part of W4-22 landed (9252c94; migration 0144): changing a
   dashboard by talking to an agent. Reviewed twice; an answer now wakes the
   agent of every task, and a proposal that is out of date does nothing.
+- 2026-12-25 — W4-27 and W4-09 landed (e958a2e; migration 0145): how a
+  responsibility stands, in words. Reviewed and accepted.
+- 2026-12-25 — W4-26 landed: a person and an agent agree in a conversation on
+  how a responsibility is measured (b137055).
+- 2026-12-25 — W4-29 and W4-21 landed (462ea01): offers to repeat a task,
+  agents that wake at their own interval, checks at each wake-up, and how much
+  of the work runs by itself. Reviewed and accepted.
+- 2026-12-25 — W4-25 landed (33a46be; migration 0146): a model of the company
+  answers small questions of the server, and each call is booked.
+- 2026-12-25 — W4-23 short acknowledgements by a quick model landed
+  (fcd6408), after a second review. All tests pass but the 7 old ledger pins.
+- 2026-12-25 — W4-32 landed (fc6d219; migration 0149): how a responsibility
+  stands with the work under it, and its two summaries. Accepted after a
+  second review. All tests pass but the 7 old ledger pins.
+- 2026-12-25 — P05 and P06 landed (5034e0c): the counts in the sidebar, the runs
+  that work now, how it stands with a task. Accepted in review. All tests pass
+  but the 7 old ledger pins.
+- 2026-12-25 — P29 and P32 landed (1c906ab): the audit of actions and its export,
+  the documents of many tasks. Accepted in review. All tests pass but the 7 old
+  ledger pins.
+- 2026-12-25 — P17, P18, P19, W2-06, W2-07, W2-09 and W2-10 landed (f4317a3;
+  migrations 0150 to 0154): logs and sessions of runs, silent runs, files of
+  tasks, cases and workspaces, logos. Each accepted in review. All tests pass
+  but the 7 old ledger pins.

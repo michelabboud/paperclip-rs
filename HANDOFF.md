@@ -51,10 +51,28 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   for agents of a named person.
 - W4-22 versions of a dashboard, and changing it by talking to an agent:
   landed 2026-12-25 (43065e8, 9252c94).
-- Waiting to land, each on the one before: W4-27 and W4-09 status reports
-  (lane/w4-27-status-reports, accepted, in test); W4-26 agreeing on a bar
-  (lane/w4-26-bar-conversations, being built).
-- The latest migration here is 0144; the waiting lanes go up to 0145.
+- W4-27 and W4-09 status reports: landed 2026-12-25 (e958a2e).
+- W4-26 agreeing on a bar: landed 2026-12-25 (b137055).
+- W4-29 offers to repeat a task and W4-21 agents that wake at their own
+  interval, checks at each wake-up and automating a task by talking:
+  landed 2026-12-25 (462ea01). An agent whose settings have an interval on
+  now really wakes at it, and that spends tokens.
+- W4-25 the decision model: landed 2026-12-25 (33a46be).
+- W4-23 short acknowledgements by a quick model: landed 2026-12-25
+  (fcd6408).
+- W4-32 how a responsibility stands, and its summaries: landed 2026-12-25
+  (fc6d219).
+- P29 and P32 the audit and the documents of many tasks: landed 2026-12-25
+  (1c906ab).
+- P17 and P18 (the log of a run, sessions that go on from run to run), P19
+  silent runs, W2-06 uploads and logos, W2-07 files of tasks, W2-09 files of
+  cases and W2-10 files of workspaces: landed 2026-12-25 (f4317a3).
+- Waiting to land, all reviewed and accepted, in test together on
+  lane/p28-announcements: P31 pictures of agents, P24 pictures of the org
+  chart, P30 link previews, P28 announcements.
+- Being built on lane/p17-agent-skills: the skills of an agent, and giving them
+  to its runs.
+- The latest migration here is 0154; the waiting lanes go up to 0157.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 

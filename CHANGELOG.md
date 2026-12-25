@@ -9,6 +9,35 @@
 - The org chart of a company can be had as a picture, in five styles.
 - Each agent has a drawn character in colors of its own, and a picture can be
   uploaded instead.
+- Files can be added to tasks, comments and cases, and a company has a logo.
+  Pictures, texts and PDFs are shown in place; what a browser could run is only
+  offered to be saved.
+- The files of a workspace can be looked through and read.
+- The whole log of a run can be read while it works. An agent goes on with its
+  session from run to run on the same task, and one can have it begin anew.
+- A run that has gone silent can be put off, let go on or dismissed.
+- One page shows what agents, people and the server did, with filters, and can
+  be exported. Who did it for whom is only for those with the right to see it.
+- The documents of many tasks can be read at once.
+- The sidebar counts what waits for a person, and the dashboard and the page of
+  a task show the runs that work now, what they said last and whether they are
+  silent.
+- A responsibility shows how it stands with the work under it, and on request
+  a model writes a short text about it. Each such text costs money.
+- A company can choose a shared connection whose quick model writes a short
+  acknowledgement when a person asks an agent for something, until the agent
+  answers. It is off until somebody chooses one, and each call costs money.
+- A company can choose a shared connection whose model answers small questions
+  of the server, and see what was asked and what it cost.
+- Agents wake up at the interval in their settings, which was stored but had no
+  effect. **This spends tokens** for every agent that has one turned on.
+- The dashboard says how much of the work runs by itself, and one can talk with
+  an agent about automating a task. When a task is done, an agent can offer to
+  repeat it as a routine.
+- A person can agree with an agent, by talking to it, on how a responsibility
+  is measured and what counts as good.
+- An agent or a person can say in words how a responsibility stands, and one
+  can ask for a new report.
 - A person can make or change their dashboard by talking to an agent. It asks
   what it needs, then proposes changes. The person accepts all or some of them
   at once, and can go back.

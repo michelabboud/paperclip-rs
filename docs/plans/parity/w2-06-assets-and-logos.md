@@ -1,6 +1,6 @@
 # W2-06 and P27 Uploaded files, and the logo of a company
 
-Status: running, written 2026-12-25. TS: `routes/assets.ts`, `storage/`, `attachment-types.ts`,
+Status: landed 2026-12-25 (f4317a3), written 2026-12-25. TS: `routes/assets.ts`, `storage/`, `attachment-types.ts`,
 `services/asset-content-access.ts`, `routes/companies.ts` (branding), `routes/access.ts` (logo for an invite).
 
 ## Goal
