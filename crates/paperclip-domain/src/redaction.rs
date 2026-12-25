@@ -52,8 +52,8 @@
 //!
 //! # Limits
 //!
-//! - Heuristic, not a parser: secrets split across lines, quoted or
-//!   encoded payloads, `Basic …` tokens under 8 characters, and
+//! - Heuristic, not a parser: secrets split across lines, encoded
+//!   payloads, `Basic …` tokens under 8 characters, and
 //!   values shorter than 4 characters in `key=value` text are not
 //!   caught. JWTs with a signature segment under 8 characters are
 //!   missed.
@@ -268,6 +268,19 @@ fn ends_token(byte: u8) -> bool {
     is_whitespace_byte(byte) || matches!(byte, b'"' | b'\'' | b'\\')
 }
 
+/// Where a token begins that can be in quotes of its own, and where it ends.
+fn token_at(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let quotes = bytes[from..].iter();
+    let quotes = quotes.take_while(|&&b| matches!(b, b'"' | b'\'' | b'\\'));
+    let start = from + quotes.count();
+    let end = bytes[start..].iter().take_while(|&&b| !ends_token(b));
+    let end = start + end.count();
+    // These quotes ended a text, and this is what follows it.
+    let is_next =
+        start > from && matches!(bytes.get(start), Some(b',' | b':' | b'}' | b']' | b')'));
+    (end > start && !is_next).then_some((start, end))
+}
+
 /// Replace every `Bearer <token>` span with `Bearer ***REDACTED***`.
 fn redact_bearer_tokens(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -284,13 +297,10 @@ fn redact_bearer_tokens(text: &str) -> String {
                 token_start += 1;
             }
             if token_start > i + 6 && token_start < bytes.len() {
-                let mut token_end = token_start;
-                while token_end < bytes.len() && !ends_token(bytes[token_end]) {
-                    token_end += 1;
-                }
-                if token_end > token_start {
+                if let Some((start, token_end)) = token_at(bytes, token_start) {
                     out.push_str(&text[last..i]);
                     out.push_str("Bearer ");
+                    out.push_str(&text[token_start..start]);
                     out.push_str(REDACTED);
                     last = token_end;
                     i = token_end;
@@ -321,13 +331,12 @@ fn redact_basic_tokens(text: &str) -> String {
                 token_start += 1;
             }
             if token_start > i + 5 && token_start < bytes.len() {
-                let mut token_end = token_start;
-                while token_end < bytes.len() && !ends_token(bytes[token_end]) {
-                    token_end += 1;
-                }
-                if text[token_start..token_end].chars().count() >= 8 {
+                if let Some((start, token_end)) = token_at(bytes, token_start)
+                    && text[start..token_end].chars().count() >= 8
+                {
                     out.push_str(&text[last..i]);
                     out.push_str("Basic ");
+                    out.push_str(&text[token_start..start]);
                     out.push_str(REDACTED);
                     last = token_end;
                     i = token_end;
@@ -352,13 +361,15 @@ fn quote_at(bytes: &[u8], at: usize) -> Option<(u8, usize, usize)> {
 /// Where the text ends that a quote after so many backslashes opened: at the
 /// backslashes of the quote that closes it. JSON in a string of JSON has one
 /// backslash before its quotes, in another string three, and a quote inside of
-/// such a text has more of them.
+/// such a text has more of them. One with less ends the text around it, and so
+/// this one too, which was cut off.
 fn quoted_end(bytes: &[u8], from: usize, quote: u8, slashes: usize) -> Option<usize> {
     let mut before = 0usize;
     for (i, &byte) in bytes.iter().enumerate().skip(from) {
         match byte {
             b'\n' | b'\r' => return None,
             b'\\' => before += 1,
+            _ if byte == quote && before < slashes => return Some(i - before),
             _ if byte == quote && before % (2 * (slashes + 1)) == slashes => {
                 return Some(i - slashes);
             }
@@ -366,6 +377,28 @@ fn quoted_end(bytes: &[u8], from: usize, quote: u8, slashes: usize) -> Option<us
         }
     }
     None
+}
+
+/// Where a value ends that goes on after its quotes, as a shell joins what is
+/// written without a space between. `end` is where the first part ends.
+fn joined_end(bytes: &[u8], end: usize) -> Option<usize> {
+    let (_, _, after) = quote_at(bytes, end)?;
+    let is_quote = |b: u8| matches!(b, b'"' | b'\'' | b'\\');
+    let is_end =
+        |b: u8| is_whitespace_byte(b) || matches!(b, b',' | b';' | b':' | b'}' | b']' | b')');
+    // More quotes can end the text around it.
+    let next = bytes[after..].iter().find(|&&b| !is_quote(b))?;
+    if is_end(*next) {
+        return None;
+    }
+    let rest = bytes[after..]
+        .iter()
+        .take_while(|&&b| !is_whitespace_byte(b));
+    let mut last = after + rest.count();
+    while last > after && (is_quote(bytes[last - 1]) || is_end(bytes[last - 1])) {
+        last -= 1;
+    }
+    Some(last)
 }
 
 /// Replace the value of every credential-shaped `key=value` /
@@ -407,6 +440,8 @@ fn redact_key_values(text: &str) -> String {
                 closed.map(|_| start + line.count())
             });
             if let Some(end) = end {
+                let joined = joined_end(bytes, end).filter(|_| closed.is_none());
+                let end = joined.unwrap_or(end);
                 if end > start && is_text_credential_key(&text[key_start..key_end]) {
                     out.push_str(&text[last..start]);
                     out.push_str(REDACTED);
@@ -652,7 +687,39 @@ mod tests {
                 "password='my dog' and token=\"t\";",
                 "password='***REDACTED***' and token=\"***REDACTED***\";",
             ),
+            (
+                r"PASSWORD='abcdef'\''ghijkl' next",
+                "PASSWORD='***REDACTED***' next",
+            ),
+            (
+                r#"password=""hunter2345 password="foo"barbaz1, ok"#,
+                r#"password="***REDACTED*** password="***REDACTED***, ok"#,
+            ),
+            (
+                r#"{"cmd":"login password='abcd'","n":1}"#,
+                r#"{"cmd":"login password='***REDACTED***'","n":1}"#,
+            ),
+            (
+                r#"Authorization: Bearer "opaque-token-1234""#,
+                r#"Authorization: Bearer "***REDACTED***""#,
+            ),
+            (
+                r#"Authorization: Basic "dXNlcjpwYXNz""#,
+                r#"Authorization: Basic "***REDACTED***""#,
+            ),
+            (
+                r#"curl -H 'Authorization: Bearer '"opaque-token-1234" x"#,
+                r#"curl -H 'Authorization: Bearer '"***REDACTED***" x"#,
+            ),
+            (
+                r#"{"cmd":"curl -H \"Authorization: Bearer \\\"opaque-token-1234\\\"\""}"#,
+                r#"{"cmd":"curl -H \"Authorization: Bearer \\\"***REDACTED***\\\"\""}"#,
+            ),
             // Cut off.
+            (
+                r#"{"said":"{\"password\":\"abcd","other":"x \"hi\"","n":1}"#,
+                r#"{"said":"{\"password\":\"***REDACTED***","other":"x \"hi\"","n":1}"#,
+            ),
             (
                 "{\"secret\": \"so it be\nnext",
                 "{\"secret\": \"***REDACTED***\nnext",
@@ -671,6 +738,7 @@ mod tests {
         for plain in [
             r#"{"input_tokens":1234,"token":"","name":"x"}"#,
             r#"the "session" is: over"#,
+            r#"{"scheme":"Bearer ","other":"Basic ","n":"abcdefgh"}"#,
         ] {
             assert_eq!(redact_text(plain), plain);
         }

@@ -262,7 +262,7 @@ mod tests {
             (&without, json!({ "projectId": project }), 403),
             (
                 &w.ann,
-                json!({ "issueId": other, "projectId": project }),
+                json!({ "agentId": w.writer, "issueId": other, "projectId": project }),
                 201,
             ),
         ] {
