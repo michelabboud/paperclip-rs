@@ -121,11 +121,15 @@ pub(crate) async fn file_on(
 
     let is_task = status == IssueStatus::Todo;
     let is_ready = is_task && new.assignee_agent_id.is_none() && new.assignee_user_id.is_none();
+    let labels: BTreeMap<&String, String> = (post.labels.iter())
+        .map(|(name, value)| (name, redact_text(value)))
+        .collect();
+    let tags: BTreeSet<String> = tags.iter().map(|tag| redact_text(tag)).collect();
     let mut payload = json!({
         "title": redact_text(&new.title),
         "blocks": [],
-        "labels": post.labels,
-        "kvLabels": post.labels,
+        "labels": labels,
+        "kvLabels": labels,
         "tagLabels": tags,
     });
     if let Some(description) = &new.description {
@@ -153,7 +157,7 @@ pub(crate) async fn file_on(
             kind: "task.ready",
             channel,
             task,
-            payload: json!({ "kvLabels": post.labels, "tagLabels": tags }),
+            payload: json!({ "kvLabels": labels, "tagLabels": tags }),
         };
         append_on(conn, company, &post.actor, event).await?;
     }
@@ -313,7 +317,47 @@ fn label_path(name: &str) -> String {
     format!("$.\"{name}\"")
 }
 
+/// What was filed before with a key, if anything was.
+async fn filed_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    scope: &ReadScope,
+    (key, digest): &(String, String),
+) -> StoreResult<Option<Posted>> {
+    let before: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, origin_fingerprint FROM issues WHERE company_id = ? \
+         AND origin_kind = 'manual' AND origin_id = ? ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(company.to_string())
+    .bind(key.clone())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((before, its_digest)) = before else {
+        return Ok(None);
+    };
+    let before = parse_uuid("id", &before)?;
+    let ids = BTreeSet::from([before]);
+    let readable = readable_issue_ids_on(conn, company, scope, &ids).await?;
+    if readable.is_empty() || its_digest != *digest {
+        return Ok(Some(Posted::KeyIsUsed));
+    }
+    let task = Store::get_issue_on(&mut *conn, before).await?;
+    Ok(Some(Posted::Before(task)))
+}
+
 impl Store {
+    /// What was filed before with this key and digest. To be asked before all
+    /// else, as what was allowed then can be refused by now.
+    pub async fn filed_before(
+        &self,
+        company: Uuid,
+        scope: &ReadScope,
+        once: &(String, String),
+    ) -> StoreResult<Option<Posted>> {
+        let mut conn = self.pool().acquire().await?;
+        filed_on(&mut conn, company, scope, once).await
+    }
+
     /// Make a task and file it in a channel (`creator.post`), all or nothing.
     pub async fn create_post(
         &self,
@@ -324,27 +368,11 @@ impl Store {
     ) -> StoreResult<Posted> {
         let mut tx = self.begin_tree_write(company).await?;
         let post = creator.post.as_ref();
-        if let Some((post, (key, digest))) =
+        if let Some((post, once)) =
             post.and_then(|post| post.once.as_ref().map(|once| (post, once)))
+            && let Some(before) = filed_on(&mut tx, company, &post.scope, once).await?
         {
-            let before: Option<(String, String)> = sqlx::query_as(
-                "SELECT id, origin_fingerprint FROM issues WHERE company_id = ? \
-                 AND origin_kind = 'manual' AND origin_id = ? ORDER BY created_at, id LIMIT 1",
-            )
-            .bind(company.to_string())
-            .bind(key.clone())
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some((before, its_digest)) = before {
-                let before = parse_uuid("id", &before)?;
-                let ids = BTreeSet::from([before]);
-                let readable = readable_issue_ids_on(&mut tx, company, &post.scope, &ids).await?;
-                if readable.is_empty() || its_digest != *digest {
-                    return Ok(Posted::KeyIsUsed);
-                }
-                let task = Self::get_issue_on(&mut *tx, before).await?;
-                return Ok(Posted::Before(task));
-            }
+            return Ok(before);
         }
         let trust = creator.trust.as_ref();
         Self::create_issue_in_tx(&mut tx, company, id, new, creator, trust).await?;

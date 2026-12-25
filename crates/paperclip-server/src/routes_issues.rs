@@ -990,6 +990,20 @@ pub(crate) async fn save_issue(
         .map(|(issue, _)| issue)
 }
 
+/// What was filed in a channel, and whether that is new.
+pub(crate) fn posted(posted: Posted) -> Result<(Issue, bool), ApiError> {
+    match posted {
+        Posted::New(issue) => Ok((issue, true)),
+        Posted::Before(issue) => Ok((issue, false)),
+        Posted::KeyIsUsed => Err(ApiError::detailed(
+            StatusCode::CONFLICT,
+            "Idempotency key has already been used for something else",
+            "idempotency_conflict",
+            json!({}),
+        )),
+    }
+}
+
 /// The same, and whether it is new: a post can be there from before.
 pub(crate) async fn save_new_issue(
     state: &AppState,
@@ -1011,18 +1025,13 @@ pub(crate) async fn save_new_issue(
             let saved = store.create_issue_stamped(company_id, id, trust, &new, &creator);
             saved.await?
         }
-        Some(_) => match store.create_post(company_id, id, &new, &creator).await? {
-            Posted::New(issue) => issue,
-            Posted::Before(issue) => return Ok((issue, false)),
-            Posted::KeyIsUsed => {
-                return Err(ApiError::detailed(
-                    StatusCode::CONFLICT,
-                    "Idempotency key has already been used for something else",
-                    "idempotency_conflict",
-                    json!({}),
-                ));
+        Some(_) => {
+            let saved = store.create_post(company_id, id, &new, &creator);
+            match posted(saved.await?)? {
+                (issue, true) => issue,
+                before => return Ok(before),
             }
-        },
+        }
     };
     let is_mere_post = creator.post.is_some() && issue.status == IssueStatus::Backlog;
     let action = match is_child {
@@ -6312,6 +6321,13 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(store.handed_on(w.company, run, 10).await.unwrap(), 10);
+        // A post for somebody can become a task later, so it counts as one.
+        let sql = "UPDATE activity_log SET action = 'channel.post_created' \
+                   WHERE entity_id = ? AND action = 'issue.created'";
+        w.run(sql, &[&next.to_string()]).await;
+        assert_eq!(store.handed_on(w.company, run, 10).await.unwrap(), 10);
+        let made = store.reach_of(w.company, w.writer, Some(run)).await;
+        assert_eq!(made.unwrap().created, 1);
         let new = || serde_json::from_value(new.clone()).unwrap();
         let more = create_issue_inner(&w.state, &agent, w.company, None, new()).await;
         assert_eq!(status_of(more), 429);
