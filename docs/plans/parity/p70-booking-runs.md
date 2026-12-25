@@ -1,6 +1,6 @@
 # P70 · What a run cost is booked, once and for sure
 
-Status: running. Written 2026-12-25. Mode: production. W2-30 of wave 2, and what it needs. TS: `services/run-cost-accounting.ts`,
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. W2-30 of wave 2, and what it needs. TS: `services/run-cost-accounting.ts`,
 `services/accounting-integrity.ts` (`retry`), `routes/costs.ts`, `resolve…BillingType` of the adapters.
 
 **Goal.** Until now a run was booked with its money alone, after it had ended: no tokens, nothing for a run without a price, what a plan pays for as if it

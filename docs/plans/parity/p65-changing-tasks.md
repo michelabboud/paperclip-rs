@@ -1,6 +1,6 @@
 # P65 · Programs change tasks
 
-Status: running. Written 2026-12-25. Mode: production. Thirteenth part of what programs from outside need. TS: `PATCH /issues/:id` in
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. Thirteenth part of what programs from outside need. TS: `PATCH /issues/:id` in
 `routes/headless-channels-schemas.ts`, which answers programs before the board's own route does.
 
 **Goal.** A program makes a task of what was only said in a channel, and changes a task that it may change: its labels, what its result has to be

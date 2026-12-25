@@ -1,6 +1,6 @@
 # P64 · Programs list and read tasks
 
-Status: running. Written 2026-12-25. Mode: production. Twelfth part of what programs from outside need. TS: `GET /companies/:id/issues` and
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. Twelfth part of what programs from outside need. TS: `GET /companies/:id/issues` and
 `GET /issues/:id` in `routes/headless-channels-schemas.ts`, which answer programs before the board's own routes do.
 
 **Goal.** A program finds the tasks it may read by channel, state, labels, project, who has them and what is new, and reads one with all that was said

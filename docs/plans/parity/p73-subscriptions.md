@@ -1,6 +1,6 @@
 # P73 · What plans cost, and how much of them is used up
 
-Status: running. Written 2026-12-25. Mode: production. W2-31 of wave 2. TS: `services/subscriptions.ts`, `subscription-identity.ts`,
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. W2-31 of wave 2. TS: `services/subscriptions.ts`, `subscription-identity.ts`,
 `subscription-refresh.ts`, `subscription-report.ts`, `quota-windows.ts`, `routes/costs.ts` (`/costs/subscriptions…`, `/costs/quota-windows`).
 
 **Goal.** Whoever looks at costs sees what is paid by use and what a plan covers, what the plans cost by the month, whose they are, and how much of each is

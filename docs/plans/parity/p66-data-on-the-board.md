@@ -1,6 +1,6 @@
 # P66 · Labels, data and results on the board
 
-Status: running. Written 2026-12-25. Mode: production. Fourteenth part of what programs from outside need. TS: `services/issue-structured-fields.ts`,
+Status: landed 2026-12-25 (70e308b). Written 2026-12-25. Mode: production. Fourteenth part of what programs from outside need. TS: `services/issue-structured-fields.ts`,
 `services/schema-fence-scanner.ts` and their use in `routes/issues.ts`, `services/native-runtime/native-result-schema-gate.ts`.
 
 **Goal.** What programs can give a task, people and agents can as well at the addresses of the board: labels with values, data, what its result has to
