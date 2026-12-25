@@ -4,7 +4,11 @@
 //!
 //! None of this fails the change itself, which is saved by then. A run that
 //! still waits for the task is not joined by a second one, as it will see
-//! everything once it begins.
+//! everything once it begins; only what people say always gets to a run.
+//!
+//! When a person gives a task or moves it on, the run speaks for that person:
+//! they decide what it is told. A task that others let go on speaks for its
+//! own, who has nothing to do with what happened elsewhere.
 
 use paperclip_db::fast_responses::FastTurn;
 use paperclip_db::{StoreError, fmt_time};
@@ -63,7 +67,7 @@ pub(crate) async fn changed(state: &AppState, actor: &Actor, before: &Issue, aft
         (IssueStatus::InReview, IssueStatus::Todo) => is_person,
         _ => false,
     };
-    if !is_taken_up || waits(state, after).await {
+    if !is_taken_up {
         return;
     }
     let why = json!({
@@ -73,17 +77,24 @@ pub(crate) async fn changed(state: &AppState, actor: &Actor, before: &Issue, aft
         "from": before.status,
         "to": after.status,
     });
-    send(state, actor, of_task(after, agent, "automation", why)).await;
+    ask(
+        state,
+        actor,
+        after,
+        of_task(after, agent, "automation", why),
+    )
+    .await;
 }
 
 /// Something that was said on a task, which is `task` since then. It was
-/// closed or blocked before if that took it up again.
+/// closed or blocked before if that took it up again. `resume` when that was
+/// asked for as a new turn.
 pub(crate) async fn commented(
     state: &AppState,
     actor: &Actor,
     task: &Issue,
     comment: Uuid,
-    taken_up_from: Option<IssueStatus>,
+    (taken_up_from, resume): (Option<IssueStatus>, bool),
 ) {
     let Some(agent) = task.assignee_agent_id else {
         return;
@@ -92,22 +103,11 @@ pub(crate) async fn commented(
         return;
     }
     let is_own = matches!(actor, Actor::Agent { agent_id, .. } if *agent_id == agent);
-    if is_own && taken_up_from.is_none() {
+    if is_own && !(resume && taken_up_from.is_some()) {
         return;
     }
-    // The run would speak for them, and being an administrator does not
-    // count there (D82).
-    if matches!(actor, Actor::Board { .. }) {
-        let (store, person) = (&state.store, board_user_id(actor));
-        let may = store.agent_may_work_for(task.company_id, agent, &person, task.id);
-        match may.await {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(err) => {
-                tracing::warn!(%err, issue = %task.id, "agent not woken for a comment");
-                return;
-            }
-        }
+    if !may_speak_for(state, actor, task, agent).await {
+        return;
     }
     let mut why = json!({
         "commentId": comment,
@@ -120,10 +120,14 @@ pub(crate) async fn commented(
         why["source"] = json!("issue.comment.reopen");
         why["reopenedFrom"] = json!(from);
     }
+    let call = of_task(task, agent, "automation", why);
+    // Else agents that talk to each other would start a run for each word.
+    if matches!(actor, Actor::Agent { .. }) {
+        return send(state, actor, call).await;
+    }
     let accepted_at = now();
-    // Each comment goes to a run, one that waits for the same person too.
-    let run = wake(state, actor, of_task(task, agent, "automation", why)).await;
-    let (Some(run), Actor::Board { .. }) = (run, actor) else {
+    // It joins a run that waits for the same person, or gets one of its own.
+    let Some(run) = wake(state, actor, call).await else {
         return;
     };
     if fmt_time(run.created_at) >= fmt_time(accepted_at) {
@@ -140,16 +144,43 @@ pub(crate) async fn commented(
     }
 }
 
-async fn assigned(state: &AppState, actor: &Actor, task: &Issue, agent: Uuid, mutation: &str) {
-    if waits(state, task).await {
+/// Whether a run on this task may speak for them. Being an administrator does
+/// not count there (D82).
+pub(crate) async fn may_speak_for(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+    agent: Uuid,
+) -> bool {
+    if !matches!(actor, Actor::Board { .. }) {
+        return true;
+    }
+    let (store, person) = (&state.store, board_user_id(actor));
+    let may = store.agent_may_work_for(task.company_id, agent, &person, task.id);
+    may.await.unwrap_or_else(|err| {
+        tracing::warn!(%err, issue = %task.id, "whom a run may speak for is not known");
+        false
+    })
+}
+
+/// Have an agent work on a task because somebody wants that now.
+async fn ask(state: &AppState, actor: &Actor, task: &Issue, mut call: Call) {
+    if waits(state, task).await || !may_speak_for(state, actor, task, call.agent).await {
         return;
     }
+    if matches!(actor, Actor::Board { .. }) {
+        call.why["manualUserWake"] = json!(true);
+    }
+    send(state, actor, call).await;
+}
+
+async fn assigned(state: &AppState, actor: &Actor, task: &Issue, agent: Uuid, mutation: &str) {
     let why = json!({
         "wakeReason": "issue_assigned",
         "source": format!("issue.{mutation}"),
         "mutation": mutation,
     });
-    send(state, actor, of_task(task, agent, "assignment", why)).await;
+    ask(state, actor, task, of_task(task, agent, "assignment", why)).await;
 }
 
 /// Whether a task waits for others. Its agent is woken once they are done.
@@ -224,7 +255,7 @@ async fn tell_others(
             task: above,
             source: "automation",
             why,
-            key: None,
+            key: Some(closed.key(above)),
         };
         send(state, actor, call).await;
     }
@@ -296,8 +327,16 @@ async fn wake(state: &AppState, actor: &Actor, call: Call) -> Option<HeartbeatRu
     );
     match woken.await {
         Ok(run) => Some(run),
-        // Kept, and sent when the work goes on.
-        Err(StoreError::IssuePaused(_)) => None,
+        // Made up for when the work goes on.
+        Err(StoreError::IssuePaused(gate)) => {
+            let owed = state
+                .store
+                .owe_run(call.company, call.agent, call.task, &gate);
+            if let Err(err) = owed.await {
+                tracing::warn!(%err, issue = %call.task, "a paused task will not wake its agent");
+            }
+            None
+        }
         Err(err) => {
             let why = &payload["wakeReason"];
             tracing::warn!(%err, issue = %call.task, agent = %call.agent, %why, "agent not woken for a task");

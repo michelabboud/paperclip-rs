@@ -792,6 +792,14 @@ pub(super) async fn is_told_of_task(
             .await?
             .flatten();
     let context = context.and_then(|context| serde_json::from_str::<Value>(&context).ok());
+    // An answer to a card, or a decision that the agent asked for.
+    let is_answer = |context: &Value| {
+        let of = |name: &str| context.get(name).is_some_and(Value::is_string);
+        of("interactionId") || of("decisionId")
+    };
+    if context.as_ref().is_some_and(is_answer) {
+        return Ok(true);
+    }
     let reason = context.as_ref().and_then(|context| {
         let reason = context.get("wakeReason").or_else(|| context.get("reason"));
         reason.and_then(Value::as_str)
@@ -951,6 +959,34 @@ pub(super) async fn owe_run_on(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+impl Store {
+    /// The same, once for each pause.
+    pub async fn owe_run(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        issue_id: Uuid,
+        gate: &TreePauseGate,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let owed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
+             AND issue_id = ? AND tree_pause_hold_id = ? AND tree_pause_resumed_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(gate.hold_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if owed == 0 {
+            owe_run_on(&mut tx, company_id, agent_id, issue_id, gate).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 pub(super) async fn suppress_run(
