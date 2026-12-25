@@ -7,13 +7,13 @@ use sqlx::{ConnectOptions, Connection};
 
 use super::{Store, StoreError, StoreResult};
 
+const OWN_ID: &str = "SELECT database_id FROM instance_settings WHERE singleton_key = 'default'";
+
 impl Store {
     /// Which database this is. A copy says the same, and one that was made
     /// anew does not.
     pub async fn database_id(&self) -> StoreResult<String> {
-        const ASK: &str =
-            "SELECT database_id FROM instance_settings WHERE singleton_key = 'default'";
-        let id: Option<String> = sqlx::query_scalar(ASK).fetch_one(self.pool()).await?;
+        let id: Option<String> = sqlx::query_scalar(OWN_ID).fetch_one(self.pool()).await?;
         if let Some(id) = id {
             return Ok(id);
         }
@@ -27,7 +27,7 @@ impl Store {
         .bind(uuid::Uuid::new_v4().simple().to_string())
         .execute(self.pool())
         .await?;
-        Ok(sqlx::query_scalar(ASK).fetch_one(self.pool()).await?)
+        Ok(sqlx::query_scalar(OWN_ID).fetch_one(self.pool()).await?)
     }
 
     /// How large a copy can get at most, in bytes. None is a database that
@@ -59,13 +59,22 @@ impl Store {
     }
 }
 
-/// Read a copy from front to back. `Err` in the end is what is wrong with it.
-pub async fn check_copy(file: &Path) -> StoreResult<Result<(), String>> {
+/// Read a copy from front to back, and see that it is of the database with this
+/// id. `Err` in the end is what is wrong with it.
+pub async fn check_copy(file: &Path, id: &str) -> StoreResult<Result<(), String>> {
     let options = SqliteConnectOptions::new().filename(file).read_only(true);
     let mut conn = options.connect().await?;
     let told: String = sqlx::query_scalar("PRAGMA quick_check(1)")
         .fetch_one(&mut conn)
         .await?;
+    // An empty file is a whole database for SQLite, and it writes none when the
+    // database itself is only in memory.
+    let own: Result<Option<String>, _> = sqlx::query_scalar(OWN_ID).fetch_one(&mut conn).await;
     conn.close().await?;
-    Ok(if told == "ok" { Ok(()) } else { Err(told) })
+    Ok(match own {
+        _ if told != "ok" => Err(told),
+        Ok(Some(own)) if own == id => Ok(()),
+        Ok(_) => Err("it is of another database".to_owned()),
+        Err(err) => Err(format!("it does not say of which database it is: {err}")),
+    })
 }
