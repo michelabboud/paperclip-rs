@@ -1229,7 +1229,7 @@ mod tests {
             let (status, told) = d.changes(&key, d.task, json!({ "priority": "high" })).await;
             assert_eq!(status, 200, "{told}");
             // Only programs are told this.
-            assert!(told.get("kvLabels").is_none(), "{told}");
+            assert!(told.get("claimEpoch").is_none(), "{told}");
         }
     }
 
