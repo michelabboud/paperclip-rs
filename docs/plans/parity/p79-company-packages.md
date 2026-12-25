@@ -8,7 +8,8 @@ addresses (`/api/companies/{id}/imports/preview` and `/apply`) now take such a p
 
 **Threats.** The files come from somebody else.
 - They lead out of a folder, or name the files of another agent. All paths are cleaned, and agents get folders of their own with a new id.
-- They make the server run out of stack or time. Settings go 64 levels deep at most, and are read in one go.
+- They make the server run out of stack, memory or time. Settings go 64 levels deep at most. Slugs, paths, agents, variables, files of skills and warnings all have
+  a limit, no work grows with the square of what is sent, and the reading is done away from other requests.
 - They bring keys, rights or programs along. What is read is only a manifest: it goes through the same checks as one that is sent as such.
 - They have agents start by themselves, or keep what is said to a provider. New agents have no heartbeat and no such log until somebody turns them on.
 
@@ -25,6 +26,8 @@ addresses (`/api/companies/{id}/imports/preview` and `/apply`) now take such a p
 - **AZ-b** An agent whose role is not said, or unknown here, gets the general one, with a warning. The original writes `agent`, which is no role.
 - **AZ-c** Instructions that cannot be kept (too large, no text) stop the whole import before anything is written. The original warns and goes on without them.
 - **AZ-d** An AI account that a package names does not come along, as it is one of another server. The one that whoever an agent works for chose is fine.
+- **AZ-e** Two agents, projects or tasks with the same slug stop an import. The original gives both agents the instructions of the first one. Slugs have no slash.
+- **AZ-f** One import makes at most 1000 agents.
 
 **Known limits.** Tasks that repeat still stop an import with tasks, as before. Skills, labels, documents, attachments and pictures are read and shown but not brought in.
 Files from GitHub are not fetched. An export from here is not a package yet. All of them are in `BACKLOG.md`.

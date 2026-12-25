@@ -311,7 +311,7 @@ mod tests {
         let at = Path(w.writer.to_string());
         let state = State(w.state.clone());
         let started = crate::routes_core::agent_wakeup(state, w.ann.clone(), at, None);
-        started.await.unwrap();
+        let _ = started.await.unwrap();
         let run = runs_next(&w).await;
         // It is told so itself. What follows that waits like all else.
         assert_eq!(w.row(&run).await.code.as_deref(), Some("provider_quota"));

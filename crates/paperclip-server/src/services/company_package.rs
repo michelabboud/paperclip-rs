@@ -6,7 +6,7 @@
 //! The files are only read here. Whether something in them may be brought in is
 //! decided where they are used, as for a manifest that is sent as such.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
 
 use axum::http::{StatusCode, Uri};
@@ -27,6 +27,15 @@ const LABEL_COLOR: &str = "#6366f1";
 const ANY_BYTES: &str = "application/octet-stream";
 /// How deep settings go. The reader calls itself for each level.
 const DEEPEST: usize = 64;
+/// How long a name that others refer to may be. It is said again and again.
+const LONGEST_SLUG: usize = 200;
+const LONGEST_PATH: usize = 1000;
+/// How many agents one import makes at most. Each has files of its own.
+pub(crate) const MOST_AGENTS: usize = 1000;
+const MOST_INPUTS: usize = 10_000;
+/// All files of all skills. One is of each skill that it is below.
+const MOST_SKILL_FILES: usize = 100_000;
+const MOST_WARNINGS: usize = 500;
 /// Up to here a number of JavaScript is exact.
 const LARGEST_WHOLE: f64 = 9_007_199_254_740_992.0;
 
@@ -45,6 +54,64 @@ pub(crate) struct Package {
 
 fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::validation(message.into())
+}
+
+/// What is odd about a package, up to a number of it.
+#[derive(Debug, Default)]
+struct Warnings {
+    all: Vec<String>,
+    left_out: usize,
+}
+
+impl Warnings {
+    fn push(&mut self, warning: String) {
+        if self.all.len() < MOST_WARNINGS {
+            self.all.push(warning);
+        } else {
+            self.left_out += 1;
+        }
+    }
+
+    fn told(mut self) -> Vec<String> {
+        if self.left_out > 0 {
+            self.all
+                .push(format!("{} more warnings are left out.", self.left_out));
+        }
+        self.all
+    }
+}
+
+/// See that others can refer to something by this name.
+pub(crate) fn require_slug(slug: &str, of: &str) -> Result<(), ApiError> {
+    if slug.len() > LONGEST_SLUG {
+        return Err(invalid(format!(
+            "The slug of {of} is longer than {LONGEST_SLUG} bytes"
+        )));
+    }
+    // An agent has a folder with this name.
+    if slug.contains(['/', '\\']) || slug.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "The slug of {of} has a slash or a control character in it"
+        )));
+    }
+    Ok(())
+}
+
+/// See that these are known by names of their own. Without that nobody could
+/// say which one is meant.
+fn require_own_slugs(kind: &str, all: &[Value]) -> Result<(), ApiError> {
+    let mut seen = BTreeMap::new();
+    for one in all {
+        let slug = one["slug"].as_str().unwrap_or_default();
+        let path = one["path"].as_str().unwrap_or_default();
+        require_slug(slug, path)?;
+        if let Some(other) = seen.insert(slug, path) {
+            return Err(invalid(format!(
+                "{other} and {path} are both the {kind} \"{slug}\". Give one of them another slug."
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A path inside of the package. It never leads out of it.
@@ -296,11 +363,7 @@ fn key_or(first: Option<&str>, or: &str, last: &str) -> String {
 
 /// A list that somebody may have written wrongly. `None` when there is nothing
 /// to read.
-fn list_of<'v>(
-    value: &'v Value,
-    warnings: &mut Vec<String>,
-    (of, what): (&str, &str),
-) -> &'v [Value] {
+fn list_of<'v>(value: &'v Value, warnings: &mut Warnings, (of, what): (&str, &str)) -> &'v [Value] {
     if value.is_null() {
         return &[];
     }
@@ -391,6 +454,8 @@ fn embedded_assets(value: &Value) -> Vec<Value> {
 
 fn env_inputs(settings: &Value, agent: Option<&str>, project: Option<&str>) -> Vec<Value> {
     let all = entries(&settings["inputs"]["env"]).filter(|(_, one)| one.is_object());
+    // One more tells that there are too many.
+    let all = all.take(MOST_INPUTS + 1);
     let either = |value: &Value, special: &'static str, usual: &'static str| {
         if value == special { special } else { usual }
     };
@@ -422,10 +487,11 @@ fn once_each(inputs: Vec<Value>) -> Vec<Value> {
 fn agent(
     (path, head): (&str, &Value),
     all: &Value,
-    warnings: &mut Vec<String>,
+    warnings: &mut Warnings,
 ) -> Result<(Value, Vec<Value>), ApiError> {
     let usual = key_or(None, name_of(folder_of(path)), "agent");
     let slug = text(&head["slug"]).unwrap_or(usual);
+    require_slug(&slug, path)?;
     let more = &all[&slug];
     let adapter = &more["adapter"];
     let runner = &adapter["runner"];
@@ -719,13 +785,14 @@ fn project_env(value: &Value) -> Value {
     }
 }
 
-fn project((path, head): (&str, &Value), all: &Value) -> (Value, Vec<Value>) {
+fn project((path, head): (&str, &Value), all: &Value) -> Result<(Value, Vec<Value>), ApiError> {
     let name = text(&head["name"]);
     let usual = || {
         let name = name.as_deref().unwrap_or_else(|| name_of(folder_of(path)));
         key_or(Some(name), path, "project")
     };
     let slug = text(&head["slug"]).unwrap_or_else(usual);
+    require_slug(&slug, path)?;
     let more = &all[&slug];
     let workspaces = entries(&more["workspaces"]).filter(|(_, one)| one.is_object());
     let workspaces = workspaces.filter_map(|(key, one)| {
@@ -761,7 +828,7 @@ fn project((path, head): (&str, &Value), all: &Value) -> (Value, Vec<Value>) {
         "metadata": record(&more["metadata"]),
     });
     let inputs = env_inputs(more, None, Some(&slug));
-    (made, inputs)
+    Ok((made, inputs))
 }
 
 fn routine(value: &Value) -> Value {
@@ -871,7 +938,7 @@ fn is_time(raw: &str) -> bool {
     OffsetDateTime::parse(raw, &Rfc3339).is_ok()
 }
 
-fn comments(value: &Value, warnings: &mut Vec<String>, of: &str) -> Vec<Value> {
+fn comments(value: &Value, warnings: &mut Warnings, of: &str) -> Vec<Value> {
     let mut all = Vec::new();
     for (index, one) in list_of(value, warnings, (of, "comment")).iter().enumerate() {
         let mut leave = |why: &str| {
@@ -917,7 +984,7 @@ fn comments(value: &Value, warnings: &mut Vec<String>, of: &str) -> Vec<Value> {
     all
 }
 
-fn documents(value: &Value, warnings: &mut Vec<String>, of: &str) -> Vec<Value> {
+fn documents(value: &Value, warnings: &mut Warnings, of: &str) -> Vec<Value> {
     let mut all = Vec::new();
     let mut seen = HashSet::new();
     for (index, one) in list_of(value, warnings, (of, "document"))
@@ -949,7 +1016,7 @@ fn documents(value: &Value, warnings: &mut Vec<String>, of: &str) -> Vec<Value> 
     all
 }
 
-fn attachments(value: &Value, warnings: &mut Vec<String>, of: &str) -> Vec<Value> {
+fn attachments(value: &Value, warnings: &mut Warnings, of: &str) -> Vec<Value> {
     let mut all = Vec::new();
     for (index, one) in list_of(value, warnings, (of, "attachment"))
         .iter()
@@ -1011,10 +1078,11 @@ fn monitor(value: &Value) -> Value {
 fn task(
     (path, head, body): (&str, &Value, String),
     (all, routines): (&Value, &Value),
-    warnings: &mut Vec<String>,
-) -> Value {
+    warnings: &mut Warnings,
+) -> Result<Value, ApiError> {
     let usual = || key_or(None, name_of(folder_of(path)), "task");
     let slug = text(&head["slug"]).unwrap_or_else(usual);
+    require_slug(&slug, path)?;
     let of = format!("Task {slug}");
     let (more, repeated) = (&all[&slug], &routines[&slug]);
     let routine = routine(repeated);
@@ -1066,7 +1134,7 @@ fn task(
         }
         made[key] = json!(at);
     }
-    made
+    Ok(made)
 }
 
 // -- the whole -------------------------------------------------------------------
@@ -1090,6 +1158,11 @@ pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
         ))
     })?)?;
     let paths: BTreeSet<&str> = files.keys().map(String::as_str).collect();
+    if paths.iter().any(|path| path.len() > LONGEST_PATH) {
+        return Err(invalid(format!(
+            "A path in the package is longer than {LONGEST_PATH} bytes"
+        )));
+    }
     let names = [".paperclip.yaml", ".paperclip.yml"];
     let at_root = names.into_iter().find(|name| said(name).is_some());
     let more = at_root.or_else(|| {
@@ -1116,7 +1189,7 @@ pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
     let [agent_paths, project_paths, task_paths, skill_paths] =
         [AGENT, PROJECT, TASK, SKILL].map(|kind| of_kind(kind, &named, &paths));
 
-    let mut warnings = Vec::new();
+    let mut warnings = Warnings::default();
     let company = &more["company"];
     let logo = text(&company["logoPath"]).or_else(|| text(&company["logo"]));
     if let Some(logo) = logo.as_deref().filter(|logo| !files.contains_key(*logo)) {
@@ -1124,7 +1197,7 @@ pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
             "Referenced company logo file is missing from package: {logo}"
         ));
     }
-    let open = |path: &str, kind: &str, warnings: &mut Vec<String>| {
+    let open = |path: &str, kind: &str, warnings: &mut Warnings| {
         let Some(raw) = said(path) else {
             warnings.push(format!(
                 "Referenced {kind} file is missing from package: {path}"
@@ -1133,7 +1206,7 @@ pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
         };
         document(raw).map(Some)
     };
-    let check_kind = |head: &Value, path: &str, kind: &str, warnings: &mut Vec<String>| {
+    let check_kind = |head: &Value, path: &str, kind: &str, warnings: &mut Warnings| {
         if text(&head["kind"]).is_some_and(|said| said != kind) {
             let mut name = kind.to_owned();
             name[..1].make_ascii_uppercase();
@@ -1143,28 +1216,50 @@ pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
         }
     };
 
+    if agent_paths.len() > MOST_AGENTS {
+        return Err(invalid(format!(
+            "The package has more than {MOST_AGENTS} agents"
+        )));
+    }
     let mut inputs = Vec::new();
+    let mut take_inputs = |more: Vec<Value>| {
+        inputs.extend(more);
+        if inputs.len() > MOST_INPUTS {
+            return Err(invalid(format!(
+                "The package asks for more than {MOST_INPUTS} variables"
+            )));
+        }
+        Ok(())
+    };
     let mut agents = Vec::new();
     for path in agent_paths.iter().copied() {
         if let Some((head, _)) = open(path, "agent", &mut warnings)? {
             let (made, more) = agent((path, &head), &more["agents"], &mut warnings)?;
             agents.push(made);
-            inputs.extend(more);
+            take_inputs(more)?;
             check_kind(&head, path, "agent", &mut warnings);
         }
     }
     let mut skills = Vec::new();
+    let mut skill_files = 0;
     for path in skill_paths.iter().copied() {
         if let Some((head, _)) = open(path, "skill", &mut warnings)? {
-            skills.push(skill((path, &head), &paths));
+            let made = skill((path, &head), &paths);
+            skill_files += made["fileInventory"].as_array().map_or(0, Vec::len);
+            if skill_files > MOST_SKILL_FILES {
+                return Err(invalid(format!(
+                    "The skills of the package have more than {MOST_SKILL_FILES} files"
+                )));
+            }
+            skills.push(made);
         }
     }
     let mut projects = Vec::new();
     for path in project_paths.iter().copied() {
         if let Some((head, _)) = open(path, "project", &mut warnings)? {
-            let (made, more) = project((path, &head), &more["projects"]);
+            let (made, more) = project((path, &head), &more["projects"])?;
             projects.push(made);
-            inputs.extend(more);
+            take_inputs(more)?;
             check_kind(&head, path, "project", &mut warnings);
         }
     }
@@ -1172,10 +1267,13 @@ pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
     for path in task_paths.iter().copied() {
         if let Some((head, body)) = open(path, "task", &mut warnings)? {
             let more = (&more["tasks"], &more["routines"]);
-            tasks.push(task((path, &head, body), more, &mut warnings));
+            tasks.push(task((path, &head, body), more, &mut warnings)?);
             check_kind(&head, path, "task", &mut warnings);
         }
     }
+    require_own_slugs("agent", &agents)?;
+    require_own_slugs("project", &projects)?;
+    require_own_slugs("task", &tasks)?;
     if version < VERSION && !tasks.is_empty() {
         let lacks = if version < 6 {
             "label, blocker, document, work product, monitor, attachment, embedded image, \
@@ -1224,6 +1322,7 @@ pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
         "issues": tasks,
         "envInputs": once_each(inputs),
     });
+    let warnings = warnings.told();
     Ok(Package { manifest, warnings })
 }
 
@@ -1324,8 +1423,16 @@ last: 2
             settings(&nested(DEEPEST * 40)).unwrap_err().status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
-        let list = "-\n".repeat(10_000);
-        assert!(settings(&format!("all:\n{list}")).is_ok());
+        let list = "  -\n".repeat(10_000);
+        let read = settings(&format!("all:\n{list}")).unwrap();
+        assert_eq!(read["all"].as_array().unwrap().len(), 10_000);
+        let deep = |depth: usize| {
+            let line = |at: usize| format!("{}-\n", " ".repeat(2 + at * 2));
+            let lines = (0..depth).map(line).collect::<String>();
+            settings(&format!("all:\n{lines}"))
+        };
+        assert!(deep(DEEPEST - 1).is_ok());
+        assert!(deep(DEEPEST + 1).is_err());
     }
 
     #[test]
@@ -1608,5 +1715,59 @@ routines:
         let old = read(&files(&[company, ("in/tasks/a/TASK.md", "x")])).unwrap();
         assert_eq!(old.manifest["schemaVersion"], 5);
         assert!(old.warnings[0].contains("predates label"));
+    }
+
+    #[test]
+    fn little_does_not_become_too_much() {
+        let company = ("COMPANY.md", "x");
+        let refused = |all: &[(&str, &str)]| {
+            let err = read(&files(all)).unwrap_err();
+            assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            err.to_string()
+        };
+        // Two folders of one name are two agents that nobody can tell apart.
+        let told = refused(&[
+            company,
+            ("teams/ops/lead/AGENTS.md", "x"),
+            ("teams/sales/lead/AGENTS.md", "x"),
+        ]);
+        assert!(told.contains("teams/ops/lead/AGENTS.md and teams/sales/lead/AGENTS.md"));
+        let long = format!("---\nslug: {}\n---\n", "a".repeat(LONGEST_SLUG + 1));
+        for name in [AGENT, PROJECT, TASK] {
+            let path = format!("all/a/{name}");
+            refused(&[company, (&path, &long)]);
+            refused(&[company, (&path, "---\nslug: a/b\n---\n")]);
+        }
+        refused(&[company, (&"a/".repeat(LONGEST_PATH), "x")]);
+        let many = |count: usize, name: &str| {
+            let path = |at: usize| (format!("all/{at}/{name}"), json!(""));
+            let all = (0..count).map(path);
+            let company = (COMPANY.to_owned(), json!("x"));
+            Map::from_iter(all.chain([company]))
+        };
+        assert!(read(&many(MOST_AGENTS, AGENT)).is_ok());
+        assert!(read(&many(MOST_AGENTS + 1, AGENT)).is_err());
+        // Each skill has those that are below it too.
+        let path = |at: usize| (format!("{}{SKILL}", "a/".repeat(at)), json!(""));
+        let nested = (0..460).map(path);
+        let nested = nested.chain([(COMPANY.to_owned(), json!("x"))]);
+        assert!(read(&Map::from_iter(nested)).is_err());
+
+        let keys = |count: usize| {
+            let line = |at: usize| format!("        K{at}:\n");
+            let lines = (0..count).map(line).collect::<String>();
+            format!("agents:\n  a:\n    inputs:\n      env:\n{lines}")
+        };
+        let agent = ("agents/a/AGENTS.md", "x");
+        let with = |more: &str| read(&files(&[company, agent, (".paperclip.yaml", more)]));
+        assert!(with(&keys(MOST_INPUTS)).is_ok());
+        assert!(with(&keys(MOST_INPUTS + 1)).is_err());
+
+        let odd = "      - 1\n".repeat(MOST_WARNINGS + 7);
+        let odd = format!("schemaVersion: 7\ntasks:\n  a:\n    comments:\n{odd}");
+        let all = files(&[company, ("t/a/TASK.md", "x"), (".paperclip.yaml", &odd)]);
+        let warnings = read(&all).unwrap().warnings;
+        assert_eq!(warnings.len(), MOST_WARNINGS + 1);
+        assert_eq!(warnings[MOST_WARNINGS], "7 more warnings are left out.");
     }
 }

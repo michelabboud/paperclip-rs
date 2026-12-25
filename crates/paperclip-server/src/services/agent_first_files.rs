@@ -129,15 +129,32 @@ impl FirstFiles {
         ))
     }
 
+    /// Only which files they are, for taking them back.
+    pub(crate) fn names(&self) -> Self {
+        let names = self.files.keys().map(|name| (name.clone(), String::new()));
+        Self {
+            entry_file: self.entry_file.clone(),
+            files: names.collect(),
+        }
+    }
+
     /// Take them away again, as the agent did not come to be. It blocks.
     pub(crate) fn take_back(&self, owner: &Owner) -> Result<(), ApiError> {
-        if let Some(folder) = owner.open(&owner.managed_root())? {
+        let root = owner.managed_root();
+        if let Some(folder) = owner.open(&root)? {
             for path in self.files.keys() {
                 // Below another file there is none.
                 match folder.remove(path) {
-                    Ok(()) | Err(FileError::Link) => {}
+                    Ok(()) => folder.remove_empty_above(path)?,
+                    Err(FileError::Link) => {}
                     Err(err) => return Err(err.into()),
                 }
+            }
+        }
+        // Those of the agent, when nothing else is in them.
+        for folder in root.ancestors().take(2) {
+            if std::fs::remove_dir(folder).is_err() {
+                break;
             }
         }
         Ok(())
@@ -203,8 +220,8 @@ mod tests {
             (&json!("m"), None)
         );
         assert_eq!(std::fs::read(&file).unwrap(), b"g");
-        first.take_back(&owner).unwrap();
-        assert!(!file.exists());
+        first.names().take_back(&owner).unwrap();
+        assert!(!owner.managed_root().parent().unwrap().exists());
         // A file cannot be a folder as well.
         let bad = json!({ "files": { "a": "", "a/b": "" } });
         let bad = FirstFiles::asked(&bad).unwrap().unwrap();
