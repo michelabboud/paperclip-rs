@@ -4,6 +4,8 @@
 //! The agent of a finished task may offer once to repeat it, on a card. A
 //! person accepts that, or makes a routine of a task without an offer.
 
+use std::collections::BTreeSet;
+
 use paperclip_domain::IssuePriority;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,7 +15,7 @@ use uuid::Uuid;
 use super::dashboard_talks::{
     Offer, Refusal, bad_payload, newest_on, offer_on, settle_on, touch_on, waiting_card_on,
 };
-use super::resource_visibility::ReadScope;
+use super::resource_visibility::{ReadScope, readable_issue_ids_on};
 use super::responsibility_work::{WorkKind, link_on};
 use super::routine_changes::{NewRoutine, default_person_on, insert_routine_on};
 use super::routine_revisions::{
@@ -88,6 +90,8 @@ pub enum Settles {
 pub enum Refused {
     Missing,
     Cancelled,
+    /// The task of the offer was cancelled.
+    Closed,
     /// It is another agent's task.
     NotYours,
     Private,
@@ -125,11 +129,7 @@ async fn task_on(
 ) -> StoreResult<Option<Repeated>> {
     let row = sqlx::query(
         "SELECT i.status, i.assignee_agent_id, i.project_id, i.identifier, i.title, \
-           i.description, CAST(CASE WHEN i.visibility = 'private' \
-             OR i.privacy_root_issue_id IS NOT NULL OR i.personal_to IS NOT NULL \
-             OR p.visibility = 'private' THEN 1 ELSE 0 END AS BIGINT) AS is_private \
-         FROM issues i LEFT JOIN projects p ON p.id = i.project_id AND p.company_id = i.company_id \
-         WHERE i.id = ? AND i.company_id = ?",
+           i.description, i.reads_open_only FROM issues i WHERE i.id = ? AND i.company_id = ?",
     )
     .bind(issue.to_string())
     .bind(company.to_string())
@@ -152,6 +152,12 @@ async fn task_on(
     .bind(company.to_string())
     .fetch_all(&mut *conn)
     .await?;
+    // Whoever reads routines is anybody in the company. What was written with
+    // the eyes of nobody in particular was told more than it shows.
+    let everybody = ReadScope::User(String::new());
+    let ids = BTreeSet::from([issue]);
+    let open = readable_issue_ids_on(conn, company, &everybody, &ids).await?;
+    let is_open = open.contains(&issue) && int(&row, "reads_open_only")? == 0;
     let named = |column: &str| -> StoreResult<Option<Uuid>> {
         let id = opt_text(&row, column)?;
         id.map(|id| parse_uuid(column, &id)).transpose()
@@ -163,7 +169,7 @@ async fn task_on(
         identifier: opt_text(&row, "identifier")?,
         title: text(&row, "title")?,
         description: opt_text(&row, "description")?,
-        is_private: int(&row, "is_private")? > 0,
+        is_private: !is_open,
         origins,
     }))
 }
@@ -185,7 +191,7 @@ async fn waiting_on(
 /// What stops a task from being repeated by an answer to this offer.
 fn stops(task: &Repeated) -> Option<Refused> {
     match task.status.as_str() {
-        "cancelled" => Some(Refused::Cancelled),
+        "cancelled" => Some(Refused::Closed),
         "done" => None,
         _ => Some(Refused::NotDone),
     }
