@@ -37,7 +37,7 @@ pub(super) async fn chosen(
     };
     let asking = Asking {
         company: agent.company_id,
-        agent: Some(agent.id),
+        agent: ForAgent::One(agent.id),
         person,
         is_local: host.is_some_and(RunHost::is_local_trusted),
         adapter: agent.adapter_type.as_str(),
@@ -467,7 +467,7 @@ pub(crate) mod tests {
         let tries = async |named: &Named, person: Option<&str>, agent: Uuid| {
             let asking = Asking {
                 company: w.company,
-                agent: Some(agent),
+                agent: ForAgent::One(agent),
                 person,
                 is_local: false,
                 adapter: "claude_local",

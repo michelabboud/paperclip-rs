@@ -1600,7 +1600,13 @@ async fn prepare_heartbeat_execution(
         }
     };
     let told = Box::pin(run_instructions::told(store, host, &agent, run)).await;
-    let skills = Box::pin(run_skills::given(store, host, &agent, run)).await;
+    let skills = Box::pin(run_skills::given(
+        store,
+        host,
+        provider.as_ref(),
+        (&agent, run),
+    ))
+    .await;
     let warnings = folder.warnings.iter().chain(&told.warnings);
     for warning in warnings.chain(&skills.warnings) {
         let said = (Some("system"), Some("warn"), Some(warning.as_str()));
@@ -3430,7 +3436,7 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
         assert!(!told.contains("secret"), "{told}");
         // The agent may never run again.
         std::fs::create_dir_all(all.join(before.unwrap().to_string()).join("a")).unwrap();
-        run_skills::tidy(&store, &host).await.unwrap();
+        run_skills::tidy(&store, &host, None).await.unwrap();
         let left: Vec<_> = std::fs::read_dir(&all).unwrap().collect();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].as_ref().unwrap().file_name(), "other");

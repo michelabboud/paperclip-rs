@@ -21,15 +21,17 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use super::agent_files::blocking;
 use super::secrets::{SecretProvider, SecretResult};
 use super::subscriptions::plan_connection;
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_ai_connections::{
-    LOCAL_BOARD, Opener, active_role, ai_metadata, can_use, canonical_uuid, grant_audiences,
-    is_connected, open_for,
+    LOCAL_BOARD, Opener, account_secret, active_role, ai_metadata, can_use, canonical_uuid,
+    grant_audiences, is_connected, open_for,
 };
+use crate::routes_connection_intents::can_manage_connections;
 use crate::routes_issues::board_user_id;
 
 type Env = BTreeMap<String, String>;
@@ -389,7 +391,7 @@ pub(crate) async fn check_named(
     let person = person_of(actor);
     let asking = Asking {
         company,
-        agent: Some(agent),
+        agent: ForAgent::One(agent),
         person: Some(&person),
         is_local: state.config.is_local_trusted(),
         adapter,
@@ -399,6 +401,88 @@ pub(crate) async fn check_named(
     Ok(())
 }
 
+/// The connection that an agent has to be let use when it is made with these
+/// settings, if any (TS `validateManagedAgentBinding` for a new agent). None
+/// also when whoever it works for has no account yet: it is asked for later.
+pub(crate) async fn of_new_agent(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    (adapter, config): (&str, &Value),
+    said: &Value,
+) -> Result<Option<Uuid>, ApiError> {
+    let Some(named) = Named::read(said)? else {
+        return Ok(None);
+    };
+    let person = person_of(actor);
+    let may_share = match &named {
+        Named::One {
+            is_shared: true,
+            connection,
+            ..
+        } => may_share_with(state, actor, company, *connection, &person).await?,
+        _ => false,
+    };
+    let asking = Asking {
+        company,
+        agent: match may_share {
+            true => ForAgent::Shared,
+            false => ForAgent::New,
+        },
+        person: Some(&person),
+        is_local: state.config.is_local_trusted(),
+        adapter,
+        model: config["model"].as_str(),
+    };
+    match choose(&state.store, &named, &asking).await {
+        Ok(chosen) => {
+            let id = Uuid::parse_str(chosen.ids().0);
+            let id = id.map_err(|_| ApiError::internal("an AI connection has no id"))?;
+            Ok(Some(id))
+        }
+        Err(err) => {
+            let may_come = [
+                "ai_connection_default_missing",
+                "ai_connection_missing",
+                "ai_connection_responsible_user_missing",
+                UNAVAILABLE,
+            ];
+            let is_missing = err.code().is_some_and(|code| may_come.contains(&code));
+            if is_missing && matches!(named, Named::OfPerson { .. }) {
+                return Ok(None);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Whether somebody may give an account of the company to an agent that they
+/// make: whoever connected it, and whoever looks after connections. Agents only
+/// give what all agents have.
+async fn may_share_with(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    connection: Uuid,
+    person: &str,
+) -> Result<bool, ApiError> {
+    if !matches!(actor, Actor::Board { .. }) {
+        return Ok(false);
+    }
+    if can_manage_connections(state, actor, company).await? {
+        return Ok(true);
+    }
+    let role = active_role(&state.store, company, person).await?;
+    if role.is_none_or(|role| role == "viewer") {
+        return Ok(false);
+    }
+    let rows = state.store.list_ai_connection_rows(company).await?;
+    let id = connection.to_string();
+    Ok(rows.iter().any(|row| {
+        row.connection_id == id && row.connection_created_by_user_id.as_deref() == Some(person)
+    }))
+}
+
 fn does_not_fit() -> ApiError {
     wrong(
         INCOMPATIBLE,
@@ -406,11 +490,21 @@ fn does_not_fit() -> ApiError {
     )
 }
 
+/// Which agent an account is for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ForAgent {
+    One(Uuid),
+    /// One that is not there yet, or does not have the account yet. That has to
+    /// be one of the person, or one that all agents have.
+    New,
+    /// The same, where whoever makes it may also give it one of the company.
+    Shared,
+}
+
 /// For whom and with what an account is looked for.
 pub(crate) struct Asking<'a> {
     pub company: Uuid,
-    /// None is one that is not made yet.
-    pub agent: Option<Uuid>,
+    pub agent: ForAgent,
     /// Whom it works for.
     pub person: Option<&'a str>,
     /// The server has one user, who does not sign in.
@@ -550,9 +644,16 @@ pub(crate) async fn choose(
             "This credential is not shared with the responsible user",
         ));
     }
-    let agent = asking.agent.map(|agent| agent.to_string());
-    let is_own_trial = agent.is_none() && owner == Some(person);
-    if !is_own_trial
+    let agent = match asking.agent {
+        ForAgent::One(agent) => Some(agent.to_string()),
+        ForAgent::New | ForAgent::Shared => None,
+    };
+    let can_be_given = match asking.agent {
+        ForAgent::One(_) => false,
+        ForAgent::New => owner == Some(person),
+        ForAgent::Shared => true,
+    };
+    if !can_be_given
         && !store
             .is_connection_installed(asking.company, &row.connection_id, agent.as_deref())
             .await?
@@ -653,8 +754,17 @@ impl Chosen {
 
     /// The file that a program keeps its sign-in in, and renews.
     fn has_file(&self) -> bool {
-        self.method == SUBSCRIPTION && self.provider != "anthropic"
+        has_file(&self.provider, &self.method)
     }
+}
+
+fn has_file(provider: &str, method: &str) -> bool {
+    method == SUBSCRIPTION && ["openai", "xai"].contains(&provider)
+}
+
+/// Where the program has its files, below the folder of an account.
+fn below(home: &Path) -> PathBuf {
+    home.join("provider")
 }
 
 /// An account that is ready for a program. Its folder has to go when the
@@ -775,7 +885,7 @@ impl Ready {
     }
 
     fn below(&self) -> PathBuf {
-        self.home.join("provider")
+        below(&self.home)
     }
 
     /// Write the files, and collect the variables. It blocks, but not for long.
@@ -1136,35 +1246,102 @@ impl Ready {
         if renewed == self.credential {
             return Ok(false);
         }
-        let provider = provider.ok_or_else(|| cannot(&"there is no key to encrypt it with"))?;
-        let company_id = company.to_string();
-        for _ in 0..TRIES {
-            let Some(saved) = store.get_secret(secret).await? else {
-                return Ok(false);
-            };
-            let current = provider.decrypt(&company_id, &saved.ciphertext);
-            let current = current.map_err(|err| cannot(&err))?;
-            if !is_newer(&self.chosen.provider, &renewed, &current, now()) {
-                return Ok(false);
-            }
-            let ciphertext = provider.encrypt(&company_id, &renewed);
-            let ciphertext = ciphertext.map_err(|err| cannot(&err))?;
-            let material = AiCredentialMaterial {
-                value_sha256: sha256_hex(&renewed),
-                fingerprint_sha256: sha256_hex(&ciphertext),
-                ciphertext,
-            };
-            let grant = self.chosen.row.grant_id.as_str();
-            let seen = (secret, saved.version);
-            if store
-                .renew_ai_credential(company, grant, seen, &material)
-                .await?
-            {
-                return Ok(true);
-            }
-        }
-        Err(cannot(&"the account changed again and again"))
+        let of = (
+            self.chosen.provider.as_str(),
+            self.chosen.row.grant_id.as_str(),
+        );
+        save_renewed(store, provider, company, of, secret, &renewed).await
     }
+}
+
+/// Save this sign-in when it is a later one of the account.
+async fn save_renewed(
+    store: &Store,
+    provider: Option<&Arc<dyn SecretProvider>>,
+    company: Uuid,
+    (of, grant): (&str, &str),
+    secret: Uuid,
+    renewed: &str,
+) -> Result<bool, ApiError> {
+    let cannot = |err: &dyn std::fmt::Display| {
+        ApiError::internal(format!("A renewed sign-in was not saved: {err}"))
+    };
+    let provider = provider.ok_or_else(|| cannot(&"there is no key to encrypt it with"))?;
+    let company_id = company.to_string();
+    for _ in 0..TRIES {
+        let Some(saved) = store.get_secret(secret).await? else {
+            return Ok(false);
+        };
+        let current = provider.decrypt(&company_id, &saved.ciphertext);
+        let current = current.map_err(|err| cannot(&err))?;
+        if !is_newer(of, renewed, &current, now()) {
+            return Ok(false);
+        }
+        let ciphertext = provider.encrypt(&company_id, renewed);
+        let ciphertext = ciphertext.map_err(|err| cannot(&err))?;
+        let material = AiCredentialMaterial {
+            value_sha256: sha256_hex(renewed),
+            fingerprint_sha256: sha256_hex(&ciphertext),
+            ciphertext,
+        };
+        let seen = (secret, saved.version);
+        if store
+            .renew_ai_credential(company, grant, seen, &material)
+            .await?
+        {
+            return Ok(true);
+        }
+    }
+    Err(cannot(&"the account changed again and again"))
+}
+
+/// Save the sign-in that is left in the folder of a run which nobody saw end.
+/// `about` is what is kept with the run about its account.
+pub(super) async fn save_left(
+    store: &Store,
+    provider: Option<&Arc<dyn SecretProvider>>,
+    company: Uuid,
+    about: &Value,
+    folder: &Path,
+) -> Result<bool, ApiError> {
+    let word = |name: &str| about[name].as_str().unwrap_or_default();
+    if !has_file(word("provider"), word("method")) {
+        return Ok(false);
+    }
+    let file = below(folder).join("auth.json");
+    let left = blocking(move || {
+        read_small(&file, LONGEST_SIGN_IN)
+            .map_err(|err| ApiError::internal(format!("A sign-in that is left: {err}")))
+    });
+    let Some(left) = left.await? else {
+        return Ok(false);
+    };
+    let rows = store.list_ai_connection_rows(company).await?;
+    let Some(row) = rows.iter().find(|row| row.grant_id == word("grantId")) else {
+        return Ok(false);
+    };
+    // What the account is of by now decides which sign-in it can take.
+    let Some((of, method, _)) = ai_metadata(&row.config_json) else {
+        return Ok(false);
+    };
+    if !has_file(&of, &method) {
+        return Ok(false);
+    }
+    let secret = match account_secret(store, company, row).await {
+        Ok(secret) => secret.id,
+        Err(err) if err.status().is_server_error() => return Err(err),
+        // It was taken away.
+        Err(_) => return Ok(false),
+    };
+    save_renewed(
+        store,
+        provider,
+        company,
+        (&of, &row.grant_id),
+        secret,
+        &left,
+    )
+    .await
 }
 
 /// A file with text that is not too large. None is one that is not there, or no

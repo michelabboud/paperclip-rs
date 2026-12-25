@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use paperclip_db::Store;
@@ -25,6 +25,7 @@ use super::agent_instructions::{Owner, Place};
 use super::authorization::agent_person;
 use super::project_checkout::RunHost;
 use super::run_skills;
+use super::secrets::SecretProvider;
 use super::trust_preset::agent_has_standard_trust;
 use crate::error::ApiError;
 use crate::routes_access::person_may;
@@ -676,13 +677,18 @@ async fn tidy(store: &Store, host: &RunHost) -> Result<(), ApiError> {
 }
 
 /// Look for them from time to time, until the server stops.
-pub async fn watch(store: Store, host: RunHost, shutdown: CancellationToken) {
+pub async fn watch(
+    store: Store,
+    host: RunHost,
+    provider: Option<Arc<dyn SecretProvider>>,
+    shutdown: CancellationToken,
+) {
     loop {
         collect_left(&store, &host, None).await;
         if let Err(err) = tidy(&store, &host).await {
             tracing::error!(%err, "could not look for old copies of agents' files");
         }
-        if let Err(err) = run_skills::tidy(&store, &host).await {
+        if let Err(err) = run_skills::tidy(&store, &host, provider.as_ref()).await {
             tracing::error!(%err, "could not look for skills of earlier runs");
         }
         tokio::select! {

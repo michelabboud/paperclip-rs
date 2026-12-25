@@ -2409,6 +2409,7 @@ impl Store {
             plain_refs,
             user_refs,
             None,
+            None,
         )
         .await
     }
@@ -2431,6 +2432,8 @@ impl Store {
         plain_refs: &[SecretRef],
         user_refs: &[UserSecretDeclarationRef],
         built_in: Option<&built_in_agents::NewBuiltIn>,
+        // The AI connection it may use from the start, and who lets it.
+        account: Option<(Uuid, &str)>,
     ) -> StoreResult<Agent> {
         for reference in user_refs {
             if reference.config_path.trim().is_empty() {
@@ -2503,6 +2506,9 @@ impl Store {
         }
         if let Some(org_upd) = org_update {
             Self::update_agent_on(&mut tx, id, org_upd).await?;
+        }
+        if let Some((connection, by)) = account {
+            Self::install_ai_connection_on(&mut tx, company_id, connection, id, by).await?;
         }
         tx.commit().await?;
         self.get_agent(id).await

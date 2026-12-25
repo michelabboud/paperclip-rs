@@ -3630,7 +3630,7 @@ async fn addressed_intent(
     Ok((loaded, user_id))
 }
 
-async fn can_manage_connections(
+pub(crate) async fn can_manage_connections(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -4189,20 +4189,9 @@ async fn install_for(
     agent: Uuid,
     by: &str,
 ) -> Result<(), ApiError> {
-    let installs = state.store.list_connection_installs(company, connection);
-    let mut all: Vec<(String, String)> = installs
-        .await?
-        .into_iter()
-        .map(|install| (install.target_type, install.target_id))
-        .collect();
-    let agent = ("agent".to_owned(), agent.to_string());
-    if all.contains(&agent) || all.iter().any(|(kind, _)| kind == "company") {
-        return Ok(());
-    }
-    all.push(agent);
     let store = &state.store;
     store
-        .replace_connection_installs(company, connection, &all, None, Some(by))
+        .install_ai_connection(company, connection, agent, by)
         .await?;
     Ok(())
 }

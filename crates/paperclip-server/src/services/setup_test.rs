@@ -371,7 +371,10 @@ async fn account_of(state: &AppState, trial: &mut Trial) -> Result<Option<Chosen
     };
     let asking = Asking {
         company: trial.company,
-        agent: trial.agent.filter(|_| !is_trial),
+        agent: match trial.agent.filter(|_| !is_trial) {
+            Some(agent) => ForAgent::One(agent),
+            None => ForAgent::New,
+        },
         person: Some(person),
         is_local: state.config.is_local_trusted(),
         adapter: trial.kind,
