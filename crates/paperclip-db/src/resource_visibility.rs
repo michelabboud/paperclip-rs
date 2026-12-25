@@ -285,7 +285,9 @@ pub fn project_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCon
 
 /// Who may read a run (TS `canActorReadHeartbeatRun`): whoever may
 /// read its task. A run of the company itself is open; one whose task
-/// is gone is not.
+/// is gone is not. In a run by its timer an agent looks at all of its tasks,
+/// private ones too, so that is for the person it works for, administrators
+/// and the agent.
 pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     if *scope == ReadScope::System {
         return ReadCondition {
@@ -294,13 +296,25 @@ pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> Read
         };
     }
     let issue = issue_read_condition("i", scope);
+    let (own, whose) = match scope {
+        ReadScope::System | ReadScope::Admin(_) => ("TRUE".to_owned(), None),
+        ReadScope::User(person) => {
+            let own = format!("COALESCE({alias}.responsible_user_id, '') = ?");
+            (own, Some(person.clone()))
+        }
+        ReadScope::Agent { agent_id, .. } => {
+            (format!("{alias}.agent_id = ?"), Some(agent_id.to_string()))
+        }
+    };
     ReadCondition {
         sql: format!(
-            "({alias}.scope_kind = 'company' OR EXISTS (SELECT 1 FROM issues i \
+            "(({alias}.scope_kind = 'company' \
+               AND ({alias}.invocation_source <> 'timer' OR {own})) \
+             OR EXISTS (SELECT 1 FROM issues i \
              WHERE i.id = {alias}.issue_id AND i.company_id = {alias}.company_id AND {}))",
             issue.sql
         ),
-        binds: issue.binds,
+        binds: whose.into_iter().chain(issue.binds).collect(),
     }
 }
 

@@ -540,12 +540,12 @@ fn resolve_injectable_token(
     }
 }
 
-/// Prompt = context-snapshot JSON, then issue title/description if any.
 /// What an agent is told that its timer woke, as it has no task to read.
 const TIMER_PROMPT: &str = "Your heartbeat woke you, not a task. Continue your Paperclip work: \
      look at the tasks assigned to you and go on with the one that matters most. When nothing \
      needs you, say so in one sentence and stop.";
 
+/// Prompt = context-snapshot JSON, then issue title/description if any.
 fn build_prompt(snapshot: Option<&Value>, issue: Option<&Issue>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(snap) = snapshot
@@ -1425,6 +1425,24 @@ async fn prepare_heartbeat_execution(
 
     // Budget admission, company axis only (Phase 1; no policy scopes yet).
     let company = store.get_company(run.company_id).await?;
+    // Nobody asked for a run by the timer, so it does not go on when the
+    // company or the agent may not since it was queued.
+    let is_timer = run.invocation_source == "timer";
+    let why = match company.status {
+        paperclip_domain::CompanyStatus::Active if !is_timer => None,
+        paperclip_domain::CompanyStatus::Active => {
+            let is_spent = store.agent_is_spent(run.company_id, agent_id).await?;
+            is_spent.then_some("budget_exceeded")
+        }
+        _ => is_timer.then_some("company_not_active"),
+    };
+    if let Some(why) = why {
+        let settled = settle_cancelled(store, run.id, why).await?;
+        return Ok(ControlFlow::Break(RunOutcome {
+            run: settled,
+            budget_blocked: why == "budget_exceeded",
+        }));
+    }
     let spent = store.spent_this_month(run.company_id).await?;
     if budget_exceeded(company.budget_monthly_cents, spent) {
         let settled = settle_cancelled(store, run.id, "budget_exceeded").await?;

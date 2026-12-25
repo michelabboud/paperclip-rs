@@ -84,6 +84,8 @@ async fn main() -> Result<()> {
     const EXECUTION_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
     const UNADMITTED_RUN_STALE_SECS: i64 = 3660;
     const MAX_HEARTBEAT_TASKS: usize = 4;
+    // One is left for what somebody asks for.
+    const MAX_TIMER_TASKS: usize = MAX_HEARTBEAT_TASKS - 1;
 
     // The watchdog must keep running when every dispatcher slot is busy.
     let watchdog_store = store.clone();
@@ -144,6 +146,7 @@ async fn main() -> Result<()> {
     let dispatcher = tokio::spawn(async move {
         let registry = std::sync::Arc::new(paperclip_adapters::Registry::new());
         let mut runs = tokio::task::JoinSet::new();
+        let timer_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TIMER_TASKS));
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
         'dispatch: loop {
             tokio::select! {
@@ -157,7 +160,15 @@ async fn main() -> Result<()> {
             };
             match agents {
                 Ok(agents) => {
-                    for agent_id in agents {
+                    for (agent_id, is_timer) in agents {
+                        // It is asked again at the next look.
+                        let slot = match is_timer {
+                            true => match timer_slots.clone().try_acquire_owned() {
+                                Ok(slot) => Some(slot),
+                                Err(_) => continue,
+                            },
+                            false => None,
+                        };
                         if runs.len() == MAX_HEARTBEAT_TASKS {
                             tokio::select! {
                                 _ = dispatch_shutdown.cancelled() => break 'dispatch,
@@ -171,6 +182,7 @@ async fn main() -> Result<()> {
                         let task_host = dispatch_host.clone();
                         let task_shutdown = dispatch_shutdown.clone();
                         runs.spawn(async move {
+                            let _slot = slot;
                             if let Err(err) =
                                 paperclip_server::services::heartbeat::run_once_with_shutdown(
                                     &task_store,

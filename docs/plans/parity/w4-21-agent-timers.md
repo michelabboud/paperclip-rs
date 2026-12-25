@@ -16,7 +16,7 @@ that much time went by since its last heartbeat.
 - Way in: `intervalSec`, and many agents.
 - Answer: nothing wakes unless `enabled` is `true`. It is looked at every 30 seconds, never more often than every 10.
   One run by the timer at a time for each agent. The limits for a day (`maxDailyRuns`, `maxDailyCostCents`) are kept,
-  and the budgets of the company stop a run when it starts, as for any run.
+  and so are the limits for a month of the agent and of the company, when a run is queued and when it starts.
 
 ## Decisions
 
@@ -28,6 +28,11 @@ that much time went by since its last heartbeat.
 - **T-d** Such a run is told in a sentence why it began. In TS the adapters have a prompt for that.
 - **T-e** `HEARTBEAT_SCHEDULER_ENABLED=false` turns the timers off, `HEARTBEAT_SCHEDULER_INTERVAL_MS` says how often to
   look. In TS the first one stops other work of the scheduler too.
+- **T-f** In TS everybody in the company reads the output of a run without a task. Here a run by the timer is for the
+  person that it works for, administrators and the agent, as the agent looks at all of its tasks in it.
+- **T-g** At most three runs by timers go on at once, so that one place is left for what somebody asks for. Those that
+  were asked for come first, and who waits longest.
+- **T-h** The timers do not run in an instance for a worktree, as in TS.
 
 An instance whose agents have an interval set begins to wake them with this version.
 

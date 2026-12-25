@@ -428,7 +428,7 @@ async fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes_routines::create_trigger;
+    use crate::routes_routines::{create_trigger, list_runs};
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
     use crate::services::standing_checks;
 
@@ -750,5 +750,85 @@ mod tests {
         assert_eq!(status_of(said), 409);
         let other = w.run_routine("Other").await;
         assert_eq!(status_of(w.found(&agent, other, nothing).await), 422);
+    }
+
+    #[tokio::test]
+    async fn what_a_check_says_of_a_private_task_is_for_its_readers() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let routine = w.run_routine("Watch").await;
+        assert_eq!(w.check_at(routine).await, 200);
+        let secret = w.task("Secret", "todo", &w.ann, true).await;
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&w.writer.to_string(), &secret.to_string()],
+        )
+        .await;
+        let agent = w.at_work(secret, &w.ann).await;
+        let body = json!({ "outcome": "acted", "note": "Pay rise", "issueId": secret });
+        let _ = w.found(&agent, routine, body).await.unwrap();
+        let store = &w.state.store;
+        let kept: String = sqlx::query_scalar("SELECT last_result FROM routine_triggers")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(kept, "Acted");
+        let ids = [routine.to_string()];
+        for (reader, note, task) in [
+            (&w.ann, json!("Pay rise"), json!(secret)),
+            (&w.ben, Value::Null, Value::Null),
+        ] {
+            let scope = require_read_scope(reader).unwrap();
+            let last = store.last_checks(w.company, &ids, &scope).await.unwrap();
+            let last = &last[&ids[0]];
+            assert_eq!(last["outcome"], "acted");
+            assert_eq!([&last["note"], &last["issue"]["id"]], [&note, &task]);
+            let (state, path) = (State(w.state.clone()), Path(ids[0].clone()));
+            let runs = list_runs(state, reader.clone(), path, Query(HashMap::new())).await;
+            let Json(runs) = runs.unwrap();
+            assert_eq!(runs[0]["status"], "completed");
+            assert_eq!(runs[0]["triggerPayload"]["outcome"], "acted");
+            assert_eq!(runs[0]["triggerPayload"]["note"], note);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_that_found_nothing_starts_no_other_routine() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let (check, waits) = (w.run_routine("Watch").await, w.run_routine("Waits").await);
+        assert_eq!(w.check_at(check).await, 200);
+        w.run(
+            "INSERT INTO routine_runs (id, company_id, routine_id, source, status, triggered_at, \
+             created_at, updated_at) VALUES ('r', ?, ?, 'schedule', 'completed', ?, ?, ?)",
+            &[
+                &w.company.to_string(),
+                &waits.to_string(),
+                &fmt_time(paperclip_domain::now()),
+                "2026-01-01T00:00:00.000Z",
+                "2026-01-01T00:00:00.000Z",
+            ],
+        )
+        .await;
+        let quiet = async || {
+            let until = paperclip_domain::now() + Duration::minutes(1);
+            let store = &w.state.store;
+            let since = store.routine_quiet_since(w.company, waits, until).await;
+            since.unwrap().is_some()
+        };
+        let task = w.task("Look", "todo", &w.ann, false).await;
+        let agent = w.at_work(task, &w.ann).await;
+        // Nothing but reports from here on.
+        w.run(
+            "UPDATE routine_runs SET triggered_at = ? WHERE id = 'r'",
+            &[&fmt_time(paperclip_domain::now())],
+        )
+        .await;
+        let nothing = json!({ "outcome": "nothing_needed" });
+        let _ = w.found(&agent, check, nothing).await.unwrap();
+        assert!(quiet().await);
+        let acted = json!({ "outcome": "acted", "note": "Sent it" });
+        let _ = w.found(&agent, check, acted).await.unwrap();
+        assert!(!quiet().await);
     }
 }
