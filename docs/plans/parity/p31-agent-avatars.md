@@ -30,7 +30,8 @@ A person who may configure the agent, or the agent itself, can put a picture the
 - **AV-a** The characters are drawn from packed shapes. Against the pictures of TS no pixel is off by more than 40 of
   255, and the mean is below 3.
 - **AV-b** Drawn pictures are kept in memory (16 MB), not in the storage. Two are drawn at once; who waits for more than
-  10 seconds gets 503. TS counts for each client.
+  10 seconds gets 503. TS counts for each client. Here one client
+  can hold up other sizes and poses, but not the pictures that `avatarUrl` names: those have their own turn and stay.
 - **AV-c** A picture that somebody uploaded is not exported; the export says so and has the character.
 - **AV-d** An agent changes its own picture by the picture route only, not by `appearance` in its settings.
 - **AV-e** Color profiles in an uploaded picture are dropped, not converted.

@@ -44,6 +44,8 @@ const MOST_KEPT: usize = 16 * 1024 * 1024;
 const PNG: &str = "image/png";
 
 static DRAWS: Semaphore = Semaphore::const_new(AT_ONCE);
+/// Those that agents have for a picture do not wait behind other sizes.
+static USUAL_DRAWS: Semaphore = Semaphore::const_new(1);
 static READS: Semaphore = Semaphore::const_new(AT_ONCE);
 static DRAWN: LazyLock<Mutex<HashMap<Character, Arc<Drawn>>>> = LazyLock::new(Mutex::default);
 
@@ -100,7 +102,11 @@ async fn picture_of(character: Character) -> Option<Arc<Drawn>> {
     if let Some(drawn) = known(&kept()) {
         return Some(drawn);
     }
-    let turn = tokio::time::timeout(WAIT, DRAWS.acquire()).await;
+    let draws = match character.is_usual() {
+        true => &USUAL_DRAWS,
+        false => &DRAWS,
+    };
+    let turn = tokio::time::timeout(WAIT, draws.acquire()).await;
     let turn = turn.ok()?.ok()?;
     // Somebody else may have waited for the same one.
     if let Some(drawn) = known(&kept()) {
@@ -125,7 +131,7 @@ async fn picture_of(character: Character) -> Option<Arc<Drawn>> {
     let mut kept = kept();
     let size: usize = kept.values().map(|drawn| drawn.png.len()).sum();
     if size + drawn.png.len() > MOST_KEPT {
-        kept.clear();
+        kept.retain(|character, _| character.is_usual());
     }
     kept.insert(character, drawn.clone());
     Some(drawn)

@@ -503,6 +503,8 @@ async fn secret_proposal_create_approve_happy() {
     assert_eq!(created["originRunId"], seed.run_a.to_string());
     assert_eq!(created["proposedBy"]["id"], seed.agent_a.to_string());
     assert_eq!(created["proposedBy"]["name"], "Proposer");
+    let look = &created["proposedBy"]["appearance"];
+    assert_eq!(look["characterVersion"], "cap-v1");
     assert_eq!(created["target"], Value::Null);
     assert_eq!(created["originIssue"]["id"], seed.issue_a.to_string());
     assert_eq!(created["originIssue"]["title"], "Origin");
