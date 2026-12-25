@@ -142,7 +142,11 @@ async fn source_of(
     let ids = [body.issue_id].into();
     let store = &state.store;
     let tasks = store.readable_issue_ids(company, &scope, &ids).await?;
-    let reader = SourceReader { scope, agent: None };
+    let reader = SourceReader {
+        scope,
+        agent: None,
+        sees_joins: false,
+    };
     if tasks.is_empty() || !store.source_readable(company, &source, &reader).await? {
         return Err(missing());
     }

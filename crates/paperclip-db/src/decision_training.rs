@@ -765,7 +765,7 @@ impl Store {
                 " AND (LOWER(t.notes) LIKE ? ESCAPE '\\' OR LOWER(i.title) LIKE ? ESCAPE '\\' \
                  OR LOWER(i.identifier) LIKE ? ESCAPE '\\')",
             );
-            let like = format!("%{}%", like_escape(&search.to_lowercase()));
+            let like = format!("%{}%", like_escape(&search.to_ascii_lowercase()));
             binds.extend([like.clone(), like.clone(), like]);
         }
         sql.push_str(" ORDER BY t.created_at DESC, t.id DESC");
