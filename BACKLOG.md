@@ -206,4 +206,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Tasks · Labels and data are answered with keys masked. A client that sends a whole task back as it read it saves the masks in place of what was there: take a value that is as it was shown for unchanged. Source: review of P66. Status: open.
 - 2026-12-25 · Tasks · The list of tasks carries the data of each of them, and has no pages: leave the data out of it, or give it pages. Source: review of P66. Status: open.
 - 2026-12-25 · Programs from outside · Changes at the addresses of the board do not tell under which name a program works, as only who it is gets that far. Source: review of P66. Status: open.
-- 2026-12-25 · Channels · That a channel was made is not told in the feed when a task is moved into a new one. Source: review of P66. Status: open.
+- 2026-12-25 · Channels · That a channel was made is not told in the feed when a task is moved into a new one, or made for a part of a plan. Source: review of P66. Status: open.

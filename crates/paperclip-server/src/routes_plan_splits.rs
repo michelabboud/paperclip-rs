@@ -116,6 +116,18 @@ fn cannot_make(at: usize, why: ApiError) -> ApiError {
         ApiError::Conflict(why) => ApiError::conflict(format!("children[{at}]: {why}")),
         ApiError::NotFound(why) => ApiError::not_found(format!("children[{at}]: {why}")),
         ApiError::Forbidden(why) => ApiError::forbidden(format!("children[{at}]: {why}")),
+        ApiError::BadRequest(why) => ApiError::bad_request(format!("children[{at}]: {why}")),
+        ApiError::Detailed {
+            status,
+            message,
+            code,
+            details,
+        } => ApiError::Detailed {
+            status,
+            message: format!("children[{at}]: {message}"),
+            code,
+            details,
+        },
         why => why,
     }
 }

@@ -615,16 +615,25 @@ impl Store {
     }
 
     /// What was said on a task that can have data in it, first what names this
-    /// schema, and of that the last.
-    pub async fn replies_with_data(&self, task: Uuid, schema: &str) -> StoreResult<Vec<Reply>> {
+    /// schema, and of that the last. What an agent without trust said is only
+    /// for that agent.
+    pub async fn replies_with_data(
+        &self,
+        task: Uuid,
+        schema: &str,
+        reader: Option<Uuid>,
+    ) -> StoreResult<Vec<Reply>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{REPLY} WHERE m.issue_id = ? AND m.deleted_at IS NULL \
              AND (m.schema_blocks <> '[]' OR LOWER(m.body) LIKE '%schema=%') \
+             AND (COALESCE(JSON_EXTRACT(m.source_trust, '$.disposition'), '') <> 'quarantined' \
+               OR m.author_agent_id = ?) \
              ORDER BY CASE WHEN m.schema_blocks LIKE ? THEN 0 \
                WHEN LOWER(m.body) LIKE ? THEN 1 ELSE 2 END, \
                m.created_at DESC, m.id DESC LIMIT {MOST_WITH_DATA}"
         )))
         .bind(task.to_string())
+        .bind(reader.map(|id| id.to_string()))
         .bind(format!("%\"schema\":\"{schema}\"%"))
         .bind(format!("%schema={schema}%"))
         .fetch_all(self.pool())

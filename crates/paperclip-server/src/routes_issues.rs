@@ -1670,7 +1670,7 @@ async fn change_issue(
         body.expected.demand = Some(asked);
     } else if status == Some(IssueStatus::Done) && matches!(actor, Actor::Agent { .. }) {
         // It was done already. Whoever takes it up again meanwhile is heard.
-        body.expected.status = Some(IssueStatus::Done);
+        body.expected.status.get_or_insert(IssueStatus::Done);
     }
     let has_other_fields = body.title.is_some()
         || body.description.is_some()

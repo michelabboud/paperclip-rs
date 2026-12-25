@@ -329,8 +329,8 @@ pub(crate) async fn require_result(
         _ => None,
     };
     // Nothing that others say who are not trusted is the result.
-    let mut said = state.store.replies_with_data(issue.id, &at.name).await?;
-    said.retain(|reply| !reply.is_quarantined || reply.author_agent == me);
+    let said = state.store.replies_with_data(issue.id, &at.name, me);
+    let said = said.await?;
     let is_there = |blocks: &Value| {
         let blocks = blocks.as_array();
         blocks.is_some_and(|blocks| blocks.iter().any(is_it))
