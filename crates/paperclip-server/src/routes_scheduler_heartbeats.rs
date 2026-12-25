@@ -2,12 +2,8 @@
 //! administrators, every agent's heartbeat schedule across all
 //! companies in one list.
 //!
-//! Dependency note (plan P20): no timer wakes agents from
-//! `runtime_config.heartbeat.intervalSec` yet and nothing
-//! updates `agents.last_heartbeat_at`, so `schedulerActive`
-//! describes the configured policy, not a live timer. Do not
-//! expose this route to operators as a live scheduler view
-//! until timed heartbeat wakeups land.
+//! `schedulerActive` describes the configured policy. The timer
+//! (`services::agent_timers`) also looks at limits for a day.
 
 use axum::Json;
 use axum::extract::State;

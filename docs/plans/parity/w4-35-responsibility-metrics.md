@@ -31,8 +31,8 @@ reports readings.
   stored, the answer is 409. TS checks a change of the bar again, and stores a reading.
 - **M-d** Correcting the newest reading changes what the bar reads only when the bar reads that one. In TS it also
   replaces a newer value from before there was a history, and brings back one that was cleared.
-- **M-e** The share of the work that runs on routines is not among the metrics from the work yet. It needs W4-21, and
-  comes with it. TS leaves it out too when it is not known.
+- **M-e** The share of the work that runs on routines came with W4-21. It is left out without any work, and for a
+  responsibility that is not active.
 - **M-f** Work totals, the status sentence and the work summary of a responsibility are not part of this. They come with
   W4-26, which shows them.
 - **M-h** An agent that may report but not see the dashboard gets only the reading back from `PATCH`. TS answers with

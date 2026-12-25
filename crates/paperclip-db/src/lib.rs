@@ -17,8 +17,11 @@
 pub mod agent_file_copies;
 pub mod agent_file_history;
 pub mod agent_settings;
+pub mod agent_timers;
 pub mod ai_connections;
 pub mod attention;
+pub mod automation;
+pub mod automation_talks;
 pub mod bar_talks;
 pub mod built_in_agents;
 pub mod dashboard_talks;
@@ -44,9 +47,11 @@ pub mod routine_changes;
 pub mod routine_dispatch;
 pub mod routine_env;
 pub mod routine_gates;
+pub mod routine_offers;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod secret_removal;
+pub mod standing_checks;
 pub mod status_cards;
 pub mod status_reports;
 pub mod summary_slots;
@@ -12641,15 +12646,22 @@ impl Store {
         };
         let company_id = parse_uuid("company_id", &company)?;
         let mut tx = self.begin_tree_write(company_id).await?;
+        // What somebody asked for comes before a run by the timer.
+        let mut after_timer = 0_i64;
         let (mut after_time, mut after_id) = (String::new(), String::new());
         loop {
-            let candidate = sqlx::query_as::<_, (String, String)>(
-                "SELECT created_at, id FROM heartbeat_runs \
-                 WHERE company_id = ? AND agent_id = ? AND status = 'queued' \
-                 AND (created_at, id) > (?, ?) ORDER BY created_at, id LIMIT 1",
+            let candidate = sqlx::query_as::<_, (i64, String, String)>(
+                "SELECT by_timer, created_at, id FROM (SELECT created_at, id, \
+                   CAST(CASE WHEN invocation_source = 'timer' THEN 1 ELSE 0 END AS BIGINT) \
+                     AS by_timer \
+                   FROM heartbeat_runs \
+                   WHERE company_id = ? AND agent_id = ? AND status = 'queued') q \
+                 WHERE (by_timer, created_at, id) > (?, ?, ?) \
+                 ORDER BY by_timer, created_at, id LIMIT 1",
             )
             .bind(&company)
             .bind(agent_id.to_string())
+            .bind(after_timer)
             .bind(&after_time)
             .bind(&after_id)
             .fetch_optional(&mut *tx)
@@ -12658,7 +12670,7 @@ impl Store {
                 tx.commit().await?;
                 return Ok(None);
             };
-            (after_time, after_id) = candidate;
+            (after_timer, after_time, after_id) = candidate;
             let run = Self::get_run_on(&mut *tx, parse_uuid("id", &after_id)?).await?;
             let issue_id = tree_control::run_issue_id(&mut tx, &run).await?;
             if let Some(issue_id) = issue_id {
@@ -12882,6 +12894,7 @@ impl Store {
         }
 
         tree_control::clear_stopped_run_locks(conn, company_id, run_id, &stamp).await?;
+        agent_timers::beat_on(conn, run_id).await?;
         let wake_status = match status {
             HeartbeatRunStatus::Succeeded => "completed",
             HeartbeatRunStatus::Cancelled => "cancelled",
@@ -16113,11 +16126,11 @@ impl Store {
     }
 
     /// Add what was sent to the runs that still name their task, for those
-    /// who may read it. A very long one is only said to be there.
+    /// who may read it, and what each standing check found. A very long one is only said to be there.
     pub async fn add_routine_payloads(&self, runs: &mut [Value]) -> StoreResult<()> {
         for run in runs
             .iter_mut()
-            .filter(|run| run["linkedIssueId"].is_string())
+            .filter(|run| run["linkedIssueId"].is_string() || run["source"] == "heartbeat")
         {
             let row = sqlx::query(
                 "SELECT CASE WHEN LENGTH(trigger_payload) <= ? THEN trigger_payload END AS sent, \
@@ -16785,16 +16798,21 @@ impl Store {
         Ok(out)
     }
 
-    /// Distinct agents with at least one queued run (dispatcher input).
-    pub async fn agents_with_queued_runs(&self) -> StoreResult<Vec<Uuid>> {
+    /// The agents that a run waits for, each with whether all of its runs are
+    /// by its timer. Those come last, and who waits longest comes first.
+    pub async fn agents_with_queued_runs(&self) -> StoreResult<Vec<(Uuid, bool)>> {
         let rows = sqlx::query(
-            "SELECT DISTINCT agent_id FROM heartbeat_runs WHERE status = 'queued' ORDER BY agent_id",
+            "SELECT agent_id, CAST(MIN(CASE WHEN invocation_source = 'timer' THEN 1 ELSE 0 END) \
+               AS BIGINT) AS is_timer, MIN(created_at) AS since \
+             FROM heartbeat_runs WHERE status = 'queued' \
+             GROUP BY agent_id ORDER BY is_timer, since, agent_id",
         )
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            out.push(parse_uuid("agent_id", &text(row, "agent_id")?)?);
+            let agent = parse_uuid("agent_id", &text(row, "agent_id")?)?;
+            out.push((agent, int(row, "is_timer")? > 0));
         }
         Ok(out)
     }

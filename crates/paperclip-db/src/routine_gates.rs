@@ -98,7 +98,7 @@ impl Store {
     ) -> StoreResult<Option<String>> {
         let last: Option<String> = sqlx::query_scalar(
             "SELECT triggered_at FROM routine_runs WHERE company_id = ? AND routine_id = ? \
-             AND status NOT IN ('skipped', 'coalesced') \
+             AND status NOT IN ('skipped', 'coalesced') AND source <> 'heartbeat' \
              ORDER BY triggered_at DESC, id DESC LIMIT 1",
         )
         .bind(company_id.to_string())
@@ -122,6 +122,8 @@ impl Store {
              WHERE NOT (a.actor_id = 'routine-scheduler' AND (\
                  COALESCE(json_extract(a.details, '$.routineId'), '') = rt.id \
                  OR (a.entity_type = 'routine' AND a.entity_id = rt.id))) \
+               AND NOT (a.action = 'routine.standing_check_reported' AND (a.entity_id = rt.id \
+                 OR json_extract(a.details, '$.outcome') = 'nothing_needed')) \
                AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.company_id = a.company_id \
                  AND i.origin_kind = 'routine_execution' AND i.origin_id = rt.id \
                  AND (i.id = a.on_issue OR (a.actor_type = 'system' \

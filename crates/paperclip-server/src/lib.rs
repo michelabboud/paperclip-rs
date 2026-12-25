@@ -5,6 +5,7 @@
 //! auth extractor, health/liveness/ready routes, and `GET /api/auth/me`.
 
 pub mod auth;
+mod automation_rules;
 pub mod cloud_crypto;
 mod composio_catalog_data;
 pub mod config;
@@ -32,6 +33,8 @@ pub mod routes_attention;
 pub mod routes_attention_actions;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
+pub mod routes_automation;
+pub mod routes_automation_talks;
 pub mod routes_bar_talks;
 pub mod routes_billing_invoices;
 pub mod routes_built_in_agents;
@@ -100,6 +103,7 @@ pub mod routes_responsibility_metrics;
 pub mod routes_responsibility_versions;
 pub mod routes_responsibility_work;
 pub mod routes_routine_annotations;
+pub mod routes_routine_offers;
 pub mod routes_routines;
 pub mod routes_runner;
 pub mod routes_scheduler_heartbeats;
@@ -396,6 +400,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tree_control::routes())
         .merge(routes_live::routes())
         .merge(routes_runner::routes())
+        .merge(routes_routine_offers::routes())
         .merge(routes_routines::routes())
         .merge(routes_routine_annotations::routes())
         .merge(routes_auth::routes())
@@ -438,6 +443,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
         .merge(routes_responsibility_metrics::routes())
+        .merge(routes_automation::routes())
+        .merge(routes_automation_talks::routes())
         .merge(routes_bar_talks::routes())
         .merge(routes_dashboard_talks::routes())
         .merge(routes_responsibility_versions::routes())
@@ -2789,6 +2796,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Unlink a responsibility link",
     ),
     (
+        "/api/companies/{cid}/responsibilities/automation",
+        &["get"],
+        "How much of the work under each responsibility runs by itself",
+    ),
+    (
+        "/api/routines/{id}/standing-check-results",
+        &["post"],
+        "Say what a standing check found (its agent)",
+    ),
+    (
         "/api/companies/{cid}/responsibilities/status-reports",
         &["get"],
         "How each active responsibility of a person stands",
@@ -2837,6 +2854,46 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/responsibility-dashboard-versions/{id}/restore",
         &["post"],
         "Put a person's dashboard back to a saved version",
+    ),
+    (
+        "/api/issues/{id}/routine-suggestions",
+        &["post"],
+        "Offer to repeat a finished task as a routine (its agent)",
+    ),
+    (
+        "/api/issues/{id}/routine-suggestions/{interactionId}/accept",
+        &["post"],
+        "Make the routine that the agent of a task offered",
+    ),
+    (
+        "/api/issues/{id}/routine-suggestions/{interactionId}/decline",
+        &["post"],
+        "Say that a task is not to be repeated",
+    ),
+    (
+        "/api/issues/{id}/repeat-as-routine",
+        &["post"],
+        "Make a routine of a task",
+    ),
+    (
+        "/api/issues/{id}/automation-conversation",
+        &["get", "post"],
+        "The conversation about automating a task",
+    ),
+    (
+        "/api/issues/{id}/automation-proposals",
+        &["post"],
+        "Propose how a task is automated (the agent of the conversation)",
+    ),
+    (
+        "/api/issues/{id}/automation-proposals/{interactionId}/accept",
+        &["post"],
+        "Accept a proposed automation, which makes its routine",
+    ),
+    (
+        "/api/issues/{id}/automation-proposals/{interactionId}/decline",
+        &["post"],
+        "Say that a proposed automation is not right",
     ),
     (
         "/api/responsibilities/{id}/bar-conversation",

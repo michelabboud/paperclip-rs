@@ -3,7 +3,8 @@
 //! Phase-1 budget admission evaluates the **company axis only**
 //! (`company.budget_monthly_cents` vs `Store::spent_this_month`). There is
 //! deliberately no policy-scope budget evaluation here yet — agent/policy
-//! scopes are a later phase (see the modular phases plan, §2.4).
+//! scopes are a later phase (see the modular phases plan, §2.4). Runs by a
+//! timer, that nobody asked for, keep to all of them (`Store::agent_spent`).
 //!
 //! Two store/domain gaps shape this module (noted, not patched here):
 //! - `HeartbeatRun` has no `context_snapshot` field, so the wakeup payload
@@ -23,6 +24,7 @@ use paperclip_adapters::{
     AGENT_HOME_ENV, API_URL_ENV, Adapter, AdapterError, AdapterEvent, ExecCtx, LocalChild,
     LocalChildSpawn, LocalSpawnGuard, Registry, terminate_group,
 };
+use paperclip_db::agent_timers::Spent;
 use paperclip_db::tree_control::{EXECUTION_LEASE_DURATION, VerifiedComment};
 use paperclip_db::{NewSecretAccessEvent, RunSettlement, Store, StoreError};
 use paperclip_domain::{
@@ -36,7 +38,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
+use crate::routes_routine_offers;
 use crate::services::agent_file_copies;
+use crate::services::automation_guidance;
 use crate::services::bar_guidance;
 use crate::services::dashboard_guidance;
 use crate::services::project_checkout::RunHost;
@@ -45,6 +49,7 @@ use crate::services::run_instructions;
 use crate::services::run_services;
 use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
+use crate::services::standing_checks;
 use crate::services::status_guidance;
 
 /// Signing context for minting per-run JWTs in [`run_once`].
@@ -536,6 +541,31 @@ fn resolve_injectable_token(
     } else {
         None
     }
+}
+
+/// What an agent is told that its timer woke, as it has no task to read.
+const TIMER_PROMPT: &str = "Your heartbeat woke you, not a task. Continue your Paperclip work: \
+     look at the tasks assigned to you and go on with the one that matters most. When nothing \
+     needs you, say so in one sentence and stop.";
+
+/// What the agent of a task is told, when the task is a conversation or a
+/// report of a kind of its own.
+async fn task_guidance(
+    store: &Store,
+    run: &HeartbeatRun,
+    issue: &Issue,
+    is_local: bool,
+) -> Result<Option<String>, StoreError> {
+    if let Some(told) = dashboard_guidance::for_run(store, run.agent_id, issue.id).await? {
+        return Ok(Some(told));
+    }
+    if let Some(told) = bar_guidance::for_run(store, run, issue.id).await? {
+        return Ok(Some(told));
+    }
+    if let Some(told) = automation_guidance::for_run(store, run, issue.id).await? {
+        return Ok(Some(told));
+    }
+    status_guidance::for_run(store, run, issue, is_local).await
 }
 
 /// Prompt = context-snapshot JSON, then issue title/description if any.
@@ -1418,8 +1448,36 @@ async fn prepare_heartbeat_execution(
 
     // Budget admission, company axis only (Phase 1; no policy scopes yet).
     let company = store.get_company(run.company_id).await?;
+    // Nobody asked for a run by the timer, so it does not go on when the
+    // company or the agent may not since it was queued.
+    let is_timer = run.invocation_source == "timer";
+    let is_active = company.status == paperclip_domain::CompanyStatus::Active;
+    let reached = match is_timer && is_active {
+        true => store.agent_spent(run.company_id, agent_id).await?,
+        false => None,
+    };
+    let why = match reached {
+        _ if is_timer && !is_active => Some("company_not_active"),
+        Some(Spent::Agent) => Some("budget_exceeded"),
+        _ => None,
+    };
+    if let Some(why) = why {
+        let settled = settle_cancelled(store, run.id, why).await?;
+        return Ok(ControlFlow::Break(RunOutcome {
+            run: settled,
+            budget_blocked: why == "budget_exceeded",
+        }));
+    }
     let spent = store.spent_this_month(run.company_id).await?;
-    if budget_exceeded(company.budget_monthly_cents, spent) {
+    let over = match reached {
+        Some(Spent::Company {
+            limit_cents,
+            spent_sub_cents,
+        }) => Some((limit_cents, spent_sub_cents)),
+        _ => budget_exceeded(company.budget_monthly_cents, spent)
+            .then_some((company.budget_monthly_cents, spent)),
+    };
+    if let Some((limit, spent)) = over {
         let settled = settle_cancelled(store, run.id, "budget_exceeded").await?;
         store
             .pause_agent_for_budget(run.company_id, agent_id)
@@ -1446,7 +1504,7 @@ async fn prepare_heartbeat_execution(
                     None,
                     &json!({
                         "runId": run.id.to_string(),
-                        "budgetMonthlyCents": company.budget_monthly_cents,
+                        "budgetMonthlyCents": limit,
                         "spentSubCents": spent,
                     }),
                 )
@@ -1843,26 +1901,35 @@ async fn execute_heartbeat_run(
             },
             None => base_prompt,
         };
-        // Written anew for each run, as the dashboard changes in between.
-        if let Some(issue) = &issue {
-            let guidance = match dashboard_guidance::for_run(store, run.agent_id, issue.id).await {
-                Ok(None) => match bar_guidance::for_run(store, run, issue.id).await {
-                    Ok(None) => {
-                        let is_local = host.is_some_and(RunHost::is_local_trusted);
-                        status_guidance::for_run(store, run, issue, is_local).await
-                    }
-                    told => told,
-                },
-                told => told,
-            };
-            match guidance {
-                Ok(Some(guidance)) => {
+        if issue.is_none() && run.invocation_source == "timer" {
+            ctx.prompt.push_str("\n\n");
+            ctx.prompt.push_str(TIMER_PROMPT);
+            match standing_checks::for_run(store, run).await {
+                Ok(Some(checks)) => {
                     ctx.prompt.push_str("\n\n");
-                    ctx.prompt.push_str(&guidance);
+                    ctx.prompt.push_str(&checks);
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::error!(run_id = %run.id, %err, "a run without the guidance for its task");
+                    tracing::error!(run_id = %run.id, %err, "a run without its standing checks");
+                }
+            }
+        }
+        // Written anew for each run, as the dashboard changes in between.
+        if let Some(issue) = &issue {
+            let is_local = host.is_some_and(RunHost::is_local_trusted);
+            let guidance = task_guidance(store, run, issue, is_local).await;
+            let offer = routes_routine_offers::guidance(store, run.agent_id, issue).await;
+            for guidance in [guidance, offer] {
+                match guidance {
+                    Ok(Some(guidance)) => {
+                        ctx.prompt.push_str("\n\n");
+                        ctx.prompt.push_str(&guidance);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::error!(run_id = %run.id, %err, "a run without the guidance for its task");
+                    }
                 }
             }
         }

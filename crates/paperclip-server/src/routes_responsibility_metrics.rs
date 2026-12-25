@@ -20,8 +20,10 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
+use crate::automation_rules::RECENT_DAYS;
 use crate::error::ApiError;
 use crate::responsibility_bars::{self as bars, Reading};
+use crate::routes_automation::automated_share;
 use crate::routes_privacy::note_change;
 use crate::routes_responsibility::{
     LoadedResponsibility, assert_enabled, load_responsibility, load_to_report,
@@ -729,9 +731,30 @@ fn finished_tasks(counts: &WorkCounts, now: OffsetDateTime) -> Value {
     )
 }
 
-/// What the work says, after the bar's own metric when it has one. A chart
-/// with nothing in it is never shown.
-fn starters(bar: Option<Value>, counts: &WorkCounts, now: OffsetDateTime) -> Vec<Value> {
+fn automated_work(share: f64, now: OffsetDateTime) -> Value {
+    let text = format!(
+        "Running routines as a share of running routines and the tasks done by hand in the last \
+         {RECENT_DAYS} days."
+    );
+    // From 0 to 100.
+    let share = (share * 100.0).round() as i64;
+    let mut view = starter_view(
+        ("automation_share", "percent"),
+        ("Work that runs on routines", text),
+        &[point(share, now)],
+    );
+    view["unit"] = json!("%");
+    view
+}
+
+/// What the work says, after the bar's own metric when it has one, three at
+/// most. A chart with nothing in it is never shown.
+fn starters(
+    bar: Option<Value>,
+    counts: &WorkCounts,
+    share: Option<f64>,
+    now: OffsetDateTime,
+) -> Vec<Value> {
     let is_alone = bar.is_none();
     let mut shown: Vec<_> = bar.into_iter().collect();
     let has_finished = counts.finished.iter().any(|count| *count > 0);
@@ -741,10 +764,12 @@ fn starters(bar: Option<Value>, counts: &WorkCounts, now: OffsetDateTime) -> Vec
     if has_finished {
         shown.push(finished_tasks(counts, now));
     }
+    shown.extend(share.map(|share| automated_work(share, now)));
     let has_open = counts.open > 0 && counts.blocked == 0;
     if has_open || (is_alone && shown.is_empty()) {
         shown.push(open_tasks(counts, now));
     }
+    shown.truncate(MOST_SUPPORTING + 1);
     shown
 }
 
@@ -774,7 +799,12 @@ async fn read(state: &AppState, actor: &Actor, id: Uuid, loaded: &LoadedResponsi
             .responsibility_work_counts(loaded.company_id, id, &scope, now)
             .await?;
         let own = bar_view(row, &history, usual, true, now);
-        (starters(own, &counts, now), None)
+        let of = (loaded.owner.as_str(), id);
+        let share = match row["status"].as_str() {
+            Some("active") => automated_share(state, loaded.company_id, of, &scope).await?,
+            _ => None,
+        };
+        (starters(own, &counts, share, now), None)
     } else {
         let display = own.as_ref().map_or(usual, |metric| metric.display.as_str());
         let kind = bar.as_ref().map_or("volume", |bar| bar.kind);
@@ -1246,11 +1276,20 @@ mod tests {
             )
             .await;
         }
+        let routine = w.routine().await;
+        w.run(
+            "UPDATE routines SET status = 'active', assignee_agent_id = ?",
+            &[&w.writer.to_string()],
+        )
+        .await;
+        let body = json!({ "items": [{ "kind": "routine", "id": routine }] });
+        let _ = w.put_under(&w.ann, duty, body).await.unwrap();
         let shown = w.measured(&w.ann, duty).await.unwrap();
-        assert_eq!(
-            keys(&shown),
-            ["starter:open_tasks", "starter:tasks_finished"]
-        );
+        let expected = ["open_tasks", "tasks_finished", "automation_share"];
+        assert_eq!(keys(&shown), expected.map(|key| format!("starter:{key}")));
+        // One routine beside three tasks by hand.
+        let share = &shown["metrics"][2];
+        assert_eq!((values(share), &share["unit"]), (vec![25.0], &json!("%")));
         let (open, finished) = (&shown["metrics"][0], &shown["metrics"][1]);
         assert_eq!(
             (values(open), &open["note"]),

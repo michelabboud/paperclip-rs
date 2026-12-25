@@ -52,6 +52,7 @@ use paperclip_db::routine_revisions::{
     NewRoutineTrigger, RoutineRestore, RoutineTrigger, RoutineTriggerUpdate, SealedSecret,
     TriggerSecret,
 };
+use paperclip_db::standing_checks::{ABOUT_TASK, STANDING_CHECK};
 use paperclip_db::{IssueCreator, NewSecretAccessEvent, SecretRow, routine_variables};
 
 use crate::services::authorization::issue_creator;
@@ -172,7 +173,7 @@ fn routine_company(routine: &Value) -> Result<Uuid, ApiError> {
 }
 
 /// What the store names as missing is told by that name.
-fn named_missing(err: paperclip_db::StoreError) -> ApiError {
+pub(crate) fn named_missing(err: paperclip_db::StoreError) -> ApiError {
     match err {
         paperclip_db::StoreError::NotFound(what) => ApiError::not_found(what),
         other => ApiError::from(other),
@@ -586,7 +587,7 @@ fn patched_uuid(value: &Patched<String>, field: &str) -> Result<Patched<Uuid>, A
 }
 
 /// A zone as the system knows it.
-fn checked_zone(zone: &str) -> Result<String, ApiError> {
+pub(crate) fn checked_zone(zone: &str) -> Result<String, ApiError> {
     let zone = zone.trim();
     if zone.is_empty() {
         return Err(ApiError::validation("timezone must not be empty"));
@@ -933,7 +934,7 @@ pub(crate) async fn run_routine(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CreateTriggerBody {
+pub(crate) struct CreateTriggerBody {
     kind: String,
     label: Option<String>,
     enabled: Option<bool>,
@@ -956,7 +957,7 @@ struct CreateTriggerBody {
     signing_mode: Option<String>,
 }
 
-async fn create_trigger(
+pub(crate) async fn create_trigger(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -1092,13 +1093,47 @@ async fn create_trigger(
             }
             Ok((StatusCode::CREATED, Json(response)))
         }
+        // It never fires. The agent does it each time it wakes up by itself.
+        STANDING_CHECK => {
+            let settings = state.store.get_instance_settings().await?;
+            if settings["experimental"]["enableResponsibilities"] != true {
+                return Err(ApiError::detailed(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Standing checks are not enabled",
+                    "standing_checks_not_enabled",
+                    json!({}),
+                ));
+            }
+            let new = NewRoutineTrigger {
+                kind: STANDING_CHECK,
+                label,
+                disabled,
+                ..Default::default()
+            };
+            let (trigger, revision) = state
+                .store
+                .add_routine_trigger(company_id, id, &new, &issue_creator(&actor))
+                .await?;
+            log_trigger(&state, &actor, &trigger, "routine.trigger_created").await?;
+            log_revision(&state, &actor, &routine, Some(&revision)).await?;
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "trigger": trigger.shown,
+                    "secretMaterial": null,
+                    "revision": shown_revision(&state, &actor, company_id, revision).await?,
+                    "id": trigger.id.to_string(),
+                    "kind": STANDING_CHECK,
+                })),
+            ))
+        }
         other => Err(ApiError::validation(format!(
-            "unknown trigger kind {other:?}; expected schedule or webhook"
+            "unknown trigger kind {other:?}; expected schedule, webhook or heartbeat"
         ))),
     }
 }
 
-async fn list_runs(
+pub(crate) async fn list_runs(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -1115,10 +1150,11 @@ async fn list_runs(
         .iter()
         .map(|run| run["linkedIssueId"].is_string())
         .collect();
+    let is_check = |run: &Value| run["source"] == STANDING_CHECK;
     let mut runs = shown(&state, &actor, company_id, runs).await?;
     // How its task goes is for readers of that, like what was sent into it.
-    for (run, named) in runs.iter_mut().zip(named) {
-        if named && run["linkedIssueId"].is_null() {
+    for (run, named) in runs.iter_mut().zip(&named) {
+        if *named && run["linkedIssueId"].is_null() && !is_check(run) {
             run["failureReason"] = Value::Null;
             if matches!(run["status"].as_str(), Some("completed" | "failed")) {
                 run["status"] = json!("issue_created");
@@ -1127,6 +1163,15 @@ async fn list_runs(
         }
     }
     state.store.add_routine_payloads(&mut runs).await?;
+    // That a check found something is for all, what it says of a task is not.
+    for (run, named) in runs.iter_mut().zip(named) {
+        let payload = &run["triggerPayload"];
+        // A task that was deleted is not linked any more.
+        let named = named || payload[ABOUT_TASK] == true;
+        if named && run["linkedIssueId"].is_null() && payload.is_object() {
+            run["triggerPayload"]["note"] = Value::Null;
+        }
+    }
     Ok(Json(json!(runs)))
 }
 
@@ -1203,7 +1248,7 @@ fn check_schedulable(routine: &Value) -> Result<(), ApiError> {
 }
 
 /// A random secret for one webhook: its value, and what is stored.
-fn new_trigger_secret(
+pub(crate) fn new_trigger_secret(
     state: &AppState,
     company_id: Uuid,
 ) -> Result<(String, SealedSecret), ApiError> {
@@ -1219,7 +1264,7 @@ fn new_trigger_secret(
 
 /// A new secret is saved and shown only once, so a feed that cannot be
 /// written must not keep the answer back.
-fn warn_unlogged(logged: Result<(), ApiError>) {
+pub(crate) fn warn_unlogged(logged: Result<(), ApiError>) {
     if let Err(err) = logged {
         tracing::error!(error = ?err, "routine activity could not be filed");
     }
@@ -1227,7 +1272,7 @@ fn warn_unlogged(logged: Result<(), ApiError>) {
 
 /// The rest of an answer that shows a new secret: left out when it cannot
 /// be read, for the same reason.
-fn or_null(part: Result<Value, ApiError>) -> Value {
+pub(crate) fn or_null(part: Result<Value, ApiError>) -> Value {
     part.unwrap_or_else(|err| {
         tracing::error!(error = ?err, "part of a routine answer could not be read");
         Value::Null
@@ -1249,7 +1294,7 @@ async fn shown_revision(
 }
 
 /// Where callers send to. Only the path when no public address is set.
-fn webhook_url(state: &AppState, public_id: &str) -> String {
+pub(crate) fn webhook_url(state: &AppState, public_id: &str) -> String {
     let origin = state.config.public_mcp_origin.as_deref().unwrap_or("");
     let origin = origin.trim().trim_end_matches('/');
     format!("{origin}/api/routine-triggers/public/{public_id}/fire")
@@ -1464,7 +1509,7 @@ async fn rotate_trigger_secret(
 
 /// File something done to a trigger. Changing one is filed with its
 /// routine, making, deleting or rotating one with the trigger (as in TS).
-async fn log_trigger(
+pub(crate) async fn log_trigger(
     state: &AppState,
     actor: &Actor,
     trigger: &RoutineTrigger,
@@ -1493,7 +1538,7 @@ async fn log_trigger(
     crate::routes_privacy::log_change(state, actor, company_id, action, entity, &details).await
 }
 
-async fn log_routine(
+pub(crate) async fn log_routine(
     state: &AppState,
     actor: &Actor,
     routine: &Value,
@@ -1509,7 +1554,7 @@ async fn log_routine(
 
 /// File a new revision in the company's feed (TS
 /// `logRoutineRevisionCreated`): that there is one, not what is in it.
-async fn log_revision(
+pub(crate) async fn log_revision(
     state: &AppState,
     actor: &Actor,
     routine: &Value,
@@ -1562,7 +1607,7 @@ async fn move_notes(
 /// Whether a routine may be given to this agent (TS
 /// `assertAssignableAgent`): one that takes work, under managers who are
 /// all still there.
-async fn check_assignee(
+pub(crate) async fn check_assignee(
     state: &AppState,
     company_id: Uuid,
     agent_id: Uuid,

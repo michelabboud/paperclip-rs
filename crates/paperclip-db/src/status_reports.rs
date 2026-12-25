@@ -235,6 +235,7 @@ pub struct Purpose {
     pub origin_id: Option<String>,
     pub personal_to: Option<String>,
     pub is_standard: bool,
+    pub is_private: bool,
 }
 
 /// What came of asking for an update.
@@ -258,6 +259,13 @@ fn bound<'q>(
 }
 
 impl Store {
+    /// The agents of a company that take work, the oldest first.
+    pub async fn working_agents(&self, company: Uuid) -> StoreResult<Vec<Uuid>> {
+        let workers = self.workers(company).await?;
+        let ids = workers.iter().map(|worker| parse_uuid("id", &worker.id));
+        ids.collect()
+    }
+
     async fn workers(&self, company: Uuid) -> StoreResult<Vec<Worker>> {
         let rows = sqlx::query(
             "SELECT id, status, role, reports_to FROM agents WHERE company_id = ? \
@@ -542,8 +550,8 @@ impl Store {
     /// What a task is about.
     pub async fn task_purpose(&self, issue: Uuid) -> StoreResult<Option<Purpose>> {
         let row = sqlx::query(
-            "SELECT origin_kind, origin_id, personal_to, work_mode, conversation_agent_id \
-             FROM issues WHERE id = ?",
+            "SELECT origin_kind, origin_id, personal_to, work_mode, conversation_agent_id, \
+             visibility, privacy_root_issue_id FROM issues WHERE id = ?",
         )
         .bind(issue.to_string())
         .fetch_optional(self.pool())
@@ -555,6 +563,8 @@ impl Store {
                 personal_to: opt_text(&row, "personal_to")?,
                 is_standard: opt_text(&row, "conversation_agent_id")?.is_none()
                     && opt_text(&row, "work_mode")?.is_none_or(|mode| mode == "standard"),
+                is_private: text(&row, "visibility")? == "private"
+                    || opt_text(&row, "privacy_root_issue_id")?.is_some(),
             })
         })
         .transpose()
