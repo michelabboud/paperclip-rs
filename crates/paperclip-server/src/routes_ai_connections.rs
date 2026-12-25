@@ -41,7 +41,7 @@ use crate::services::secrets::{
 };
 use crate::services::trust_preset::agent_has_standard_trust;
 
-type HandlerResult = Result<Response, ApiError>;
+pub(crate) type HandlerResult = Result<Response, ApiError>;
 
 /// Local sqlx->ApiError mapping (routes_mcp4 precedent).
 fn db_err(err: sqlx::Error) -> ApiError {
@@ -650,7 +650,7 @@ pub(crate) async fn visible_accounts(
     Ok(accounts)
 }
 
-fn no_store_json(status: StatusCode, body: Value) -> Response {
+pub(crate) fn no_store_json(status: StatusCode, body: Value) -> Response {
     (
         status,
         [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -756,16 +756,16 @@ const IDENTITY_KEYS: [&str; 4] = [
 ];
 
 /// Parsed POST body. No `Debug`: it holds the plaintext key.
-struct CreateInput {
-    provider: String,
-    method: String,
-    name: String,
-    personal: bool,
+pub(crate) struct CreateInput {
+    pub(crate) provider: String,
+    pub(crate) method: String,
+    pub(crate) name: String,
+    pub(crate) personal: bool,
     routing: Option<Value>,
     api_key: Option<String>,
-    connection_id: Option<Uuid>,
-    agent_ids: Vec<Uuid>,
-    all_agents: bool,
+    pub(crate) connection_id: Option<Uuid>,
+    pub(crate) agent_ids: Vec<Uuid>,
+    pub(crate) all_agents: bool,
 }
 
 /// Optional string field: absent is fine, any other type (null
@@ -795,6 +795,73 @@ fn required_choice(
         .filter(|value| choices.contains(value))
         .map(str::to_owned)
         .ok_or_else(|| ApiError::validation(format!("Invalid {field}")))
+}
+
+/// TS aiConnectionLoginIntentSchema: an account that somebody signs in to.
+pub(crate) fn parse_target(body: &Map<String, Value>) -> Result<CreateInput, ApiError> {
+    const FIELDS: [&str; 7] = [
+        "provider",
+        "method",
+        "name",
+        "ownership",
+        "connectionId",
+        "agentIds",
+        "allAgents",
+    ];
+    if let Some(key) = body.keys().find(|key| !FIELDS.contains(&key.as_str())) {
+        return Err(ApiError::validation(format!("Unrecognized key: {key}")));
+    }
+    let provider = required_choice(body, "provider", &["anthropic", "openai", "xai", "google"])?;
+    let method = required_choice(body, "method", &["subscription"])?;
+    let ownership = required_choice(body, "ownership", &["personal", "shared"])?;
+    let name = optional_text(body, "name", NAME_MAX)?
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| ApiError::validation("Invalid name"))?;
+    let (connection_id, agent_ids, all_agents) = parse_reach(body)?;
+    Ok(CreateInput {
+        provider,
+        method,
+        name: name.to_owned(),
+        personal: ownership == "personal",
+        routing: None,
+        api_key: None,
+        connection_id,
+        agent_ids,
+        all_agents,
+    })
+}
+
+fn id_field(body: &Map<String, Value>, field: &str) -> Result<Option<Uuid>, ApiError> {
+    body.get(field)
+        .map(|raw| {
+            raw.as_str()
+                .and_then(canonical_uuid)
+                .ok_or_else(|| ApiError::validation(format!("Invalid {field}")))
+        })
+        .transpose()
+}
+
+/// The connection to sign in to again, and the agents that get a new one.
+fn parse_reach(body: &Map<String, Value>) -> Result<(Option<Uuid>, Vec<Uuid>, bool), ApiError> {
+    let invalid = |message: &str| ApiError::validation(message);
+    let connection_id = id_field(body, "connectionId")?;
+    let agent_ids = match body.get("agentIds") {
+        None => Vec::new(),
+        Some(raw) => raw
+            .as_array()
+            .filter(|ids| ids.len() <= AGENT_IDS_MAX)
+            .and_then(|ids| {
+                ids.iter()
+                    .map(|id| id.as_str().and_then(canonical_uuid))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| invalid("Invalid agentIds"))?,
+    };
+    let all_agents = match body.get("allAgents") {
+        None => false,
+        Some(raw) => raw.as_bool().ok_or_else(|| invalid("Invalid allAgents"))?,
+    };
+    Ok((connection_id, agent_ids, all_agents))
 }
 
 /// TS createAiConnectionSchema, strict keys and cross-field rules.
@@ -832,35 +899,10 @@ fn parse_create(body: &Value) -> Result<CreateInput, ApiError> {
         return Err(invalid("Invalid apiKey"));
     }
     let login_session = optional_text(body, "loginSessionId", LOGIN_SESSION_ID_MAX)?;
-    let id_field = |field: &str| -> Result<Option<Uuid>, ApiError> {
-        body.get(field)
-            .map(|raw| {
-                raw.as_str()
-                    .and_then(canonical_uuid)
-                    .ok_or_else(|| ApiError::validation(format!("Invalid {field}")))
-            })
-            .transpose()
-    };
     if !body.get("environmentId").is_some_and(Value::is_null) {
-        id_field("environmentId")?;
+        id_field(body, "environmentId")?;
     }
-    let connection_id = id_field("connectionId")?;
-    let agent_ids = match body.get("agentIds") {
-        None => Vec::new(),
-        Some(raw) => raw
-            .as_array()
-            .filter(|ids| ids.len() <= AGENT_IDS_MAX)
-            .and_then(|ids| {
-                ids.iter()
-                    .map(|id| id.as_str().and_then(canonical_uuid))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .ok_or_else(|| invalid("Invalid agentIds"))?,
-    };
-    let all_agents = match body.get("allAgents") {
-        None => false,
-        Some(raw) => raw.as_bool().ok_or_else(|| invalid("Invalid allAgents"))?,
-    };
+    let (connection_id, agent_ids, all_agents) = parse_reach(body)?;
     let routing = body
         .get("routing")
         .map(|raw| ai_routing(raw).ok_or_else(|| invalid("Invalid routing")))
@@ -1071,7 +1113,7 @@ async fn require_eligible_run(
 }
 
 /// TS assertAiConnectionCreateAccess, after the guard.
-async fn require_create_access(
+pub(crate) async fn require_create_access(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -1225,59 +1267,81 @@ async fn create_ai_connection(
         let principal = ai_guard(&state.store, &actor, company_id, true).await?;
         require_create_access(&state, &actor, company_id, &principal, &input).await?;
     }
-    let credential = match api_key {
-        None => None,
-        Some(key) => {
-            let ciphertext = global_provider(&state.config)
-                .and_then(|provider| provider.encrypt(&company_id.to_string(), key))
-                .map_err(|err| ApiError::internal(err.to_string()))?;
-            Some(AiCredentialMaterial {
-                value_sha256: sha256_hex(key),
-                fingerprint_sha256: sha256_hex(&ciphertext),
-                ciphertext,
-            })
-        }
-    };
+    let credential = api_key
+        .map(|key| encrypted(&state, company_id, key))
+        .transpose()?;
+    let account = to_save(
+        (company_id, &principal, &actor),
+        input,
+        credential,
+        attempt_started_at,
+    );
+    let saved = outcome(state.store.save_ai_connection(&account).await?)?;
+    Ok(no_store_json(StatusCode::CREATED, saved_json(saved)))
+}
+
+/// A credential in the form in which it is kept.
+pub(crate) fn encrypted(
+    state: &AppState,
+    company_id: Uuid,
+    key: &str,
+) -> Result<AiCredentialMaterial, ApiError> {
+    let ciphertext = global_provider(&state.config)
+        .and_then(|provider| provider.encrypt(&company_id.to_string(), key))
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(AiCredentialMaterial {
+        value_sha256: sha256_hex(key),
+        fingerprint_sha256: sha256_hex(&ciphertext),
+        ciphertext,
+    })
+}
+
+/// What is to be saved of an account that somebody may have.
+pub(crate) fn to_save(
+    (company_id, principal, actor): (Uuid, &AiPrincipal, &Actor),
+    input: CreateInput,
+    credential: Option<AiCredentialMaterial>,
+    attempt_started_at: OffsetDateTime,
+) -> SaveAiConnection {
     let (catalog_slug, application_name) = catalog_entry(&input.provider, input.routing.as_ref());
     let (actor_type, actor_id, actor_agent_id, actor_run_id) =
-        audit_actor(&actor, &principal.person);
-    let outcome = state
-        .store
-        .save_ai_connection(&SaveAiConnection {
-            company_id,
-            require_membership: principal.person != LOCAL_BOARD,
-            user_id: principal.person,
-            connection_id: input.connection_id,
-            provider: input.provider,
-            method: input.method,
-            name: input.name,
-            personal: input.personal,
-            routing: input.routing,
-            all_agents: input.all_agents,
-            agent_ids: input.agent_ids,
-            catalog_slug: catalog_slug.to_owned(),
-            application_name: application_name.to_owned(),
-            credential,
-            attempt_started_at,
-            actor_type: actor_type.to_owned(),
-            actor_id,
-            actor_agent_id,
-            actor_run_id,
-        })
-        .await?;
+        audit_actor(actor, &principal.person);
+    SaveAiConnection {
+        company_id,
+        require_membership: principal.person != LOCAL_BOARD,
+        user_id: principal.person.clone(),
+        connection_id: input.connection_id,
+        provider: input.provider,
+        method: input.method,
+        name: input.name,
+        personal: input.personal,
+        routing: input.routing,
+        all_agents: input.all_agents,
+        agent_ids: input.agent_ids,
+        catalog_slug: catalog_slug.to_owned(),
+        application_name: application_name.to_owned(),
+        is_signed_in_apart: false,
+        credential,
+        attempt_started_at,
+        actor_type: actor_type.to_owned(),
+        actor_id,
+        actor_agent_id,
+        actor_run_id,
+    }
+}
+
+pub(crate) fn outcome(outcome: AiSaveOutcome) -> Result<(Uuid, Uuid), ApiError> {
     match outcome {
         AiSaveOutcome::Saved {
             connection_id,
             grant_id,
-        } => Ok(no_store_json(
-            StatusCode::CREATED,
-            json!({
-                "connectionId": connection_id.to_string(),
-                "grantId": grant_id.to_string(),
-            }),
-        )),
+        } => Ok((connection_id, grant_id)),
         AiSaveOutcome::Refused(refusal) => Err(save_refusal(refusal)),
     }
+}
+
+pub(crate) fn saved_json((connection, grant): (Uuid, Uuid)) -> Value {
+    json!({ "connectionId": connection.to_string(), "grantId": grant.to_string() })
 }
 
 /// PUT /companies/:companyId/ai-connections/default: the person

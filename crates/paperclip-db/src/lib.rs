@@ -55,6 +55,7 @@ pub mod live_runs;
 pub mod managed_agent_profiles;
 pub mod model_calls;
 pub mod outside_agents;
+pub mod plan_sign_ins;
 pub mod plan_splits;
 pub mod post_schemas;
 pub mod program_changes;
@@ -858,6 +859,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0176_subscriptions",
         include_str!("../migrations/0176_subscriptions.sql"),
+    ),
+    (
+        "0177_plan_sign_ins",
+        include_str!("../migrations/0177_plan_sign_ins.sql"),
     ),
 ];
 

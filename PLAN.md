@@ -53,6 +53,7 @@
 | [docs/plans/parity/p72-provider-costs.md](docs/plans/parity/p72-provider-costs.md) | What OpenAI or Anthropic say that projects cost is read and booked | running (written 2026-12-25) |
 | [docs/plans/parity/p73-subscriptions.md](docs/plans/parity/p73-subscriptions.md) | What plans cost by the month, whose they are, and how much of them is used up | running (written 2026-12-25) |
 | [docs/plans/parity/p74-accounts-of-runs.md](docs/plans/parity/p74-accounts-of-runs.md) | Agents work with the AI accounts of the company | running (written 2026-12-25) |
+| [docs/plans/parity/p75-sign-in-to-plans.md](docs/plans/parity/p75-sign-in-to-plans.md) | Sign in to a plan of Claude, ChatGPT or Grok | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

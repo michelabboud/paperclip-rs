@@ -42,6 +42,9 @@ pub struct SaveAiConnection {
     /// Catalog entry of the provider application.
     pub catalog_slug: String,
     pub application_name: String,
+    /// It was signed in to for this account alone, so that nothing else uses
+    /// up its sign-in.
+    pub is_signed_in_apart: bool,
     /// None only for endpoints without authentication.
     pub credential: Option<AiCredentialMaterial>,
     /// A reconnect loses to any change made after this moment.
@@ -283,7 +286,7 @@ impl Store {
         Ok(AiDefaultOutcome::Changed)
     }
 
-    async fn save_ai_connection_on(
+    pub(crate) async fn save_ai_connection_on(
         &self,
         conn: &mut sqlx::AnyConnection,
         input: &SaveAiConnection,
@@ -355,7 +358,7 @@ impl Store {
 
         if let Some(existing) = &reconnect {
             let mut config = existing.config.clone();
-            config["aiIsolatedSubscription"] = json!(false);
+            config["aiIsolatedSubscription"] = json!(input.is_signed_in_apart);
             sqlx::query(
                 "UPDATE tool_connections SET enabled = 1, status = 'active', \
                  health_status = 'ok', health_message = NULL, config = ?, updated_at = ? \
@@ -387,7 +390,7 @@ impl Store {
             let config = json!({
                 "sourceTemplateKey": input.catalog_slug,
                 "ai": ai,
-                "aiIsolatedSubscription": false,
+                "aiIsolatedSubscription": input.is_signed_in_apart,
             });
             sqlx::query(
                 "INSERT INTO tool_connections (id, company_id, application_id, name, uid, \

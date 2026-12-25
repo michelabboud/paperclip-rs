@@ -400,6 +400,23 @@ impl AdapterModels {
             .ok()
     }
 
+    /// For a program with which somebody signs in: how to run here, and none of
+    /// the keys of the server.
+    pub(crate) fn for_sign_in(&self) -> BTreeMap<String, String> {
+        let is_theirs = |key: &str| {
+            let is_key = key == "AWS_BEARER_TOKEN_BEDROCK";
+            !is_key && (OF_MACHINE.contains(&key) || key.starts_with("LC_"))
+        };
+        let own = self.env.iter().filter(|(key, _)| is_theirs(key));
+        let mut env: BTreeMap<_, _> = own
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if self.set("PATH").is_none() {
+            env.insert("PATH".to_owned(), PLAIN_PATH.to_owned());
+        }
+        env
+    }
+
     fn for_programs(&self) -> BTreeMap<String, String> {
         let is_theirs = |key: &str| {
             let is_makers = OF_MAKERS.iter().any(|maker| key.starts_with(maker));
