@@ -19,6 +19,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::{assert_company_permission, effective_grant_keys, permission_held};
+use crate::routes_agent_instructions::{owner_of, require_host_right};
 use crate::routes_core::{
     agent_value, changed_keys, fetch_agent, path_uuid, require_agent_manager, save_settings,
 };
@@ -93,7 +94,7 @@ fn shown_revision(mut revision: Value) -> Value {
 
 /// People see the settings of their company's agents, and an agent its own.
 /// Those of others take a right to it, and work of standard trust.
-async fn require_reader(
+pub(crate) async fn require_reader(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -180,11 +181,6 @@ async fn get_revision(
     Ok(Json(shown_revision(revision)))
 }
 
-/// Whether these settings read instructions from a folder of the host.
-fn has_outside_instructions(adapter_config: &Value) -> bool {
-    adapter_config["instructionsBundleMode"] == "external"
-}
-
 /// Give an agent the settings it had after a change. A secret in them is
 /// not kept in history, so the one that is there now stays.
 async fn roll_back(
@@ -204,11 +200,9 @@ async fn roll_back(
             "This revision is for another kind of adapter than the agent has now.",
         ));
     }
-    if [to, &now.settings]
-        .iter()
-        .any(|settings| has_outside_instructions(&settings["adapterConfig"]))
-    {
-        actor.require_instance_admin()?;
+    let owner = owner_of(&state, &agent);
+    for settings in [to, &now.settings] {
+        require_host_right(&actor, &owner, &settings["adapterConfig"])?;
     }
     let mut body = json!({});
     for field in ["name", "role", "title", "reportsTo", "capabilities"] {

@@ -30,10 +30,12 @@ use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
+use crate::routes_agent_instructions::{owner_of, require_host_right};
 use crate::routes_agent_settings::fingerprint;
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
 use crate::services::agent_config::{masked, unmasked};
+use crate::services::agent_instructions::{Owner, synced};
 use crate::services::authorization::{
     issue_creator, issue_readable, read_scope, redact_issue_references, require_readable_approval,
     require_readable_project, require_readable_run,
@@ -1227,6 +1229,10 @@ pub(crate) async fn create_agent(
         Some(value) => value.clone(),
     };
     reject_credential_adapter_config(&adapter_config)?;
+    // It has no folder of its own yet, so that each one named is the host's.
+    let nobody = Owner::new(&state.config.paperclip_home, cid, Uuid::nil());
+    let adapter_config = synced(&nobody, &json!({}), &adapter_config)?;
+    require_host_right(&actor, &nobody, &adapter_config)?;
     // W1 (Phase 24 §12-W): collect + resolve every
     // `user_secret_ref` BEFORE any agent write, so an unknown
     // definition key fails pre-commit with zero writes. The
@@ -1514,7 +1520,27 @@ pub(crate) async fn patch_agent(
         }
         change.from = Some(now.settings);
     }
-    let body = unmask_settings(body, Some(&agent))?;
+    let mut body = unmask_settings(body, Some(&agent))?;
+    let replaces = body
+        .as_object_mut()
+        .and_then(|fields| fields.remove("replaceAdapterConfig"));
+    if let Some(sent) = body.get("adapterConfig").and_then(Value::as_object) {
+        // What is not sent stays, unless they are said to be all there is.
+        let mut next = agent.adapter_config.as_object().cloned().unwrap_or_default();
+        if replaces == Some(Value::Bool(true)) {
+            next.clear();
+        }
+        next.extend(sent.clone());
+        let owner = owner_of(&state, &agent);
+        let next = synced(&owner, &agent.adapter_config, &Value::Object(next))?;
+        for config in [&agent.adapter_config, &next] {
+            require_host_right(&actor, &owner, config)?;
+        }
+        body["adapterConfig"] = next;
+        change.from = Some(state.store.agent_settings(id).await?.settings)
+            .filter(|now| now["adapterConfig"] == agent.adapter_config)
+            .or(change.from);
+    }
     let updated = save_settings(&state, &agent, &body, change).await?;
     let details = changed_keys(&body);
     let entity = ("agent", id);
