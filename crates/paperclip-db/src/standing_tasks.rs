@@ -17,6 +17,7 @@ use super::budgets;
 use super::outside_agents::starts_on;
 use super::resource_visibility::{ReadScope, issue_read_condition};
 use super::run_retries::USED_BUDGET;
+use super::task_moves::TOOK_ITS_PLACE;
 use super::tree_control::active_pause;
 use super::{
     Store, StoreError, StoreResult, UpsertIssueRecoveryAction, WakeAdmission, WakeupInput,
@@ -85,6 +86,9 @@ pub enum Continued {
 
 const LIVE: &str = "live";
 const NONE: &str = "";
+/// The last run took as many turns as it may, and its agent is set up not to
+/// go on by itself after that.
+const OUT_OF_TURNS: &str = "turns_used_up";
 /// The words that the statement below answers with.
 const PENDING: [&str; 6] = [
     "scheduled_retry",
@@ -111,11 +115,37 @@ const DECLARED: &str = "assignee_declared_block";
 const NOBODY_STOPPED: &str = "(COALESCE(r.error, '') IN ('agent not runnable', \
        'company_not_active', 'checkout_conflict', 'interrupted by server shutdown') \
      OR COALESCE(r.error_code, '') IN ('queued_comment_discarded', 'superseded_by_run', \
-       'server_shutdown_interrupted', 'process_lost'))";
+       'server_shutdown_interrupted', 'process_lost', 'agent_not_invokable', \
+       'issue_dependencies_blocked', 'issue_set_aside', 'issue_not_in_progress', \
+       'issue_reassigned', 'issue_terminal_status'))";
 
-/// The open tasks of agents as `i`. The conditions go from what is sure to
-/// what is guessed. Takes nothing.
-fn columns() -> String {
+/// What a person does to a task, as filed. It names what counts and not what
+/// does not, since the web app files much that people only look at.
+pub(super) const PERSONS_ACTS: &str = "('issue.created', 'channel.post_created', 'issue.updated', 'issue.assigned', \
+     'issue.reassigned', 'issue.released', 'issue.admin_force_release', 'issue.handed_off', \
+     'issue.comment_added', 'issue.child_created', 'issue.visibility_changed', \
+     'issue.kv_labels_updated', 'issue.blockers_updated', 'issue.blockers_resolved', \
+     'issue.blockers_restored', 'issue.approval_linked', 'issue.approval_unlinked', \
+     'issue.attachment_added', 'issue.document_created', 'issue.document_updated', \
+     'issue.document_restored', 'issue.document_annotation_comment_added', \
+     'issue.document_annotation_thread_created', 'issue.document_annotation_thread_reopened', \
+     'issue.document_annotation_thread_resolved', 'issue.thread_interaction_accepted', \
+     'issue.thread_interaction_answered', 'issue.thread_interaction_rejected', \
+     'issue.thread_interaction_cancelled', 'issue.thread_interaction_dismissed', \
+     'issue.thread_interaction_skipped', 'issue.thread_interaction_item_verdicts_submitted', \
+     'issue.connection_intent_connected', 'issue.connection_intent_declined', \
+     'issue.recovery_action_resolved', 'issue.retry_requested', \
+     'issue.scheduled_retry_retry_now', 'issue.stalled_review_decided', \
+     'issue.monitor_scheduled', 'issue.monitor_cleared', 'issue.watchdog_created', \
+     'issue.watchdog_updated', 'issue.watchdog_removed', 'issue.tree_hold_created', \
+     'issue.tree_hold_released', 'issue.queued_comment_edited', 'issue.queued_comment_steered', \
+     'issue.queued_comments_interrupted', 'issue.accepted_plan_decomposition_updated', \
+     'issue.workspace.selection_requested')";
+
+/// The open tasks of agents as `i`, as it is at that time. The conditions go
+/// from what is sure to what is guessed. Takes nothing.
+fn columns(at: OffsetDateTime) -> String {
+    let at = fmt_time(at);
     format!(
         "WITH woken AS (SELECT DISTINCT w.company_id, \
              CAST(json_extract(w.payload, '$.issueId') AS TEXT) AS id \
@@ -127,7 +157,7 @@ fn columns() -> String {
              AND b.company_id = l.company_id \
            WHERE l.type = 'blocks' GROUP BY l.company_id, l.related_issue_id), \
          open_task AS (SELECT i.*, (SELECT r.id FROM heartbeat_runs r \
-             WHERE r.company_id = i.company_id AND r.issue_id = i.id \
+             WHERE r.company_id = i.company_id AND r.issue_id = i.id AND NOT {TOOK_ITS_PLACE} \
              ORDER BY r.created_at DESC, r.id DESC LIMIT 1) AS last_run \
            FROM issues i WHERE i.status IN ('todo', 'in_progress', 'blocked') \
              AND i.assignee_agent_id IS NOT NULL AND i.assignee_user_id IS NULL \
@@ -155,7 +185,12 @@ fn columns() -> String {
              WHEN COALESCE(i.origin_kind, '') = 'task_watchdog' THEN 'watchdog' \
              WHEN EXISTS (SELECT 1 FROM issue_thread_interactions q \
                WHERE q.company_id = i.company_id AND q.issue_id = i.id \
-                 AND q.status = 'pending') THEN 'question' \
+                 AND q.status = 'pending' AND q.kind NOT IN ('suggest_routine', \
+                   'propose_responsibility_bar', 'propose_automation', \
+                   'propose_dashboard_changes')) \
+               OR EXISTS (SELECT 1 FROM decisions d WHERE d.company_id = i.company_id \
+                 AND d.origin_issue_id = i.id AND d.status = 'open' AND d.expires_at > '{at}' \
+                 AND d.continuation_policy = 'wake_origin_agent') THEN 'question' \
              WHEN EXISTS (SELECT 1 FROM issue_approvals l JOIN approvals a \
                ON a.id = l.approval_id WHERE l.company_id = i.company_id AND l.issue_id = i.id \
                  AND a.status IN ('pending', 'revision_requested')) THEN 'approval' \
@@ -175,6 +210,9 @@ fn columns() -> String {
                AND COALESCE(r.error, '') <> '{USED_BUDGET}' \
                AND COALESCE(r.error_code, '') <> '{USED_BUDGET}' \
                AND NOT {NOBODY_STOPPED} THEN 'user_stop' \
+             WHEN r.error_code = 'max_turns_exhausted' AND r.agent_id = i.assignee_agent_id \
+               AND json_type(a.runtime_config, '$.heartbeat.maxTurnContinuation.enabled') \
+                 = 'false' THEN '{OUT_OF_TURNS}' \
              ELSE '{NONE}' END AS how \
          FROM open_task i JOIN companies c ON c.id = i.company_id \
          JOIN agents a ON a.id = i.assignee_agent_id AND a.company_id = i.company_id \
@@ -198,6 +236,8 @@ fn found(row: &AnyRow, at: OffsetDateTime) -> StoreResult<StandingTask> {
         Standing::Settling
     } else if touched < fmt_time(at - OLD) {
         Standing::Old
+    } else if how == OUT_OF_TURNS {
+        Standing::Stuck(OUT_OF_TURNS)
     } else {
         // As TS calls them.
         let has_failed = opt_text(row, "last_status")?;
@@ -253,7 +293,7 @@ async fn one_on(
     task: Uuid,
     at: OffsetDateTime,
 ) -> StoreResult<Option<StandingTask>> {
-    let sql = format!("{} WHERE i.id = ?", columns());
+    let sql = format!("{} WHERE i.id = ?", columns(at));
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(task.to_string())
         .fetch_optional(&mut *conn)
@@ -266,11 +306,13 @@ async fn one_on(
 }
 
 /// When a person last did more to a task `i` than to look at it.
-const PERSON_DID: &str = "(SELECT MAX(p.created_at) FROM activity_log p \
-     WHERE p.company_id = i.company_id AND p.entity_type = 'issue' AND p.entity_id = i.id \
-       AND p.actor_type = 'user' AND p.action NOT IN ('issue.read_marked', \
-         'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived', \
-         'issue.file_resource_content_read'))";
+fn person_did() -> String {
+    format!(
+        "(SELECT MAX(p.created_at) FROM activity_log p \
+         WHERE p.company_id = i.company_id AND p.entity_type = 'issue' AND p.entity_id = i.id \
+           AND p.actor_type = 'user' AND p.action IN {PERSONS_ACTS})"
+    )
+}
 
 /// When a task went on by itself since a person did something, the last first.
 async fn times_on(conn: &mut AnyConnection, task: &StandingTask) -> StoreResult<Vec<String>> {
@@ -279,8 +321,9 @@ async fn times_on(conn: &mut AnyConnection, task: &StandingTask) -> StoreResult<
         "SELECT a.created_at FROM activity_log a JOIN issues i ON i.id = a.entity_id \
          WHERE a.company_id = ? AND a.entity_type = 'issue' AND a.entity_id = ? \
            AND a.actor_type = 'system' AND a.action = '{CONTINUED}' \
-           AND a.created_at > COALESCE({PERSON_DID}, '') \
-         ORDER BY a.created_at DESC LIMIT {MOST_TIMES}"
+           AND a.created_at > COALESCE({}, '') \
+         ORDER BY a.created_at DESC LIMIT {MOST_TIMES}",
+        person_did()
     );
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(task.company.to_string())
@@ -328,7 +371,7 @@ impl Store {
         let readable = issue_read_condition("i", scope);
         let rows = format!(
             "{} WHERE i.company_id = ? AND {} ORDER BY i.updated_at DESC, i.id LIMIT {MOST_TASKS}",
-            columns(),
+            columns(at),
             readable.sql
         );
         let count = format!(
@@ -359,9 +402,10 @@ impl Store {
     /// The tasks of all companies that may stand still, the newest first.
     pub async fn tasks_that_may_stand(&self, at: OffsetDateTime) -> StoreResult<Vec<StandingTask>> {
         let sql = format!(
-            "SELECT * FROM ({}) t WHERE t.how = '{NONE}' AND t.touched <= ? AND t.touched >= ? \
+            "SELECT * FROM ({}) t WHERE t.how IN ('{NONE}', '{OUT_OF_TURNS}') \
+               AND t.touched <= ? AND t.touched >= ? \
              ORDER BY t.touched DESC, t.id LIMIT {MOST_TASKS}",
-            columns()
+            columns(at)
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(fmt_time(at - GRACE))
@@ -390,8 +434,8 @@ impl Store {
             Ok(stands) => stands,
             Err(no) => return Ok(no),
         };
-        if times >= MOST_TIMES {
-            self.ask_about_on(&mut tx, &task).await?;
+        if times >= MOST_TIMES || reason == OUT_OF_TURNS {
+            self.ask_about_on(&mut tx, &task, reason, times).await?;
             tx.commit().await?;
             return Ok(Continued::Asked);
         }
@@ -436,11 +480,25 @@ impl Store {
         Ok(Continued::Yes)
     }
 
-    async fn ask_about_on(&self, conn: &mut AnyConnection, task: &StandingTask) -> StoreResult<()> {
+    async fn ask_about_on(
+        &self,
+        conn: &mut AnyConnection,
+        task: &StandingTask,
+        reason: &str,
+        times: usize,
+    ) -> StoreResult<()> {
         let stamp = fmt_time(now());
         let run = task.last_run.map(|run| run.to_string());
-        let next = "The agent went on with this task several times and neither finished it nor \
-                    said what it waits for. Say on the task what should happen, or close it.";
+        let next = match reason {
+            OUT_OF_TURNS => {
+                "The last run took as many turns as it may, and the agent is set up not to go on \
+                 by itself after that. Have it go on, or close the task."
+            }
+            _ => {
+                "The agent went on with this task several times and neither finished it nor said \
+                 what it waits for. Say on the task what should happen, or close it."
+            }
+        };
         let new = UpsertIssueRecoveryAction {
             company_id: task.company,
             source_issue_id: task.id,
@@ -460,7 +518,7 @@ impl Store {
                 "latestRunId": run,
                 "runId": run,
                 "sourceIssueStatus": task.status,
-                "continuations": MOST_TIMES,
+                "continuations": times,
             })),
             evidence_on_create: None,
             next_action: next.to_owned(),
@@ -469,7 +527,7 @@ impl Store {
             max_attempts: None,
             timeout_at: None,
             last_attempt_at: None,
-            attempt_count: Some(MOST_TIMES as i64),
+            attempt_count: Some(times as i64),
             supersede_on_identity_change: false,
             create_only: true,
             preserve_existing_owner: false,
@@ -519,7 +577,8 @@ impl Store {
                AND (i.status NOT IN ('todo', 'in_progress') OR i.hidden_at IS NOT NULL \
                  OR i.assignee_user_id IS NOT NULL \
                  OR COALESCE(i.assignee_agent_id, '') <> COALESCE(m.return_owner_agent_id, '') \
-                 OR COALESCE({PERSON_DID}, '') > m.created_at)"
+                 OR COALESCE({}, '') > m.created_at)",
+            person_did()
         );
         let over = sqlx::query(sqlx::AssertSqlSafe(sql))
             .fetch_all(self.pool())

@@ -13,6 +13,11 @@ use super::{
     opt_text, parse_uuid, run_retries, text,
 };
 
+/// Whether a run `r` never began because something else took its place. Such a
+/// run is not what its task ended with.
+pub(super) const TOOK_ITS_PLACE: &str = "(r.status = 'cancelled' AND r.started_at IS NULL \
+     AND COALESCE(r.error_code, '') IN ('queued_comment_discarded', 'superseded_by_run'))";
+
 /// Somebody presses Retry on a task.
 #[derive(Debug, Clone, Copy)]
 pub struct WantedRetry<'a> {
@@ -166,18 +171,15 @@ impl Store {
                 again: true,
             });
         }
-        // Those that never began because something else took their place are
-        // not what the task ended with.
-        let last: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? \
-             AND NOT (status = 'cancelled' AND started_at IS NULL \
-               AND COALESCE(error_code, '') IN ('queued_comment_discarded', 'superseded_by_run')) \
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .bind(&company)
-        .bind(wanted.task.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
+        let last = format!(
+            "SELECT r.id FROM heartbeat_runs r WHERE r.company_id = ? AND r.issue_id = ? \
+             AND NOT {TOOK_ITS_PLACE} ORDER BY r.created_at DESC, r.id DESC LIMIT 1"
+        );
+        let last: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(last))
+            .bind(&company)
+            .bind(wanted.task.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(last) = last else {
             return Ok(Retried::TooLate(None));
         };

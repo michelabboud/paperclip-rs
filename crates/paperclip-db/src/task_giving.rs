@@ -5,6 +5,7 @@ use paperclip_domain::{AgentStatus, now};
 use time::Duration;
 use uuid::Uuid;
 
+use super::standing_tasks::PERSONS_ACTS;
 use super::{Store, StoreResult, fmt_time, identity_stampable, opt_text};
 
 /// What the feed calls it when a task was made: alone, below another, or as a
@@ -224,7 +225,8 @@ impl Store {
                    AND a.action IN {made} \
                    AND NOT EXISTS (SELECT 1 FROM activity_log p \
                      WHERE p.company_id = a.company_id AND p.entity_type = 'issue' \
-                       AND p.entity_id = a.entity_id AND p.actor_type = 'user') \
+                       AND p.entity_id = a.entity_id AND p.actor_type = 'user' \
+                       AND p.action IN {PERSONS_ACTS}) \
                  ORDER BY a.created_at, a.id LIMIT 1"
             )))
             .bind(&run)
@@ -241,16 +243,18 @@ impl Store {
 
     /// How many runs a task had since a person last did something about it.
     pub async fn runs_without_a_person(&self, company: Uuid, task: Uuid) -> StoreResult<i64> {
-        let runs = sqlx::query_scalar(
+        let runs = format!(
             "SELECT COUNT(*) FROM heartbeat_runs r WHERE r.company_id = ? AND r.issue_id = ? \
              AND r.created_at > COALESCE((SELECT MAX(a.created_at) FROM activity_log a \
                WHERE a.company_id = r.company_id AND a.entity_type = 'issue' \
-                 AND a.entity_id = r.issue_id AND a.actor_type = 'user'), '')",
-        )
-        .bind(company.to_string())
-        .bind(task.to_string())
-        .fetch_one(self.pool())
-        .await?;
+                 AND a.entity_id = r.issue_id AND a.actor_type = 'user' \
+                 AND a.action IN {PERSONS_ACTS}), '')"
+        );
+        let runs = sqlx::query_scalar(sqlx::AssertSqlSafe(runs))
+            .bind(company.to_string())
+            .bind(task.to_string())
+            .fetch_one(self.pool())
+            .await?;
         Ok(runs)
     }
 }
