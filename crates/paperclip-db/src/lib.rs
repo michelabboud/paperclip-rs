@@ -58,6 +58,7 @@ pub mod secret_removal;
 pub mod standing_checks;
 pub mod status_cards;
 pub mod status_reports;
+pub mod summary_calls;
 pub mod summary_slots;
 pub mod task_workspace;
 pub mod task_worktrees;
@@ -704,6 +705,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0148_fast_response_comments",
         include_str!("../migrations/0148_fast_response_comments.sql"),
+    ),
+    (
+        "0149_responsibility_summary_invocations",
+        include_str!("../migrations/0149_responsibility_summary_invocations.sql"),
     ),
 ];
 

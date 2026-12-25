@@ -143,7 +143,7 @@ fn board_user_id(actor: &Actor) -> Result<String, ApiError> {
     }
 }
 
-fn parse_company(raw: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn parse_company(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("company not found"))
 }
 
@@ -557,7 +557,7 @@ pub(crate) fn with_version(mut answer: Response, saved: Option<Uuid>, owner: &st
     answer
 }
 
-fn id_of(row: &Value) -> Result<Uuid, ApiError> {
+pub(crate) fn id_of(row: &Value) -> Result<Uuid, ApiError> {
     let id = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
     id.ok_or_else(|| ApiError::internal("row without an id"))
 }
@@ -1556,7 +1556,7 @@ async fn list_responsibilities(
 
 /// What a person is responsible for, how it stands, and the work that is
 /// under none of it, as this caller may see it.
-async fn overview_of(
+pub(crate) async fn overview_of(
     state: &AppState,
     actor: &Actor,
     (company, owner): (Uuid, &str),
@@ -1771,13 +1771,17 @@ pub(crate) async fn detail_of(
         None => None,
     };
     shaped["area"] = area.unwrap_or(Value::Null);
-    let links = readable_links(state, actor, loaded.company_id, resp_id).await?;
-    shaped["links"] = Value::Array(links);
-
     let (store, company) = (&state.store, loaded.company_id);
     let scope = require_read_scope(actor)?;
     let mut under = work_of(store, company, &[resp_id], &scope).await?;
     let under = under.remove(&resp_id.to_string()).unwrap_or_default();
+    let mut links = readable_links(state, actor, company, resp_id).await?;
+    // Nor is a routine named that is left out below.
+    links.retain(|link| {
+        let mut routines = under.routines.iter();
+        link["routineId"].is_null() || routines.any(|one| link["routineId"] == one.id)
+    });
+    shaped["links"] = Value::Array(links);
     shaped["rollup"] = rollup_json(&loaded.row, &under, paperclip_domain::now());
     let progress = store.progress_under(company, resp_id, &scope).await?;
     let projects = under.projects.iter();
@@ -3577,6 +3581,7 @@ mod rollup_tests {
         assert_eq!(shown["rollup"]["projects"], 0);
         assert_eq!(shown["rollup"]["routines"], 0);
         assert_eq!(shown["rollup"]["overdueProjects"], json!([]));
+        assert_eq!(shown["tasks"].as_array().unwrap().len(), 3);
         for task in shown["tasks"].as_array().unwrap() {
             assert_eq!(task["projectId"], Value::Null);
             assert_ne!(task["title"], "Secret");

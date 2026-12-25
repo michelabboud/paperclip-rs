@@ -375,6 +375,7 @@ impl Store {
             sums(),
             readable.sql
         );
+        // From when on a task was done lately plays no part here.
         let values = named().chain([today.to_owned(), company.to_string()]);
         let query = ask!(sql, values.chain(readable.binds));
         let tasks = counts_in(&query.fetch_one(self.pool()).await?)?;
@@ -514,6 +515,16 @@ impl Store {
             Ok(task)
         };
         rows.iter().map(task).collect()
+    }
+
+    /// The names of all agents of a company, by id.
+    pub async fn names_of_agents(&self, company: Uuid) -> StoreResult<HashMap<String, String>> {
+        let rows = sqlx::query("SELECT id, name FROM agents WHERE company_id = ?")
+            .bind(company.to_string())
+            .fetch_all(self.pool())
+            .await?;
+        let pair = |row: &AnyRow| Ok((text(row, "id")?, text(row, "name")?));
+        rows.iter().map(pair).collect()
     }
 
     /// For each project of the tasks under a responsibility, how many of its

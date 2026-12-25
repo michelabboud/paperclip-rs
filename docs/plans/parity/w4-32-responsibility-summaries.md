@@ -26,11 +26,22 @@ had it. Part 2: `GET /companies/:companyId/responsibilities/summary` and `GET /r
 ## Decisions
 
 - **F-a** A routine in a project that the reader cannot open is left out, as in W4-21. TS names it.
-- **F-b** A task whose project the reader cannot open is listed without that project, as everywhere in this port.
+- **F-b** A task whose project the reader cannot open is listed without that project, as everywhere in this port. That it
+  is there through some project is still said.
 - **F-c** The tasks of a project are listed open ones first before the list is cut at 200. TS cuts first by the last change,
   so that it can leave out open tasks.
 - **F-d** An area is shown while it is active or something is filed there. This port showed every proposed one, TS does not.
 - **F-e** Days are days in UTC.
+- **F-f** A text by a model is kept in this server only and is gone when it stops, as in TS. It is shown while the facts are
+  the same, and up to six hours longer while its statuses and numbers still hold and all that it can name is still there.
+  TS shows such an older text to whoever may see the dashboard. Here it is only for who has the same rights as the one it
+  was written for, as it can say counts.
+- **F-g** Only a person who looks at it makes a model write, at most once a minute for each summary, and ten minutes after a
+  failure. A key that may only read does not, which TS allows.
+- **F-h** A server that wants no key can write here too. TS wants one.
+- **F-i** What a model wrote is refused when it has lists, links, marks of a format, mentions of all, or is too long. Its cost
+  is booked all the same.
 - Skills and artifacts in the page of one (`skillsFor`, `artifactsFor`) are not here yet; see `BACKLOG.md`.
 
-Tests: `routes_responsibility.rs` (`rollup_tests`), `services/responsibility_rollup.rs`.
+Tests: `routes_responsibility.rs` (`rollup_tests`), `routes_responsibility_summaries.rs`,
+`services/responsibility_rollup.rs`, `services/summary_facts.rs`, `services/summary_text.rs`.
