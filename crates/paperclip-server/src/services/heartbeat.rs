@@ -1843,7 +1843,7 @@ async fn execute_heartbeat_run(
         };
         // Written anew for each run, as the dashboard changes in between.
         if let Some(issue) = &issue {
-            match dashboard_guidance::for_run(store, agent_id, issue.id).await {
+            match dashboard_guidance::for_run(store, run.agent_id, issue.id).await {
                 Ok(Some(guidance)) => {
                     ctx.prompt.push_str("\n\n");
                     ctx.prompt.push_str(&guidance);

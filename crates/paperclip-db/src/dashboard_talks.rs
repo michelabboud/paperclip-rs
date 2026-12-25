@@ -20,7 +20,7 @@ use super::responsibility_versions::{
 };
 use super::workspace_repositories::LOCAL_BOARD;
 use super::{
-    IssueCreator, NewIssue, Store, StoreError, StoreResult, fmt_time, int, new_id, now, opt_text,
+    IssueCreator, NewIssue, Store, StoreError, StoreResult, fmt_time, new_id, now, opt_text,
     parse_uuid, text,
 };
 

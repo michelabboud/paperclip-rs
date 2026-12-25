@@ -859,15 +859,19 @@ impl Back<'_> {
         .fetch_optional(&mut *self.conn)
         .await?;
         let holder = match want.status.as_str() {
-            "archived" => None,
+            "archived" if row.is_some() => None,
             _ => self.holder(&want.title).await?,
         };
         let stamp = fmt_time(now());
         let Some(row) = row else {
             // It was deleted since.
             if holder.is_some() {
-                return Ok(holder);
+                return Ok(holder.filter(|_| is_last));
             }
+            let status = match want.status.as_str() {
+                "archived" => "archived",
+                _ => "active",
+            };
             let id = new_id().to_string();
             sqlx::query(
                 "INSERT INTO responsibility_areas (id, company_id, owner_user_id, title, \
@@ -879,13 +883,13 @@ impl Back<'_> {
             .bind(self.owner.to_owned())
             .bind(want.title.clone())
             .bind(want.description.clone())
-            .bind(want.status.clone())
+            .bind(status)
             .bind(want.sort_order)
             .bind(stamp.clone())
             .bind(stamp)
             .execute(&mut *self.conn)
             .await?;
-            let details = json!({ "title": want.title, "status": want.status });
+            let details = json!({ "title": want.title, "status": status });
             self.note(
                 "responsibility_area.created",
                 "responsibility_area",
@@ -1204,23 +1208,25 @@ fn names_of<'a>(changed: &[(&'a str, bool)]) -> Vec<&'a str> {
 
 impl Store {
     /// Who accepted the card on which this agent asked to delete what `key`
-    /// names. An answer in a chat counts for whoever wrote it.
+    /// names, at `since` or later. An answer in a chat counts for whoever wrote
+    /// it.
     pub async fn deletion_confirmed_by(
         &self,
         company: Uuid,
         agent: Uuid,
         card: Uuid,
-        key: &str,
+        (key, since): (&str, &str),
     ) -> StoreResult<Option<String>> {
         let row = sqlx::query(
             "SELECT payload, resolved_by_user_id, result, issue_id \
              FROM issue_thread_interactions \
              WHERE id = ? AND company_id = ? AND kind = 'request_confirmation' \
-               AND status = 'accepted' AND created_by_agent_id = ?",
+               AND status = 'accepted' AND created_by_agent_id = ? AND resolved_at >= ?",
         )
         .bind(card.to_string())
         .bind(company.to_string())
         .bind(agent.to_string())
+        .bind(since.to_owned())
         .fetch_optional(self.pool())
         .await?;
         let Some(row) = row else {
