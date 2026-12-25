@@ -454,7 +454,7 @@ mod tests {
         for (schema, is) in [("score", true), ("score@1", true), ("score@2", false)] {
             let log = format!("events/wait?after=evt_0&timeoutMs=0&schema={schema}");
             let told = l.asks(&l.ann, "GET", &log, json!({})).await;
-            assert_eq!(told.0, 200, "{}", told.1);
+            assert_eq!(told.0, if is { 200 } else { 204 }, "{}", told.1);
             // Only the first is told.
             let is_told = told.1.to_string().contains("thread.posted");
             assert_eq!(is_told, is, "{schema}: {}", told.1);
