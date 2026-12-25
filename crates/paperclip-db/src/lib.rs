@@ -47990,7 +47990,7 @@ impl Store {
         loaded: Option<&Value>,
     ) -> StoreResult<Value> {
         let mut tx = self.begin_write().await?;
-        let done = Self::update_responsibility_on(&mut tx, company_id, id, set, by).await?;
+        let done = Self::update_responsibility_on(&mut tx, company_id, id, set, by, loaded).await?;
         tx.commit().await?;
         Ok(done)
     }
@@ -48001,6 +48001,7 @@ impl Store {
         id: Uuid,
         set: &Value,
         by: &responsibility_metrics::ReadBy,
+        loaded: Option<&Value>,
     ) -> StoreResult<Value> {
         let row = sqlx::query("SELECT id,company_id,owner_user_id,area_id,title,description,standard,metric_kind,metric_name,metric_unit,metric_target,metric_low,metric_high,metric_current,metric_direction,metric_updated_at,run_by_agent_id,status,source,evidence,health_override,health_note,sort_order,proposed_by_agent_id,confirmed_at,created_at,updated_at FROM responsibilities WHERE id = ?")
             .bind(id.to_string())

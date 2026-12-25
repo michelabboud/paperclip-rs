@@ -377,8 +377,16 @@ impl Change {
         Ok((made.await?, true))
     }
 
-    pub async fn update(&mut self, id: Uuid, set: &Value, by: &ReadBy) -> StoreResult<Value> {
-        Store::update_responsibility_on(&mut self.tx, self.company, id, set, by).await
+    /// `loaded` is the row that `set` was made from.
+    pub async fn update(
+        &mut self,
+        id: Uuid,
+        set: &Value,
+        by: &ReadBy,
+        loaded: &Value,
+    ) -> StoreResult<Value> {
+        let (conn, loaded) = (&mut self.tx, Some(loaded));
+        Store::update_responsibility_on(conn, self.company, id, set, by, loaded).await
     }
 
     pub async fn remove(&mut self, id: Uuid) -> StoreResult<Option<Value>> {
@@ -638,8 +646,7 @@ fn summary(before: Option<&Snapshot>, after: &Snapshot) -> String {
         duties.map(|duty| (duty.id.as_str(), duty)).collect()
     }
     let areas: fn(usize) -> String = |number| count(number, "area", "areas");
-    let duties: fn(usize) -> String =
-        |number| count(number, "responsibility", "responsibilities");
+    let duties: fn(usize) -> String = |number| count(number, "responsibility", "responsibilities");
     let items: fn(usize) -> String = |number| count(number, "item", "items");
     let (now_areas, now_duties) = (live(after), by_id(after));
     let Some(before) = before else {
@@ -679,10 +686,16 @@ fn summary(before: Option<&Snapshot>, after: &Snapshot) -> String {
         .map(|(was, is)| was.filed.difference(&is.filed).count())
         .sum();
     let changed_areas = |differs: fn(&Area, &Area) -> bool| {
-        same_areas.iter().filter(|(was, is)| differs(was, is)).count()
+        same_areas
+            .iter()
+            .filter(|(was, is)| differs(was, is))
+            .count()
     };
     let changed_duties = |differs: fn(&Duty, &Duty) -> bool| {
-        same_duties.iter().filter(|(was, is)| differs(was, is)).count()
+        same_duties
+            .iter()
+            .filter(|(was, is)| differs(was, is))
+            .count()
     };
     for (number, verb, words) in [
         (
@@ -706,11 +719,7 @@ fn summary(before: Option<&Snapshot>, after: &Snapshot) -> String {
             duties,
         ),
         (was_areas.len() - same_areas.len(), "removed", areas),
-        (
-            was_duties.len() - same_duties.len(),
-            "let go of",
-            duties,
-        ),
+        (was_duties.len() - same_duties.len(), "let go of", duties),
         (filed, "filed", items),
         (unfiled, "unfiled", items),
         (
