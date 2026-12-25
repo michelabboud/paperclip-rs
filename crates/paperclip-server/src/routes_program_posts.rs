@@ -10,7 +10,7 @@ use axum::{Json, Router};
 use paperclip_db::board_events::{EventActor, event_cursor, event_seq};
 use paperclip_db::channel_posts::{NewPost, ProgramTask, Reply, ThreadQuery, ThreadsAfter};
 use paperclip_db::channels::ChannelRef;
-use paperclip_domain::{IssuePriority, IssueStatus};
+use paperclip_domain::{Issue, IssuePriority, IssueStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -22,7 +22,9 @@ use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_agent_instructions::{parsed, said};
 use crate::routes_core::path_uuid;
-use crate::routes_issues::{board_user_id, load_issue, posted, ready_issue, save_new_issue};
+use crate::routes_issues::{
+    board_user_id, load_issue, posted, ready_issue, save_new_issue, shows_quarantined,
+};
 use crate::routes_privacy::note_change;
 use crate::routes_program_channels::{
     agent_meant, channel_path, known_channel, one_channel, project_meant,
@@ -31,6 +33,7 @@ use crate::services::agent_files::to_the_end;
 use crate::services::authorization::require_read_scope;
 use crate::services::program_labels;
 use crate::services::programs::{Caller, Program};
+use crate::services::trust_preset::LOW_TRUST_QUARANTINED_BODY;
 
 const LONGEST_TITLE: usize = 240;
 /// Of a title that is made of the first line of a text.
@@ -364,7 +367,7 @@ fn view(company: Uuid, task: &ProgramTask, last: i64) -> Value {
     })
 }
 
-fn reply_view(task: &ProgramTask, reply: &Reply, last: i64) -> Value {
+fn reply_view(task: &ProgramTask, reply: &Reply, (last, is_shown): (i64, bool)) -> Value {
     let kind = match (reply.author_agent, reply.author_type.as_deref()) {
         (Some(_), _) | (None, Some("agent")) => "agent",
         (None, Some("system")) => "system",
@@ -374,12 +377,12 @@ fn reply_view(task: &ProgramTask, reply: &Reply, last: i64) -> Value {
         "id": reply.id,
         "issueId": task.id,
         "identifier": task.identifier.clone().unwrap_or_else(|| task.id.to_string()),
-        "body": reply.body,
+        "body": if is_shown { &reply.body } else { LOW_TRUST_QUARANTINED_BODY },
         "authorType": kind,
         "authorUserId": reply.author_user,
         "authorAgentId": reply.author_agent,
         "actorProfile": reply.profile,
-        "kvLabels": reply.labels,
+        "kvLabels": if is_shown { reply.labels.clone() } else { json!({}) },
         "blocks": [],
         "internal": reply.is_internal,
         "cursor": event_cursor(task.seq.unwrap_or(last)),
@@ -390,14 +393,15 @@ fn reply_view(task: &ProgramTask, reply: &Reply, last: i64) -> Value {
 /// One answer on a task, as programs see it.
 pub(crate) async fn answer_view(
     state: &AppState,
-    company: Uuid,
-    task: Uuid,
+    actor: &Actor,
+    issue: &Issue,
     id: Uuid,
 ) -> Result<Value, ApiError> {
-    let reply = state.store.task_reply(task, id).await?;
-    let task = state.store.program_task(company, task).await?;
-    let last = state.store.last_event(company).await?;
-    Ok(reply_view(&task, &reply, last))
+    let reply = state.store.task_reply(issue.id, id).await?;
+    let task = (state.store.program_task(issue.company_id, issue.id)).await?;
+    let last = state.store.last_event(issue.company_id).await?;
+    let is_shown = !reply.is_quarantined || shows_quarantined(state, actor, issue.id).await;
+    Ok(reply_view(&task, &reply, (last, is_shown)))
 }
 
 /// What was asked, where a name can come several times.
@@ -475,9 +479,14 @@ async fn threads(
     let tasks = store.channel_threads(company, &scope, &wanted).await?;
     let mut items = views(&state, &caller, company, &tasks, last).await?;
     for (item, task) in items.iter_mut().zip(&tasks) {
-        let reply = task.last_reply.as_ref();
         item["replyCount"] = json!(task.replies);
-        item["latestReply"] = json!(reply.map(|reply| reply_view(task, reply, last)));
+        let Some(reply) = &task.last_reply else {
+            item["latestReply"] = Value::Null;
+            continue;
+        };
+        let is_shown =
+            !reply.is_quarantined || shows_quarantined(&state, &caller.actor, task.id).await;
+        item["latestReply"] = reply_view(task, reply, (last, is_shown));
     }
     let shown = if with_below { format!("{path}/") } else { path };
     Ok(Json(json!({

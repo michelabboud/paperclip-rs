@@ -500,6 +500,9 @@ pub(crate) struct CommentBody {
     /// Of `more`, once it is known who says it.
     #[serde(skip)]
     program: Option<ProgramComment>,
+    /// Whoever says it may do nothing else, so the task stays as it is.
+    #[serde(skip)]
+    only_says: bool,
 }
 
 /// What programs can say with a comment (P57).
@@ -1939,6 +1942,20 @@ async fn comment_exposure(
         .map_err(|deny| ApiError::forbidden(deny.detail))
 }
 
+/// Whether what an agent without trust said on a task is shown to somebody as
+/// it is. If that is not known it is not.
+pub(crate) async fn shows_quarantined(state: &AppState, actor: &Actor, task: Uuid) -> bool {
+    use crate::services::trust_preset::Exposure;
+    if matches!(actor, Actor::Board { .. }) {
+        return true;
+    }
+    let Ok(issue) = state.store.get_issue(task).await else {
+        return false;
+    };
+    let exposure = comment_exposure(state, actor, &issue).await;
+    exposure.is_ok_and(|exposure| exposure == Exposure::Raw)
+}
+
 fn redact_comment_values(
     comments: Vec<Value>,
     exposure: crate::services::trust_preset::Exposure,
@@ -2276,23 +2293,35 @@ async fn answer(
     let key = filled(more.idempotency_key).or(filled(body.client_request_id));
     let user = matches!(actor, Actor::Board { .. }).then(|| board_user_id(actor));
     let who = (program.agent.as_ref().map(|agent| agent.0), user.as_deref());
-    if let Some(key) = &key
-        && let Some(before) = state.store.said_before(issue.id, who, key).await?
-    {
-        let said = answer_view(&state, issue.company_id, issue.id, before).await?;
+    let before = async || match &key {
+        Some(key) => state.store.said_before(issue.id, who, key).await,
+        None => Ok(None),
+    };
+    if let Some(before) = before().await? {
+        let said = answer_view(&state, actor, &issue, before).await?;
         return Ok(json_response(StatusCode::OK, said));
     }
-    body.client_request_id = key;
+    body.client_request_id = key.clone();
+    body.only_says = !program.may("write");
     body.program = Some(ProgramComment {
         actor: event_actor(&caller, &program),
         labels,
         is_internal: more.internal.unwrap_or_default(),
         after,
     });
-    let said = speak(&state, actor, &issue, body).await?;
-    let said = path_uuid(said["id"].as_str().unwrap_or_default())?;
-    let said = answer_view(&state, issue.company_id, issue.id, said).await?;
-    Ok(json_response(StatusCode::CREATED, said))
+    let (status, said) = match speak(&state, actor, &issue, body).await {
+        Ok(said) => {
+            let said = path_uuid(said["id"].as_str().unwrap_or_default())?;
+            (StatusCode::CREATED, said)
+        }
+        // The same can have been under way, and be what came since.
+        Err(err) if err.status() == StatusCode::CONFLICT => {
+            (StatusCode::OK, before().await?.ok_or(err)?)
+        }
+        Err(err) => return Err(err),
+    };
+    let said = answer_view(&state, actor, &issue, said).await?;
+    Ok(json_response(status, said))
 }
 
 /// A task by its id or its name that a program may read and do this to.
@@ -2325,10 +2354,11 @@ async fn speak(
     issue: &Issue,
     body: CommentBody,
 ) -> Result<Value, ApiError> {
+    let only_says = body.only_says;
     let ready = ready_comment(state, actor, issue, body).await?;
     let store = &state.store;
     let is_waiting = store.waits_for_tasks(issue.company_id, issue.id).await?;
-    let takes_up = ready.takes_up(state, actor, issue, is_waiting).await?;
+    let takes_up = !only_says && ready.takes_up(state, actor, issue, is_waiting).await?;
     if takes_up {
         task_watchdogs::may_change(state, actor, issue).await?;
     }
@@ -5892,6 +5922,7 @@ mod issue_visibility_tests {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::routes_program_identity::tests::plain;
     use crate::routes_summary_slots::tests::{World, status_of};
 
     impl World {
@@ -5944,7 +5975,7 @@ pub(crate) mod tests {
                 Path(task.to_string()),
                 serde_json::from_value(body).unwrap(),
             );
-            create_comment(State(self.state.clone()), by.clone(), task, Json(body)).await
+            create_comment(State(self.state.clone()), plain(by), task, Json(body)).await
         }
 
         /// Why the runs that wait were asked for, for each task.

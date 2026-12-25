@@ -268,11 +268,14 @@ pub struct Reply {
     pub profile: Option<String>,
     pub labels: Value,
     pub is_internal: bool,
+    /// An agent that is not trusted made it: not for all to read.
+    pub is_quarantined: bool,
     pub created_at: String,
 }
 
 const REPLY: &str = "SELECT m.issue_id AS task, m.id, m.body, m.author_type, m.author_agent_id, \
-     m.author_user_id, m.actor_profile, m.kv_labels, m.no_sync, m.created_at \
+     m.author_user_id, m.actor_profile, m.kv_labels, m.no_sync, m.created_at, \
+     COALESCE(JSON_EXTRACT(m.source_trust, '$.disposition') = 'quarantined', 0) AS quarantined \
      FROM issue_comments m";
 
 fn reply(row: &AnyRow) -> StoreResult<Reply> {
@@ -285,6 +288,7 @@ fn reply(row: &AnyRow) -> StoreResult<Reply> {
         profile: opt_text(row, "actor_profile")?,
         labels: json_text(row, "kv_labels")?,
         is_internal: int(row, "no_sync")? != 0,
+        is_quarantined: int(row, "quarantined")? != 0,
         created_at: text(row, "created_at")?,
     })
 }

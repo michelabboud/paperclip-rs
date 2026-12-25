@@ -19,8 +19,11 @@ use uuid::Uuid;
 use super::authorization::require_read_scope;
 use super::program_labels;
 use super::programs::{Caller, Program};
+use super::trust_preset::LOW_TRUST_QUARANTINED_BODY;
 use crate::AppState;
+use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_issues::shows_quarantined;
 use crate::routes_program_channels::channel_path;
 use crate::routes_program_posts::{listed, wrong};
 
@@ -227,23 +230,39 @@ impl Follower {
     }
 
     /// What they may read now, if they still may at all.
-    async fn allowed(&self) -> Result<(Program, ReadScope), ApiError> {
+    async fn allowed(&self) -> Result<(Actor, Program, ReadScope), ApiError> {
         let mut parts = self.parts.clone();
         let caller = Caller::from_request_parts(&mut parts, &self.state).await?;
         let action = Some("events.read");
         let program = caller.known(&self.state, self.company, action).await?;
         let scope = require_read_scope(&caller.actor)?;
-        Ok((program, scope))
+        Ok((caller.actor, program, scope))
     }
 
     /// The next part of the log, with what they follow of it.
     pub(crate) async fn look(&mut self) -> Result<EventPage, ApiError> {
-        let (program, scope) = self.allowed().await?;
+        let (actor, program, scope) = self.allowed().await?;
         let query = &self.wanted.query;
         let store = &self.state.store;
         let mut page = store
             .events_after(self.company, &scope, self.seen, query)
             .await?;
+        // Before it is looked for who is named there.
+        let mut shown: BTreeMap<Uuid, bool> = BTreeMap::new();
+        for event in &mut page.events {
+            let (true, Some(task)) = (event.payload["quarantined"] == true, event.task) else {
+                continue;
+            };
+            let is_shown = match shown.get(&task) {
+                Some(is_shown) => *is_shown,
+                None => shows_quarantined(&self.state, &actor, task).await,
+            };
+            shown.insert(task, is_shown);
+            if !is_shown {
+                event.payload["body"] = json!(LOW_TRUST_QUARANTINED_BODY);
+                event.payload["labels"] = json!({});
+            }
+        }
         page.events.retain(|event| {
             let may_use = match &event.channel {
                 Some(channel) => program.may_use(channel),

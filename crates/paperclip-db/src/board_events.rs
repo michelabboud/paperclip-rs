@@ -12,10 +12,7 @@ use sqlx::any::AnyRow;
 use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, channel_read_condition};
-use super::{
-    NewComment, Store, StoreError, StoreResult, fmt_time, int, json_text, opt_text, parse_uuid,
-    text,
-};
+use super::{Store, StoreError, StoreResult, fmt_time, int, json_text, opt_text, parse_uuid, text};
 
 /// So many entries are looked at in one go.
 const ONE_LOOK: i64 = 200;
@@ -167,47 +164,56 @@ impl Place {
 }
 
 /// A comment was made. It is told where the task is in a channel, or a program
-/// made it. What the server itself says is not.
+/// made it. What the server itself says is not. One that is not trusted is
+/// marked (`quarantined`), as not everyone may be shown what it says.
 pub(crate) async fn tell_comment_on(
     conn: &mut AnyConnection,
-    new: &NewComment<'_>,
-    id: Uuid,
+    (company, task, id): (Uuid, Uuid, Uuid),
+    by: Option<&EventActor>,
 ) -> StoreResult<()> {
-    if new.agent.is_none() && new.user.is_none() {
+    let row = sqlx::query(
+        "SELECT m.body, m.author_agent_id, m.author_user_id, a.name, m.kv_labels, m.no_sync, \
+           COALESCE(JSON_EXTRACT(m.source_trust, '$.disposition') = 'quarantined', 0) \
+             AS quarantined \
+         FROM issue_comments m LEFT JOIN agents a ON a.id = m.author_agent_id WHERE m.id = ?",
+    )
+    .bind(id.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    let (agent, user) = (
+        opt_text(&row, "author_agent_id")?,
+        opt_text(&row, "author_user_id")?,
+    );
+    if agent.is_none() && user.is_none() {
         return Ok(());
     }
-    let place = place_on(conn, new.issue).await?;
-    if place.channel.is_none() && new.program.is_none() {
+    let place = place_on(conn, task).await?;
+    if place.channel.is_none() && by.is_none() {
         return Ok(());
     }
-    let by = match (new.program, new.agent) {
-        (Some(program), _) => program.actor.clone(),
-        (None, Some(agent)) => EventActor {
-            is_agent: true,
-            id: Some(agent.to_string()),
-            name: sqlx::query_scalar("SELECT name FROM agents WHERE id = ?")
-                .bind(agent.to_string())
-                .fetch_optional(&mut *conn)
-                .await?,
+    let by = match by {
+        Some(by) => by.clone(),
+        None => EventActor {
+            is_agent: agent.is_some(),
+            name: opt_text(&row, "name")?,
+            id: agent.or(user),
             profile: None,
         },
-        (None, None) => EventActor {
-            id: new.user.map(str::to_owned),
-            ..EventActor::default()
-        },
     };
-    let labels = new.program.map(|program| program.labels.clone());
-    let payload = json!({
+    let mut payload = json!({
         "commentId": id,
-        "body": told(new.body),
+        "body": told(&text(&row, "body")?),
         "blocks": [],
-        "labels": redact_value(&json!(labels.unwrap_or_default())),
+        "labels": redact_value(&json_text(&row, "kv_labels")?),
         "kvLabels": redact_value(&place.labels),
         "tagLabels": place.tags,
-        "internal": new.program.is_some_and(|program| program.is_internal),
+        "internal": int(&row, "no_sync")? != 0,
     });
-    let event = place.event(new.issue, "comment.posted", payload);
-    append_on(conn, new.company, &by, event).await?;
+    if int(&row, "quarantined")? != 0 {
+        payload["quarantined"] = json!(true);
+    }
+    let event = place.event(task, "comment.posted", payload);
+    append_on(conn, company, &by, event).await?;
     if let Some((channel, _)) = &place.channel {
         sqlx::query("UPDATE channels SET last_activity_at = ? WHERE id = ?")
             .bind(fmt_time(now()))
@@ -218,19 +224,22 @@ pub(crate) async fn tell_comment_on(
     Ok(())
 }
 
-/// A comment says something else now, or was taken back.
+/// A comment says something else now, or was taken back with all that was said
+/// with it.
 pub(crate) async fn retell_comment_on(
     conn: &mut AnyConnection,
     comment: Uuid,
     body: Option<&str>,
 ) -> StoreResult<()> {
     sqlx::query(
-        "UPDATE board_events SET payload = JSON_SET(payload, '$.body', ?) \
+        "UPDATE board_events SET payload = JSON_SET(payload, '$.body', ?, '$.labels', \
+           CASE WHEN ? = 1 THEN JSON_EXTRACT(payload, '$.labels') ELSE JSON('{}') END) \
          WHERE event_type = 'comment.posted' \
            AND issue_id = (SELECT issue_id FROM issue_comments WHERE id = ?) \
            AND JSON_EXTRACT(payload, '$.commentId') = ?",
     )
     .bind(body.map(told).unwrap_or_default())
+    .bind(i64::from(body.is_some()))
     .bind(comment.to_string())
     .bind(comment.to_string())
     .execute(conn)
@@ -425,6 +434,14 @@ impl Store {
         }
         let found: Vec<String> = query.fetch_all(self.pool()).await?;
         found.iter().map(|id| parse_uuid("id", id)).collect()
+    }
+
+    /// Tell of a comment that is there already.
+    pub async fn tell_comment(&self, company: Uuid, task: Uuid, id: Uuid) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        tell_comment_on(&mut tx, (company, task, id), None).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn change_labels(

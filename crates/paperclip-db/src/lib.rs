@@ -5495,7 +5495,8 @@ impl Store {
         };
         let place = (new.company, new.issue, id);
         attachments::give_to_comment_on(conn, place, new.files, &by).await?;
-        board_events::tell_comment_on(conn, new, id).await?;
+        let by = new.program.map(|program| &program.actor);
+        board_events::tell_comment_on(conn, place, by).await?;
         Ok(id)
     }
 
@@ -49271,7 +49272,11 @@ impl Store {
         .execute(&mut *conn)
         .await;
         match inserted {
-            Ok(_) => Ok(id.to_string()),
+            Ok(_) => {
+                let place = (company_id, issue_id, id);
+                board_events::tell_comment_on(conn, place, None).await?;
+                Ok(id.to_string())
+            }
             Err(e) => {
                 let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
                 if !unique {

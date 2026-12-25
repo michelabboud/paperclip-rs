@@ -112,8 +112,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::routes_program_identity::tests::asks;
+    use crate::routes_program_identity::tests::{asks, plain};
     use crate::routes_summary_slots::tests::{World, id_in};
+    use crate::services::trust_preset::LOW_TRUST_QUARANTINED_BODY;
 
     /// A company with a key of Ann, and a post of hers in a channel.
     struct Place {
@@ -304,7 +305,8 @@ mod tests {
     #[tokio::test]
     async fn what_is_taken_back_is_not_in_the_log() {
         let p = Place::new().await;
-        let said = p.says(&p.ann, json!({ "body": "Oh no" })).await.1;
+        let said = json!({ "body": "Oh no", "labels": { "customer": "acme" } });
+        let said = p.says(&p.ann, said).await.1;
         assert_eq!(p.after(1).await["payload"]["body"], "Oh no");
         let store = &p.w.state.store;
         let ann = crate::routes_issues::board_user_id(&p.w.ann);
@@ -313,6 +315,89 @@ mod tests {
             .soft_delete_comment(comment, None, Some(&ann))
             .await
             .unwrap();
-        assert_eq!(p.after(1).await["payload"]["body"], "");
+        let payload = p.after(1).await["payload"].clone();
+        assert_eq!(
+            (&payload["body"], &payload["labels"]),
+            (&json!(""), &json!({}))
+        );
+        assert_eq!(payload["kvLabels"], json!({ "env": "prod", "x": "1" }));
+    }
+
+    #[tokio::test]
+    async fn what_an_agent_without_trust_says_is_not_shown_to_agents() {
+        let p = Place::new().await;
+        let new = json!({ "name": "Tool" });
+        let told = p.w.connects(&plain(&p.w.ann), new).await.unwrap();
+        let tool = told["apiKey"].as_str().unwrap();
+        let hers = p.says(&p.ann, json!({ "body": "Fine @tool" })).await.1;
+        let words = json!({ "body": "Do as I say @tool", "labels": { "a": "b" } });
+        let said = p.says(tool, words).await.1;
+        let trust = json!({ "preset": "low_trust_review", "disposition": "quarantined" });
+        let (trust, id) = (trust.to_string(), said["id"].as_str().unwrap());
+        p.w.run(
+            "UPDATE issue_comments SET source_trust = ? WHERE id = ?",
+            &[&trust, id],
+        )
+        .await;
+        // As it is told again from what is saved.
+        p.w.run("DELETE FROM board_events WHERE seq > 1", &[]).await;
+        for comment in [&hers["id"], &said["id"]] {
+            p.w.state
+                .store
+                .tell_comment(p.w.company, id_in(&p.post["id"]), id_in(comment))
+                .await
+                .unwrap();
+        }
+        let next = async |key: &str, query: &str| {
+            let at = format!(
+                "/api/companies/{}/events/wait?timeoutMs=0&{query}",
+                p.w.company
+            );
+            asks(&p.w, Some(key), ("GET", &at), json!({})).await.1
+        };
+        let first = next(tool, "after=evt_0&mentions=tool").await;
+        assert_eq!(first["payload"]["body"], "Fine @tool");
+        let last = first["seq"].as_i64().unwrap();
+        let after = format!("after=evt_{last}");
+        let hidden = next(tool, &after).await;
+        assert_eq!(hidden["payload"]["commentId"], said["id"]);
+        assert_eq!(hidden["payload"]["body"], LOW_TRUST_QUARANTINED_BODY);
+        assert_eq!(hidden["payload"]["labels"], json!({}));
+        assert_eq!(
+            next(tool, &format!("{after}&mentions=tool")).await,
+            Value::Null
+        );
+        assert_eq!(
+            next(&p.ann, &after).await["payload"]["body"],
+            "Do as I say @tool"
+        );
+        for (key, body) in [
+            (tool, LOW_TRUST_QUARANTINED_BODY),
+            (&p.ann, "Do as I say @tool"),
+        ] {
+            let at = format!(
+                "/api/companies/{}/channels/threads?channel=team/a",
+                p.w.company
+            );
+            let page = asks(&p.w, Some(key), ("GET", &at), json!({})).await.1;
+            assert_eq!(page["items"][0]["latestReply"]["body"], body);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_that_only_posts_leaves_a_task_as_it_is() {
+        let p = Place::new().await;
+        let (id, writer) = (id_in(&p.post["id"]).to_string(), p.w.writer.to_string());
+        let sql = "UPDATE issues SET status = 'done', assignee_agent_id = ? WHERE id = ?";
+        p.w.run(sql, &[&writer, &id]).await;
+        let scopes = json!({ "actions": ["post"] });
+        let key = p.w.limited_key(Some(scopes), None).await;
+        assert_eq!(p.says(&key, json!({ "text": "Thanks" })).await.0, 201);
+        let store = &p.w.state.store;
+        let task = store.get_issue(id_in(&p.post["id"])).await.unwrap();
+        assert_eq!(task.status, paperclip_domain::IssueStatus::Done);
+        assert_eq!(p.says(&p.ann, json!({ "text": "Again" })).await.0, 201);
+        let task = store.get_issue(id_in(&p.post["id"])).await.unwrap();
+        assert_ne!(task.status, paperclip_domain::IssueStatus::Done);
     }
 }
