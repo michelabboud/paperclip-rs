@@ -251,14 +251,16 @@ mod tests {
     async fn who_asks_twice_to_join_counts_once() {
         let w = World::new().await;
         let (company, at) = (w.company.to_string(), "2026-12-01T00:00:00.000Z");
-        let invite = Uuid::now_v7().to_string();
-        w.run(
-            "INSERT INTO invites (id, company_id, invite_type, token_hash, allowed_join_types, \
-             expires_at, created_at, updated_at) VALUES (?, ?, 'company_join', 'h', 'both', ?, ?, ?)",
-            &[&invite, &company, at, at, at],
-        )
-        .await;
         for mail in ["new@example.com", " NEW@example.com", "other@example.com"] {
+            // An invite is answered once.
+            let invite = Uuid::now_v7().to_string();
+            w.run(
+                "INSERT INTO invites (id, company_id, invite_type, token_hash, \
+                 allowed_join_types, expires_at, created_at, updated_at) \
+                 VALUES (?, ?, 'company_join', ?, 'both', ?, ?, ?)",
+                &[&invite, &company, &invite, at, at, at],
+            )
+            .await;
             w.run(
                 "INSERT INTO join_requests (id, invite_id, company_id, request_type, status, \
                  request_ip, request_email_snapshot, created_at, updated_at) \
