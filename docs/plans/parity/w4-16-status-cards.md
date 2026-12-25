@@ -37,7 +37,7 @@ until an administrator turns on `enableStatusCards`.
   and cleans up after a failure. A new card without a working agent is refused, and none is left behind, as in TS.
 - **C-4. A change is noticed by looking, not by a message from each place that changes a task.** TS sends one from
   about forty places. A reactive card is looked at when a task or a comment of the company changed since the last time,
-  at most every fifteen seconds, and every five minutes in any case, for what drops out by its age or is deleted.
+  at most every minute, and every five minutes in any case, for what drops out by its age or is deleted.
 - **C-5. A task that ended is noticed when the card is read and before it is used.** TS does it where the task changes.
 - **C-6. The reason of a failure does not name the task.** In TS it has its title.
 - **C-7. The tie between a card and its task, and what the task is for, are kept in the database**, not read back from
@@ -46,3 +46,11 @@ until an administrator turns on `enableStatusCards`.
   is saved, and before the run has ended.
 - **C-9. The number of watched tasks is that of the last text**, not of a new search each time that the page is opened.
 - **C-10. Labels are left out of what the agent is told about searches**, as the search of the port has none yet.
+- **C-11. A task that writes a card or a summary is readable while somebody works on it**, and for administrators
+  after that. It holds what the writer was told and read, some of which can be closed later. In TS it stays open.
+- **C-12. A text that is written anew does not get the last one**, only a patch does. What was in it would tie the new
+  one to tasks that left long ago. A task that left the list because it was closed is not named to the writer.
+- **C-13. A card that keeps itself written tries again after a failure**: after 5, 20, 80 and 320 minutes, then no more
+  until somebody asks. In TS a failure stops it at once.
+- **C-14. Whoever asks for a text by hand gets it, whatever the caps say**, as in TS. For an agent that holds for its
+  own cards only.

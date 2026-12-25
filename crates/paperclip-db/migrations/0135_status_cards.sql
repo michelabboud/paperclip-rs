@@ -32,6 +32,8 @@ CREATE TABLE status_cards (
   generating_issue_id TEXT REFERENCES issues (id) ON DELETE SET NULL,
   generating_for TEXT,
   failure_reason TEXT,
+  -- In a row, up to now.
+  failures INTEGER NOT NULL DEFAULT 0,
   next_eval_at TEXT,
   -- When it was last looked for changes.
   checked_at TEXT,
@@ -67,5 +69,10 @@ CREATE TABLE status_card_updates (
 CREATE INDEX status_card_updates_card_started_idx ON status_card_updates (card_id, started_at);
 CREATE INDEX status_card_updates_generation_issue_idx
   ON status_card_updates (generation_issue_id);
+-- The few that nobody finished yet.
+CREATE INDEX status_card_updates_running_idx
+  ON status_card_updates (card_id) WHERE finished_at IS NULL;
+-- Whether anything was said since a card was looked at.
+CREATE INDEX issue_comments_company_updated_idx ON issue_comments (company_id, updated_at);
 -- What a card costs is read from what its tasks cost.
 CREATE INDEX IF NOT EXISTS cost_events_issue_idx ON cost_events (issue_id);

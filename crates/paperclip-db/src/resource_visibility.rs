@@ -142,7 +142,25 @@ fn personal_chat_condition(alias: &str, scope: &ReadScope, out: &mut Vec<String>
 
 /// The rule as SQL over an `issues` row named `alias`. The alias is
 /// ours, never input; everything else is bound.
+///
+/// A task to write a text for others holds what the writer was told, and its
+/// run what it read. Some of that can be closed later, so when nobody works
+/// on it any more it is there for administrators only.
 pub fn issue_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    let mut condition = task_read_condition(alias, scope);
+    if !matches!(scope, ReadScope::System | ReadScope::Admin(_)) {
+        condition.sql = format!(
+            "({} AND ({alias}.reads_open_only = 0 OR EXISTS (SELECT 1 FROM heartbeat_runs wr \
+             WHERE wr.issue_id = {alias}.id \
+               AND wr.status IN ('queued', 'running', 'scheduled_retry'))))",
+            condition.sql
+        );
+    }
+    condition
+}
+
+/// The rule without what holds for tasks that write for others.
+fn task_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     let mut binds = Vec::new();
     let personal = personal_chat_condition(alias, scope, &mut binds);
     let privacy = match scope {
@@ -178,10 +196,11 @@ pub const WORKSPACE_TASKS: &str = "_issuePrivacySources";
 /// An execution workspace, as `w`: its project, and every task that works in
 /// it, that it was made for, or that it is known to have held. One of those
 /// that is gone can no longer be asked, so it hides the workspace (TS
-/// `executionWorkspaceReadSqlCondition`).
+/// `executionWorkspaceReadSqlCondition`). A task that wrote a text there does
+/// not close it.
 pub fn workspace_read_condition(scope: &ReadScope) -> ReadCondition {
     let project = project_read_condition("p", scope);
-    let issue = issue_read_condition("i", scope);
+    let issue = task_read_condition("i", scope);
     let sql = format!(
         "(w.project_id IS NULL OR EXISTS (SELECT 1 FROM projects p \
            WHERE p.id = w.project_id AND p.company_id = w.company_id AND {})) \

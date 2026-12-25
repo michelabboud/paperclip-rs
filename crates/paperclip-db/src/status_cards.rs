@@ -12,7 +12,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
-use super::summary_slots::{HiddenTask, NewText, note_sources_on, save_text_on};
+use super::summary_slots::{HiddenTask, NewText, cancel_on, note_sources_on, save_text_on};
 use super::{
     Store, StoreError, StoreResult, fmt_time, int, json_text, new_id, now, opt_json, opt_text,
     parse_uuid, text,
@@ -20,13 +20,19 @@ use super::{
 
 /// The least time between two looks at the same card for changes, and the
 /// most.
-const LOOK_AGAIN: Duration = Duration::seconds(15);
+const LOOK_AGAIN: Duration = Duration::minutes(1);
 const LOOK_ANYWAY: Duration = Duration::minutes(5);
 
 /// Of tasks or cards in one query.
 const CHUNK: usize = 500;
 
 const ENDED: &str = "The task to write this card ended without a text.";
+
+/// How long a card that keeps itself written waits after a task that ended
+/// without a text. Four times as long after each further one, until it was
+/// tried this often.
+const AFTER_FAILURE: Duration = Duration::minutes(5);
+const MOST_FAILURES: i64 = 5;
 
 /// What a card waits for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +46,9 @@ pub struct CardWork {
     pub prompt: Option<String>,
     /// The tasks as they were when the text was asked for.
     pub fingerprint: Option<Value>,
+    /// Every task that the writer was told of, also through the last text.
+    #[serde(default)]
+    pub told: BTreeSet<Uuid>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +81,7 @@ pub struct StatusCard {
     pub generating: Option<Uuid>,
     pub work: Option<CardWork>,
     pub failure_reason: Option<String>,
+    pub failures: i64,
     pub next_eval_at: Option<String>,
     pub checked_at: Option<String>,
     pub archived_at: Option<String>,
@@ -126,8 +136,8 @@ pub struct WatchedTask {
 /// A task to be given to the agent that writes a card.
 pub struct NewCardTask<'a> {
     pub task: HiddenTask<'a>,
-    /// Filed in the history. Searches are filed when they are saved.
-    pub changes: Option<Value>,
+    /// Filed in the history.
+    pub changes: Value,
 }
 
 /// A text for a card, which waited for `work`.
@@ -191,6 +201,7 @@ fn card_from(row: &AnyRow) -> StoreResult<StatusCard> {
         generating: opt_id(row, "generating_issue_id")?,
         work: work.map(|work| read("generating_for", work)).transpose()?,
         failure_reason: opt_text(row, "failure_reason")?,
+        failures: int(row, "failures")?,
         next_eval_at: opt_text(row, "next_eval_at")?,
         checked_at: opt_text(row, "checked_at")?,
         archived_at: opt_text(row, "archived_at")?,
@@ -233,6 +244,7 @@ impl StatusCard {
             generating: None,
             work: None,
             failure_reason: None,
+            failures: 0,
             next_eval_at: None,
             checked_at: None,
             archived_at: None,
@@ -255,8 +267,8 @@ async fn save_on(conn: &mut AnyConnection, card: &StatusCard) -> StoreResult<boo
          refresh_policy = ?, state = ?, pending_change_count = ?, pending_change_hash = ?, \
          last_change_at = ?, fingerprint = ?, fingerprint_at = ?, mentioned_issue_ids = ?, \
          document_id = ?, last_update_run_kind = ?, last_generated_at = ?, last_model = ?, \
-         generating_issue_id = ?, generating_for = ?, failure_reason = ?, next_eval_at = ?, \
-         checked_at = ?, archived_at = ?, archived_by_user_id = ?, archived_by_agent_id = ?, \
+         generating_issue_id = ?, generating_for = ?, failure_reason = ?, failures = ?, \
+         next_eval_at = ?, checked_at = ?, archived_at = ?, archived_by_user_id = ?, archived_by_agent_id = ?, \
          updated_at = ?, revision = revision + 1 WHERE id = ? AND revision = ?",
     )
     .bind(card.title.clone())
@@ -282,6 +294,7 @@ async fn save_on(conn: &mut AnyConnection, card: &StatusCard) -> StoreResult<boo
     .bind(id(&card.generating))
     .bind(card.work.as_ref().map(|work| json!(work).to_string()))
     .bind(card.failure_reason.clone())
+    .bind(card.failures)
     .bind(card.next_eval_at.clone())
     .bind(card.checked_at.clone())
     .bind(card.archived_at.clone())
@@ -348,13 +361,20 @@ async fn finish_on(conn: &mut AnyConnection, id: &str, how: &Finished<'_>) -> St
     Ok(())
 }
 
-/// The running step of a card that its task is to write a text for.
-async fn running_text_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<Option<String>> {
+/// The step of a card that its task is to make searches in, or to write a
+/// text in.
+async fn step_on(
+    conn: &mut AnyConnection,
+    task: Uuid,
+    searches: bool,
+) -> StoreResult<Option<String>> {
     let id = sqlx::query_scalar(
         "SELECT id FROM status_card_updates WHERE generation_issue_id = ? \
-         AND kind <> 'compile' ORDER BY started_at DESC, id DESC LIMIT 1",
+         AND CASE WHEN kind = 'compile' THEN 1 ELSE 0 END = ? \
+         ORDER BY started_at DESC, id DESC LIMIT 1",
     )
     .bind(task.to_string())
+    .bind(i64::from(searches))
     .fetch_optional(&mut *conn)
     .await?;
     Ok(id)
@@ -392,34 +412,83 @@ impl Store {
     /// Notice the tasks that ended without a text. Only reads when there is
     /// none.
     pub async fn settle_status_cards(&self) -> StoreResult<()> {
-        let there: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT (EXISTS (SELECT 1 FROM status_cards c WHERE {STALLED})) \
-             + (EXISTS (SELECT 1 FROM status_card_updates WHERE {LEFT}))"
+        let stalled: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT c.id FROM status_cards c WHERE {STALLED}"
         )))
-        .fetch_one(self.pool())
+        .fetch_all(self.pool())
         .await?;
-        if there == 0 {
+        for id in &stalled {
+            self.settle_status_card(id).await?;
+        }
+        let left: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM status_card_updates WHERE {LEFT} LIMIT 1"
+        )))
+        .fetch_optional(self.pool())
+        .await?;
+        if left.is_none() {
             return Ok(());
         }
-        let stamp = fmt_time(now());
         let mut tx = self.begin_write().await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE status_cards AS c SET state = 'error', failure_reason = ?, \
-             generating_issue_id = NULL, generating_for = NULL, next_eval_at = NULL, \
-             updated_at = ?, revision = revision + 1 WHERE {STALLED}"
-        )))
-        .bind(ENDED)
-        .bind(stamp.clone())
-        .execute(&mut *tx)
-        .await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE status_card_updates SET status = 'failed', error = ?, finished_at = ? \
              WHERE {LEFT}"
         )))
         .bind(ENDED)
-        .bind(stamp)
+        .bind(fmt_time(now()))
         .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Let go of a task that ended without a text, and try again later when
+    /// the card is one that keeps itself written.
+    async fn settle_status_card(&self, id: &str) -> StoreResult<()> {
+        let company: Option<String> =
+            sqlx::query_scalar("SELECT company_id FROM status_cards WHERE id = ?")
+                .bind(id.to_owned())
+                .fetch_optional(self.pool())
+                .await?;
+        let Some(company) = company else {
+            return Ok(());
+        };
+        let company = parse_uuid("company_id", &company)?;
+        let mut tx = self.begin_tree_write(company).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT c.* FROM status_cards c WHERE c.id = ? AND {STALLED}"
+        )))
+        .bind(id.to_owned())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let mut card = card_from(&row)?;
+        let (task, work) = (card.generating.take(), card.work.take());
+        if let Some(task) = task {
+            let open: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM issues WHERE id = ? AND status NOT IN ('done', 'cancelled')",
+            )
+            .bind(task.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if open.is_some() {
+                cancel_on(&mut tx, task).await?;
+            }
+        }
+        let at = now();
+        card.state = "error".to_owned();
+        card.failure_reason = Some(ENDED.to_owned());
+        card.failures += 1;
+        // Without searches for its words there is nothing to try again.
+        let has_searches = work.is_some_and(|work| work.fingerprint.is_some());
+        let by_itself =
+            ["interval", "reactive"].contains(&card.policy["mode"].as_str().unwrap_or(""));
+        let tries = u32::try_from(card.failures - 1).unwrap_or(u32::MAX);
+        card.next_eval_at = (has_searches && by_itself && card.failures < MOST_FAILURES)
+            .then(|| fmt_time(at + AFTER_FAILURE * 4_i32.saturating_pow(tries)));
+        card.updated_at = fmt_time(at);
+        save_on(&mut tx, &card).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -437,14 +506,20 @@ impl Store {
         company: Uuid,
         archived: bool,
     ) -> StoreResult<Vec<StatusCard>> {
-        let rows = sqlx::query(
-            "SELECT * FROM status_cards WHERE company_id = ? AND (archived_at IS NOT NULL) = ? \
-             ORDER BY updated_at DESC, id DESC",
-        )
-        .bind(company.to_string())
-        .bind(i64::from(archived))
-        .fetch_all(self.pool())
-        .await?;
+        let which = match archived {
+            true => {
+                "SELECT * FROM status_cards WHERE company_id = ? AND archived_at IS NOT NULL \
+                 ORDER BY updated_at DESC, id DESC"
+            }
+            false => {
+                "SELECT * FROM status_cards WHERE company_id = ? AND archived_at IS NULL \
+                 ORDER BY updated_at DESC, id DESC"
+            }
+        };
+        let rows = sqlx::query(which)
+            .bind(company.to_string())
+            .fetch_all(self.pool())
+            .await?;
         rows.iter().map(card_from).collect()
     }
 
@@ -498,12 +573,12 @@ impl Store {
     ) -> StoreResult<()> {
         self.give_hidden_task_on(conn, card.company, &task.task)
             .await?;
-        if let (Some(changes), Some(work)) = (&task.changes, &card.work) {
+        if let Some(work) = &card.work {
             let entry = Entry {
                 kind: &work.kind,
                 trigger: &work.trigger,
                 task: task.task.id,
-                changes,
+                changes: &task.changes,
                 query_version: card.query_version,
             };
             file_on(conn, card.id, &entry).await?;
@@ -590,7 +665,10 @@ impl Store {
             changes: &nothing,
             query_version: card.query_version,
         };
-        let id = file_on(&mut tx, card.id, &entry("compile")).await?;
+        let id = match step_on(&mut tx, by.task, true).await? {
+            Some(id) => id,
+            None => file_on(&mut tx, card.id, &entry("compile")).await?,
+        };
         let how = Finished {
             run: by.run,
             model: None,
@@ -598,15 +676,16 @@ impl Store {
             change_summary,
         };
         finish_on(&mut tx, &id, &how).await?;
-        if running_text_on(&mut tx, by.task).await?.is_none() {
+        if step_on(&mut tx, by.task, false).await?.is_none() {
             file_on(&mut tx, card.id, &entry("full")).await?;
         }
         tx.commit().await?;
         Ok(true)
     }
 
-    /// Save a text of a card, which then waits for nothing. None when somebody else changed the card since it was
-    /// read, or its task went to somebody else.
+    /// Save a text of a card, which then waits for nothing. None when
+    /// somebody else changed the card since it was read, or its task went to
+    /// somebody else.
     pub async fn save_status_card_text(
         &self,
         card: &StatusCard,
@@ -627,7 +706,7 @@ impl Store {
         let everybody = ReadScope::User(String::new());
         let open = readable_issue_ids_on(&mut tx, card.company, &everybody, &new.sources).await?;
         note_sources_on(&mut tx, revision, &new.sources, &open).await?;
-        let id = match running_text_on(&mut tx, by.task).await? {
+        let id = match step_on(&mut tx, by.task, false).await? {
             Some(id) => id,
             None => {
                 let entry = Entry {
@@ -653,6 +732,38 @@ impl Store {
         finish_on(&mut tx, &id, &how).await?;
         tx.commit().await?;
         Ok(Some(revision))
+    }
+
+    /// The tasks that the last text of a document was written from.
+    pub async fn latest_sources(&self, document: Option<Uuid>) -> StoreResult<BTreeSet<Uuid>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT s.issue_id FROM document_revision_sources s \
+             JOIN documents d ON d.latest_revision_id = s.revision_id WHERE d.id = ?",
+        )
+        .bind(document.map(|id| id.to_string()))
+        .fetch_all(self.pool())
+        .await?;
+        ids.iter().map(|id| parse_uuid("issue_id", id)).collect()
+    }
+
+    /// What the tasks of a card used up that were started since then.
+    pub async fn status_card_spent(&self, card: Uuid, since: &str) -> StoreResult<CardCost> {
+        let row = sqlx::query(
+            "SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens, \
+             COALESCE(SUM(output_tokens), 0) AS output_tokens, \
+             COALESCE(SUM(amount_sub_cents), 0) AS sub_cents FROM cost_events \
+             WHERE issue_id IN (SELECT generation_issue_id FROM status_card_updates \
+               WHERE card_id = ? AND started_at >= ?)",
+        )
+        .bind(card.to_string())
+        .bind(since.to_owned())
+        .fetch_one(self.pool())
+        .await?;
+        Ok(CardCost {
+            input_tokens: int(&row, "input_tokens")?,
+            output_tokens: int(&row, "output_tokens")?,
+            sub_cents: int(&row, "sub_cents")?,
+        })
     }
 
     /// The history of a card, newest first.
@@ -812,9 +923,10 @@ impl Store {
                    AND c.state NOT IN ('error', 'compiling') \
                    AND (c.checked_at IS NULL OR c.checked_at <= ? OR (c.checked_at <= ? \
                      AND (EXISTS (SELECT 1 FROM issues i WHERE i.company_id = c.company_id \
-                            AND i.updated_at >= c.checked_at) \
+                            AND i.updated_at >= c.checked_at AND i.hidden_at IS NULL) \
                        OR EXISTS (SELECT 1 FROM issue_comments m \
-                            WHERE m.company_id = c.company_id \
+                            JOIN issues s ON s.id = m.issue_id \
+                            WHERE m.company_id = c.company_id AND s.hidden_at IS NULL \
                               AND m.updated_at >= c.checked_at)))))) \
              ORDER BY c.next_eval_at IS NULL, c.next_eval_at, c.id",
         )

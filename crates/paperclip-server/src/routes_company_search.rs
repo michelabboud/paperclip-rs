@@ -823,6 +823,14 @@ fn consume_search_hit(cid: Uuid, actor: &Actor) -> Result<SearchAdmission, ApiEr
     ))
 }
 
+/// Count one more search of `actor`, which may be one too many.
+pub(crate) fn admit_search(cid: Uuid, actor: &Actor) -> Result<(), ApiError> {
+    match consume_search_hit(cid, actor)?.retry_after_seconds {
+        None => Ok(()),
+        Some(_) => Err(ApiError::too_many_requests("Search rate limit exceeded")),
+    }
+}
+
 fn success_response(value: Value, remaining: usize) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -1395,9 +1403,13 @@ async fn run_search(
             .iter()
             .filter_map(|row| Uuid::parse_str(&row.id).ok())
             .collect();
-        let mut sources = read_search_sources(store, cid, &approved_ids)
-            .await
-            .map_err(|_| internal_error())?;
+        // Only words are looked for in comments and documents.
+        let mut sources = match browse {
+            true => BTreeMap::new(),
+            false => read_search_sources(store, cid, &approved_ids)
+                .await
+                .map_err(|_| internal_error())?,
+        };
         retain_agent_readable_sources(&mut sources, is_agent);
         let signals = read_search_signals(store, cid, &approved_ids)
             .await
