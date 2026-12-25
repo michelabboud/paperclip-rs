@@ -535,7 +535,7 @@ async fn revive(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
 
@@ -601,7 +601,7 @@ mod tests {
             }
         }
 
-        async fn failed_run(&self, agent: Uuid, task: Option<Uuid>) -> String {
+        pub(crate) async fn failed_run(&self, agent: Uuid, task: Option<Uuid>) -> String {
             let run = Uuid::now_v7().to_string();
             let scope = if task.is_some() { "issue" } else { "company" };
             let now = "2026-01-01T00:00:00.000Z";

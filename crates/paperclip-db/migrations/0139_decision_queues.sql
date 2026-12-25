@@ -93,6 +93,12 @@ CREATE TABLE decision_retention (
   version INTEGER NOT NULL DEFAULT 1,
   -- How often it was laid aside.
   archive_version INTEGER NOT NULL DEFAULT 0,
+  -- When somebody took it back. It stays for as long as something new.
+  revived_at TEXT,
+  -- The agent that asked, while it is not told yet that nobody answered and it
+  -- was laid aside, and the task it asked on.
+  tell_agent_id TEXT REFERENCES agents (id) ON DELETE SET NULL,
+  tell_issue_id TEXT REFERENCES issues (id) ON DELETE SET NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE (company_id, source_kind, source_id),
@@ -100,3 +106,5 @@ CREATE TABLE decision_retention (
 );
 CREATE INDEX decision_retention_company_archived_idx
   ON decision_retention (company_id, archived_at);
+CREATE INDEX decision_retention_tell_idx
+  ON decision_retention (company_id) WHERE tell_agent_id IS NOT NULL;

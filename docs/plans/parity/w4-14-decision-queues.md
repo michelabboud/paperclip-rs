@@ -36,4 +36,5 @@ runs. They can be sorted into queues, given a time by which to decide, put off, 
 - **Q-5** Adding a queue whose key exists returns that queue unchanged with 200, as in TS.
 - **Q-6** People can take out an entry whose source is gone. Agents get 404 for it, as they could find out in this way
   what they may not read.
-- **Q-7** The table of notices to agents (`decision_archive_notification_outbox`) comes with D-B, which writes it.
+- **Q-7** The agent that asked is remembered on the row of the shelf until it was told, not in a table of its own
+  (`decision_archive_notification_outbox` in TS).

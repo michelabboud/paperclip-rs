@@ -1,0 +1,41 @@
+# W4-17, W4-13, W4-18 What waits for a person
+
+Status: running, 2026-12-25. Seven operations below `/companies/:companyId/attention`: `GET` the feed, `GET summary`,
+`GET tasks`, `GET history`, `POST :sourceKind/:sourceId/{claim,close,transfer}`. TS: `routes/attention.ts`,
+`services/attention*.ts`, `services/decision-history.ts`. Follows W4-14, and contains its slice D-B.
+
+What it is: one list of all that waits for a person: approvals, questions, decisions, reviews, blocked work, failed
+runs, budgets, agents in error, people who want to join. Each card says for whom it is and why, whether it is old, and
+what can be done.
+
+## Threat sketch
+
+- Who: a member or viewer of the company; an agent; somebody from another company.
+- What they want: to read titles and texts of private tasks, what somebody else was asked by name, who wants to join.
+- Way in: the feed, its numbers, its tasks, the texts beside a card, the number of tasks that a blocked one holds up.
+- Answer: every source is read with the read condition of its task, run, approval or decision. What one person was
+  asked by name is shown to nobody else. Those who want to join are shown to who may admit them. The feed is for
+  people, not for agents.
+
+## Slices
+
+1. **A-1, the feed, its numbers and tasks** (`services/attention*.rs`, `routes_attention.rs`), queues that fill
+   themselves, and laying aside after 90 days. Built.
+2. **A-2, claim, close and transfer.**
+3. **A-3, what was decided before** (`history`), and what others did with a card that was for me.
+
+## Decisions
+
+- **A-a** Reading the feed saves no row for each card. A card has version 0 until somebody keeps it or lays it aside.
+  TS writes a row for all of them on every reading.
+- **A-b** What is laid aside by itself is what the feed shows, read by the server itself. TS keeps the same rules a
+  second time, in SQL.
+- **A-c** Something that was taken back stays for another 90 days. In TS the next pass lays it aside again.
+- **A-d** Those who want to join are shown only to who may admit them. TS shows them, with their addresses, to all.
+- **A-e** The number of tasks that a blocked one holds up counts those that the viewer may read. TS counts all.
+- **A-f** This port does not start failed runs again by itself, so the last run of an agent on a task is shown when it
+  failed. TS waits until its attempts are used up.
+- **A-g** Not there yet, as what they read is not ported: decision owners of companies and projects and the owner of
+  the budget (steps 5 of TS), named owners of a blocked task (`unblockDescriptor`), stages of a review
+  (`executionState`), and waits for the limits of a provider as cards.
+- **A-h** The agent that asked is remembered on the row of the shelf until it was woken. TS has a table for that.

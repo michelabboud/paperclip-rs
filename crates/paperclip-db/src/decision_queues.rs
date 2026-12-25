@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 use sqlx::any::AnyRow;
 use sqlx::{AnyConnection, Row};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::resource_visibility::{
@@ -1003,8 +1004,10 @@ impl Store {
                     "UPDATE decision_retention SET archived_at = NULL, archived_reason = NULL, \
                      archived_by_type = NULL, archived_by_agent_id = NULL, \
                      archived_by_user_id = NULL, archived_by_run_id = NULL, \
+                     tell_agent_id = NULL, tell_issue_id = NULL, revived_at = ?, \
                      version = version + 1, updated_at = ? WHERE id = ? RETURNING *",
                 )
+                .bind(stamp.clone())
                 .bind(stamp)
                 .bind(id)
                 .fetch_one(&mut *tx)
@@ -1024,6 +1027,112 @@ impl Store {
         }
         tx.commit().await?;
         Ok(Some(saved))
+    }
+}
+
+/// Something laid aside of which the agent that asked does not know yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfNotice {
+    id: String,
+    pub agent: Uuid,
+    pub issue: Option<Uuid>,
+    pub source_kind: String,
+    pub source_id: String,
+    pub archive_version: i64,
+}
+
+impl Store {
+    /// Lay something aside on which nothing happened since `before`, and
+    /// remember to tell the agent that asked, on which task. False when it is
+    /// kept, was laid aside already, or somebody took it back since.
+    pub async fn shelve_idle_source(
+        &self,
+        company: Uuid,
+        source: &Source,
+        before: OffsetDateTime,
+        asked_by: Option<(Uuid, Uuid)>,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let Some(state) = keep_state_on(&mut tx, company, source).await? else {
+            return Ok(false);
+        };
+        let stamp = fmt_time(now());
+        let version: Option<i64> = sqlx::query_scalar(
+            "UPDATE decision_retention SET archived_at = ?, archived_reason = 'idle_ttl', \
+             archived_by_type = 'system', archive_version = archive_version + 1, \
+             version = version + 1, tell_agent_id = ?, tell_issue_id = ?, updated_at = ? \
+             WHERE id = ? AND keep = 0 AND archived_at IS NULL AND source_activity_at <= ? \
+             AND (revived_at IS NULL OR revived_at <= ?) \
+             RETURNING archive_version",
+        )
+        .bind(stamp.clone())
+        .bind(asked_by.map(|(agent, _)| agent.to_string()))
+        .bind(asked_by.map(|(_, issue)| issue.to_string()))
+        .bind(stamp)
+        .bind(text(&state, "id")?)
+        .bind(fmt_time(before))
+        .bind(fmt_time(before))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(version) = version else {
+            return Ok(false);
+        };
+        self.log_activity_on(
+            &mut tx,
+            company,
+            "system",
+            "decision-retention-sweeper",
+            "decision_retention.auto_archived",
+            "attention_source",
+            &source.id,
+            None,
+            None,
+            &json!({ "sourceKind": source.kind.as_str(), "archiveVersion": version }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn shelf_notices(&self, company: Uuid) -> StoreResult<Vec<ShelfNotice>> {
+        let rows = sqlx::query(
+            "SELECT id, tell_agent_id, tell_issue_id, source_kind, source_id, archive_version \
+             FROM decision_retention WHERE company_id = ? AND tell_agent_id IS NOT NULL \
+             ORDER BY archived_at, id",
+        )
+        .bind(company.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        let notice = |row: &AnyRow| {
+            let issue = opt_text(row, "tell_issue_id")?;
+            Ok(ShelfNotice {
+                id: text(row, "id")?,
+                agent: super::parse_uuid("tell_agent_id", &text(row, "tell_agent_id")?)?,
+                issue: issue
+                    .map(|id| super::parse_uuid("tell_issue_id", &id))
+                    .transpose()?,
+                source_kind: text(row, "source_kind")?,
+                source_id: text(row, "source_id")?,
+                archive_version: int(row, "archive_version")?,
+            })
+        };
+        rows.iter().map(notice).collect()
+    }
+
+    /// The agents know of these now.
+    pub async fn shelf_told(&self, notices: &[ShelfNotice]) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        for notice in notices {
+            sqlx::query(
+                "UPDATE decision_retention SET tell_agent_id = NULL, tell_issue_id = NULL \
+                 WHERE id = ? AND archive_version = ?",
+            )
+            .bind(notice.id.clone())
+            .bind(notice.archive_version)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(tx.commit().await?)
     }
 }
 

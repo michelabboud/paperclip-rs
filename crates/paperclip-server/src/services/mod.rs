@@ -11,6 +11,7 @@ pub mod ai_api_key;
 pub(crate) mod attention;
 pub(crate) mod attention_feed;
 pub(crate) mod attention_rules;
+pub mod attention_shelf;
 pub mod authorization;
 pub(crate) mod built_in_agents;
 pub mod built_in_setup;
