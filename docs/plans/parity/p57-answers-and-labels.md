@@ -1,6 +1,6 @@
 # P57 · Programs answer on tasks and change their labels
 
-Status: running. Written 2026-12-25. Mode: production. Fifth part of what programs from outside need. TS: `POST /issues/:id/comments` and
+Status: landed 2026-12-25 (3509859). Written 2026-12-25. Mode: production. Fifth part of what programs from outside need. TS: `POST /issues/:id/comments` and
 `PATCH /issues/:id/kv-labels` in `routes/headless-channels-schemas.ts`, `mutateIssueKvLabels` in `services/headless-labels-batch.ts`.
 
 **Goal.** A program answers on a task and changes its labels, each time only if it knows what is there, and whoever follows the log is told.

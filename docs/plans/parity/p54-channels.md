@@ -1,6 +1,6 @@
 # P54 · Channels
 
-Status: running. Written 2026-12-25. Mode: production. Second part of what programs from outside need. TS: `services/headless-channels.ts`,
+Status: landed 2026-12-25 (3509859). Written 2026-12-25. Mode: production. Second part of what programs from outside need. TS: `services/headless-channels.ts`,
 `headless-channel-write-helpers.ts`, `headless-channel-admin.ts`, `routes/headless-channels-schemas.ts`.
 
 **Goal.** Programs and people file tasks in places with names, such as `team/build`. A channel can be private: then it, its tasks and what is below

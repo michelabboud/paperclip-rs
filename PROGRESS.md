@@ -773,3 +773,6 @@
 - 2026-12-25 — P53 landed (d5f0f6a; migration 0164): programs from outside say who
   they are, and keys can be limited to some actions and channels. Accepted in
   review. All tests pass but the 7 old ledger pins.
+- 2026-12-25 — P54 to P57 landed (3509859; migrations 0165 to 0167): channels with
+  their members, posts and the log of events, following it, answers and labels.
+  Each accepted in review. All tests pass but the 7 old ledger pins.
