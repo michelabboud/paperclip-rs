@@ -542,7 +542,8 @@ pub(crate) async fn change_branding(
         }
     }
     let store = &state.store;
-    let gone = store.rebrand_company(company, change, &doer(actor), details);
+    let by = doer(actor);
+    let gone = store.rebrand_company(company, change, &by, details);
     let gone = gone.await.map_err(|err| match err {
         paperclip_db::StoreError::Conflict(why) => ApiError::validation(why),
         err => err.into(),
