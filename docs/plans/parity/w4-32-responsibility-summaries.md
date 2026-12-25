@@ -1,6 +1,6 @@
 # W4-32 How a responsibility stands, and its two paragraphs
 
-Status: running, written 2026-12-25. Follows W4-23 (the calls), W4-30 and W4-35. TS: `services/responsibilities.ts`,
+Status: landed 2026-12-25 (fc6d219), written 2026-12-25. Follows W4-23 (the calls), W4-30 and W4-35. TS: `services/responsibilities.ts`,
 `services/responsibility-summaries.ts`, `services/responsibility-summary-generator.ts`, `routes/responsibilities.ts`.
 
 Part 1: the roll-up that `GET /companies/:companyId/responsibilities` and `GET /responsibilities/:id` were missing. No plan

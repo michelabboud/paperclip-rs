@@ -751,3 +751,6 @@
   answers small questions of the server, and each call is booked.
 - 2026-12-25 — W4-23 short acknowledgements by a quick model landed
   (fcd6408), after a second review. All tests pass but the 7 old ledger pins.
+- 2026-12-25 — W4-32 landed (fc6d219; migration 0149): how a responsibility
+  stands with the work under it, and its two summaries. Accepted after a
+  second review. All tests pass but the 7 old ledger pins.

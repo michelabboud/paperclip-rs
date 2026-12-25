@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A responsibility shows how it stands with the work under it, and on request
+  a model writes a short text about it. Each such text costs money.
 - A company can choose a shared connection whose quick model writes a short
   acknowledgement when a person asks an agent for something, until the agent
   answers. It is off until somebody chooses one, and each call costs money.
