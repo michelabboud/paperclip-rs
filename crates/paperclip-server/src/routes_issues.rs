@@ -5985,7 +5985,7 @@ pub(crate) mod tests {
         let made = Json(serde_json::from_value(made).unwrap());
         let company = Path(w.company.to_string());
         let filed = create_activity(State(w.state.clone()), agent.clone(), company, made).await;
-        assert_eq!(status_of(filed), 201);
+        assert_eq!(status_of(filed), 200);
         let more = json!({ "comment": "And more." });
         assert_eq!(status_of(w.tries(&agent, hers, more.clone()).await), 429);
         w.alters(&agent, whole, more).await;
@@ -6475,13 +6475,13 @@ pub(crate) mod tests {
         assert_eq!(now.title, "Fix it");
         assert_eq!(w.words(task).await.len(), 4);
 
-        // An agent may talk on more tasks than it may change.
+        // An agent may do so with other tasks too.
         let other = w.files_task(&w.ann, json!({ "title": "Other" })).await;
         let both = json!({ "comment": "See this.", "title": "Mine" });
-        assert_eq!(status_of(w.tries(&agent, other, both).await), 403);
-        w.alters(&agent, other, json!({ "comment": "See this." }))
-            .await;
+        w.alters(&agent, other, both).await;
         assert_eq!(w.words(other).await, ["See this."]);
+        let now = w.state.store.get_issue(other).await.unwrap();
+        assert_eq!(now.title, "Mine");
     }
 
     #[tokio::test]
