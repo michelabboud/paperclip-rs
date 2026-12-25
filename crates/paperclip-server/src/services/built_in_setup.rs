@@ -266,7 +266,7 @@ async fn make(
             )
         }),
     };
-    Ok(Box::pin(hire(state, actor, company, body, Some(&new))).await?)
+    Box::pin(hire(state, actor, company, body, Some(&new))).await
 }
 
 /// Whom a built-in agent reports to.

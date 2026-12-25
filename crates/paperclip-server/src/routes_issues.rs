@@ -12,7 +12,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{get, post, put};
 use paperclip_db::channel_posts::{NewPost, Posted};
 use paperclip_db::channels::ChannelRef;
 use paperclip_db::program_changes::ProgramChange;
