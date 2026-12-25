@@ -31,6 +31,17 @@ pub const WEEKS: usize = 6;
 const METRIC: &str = "id, position, title, description, display, unit, target, direction, \
      created_by_agent_id, created_by_user_id";
 
+/// What makes a bar, but for its reading.
+const BAR: [&str; 7] = [
+    "metricKind",
+    "metricName",
+    "metricUnit",
+    "metricDirection",
+    "metricTarget",
+    "metricLow",
+    "metricHigh",
+];
+
 /// The template a bar follows. Without one, a unit of "%" makes it a
 /// percentage and anything else a volume.
 pub fn metric_kind(kind: Option<&str>, unit: Option<&str>) -> &'static str {
@@ -489,10 +500,10 @@ impl Store {
         .fetch_one(&mut *tx)
         .await?;
         let mut changed = None;
-        // What the bar reads can be newer than its history, or cleared.
+        // The bar can read another one, or none.
         if newest == reading.to_string()
             && row["metricCurrent"].is_number()
-            && !reads_newer(&row, &at)
+            && row["metricUpdatedAt"] == at.as_str()
         {
             sqlx::query(
                 "UPDATE responsibilities SET metric_current = ?, updated_at = ? WHERE id = ?",
@@ -566,6 +577,23 @@ impl Store {
     }
 }
 
+/// What was checked against the bar of `loaded` holds only while it is the
+/// same.
+pub(crate) fn assert_same_bar(loaded: &Value, is_now: &Value, set: &Value) -> StoreResult<()> {
+    let is_about_bar = set
+        .as_object()
+        .is_some_and(|set| set.keys().any(|key| key.starts_with("metric")));
+    let differs = BAR.iter().any(|key| loaded[*key] != is_now[*key]);
+    if is_about_bar && differs {
+        return Err(changed_meanwhile());
+    }
+    Ok(())
+}
+
+fn changed_meanwhile() -> StoreError {
+    StoreError::Conflict("The bar of this responsibility changed meanwhile".to_owned())
+}
+
 /// Whether the bar reads something newer than `at`.
 pub(crate) fn reads_newer(row: &Value, at: &str) -> bool {
     row["metricCurrent"].is_number() && row["metricUpdatedAt"].as_str().is_some_and(|has| has > at)
@@ -601,9 +629,7 @@ async fn locked(
         _ => false,
     };
     if !same {
-        return Err(StoreError::Conflict(
-            "The bar of this responsibility changed meanwhile".to_owned(),
-        ));
+        return Err(changed_meanwhile());
     }
     Ok(row)
 }
