@@ -529,13 +529,14 @@ mod tests {
             for on_task in [true, false] {
                 let id = Uuid::new_v4();
                 sqlx::query(
-                    "INSERT INTO heartbeat_runs (id, company_id, agent_id, status, issue_id, \
-                     responsible_user_id, created_at, updated_at) \
-                     VALUES (?, ?, ?, 'running', ?, ?, ?, ?)",
+                    "INSERT INTO heartbeat_runs (id, company_id, agent_id, status, scope_kind, \
+                     issue_id, responsible_user_id, created_at, updated_at) \
+                     VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)",
                 )
                 .bind(id.to_string())
                 .bind(&company)
                 .bind(agent.to_string())
+                .bind(if on_task { "issue" } else { "company" })
                 .bind(on_task.then(|| task.to_string()))
                 .bind(&person)
                 .bind(AT)
