@@ -8,7 +8,7 @@ use paperclip_domain::{Agent, HeartbeatRun, HeartbeatRunStatus};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::agent_accounts::{Asking, Chosen, Named, Ready, SETTING, choose, usual};
+use super::agent_accounts::{Asking, Chosen, ForAgent, Named, Ready, SETTING, choose, usual};
 use super::signed_out::{NO_ACCOUNT, REUSED, is_repairable};
 use crate::error::ApiError;
 use crate::routes_ai_connections::catalog_entry;
@@ -110,7 +110,10 @@ impl Managed {
     ) -> Result<Option<Chosen>, ApiError> {
         let asking = Asking {
             company: self.agent.company_id,
-            agent: (!is_trial).then_some(self.agent.id),
+            agent: match is_trial {
+                true => ForAgent::New,
+                false => ForAgent::One(self.agent.id),
+            },
             person: Some(person),
             is_local,
             adapter: self.agent.adapter_type.as_str(),

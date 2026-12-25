@@ -4,10 +4,11 @@
 //! commit together or not at all.
 
 use serde_json::{Value, json};
-use sqlx::Row as _;
+use sqlx::{AnyConnection, Row as _};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::used_up::Waiting;
 use crate::{
     NewSecret, SecretRef, Store, StoreError, StoreResult, constraint_conflict, fmt_time, new_id,
     now, opt_text, text,
@@ -154,6 +155,53 @@ impl Store {
         .fetch_optional(self.pool())
         .await?;
         Ok(found.is_some())
+    }
+
+    /// Let an agent use a connection, of whatever kind, beside those that may
+    /// already. False when it may, or when there is no such connection.
+    pub async fn install_connection(
+        &self,
+        company: Uuid,
+        connection: Uuid,
+        agent: Uuid,
+        by: &str,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let is_new = Self::install_connection_on(&mut tx, company, connection, agent, by);
+        let is_new = is_new.await?;
+        tx.commit().await?;
+        Ok(is_new)
+    }
+
+    pub(super) async fn install_connection_on(
+        conn: &mut AnyConnection,
+        company: Uuid,
+        connection: Uuid,
+        agent: Uuid,
+        by: &str,
+    ) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "INSERT INTO tool_connection_installs \
+             (id, company_id, connection_id, target_type, target_id, created_by_user_id, \
+              created_at) \
+             SELECT ?, c.company_id, c.id, 'agent', a.id, ?, ? \
+             FROM tool_connections c JOIN agents a ON a.company_id = c.company_id AND a.id = ? \
+             WHERE c.company_id = ? AND c.id = ? AND c.status <> 'archived' \
+               AND NOT EXISTS (SELECT 1 FROM tool_connection_installs i \
+                 WHERE i.company_id = c.company_id AND i.connection_id = c.id \
+                   AND (i.target_type = 'company' \
+                     OR (i.target_type = 'agent' AND i.target_id = a.id))) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(new_id().to_string())
+        .bind(by.to_owned())
+        .bind(fmt_time(now()))
+        .bind(agent.to_string())
+        .bind(company.to_string())
+        .bind(connection.to_string())
+        .execute(conn)
+        .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Save a sign-in that a program renewed, unless the account has another
@@ -398,7 +446,14 @@ impl Store {
         if ai.get("routing").is_some() {
             return Ok(AiDefaultOutcome::CustomEndpoint);
         }
-        Self::set_ai_provider_default_on(&mut tx, company_id, user_id, provider, &grant).await?;
+        let before =
+            Self::set_ai_provider_default_on(&mut tx, company_id, user_id, provider, &grant)
+                .await?;
+        if let Some(before) = before.filter(|before| *before != grant) {
+            let by = (actor.kind, actor.id, "ai_connection_changed");
+            self.let_go_on(&mut tx, company_id, Waiting::ForGrant(&before), by)
+                .await?;
+        }
         self.log_activity_on(
             &mut tx,
             company_id,

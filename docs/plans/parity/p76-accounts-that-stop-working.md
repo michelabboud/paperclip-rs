@@ -33,7 +33,7 @@ is started with it. Whoever the run worked for gets a request in the task. When 
 - **AW-e** To take an account over, the agent says hello with it first, as in TS. A program with another name than usual is not asked.
 
 - **AW-f** Two runs can have the same sign-in of a plan, and the first that renews it ends that of the other. When the provider says so
-  (`refresh_token_reused`) and another run still works with the account, it is not marked, and a sign-in that is renewed takes the mark away. TS marks it, and then does not save the renewed one.
+  (`refresh_token_reused`) and another run still works with the account, it is not marked (only Codex has a word for that), and a sign-in that is renewed takes the mark away. TS marks it, and then does not save the renewed one.
 
 **Known limits.** When an account is taken over, its install and the answer to the request are two steps: when the second fails, asking again goes on from there. Pools, and agents that are set up without a run, are not here. A request is not taken back when the person signs in elsewhere.
 

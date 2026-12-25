@@ -17,7 +17,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::account_requests;
-use super::agent_accounts::{Asking, Chosen, Named, Places, Ready, choose, get_ready, in_the_way};
+use super::agent_accounts::{
+    Asking, Chosen, ForAgent, Named, Places, Ready, choose, get_ready, in_the_way,
+};
 use super::agent_files::blocking;
 use super::heartbeat::{
     config_env, ensure_home_env, env_key_skipped, resolve_user_secret_env_for, signs_in_at_home,
@@ -371,7 +373,10 @@ async fn account_of(state: &AppState, trial: &mut Trial) -> Result<Option<Chosen
     };
     let asking = Asking {
         company: trial.company,
-        agent: trial.agent.filter(|_| !is_trial),
+        agent: match trial.agent.filter(|_| !is_trial) {
+            Some(agent) => ForAgent::One(agent),
+            None => ForAgent::New,
+        },
         person: Some(person),
         is_local: state.config.is_local_trusted(),
         adapter: trial.kind,

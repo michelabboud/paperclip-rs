@@ -65,7 +65,8 @@ const MANAGER_PERMISSION: &str = "tools:manage_connections";
 const AI_CREDENTIAL_PATH: &str = "ai.credential";
 const CREDENTIAL_MISSING: &str = "ai_connection_credential_missing";
 const BINDING_MISSING: &str = "binding_missing";
-const SCOPED_KEY_MSG: &str = "Scoped board API key cannot access unrestricted company routes";
+pub(crate) const SCOPED_KEY_MSG: &str =
+    "Scoped board API key cannot access unrestricted company routes";
 const PROFILE_PERMISSION: &str = "tools:manage_profiles";
 const TOOLS_ADMIN_PERMISSION: &str = "tools:admin";
 const AGENT_CONFIGURE_PERMISSION: &str = "agents:configure";
@@ -1591,7 +1592,7 @@ pub(crate) async fn account_secret(
 /// any secret id of the company in one. The binding is what the save
 /// wrote for this very connection (TS assertBindingContext and the
 /// declaration check in resolveUserSecretValue).
-async fn credential_refusal(
+pub(crate) async fn credential_refusal(
     store: &Store,
     company_id: Uuid,
     secret: &SecretRow,

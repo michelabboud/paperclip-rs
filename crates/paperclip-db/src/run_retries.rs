@@ -12,6 +12,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::task_wakes::waits_on;
+use super::tree_control::{TaskNews, news_of_task};
+use super::used_up::{USED_UP, WAITS};
 use super::{
     RunSettlement, Store, StoreResult, fmt_time, json_text, new_id, opt_text, parse_time,
     parse_uuid, text,
@@ -24,6 +26,8 @@ pub enum Ended {
     Busy(&'static str),
     /// Its account is used up, until then if they said so.
     UsedUp(Option<OffsetDateTime>),
+    /// It never began, as its account is used up until then.
+    Held(OffsetDateTime),
     /// It took as many turns as one run may.
     OutOfTurns,
     /// The server ended, under this name.
@@ -34,7 +38,8 @@ impl Ended {
     pub fn code(self) -> &'static str {
         match self {
             Self::Busy(code) | Self::Restarted(code) => code,
-            Self::UsedUp(_) => "provider_quota",
+            Self::UsedUp(_) => USED_UP,
+            Self::Held(_) => WAITS,
             Self::OutOfTurns => "max_turns_exhausted",
         }
     }
@@ -42,6 +47,7 @@ impl Ended {
     fn lane(self) -> Lane {
         match self {
             Self::Busy(_) | Self::UsedUp(_) => Lane::Failure,
+            Self::Held(_) => Lane::Wait,
             Self::OutOfTurns => Lane::Turns,
             Self::Restarted(_) => Lane::Restart,
         }
@@ -53,6 +59,7 @@ impl Ended {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lane {
     Failure,
+    Wait,
     Turns,
     Restart,
 }
@@ -61,6 +68,7 @@ impl Lane {
     fn name(self) -> &'static str {
         match self {
             Self::Failure => "transient_failure",
+            Self::Wait => "ai_connection_pool_wait",
             Self::Turns => "max_turns_continuation",
             Self::Restart => "server_restart",
         }
@@ -69,6 +77,7 @@ impl Lane {
     fn wake_reason(self) -> &'static str {
         match self {
             Self::Failure => "transient_failure_retry",
+            Self::Wait => "provider_limit_retry",
             Self::Turns => "max_turns_continuation_retry",
             Self::Restart => "server_restart_retry",
         }
@@ -163,6 +172,8 @@ fn next(
             };
             (counts.failures, MOST_FAILURES, at)
         }
+        // Nothing was tried, so that nothing is counted.
+        Ended::Held(until) => (1, 1, until.max(now)),
         Ended::OutOfTurns => {
             let asked = &settings["heartbeat"]["maxTurnContinuation"];
             if asked["enabled"] == json!(false) {
@@ -204,6 +215,19 @@ fn next(
 /// Why the next run cannot begin, in a word and in words.
 type Stopped = (&'static str, &'static str);
 
+/// Whether a run was to go on with what another one had begun, before it had to
+/// wait for its account.
+fn goes_on(context: &Value) -> bool {
+    // Somebody spoke to it since, which is answered whatever became of the task.
+    let said = context["wakeCommentIds"].as_array();
+    if said.is_some_and(|said| !said.is_empty()) {
+        return false;
+    }
+    let all = [Lane::Failure, Lane::Turns, Lane::Restart];
+    let why = context["wakeReason"].as_str();
+    all.iter().any(|lane| why == Some(lane.wake_reason()))
+}
+
 /// Whether an agent can go on with a task after this run.
 async fn stopped_on(
     conn: &mut AnyConnection,
@@ -212,7 +236,8 @@ async fn stopped_on(
     lane: &str,
 ) -> StoreResult<Option<Stopped>> {
     let row = sqlx::query(
-        "SELECT r.agent_id, r.issue_id, r.scope_kind, r.created_at, a.status AS agent_status, \
+        "SELECT r.agent_id, r.issue_id, r.scope_kind, r.created_at, r.context_snapshot, \
+         a.status AS agent_status, \
          c.status AS company_status, i.status AS task_status, i.assignee_agent_id \
          FROM heartbeat_runs r JOIN agents a ON a.id = r.agent_id \
          JOIN companies c ON c.id = r.company_id \
@@ -244,10 +269,16 @@ async fn stopped_on(
     if is(IssueStatus::Done) || is(IssueStatus::Cancelled) {
         return Ok(Some(("issue_terminal_status", "The task is closed")));
     }
-    if is(IssueStatus::Backlog) {
+    // A run that never began is still the first one of whatever woke it, and
+    // people can speak to an agent about any open task.
+    let is_first = lane == Lane::Wait.name();
+    let is_due = !is_first
+        || goes_on(&json_text(&row, "context_snapshot").unwrap_or_default())
+        || matches!(news_of_task(&mut *conn, run).await?, TaskNews::Given);
+    if is_due && is(IssueStatus::Backlog) {
         return Ok(Some(("issue_set_aside", "The task was set aside")));
     }
-    if waits_on(&mut *conn, company, parse_uuid("issue_id", &task)?).await? {
+    if is_due && waits_on(&mut *conn, company, parse_uuid("issue_id", &task)?).await? {
         let why = "The task waits for others";
         return Ok(Some(("issue_dependencies_blocked", why)));
     }
@@ -317,7 +348,8 @@ pub(super) async fn follow_on(
 ) -> StoreResult<Option<Uuid>> {
     let row = sqlx::query(
         "SELECT r.agent_id, r.issue_id, r.scope_kind, r.invocation_source, r.trigger_detail, \
-         r.responsible_user_id, r.retry_of_run_id, a.runtime_config, w.payload, \
+         r.responsible_user_id, r.retry_of_run_id, r.context_snapshot, a.runtime_config, \
+         w.payload, \
          w.requested_by_actor_type, w.requested_by_actor_id, \
          (SELECT COUNT(*) FROM heartbeat_runs n WHERE n.retry_of_run_id = r.id) AS followed \
          FROM heartbeat_runs r JOIN agents a ON a.id = r.agent_id \
@@ -334,7 +366,13 @@ pub(super) async fn follow_on(
         return Ok(None);
     }
     let lane = ended.lane();
-    let mut why = json_text(&row, "payload").unwrap_or_default();
+    // One that never began still has to do what it was woken for, comments that
+    // came while it waited included.
+    let from = match lane {
+        Lane::Wait => "context_snapshot",
+        _ => "payload",
+    };
+    let mut why = json_text(&row, from).unwrap_or_default();
     if !why.is_object() {
         why = json!({});
     }
@@ -361,14 +399,31 @@ pub(super) async fn follow_on(
         note_on(conn, company, run, ("info", &word, more)).await?;
         return Ok(None);
     }
-    if let Some(fields) = why.as_object_mut() {
+    if let Some(fields) = why.as_object_mut().filter(|_| lane != Lane::Wait) {
         // Those belong to the run that ended.
         for name in ["_paperclipWakeContext", "wakeCommentIds"] {
             fields.remove(name);
         }
     }
     let due = fmt_time(next.at);
-    why["wakeReason"] = json!(lane.wake_reason());
+    if let Some(fields) = why.as_object_mut() {
+        // Those are looked up anew for each run.
+        for name in [
+            BY_HAND,
+            "activeTreeHold",
+            "executionPolicy",
+            "paperclipSecrets",
+            "treeHoldInteraction",
+        ] {
+            fields.remove(name);
+        }
+    }
+    let is_told = ["wakeReason", "reason"]
+        .iter()
+        .any(|name| why[*name].is_string());
+    if lane != Lane::Wait || !is_told {
+        why["wakeReason"] = json!(lane.wake_reason());
+    }
     why["retryOfRunId"] = json!(run);
     why["retryReason"] = json!(lane.name());
     why["scheduledRetryAt"] = json!(due);
@@ -419,7 +474,10 @@ pub(super) async fn follow_on(
     .bind(lane.name())
     .execute(&mut *conn)
     .await?;
-    let word = format!("Tried again at {due} ({} of {})", next.attempt, next.most);
+    let word = match lane {
+        Lane::Wait => format!("Waits for its AI account until {due}"),
+        _ => format!("Tried again at {due} ({} of {})", next.attempt, next.most),
+    };
     let more = json!({
         "retryRunId": new,
         "retryReason": lane.name(),
@@ -431,32 +489,47 @@ pub(super) async fn follow_on(
     Ok(Some(new))
 }
 
+/// In the context of a run for which somebody did not want to wait.
+pub const BY_HAND: &str = "startedByHand";
+
 /// Have a run that waits begin now, or give it up. None when it waits no more.
 pub(super) async fn begin_on(
     conn: &mut AnyConnection,
     company: Uuid,
     run: Uuid,
+    is_by_hand: bool,
 ) -> StoreResult<Option<Result<(), Stopped>>> {
-    let lane: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT scheduled_retry_reason FROM heartbeat_runs WHERE company_id = ? AND id = ? \
+    let row = sqlx::query(
+        "SELECT scheduled_retry_reason, context_snapshot FROM heartbeat_runs \
+         WHERE company_id = ? AND id = ? \
          AND status = 'scheduled_retry' AND scheduled_retry_at IS NOT NULL",
     )
     .bind(company.to_string())
     .bind(run.to_string())
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(lane) = lane else {
+    let Some(row) = row else {
         return Ok(None);
     };
+    let lane = opt_text(&row, "scheduled_retry_reason")?.unwrap_or_default();
     let stamp = fmt_time(now());
-    let stopped = stopped_on(conn, company, run, &lane.unwrap_or_default()).await?;
+    let stopped = stopped_on(conn, company, run, &lane).await?;
     let Some((code, word)) = stopped else {
-        sqlx::query("UPDATE heartbeat_runs SET status = ?, updated_at = ? WHERE id = ?")
-            .bind(HeartbeatRunStatus::Queued.as_str())
-            .bind(stamp)
-            .bind(run.to_string())
-            .execute(conn)
-            .await?;
+        let mut context = json_text(&row, "context_snapshot").unwrap_or_default();
+        if let Some(fields) = context.as_object_mut().filter(|_| is_by_hand) {
+            fields.insert(BY_HAND.to_owned(), json!(true));
+        }
+        let context = context.is_object().then(|| context.to_string());
+        sqlx::query(
+            "UPDATE heartbeat_runs SET status = ?, updated_at = ?, \
+             context_snapshot = COALESCE(?, context_snapshot) WHERE id = ?",
+        )
+        .bind(HeartbeatRunStatus::Queued.as_str())
+        .bind(stamp)
+        .bind(context)
+        .bind(run.to_string())
+        .execute(conn)
+        .await?;
         return Ok(Some(Ok(())));
     };
     sqlx::query(
@@ -542,7 +615,7 @@ impl Store {
     async fn begin_due(&self, run: &str, company: &str) -> StoreResult<bool> {
         let (run, company) = (parse_uuid("id", run)?, parse_uuid("company_id", company)?);
         let mut tx = self.begin_tree_write(company).await?;
-        let begins = begin_on(&mut tx, company, run).await? == Some(Ok(()));
+        let begins = begin_on(&mut tx, company, run, false).await? == Some(Ok(()));
         tx.commit().await?;
         Ok(begins)
     }
@@ -570,7 +643,7 @@ impl Store {
             });
         };
         let run = parse_uuid("id", &run)?;
-        let (outcome, message) = match begin_on(&mut tx, company, run).await? {
+        let (outcome, message) = match begin_on(&mut tx, company, run, true).await? {
             Some(Ok(())) => (
                 "promoted",
                 "Scheduled retry was promoted to the queued run pool",
@@ -648,6 +721,17 @@ mod tests {
     }
 
     #[test]
+    fn a_word_said_meanwhile_is_answered() {
+        let mut context = json!({ "wakeReason": Lane::Failure.wake_reason() });
+        assert!(goes_on(&context));
+        context["wakeCommentIds"] = json!([]);
+        assert!(goes_on(&context));
+        context["wakeCommentIds"] = json!(["one"]);
+        assert!(!goes_on(&context));
+        assert!(!goes_on(&json!({ "wakeReason": "issue_assigned" })));
+    }
+
+    #[test]
     fn an_account_is_tried_when_it_is_free_again() {
         let free = NOW + Duration::hours(3);
         let none = json!({});
@@ -658,6 +742,24 @@ mod tests {
         assert!(times(Ended::UsedUp(None), &none).is_empty());
         let far = NOW + Duration::days(30);
         assert!(times(Ended::UsedUp(Some(far)), &none).is_empty());
+    }
+
+    #[test]
+    fn a_run_that_never_began_waits_without_being_counted() {
+        let mut counts = Counts {
+            failures: 2,
+            ..Counts::default()
+        };
+        let before = counts;
+        let none = json!({});
+        let until = NOW + Duration::hours(3);
+        let at = |until, counts: &mut Counts| {
+            let next = next(Ended::Held(until), &none, counts, NOW, 0.5);
+            next.expect("a next run").at
+        };
+        assert_eq!(at(until, &mut counts), until);
+        assert_eq!(at(NOW - Duration::HOUR, &mut counts), NOW);
+        assert_eq!(counts, before);
     }
 
     #[test]

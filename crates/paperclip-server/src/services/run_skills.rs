@@ -4,6 +4,7 @@
 //! in it. So it is the same for every program.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -13,11 +14,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::agent_accounts::{self, SETTING};
 use super::agent_files::{blocking, file_path};
 use super::agent_instructions::Owner;
 use super::agent_skills::{Choice, Library, field, has_skills, may_pin};
 use super::heartbeat::is_seen_to;
 use super::project_checkout::RunHost;
+use super::secrets::SecretProvider;
 use crate::auth::{Actor, EVERYBODY};
 use crate::error::ApiError;
 use crate::routes_skills::build_skill_runtime_name;
@@ -85,8 +88,8 @@ fn one_line(text: &str, most: usize) -> String {
 pub(super) async fn given(
     store: &Store,
     host: Option<&RunHost>,
-    agent: &Agent,
-    run: &HeartbeatRun,
+    provider: Option<&Arc<dyn SecretProvider>>,
+    (agent, run): (&Agent, &HeartbeatRun),
 ) -> Given {
     let mut given = Given::default();
     let Some(home) = host.and_then(RunHost::home) else {
@@ -96,7 +99,7 @@ pub(super) async fn given(
         return given;
     }
     let owner = Owner::new(home, agent.company_id, agent.id);
-    clear_left(store, &owner).await;
+    clear_left(store, provider, &owner).await;
     if let Err(err) = give(store, &owner, agent, run, &mut given).await {
         given.warnings.push(format!(
             "The skills of the agent could not be read, so the run works without them: {err}"
@@ -377,7 +380,11 @@ fn remove(owner: &Owner, run_id: Uuid) -> Result<(), ApiError> {
 
 /// Look at all agents for what is left of runs that ended while nobody saw to
 /// it, as an agent may never run again.
-pub(super) async fn tidy(store: &Store, host: &RunHost) -> Result<(), StoreError> {
+pub(super) async fn tidy(
+    store: &Store,
+    host: &RunHost,
+    provider: Option<&Arc<dyn SecretProvider>>,
+) -> Result<(), StoreError> {
     let Some(home) = host.home() else {
         return Ok(());
     };
@@ -389,13 +396,13 @@ pub(super) async fn tidy(store: &Store, host: &RunHost) -> Result<(), StoreError
         };
         after = last.to_string();
         for (company, agent) in agents {
-            clear_left(store, &Owner::new(home, company, agent)).await;
+            clear_left(store, provider, &Owner::new(home, company, agent)).await;
         }
     }
 }
 
 /// The same for one agent.
-async fn clear_left(store: &Store, owner: &Owner) {
+async fn clear_left(store: &Store, provider: Option<&Arc<dyn SecretProvider>>, owner: &Owner) {
     let of = owner.clone();
     let left = blocking(move || {
         let mut left = Vec::new();
@@ -434,11 +441,34 @@ async fn clear_left(store: &Store, owner: &Owner) {
         {
             continue;
         }
+        // The old sign-in may not work any more, so that this one has to be saved
+        // before it goes.
+        match save_left(store, provider, owner, run_id).await {
+            Ok(false) => {}
+            Ok(true) => tracing::info!(%run_id, "a sign-in that an earlier run renewed was saved"),
+            Err(err) => {
+                tracing::warn!(%run_id, %err, "what an earlier run had is left, with its sign-in");
+                continue;
+            }
+        }
         let of = owner.clone();
         if let Err(err) = blocking(move || remove(&of, run_id)).await {
             tracing::warn!(%run_id, %err, "what an earlier run had is left");
         }
     }
+}
+
+async fn save_left(
+    store: &Store,
+    provider: Option<&Arc<dyn SecretProvider>>,
+    owner: &Owner,
+    run_id: Uuid,
+) -> Result<bool, ApiError> {
+    let run = store.get_run_context(owner.company_id, run_id).await?;
+    let context = run.and_then(|run| run.context_snapshot).unwrap_or_default();
+    let context: Value = serde_json::from_str(&context).unwrap_or_default();
+    let (about, folder) = (&context[SETTING], owner.account_of(run_id));
+    agent_accounts::save_left(store, provider, owner.company_id, about, &folder).await
 }
 
 #[cfg(test)]

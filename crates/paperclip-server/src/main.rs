@@ -239,6 +239,7 @@ async fn main() -> Result<()> {
     workspace_jobs.spawn(paperclip_server::services::agent_file_copies::watch(
         state.store.clone(),
         files_host,
+        paperclip_server::services::secrets::global_provider(&state.config).ok(),
         shutdown.clone(),
     ));
     workspace_jobs.spawn(paperclip_server::services::built_in_setup::update_all(

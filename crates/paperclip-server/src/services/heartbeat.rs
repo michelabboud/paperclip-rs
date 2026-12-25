@@ -64,6 +64,7 @@ use crate::services::signed_out;
 use crate::services::standing_checks;
 use crate::services::status_guidance;
 use crate::services::task_sessions::{self, SESSION, SessionEnd, SessionPlan, Terms};
+use crate::services::used_up_accounts;
 
 /// Signing context for minting per-run JWTs in [`run_once`].
 ///
@@ -1465,6 +1466,16 @@ async fn prepare_heartbeat_execution(
         }));
     }
 
+    // Before anything is taken or made for it.
+    let person = run_responsible_user_id_raw(store, run.id).await;
+    let held = used_up_accounts::hold(store, (&agent, run), person.as_deref(), host);
+    if let Some(held) = Box::pin(held).await {
+        return Ok(ControlFlow::Break(RunOutcome {
+            run: held,
+            budget_blocked: false,
+        }));
+    }
+
     // Atomic issue checkout; a conflict settles the run cancelled.
     let mut issue: Option<Issue> = None;
     if let Some(issue_id) = run.issue_id {
@@ -1564,7 +1575,13 @@ async fn prepare_heartbeat_execution(
         }
     };
     let told = Box::pin(run_instructions::told(store, host, &agent, run)).await;
-    let skills = Box::pin(run_skills::given(store, host, &agent, run)).await;
+    let skills = Box::pin(run_skills::given(
+        store,
+        host,
+        provider.as_ref(),
+        (&agent, run),
+    ))
+    .await;
     let warnings = folder.warnings.iter().chain(&told.warnings);
     for warning in warnings.chain(&skills.warnings) {
         let said = (Some("system"), Some("warn"), Some(warning.as_str()));
@@ -3394,7 +3411,7 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
         assert!(!told.contains("secret"), "{told}");
         // The agent may never run again.
         std::fs::create_dir_all(all.join(before.unwrap().to_string()).join("a")).unwrap();
-        run_skills::tidy(&store, &host).await.unwrap();
+        run_skills::tidy(&store, &host, None).await.unwrap();
         let left: Vec<_> = std::fs::read_dir(&all).unwrap().collect();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].as_ref().unwrap().file_name(), "other");

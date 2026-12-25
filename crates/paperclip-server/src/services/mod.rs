@@ -111,6 +111,7 @@ pub mod task_worktree;
 pub(crate) mod text_models;
 pub(crate) mod text_provider;
 pub mod trust_preset;
+mod used_up_accounts;
 pub mod workspace_choice;
 pub mod workspace_commands;
 pub mod workspace_files;

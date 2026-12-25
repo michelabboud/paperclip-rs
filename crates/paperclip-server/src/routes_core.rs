@@ -1349,14 +1349,16 @@ pub(crate) async fn hire(
     let adapter_config = synced(&owner, &json!({}), &adapter_config)?;
     require_host_right(actor, &owner, &adapter_config)?;
     let runtime_config = body.get("runtimeConfig").filter(|said| !said.is_null());
+    let mut account = None;
     if let Some(said) = runtime_config {
         if !said.is_object() {
             return Err(ApiError::validation("runtimeConfig must be an object"));
         }
-        let account = (&Value::Null, &said[agent_accounts::SETTING]);
-        let kind = adapter_type.as_str();
-        agent_accounts::check_named(state, actor, (cid, id), kind, &adapter_config, account)
-            .await?;
+        let (with, said) = (
+            (adapter_type.as_str(), &adapter_config),
+            &said[agent_accounts::SETTING],
+        );
+        account = agent_accounts::of_new_agent(state, actor, cid, with, said).await?;
     }
     let runtime_config = runtime_config.cloned();
     let first_files = first_files(actor, &body, company, &role, &adapter_type)?;
@@ -1392,6 +1394,7 @@ pub(crate) async fn hire(
         ));
     }
     let created_by = board_user_id(actor);
+    let person = agent_accounts::person_of(actor);
     let pending = company.require_board_approval_for_new_agents;
     // Phase 29 X1 + Phase 30 H2 (contract section 12
     // E29-10/E29-11, E30-7/E30-8): one composed store
@@ -1454,6 +1457,7 @@ pub(crate) async fn hire(
             &plain_refs,
             &resolved_refs,
             built_in,
+            account.map(|connection| (connection, person.as_str())),
         )
         .await;
     let agent = match made {
@@ -2061,6 +2065,8 @@ pub(crate) async fn agent_wakeup(
         // the store strips it for agent actors.
         if matches!(&actor, Actor::Board { .. }) {
             payload["manualUserWake"] = json!(true);
+            // To see whether an account that was used up works again.
+            payload[paperclip_db::run_retries::BY_HAND] = json!(true);
         }
         payload
     };
