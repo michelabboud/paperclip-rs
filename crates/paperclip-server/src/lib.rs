@@ -72,6 +72,7 @@ pub mod routes_instance_server_metrics;
 pub mod routes_issue_summaries;
 pub mod routes_issues;
 pub mod routes_live;
+pub mod routes_live_runs;
 pub mod routes_llms;
 pub mod routes_managed_agent_profiles;
 pub mod routes_mcp3;
@@ -113,6 +114,7 @@ pub mod routes_scheduler_heartbeats;
 pub mod routes_secret_addresses;
 pub mod routes_secrets;
 pub mod routes_setup_progress_read;
+pub mod routes_sidebar_counts;
 pub mod routes_skill_policy;
 pub mod routes_skill_sources;
 pub mod routes_skill_test_fixtures;
@@ -408,6 +410,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_issue_summaries::routes())
         .merge(routes_tree_control::routes())
         .merge(routes_live::routes())
+        .merge(routes_live_runs::routes())
+        .merge(routes_sidebar_counts::routes())
         .merge(routes_runner::routes())
         .merge(routes_routine_offers::routes())
         .merge(routes_routines::routes())

@@ -2987,7 +2987,7 @@ impl Store {
 
     /// The only SQL interpolations in these statements are fixed SQL
     /// fragments. Bind every run value and use the database's clock.
-    fn lease_clock(&self) -> &'static str {
+    pub(super) fn lease_clock(&self) -> &'static str {
         if self.sqlite {
             "CAST(unixepoch('subsec') * 1000 AS BIGINT)"
         } else {

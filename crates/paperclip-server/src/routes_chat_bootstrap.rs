@@ -28,6 +28,7 @@ use crate::routes_issues::{
 };
 use crate::routes_mcp4::{read_issue_documents, read_issue_interactions};
 use crate::routes_work_products::{read_work_products, work_product_read_exposure};
+use crate::services::live_runs::{active, on_task};
 use crate::services::trust_preset::{Exposure, is_low_trust_quarantined};
 
 pub fn routes() -> axum::Router<AppState> {
@@ -520,29 +521,15 @@ async fn read_chat_bootstrap_item(
     };
 
     // Live presence + active run selection.
-    let mut live_runs = state
-        .store
-        .list_issue_live_runs(issue.company_id, issue.id)
-        .await
-        .map_err(|_| internal_error())?;
-    let active_run = select_active_run(issue, &live_runs).cloned();
-    if exposure == Exposure::Redact {
-        for run in live_runs.iter_mut() {
-            if let Some(obj) = run.as_object_mut() {
-                obj.insert("triggerDetail".to_owned(), Value::Null);
-                obj.insert("wakeupRequestId".to_owned(), Value::Null);
-            }
-        }
-    }
-    let active_run = active_run.map(|mut run| {
-        if exposure == Exposure::Redact
-            && let Some(obj) = run.as_object_mut()
-        {
-            obj.insert("triggerDetail".to_owned(), Value::Null);
-            obj.insert("wakeupRequestId".to_owned(), Value::Null);
-        }
-        run
-    });
+    let store = &state.store;
+    let ids = store.live_run_ids_of(issue.company_id, issue.id);
+    let ids = ids.await.map_err(|_| internal_error())?;
+    let runs = store.shown_runs(issue.company_id, &ids);
+    let runs = runs.await.map_err(|_| internal_error())?;
+    let (now, with_wakeup) = (paperclip_domain::now(), exposure != Exposure::Redact);
+    let live_runs = runs.iter().map(|run| on_task(run, now, with_wakeup));
+    let live_runs: Vec<Value> = live_runs.collect();
+    let active_run = active(issue, &runs).map(|run| on_task(run, now, with_wakeup));
 
     let mut item = Map::new();
     item.insert("ref".to_owned(), Value::String(reference.to_owned()));
@@ -559,31 +546,6 @@ async fn read_chat_bootstrap_item(
     item.insert("liveRuns".to_owned(), Value::Array(live_runs));
     item.insert("activeRun".to_owned(), active_run.unwrap_or(Value::Null));
     Ok(Value::Object(item))
-}
-
-fn select_active_run<'a>(issue: &Issue, live_runs: &'a [Value]) -> Option<&'a Value> {
-    if let Some(execution_run_id) = issue.execution_run_id {
-        let wanted = execution_run_id.to_string();
-        if let Some(found) = live_runs
-            .iter()
-            .find(|run| run.get("id").and_then(Value::as_str) == Some(wanted.as_str()))
-        {
-            return Some(found);
-        }
-        // Stale pointer: fall through to the assignee fallback.
-    }
-    let in_progress = serde_json::to_value(issue.status)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        == Some("in_progress".to_owned());
-    if !in_progress {
-        return None;
-    }
-    let assignee = issue.assignee_agent_id?;
-    let wanted = assignee.to_string();
-    live_runs
-        .iter()
-        .find(|run| run.get("agentId").and_then(Value::as_str) == Some(wanted.as_str()))
 }
 
 #[cfg(test)]
@@ -1623,7 +1585,8 @@ mod tests {
         assert_eq!(live[1]["id"], queued.to_string());
         assert_eq!(live[0]["agentName"], "assignee");
         assert_eq!(live[0]["runtimeMode"], Value::Null);
-        assert_eq!(live[0]["execution"], Value::Null);
+        assert_eq!(live[0]["execution"]["phase"], "reconnecting");
+        assert_eq!(live[1]["execution"]["phase"], "queued");
         assert_eq!(item["activeRun"]["id"], running.to_string());
         assert!(!item.to_string().contains(&foreign.to_string()));
 

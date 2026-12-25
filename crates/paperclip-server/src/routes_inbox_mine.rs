@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use axum::Json;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -20,7 +20,9 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
-use crate::services::authorization::{names_readable_project, readable_projects};
+use crate::services::authorization::{
+    names_readable_project, readable_projects, redact_issue_references, require_read_scope,
+};
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -29,6 +31,7 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/companies/by-prefix/{companyPrefix}/inbox/mine",
             get(mine_by_prefix),
         )
+        .route("/api/agents/me/inbox/mine", get(mine_for_agent))
 }
 
 fn internal_error() -> ApiError {
@@ -268,14 +271,19 @@ async fn read_mine_candidates(
     store: &Store,
     cid: Uuid,
     uid: &str,
+    statuses: &[String],
     after_id: Option<Uuid>,
 ) -> StoreResult<Vec<MineIssue>> {
+    if statuses.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut sql = format!(
         "SELECT {MINE_ISSUE_COLUMNS} FROM issues \
          WHERE company_id = ? AND hidden_at IS NULL \
-           AND status IN ('backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done') \
+           AND status IN ({}) \
            AND COALESCE(scope, 'board') <> 'chat' \
-           AND conversation_agent_id IS NULL"
+           AND conversation_agent_id IS NULL",
+        vec!["?"; statuses.len()].join(", ")
     );
     sql.push_str(plugin_excluded_sql());
     if after_id.is_some() {
@@ -296,6 +304,9 @@ async fn read_mine_candidates(
          ORDER BY id ASC LIMIT 200",
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(cid.to_string());
+    for status in statuses {
+        query = query.bind(status.clone());
+    }
     if let Some(after_id) = after_id {
         query = query.bind(after_id.to_string());
     }
@@ -397,15 +408,24 @@ async fn readable_mine_ids(
             id_set.insert(id);
         }
     }
-    let Some(tree_actor) = crate::routes_tree_control::tree_board_actor(actor) else {
-        return Err(internal_error());
+    let store = &state.store;
+    let (base, reader) = match actor {
+        Actor::Agent {
+            responsible_user_id,
+            ..
+        } => {
+            let scope = require_read_scope(actor)?;
+            let base = store.readable_issue_ids(cid, &scope, &id_set).await?;
+            (base, responsible_user_id.clone())
+        }
+        _ => {
+            let Some(tree_actor) = crate::routes_tree_control::tree_board_actor(actor) else {
+                return Err(internal_error());
+            };
+            let base = store.readable_tree_issues(cid, &tree_actor, &id_set);
+            (base.await?, board_user_id(actor))
+        }
     };
-    let base = state
-        .store
-        .readable_tree_issues(cid, &tree_actor, &id_set)
-        .await
-        .map_err(ApiError::from)?;
-    let board_user = board_user_id(actor);
     let mut out = base.clone();
     for row in rows {
         let Ok(id) = Uuid::parse_str(&row.id) else {
@@ -418,7 +438,7 @@ async fn readable_mine_ids(
             .origin_kind
             .as_deref()
             .is_some_and(|kind| DASHBOARD_ORIGINS.contains(&kind));
-        if is_dashboard && dashboard_owner(row) != Some(board_user.as_str()) {
+        if is_dashboard && dashboard_owner(row) != Some(reader.as_str()) {
             out.remove(&id);
         }
     }
@@ -1378,17 +1398,20 @@ async fn descendant_counts(
     Ok((live, running))
 }
 
-async fn load_primary(
+/// The tasks that this person has to do with and did not put away, those with
+/// the latest activity first, as far as the caller may read them.
+async fn ranked(
     state: &AppState,
     actor: &Actor,
     cid: Uuid,
     uid: &str,
-) -> Result<PrimaryData, ApiError> {
+    statuses: &[String],
+) -> Result<Vec<PrimaryRow>, ApiError> {
     let store = &state.store;
     let mut best: Vec<PrimaryRow> = Vec::new();
     let mut cursor: Option<Uuid> = None;
     loop {
-        let page = read_mine_candidates(store, cid, uid, cursor)
+        let page = read_mine_candidates(store, cid, uid, statuses, cursor)
             .await
             .map_err(|_| internal_error())?;
         if page.is_empty() {
@@ -1448,7 +1471,43 @@ async fn load_primary(
             break;
         }
     }
-    best.sort_by(primary_sort);
+    Ok(best)
+}
+
+/// All in which something waits for its person.
+fn usual_statuses() -> Vec<String> {
+    let all = [
+        "backlog",
+        "todo",
+        "in_progress",
+        "in_review",
+        "blocked",
+        "done",
+    ];
+    all.map(str::to_owned).to_vec()
+}
+
+/// The tasks of the first page in which this person has not read the last.
+pub(crate) async fn unread_ids(
+    state: &AppState,
+    actor: &Actor,
+    cid: Uuid,
+    uid: &str,
+) -> Result<Vec<String>, ApiError> {
+    let rows = ranked(state, actor, cid, uid, &usual_statuses()).await?;
+    let unread = rows.into_iter().filter(|row| row.facts.unread);
+    Ok(unread.map(|row| row.issue.id).collect())
+}
+
+async fn load_primary(
+    state: &AppState,
+    actor: &Actor,
+    cid: Uuid,
+    uid: &str,
+    statuses: &[String],
+) -> Result<PrimaryData, ApiError> {
+    let store = &state.store;
+    let mut best = ranked(state, actor, cid, uid, statuses).await?;
     let page_issues: Vec<MineIssue> = best.iter().map(|row| row.issue.clone()).collect();
     let external = read_external_states(store, cid, &page_issues)
         .await
@@ -2168,8 +2227,9 @@ async fn build_snapshot(
     cid: Uuid,
     uid: &str,
 ) -> Result<Value, ApiError> {
+    let statuses = usual_statuses();
     let (primary, runs) = tokio::join!(
-        load_primary(state, actor, cid, uid),
+        load_primary(state, actor, cid, uid, &statuses),
         load_failure_branch(state, actor, cid),
     );
     let primary_data = match primary {
@@ -2245,6 +2305,56 @@ async fn mine_by_id(
     };
     let value = build_snapshot(&state, &actor, cid, &uid).await?;
     Ok(snapshot_response(value))
+}
+
+/// What an agent may read of the inbox of a person (TS
+/// `GET /agents/me/inbox/mine`).
+async fn mine_for_agent(
+    State(state): State<AppState>,
+    actor: Actor,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let Actor::Agent { company_id, .. } = &actor else {
+        return Err(ApiError::unauthorized("Agent authentication required"));
+    };
+    let said = |key: &str| query.get(key).map(|text| text.trim());
+    let Some(person) = said("userId").filter(|person| !person.is_empty()) else {
+        return Err(ApiError::bad_request("userId is required"));
+    };
+    let statuses = match said("status") {
+        None => usual_statuses(),
+        Some("") => return Err(ApiError::bad_request("status must not be empty")),
+        Some(status) => {
+            let all = status.split(',').map(str::trim);
+            all.filter(|one| !one.is_empty())
+                .map(str::to_owned)
+                .collect()
+        }
+    };
+    let cid = *company_id;
+    let mine = load_primary(&state, &actor, cid, person, &statuses).await?;
+    let mut rows: Vec<Value> = Vec::with_capacity(mine.rows.len());
+    for row in &mine.rows {
+        let (issue, external) = (&row.issue, row.external.as_deref());
+        let parent = issue.parent_id.clone();
+        rows.push(render_mine_issue(
+            issue,
+            parent,
+            external,
+            Some(row),
+            None,
+            "rows",
+        ));
+    }
+    redact_issue_references(&state.store, &actor, cid, &mut rows).await?;
+    for row in &mut rows {
+        for key in ["parentId", "projectId"] {
+            if row.get(key).is_none() {
+                row[key] = Value::Null;
+            }
+        }
+    }
+    Ok(Json(Value::Array(rows)))
 }
 
 fn company_not_found() -> ApiError {
@@ -3409,5 +3519,41 @@ mod tests {
         guards.pop();
         let (status, body, _) = call_mine_id(&state, actor, cid, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_agent_sees_of_an_inbox_what_it_may_read() {
+        use crate::routes_summary_slots::tests::{World, status_of};
+        let w = World::new().await;
+        let ann = board_user_id(&w.ann);
+        let open = w.task("Open", "todo", &w.ann, false).await;
+        let off = w.task("Off", "cancelled", &w.ann, false).await;
+        w.task("Own", "todo", &w.ann, true).await;
+        let agent = Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: board_user_id(&w.ben),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let mine = async |by: &Actor, said: &[(&str, &str)]| {
+            let said = said
+                .iter()
+                .map(|(key, text)| (key.to_string(), text.to_string()));
+            let query = Query(said.collect::<HashMap<_, _>>());
+            mine_for_agent(State(w.state.clone()), by.clone(), query).await
+        };
+        let ids = |rows: Json<Value>| -> Vec<Value> {
+            let rows = rows.0.as_array().unwrap().iter();
+            rows.map(|row| row["id"].clone()).collect()
+        };
+        let of_ann = ("userId", ann.as_str());
+        let seen = mine(&agent, &[of_ann]).await.unwrap();
+        assert_eq!(ids(seen), [serde_json::json!(open)]);
+        let seen = mine(&agent, &[of_ann, ("status", "cancelled,done")]).await;
+        assert_eq!(ids(seen.unwrap()), [serde_json::json!(off)]);
+        assert_eq!(status_of(mine(&agent, &[]).await), 400);
+        assert_eq!(status_of(mine(&agent, &[("userId", " ")]).await), 400);
+        assert_eq!(status_of(mine(&w.ann, &[of_ann]).await), 401);
     }
 }

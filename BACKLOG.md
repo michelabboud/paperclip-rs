@@ -151,3 +151,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Interactions · A card that waits on a task stays `pending` in the store when the task is cancelled by hand, and waits again when that is reopened. TS expires it for good (`expirePendingInteractionsForTerminalIssue`). Source: review of W4-29. Status: open.
 - 2026-12-25 · Responsibilities · The page of one responsibility does not list its skills (those that its agents hold, `skillsFor`) and its artifacts (`artifactsFor`) as TS does. Source: W4-32. Status: open.
 - 2026-12-25 · Costs · The costs by person file the calls for a responsibility's summary under nobody, though each has a person (as in TS). Source: review of W4-32. Status: open.
+- 2026-12-25 · Runs · `GET /api/companies/{id}/assigned-work-invariant` (how many open tasks of agents have nothing running and nobody to move them) comes with the sweep it reports on, `services/recovery/assigned-work-sweep.ts`. Source: P06. Status: open.
+- 2026-12-25 · Runs · A run at work that says nothing for hours is marked, but nobody can put that off or dismiss it yet (TS `modules/active-run-watchdog`). Source: P06. Status: open.

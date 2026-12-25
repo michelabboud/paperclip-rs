@@ -31,6 +31,7 @@ pub mod external_object_refresh;
 pub mod fast_responses;
 pub mod github_renewal;
 pub mod heartbeat;
+pub mod live_runs;
 pub mod mcp_app_views;
 pub mod mcp_skills;
 pub mod model_http;

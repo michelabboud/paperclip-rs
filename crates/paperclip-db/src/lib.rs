@@ -36,6 +36,7 @@ pub mod fast_responses;
 pub mod grant_renewal;
 pub mod inbox_agents;
 pub mod issue_privacy;
+pub mod live_runs;
 pub mod managed_agent_profiles;
 pub mod model_calls;
 pub mod project_git_authorization;
@@ -55,6 +56,7 @@ pub mod routine_offers;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod secret_removal;
+pub mod sidebar_counts;
 pub mod standing_checks;
 pub mod status_cards;
 pub mod status_reports;
@@ -12928,7 +12930,7 @@ impl Store {
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("heartbeat run {run_id}")))?;
         let seq = int(&seq_row, "next_event_seq")? - 1;
-        if seq > 10_000 {
+        if seq > live_runs::MOST_EVENTS {
             // Past the per-run event cap: drop the row, return the seq.
             return Ok(seq);
         }
@@ -33384,70 +33386,6 @@ impl Store {
                 "recordedAt": candidate.created_at,
                 "reason": reason,
                 "outcome": outcome,
-            }));
-        }
-        Ok(out)
-    }
-
-    /// Live runs for one issue (W2-08): queued/running rows
-    /// joined to their same-company agent, newest first, no
-    /// limit. DTO through `createdAt` is real; every field
-    /// after `createdAt` is null in this slice (the store has
-    /// no columns for them).
-    pub async fn list_issue_live_runs(
-        &self,
-        company_id: Uuid,
-        issue_id: Uuid,
-    ) -> StoreResult<Vec<Value>> {
-        let rows = sqlx::query(
-            "SELECT r.id, r.issue_id, r.agent_id, a.name AS agent_name, \
-                    a.adapter_type, r.status, r.invocation_source, \
-                    r.trigger_detail, r.wakeup_request_id, r.started_at, \
-                    r.finished_at, r.created_at \
-             FROM heartbeat_runs r \
-             JOIN agents a ON a.id = r.agent_id AND a.company_id = r.company_id \
-             WHERE r.company_id = ? AND r.issue_id = ? \
-               AND r.status IN ('queued', 'running') \
-             ORDER BY r.created_at DESC, r.id DESC",
-        )
-        .bind(company_id.to_string())
-        .bind(issue_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(serde_json::json!({
-                "id": text(row, "id")?,
-                "issueId": opt_text(row, "issue_id")?,
-                "agentId": text(row, "agent_id")?,
-                "agentName": text(row, "agent_name")?,
-                "adapterType": text(row, "adapter_type")?,
-                "status": text(row, "status")?,
-                "invocationSource": text(row, "invocation_source")?,
-                "triggerDetail": opt_text(row, "trigger_detail")?,
-                "wakeupRequestId": opt_text(row, "wakeup_request_id")?,
-                "startedAt": opt_text(row, "started_at")?,
-                "finishedAt": opt_text(row, "finished_at")?,
-                "createdAt": text(row, "created_at")?,
-                "runtimeMode": Value::Null,
-                "agentAppearance": Value::Null,
-                "avatarUrl": Value::Null,
-                "logBytes": Value::Null,
-                "livenessState": Value::Null,
-                "livenessReason": Value::Null,
-                "continuationAttempt": Value::Null,
-                "lastUsefulActionAt": Value::Null,
-                "nextAction": Value::Null,
-                "lastOutputAt": Value::Null,
-                "lastOutputSeq": Value::Null,
-                "lastOutputStream": Value::Null,
-                "lastOutputBytes": Value::Null,
-                "processStartedAt": Value::Null,
-                "queuedCommentSourceWakeIds": Value::Null,
-                "contextCommentId": Value::Null,
-                "contextWakeCommentId": Value::Null,
-                "execution": Value::Null,
-                "outputSilence": Value::Null,
             }));
         }
         Ok(out)
