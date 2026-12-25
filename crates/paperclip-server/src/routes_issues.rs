@@ -5528,7 +5528,6 @@ mod issue_visibility_tests {
 
 #[cfg(test)]
 pub(crate) mod tests {
-
     use super::*;
     use crate::routes_summary_slots::tests::{World, status_of};
 
@@ -5791,6 +5790,18 @@ pub(crate) mod tests {
         let taken = store.checkout_issue(aside, w.writer, run).await;
         assert!(matches!(taken, Err(StoreError::Conflict(_))));
         assert_eq!(w.status_now(aside).await, IssueStatus::Backlog);
+        w.end_runs().await;
+
+        // But not when a person said more meanwhile.
+        let given = json!({ "title": "Later", "assigneeAgentId": w.writer });
+        let later = w.files_task(&w.ann, given).await;
+        w.alters(&w.ann, later, json!({ "status": "backlog" }))
+            .await;
+        let said = json!({ "body": "Please start after all." });
+        w.speaks(&w.ann, later, said).await.unwrap();
+        assert_eq!(w.awaits(later).await.len(), 1);
+        w.on(later).await;
+        assert_eq!(w.status_now(later).await, IssueStatus::InProgress);
         w.end_runs().await;
 
         // Whoever lets go of it has not done it.
