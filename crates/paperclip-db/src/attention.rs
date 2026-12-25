@@ -41,6 +41,7 @@ const TASK: Columns = &[
     "assignee_user_id",
     "conversation_agent_id",
     "conversation_user_id",
+    "created_by_agent_id",
     "created_at",
     "updated_at",
 ];

@@ -86,7 +86,7 @@ async fn asked_by(
     company: Uuid,
     card: &Card,
 ) -> Result<Option<(Uuid, Uuid)>, ApiError> {
-    let Some(task) = card.task.as_ref().and_then(|id| id.parse().ok()) else {
+    let Some(task) = card.task.as_ref().and_then(|id| id.parse::<Uuid>().ok()) else {
         return Ok(None);
     };
     let metadata = &card.body["subject"]["metadata"];
@@ -102,7 +102,12 @@ async fn asked_by(
         Some(agent) => Some(agent),
         // A question of a person is nothing for an agent.
         None if metadata["createdByUserId"].is_string() => None,
-        None => store.get_issue(task).await?.created_by_agent_id,
+        None => {
+            let ids = [task.to_string()];
+            let tasks = store.attention_tasks(company, &ReadScope::System, &ids);
+            let found = tasks.await?.pop_first();
+            found.and_then(|(_, task)| task["created_by_agent_id"].as_str()?.parse().ok())
+        }
     };
     let Some(agent) = agent else {
         return Ok(None);
