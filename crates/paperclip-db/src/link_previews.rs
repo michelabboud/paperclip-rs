@@ -122,8 +122,12 @@ impl Store {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn the_newest_of_each_person_are_kept() {
+    #[test]
+    fn the_newest_of_each_person_are_kept() {
+        sqlx::test_block_on(keep_the_newest());
+    }
+
+    async fn keep_the_newest() {
         let store = Store::connect_memory().await.unwrap();
         let company = store.create_company("Links", "LNK").await.unwrap().id;
         let seen = |title: &str, checked_at: i64| SavedPreview {
