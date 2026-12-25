@@ -401,7 +401,8 @@ async fn try_refresh(
         }
     }
     changed.retain(|change| policy.triggers.count(change.change_kind));
-    if changed.is_empty() && !asked.is_asked() {
+    // A card without a text gets one, also when there is nothing to tell.
+    if changed.is_empty() && !asked.is_asked() && card.document.is_some() {
         card.pending_changes = 0;
         card.pending_hash = None;
         card.changed_at = None;
@@ -606,7 +607,8 @@ async fn try_save_searches(
     // The writer tries the searches next, and is told of these.
     let there = seen(&look(state, &card).await?);
     if let Some(work) = &mut card.work {
-        work.told = there.keys().copied().collect();
+        // It may have tried other searches before.
+        work.told.extend(there.keys());
         work.fingerprint = Some(json!(there));
     }
     let store = &state.store;

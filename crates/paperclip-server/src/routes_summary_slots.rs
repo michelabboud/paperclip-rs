@@ -887,6 +887,52 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_project_with_a_summary_can_be_closed_again() {
+        let w = World::new().await;
+        let (task, works) = w.started_by(&w.ann).await;
+        let _ = w.write_as(&works, task, json!({})).await.unwrap();
+        w.end_runs().await;
+        let by = issue_creator(&w.ann);
+        for private in [true, false, true] {
+            let store = &w.state.store;
+            let set = store.set_project_privacy(w.company, w.project, private, &by);
+            set.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn members_keep_a_task_below_a_writing_task() {
+        let w = World::new().await;
+        let (task, _) = w.started_by(&w.ann).await;
+        w.end_runs().await;
+        let child = w.task("Found on the way", "todo", &w.ann, true).await;
+        w.run(
+            "UPDATE issues SET privacy_parent_issue_id = ? WHERE id = ?",
+            &[&task.to_string(), &child.to_string()],
+        )
+        .await;
+        let (store, by) = (&w.state.store, issue_creator(&w.ann));
+        let (company, project) = (w.company, w.project);
+        store
+            .set_project_privacy(company, project, true, &by)
+            .await
+            .unwrap();
+        let ben = crate::routes_cases::actor_values(&w.ben).1.unwrap();
+        store
+            .insert_project_access_member(company, project, "user", &ben)
+            .await
+            .unwrap();
+        store
+            .set_project_privacy(company, project, false, &by)
+            .await
+            .unwrap();
+        let scope = crate::services::authorization::require_read_scope(&w.ben).unwrap();
+        let both = [task, child].into();
+        let seen = store.readable_issue_ids(company, &scope, &both).await;
+        assert_eq!(seen.unwrap(), [child].into());
+    }
+
+    #[tokio::test]
     async fn only_the_run_on_the_task_writes() {
         let w = World::new().await;
         let (task, works) = w.started_by(&w.ann).await;
