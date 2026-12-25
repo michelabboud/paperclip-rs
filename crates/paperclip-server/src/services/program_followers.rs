@@ -318,8 +318,15 @@ impl Follower {
             };
             shown.insert(task, is_shown);
             if !is_shown {
-                event.payload["body"] = json!(LOW_TRUST_QUARANTINED_BODY);
+                if event.kind == "comment.posted" {
+                    event.payload["body"] = json!(LOW_TRUST_QUARANTINED_BODY);
+                }
                 event.payload["labels"] = json!({});
+                for said in ["reason", "prUrl"] {
+                    if event.payload.get(said).is_some() {
+                        event.payload[said] = json!(LOW_TRUST_QUARANTINED_BODY);
+                    }
+                }
             }
         }
         page.events.retain(|event| {

@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
+use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_agent_instructions::parsed;
 use crate::routes_issues::program_task;
@@ -63,6 +64,10 @@ async fn change(
         only_if,
         most: MOST_LABELS,
     };
+    let holds_it = match actor {
+        Actor::Agent { agent_id, .. } => state.store.holds_claim(issue.id, *agent_id).await?,
+        _ => false,
+    };
     let by = event_actor(&caller, &program);
     to_the_end(async move {
         let (company, store) = (issue.company_id, &state.store);
@@ -70,7 +75,10 @@ async fn change(
         let (labels, seq) = match done {
             LabelsDone::Changed { before, now, seq } => {
                 state.log_bell.ring(company);
-                let details = json!({ "previous": before, "current": now });
+                let mut details = json!({ "previous": before, "current": now });
+                if holds_it {
+                    details["onClaim"] = json!(true);
+                }
                 let details = redact_value(&details);
                 let on = ("issue", issue.id);
                 let action = "issue.kv_labels_updated";

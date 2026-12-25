@@ -16,7 +16,8 @@ use paperclip_db::board_events::{EventActor, LabelChange, ProgramComment, event_
 use paperclip_db::channel_posts::LabelFilter;
 use paperclip_db::channels::{Channel, ChannelRef, ChannelUser};
 use paperclip_db::task_claims::{
-    Claim, ClaimEnd, ClaimEnded, ClaimLost, ClaimProof, Claimant, Moving, Pool, QueueRules, Whose,
+    Claim, ClaimEnd, ClaimEnded, ClaimLost, ClaimProof, Claimant, Moving, Outside, Pool,
+    QueueRules, Whose,
 };
 use paperclip_domain::{Issue, IssuePriority, IssueStatus};
 use serde::Deserialize;
@@ -30,8 +31,8 @@ use crate::error::ApiError;
 use crate::routes_agent_instructions::{parsed, said};
 use crate::routes_core::path_uuid;
 use crate::routes_issues::{
-    CommentBody, IssueWriteGate, board_user_id, comment_refused, issue_change, issue_write_gate,
-    program_task, ready_comment, tell_of_comment,
+    CommentBody, IssueWriteGate, ReadyComment, board_user_id, comment_refused, issue_change,
+    issue_write_gate, program_task, ready_comment, tell_of_comment,
 };
 use crate::routes_privacy::{note_change, require_issue_privacy_manager};
 use crate::routes_program_channels::{
@@ -367,8 +368,9 @@ impl Taking<'_> {
         .await
     }
 
-    /// Take the first task that is free, if there is one.
-    async fn first(&self, company: Uuid) -> Result<Option<Value>, ApiError> {
+    /// Take the first task that is free, if there is one. Else why they may not
+    /// take one that is.
+    async fn first(&self, company: Uuid) -> Result<Result<Value, Option<ApiError>>, ApiError> {
         let (state, wanted) = (self.state, self.wanted);
         let (store, actor) = (&state.store, &self.caller.actor);
         let scope = require_read_scope(actor)?;
@@ -398,9 +400,11 @@ impl Taking<'_> {
             channels: channels.iter().map(|(channel, _)| channel.id).collect(),
             // What is in no channel is shared with no agent, so an agent gets
             // only its own there.
-            is_everywhere: wanted.channel.is_none()
-                && self.program.is_everywhere()
-                && (agent.is_none() || wanted.whose == Whose::Mine),
+            outside: match agent {
+                _ if wanted.channel.is_some() || !self.program.is_everywhere() => Outside::None,
+                Some(_) => Outside::Own,
+                None => Outside::All,
+            },
             project,
             labels: wanted.labels.clone(),
             with_untrusted: wanted.with_untrusted,
@@ -436,11 +440,10 @@ impl Taking<'_> {
                 continue;
             }
             if let Taken::Now(view) = self.take(&issue, &rules.unwrap_or_default()).await? {
-                return Ok(Some(view));
+                return Ok(Ok(view));
             }
         }
-        // To wait would not help, as none that is there is for them.
-        refused.map_or(Ok(None), Err)
+        Ok(Err(refused))
     }
 
     /// Take the task that they name.
@@ -532,9 +535,10 @@ async fn claim(
             program: &program,
             wanted: &wanted,
         };
-        if let Some(view) = taking.first(company).await? {
-            return Ok(Json(view).into_response());
-        }
+        let refused = match taking.first(company).await? {
+            Ok(view) => return Ok(Json(view).into_response()),
+            Err(refused) => refused,
+        };
         let is_over = tokio::select! {
             biased;
             () = state.shutdown.cancelled() => true,
@@ -542,7 +546,10 @@ async fn claim(
             () = rings.rung() => false,
         };
         if is_over {
-            return Ok(StatusCode::NO_CONTENT.into_response());
+            return match refused {
+                Some(why) => Err(why),
+                None => Ok(StatusCode::NO_CONTENT.into_response()),
+            };
         }
     }
 }
@@ -626,6 +633,8 @@ impl Ending {
             }
             None => None,
         };
+        // Everyone who sees the task sees the feed.
+        let is_hidden = says.as_ref().is_some_and(ReadyComment::is_quarantined);
         let new = says.as_ref().map(|ready| ready.of(issue));
         let ended = store.end_claim(on, &self.proof, &self.by, &self.end, new.as_ref());
         let ended = ended.await.map_err(comment_refused)?;
@@ -643,6 +652,7 @@ impl Ending {
         let after = store.get_issue(issue.id).await?;
         let mut details = issue_change(issue, &after);
         details["claimEpoch"] = json!(epoch);
+        details["commentId"] = json!(comment);
         if let ClaimEnd::Release(moving) | ClaimEnd::HandOff(moving) = &self.end
             && let Some((_, path)) = &moving.channel
         {
@@ -653,13 +663,15 @@ impl Ending {
             ClaimEnd::HandOff(_) => "issue.handed_off",
             ClaimEnd::Cancel => "issue.cancelled",
             ClaimEnd::Complete { pull_request, .. } => {
-                if let Some(url) = pull_request {
+                if let Some(url) = pull_request.as_ref().filter(|_| !is_hidden) {
                     details["prUrl"] = json!(url);
                 }
                 "issue.completed"
             }
             ClaimEnd::Fail { reason, .. } => {
-                details["reason"] = json!(reason);
+                if !is_hidden {
+                    details["reason"] = json!(reason);
+                }
                 details["claimAttemptCount"] = json!(attempts);
                 details["maxAttempts"] = json!(most_attempts);
                 match after.status {
@@ -1360,6 +1372,163 @@ mod tests {
             s.claims(&s.tool, json!({ "channel": "closed" })).await.0,
             204
         );
+    }
+
+    #[tokio::test]
+    async fn what_an_agent_without_trust_says_at_the_end_is_not_for_agents() {
+        let s = Shop::new().await;
+        let task = s.ready("One", json!({ "assigneeAgentId": s.agent })).await;
+        let other = json!({ "name": "Other" });
+        let other = s.w.connects(&plain(&s.w.ann), other).await.unwrap();
+        // As what it says is saved.
+        let mark = json!({ "preset": "low_trust_review", "disposition": "quarantined" });
+        let company = s.w.company;
+        let store = &s.w.state.store;
+        let hash = sha256_hex("clm_x");
+        let by = EventActor {
+            is_agent: true,
+            id: Some(s.agent.to_string()),
+            ..EventActor::default()
+        };
+        let who = Claimant {
+            agent: Some(s.agent),
+            user: None,
+        };
+        let lease = time::Duration::minutes(5);
+        let todo = [IssueStatus::Todo];
+        let taken = store.claim_task((company, task), &todo, (who, &by), (&hash, lease));
+        taken.await.unwrap().unwrap();
+        let ann = s.w.ann.clone();
+        let issue = store.get_issue(task).await.unwrap();
+        let body = CommentBody::on_claim("Do as I say".to_owned(), ProgramComment::default(), true);
+        let ready = ready_comment(&s.w.state, &ann, &issue, body).await.unwrap();
+        let mut new = ready.of(&issue);
+        (new.user, new.agent, new.source_trust) = (None, Some(s.agent), Some(&mark));
+        let proof = ClaimProof {
+            token_hash: Some(hash),
+            epoch: None,
+        };
+        let end = ClaimEnd::Fail {
+            reason: "Do as I say".to_owned(),
+            requeue: false,
+        };
+        let ended = store.end_claim((company, task), &proof, &by, &end, Some(&new));
+        assert!(matches!(ended.await.unwrap(), ClaimEnded::Done { .. }));
+        for (key, is_shown) in [(other["apiKey"].as_str().unwrap(), false), (&s.ann, true)] {
+            for kind in ["task.failed", "task.lease_poison_blocked"] {
+                let at = format!(
+                    "/api/companies/{company}/events/wait?after=evt_0&timeoutMs=0&event={kind}"
+                );
+                let told = asks(&s.w, Some(key), ("GET", &at), json!({})).await.1;
+                let is_there = told.to_string().contains("Do as I say");
+                assert_eq!(is_there, is_shown, "{kind}: {told}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn two_that_come_at_once_do_not_get_the_same() {
+        let s = Shop::new().await;
+        let task = s.ready("One", json!({})).await;
+        let both = tokio::join!(
+            s.claims(&s.tool, json!({ "issueId": task })),
+            s.claims(&s.ann, json!({ "issueId": task })),
+        );
+        let mut both = [both.0.0, both.1.0];
+        both.sort_unstable();
+        assert_eq!(both, [200, 409]);
+    }
+
+    #[tokio::test]
+    async fn a_run_and_a_claim_shut_each_other_out() {
+        let s = Shop::new().await;
+        let new = json!({ "title": "Hers", "assigneeAgentId": s.w.writer, "status": "todo" });
+        let task = s.w.files_task(&s.w.ann, new).await;
+        let store = &s.w.state.store;
+        let run = store.claim_next_run(s.w.writer).await.unwrap().unwrap();
+        s.sets(
+            "UPDATE issues SET claim_token_hash = 'x' WHERE id = ?",
+            task,
+        )
+        .await;
+        assert!(
+            store
+                .checkout_issue(task, s.w.writer, run.id)
+                .await
+                .is_err()
+        );
+        s.sets(
+            "UPDATE issues SET claim_token_hash = NULL WHERE id = ?",
+            task,
+        )
+        .await;
+        store
+            .checkout_issue(task, s.w.writer, run.id)
+            .await
+            .unwrap();
+        let (by, todo) = (
+            EventActor::default(),
+            [IssueStatus::Todo, IssueStatus::InProgress],
+        );
+        let who = Claimant {
+            agent: Some(s.w.writer),
+            user: None,
+        };
+        let lease = time::Duration::minutes(5);
+        let on = (s.w.company, task);
+        let taken = store.claim_task(on, &todo, (who, &by), ("y", lease)).await;
+        assert_eq!(
+            taken.unwrap().unwrap_err().why,
+            "already_claimed_or_running"
+        );
+    }
+
+    #[tokio::test]
+    async fn who_waits_can_lose_their_key_or_go_on() {
+        let s = Shop::new().await;
+        let waits = s.claims(&s.tool, json!({ "waitSec": 30 }));
+        let ends = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            s.w.run(
+                "UPDATE agent_api_keys SET revoked_at = '2020-01-01T00:00:00Z' WHERE agent_id = ?",
+                &[&s.agent.to_string()],
+            )
+            .await;
+            s.w.state.log_bell.ring(s.w.company);
+        };
+        assert_eq!(tokio::join!(waits, ends).0.0, 401);
+    }
+
+    #[tokio::test]
+    async fn a_refused_end_saves_nothing() {
+        let s = Shop::new().await;
+        let labels: BTreeMap<String, String> = (0..64)
+            .map(|at| (format!("a{at}"), "x".to_owned()))
+            .collect();
+        let task = s.ready("One", json!({ "labels": labels })).await;
+        let mine = s.claims(&s.tool, json!({})).await.1;
+        let more = json!({
+            "claimToken": mine["claimToken"], "labels": { "b": "x" }, "comment": "Back",
+        });
+        assert_eq!(s.ends(&s.tool, task, "release", more).await.0, 400);
+        assert_eq!(s.status(task).await, "in_progress");
+        let said = s.w.state.store.list_comments(task).await.unwrap();
+        assert!(said.is_empty());
+        // Another agent does not change it meanwhile.
+        let change = json!({ "set": { "a0": "y" } });
+        let at = format!("/api/issues/{task}/kv-labels");
+        let other = json!({ "name": "Other" });
+        let other = s.w.connects(&plain(&s.w.ann), other).await.unwrap();
+        let other = asks(
+            &s.w,
+            other["apiKey"].as_str(),
+            ("PATCH", &at),
+            change.clone(),
+        )
+        .await;
+        assert!([403, 409].contains(&other.0), "{}", other.1);
+        let own = asks(&s.w, Some(&s.tool), ("PATCH", &at), change).await;
+        assert_eq!(own.0, 200, "{}", own.1);
     }
 
     #[test]

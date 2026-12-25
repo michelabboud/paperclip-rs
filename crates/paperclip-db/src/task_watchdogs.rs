@@ -169,6 +169,8 @@ const GOES_ON: &str = "(EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.issue_id 
        WHERE w.company_id = (SELECT i.company_id FROM issues i WHERE i.id = sub.id) \
          AND w.status IN ('queued', 'deferred_issue_execution') \
          AND json_extract(w.payload, '$.issueId') = sub.id) \
+     OR EXISTS (SELECT 1 FROM issues i WHERE i.id = sub.id \
+       AND i.claim_token_hash IS NOT NULL) \
      OR EXISTS (SELECT 1 FROM task_monitors m WHERE m.issue_id = sub.id \
        AND m.next_check_at IS NOT NULL))";
 

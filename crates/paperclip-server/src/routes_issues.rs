@@ -2431,6 +2431,12 @@ pub(crate) struct ReadyComment {
 }
 
 impl ReadyComment {
+    /// An agent without trust says it, so that it is not for all to read.
+    pub(crate) fn is_quarantined(&self) -> bool {
+        let trust = self.trust.source_trust.as_ref();
+        trust.is_some_and(|trust| trust["disposition"] == "quarantined")
+    }
+
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
@@ -2580,7 +2586,13 @@ pub(crate) async fn ready_comment(
         IssueWriteGate::ReadDenied => return Err(ApiError::not_found("issue not found")),
         IssueWriteGate::WriteDenied(message) => return Err(ApiError::forbidden(message)),
     }
-    if !body.is_on_claim {
+    // Work on a task that is theirs for now is no talk on tasks of others.
+    let holds_it = match actor {
+        Actor::Agent { agent_id, .. } => state.store.holds_claim(issue.id, *agent_id).await?,
+        _ => false,
+    };
+    let is_on_claim = body.is_on_claim || holds_it;
+    if !is_on_claim {
         task_giving::may_reach(state, actor, issue.company_id, Some(issue)).await?;
     }
     let context = IssueTrustContext {
@@ -2616,7 +2628,7 @@ pub(crate) async fn ready_comment(
         resume: body.resume,
         interrupt: body.interrupt,
         program: body.program,
-        is_on_claim: body.is_on_claim,
+        is_on_claim,
     })
 }
 

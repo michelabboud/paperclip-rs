@@ -171,10 +171,7 @@ pub(crate) async fn may_reach(
             Some(run) => store.get_run(*run).await?.issue_id == Some(task.id),
             None => task.assignee_agent_id == Some(*agent_id),
         };
-        if is_at_work_on
-            || store.holds_claim(task.id, *agent_id).await?
-            || store.is_made_by(task.id, *agent_id, *run_id).await?
-        {
+        if is_at_work_on || store.is_made_by(task.id, *agent_id, *run_id).await? {
             return Ok(());
         }
     }

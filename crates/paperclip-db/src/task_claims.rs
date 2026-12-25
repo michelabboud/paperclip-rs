@@ -48,14 +48,22 @@ pub enum Whose {
     Either,
 }
 
+/// Which of the tasks that are in no channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outside {
+    None,
+    /// Those that they have already.
+    Own,
+    All,
+}
+
 /// Which tasks somebody would take.
 #[derive(Debug, Clone)]
 pub struct Pool {
     pub statuses: Vec<IssueStatus>,
     pub whose: Whose,
     pub channels: Vec<Uuid>,
-    /// Those that are in no channel too.
-    pub is_everywhere: bool,
+    pub outside: Outside,
     pub project: Option<Uuid>,
     pub labels: Vec<LabelFilter>,
     /// Those that an agent without trust made too.
@@ -383,10 +391,13 @@ impl Store {
         if pool.whose != Whose::Nobodys {
             binds.extend([agent.clone(), user.clone()]);
         }
-        let outside = if pool.is_everywhere {
-            "i.channel_id IS NULL OR "
-        } else {
-            ""
+        let outside = match pool.outside {
+            Outside::None => String::new(),
+            Outside::Own => {
+                binds.extend([agent.clone(), user.clone()]);
+                format!("(i.channel_id IS NULL AND {mine}) OR ")
+            }
+            Outside::All => "i.channel_id IS NULL OR ".to_owned(),
         };
         sql.push_str(&format!(
             " AND ({outside}i.channel_id IN (SELECT value FROM JSON_EACH(?))) \
@@ -560,6 +571,14 @@ impl Store {
                 return Ok(ClaimEnded::WaitsForTool(parse_uuid("id", &id)?));
             }
         }
+        // What they say is told with the end of the claim too.
+        let trust = comment.and_then(|new| new.source_trust);
+        let mark = |mut payload: Value| {
+            if trust.is_some_and(|trust| trust["disposition"] == "quarantined") {
+                payload["quarantined"] = json!(true);
+            }
+            payload
+        };
         let comment = match comment {
             Some(new) => Some(Self::create_comment_on(&mut tx, new).await?),
             None => None,
@@ -623,12 +642,14 @@ impl Store {
                     let stamp = fmt_time(now());
                     sqlx::query(
                         "INSERT INTO issue_work_products (id, company_id, project_id, issue_id, \
-                           type, provider, url, title, status, created_at, updated_at) \
+                           type, provider, url, title, status, source_trust, created_at, \
+                           updated_at) \
                          SELECT ?, company_id, project_id, id, 'pull_request', 'github', ?, \
-                           'Pull Request', 'ready_for_review', ?, ? FROM issues WHERE id = ?",
+                           'Pull Request', 'ready_for_review', ?, ?, ? FROM issues WHERE id = ?",
                     )
                     .bind(new_id().to_string())
                     .bind(url.clone())
+                    .bind(trust.map(super::p10_encode).transpose()?)
                     .bind(stamp.clone())
                     .bind(stamp)
                     .bind(task.to_string())
@@ -640,7 +661,7 @@ impl Store {
                 if let Some(url) = pull_request {
                     payload["prUrl"] = json!(told(url));
                 }
-                tell_on(&mut tx, on, by, "task.completed", payload).await?
+                tell_on(&mut tx, on, by, "task.completed", mark(payload)).await?
             }
             ClaimEnd::Fail { reason, requeue } => {
                 let is_requeued = *requeue && held.attempts < held.most_attempts;
@@ -655,7 +676,7 @@ impl Store {
                     "claimAttemptCount": held.attempts,
                     "requeued": is_requeued,
                 });
-                let told_failed = tell_on(&mut tx, on, by, "task.failed", payload).await?;
+                let told_failed = tell_on(&mut tx, on, by, "task.failed", mark(payload)).await?;
                 if is_requeued {
                     tell_ready_on(&mut tx, on, by).await?.unwrap_or(told_failed)
                 } else {
@@ -664,6 +685,7 @@ impl Store {
                         "claimAttemptCount": held.attempts,
                         "maxAttempts": held.most_attempts,
                     });
+                    let payload = mark(payload);
                     tell_on(&mut tx, on, by, "task.lease_poison_blocked", payload).await?
                 }
             }
@@ -682,21 +704,32 @@ impl Store {
     /// which companies. What was tried too often is blocked.
     pub async fn expire_claims(&self) -> StoreResult<BTreeSet<Uuid>> {
         let mut companies = BTreeSet::new();
+        // One that cannot be taken back does not hold up the others.
+        let mut failed = BTreeSet::new();
         loop {
             let due = sqlx::query(
                 "SELECT id, company_id FROM issues WHERE claim_token_hash IS NOT NULL \
-                 AND claim_lease_expires_at <= ? ORDER BY claim_lease_expires_at \
+                 AND claim_lease_expires_at <= ? \
+                 AND id NOT IN (SELECT value FROM JSON_EACH(?)) ORDER BY claim_lease_expires_at \
                  LIMIT CAST(? AS INTEGER)",
             )
             .bind(fmt_time(now()))
+            .bind(id_list(failed.iter()))
             .bind(ONE_SWEEP)
             .fetch_all(self.pool())
             .await?;
             for row in &due {
                 let task = parse_uuid("id", &text(row, "id")?)?;
                 let company = parse_uuid("company_id", &text(row, "company_id")?)?;
-                self.expire_claim(company, task).await?;
-                companies.insert(company);
+                match self.expire_claim(company, task).await {
+                    Ok(()) => {
+                        companies.insert(company);
+                    }
+                    Err(err) => {
+                        tracing::error!(%err, %task, "a task is not taken back in time");
+                        failed.insert(task);
+                    }
+                }
             }
             if i64::try_from(due.len()).unwrap_or(ONE_SWEEP) < ONE_SWEEP {
                 return Ok(companies);

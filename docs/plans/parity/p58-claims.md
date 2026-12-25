@@ -17,19 +17,21 @@ Migration 0168: two triggers, of which one ends a claim when somebody else moves
 who follows the log.
 
 **Decisions.**
-- **CL-a** Agents get tasks of nobody only from channels, which share them. Elsewhere they take by name what they may change. In TS they get all
+- **CL-a** Agents get tasks of nobody only from channels, which share them. Elsewhere they get their own, and take by name what they may change. In TS they get all
   that they can read.
 - **CL-b** An agent without trust takes nothing that is not its own.
 - **CL-c** Who changes the state of a task or gives it to somebody else ends the claim. In TS the holder can still complete it.
 - **CL-d** After somebody took up a blocked or closed task again, attempts are counted from the start. In TS it is blocked again at the next
   failure.
 - **CL-e** `task.unblocked` does not say which task was done, as not everyone who reads one reads the other.
-- **CL-f** What is said when a claim ends does not count as talk on tasks of others, for which agents have a limit.
+- **CL-f** What the holder of a claim says and which labels they change does not count as talk on tasks of others, for which agents have a limit.
 - **CL-g** A run cannot check out a task that somebody has, and other agents cannot change it. Its holder can also change its labels.
 - **CL-h** Tasks in channels that were put away are only taken by name.
+- **CL-j** What an agent without trust says when it ends a claim is marked in the log as its comments are, and is not in the feed.
+- **CL-k** Whoever waits is told only at the end that they may not take what is there, as something else can come.
 - **CL-i** That claims run out is in the feed too. One waits at most two minutes for a task, and the key is checked again at each look.
 
-**Not here.** Moving a task to another channel on release, results with schemas, and reviews that have to be there before a task is done: these
-are refused or not in this server yet. Assigning, handing off, cancelling, reopening and dependencies come next.
+**Not here.** Results with schemas, and reviews that have to be there before a task is done: these
+are refused or not in this server yet. Moving a task on release, assigning, handing off, cancelling, reopening and dependencies are in P59.
 
 **Checks.** Tests in `routes_task_claims.rs`.
