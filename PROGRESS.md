@@ -722,3 +722,6 @@
 - 2026-12-25 — templates for work on cases, inbox rules for agents and
   managed agent profiles (W4-36, W4-37, W4-31). Reviewed; all tests but the
   seven stale pins pass.
+- 2026-12-25 — one list of what waits for a person (W4-17, W4-13), and queues,
+  urgency and a shelf for it (W4-14, W4-15). Reviewed; all tests but the
+  seven stale pins pass.

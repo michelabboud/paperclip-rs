@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- One list shows all that waits for a person: approvals, questions, decisions,
+  reviews, blocked work, failed runs, budgets and more. Each entry says why it
+  is there and what can be done.
+- What waits can be sorted into queues, given a time by which to decide, put
+  off, kept in sight or laid aside.
 - Templates for work on cases, each with a name and a text.
 - A person says which agents may tidy their inbox.
 - A company can keep profiles of the Claude agents that it set up at
