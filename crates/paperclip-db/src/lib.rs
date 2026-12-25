@@ -74,6 +74,7 @@ pub mod task_worktrees;
 pub mod tree_control;
 pub mod workflows;
 pub mod workspace_choice;
+pub mod workspace_files;
 mod workspace_leases;
 pub mod workspace_operations;
 pub mod workspace_repositories;
