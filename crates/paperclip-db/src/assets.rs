@@ -17,6 +17,10 @@ const COLUMNS: &str = "id, company_id, provider, object_key, content_type, byte_
                        original_filename, created_by_agent_id, created_by_user_id, created_at, \
                        updated_at";
 
+/// Where logos are kept, below their company.
+pub const LOGOS: &str = "assets/companies";
+pub const NO_LOGO: &str = "A company logo is a picture of its own; upload a logo asset";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Asset {
@@ -84,6 +88,15 @@ async fn is_attached_on(conn: &mut AnyConnection, id: &str) -> StoreResult<bool>
         .fetch_optional(&mut *conn)
         .await?;
     Ok(found.is_some())
+}
+
+impl Asset {
+    /// Whether it was uploaded as a logo. All may see one, and it is deleted
+    /// with the next, so no other file can be one.
+    pub fn is_logo(&self) -> bool {
+        let begin = format!("{}/{LOGOS}/", self.company_id);
+        self.content_type.starts_with("image/") && self.object_key.starts_with(&begin)
+    }
 }
 
 impl Store {
@@ -208,13 +221,8 @@ impl Store {
                 let asset = asset_on(&mut tx, logo).await?;
                 let asset = asset.filter(|asset| asset.company_id == company);
                 let asset = asset.ok_or_else(|| StoreError::NotFound(format!("asset {logo}")))?;
-                // It is deleted with the next logo, and others read it.
-                if !asset.content_type.starts_with("image/")
-                    || is_attached_on(&mut tx, logo).await?
-                {
-                    return Err(StoreError::Conflict(
-                        "A company logo is a picture of its own; upload a logo asset".to_owned(),
-                    ));
+                if !asset.is_logo() || is_attached_on(&mut tx, logo).await? {
+                    return Err(StoreError::Conflict(NO_LOGO.to_owned()));
                 }
             }
             if before != logo {
@@ -239,10 +247,13 @@ impl Store {
                     && !is_attached_on(&mut tx, &before).await?
                 {
                     gone = asset_on(&mut tx, &before).await?;
-                    sqlx::query("DELETE FROM assets WHERE id = ?")
-                        .bind(before)
-                        .execute(&mut *tx)
-                        .await?;
+                    gone = gone.filter(Asset::is_logo);
+                    if gone.is_some() {
+                        sqlx::query("DELETE FROM assets WHERE id = ?")
+                            .bind(before)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
                 }
             }
         }

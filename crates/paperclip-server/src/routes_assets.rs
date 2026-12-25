@@ -9,7 +9,7 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
-use paperclip_db::assets::{Asset, Branding, Doer};
+use paperclip_db::assets::{Asset, Branding, Doer, NO_LOGO};
 use paperclip_db::fmt_time;
 use paperclip_domain::{AgentRole, Company, new_id, now};
 use serde_json::{Value, json};
@@ -21,6 +21,7 @@ use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_core::path_uuid;
 use crate::routes_issues::board_user_id;
+use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::authorization::require_read_scope;
 use crate::services::storage::{PROVIDER, Storage, namespace};
 use crate::services::{file_types, svg};
@@ -29,6 +30,7 @@ use crate::services::{file_types, svg};
 const FORM: usize = 1024 * 1024;
 const MOST_NAMESPACE: usize = 120;
 const MOST_NAME: usize = 255;
+/// Below `assets`, as the database knows it.
 const LOGOS: &str = "companies";
 const LOGO_TYPES: [&str; 6] = [
     "image/png",
@@ -155,7 +157,7 @@ async fn keep(
 ) -> Result<Response, ApiError> {
     let mut bytes = file.bytes;
     if file.kind == file_types::SVG {
-        let clean = svg::clean(&bytes);
+        let clean = blocking(move || Ok(svg::clean(&bytes))).await?;
         let clean = clean.ok_or_else(|| ApiError::validation("SVG could not be sanitized"))?;
         bytes = clean.into_bytes();
     }
@@ -224,6 +226,7 @@ async fn upload_file(
     let company = path_uuid(&company)?;
     actor.require_company(company)?;
     let config = &state.config;
+    Storage::of(config)?;
     let file = read_form(form, config.attachment_max_bytes, "File").await?;
     let space = file.namespace.as_deref().map_or("general", str::trim);
     if !is_namespace(space) {
@@ -237,7 +240,7 @@ async fn upload_file(
             "Unsupported file type: {kind}"
         )));
     }
-    keep(&state, &actor, company, &space, file).await
+    to_the_end(async move { keep(&state, &actor, company, &space, file).await }).await
 }
 
 async fn upload_logo(
@@ -248,6 +251,7 @@ async fn upload_logo(
 ) -> Result<Response, ApiError> {
     let company = path_uuid(&company)?;
     actor.require_company(company)?;
+    Storage::of(&state.config)?;
     let file = read_form(form, state.config.attachment_max_bytes, "Image").await?;
     let kind = &file.kind;
     if !LOGO_TYPES.contains(&kind.as_str()) {
@@ -256,7 +260,7 @@ async fn upload_logo(
             "Unsupported image type: {kind}"
         )));
     }
-    keep(&state, &actor, company, LOGOS, file).await
+    to_the_end(async move { keep(&state, &actor, company, LOGOS, file).await }).await
 }
 
 /// Whether a caller of its company may read a file: that of a task or case
@@ -521,6 +525,28 @@ pub(crate) fn logo_id(value: &Value) -> Result<Option<Uuid>, ApiError> {
     Ok(id)
 }
 
+/// Whether the caller may make this file the logo of a company.
+pub(crate) async fn require_logo(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    logo: Uuid,
+) -> Result<(), ApiError> {
+    let missing = || ApiError::not_found("Logo asset not found");
+    let asset = readable_asset(state, actor, logo).await;
+    let asset = asset.map_err(|err| match err {
+        ApiError::NotFound(_) => missing(),
+        err => err,
+    })?;
+    if asset.company_id != company {
+        return Err(missing());
+    }
+    match asset.is_logo() {
+        true => Ok(()),
+        false => Err(ApiError::validation(NO_LOGO)),
+    }
+}
+
 /// Change the name, the words on it or the logo of a company, and give it as
 /// it is then. The caller was let in before.
 pub(crate) async fn change_branding(
@@ -531,29 +557,26 @@ pub(crate) async fn change_branding(
     details: &Value,
 ) -> Answer {
     if let Some(Some(logo)) = change.logo {
-        let missing = || ApiError::not_found("Logo asset not found");
-        let asset = readable_asset(state, actor, logo).await;
-        let asset = asset.map_err(|err| match err {
-            ApiError::NotFound(_) => missing(),
-            err => err,
+        require_logo(state, actor, company, logo).await?;
+    }
+    let (at, by) = (state.clone(), doer(actor));
+    let (change, details) = (change.clone(), details.clone());
+    to_the_end(async move {
+        let gone = at.store.rebrand_company(company, &change, &by, &details);
+        let gone = gone.await.map_err(|err| match err {
+            paperclip_db::StoreError::Conflict(why) => ApiError::validation(why),
+            err => err.into(),
         })?;
-        if asset.company_id != company {
-            return Err(missing());
+        // The change is made, whether or not the old file can go.
+        if let Some(gone) = gone
+            && let Ok(storage) = Storage::of(&at.config)
+        {
+            storage.forget(company, &gone.object_key).await;
         }
-    }
-    let store = &state.store;
-    let by = doer(actor);
-    let gone = store.rebrand_company(company, change, &by, details);
-    let gone = gone.await.map_err(|err| match err {
-        paperclip_db::StoreError::Conflict(why) => ApiError::validation(why),
-        err => err.into(),
-    })?;
-    if let Some(gone) = gone {
-        Storage::of(&state.config)?
-            .forget(company, &gone.object_key)
-            .await;
-    }
-    let company = store.get_company(company).await?;
+        Ok(())
+    })
+    .await?;
+    let company = state.store.get_company(company).await?;
     Ok(Json(company_with_logo(state, &company).await?))
 }
 
@@ -592,6 +615,14 @@ mod tests {
         bytes: &[u8],
         more: &[(&str, &str)],
     ) -> Result<Multipart, MultipartRejection> {
+        let request = axum::http::Request::post("/")
+            .header("content-type", "multipart/form-data; boundary=x")
+            .body(Body::from(form_bytes(name, kind, bytes, more)))
+            .unwrap();
+        Multipart::from_request(request, &()).await
+    }
+
+    fn form_bytes(name: &str, kind: &str, bytes: &[u8], more: &[(&str, &str)]) -> Vec<u8> {
         let mut body = Vec::new();
         for (key, value) in more {
             let field = "--x\r\ncontent-disposition: form-data; name=";
@@ -601,11 +632,7 @@ mod tests {
         body.extend(format!("{field}\"{name}\"\r\ncontent-type: {kind}\r\n\r\n").into_bytes());
         body.extend(bytes);
         body.extend(b"\r\n--x--\r\n");
-        let request = axum::http::Request::post("/")
-            .header("content-type", "multipart/form-data; boundary=x")
-            .body(Body::from(body))
-            .unwrap();
-        Multipart::from_request(request, &()).await
+        body
     }
 
     async fn told(answer: Response) -> (u16, HeaderMap, Vec<u8>) {
@@ -824,6 +851,183 @@ mod tests {
         let logo = json!({ "logoAssetId": draft["assetId"] });
         assert_eq!(status_of(w.brands(&w.ben, logo.clone()).await), 404);
         assert_eq!(status_of(w.brands(&w.ann, logo).await), 422);
+        w.no_files().await;
+    }
+
+    #[tokio::test]
+    async fn only_what_was_uploaded_as_a_logo_becomes_one() {
+        let w = World::new().await;
+        let png = ("a.png", "image/png", PNG);
+        let closed = w.task("Closed", "todo", &w.ann, true).await;
+        let folder = w.state.config.storage_dir.clone().unwrap();
+        for space in [
+            format!("issues/{closed}").as_str(),
+            "issues/drafts",
+            "profiles/ann",
+            "general",
+            "companiesx",
+        ] {
+            let file = w.puts(&w.ann, Some(space), png).await.unwrap();
+            let logo = json!({ "logoAssetId": file["assetId"] });
+            assert_eq!(status_of(w.brands(&w.ann, logo).await), 422, "{space}");
+            // One from before this rule stays when another takes its place.
+            w.run(
+                "INSERT INTO company_logos (id, company_id, asset_id, created_at, updated_at) \
+                 VALUES ('l', ?, ?, 'x', 'x')",
+                &[&w.company.to_string(), file["assetId"].as_str().unwrap()],
+            )
+            .await;
+            let none = json!({ "logoAssetId": null });
+            let shown = w.brands(&w.ann, none).await.unwrap().0;
+            assert_eq!(shown["logoAssetId"], Value::Null);
+            assert!(folder.join(file["objectKey"].as_str().unwrap()).exists());
+            assert!(w.fetches(&w.ann, &file, None).await.is_ok(), "{space}");
+        }
+        w.no_files().await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_reads_the_drafts_of_whom_it_works_for() {
+        let w = World::new().await;
+        let agent = |person: &Actor| Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: board_user_id(person),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let png = ("a.png", "image/png", PNG);
+        let (for_ann, for_ben) = (agent(&w.ann), agent(&w.ben));
+        let draft = w.puts(&for_ann, Some("issues/drafts"), png).await.unwrap();
+        assert_eq!(draft["createdByAgentId"], json!(w.writer));
+        assert!(w.fetches(&for_ann, &draft, None).await.is_ok());
+        assert!(w.fetches(&w.ann, &draft, None).await.is_ok());
+        for other in [&for_ben, &w.ben] {
+            assert_eq!(status_of(w.fetches(other, &draft, None).await), 404);
+        }
+        // Another company has nothing of this one.
+        let company = w.state.store.create_company("Other", "OTH").await;
+        let stranger = Actor::Agent {
+            agent_id: w.writer,
+            company_id: company.unwrap().id,
+            responsible_user_id: board_user_id(&w.ann),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let open = w.puts(&w.ann, Some("general"), png).await.unwrap();
+        assert_eq!(status_of(w.fetches(&stranger, &open, None).await), 404);
+        w.no_files().await;
+    }
+
+    /// The answer of the server itself, to who sits at it.
+    async fn asked(app: axum::Router, method: &str, path: &str, body: Vec<u8>) -> Response {
+        use tower::ServiceExt;
+        let kind = match method {
+            "POST" => "multipart/form-data; boundary=x",
+            _ => "application/json",
+        };
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("content-type", kind)
+            .body(Body::from(body))
+            .unwrap();
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 77], 4152));
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        app.oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_file_may_be_as_large_as_the_setting_says() {
+        const MOST: usize = 3 * 1024 * 1024;
+        let mut w = World::new().await;
+        w.state.config.attachment_max_bytes = MOST as u64;
+        let path = format!("/api/companies/{}/logo", w.company);
+        for (size, status) in [(MOST, 201), (MOST + 1, 422), (MOST + 2 * FORM, 422)] {
+            let app = routes(MOST as u64).with_state(w.state.clone());
+            let png = ("a.png", "image/png", vec![1; size]);
+            let body = form_bytes(png.0, png.1, &png.2, &[]);
+            let answer = asked(app, "POST", &path, body).await;
+            assert_eq!(answer.status().as_u16(), status, "{size}");
+        }
+        w.no_files().await;
+    }
+
+    #[tokio::test]
+    async fn a_logo_comes_with_other_changes_of_a_company() {
+        let w = World::new().await;
+        let png = ("a.png", "image/png", PNG);
+        let logo = w.puts(&w.ann, None, png).await.unwrap();
+        let other = w.puts(&w.ann, Some("general"), png).await.unwrap();
+        let path = format!("/api/companies/{}", w.company);
+        let change = async |body: Value| {
+            let app = crate::routes_core::routes().with_state(w.state.clone());
+            let body = body.to_string().into_bytes();
+            let (status, _, body) = told(asked(app, "PATCH", &path, body).await).await;
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        };
+        let body = json!({ "name": "New", "logoAssetId": logo["assetId"] });
+        let (status, shown) = change(body).await;
+        assert_eq!((status, &shown["name"]), (200, &json!("New")));
+        assert_eq!(shown["logoAssetId"], logo["assetId"]);
+        // Nothing changes when the logo cannot be one.
+        let body = json!({ "name": "Newer", "logoAssetId": other["assetId"] });
+        assert_eq!(change(body).await.0, 422);
+        let (_, shown) = change(json!({ "logoAssetId": null })).await;
+        assert_eq!(
+            (&shown["name"], &shown["logoAssetId"]),
+            (&json!("New"), &Value::Null)
+        );
+        w.no_files().await;
+    }
+
+    #[tokio::test]
+    async fn an_invite_shows_the_logo_while_it_is_open() {
+        use sha2::{Digest, Sha256};
+        let w = World::new().await;
+        let hash = Sha256::digest(b"token");
+        let hash = hash.iter().map(|byte| format!("{byte:02x}"));
+        let hash = hash.collect::<String>();
+        let until = now() + time::Duration::hours(1);
+        let store = &w.state.store;
+        let company = Some(w.company);
+        let invite = store.create_invite(company, "company_join", &hash, "both", None, until, None);
+        invite.await.unwrap();
+        let status = async |token: &str| {
+            let app = crate::routes_access::routes().with_state(w.state.clone());
+            let path = format!("/api/invites/{token}/logo");
+            told(asked(app, "GET", &path, Vec::new()).await).await
+        };
+        assert_eq!(status("token").await.0, 404);
+        let logo = w.puts(&w.ann, None, ("a.png", "image/png", PNG)).await;
+        let logo = json!({ "logoAssetId": logo.unwrap()["assetId"] });
+        assert!(w.brands(&w.ann, logo).await.is_ok());
+        let (code, headers, bytes) = status("token").await;
+        assert_eq!((code, bytes.as_slice()), (200, PNG));
+        assert_eq!(headers["content-type"], "image/png");
+        assert_eq!(status("other").await.0, 404);
+        for (close, open) in [
+            (
+                "UPDATE invites SET revoked_at = '2026-01-01T00:00:00.000Z'",
+                "UPDATE invites SET revoked_at = NULL",
+            ),
+            (
+                "UPDATE invites SET accepted_at = '2026-01-01T00:00:00.000Z'",
+                "UPDATE invites SET accepted_at = NULL",
+            ),
+            (
+                "UPDATE invites SET expires_at = '2026-01-01T00:00:00.000Z'",
+                "UPDATE invites SET expires_at = '2999-01-01T00:00:00.000Z'",
+            ),
+        ] {
+            w.run(close, &[]).await;
+            assert_eq!(status("token").await.0, 404, "{close}");
+            w.run(open, &[]).await;
+            assert_eq!(status("token").await.0, 200, "{open}");
+        }
         w.no_files().await;
     }
 

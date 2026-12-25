@@ -37,7 +37,7 @@ use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_agent_instructions::{owner_of, reads_instructions, require_host_right};
 use crate::routes_agent_settings::{fingerprint, settings_as_read};
-use crate::routes_assets::{change_branding, company_with_logo, logo_id, with_logo};
+use crate::routes_assets::{change_branding, company_with_logo, logo_id, require_logo, with_logo};
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
 use crate::services::agent_config::{masked, unmasked};
@@ -449,14 +449,8 @@ async fn patch_company(
     }
     let require_board = opt_bool(&body, "requireBoardApprovalForNewAgents")?;
     let logo = body.get("logoAssetId").map(logo_id).transpose()?;
-    // First, as it can fail.
-    if let Some(logo) = logo {
-        let change = Branding {
-            logo: Some(logo),
-            ..Branding::default()
-        };
-        let details = json!({ "logoAssetId": logo });
-        let _ = change_branding(&state, &actor, cid, &change, &details).await?;
+    if let Some(Some(logo)) = logo {
+        require_logo(&state, &actor, cid, logo).await?;
     }
     let updated = state
         .store
@@ -469,6 +463,16 @@ async fn patch_company(
             require_board,
         )
         .await?;
+    // Last, as the logo before is gone then.
+    if let Some(logo) = logo {
+        let change = Branding {
+            logo: Some(logo),
+            ..Branding::default()
+        };
+        let details = json!({ "logoAssetId": logo });
+        let changed = change_branding(&state, &actor, cid, &change, &details).await?;
+        return ok(changed.0);
+    }
     ok(company_with_logo(&state, &updated).await?)
 }
 

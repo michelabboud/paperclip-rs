@@ -10,6 +10,12 @@ const XLINK: &str = "http://www.w3.org/1999/xlink";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const MOST_NODES: u32 = 200_000;
 const MOST_DEPTH: usize = 200;
+/// The reader needs much more memory and time than the text is long: each
+/// element that declares a namespace copies all that it is within, and each
+/// attribute is compared with all the others of its element.
+const MOST_BYTES: usize = 1024 * 1024;
+const MOST_NAMESPACES: usize = 200;
+const MOST_ATTRIBUTES: usize = 500;
 
 /// What may stay, as in DOMPurify's `svg` and `svgFilters`. Not among it are
 /// scripts, other documents, pictures from elsewhere, animations and `use`.
@@ -78,12 +84,20 @@ const ELEMENTS: [&str; 61] = [
 ];
 
 /// The picture without what could run, load or lead somewhere. None if it is
-/// no SVG.
+/// no SVG, or too much of one.
 pub(crate) fn clean(raw: &[u8]) -> Option<String> {
+    if raw.len() > MOST_BYTES {
+        return None;
+    }
     let raw = std::str::from_utf8(raw).ok()?;
     let raw = raw.trim_start_matches('\u{feff}').trim();
     // An own entity can stand for much text, many times over.
     if raw.contains("<!ENTITY") {
+        return None;
+    }
+    // No `<` can be within an element, so that each of these has one at most.
+    let is_crowded = |part: &str| part.matches('=').count() > MOST_ATTRIBUTES;
+    if raw.matches("xmlns").count() > MOST_NAMESPACES || raw.split('<').any(is_crowded) {
         return None;
     }
     let options = ParsingOptions {
@@ -113,8 +127,10 @@ fn write(node: Node<'_, '_>, space: Option<&str>, depth: usize, out: &mut String
         return Some(());
     }
     if name == "style" {
+        // What is between two texts goes, which makes one of them.
+        let is_text = node.children().all(|child| child.is_text());
         let style: String = node.children().filter_map(|child| child.text()).collect();
-        if !is_safe_style(&style) {
+        if !is_text || !is_safe_style(&style) {
             return Some(());
         }
     }
@@ -249,6 +265,10 @@ mod tests {
             ("<rect style=\"fill:u\\72l(//x.test)\"/>", "<rect></rect>"),
             ("<style>@import '//x.test';</style>", ""),
             ("<style>.a{fill:red}</style>", "<style>.a{fill:red}</style>"),
+            ("<style>@im<!--z-->port '//x.test';</style>", ""),
+            ("<style>.a{fill:u<!--z-->rl(//x.test)}</style>", ""),
+            ("<style>@im<g>z</g>port '//x.test';</style>", ""),
+            ("<style>@im<?z?>port '//x.test';</style>", ""),
             ("<p xmlns=\"http://www.w3.org/1999/xhtml\">x</p>", ""),
             (
                 "<text>a &lt;b&gt; &amp; c</text>",
@@ -275,6 +295,22 @@ mod tests {
             "<g>".repeat(MOST_DEPTH + 1),
             "</g>".repeat(MOST_DEPTH + 1)
         );
+        let spaces = |many: usize| {
+            let spaces = (0..many).map(|n| format!(" xmlns:a{n}=\"u\""));
+            format!("<svg{}/>", spaces.collect::<String>())
+        };
+        let attributes = |many: usize| {
+            let names = (0..many).map(|n| format!(" a{n}=\"\""));
+            format!("<svg><g{}/></svg>", names.collect::<String>())
+        };
+        let long = |many: usize| format!("<svg>{}</svg>", " ".repeat(many - 11));
+        for whole in [
+            spaces(MOST_NAMESPACES),
+            attributes(MOST_ATTRIBUTES),
+            long(MOST_BYTES),
+        ] {
+            assert!(clean(whole.as_bytes()).is_some());
+        }
         for raw in [
             "",
             "not a picture",
@@ -283,8 +319,11 @@ mod tests {
             "<svg xmlns=\"http://www.w3.org/1999/xhtml\"/>",
             "<!DOCTYPE svg [<!ENTITY a \"b\">]><svg>&a;</svg>",
             &deep,
+            &spaces(MOST_NAMESPACES + 1),
+            &attributes(MOST_ATTRIBUTES + 1),
+            &long(MOST_BYTES + 1),
         ] {
-            assert_eq!(clean(raw.as_bytes()), None, "{raw}");
+            assert_eq!(clean(raw.as_bytes()), None, "{raw:.99}");
         }
         assert_eq!(clean(&[0xff, 0xfe]), None);
     }
