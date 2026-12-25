@@ -1411,7 +1411,7 @@ async fn prepare_heartbeat_execution(
     }
     if admission == Admission::Later {
         return Ok(ControlFlow::Break(RunOutcome {
-            run: store.wait_for_money(run.id, now()).await?,
+            run: store.wait_for_money(run.id).await?,
             budget_blocked: true,
         }));
     }

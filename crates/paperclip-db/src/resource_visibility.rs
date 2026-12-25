@@ -478,7 +478,8 @@ fn all_readable(needed: &str, company: &str, issue: &ReadCondition) -> ReadCondi
 
 /// Who may read an approval (TS `approvalReadSqlCondition`): whoever
 /// may read every task it is linked to or names in its payload. A task
-/// that is named but does not exist hides it too.
+/// that is named but does not exist hides it too. What is asked about the
+/// budget of a project is for those who may read that.
 pub(crate) fn approval_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     if *scope == ReadScope::System {
         return ReadCondition {
@@ -497,7 +498,17 @@ pub(crate) fn approval_read_condition(alias: &'static str, scope: &ReadScope) ->
         named("sourceIssueId"),
     );
     let issue = issue_read_condition("i", scope);
-    all_readable(&needed, &format!("{alias}.company_id"), &issue)
+    let project = project_read_condition("j", scope);
+    let of_project = ReadCondition {
+        sql: format!(
+            "NOT (COALESCE(json_extract({alias}.payload, '$.scopeType'), '') = 'project' \
+             AND EXISTS (SELECT 1 FROM projects j WHERE j.company_id = {alias}.company_id \
+               AND j.id = json_extract({alias}.payload, '$.scopeId') AND NOT {}))",
+            project.sql
+        ),
+        binds: project.binds,
+    };
+    all_readable(&needed, &format!("{alias}.company_id"), &issue).and(of_project)
 }
 
 /// Who may read a decision: whoever may read the task it came from and

@@ -8,7 +8,7 @@ use sqlx::any::AnyRow;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
-use super::run_retries::{Ended, USED_BUDGET, follow_on, note_on};
+use super::run_retries::{Ended, USED_BUDGET, WAITS_FOR_MONEY, follow_on, note_on};
 use super::tree_control::interrupt_run;
 use super::{
     RunSettlement, Store, StoreError, StoreResult, cost_exact_cents, cost_spend_cents, fmt_time,
@@ -24,8 +24,6 @@ const NEVER: &str = "9999-01-01T00:00:00.000Z";
 pub const USUAL_WARNING: i64 = 80;
 /// Who decides when nobody does.
 const ITSELF: &str = "budget_service";
-/// How long a run waits when what others hold is in its way.
-const WAIT: Duration = Duration::minutes(1);
 /// After that long nobody books any more what a run that is over cost.
 const LEFT_BEHIND: Duration = Duration::minutes(15);
 /// The most runs that a raise lets go on.
@@ -297,7 +295,7 @@ async fn found_on(conn: &mut AnyConnection, company: &str) -> StoreResult<()> {
             "INSERT INTO budget_policies (id, company_id, scope_type, scope_id, window_kind, \
                amount_cents, warn_percent, unpriced_usage_policy, created_at, updated_at) \
              SELECT t.id, ?, '{scope}', t.id, '{MONTHLY}', t.budget_monthly_cents, \
-               {USUAL_WARNING}, 'allow', t.updated_at, t.updated_at \
+               {USUAL_WARNING}, 'block', t.updated_at, t.updated_at \
              FROM {table} t WHERE t.{whose} = ? AND t.budget_monthly_cents > 0 \
                AND NOT EXISTS (SELECT 1 FROM budget_policies p WHERE p.company_id = ? \
                  AND p.scope_type = '{scope}' AND p.scope_id = t.id \
@@ -423,19 +421,46 @@ pub(super) async fn block_on(
     Ok(over.map(|(budget, used)| budget.block(used)))
 }
 
-/// End what is held for a run: it is booked, or used nothing.
+/// End what is held for a run: it is booked, or used nothing. The first one
+/// that waits for money of the company looks again then.
 pub(super) async fn let_go_on(
     conn: &mut AnyConnection,
     run: &str,
     state: &'static str,
 ) -> StoreResult<()> {
-    sqlx::query(
+    let stamp = fmt_time(now());
+    let done = sqlx::query(
         "UPDATE budget_reservations SET state = ?, settled_at = ? \
-         WHERE run_id = ? AND state = 'held'",
+         WHERE run_id = ? AND state = 'held' AND amount_sub_cents > 0",
     )
     .bind(state)
-    .bind(fmt_time(now()))
+    .bind(stamp.clone())
     .bind(run.to_owned())
+    .execute(&mut *conn)
+    .await?;
+    if done.rows_affected() == 0 {
+        // Nobody waits for nothing.
+        sqlx::query(
+            "UPDATE budget_reservations SET state = ?, settled_at = ? \
+             WHERE run_id = ? AND state = 'held'",
+        )
+        .bind(state)
+        .bind(stamp)
+        .bind(run.to_owned())
+        .execute(conn)
+        .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE heartbeat_runs SET scheduled_retry_at = ? WHERE scheduled_retry_at > ? \
+           AND id = (SELECT w.id FROM heartbeat_runs w JOIN heartbeat_runs r \
+             ON r.company_id = w.company_id WHERE r.id = ? AND w.status = 'scheduled_retry' \
+               AND w.scheduled_retry_reason = ? ORDER BY w.created_at, w.id LIMIT 1)",
+    )
+    .bind(stamp.clone())
+    .bind(stamp)
+    .bind(run.to_owned())
+    .bind(WAITS_FOR_MONEY)
     .execute(conn)
     .await?;
     Ok(())
@@ -452,7 +477,7 @@ async fn close_on(
     sqlx::query(
         "UPDATE approvals SET status = 'approved', decision_note = 'Resolved via budget update', \
            decided_by_user_id = ?, decided_at = ?, updated_at = ? \
-         WHERE status = 'pending' AND id IN (SELECT approval_id FROM budget_incidents \
+         WHERE status IN ('pending', 'revision_requested') AND id IN (SELECT approval_id FROM budget_incidents \
            WHERE policy_id = ? AND threshold_type = ? AND status = 'open')",
     )
     .bind(by.to_owned())
@@ -946,10 +971,10 @@ impl Store {
 
     /// End a run before it did anything, and have it begin again when others may
     /// have given back what they hold.
-    pub async fn wait_for_money(&self, run: Uuid, at: OffsetDateTime) -> StoreResult<HeartbeatRun> {
+    pub async fn wait_for_money(&self, run: Uuid) -> StoreResult<HeartbeatRun> {
         let end = RunSettlement {
             error: Some("Available budget is reserved by unfinished runs. This run begins later."),
-            ended: Some(Ended::ForMoney(at + WAIT)),
+            ended: Some(Ended::ForMoney),
             ..RunSettlement::default()
         };
         self.settle_run_with(run, HeartbeatRunStatus::Cancelled, &end)
@@ -1212,6 +1237,23 @@ impl Store {
         Ok(())
     }
 
+    /// Keep an agent paused until somebody says otherwise, also when a budget
+    /// had paused it before.
+    pub async fn hold_by_hand(&self, agent: Uuid) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE agents SET status = 'paused', pause_reason = 'manual', \
+               paused_at = COALESCE(paused_at, ?), updated_at = ? \
+             WHERE id = ? AND status NOT IN ('terminated', 'pending_approval')",
+        )
+        .bind(stamp.clone())
+        .bind(stamp)
+        .bind(agent.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     /// What is open about a budget for which somebody was asked by this approval.
     pub async fn incident_asked_by(
         &self,
@@ -1321,7 +1363,8 @@ impl Store {
         .await?;
         sqlx::query(
             "UPDATE approvals SET status = ?, decision_note = ?, decided_by_user_id = ?, \
-               decided_at = ?, updated_at = ? WHERE id = ? AND company_id = ? AND status = 'pending'",
+               decided_at = ?, updated_at = ? WHERE id = ? AND company_id = ? \
+               AND status IN ('pending', 'revision_requested')",
         )
         .bind(decided)
         .bind(note.map(str::to_owned))

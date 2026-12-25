@@ -11,8 +11,9 @@
 - A budget that is used up also stops the runs that already work for it. What an agent
   over ACP says it cost so far counts at once. When the budget is raised, each task
   whose run was stopped gets another one.
-- Until now the limit of an agent counted only for the runs of its timer. It counts for
-  all of them after this update, so look at the limits of your agents first.
+- Until now the limit of an agent, and one of the company set with
+  `budget policy-upsert`, counted only for the runs of a timer. They count for all runs
+  after this update, so look at them first.
 - Agents that work over ACP (`engine: "acp"`) use the model and effort of their
   settings, which were passed over before. What they cost is booked, also when they
   are stopped. A Codex session that is named in the settings can go on.

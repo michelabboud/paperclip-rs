@@ -1921,7 +1921,7 @@ async fn agent_pause(
     if agent.status == AgentStatus::PendingApproval {
         return Err(waits_for_approval());
     }
-    transition_agent(
+    let paused = transition_agent(
         &state,
         &actor,
         &id,
@@ -1929,7 +1929,9 @@ async fn agent_pause(
         AgentStatus::Paused,
         "agent.paused",
     )
-    .await
+    .await?;
+    state.store.hold_by_hand(uuid).await?;
+    Ok(paused)
 }
 
 pub(crate) async fn agent_resume(

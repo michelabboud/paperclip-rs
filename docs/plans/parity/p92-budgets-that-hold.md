@@ -8,7 +8,8 @@ agent for its timer. One on a project did nothing. Nobody was warned, raising a 
 
 **How.** One place in the database says what a budget allows (`paperclip-db/src/budgets.rs`): the money booked in its window, and what is held for runs that are not booked yet.
 1. *Admission.* A run that begins is looked at in one step with the money that is held for it, for the company, its agent and the project of its task. At a hard stop it is cancelled (`budget_exceeded`).
-   When only what others hold is in the way, it waits and tries again.
+   When only what others hold is in the way, it waits and tries again after 1, 2, 5, then 10 minutes,
+   or as soon as somebody gives money back.
 2. *Holding.* `reservationCents` of a budget is held while a run works. The booking of the run ends it; one that used nothing frees it.
 3. *Judging.* After each booked run, each cost that is sent in, each change of a budget and once a minute: at `warnPercent` there is a warning, at the limit a hard stop with an approval, and its agent is paused. When the month is over or the
    budget is raised, both are resolved and the agent goes on.
@@ -24,8 +25,8 @@ agent for its timer. One on a project did nothing. Nobody was warned, raising a 
 **Decisions.**
 - **BL-a** (differs from TS) A company or a project at its limit is not marked as paused; that is worked out from its budgets each time. TS marks it, and a mark can be left behind. `paused` in the answers says the same.
 - **BL-b** (differs from TS) A run waits when only what others hold is in the way. TS cancels it.
-- **BL-c** The two names for a month (`month`, `calendar_month_utc`) become one. Where both were set, the one set last counts, as before; the other stays in the table as `replaced`. A limit that only stood at a
-  company or an agent becomes a budget. So the limit of an agent now holds for all its runs, not only for those of its timer.
+- **BL-c** The two names for a month (`month`, `calendar_month_utc`) become one. Where both were set, the one set last counts, as before; the other stays in the table as `replaced`. The limit that stood at a company stopped all
+  its runs, so it still does, unless a budget that stops work is lower. A limit that only stood at a company or an agent becomes a budget. So the limit of an agent now holds for all its runs, not only for those of its timer.
 - **BL-d** Usage without a price stops a scope, unless its budget allows it (`unpricedUsagePolicy`), as in TS. Budgets from before this change allow it, as nobody could say so until now. The first run that goes on with
   a session from before P90 does not count for it.
 - **BL-e** A budget of 0 is none, as in TS.
