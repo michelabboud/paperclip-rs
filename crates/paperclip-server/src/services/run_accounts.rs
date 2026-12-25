@@ -384,7 +384,10 @@ pub(crate) mod tests {
         };
         let old = auth("first", "2026-01-01T00:00:00Z");
         let new = auth("second", "2026-01-02T00:00:00Z");
-        let does = format!("printf '%s' '{new}' > \"$CODEX_HOME/auth.json\"");
+        let does = format!(
+            "while [ -e \"$(dirname \"$0\")/hold\" ]; do sleep 0.05; done\n\
+             printf '%s' '{new}' > \"$CODEX_HOME/auth.json\""
+        );
         let (w, told) = world("codex_local", &does).await;
         names(&w, own("openai")).await;
         let body = json!({
@@ -402,7 +405,21 @@ pub(crate) mod tests {
         let config = config.to_string();
         w.run("UPDATE tool_connections SET config = ?", &[&config])
             .await;
-        works_for(&w, &w.ann).await;
+        // Another run is refused meanwhile, as it had the old one.
+        let hold = told.with_file_name("hold");
+        std::fs::write(&hold, "").unwrap();
+        let marks = async {
+            while !told.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            w.run(
+                "UPDATE connection_grants SET status = 'needs_reauthorization'",
+                &[],
+            )
+            .await;
+            std::fs::remove_file(&hold).unwrap();
+        };
+        tokio::join!(works_for(&w, &w.ann), marks);
         let said = std::fs::read_to_string(&told).unwrap();
         assert!(!said.contains("OPENAI_API_KEY"), "{said}");
         let grant = account["grantId"].as_str().unwrap();

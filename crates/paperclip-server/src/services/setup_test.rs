@@ -563,8 +563,9 @@ async fn look(
         if let Ok(done) = &ended
             && !done.timed_out
             && let Some(error) = &done.error
-            && signed_out::code(trial.kind, error, &done.stderr_tail).is_some()
-            && let Err(err) = account_requests::mark(&state.store, ready, trial.company, None).await
+            && let Some(code) = signed_out::code(trial.kind, error, &done.stderr_tail)
+            && let Err(err) =
+                account_requests::mark(&state.store, (ready, code), trial.company, None).await
         {
             tracing::error!(company = %trial.company, %err, "an account is not marked");
         }

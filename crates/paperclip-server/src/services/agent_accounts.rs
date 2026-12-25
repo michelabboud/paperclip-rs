@@ -652,7 +652,7 @@ impl Chosen {
     }
 
     /// The file that a program keeps its sign-in in, and renews.
-    pub(super) fn has_file(&self) -> bool {
+    fn has_file(&self) -> bool {
         self.method == SUBSCRIPTION && self.provider != "anthropic"
     }
 }

@@ -2300,9 +2300,10 @@ async fn execute_heartbeat_run(
         _ => None,
     };
     // Before the run is over, as the next one would only be told the same.
-    if refused.is_some()
+    if let Some(code) = refused
         && let Some(account) = &account
-        && let Err(err) = account_requests::mark(store, account, run.company_id, Some(run)).await
+        && let Err(err) =
+            account_requests::mark(store, (account, code), run.company_id, Some(run)).await
     {
         tracing::error!(%run_id, %err, "an account that does not work was not marked");
     }

@@ -9,16 +9,17 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::agent_accounts::{Asking, Chosen, Named, Ready, SETTING, choose, usual};
-use super::signed_out::{NO_ACCOUNT, is_repairable};
+use super::signed_out::{NO_ACCOUNT, REUSED, is_repairable};
 use crate::error::ApiError;
 use crate::routes_ai_connections::catalog_entry;
 use crate::routes_connection_intents::{create_intent_card, resolve_service, task_of_run};
 
 /// The provider does not take the sign-in of this account any more. False when
-/// it has another one by now, or may have once another run has ended.
+/// it has another one by now, or may have once another run has ended. `code` is
+/// why it was refused.
 pub(crate) async fn mark(
     store: &Store,
-    account: &Ready,
+    (account, code): (&Ready, &str),
     company: Uuid,
     run: Option<&HeartbeatRun>,
 ) -> Result<bool, ApiError> {
@@ -36,9 +37,7 @@ pub(crate) async fn mark(
         run_id: run.map(|run| run.id),
     };
     let of = account.chosen.ids();
-    // Programs renew the one in a file, after which the old one is refused.
-    let may_be_renewed = account.chosen.has_file();
-    let marked = store.refuse_ai_sign_in(company, of, seen, may_be_renewed, &by);
+    let marked = store.refuse_ai_sign_in(company, of, seen, code == REUSED, &by);
     Ok(marked.await?)
 }
 
@@ -583,6 +582,7 @@ mod tests {
     #[tokio::test]
     async fn an_agent_only_takes_an_account_it_says_hello_with() {
         let does = takes("new").replace("\"done\"", "\"Hello\"");
+        let does = format!("while [ -e \"$(dirname \"$0\")/hold\" ]; do sleep 0.05; done\n{does}");
         let (w, given) = world("claude_local", &does).await;
         // Only the usual program is asked.
         let base = given.parent().unwrap();
@@ -619,6 +619,7 @@ mod tests {
         w.run(role, &["viewer"]).await;
         let may_not = w.adopts(&w.ann, &card, &connection).await.unwrap_err();
         assert_eq!(may_not.status(), 403);
+        assert!(!may_not.to_string().contains("company write access"));
         w.run(role, &["admin"]).await;
         w.run("UPDATE issues SET assignee_agent_id = NULL", &[])
             .await;
@@ -627,8 +628,66 @@ mod tests {
         let writer = w.writer.to_string();
         w.run("UPDATE issues SET assignee_agent_id = ?", &[&writer])
             .await;
+        // It can also be given away while the program says hello.
+        std::fs::remove_file(&given).unwrap();
+        std::fs::write(base.join("hold"), "").unwrap();
+        let gives_away = async {
+            while !given.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            w.run("UPDATE issues SET assignee_agent_id = NULL", &[])
+                .await;
+            std::fs::remove_file(base.join("hold")).unwrap();
+        };
+        let (gone, ()) = tokio::join!(w.adopts(&w.ann, &card, &connection), gives_away);
+        assert_eq!(gone.unwrap_err().status(), 409);
+        let agent = w.state.store.get_agent(w.writer).await.unwrap();
+        assert!(agent.runtime_config[SETTING].is_null());
+        w.run("UPDATE issues SET assignee_agent_id = ?", &[&writer])
+            .await;
         let done = w.adopts(&w.ann, &card, &connection).await.unwrap();
         assert_eq!(done["status"], "accepted");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_another_run_may_have_renewed_is_not_marked() {
+        let does = "echo '{\"type\":\"turn.failed\",\"error\":{\"message\":\
+                    \"Your refresh token was already used\"}}'\nexit 1";
+        let (w, _) = world("codex_local", does).await;
+        names(&w, own("openai")).await;
+        let body = json!({
+            "provider": "openai", "method": "api_key", "name": "Mine",
+            "ownership": "personal", "apiKey": "k", "allAgents": true,
+        });
+        let account = post(&w.state, w.ann.clone(), w.company, body);
+        let account = account.await.unwrap();
+        // One of another agent goes on with the same account.
+        let company = w.state.store.get_company(w.company).await.unwrap();
+        let body = json!({ "name": "Other", "adapterType": "codex_local" });
+        let other = crate::routes_core::hire(&w.state, &w.ann, &company, body, None);
+        let other = other.await.unwrap().id.to_string();
+        let task = w.task("Other", "todo", &w.ben, false).await.to_string();
+        let about = json!({ "aiConnection": { "grantId": account["grantId"] } }).to_string();
+        let (id, company) = (Uuid::now_v7().to_string(), w.company.to_string());
+        w.run(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, \
+             context_snapshot, created_at, updated_at) VALUES (?, ?, ?, 'issue', ?, 'running', ?, \
+             '2026-12-25T00:00:00.000Z', '2026-12-25T00:00:00.000Z')",
+            &[&id, &company, &other, &task, &about],
+        )
+        .await;
+        let run = works_for(&w, &w.ann).await;
+        assert_eq!(w.code_of(&run).await.as_deref(), Some(REUSED));
+        assert_eq!(w.how_it_is().await.0, "active");
+        assert!(w.cards().await.is_empty());
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'failed' WHERE id = ?",
+            &[&id],
+        )
+        .await;
+        works_for(&w, &w.ann).await;
+        assert_eq!(w.how_it_is().await.0, "needs_reauthorization");
+        assert_eq!(w.cards().await.len(), 1);
     }
 
     #[tokio::test]
