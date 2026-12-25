@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
+use super::project_repositories::{CHOSEN, plain};
 use super::{
     Store, StoreError, StoreResult, fmt_time, new_id, now, opt_json, opt_json_value, opt_text,
     project_skill_repository, text, workspace_runtime_service_value,
@@ -30,6 +31,9 @@ pub(super) fn imported_metadata(sent: Option<&Value>) -> Option<String> {
     if let Some(config) = config.and_then(Value::as_object_mut) {
         config.remove("desiredState");
         config.remove("serviceStates");
+    }
+    if let Some(metadata) = metadata.as_object_mut() {
+        metadata.retain(|key, _| !CHOSEN.contains(&key.as_str()));
     }
     metadata.is_object().then(|| metadata.to_string())
 }
@@ -80,11 +84,14 @@ pub struct WorkspaceChange {
     /// Settles the run configuration when its services are set up anew: from
     /// the one before and the new one, what it is to be.
     pub settle_services: Option<fn(&Value, Value) -> Value>,
-    /// Without the run configuration, which has its own field.
+    /// Without the run configuration, which has its own field. What it says of
+    /// a chosen repository counts only with `chosen`.
     pub metadata: Option<Option<Map<String, Value>>>,
     /// Its parts that are named replace those saved.
     pub runtime_config: Option<Option<Map<String, Value>>>,
     pub is_primary: Option<bool>,
+    /// The repository was chosen from a list of what somebody reaches.
+    pub chosen: bool,
 }
 
 /// Which project, and what the caller may do with its workspaces.
@@ -275,7 +282,14 @@ impl Saved {
             }
             self.cwd = cwd;
         }
+        let address = self.repo_url.clone().unwrap_or_default();
         set(&mut self.repo_url, &change.repo_url);
+        if plain(&address) != plain(self.repo_url.as_deref().unwrap_or_default())
+            && let Some(Value::Object(metadata)) = &mut self.metadata
+        {
+            // It is another one than was chosen.
+            metadata.retain(|key, _| !CHOSEN.contains(&key.as_str()));
+        }
         let before = self.used_ref().cloned();
         set(&mut self.repo_ref, &change.repo_ref);
         set(&mut self.default_ref, &change.default_ref);
@@ -336,6 +350,14 @@ impl Saved {
             None => known.cloned().unwrap_or_default(),
         };
         metadata.remove(RUN_CONFIG);
+        if !change.chosen {
+            for key in CHOSEN {
+                metadata.remove(key);
+                if let Some(value) = known.and_then(|known| known.get(key)) {
+                    metadata.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
         let config = match &change.runtime_config {
             None => before,
             Some(None) => Value::Null,
@@ -844,7 +866,7 @@ mod tests {
 
     #[test]
     fn a_package_does_not_say_what_runs() {
-        let sent = json!({ "note": "x", "runtimeConfig": {
+        let sent = json!({ "note": "x", "githubRepositoryId": "1", "runtimeConfig": {
             "workspaceRuntime": { "services": [] },
             "desiredState": "running", "serviceStates": { "0": "running" },
         } });
