@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An agent changes the dashboard of the person who asked it to. Each such
+  change is saved, and the person can go back to any of the last 30 versions.
+  It deletes something for good only when the person has confirmed that.
 - Projects, tasks, routines and skills can be filed under a responsibility,
   and taken out again. An agent can be given a task there, or the whole
   responsibility, and one can see what ran for it.

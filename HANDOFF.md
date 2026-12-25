@@ -49,11 +49,11 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
 - W4-30 and W4-08 work under a responsibility and its runs, and W4-35
   its metrics: landed 2026-12-25 (710a4c3). The activity feed works again
   for agents of a named person.
-- Waiting to land, each on the one before: W4-22 versions of a dashboard
-  (lane/w4-22-dashboard-versions) and the conversation about it
-  (lane/w4-22-dashboard-talks), both reviewed and in test; W4-27 and W4-09
-  status reports (lane/w4-27-status-reports, built).
-- The latest migration here is 0142; the waiting lanes go up to 0145.
+- W4-22, first part, versions of a dashboard: landed 2026-12-25 (43065e8).
+- Waiting to land, each on the one before: W4-22, second part, the
+  conversation about a dashboard (lane/w4-22-dashboard-talks, reviewed, in
+  test); W4-27 and W4-09 status reports (lane/w4-27-status-reports, in review).
+- The latest migration here is 0143; the waiting lanes go up to 0145.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 

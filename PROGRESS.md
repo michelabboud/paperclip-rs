@@ -734,3 +734,6 @@
   their readings. Three deep reviews of W4-30 and one of W4-35, all findings
   fixed or in BACKLOG.md. The rule of the activity feed names 40 % fewer tables,
   which repairs the feed for agents of a named person.
+- 2026-12-25 — first part of W4-22 landed (43065e8; migration 0143): versions of
+  a dashboard, and changes that agents make for a person. Reviewed; the two
+  findings that could file work wrongly or delete twice are fixed with tests.
