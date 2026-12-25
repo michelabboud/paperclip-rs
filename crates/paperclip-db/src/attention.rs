@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::decision_queues::Source;
@@ -15,10 +16,12 @@ use super::resource_visibility::{
     ReadCondition, ReadScope, approval_read_condition, decision_read_condition,
     issue_read_condition, project_read_condition, run_read_condition,
 };
-use super::{Store, StoreResult, text};
+use super::{Store, StoreResult, fmt_time, now, text};
 
 /// How many ids go into one statement.
 const CHUNK: usize = 200;
+/// So many entries are read to find what others dealt with.
+const MOST_HANDLED: usize = 200;
 /// How far and how much of the work that a task holds up is counted.
 const HELD_UP_STEPS: usize = 8;
 const HELD_UP_MOST: usize = 2000;
@@ -689,6 +692,110 @@ impl Store {
         let columns: Columns = &["issue_id", "asset_id", "original_filename"];
         found.pictures = self.records(pictures, binds(), columns).await?;
         Ok(found)
+    }
+
+    /// The task on which this question was asked.
+    pub async fn task_of_question(
+        &self,
+        company: Uuid,
+        question: Uuid,
+    ) -> StoreResult<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT issue_id FROM issue_thread_interactions WHERE company_id = ? AND id = ?",
+        )
+        .bind(company.to_string())
+        .bind(question.to_string())
+        .fetch_optional(self.pool())
+        .await?)
+    }
+
+    /// The person who asked for this approval, and the first task it is for.
+    pub async fn origin_of_approval(
+        &self,
+        company: Uuid,
+        approval: Uuid,
+    ) -> StoreResult<(Option<String>, Option<String>)> {
+        let found = sqlx::query_as(
+            "SELECT a.requested_by_user_id, (SELECT l.issue_id FROM issue_approvals l \
+               WHERE l.approval_id = a.id AND l.company_id = a.company_id \
+               ORDER BY l.created_at, l.issue_id LIMIT 1) \
+             FROM approvals a WHERE a.company_id = ? AND a.id = ?",
+        )
+        .bind(company.to_string())
+        .bind(approval.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(found.unwrap_or_default())
+    }
+
+    /// Give an open question to a person, if it is still for whom it was when
+    /// the caller looked (`seen`: a person, an agent). Says whether it did.
+    pub async fn give_question(
+        &self,
+        company: Uuid,
+        question: Uuid,
+        seen: (Option<&str>, Option<&str>),
+        person: &str,
+    ) -> StoreResult<bool> {
+        let given = sqlx::query(
+            "UPDATE issue_thread_interactions SET addressee_user_id = ?, \
+               addressee_agent_id = NULL, updated_at = ? \
+             WHERE company_id = ? AND id = ? AND status = 'pending' \
+               AND COALESCE(addressee_user_id, '') = ? AND COALESCE(addressee_agent_id, '') = ? \
+               AND EXISTS (SELECT 1 FROM issues i \
+                 WHERE i.id = issue_thread_interactions.issue_id \
+                   AND i.status NOT IN ('done', 'cancelled'))",
+        )
+        .bind(person.to_owned())
+        .bind(fmt_time(now()))
+        .bind(company.to_string())
+        .bind(question.to_string())
+        .bind(seen.0.unwrap_or_default().to_owned())
+        .bind(seen.1.unwrap_or_default().to_owned())
+        .execute(self.pool())
+        .await?;
+        Ok(given.rows_affected() > 0)
+    }
+
+    /// Who last gave questions of these tasks to somebody, the oldest first.
+    pub async fn questions_given(
+        &self,
+        company: Uuid,
+        tasks: &[String],
+    ) -> StoreResult<Vec<Value>> {
+        let mut found = Vec::new();
+        for tasks in tasks.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT e.details FROM activity_log e WHERE e.company_id = ? \
+                 AND e.entity_type = 'issue' AND e.action = 'attention.transferred' \
+                 AND e.entity_id IN ({}) ORDER BY e.created_at, e.id",
+                marks(tasks.len())
+            );
+            let mut binds = vec![company.to_string()];
+            binds.extend(tasks.iter().cloned());
+            found.extend(self.records(sql, binds, &["details"]).await?);
+        }
+        Ok(found)
+    }
+
+    /// The entries since then that say somebody else dealt with a card that
+    /// was for this person, the newest first.
+    pub async fn handled_for(
+        &self,
+        company: Uuid,
+        person: &str,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<Value>> {
+        // The quotes in what people write are escaped, so this is the field.
+        let named = format!("%\"handledForUserId\":{}%", json!(person));
+        let sql = format!(
+            "SELECT e.id, e.created_at, e.details FROM activity_log e \
+             WHERE e.company_id = ? AND e.created_at >= ? AND e.details LIKE ? \
+             ORDER BY e.created_at DESC, e.id DESC LIMIT {MOST_HANDLED}"
+        );
+        let binds = vec![company.to_string(), fmt_time(since), named];
+        self.records(sql, binds, &["id", "created_at", "details"])
+            .await
     }
 
     /// The tasks that have a pull request.

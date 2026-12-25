@@ -52,6 +52,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::services::attention_receipts::Handled;
 use crate::services::trust_preset::{
     Exposure, IssueTrustContext, LOW_TRUST_QUARANTINED_BODY, TrustDeny,
 };
@@ -4274,7 +4275,7 @@ fn interaction_row_from_value(value: &Value) -> Result<InteractionRow, ApiError>
 /// `canonicalizeStoredResolverPolicy`: a pre-provenance
 /// `board_or_agents` row under `legacy_inherited_restriction` stays
 /// `not_creator`; other legacy aliases map as at create.
-fn canonical_stored_policy(policy: &str, provenance: &str) -> String {
+pub(crate) fn canonical_stored_policy(policy: &str, provenance: &str) -> String {
     if provenance == "legacy_inherited_restriction" && policy == "board_or_agents" {
         return "not_creator".to_owned();
     }
@@ -4781,6 +4782,27 @@ async fn log_resolution(
     if let Some(reason) = reason {
         details["reason"] = json!(reason);
     }
+    let outcome = match (action, row.status.as_str()) {
+        ("issue.thread_interaction_accepted", "accepted") => Some("approved"),
+        ("issue.thread_interaction_rejected", _) => Some("changes_requested"),
+        ("issue.thread_interaction_answered", "answered") => Some("answered"),
+        ("issue.thread_interaction_skipped", _) => Some("skipped"),
+        ("issue.thread_interaction_withdrawn" | "issue.thread_interaction_cancelled", _) => {
+            Some("withdrawn")
+        }
+        _ => None,
+    };
+    if let Some(outcome) = outcome {
+        Handled::question(
+            row.id,
+            issue.id.to_string(),
+            (row.addressee_user_id.clone(), row.addressee_agent_id),
+            outcome,
+            reason,
+        )
+        .note_in(&state.store, issue.company_id, actor, &mut details)
+        .await;
+    }
     log_activity_best_effort(
         state,
         actor,
@@ -5030,7 +5052,7 @@ async fn respond_interaction(
     ok(updated.to_value(false))
 }
 
-async fn withdraw_interaction(
+pub(crate) async fn withdraw_interaction(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, interaction_id)): Path<(String, String)>,
@@ -5094,7 +5116,7 @@ async fn withdraw_interaction(
     ok(updated.to_value(false))
 }
 
-async fn dismiss_interaction(
+pub(crate) async fn dismiss_interaction(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, interaction_id)): Path<(String, String)>,
@@ -5361,6 +5383,24 @@ async fn submit_interaction_verdicts(
     } else {
         "issue.thread_interaction_item_verdicts_submitted"
     };
+    let mut details = json!({
+        "interactionId": updated.id,
+        "interactionKind": updated.kind,
+        "interactionStatus": updated.status,
+        "submittedVerdictCount": submitted_count,
+        "newlyResolvedItemCount": newly_resolved_item_ids.len(),
+        "newlyResolvedItemIds": newly_resolved_item_ids,
+        "complete": complete,
+    });
+    if updated.status == "answered" && !newly_resolved_item_ids.is_empty() {
+        let asked = (
+            updated.addressee_user_id.clone(),
+            updated.addressee_agent_id,
+        );
+        Handled::question(updated.id, issue.id.to_string(), asked, "answered", None)
+            .note_in(&state.store, issue.company_id, &actor, &mut details)
+            .await;
+    }
     log_activity_best_effort(
         &state,
         &actor,
@@ -5368,15 +5408,7 @@ async fn submit_interaction_verdicts(
         action,
         "issue",
         issue.id,
-        json!({
-            "interactionId": updated.id,
-            "interactionKind": updated.kind,
-            "interactionStatus": updated.status,
-            "submittedVerdictCount": submitted_count,
-            "newlyResolvedItemCount": newly_resolved_item_ids.len(),
-            "newlyResolvedItemIds": newly_resolved_item_ids,
-            "complete": complete,
-        }),
+        details,
     )
     .await;
     if !newly_resolved_item_ids.is_empty() {

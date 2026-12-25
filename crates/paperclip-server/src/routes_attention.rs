@@ -6,6 +6,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
+use paperclip_db::decision_history::{SettledQuery, Whose};
 use paperclip_db::decision_queues::{Source, SourceKind};
 use paperclip_domain::now;
 use serde::Deserialize;
@@ -21,8 +22,10 @@ use crate::routes_decision_queues::seeds;
 use crate::routes_issues::board_user_id;
 use crate::services::attention::Viewer;
 use crate::services::attention_feed::{Feed, View, Wanted};
+use crate::services::attention_receipts;
 use crate::services::attention_rules::at;
 use crate::services::authorization::require_read_scope;
+use crate::services::decision_history;
 
 type Answer = Result<Json<Value>, ApiError>;
 
@@ -31,6 +34,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/companies/{cid}/attention", get(read_feed))
         .route("/api/companies/{cid}/attention/summary", get(read_summary))
         .route("/api/companies/{cid}/attention/tasks", get(read_tasks))
+        .route("/api/companies/{cid}/attention/history", get(read_history))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -112,7 +116,11 @@ fn wanted_by(query: FeedQuery) -> Result<Wanted, ApiError> {
 }
 
 /// A person of the company, and what they may see.
-async fn viewer(state: &AppState, actor: &Actor, cid: &str) -> Result<(Uuid, Viewer), ApiError> {
+pub(crate) async fn viewer(
+    state: &AppState,
+    actor: &Actor,
+    cid: &str,
+) -> Result<(Uuid, Viewer), ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
@@ -194,7 +202,12 @@ async fn read_feed(
     if fill_queues(&state, company, &feed).await? {
         feed = Feed::read(&state.store, company, &viewer, now()).await?;
     }
-    Ok(Json(feed.page(&wanted).await?))
+    let mut page = feed.page(&wanted).await?;
+    if wanted.view == View::Mine {
+        let receipts = attention_receipts::list(&state.store, company, &viewer, now()).await?;
+        page["receipts"] = Value::Array(receipts);
+    }
+    Ok(Json(page))
 }
 
 async fn read_summary(
@@ -217,8 +230,108 @@ async fn read_tasks(
     Ok(Json(feed.tasks()))
 }
 
+const HISTORY_PAGE: usize = 40;
+const LONGEST_HISTORY_PAGE: usize = 100;
+const LONGEST_CURSOR: usize = 1000;
+const LONGEST_SEARCH: usize = 200;
+const LONGEST_OUTCOME: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum HistorySort {
+    Newest,
+    Oldest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum HistoryScope {
+    Mine,
+    All,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HistoryQuery {
+    cursor: Option<String>,
+    limit: Option<usize>,
+    search: Option<String>,
+    outcome: Option<String>,
+    agent_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    sort: Option<HistorySort>,
+    since: Option<String>,
+    handled_for_me: Option<bool>,
+    scope: Option<HistoryScope>,
+}
+
+fn settled_by(query: HistoryQuery, person: String) -> Result<SettledQuery, ApiError> {
+    let wrong = || ApiError::bad_request("Invalid decision history filters");
+    let is_long = |text: &Option<String>, most: usize| {
+        text.as_ref()
+            .is_some_and(|text| text.chars().count() > most)
+    };
+    let search = query.search.map(|text| text.trim().to_owned());
+    let limit = query.limit.unwrap_or(HISTORY_PAGE);
+    if is_long(&query.cursor, LONGEST_CURSOR)
+        || is_long(&search, LONGEST_SEARCH)
+        || is_long(&query.outcome, LONGEST_OUTCOME)
+        || !(1..=LONGEST_HISTORY_PAGE).contains(&limit)
+    {
+        return Err(wrong());
+    }
+    let oldest_first = query.sort == Some(HistorySort::Oldest);
+    let cursor = query.cursor.filter(|cursor| !cursor.is_empty());
+    let after = cursor
+        .map(|cursor| {
+            decision_history::read_cursor(&cursor, oldest_first)
+                .ok_or_else(|| ApiError::bad_request("Invalid decision history cursor"))
+        })
+        .transpose()?;
+    let since = query
+        .since
+        .map(|since| {
+            let since = at(&since)?;
+            since.checked_to_offset(time::UtcOffset::UTC)
+        })
+        .map(|since| since.ok_or_else(wrong))
+        .transpose()?;
+    let whose = match (query.handled_for_me, query.scope) {
+        (Some(true), _) => Whose::HandledForMe,
+        (_, Some(HistoryScope::Mine)) => Whose::Mine,
+        _ => Whose::Everybodys,
+    };
+    Ok(SettledQuery {
+        person,
+        whose,
+        oldest_first,
+        after,
+        limit,
+        since,
+        search: search.filter(|text| !text.is_empty()),
+        outcome: query.outcome.filter(|text| !text.is_empty()),
+        agent: query.agent_id,
+        project: query.project_id,
+    })
+}
+
+/// What was asked before, and how it ended.
+async fn read_history(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    query: Result<Query<HistoryQuery>, QueryRejection>,
+) -> Answer {
+    let (company, viewer) = viewer(&state, &actor, &cid).await?;
+    let Query(query) =
+        query.map_err(|_| ApiError::bad_request("Invalid decision history filters"))?;
+    let wanted = settled_by(query, viewer.user.clone())?;
+    let page = decision_history::page(&state.store, company, &viewer.scope, &wanted).await?;
+    Ok(Json(page))
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use paperclip_db::decision_queues::{Shelf, SourceWriter, TriagePatch};
     use serde_json::json;
     use time::Duration;
@@ -249,17 +362,17 @@ mod tests {
             read_feed(State(self.state.clone()), by.clone(), cid, Ok(Query(query))).await
         }
 
-        async fn view(&self, by: &Actor, view: &str) -> Value {
+        pub(crate) async fn view(&self, by: &Actor, view: &str) -> Value {
             self.feed(by, &[("view", view)]).await.unwrap().0
         }
 
         /// The titles that `by` sees in this view.
-        async fn titles(&self, by: &Actor, view: &str) -> Vec<String> {
+        pub(crate) async fn titles(&self, by: &Actor, view: &str) -> Vec<String> {
             titles_in(&self.view(by, view).await)
         }
 
         /// An open question. Returns its id.
-        async fn question(&self, task: Uuid, kind: &str, more: Value) -> String {
+        pub(crate) async fn question(&self, task: Uuid, kind: &str, more: Value) -> String {
             let id = Uuid::now_v7().to_string();
             let when = |key: &str| {
                 more[key]
@@ -311,7 +424,7 @@ mod tests {
             .await;
         }
 
-        async fn approval(&self, task: Option<Uuid>) -> String {
+        pub(crate) async fn approval(&self, task: Option<Uuid>) -> String {
             let (id, at) = (Uuid::now_v7().to_string(), fmt_time(now()));
             let company = self.company.to_string();
             self.run(
@@ -841,5 +954,200 @@ mod tests {
         assert_eq!(status_of(w.feed(&agent(w.company), &[]).await), 403);
         assert_eq!(status_of(w.feed(&agent(other.id), &[]).await), 404);
         assert_eq!(status_of(w.feed(&Actor::None, &[]).await), 401);
+    }
+
+    impl World {
+        async fn told(&self, by: &Actor, query: Value) -> Answer {
+            let query = serde_json::from_value(query).unwrap();
+            let cid = Path(self.company.to_string());
+            read_history(State(self.state.clone()), by.clone(), cid, Ok(Query(query))).await
+        }
+
+        async fn past(&self, by: &Actor, query: Value) -> Vec<String> {
+            let page = self.told(by, query).await.unwrap();
+            let items = page["items"].as_array().unwrap().iter();
+            items
+                .map(|item| item["title"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        /// End a question at a time.
+        async fn settle(&self, id: &str, (status, outcome): (&str, &str), by: &Actor, at: &str) {
+            let result = json!({ "outcome": outcome, "reason": "So" }).to_string();
+            self.run(
+                "UPDATE issue_thread_interactions SET status = ?, result = ?, \
+                 resolved_by_user_id = ?, resolved_at = ? WHERE id = ?",
+                &[status, &result, &board_user_id(by), at, id],
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_settled_is_found_again() {
+        let w = World::new().await;
+        let ben = board_user_id(&w.ben);
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let own = w.task("Own", "todo", &w.ann, true).await;
+        let ask = |title: &str, person: Option<&str>| json!({ "title": title, "for": person, "payload": {} });
+        let kind = "suggest_tasks";
+        let first = w.question(task, kind, ask("First", None)).await;
+        let second = w.question(task, kind, ask("Second", Some(&ben))).await;
+        let private = w.question(own, kind, ask("Private", None)).await;
+        w.question(task, kind, ask("Not yet", None)).await;
+        w.settle(&first, ("accepted", "accepted"), &w.ann, &ago(3))
+            .await;
+        w.settle(&second, ("cancelled", "withdrawn"), &w.ben, &ago(2))
+            .await;
+        w.settle(&private, ("rejected", "rejected"), &w.ann, &ago(1))
+            .await;
+        let approval = w.approval(None).await;
+        w.run(
+            "UPDATE approvals SET status = 'approved', decided_by_user_id = ?, decided_at = ? \
+             WHERE id = ?",
+            &[&ben, &ago(4), &approval],
+        )
+        .await;
+
+        let none = json!({});
+        assert_eq!(
+            w.past(&w.ann, none.clone()).await,
+            ["Private", "Second", "First", "Pay"]
+        );
+        assert_eq!(w.past(&w.ben, none).await, ["Second", "First", "Pay"]);
+        let mine = json!({ "scope": "mine" });
+        assert_eq!(w.past(&w.ann, mine.clone()).await, ["Private", "First"]);
+        assert_eq!(w.past(&w.ben, mine).await, ["Second", "Pay"]);
+        for (query, found) in [
+            (json!({ "outcome": "accepted" }), vec!["First", "Pay"]),
+            (json!({ "outcome": "withdrawn" }), vec!["Second"]),
+            (json!({ "outcome": "answered" }), vec![]),
+            (json!({ "search": "SEC" }), vec!["Second"]),
+            (json!({ "search": "%" }), vec![]),
+            (json!({ "search": "pay" }), vec!["Pay"]),
+            (
+                json!({ "sort": "oldest" }),
+                vec!["Pay", "First", "Second", "Private"],
+            ),
+            (
+                json!({ "projectId": w.project }),
+                vec!["Private", "Second", "First"],
+            ),
+            (json!({ "agentId": w.writer }), vec![]),
+        ] {
+            assert_eq!(w.past(&w.ann, query.clone()).await, found, "{query}");
+        }
+
+        let since = fmt_time(now() - Duration::hours(36));
+        assert_eq!(w.past(&w.ann, json!({ "since": since })).await, ["Private"]);
+
+        // Page by page, over the kinds.
+        for sort in ["newest", "oldest"] {
+            let mut seen = Vec::new();
+            let mut query = json!({ "limit": 1, "sort": sort });
+            loop {
+                let page = w.told(&w.ann, query.clone()).await.unwrap().0;
+                seen.push(page["items"][0]["title"].as_str().unwrap().to_owned());
+                if page["nextCursor"].is_null() {
+                    break;
+                }
+                query["cursor"] = page["nextCursor"].clone();
+            }
+            assert_eq!(seen, w.past(&w.ann, json!({ "sort": sort })).await);
+        }
+        let page = w.told(&w.ann, json!({ "outcome": "withdrawn" })).await;
+        let item = page.unwrap()["items"][0].clone();
+        assert_eq!(item["label"], "Withdrawn by user");
+        assert_eq!(item["reason"], "So");
+        assert_eq!(item["issueTitle"], "Open");
+    }
+
+    #[tokio::test]
+    async fn putting_off_an_answered_question_is_no_answer() {
+        let w = World::new().await;
+        let ann = board_user_id(&w.ann);
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let ask = json!({ "title": "For ann", "for": ann, "payload": {} });
+        let id = w.question(task, "ask_user_questions", ask).await;
+        w.settle(&id, ("answered", "answered"), &w.ann, &ago(1))
+            .await;
+        let (state, path) = (State(w.state.clone()), Path((task.to_string(), id)));
+        let _ = crate::routes_mcp4::dismiss_interaction(state, w.ben.clone(), path)
+            .await
+            .unwrap();
+        let feed = w.view(&w.ann, "mine").await;
+        assert_eq!(feed["receipts"], json!([]));
+        let for_me = json!({ "handledForMe": true });
+        assert!(w.past(&w.ann, for_me).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_comes_after_the_question_was_given_away() {
+        let w = World::new().await;
+        let (ann, ben) = (board_user_id(&w.ann), board_user_id(&w.ben));
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let ask = json!({ "title": "For ben", "for": ben, "payload": {} });
+        let id: Uuid = w
+            .question(task, "suggest_tasks", ask)
+            .await
+            .parse()
+            .unwrap();
+        let store = &w.state.store;
+        for (person, status, is_saved) in [(&ann, "accepted", false), (&ann, "cancelled", true)] {
+            let person = Some(person.clone());
+            let saved = store
+                .claim_interaction_resolution(
+                    w.company,
+                    task,
+                    id,
+                    status,
+                    "{}",
+                    None,
+                    None,
+                    person,
+                    &ago(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(saved.is_some(), is_saved, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn history_says_whom_something_was_for() {
+        let w = World::new().await;
+        let ann = board_user_id(&w.ann);
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let ask = json!({ "title": "For ann", "payload": {} });
+        let id = w.question(task, "suggest_tasks", ask).await;
+        let path = Path((task.to_string(), id));
+        let body = Json(json!({}));
+        let _ = crate::routes_mcp4::withdraw_interaction(
+            State(w.state.clone()),
+            w.ben.clone(),
+            path,
+            body,
+        )
+        .await
+        .unwrap();
+        let for_me = json!({ "handledForMe": true });
+        let page = w.told(&w.ann, for_me.clone()).await.unwrap();
+        assert_eq!(page["items"][0]["handledForUserId"], json!(ann));
+        assert_eq!(page["items"][0]["action"]["outcome"], "withdrawn");
+        assert!(w.past(&w.ben, for_me).await.is_empty());
+        for wrong in [
+            json!({ "limit": 0 }),
+            json!({ "limit": 101 }),
+            json!({ "cursor": "x" }),
+            json!({ "since": "yesterday" }),
+            json!({ "since": "9999-12-31T23:59:59-01:00" }),
+            json!({ "outcome": "x".repeat(41) }),
+        ] {
+            assert_eq!(
+                status_of(w.told(&w.ann, wrong.clone()).await),
+                400,
+                "{wrong}"
+            );
+        }
     }
 }

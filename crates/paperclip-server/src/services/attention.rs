@@ -348,9 +348,7 @@ impl Desk<'_> {
                 continue;
             }
             let payload = parsed(row, "payload");
-            let title = maybe(&payload, "title")
-                .or_else(|| maybe(&payload, "summary"))
-                .unwrap_or_else(|| word(row, "type").replace('_', " "));
+            let title = approval_title(word(row, "type"), &payload);
             let what = ["summary", "title", "recommendedAction"]
                 .iter()
                 .find_map(|key| payload[*key].as_str());
@@ -399,27 +397,6 @@ impl Desk<'_> {
         Ok(())
     }
 
-    /// Whether an agent can still answer: it works, and so do all above it.
-    fn can_answer(&self, agent: &str) -> bool {
-        let mut seen = HashSet::new();
-        let mut next = Some(agent.to_owned());
-        while let Some(id) = next {
-            let Some(row) = self.agents.get(&id) else {
-                return false;
-            };
-            let status = word(row, "status");
-            let is_first = seen.is_empty();
-            if status == "terminated"
-                || (is_first && ["paused", "pending_approval"].contains(&status))
-                || !seen.insert(id)
-            {
-                return false;
-            }
-            next = maybe(row, "reports_to");
-        }
-        true
-    }
-
     async fn interactions(&mut self) -> Result<(), ApiError> {
         let store = self.store;
         let rows = store
@@ -440,7 +417,7 @@ impl Desk<'_> {
             })
             .filter(|row| {
                 let agent = row["addressee_agent_id"].as_str();
-                agent.is_none_or(|agent| !self.can_answer(agent))
+                agent.is_none_or(|agent| !can_answer(&self.agents, agent))
             })
             .collect();
         let newest = newest_confirmations(&rows, &settled);
@@ -462,14 +439,7 @@ impl Desk<'_> {
         };
         let (kind, payload) = (word(row, "kind"), &row["payload"]);
         let is_plan = kind == "request_confirmation" && is_plan(payload);
-        let label = match kind {
-            "request_confirmation" => "Confirmation requested",
-            "request_checkbox_confirmation" => "Selection confirmation requested",
-            "ask_user_questions" => "Questions need answers",
-            "suggest_tasks" => "Suggested tasks need a decision",
-            "request_item_verdicts" => "Item verdicts need a decision",
-            _ => "Interaction needs a decision",
-        };
+        let label = question_label(kind);
         let title = if is_plan {
             format!("Plan approval - {}", word(task, "title"))
         } else {
@@ -1099,11 +1069,7 @@ impl Desk<'_> {
         let (tasks, viewer) = (&self.tasks, self.viewer);
         self.cards.retain_mut(|card| {
             let task = card.task.as_ref().and_then(|id| tasks.get(id));
-            let people = task.map_or_else(TaskPeople::default, |task| TaskPeople {
-                talks: maybe(task, "conversation_user_id"),
-                assignee: maybe(task, "assignee_user_id"),
-                beginner: begun.get(word(task, "id")).cloned(),
-            });
+            let people = people_of(task, &begun);
             let times = Times {
                 now,
                 since: &card.since,
@@ -1304,6 +1270,69 @@ pub(crate) async fn collect(
     desk.hide(now).await?;
     desk.mark().await?;
     Ok(desk.cards)
+}
+
+/// Whether an agent can still answer: it works, and so do all above it.
+pub(crate) fn can_answer(agents: &BTreeMap<String, Value>, agent: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut next = Some(agent.to_owned());
+    while let Some(id) = next {
+        let Some(row) = agents.get(&id) else {
+            return false;
+        };
+        let status = word(row, "status");
+        let is_first = seen.is_empty();
+        if status == "terminated"
+            || (is_first && ["paused", "pending_approval"].contains(&status))
+            || !seen.insert(id)
+        {
+            return false;
+        }
+        next = maybe(row, "reports_to");
+    }
+    true
+}
+
+pub(crate) fn question_label(kind: &str) -> &'static str {
+    match kind {
+        "request_confirmation" => "Confirmation requested",
+        "request_checkbox_confirmation" => "Selection confirmation requested",
+        "ask_user_questions" => "Questions need answers",
+        "suggest_tasks" => "Suggested tasks need a decision",
+        "request_item_verdicts" => "Item verdicts need a decision",
+        _ => "Interaction needs a decision",
+    }
+}
+
+pub(crate) fn approval_title(kind: &str, payload: &Value) -> String {
+    maybe(payload, "title")
+        .or_else(|| maybe(payload, "summary"))
+        .unwrap_or_else(|| kind.replace('_', " "))
+}
+
+fn people_of(task: Option<&Value>, begun: &BTreeMap<String, String>) -> TaskPeople {
+    task.map_or_else(TaskPeople::default, |task| TaskPeople {
+        talks: maybe(task, "conversation_user_id"),
+        assignee: maybe(task, "assignee_user_id"),
+        beginner: begun.get(word(task, "id")).cloned(),
+    })
+}
+
+/// Whom something on this task is for, whoever asks and however long it
+/// waited.
+pub(crate) async fn audience_for(
+    store: &Store,
+    company: Uuid,
+    route: &Route,
+    task: Option<&str>,
+) -> Result<Audience, ApiError> {
+    let ids: Vec<_> = task.map(str::to_owned).into_iter().collect();
+    let tasks = store
+        .attention_tasks(company, &ReadScope::System, &ids)
+        .await?;
+    let begun = store.work_beginners(company, &ids).await?;
+    let people = people_of(tasks.values().next(), &begun);
+    Ok(audience_of(route, &people))
 }
 
 fn company_wide() -> Route {

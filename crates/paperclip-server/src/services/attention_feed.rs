@@ -425,7 +425,25 @@ impl<'a> Feed<'a> {
             .card_context(company, &self.viewer.scope, &ids)
             .await?;
         let agents = store.attention_agents(company).await?;
+        let given = store.questions_given(company, &ids).await?;
+        let mut givers = HashMap::new();
+        for row in &given {
+            let text = row["details"].as_str().unwrap_or_default();
+            let details: Value = serde_json::from_str(text).unwrap_or_default();
+            let word = |key: &str| details[key].as_str().map(str::to_owned);
+            givers.insert(
+                word("sourceId"),
+                (word("transferredToUserId"), word("transferredByUserId")),
+            );
+        }
         for (card, shown) in cards.iter().zip(page) {
+            if let Audience::Person(person, "addressee") = &card.audience
+                && let Some((to, by)) = givers.get(&Some(card.source.id.clone()))
+                && to.as_ref() == Some(person)
+                && by != to
+            {
+                shown["audience"]["transferredByUserId"] = json!(by);
+            }
             let metadata = &card.body["subject"]["metadata"];
             let named = |keys: &[&str]| {
                 let mut found = keys.iter().filter_map(|key| metadata[*key].as_str());

@@ -95,6 +95,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::services::attention_receipts::Handled;
 use crate::services::authorization::{read_scope, require_read_scope};
 use crate::services::decision_signing as signing;
 
@@ -2433,6 +2434,9 @@ async fn decide_inner(
             dismiss_reason.map_or(Value::Null, |r| json!(r)),
         );
     }
+    Handled::decision(&claimed, "decided", None)
+        .note_in(&state.store, company_id, decider_actor, &mut details)
+        .await;
     log_decision_activity(
         state,
         company_id,
@@ -2564,6 +2568,14 @@ async fn dismiss_decision(
         .store
         .claim_decision_dismiss(decision_id, &decided_by, reason.as_deref(), &meta)
         .await?;
+    let mut details = json!({
+        "chosenOptionId": "dismissed",
+        "decidedByUserId": decided_by,
+        "dismissed": true,
+    });
+    Handled::decision(&claimed, "decided", None)
+        .note_in(&state.store, company_id, &actor, &mut details)
+        .await;
     log_decision_activity(
         &state,
         company_id,
@@ -2571,11 +2583,7 @@ async fn dismiss_decision(
         "decision-executor",
         "decision.dismissed",
         &claimed,
-        &json!({
-            "chosenOptionId": "dismissed",
-            "decidedByUserId": decided_by,
-            "dismissed": true,
-        }),
+        &details,
     )
     .await;
     deliver_decision_continuation(&state, decision_id).await;
@@ -2587,11 +2595,24 @@ async fn cancel_decision(
     actor: Actor,
     Path(id): Path<String>,
 ) -> HandlerResult {
-    require_board_or_agent(&actor)?;
-    let (row, company_id, origin_agent_id) = load_decision(&state, &actor, &id).await?;
-    let (decided_by, actor_type, actor_id, agent_param, run_param) = match &actor {
+    withdraw_decision(&state, &actor, &id, None).await?;
+    let decision_id = parse_decision_id(&id)?;
+    json_response(StatusCode::OK, fresh_outcome(&state, decision_id).await?)
+}
+
+/// Take back a decision that nobody has made yet, and say why. Tells whether
+/// this call did it: it can be taken back already.
+pub(crate) async fn withdraw_decision(
+    state: &AppState,
+    actor: &Actor,
+    id: &str,
+    reason: Option<&str>,
+) -> Result<bool, ApiError> {
+    require_board_or_agent(actor)?;
+    let (row, company_id, origin_agent_id) = load_decision(state, actor, id).await?;
+    let (decided_by, actor_type, actor_id, agent_param, run_param) = match actor {
         Actor::Board { .. } => {
-            let user = board_user_id(&actor)?;
+            let user = board_user_id(actor)?;
             (Some(user.clone()), "user", user, None, None)
         }
         Actor::Agent {
@@ -2610,15 +2631,18 @@ async fn cancel_decision(
         }
         Actor::None => return Err(ApiError::unauthorized("authentication required")),
     };
-    let was_cancelled = row.get("status").and_then(Value::as_str) == Some("cancelled");
-    let decision_id = parse_decision_id(&id)?;
+    let decision_id = parse_decision_id(id)?;
     let metadata = row.get("metadata").cloned().unwrap_or_else(|| json!({}));
-    let _claimed = state
+    let (_, is_ours) = state
         .store
-        .claim_decision_cancel(decision_id, decided_by.as_deref(), None, &metadata)
+        .cancel_decision_once(decision_id, decided_by.as_deref(), reason, &metadata)
         .await?;
-    if !was_cancelled {
+    if is_ours {
         let _ = (actor_type, agent_param, run_param);
+        let mut details = json!({});
+        Handled::decision(&row, "withdrawn", reason)
+            .note_in(&state.store, company_id, actor, &mut details)
+            .await;
         if let Err(err) = state
             .store
             .log_activity(
@@ -2627,18 +2651,18 @@ async fn cancel_decision(
                 &actor_id,
                 "decision.cancelled",
                 "decision",
-                &id,
+                id,
                 agent_param,
                 run_param,
-                &json!({}),
+                &details,
             )
             .await
         {
             tracing::warn!(%err, "decision activity log failed");
         }
     }
-    deliver_decision_continuation(&state, decision_id).await;
-    json_response(StatusCode::OK, fresh_outcome(&state, decision_id).await?)
+    deliver_decision_continuation(state, decision_id).await;
+    Ok(is_ours)
 }
 
 #[cfg(test)]
