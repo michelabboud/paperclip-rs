@@ -428,8 +428,9 @@ mod tests {
         let (third, last, ended) = goes_on("s-3", "s-2").await;
         let scrub = async || {
             let at = "2026-12-25T00:00:00.000Z";
-            let done = store.finish_run_scrub(w.company, &first.to_string(), at);
-            done.await.unwrap()
+            let first = first.to_string();
+            let done = store.finish_run_scrub(w.company, &first, at).await;
+            done.unwrap()
         };
         assert!(scrub().await);
         let left = store.task_session(w.writer, task, "claude_local").await;
