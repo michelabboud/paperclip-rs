@@ -1164,7 +1164,7 @@ async fn require_assigner_unless(
         return Ok(());
     }
     if let Some(person) = acts_for(state, actor, routine).await?
-        && person_may(state, company_id, &person, "tasks:assign").await?
+        && person_may(&state.store, company_id, &person, "tasks:assign").await?
     {
         return Ok(());
     }

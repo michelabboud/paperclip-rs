@@ -131,8 +131,10 @@ async fn main() -> Result<()> {
         }
     };
     let mut state = AppState::new(store.clone(), config);
-    let dispatch_host =
-        RunHost::at(&state.config.paperclip_home).with_github(GitHubAccess::of(&state));
+    let dispatch_host = RunHost::at(&state.config.paperclip_home)
+        .with_github(GitHubAccess::of(&state))
+        .trusting_all(state.config.is_local_trusted());
+    let files_host = dispatch_host.clone();
     let dispatcher = tokio::spawn(async move {
         let registry = std::sync::Arc::new(paperclip_adapters::Registry::new());
         let mut runs = tokio::task::JoinSet::new();
@@ -202,6 +204,11 @@ async fn main() -> Result<()> {
     }
     workspace_jobs.spawn(paperclip_server::services::workspace_sweep::run(
         state.clone(),
+    ));
+    workspace_jobs.spawn(paperclip_server::services::agent_file_copies::watch(
+        state.store.clone(),
+        files_host,
+        shutdown.clone(),
     ));
     workspace_jobs.spawn(paperclip_server::services::run_services::watch_unused(
         state.store.clone(),

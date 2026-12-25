@@ -14,6 +14,8 @@
 // grouping them into param structs is deferred churn, not correctness.
 #![allow(clippy::too_many_arguments)]
 
+pub mod agent_file_copies;
+pub mod agent_file_history;
 pub mod agent_settings;
 pub mod ai_connections;
 pub mod execution_workspace_close;
@@ -609,6 +611,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0131_agent_config_revisions",
         include_str!("../migrations/0131_agent_config_revisions.sql"),
+    ),
+    (
+        "0132_agent_file_copies",
+        include_str!("../migrations/0132_agent_file_copies.sql"),
     ),
 ];
 
@@ -2092,6 +2098,41 @@ impl Store {
         plain_refs: &[SecretRef],
         user_refs: &[UserSecretDeclarationRef],
     ) -> StoreResult<Agent> {
+        self.create_agent_as(
+            new_id(),
+            company_id,
+            name,
+            role,
+            adapter_type,
+            adapter_config,
+            created_by_user_id,
+            pending_approval,
+            hire_approval_requested_by_user,
+            org_update,
+            plain_refs,
+            user_refs,
+        )
+        .await
+    }
+
+    /// The same for an agent whose id is known before, as files that wait
+    /// for it are kept under it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_agent_as(
+        &self,
+        id: Uuid,
+        company_id: Uuid,
+        name: &str,
+        role: AgentRole,
+        adapter_type: &AdapterType,
+        adapter_config: &Value,
+        created_by_user_id: Option<&str>,
+        pending_approval: bool,
+        hire_approval_requested_by_user: Option<&str>,
+        org_update: Option<AgentUpdate>,
+        plain_refs: &[SecretRef],
+        user_refs: &[UserSecretDeclarationRef],
+    ) -> StoreResult<Agent> {
         for reference in user_refs {
             if reference.config_path.trim().is_empty() {
                 return Err(p13_invalid(
@@ -2123,7 +2164,6 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        let id = new_id();
         let target_id = id.to_string();
         Self::create_agent_on(
             &mut tx,

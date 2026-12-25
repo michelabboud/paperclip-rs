@@ -19,6 +19,9 @@ pub mod responsibility_bars;
 pub mod routes_access;
 pub mod routes_accounting_health;
 pub mod routes_adapters;
+pub mod routes_agent_file_candidates;
+pub mod routes_agent_file_edits;
+pub mod routes_agent_instructions;
 pub mod routes_agent_interactions;
 pub mod routes_agent_permission_grants;
 pub mod routes_agent_project_access;
@@ -442,6 +445,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_agent_settings::routes())
+        .merge(routes_agent_instructions::routes())
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())
         .merge(routes_tool_cloud_connector::routes())
@@ -1071,6 +1075,41 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agents/{id}/configuration",
         &["get"],
         "Get the settings of an agent",
+    ),
+    (
+        "/api/agents/{id}/instructions-path",
+        &["patch"],
+        "Set the path of an agent's instructions",
+    ),
+    (
+        "/api/agents/{id}/instructions-bundle",
+        &["get", "patch"],
+        "Get or move the instruction files of an agent",
+    ),
+    (
+        "/api/agents/{id}/instructions-bundle/file",
+        &["get", "put", "delete"],
+        "Get, save or remove one instruction file of an agent",
+    ),
+    (
+        "/api/agents/{id}/instructions-bundle/history",
+        &["get"],
+        "List saved versions of an instruction file",
+    ),
+    (
+        "/api/agents/{id}/instructions-bundle/revision/{revisionId}",
+        &["get"],
+        "Get a saved version of an instruction file",
+    ),
+    (
+        "/api/agents/{id}/instructions-bundle/diff",
+        &["get"],
+        "Compare two versions of an instruction file",
+    ),
+    (
+        "/api/agents/{id}/instructions-bundle/restore",
+        &["post"],
+        "Go back to a saved version of an instruction file",
     ),
     (
         "/api/agents/{id}/config-revisions",

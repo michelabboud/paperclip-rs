@@ -109,6 +109,9 @@ pub const WORKSPACE_ENV: [&str; 10] = [
     "PAPERCLIP_RUNTIME_PRIMARY_URL",
 ];
 
+/// The folder of an agent's own files. Not hidden either.
+pub const AGENT_HOME_ENV: &str = "AGENT_HOME";
+
 /// Everything an adapter needs for one execution.
 #[derive(Debug, Clone)]
 pub struct ExecCtx {
@@ -181,7 +184,10 @@ impl ExecCtx {
         let mut secrets: Vec<String> = self
             .env
             .iter()
-            .filter(|(key, v)| v.len() >= 4 && !WORKSPACE_ENV.contains(&key.as_str()))
+            .filter(|(key, v)| {
+                let key = key.as_str();
+                v.len() >= 4 && key != AGENT_HOME_ENV && !WORKSPACE_ENV.contains(&key)
+            })
             .map(|(_, v)| v.clone())
             .collect();
         collect_config_secrets(&self.config, &mut secrets);

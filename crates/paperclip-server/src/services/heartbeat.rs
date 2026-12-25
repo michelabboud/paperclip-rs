@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use paperclip_adapters::{
-    Adapter, AdapterError, AdapterEvent, ExecCtx, LocalChild, LocalChildSpawn, LocalSpawnGuard,
-    Registry, terminate_group,
+    AGENT_HOME_ENV, Adapter, AdapterError, AdapterEvent, ExecCtx, LocalChild, LocalChildSpawn,
+    LocalSpawnGuard, Registry, terminate_group,
 };
 use paperclip_db::tree_control::{EXECUTION_LEASE_DURATION, VerifiedComment};
 use paperclip_db::{NewSecretAccessEvent, RunSettlement, Store, StoreError};
@@ -36,8 +36,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
+use crate::services::agent_file_copies;
 use crate::services::project_checkout::RunHost;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
+use crate::services::run_instructions;
 use crate::services::run_services;
 use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
@@ -1274,9 +1276,14 @@ async fn one_run(
 ) -> Result<Option<RunOutcome>, ServiceError> {
     let prepared =
         prepare_heartbeat_execution(store, registry, run, run_auth, provider, host, shutdown);
-    match Box::pin(prepared).await {
+    let prepared = Box::pin(prepared).await;
+    if !matches!(prepared, Ok(ControlFlow::Continue(_))) {
+        // Nothing has worked in it, so that this only removes it.
+        Box::pin(agent_file_copies::collect(store, host, run.id)).await;
+    }
+    match prepared {
         Ok(ControlFlow::Continue(prepared)) => {
-            let done = execute_heartbeat_run(store, run, prepared, shutdown);
+            let done = execute_heartbeat_run(store, run, prepared, host, shutdown);
             Box::pin(done).await.map(Some)
         }
         Ok(ControlFlow::Break(outcome)) => {
@@ -1315,6 +1322,8 @@ struct PreparedHeartbeatExecution {
     snapshot: Option<Value>,
     admitted: HeartbeatRun,
     interaction_comment: Option<VerifiedComment>,
+    /// What the prompt begins with.
+    instructions: String,
     admitted_at: Instant,
 }
 
@@ -1515,7 +1524,8 @@ async fn prepare_heartbeat_execution(
             }));
         }
     };
-    for warning in &folder.warnings {
+    let told = Box::pin(run_instructions::told(store, host, &agent, run)).await;
+    for warning in folder.warnings.iter().chain(&told.warnings) {
         let said = (Some("system"), Some("warn"), Some(warning.as_str()));
         let (stream, level, message) = said;
         let filed = store.append_run_event(run.id, "log", stream, level, message, None);
@@ -1682,6 +1692,10 @@ async fn prepare_heartbeat_execution(
             None => ctx.env.remove(key),
         };
     }
+    if let Some(home) = &told.home {
+        let home = home.to_string_lossy().into_owned();
+        ctx.env.insert(AGENT_HOME_ENV.to_owned(), home);
+    }
     if let Some(token) = &minted_token {
         // Inserted after config env so agent config cannot spoof them.
         ctx.env
@@ -1708,6 +1722,7 @@ async fn prepare_heartbeat_execution(
         snapshot,
         admitted,
         interaction_comment,
+        instructions: told.text,
         admitted_at,
     }))
 }
@@ -1716,6 +1731,7 @@ async fn execute_heartbeat_run(
     store: &Store,
     run: &HeartbeatRun,
     prepared: PreparedHeartbeatExecution,
+    host: Option<&RunHost>,
     shutdown: &CancellationToken,
 ) -> Result<RunOutcome, ServiceError> {
     let PreparedHeartbeatExecution {
@@ -1725,6 +1741,7 @@ async fn execute_heartbeat_run(
         snapshot,
         admitted,
         interaction_comment,
+        instructions,
         admitted_at,
     } = prepared;
     let cancellation = ctx.cancellation.clone();
@@ -1793,6 +1810,7 @@ async fn execute_heartbeat_run(
             None => base_prompt,
         };
     }
+    ctx.prompt.insert_str(0, &instructions);
     let launched = Arc::new(Notify::new());
     let (panic_children, mut abandoned_children) = mpsc::unbounded_channel();
     ctx.local_spawn_guard = Some(Arc::new(HeartbeatSpawnGuard {
@@ -1904,6 +1922,16 @@ async fn execute_heartbeat_run(
     // All senders are dropped once execute returns; drain the pump so
     // events (and the captured usage) land before settle.
     let _ = pump.await;
+    // Before the run is over, as the next one of the agent begins with it.
+    if let Some(files) = Box::pin(agent_file_copies::collect(store, host, run_id)).await {
+        let level = if files.is_fine { "info" } else { "warn" };
+        let (stream, level) = (Some("system"), Some(level));
+        let filed =
+            store.append_run_event(run_id, "log", stream, level, Some(&files.message), None);
+        if let Err(err) = filed.await {
+            tracing::error!(%run_id, ?err, files.message, "a word on the files of a run was not filed");
+        }
+    }
     let usage = last_usage.lock().ok().and_then(|slot| slot.clone());
     let (stdout_excerpt, stderr_excerpt) = match &executed {
         Ok(result) => (
@@ -2749,6 +2777,59 @@ mod tests {
             captured.contains("AUTH_OK"),
             "auth file not visible under server HOME: {captured:?}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_begins_with_the_instructions_of_its_agent() {
+        let base = grok_test_base("instructions");
+        let command = base.join("told");
+        let capture = base.join("capture.txt");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$*\" > '{}'\nmkdir \"$AGENT_HOME/life\"\n\
+             printf learned > \"$AGENT_HOME/life/a.md\"\n",
+            capture.display()
+        );
+        std::fs::write(&command, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&command, mode).unwrap();
+        let config = json!({ "command": command.to_str(), "cwd": base.to_str() });
+        let (store, company, agent) = seeded_typed("grok_local", config).await;
+        let root = (base.join("companies").join(company.to_string()))
+            .join(format!("agents/{agent}/instructions"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "Be kind.").unwrap();
+        let task = store.create_issue(company, issue_for(agent)).await.unwrap();
+        let none = json!({});
+        wake(
+            &store,
+            company,
+            agent,
+            Some(task.id),
+            "test",
+            &none,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let types = Registry::new();
+        let host = RunHost::at(&base).trusting_all(true);
+        let on = CancellationToken::new();
+        let done = run_once_with_shutdown(&store, &types, agent, None, None, Some(&host), &on);
+        done.await.unwrap().expect("one queued run");
+        let told = std::fs::read_to_string(&capture).unwrap();
+        let (instructions, task) = told.split_once("Resolve any").unwrap();
+        assert!(
+            instructions.contains("Be kind.") && task.contains("Say hello"),
+            "{told}"
+        );
+        // What it wrote down is there for the next one, and its copy is gone.
+        assert_eq!(std::fs::read(root.join("life/a.md")).unwrap(), b"learned");
+        let copies = root.parent().unwrap().join("file-sync/runs");
+        assert_eq!(std::fs::read_dir(copies).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -19,6 +19,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::{assert_company_permission, effective_grant_keys, permission_held};
+use crate::routes_agent_instructions::{owner_of, require_host_right};
 use crate::routes_core::{
     agent_value, changed_keys, fetch_agent, path_uuid, require_agent_manager, save_settings,
 };
@@ -93,7 +94,7 @@ fn shown_revision(mut revision: Value) -> Value {
 
 /// People see the settings of their company's agents, and an agent its own.
 /// Those of others take a right to it, and work of standard trust.
-async fn require_reader(
+pub(crate) async fn require_reader(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -180,11 +181,6 @@ async fn get_revision(
     Ok(Json(shown_revision(revision)))
 }
 
-/// Whether these settings read instructions from a folder of the host.
-fn has_outside_instructions(adapter_config: &Value) -> bool {
-    adapter_config["instructionsBundleMode"] == "external"
-}
-
 /// All settings of an agent, unless they are others by now than when the
 /// agent was read.
 pub(crate) async fn settings_as_read(state: &AppState, agent: &Agent) -> Result<Value, ApiError> {
@@ -218,11 +214,9 @@ async fn roll_back(
             "This revision is for another kind of adapter than the agent has now.",
         ));
     }
-    if [to, &now.settings]
-        .iter()
-        .any(|settings| has_outside_instructions(&settings["adapterConfig"]))
-    {
-        actor.require_instance_admin()?;
+    let owner = owner_of(&state, &agent);
+    for settings in [to, &now.settings] {
+        require_host_right(&actor, &owner, &settings["adapterConfig"])?;
     }
     let mut body = json!({});
     for field in ["name", "role", "title", "reportsTo", "capabilities"] {
@@ -459,7 +453,9 @@ mod tests {
             answer.map(|(_, body)| body)
         }
 
-        async fn patch(&self, body: Value) -> Answer {
+        /// The adapter gets these settings and no others.
+        async fn patch(&self, mut body: Value) -> Answer {
+            body["replaceAdapterConfig"] = json!(true);
             self.patch_as(&self.ann, self.agent.id, body).await
         }
 
@@ -590,28 +586,29 @@ mod tests {
     #[tokio::test]
     async fn instructions_of_a_host_folder_take_an_administrator_to_go_back() {
         let w = World::new().await;
-        let outside = json!({ "command": "run", "instructionsBundleMode": "external" });
-        sqlx::query("UPDATE agents SET adapter_config = ? WHERE id = ?")
-            .bind(outside.to_string())
-            .bind(w.agent.id.to_string())
-            .execute(w.state.store.pool())
-            .await
-            .unwrap();
-        w.change(json!({ "adapterConfig": { "command": "run" } }))
-            .await;
-        w.change(json!({ "adapterConfig": outside, "title": "Out" }))
-            .await;
-        let all = w.revisions().await;
-        // From it, and to it.
-        assert_eq!(status(w.back_to(&w.ann, &all[1]).await), 403);
-        w.change(json!({ "adapterConfig": { "command": "run" } }))
-            .await;
-        assert_eq!(status(w.back_to(&w.ann, &all[0]).await), 403);
         let mut admin = w.ann.clone();
         if let Actor::Board { instance_admin, .. } = &mut admin {
             *instance_admin = true;
         }
-        assert_eq!(status(w.back_to(&admin, &all[0]).await), 200);
+        let whole =
+            |config: Value| json!({ "adapterConfig": config, "replaceAdapterConfig": true });
+        let outside = json!({ "command": "run", "instructionsFilePath": "/work/A.md" });
+        let inside = json!({ "command": "run" });
+        let id = w.agent.id;
+        for (config, title) in [(&inside, "In"), (&outside, "Out"), (&inside, "In again")] {
+            let mut body = whole(config.clone());
+            body["title"] = json!(title);
+            assert_eq!(status(w.patch_as(&admin, id, body).await), 200);
+        }
+        let all = w.revisions().await;
+        // To it.
+        assert_eq!(status(w.back_to(&w.ann, &all[1]).await), 403);
+        assert_eq!(status(w.back_to(&admin, &all[1]).await), 200);
+        // And from it, also by an ordinary change.
+        assert_eq!(status(w.back_to(&w.ann, &all[0]).await), 403);
+        assert_eq!(status(w.patch(whole(inside)).await), 403);
+        assert_eq!(status(w.patch(whole(outside)).await), 403);
+        assert_eq!(status(w.patch(json!({ "title": "Mine" })).await), 200);
     }
 
     #[tokio::test]
