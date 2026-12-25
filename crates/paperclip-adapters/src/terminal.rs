@@ -91,7 +91,10 @@ impl Terminal {
             .stdout(Stdio::from(theirs.try_clone()?))
             .stderr(Stdio::from(theirs))
             .kill_on_drop(true);
-        let side = AsyncFd::with_interest(ours, Interest::READABLE | Interest::WRITABLE)?;
+        let both = Interest::READABLE | Interest::WRITABLE;
+        // SAFETY: the descriptor is ours alone and stays open, and the same,
+        // until what is made of it here is dropped.
+        let side = unsafe { AsyncFd::register_with_interest(ours, both) }?;
         // The command goes with this, and with it our hold of the other side.
         let child = LocalChild::spawn_in_terminal(command)?;
         Ok(Self { child, side })
