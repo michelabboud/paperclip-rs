@@ -29,6 +29,8 @@ const METERED: &str = "metered_api";
 const UNKNOWN: &str = "unknown";
 /// What a run is said to have used is of earlier ones, too.
 const WHOLE_SESSION: &str = "session";
+/// It used more than it is said to.
+const LAST_REQUEST: &str = "last_request";
 
 type Env = BTreeMap<String, String>;
 
@@ -288,7 +290,9 @@ fn estimate(usage: &Value) -> Option<(i64, String)> {
     if !is_listed(provider, model) {
         why.push_str(". This model is not in the list, so that the most of its family is taken");
     }
-    if usage["complete"] == false {
+    if usage["usageBasis"] == LAST_REQUEST {
+        why.push_str(". Only the last request is known, so that it was more");
+    } else if usage["complete"] == false {
         why.push_str(". The run did not end by itself, so that it can have been more");
     }
     Some((sum, why))
@@ -576,6 +580,12 @@ mod tests {
         assert_eq!(told["costUsdExact"], "0.006080000", "{told}");
         let why = told["pricingProvenance"]["evidence"].as_str().unwrap();
         assert!(why.contains("fast use"), "{why}");
+        let mut last = codex("gpt-6-sol");
+        last["usageBasis"] = json!(LAST_REQUEST);
+        let told = complete(last, ("codex_local", &paid), None);
+        assert_eq!(told["costUsdExact"], "0.003040000", "{told}");
+        let why = told["pricingProvenance"]["evidence"].as_str().unwrap();
+        assert!(why.contains("it was more"), "{why}");
         // What cannot be known: earlier runs are in it, how fast it was, what came
         // from the cache, and which model did what.
         for (key, value) in [

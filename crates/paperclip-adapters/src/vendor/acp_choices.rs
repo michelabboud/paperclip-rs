@@ -158,6 +158,7 @@ impl Choices {
         left: &Value,
         complete: bool,
     ) -> Value {
+        let is_told = tokens.is_some();
         let tokens = tokens.unwrap_or_default();
         let input = tokens.input.map(|input| {
             // As the command line counts it, too.
@@ -182,6 +183,11 @@ impl Choices {
         }
         if self.is_fast {
             usage["serviceTier"] = json!("fast");
+        }
+        // It tells what the last request to its model used, not all of the turn
+        // (`codex-acp` 1.6).
+        if self.program == "codex" && is_told {
+            usage["usageBasis"] = json!("last_request");
         }
         usage
     }
@@ -337,6 +343,10 @@ mod tests {
             })
         );
         assert_eq!(Tokens::read(&json!({ "cachedReadTokens": 3 })), None);
+        let codex = of("codex_local", json!({}));
+        let told = |tokens| codex.usage(None, (tokens, None), &Value::Null, true);
+        assert_eq!(told(tokens)["usageBasis"], "last_request");
+        assert!(told(None).get("usageBasis").is_none());
     }
 
     #[test]
