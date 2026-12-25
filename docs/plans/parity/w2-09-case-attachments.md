@@ -24,6 +24,7 @@ People and agents attach files to cases; a case lists its files, and its story s
 ## What differs from TS
 
 - **C-a** The second question whether the caller may change the case comes right before the file is kept, not in the
-  transaction that notes it.
+  transaction that notes it. There a run that was cancelled meanwhile is refused, also when it attaches to a task.
+  Whether a person is still in the company is asked once, when the request comes.
 
 Tests: `routes_case_attachments.rs`.

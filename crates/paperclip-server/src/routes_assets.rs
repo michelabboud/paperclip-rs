@@ -22,6 +22,7 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_attachments::is_for_reader;
+use crate::routes_cases::{assert_case_read_trusted_for_loaded, load_case};
 use crate::routes_core::path_uuid;
 use crate::routes_issues::board_user_id;
 use crate::services::agent_files::{blocking, to_the_end};
@@ -353,7 +354,21 @@ async fn is_readable(state: &AppState, actor: &Actor, asset: &Asset) -> Result<b
         }
     }
     let readable = store.readable_case_ids(company, &scope, &cases).await?;
-    Ok(readable.len() == cases.len())
+    if readable.len() != cases.len() {
+        return Ok(false);
+    }
+    // An agent of whom nothing is to be trusted is not let into cases either.
+    if matches!(actor, Actor::Agent { .. }) {
+        for case in &cases {
+            let case = load_case(state, actor, &case.to_string()).await?;
+            match assert_case_read_trusted_for_loaded(state, actor, &case).await {
+                Ok(()) => {}
+                Err(ApiError::Forbidden(_)) => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(true)
 }
 
 async fn readable_asset(state: &AppState, actor: &Actor, id: Uuid) -> Result<Asset, ApiError> {

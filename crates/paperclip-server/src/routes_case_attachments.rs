@@ -42,7 +42,10 @@ async fn attach(
     assert_enabled(&state).await?;
     let id = writable(&state, &actor, &case).await?.case_id;
     Storage::of(&state.config)?;
-    let upload = read_form(form, state.config.attachment_max_bytes, "Attachment").await?;
+    let mut upload = read_form(form, state.config.attachment_max_bytes, "Attachment").await?;
+    if upload.kind.is_empty() {
+        upload.kind = "application/octet-stream".to_owned();
+    }
     if upload.bytes.is_empty() {
         return Err(ApiError::validation("Attachment is empty"));
     }
@@ -72,7 +75,7 @@ async fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes_assets::tests::{PNG, form, told};
+    use crate::routes_assets::tests::{PNG, asked, form, told};
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
     use serde_json::Value;
@@ -122,6 +125,11 @@ mod tests {
         async fn runs_on(&self, task: Uuid) -> Actor {
             let run = self.failed_run(self.writer, Some(task)).await;
             self.run(
+                "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+                &[&self.writer.to_string(), &task.to_string()],
+            )
+            .await;
+            self.run(
                 "UPDATE heartbeat_runs SET status = 'running', finished_at = NULL",
                 &[],
             )
@@ -142,9 +150,15 @@ mod tests {
         let key = file["asset"]["objectKey"].as_str().unwrap();
         assert!(key.starts_with(&format!("{}/cases/{case}/", w.company)));
         let store = &w.state.store;
-        let files = store.case_files(w.company, case).await.unwrap();
+        let path = format!("/api/cases/{case}");
+        let app = crate::routes_cases::routes().with_state(w.state.clone());
+        let (status, _, shown) = told(asked(app, "GET", &path, Vec::new()).await).await;
+        assert_eq!(status, 200);
+        let shown: Value = serde_json::from_slice(&shown).unwrap();
+        let files = shown["attachments"].as_array().unwrap();
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].shown().unwrap()["id"], file["id"]);
+        assert_eq!(files[0]["id"], file["id"]);
+        assert_eq!(files[0]["asset"], file["asset"]);
         let events = store.list_case_events(case, 10).await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["kind"], "attachment_added");
@@ -205,5 +219,83 @@ mod tests {
         let store = &w.state.store;
         store.set_instance_experimental(&off).await.unwrap();
         assert_eq!(status_of(w.pins(&w.ann, "SUM-C1", NAMED).await), 404);
+    }
+
+    /// How many files are kept below a folder.
+    fn kept_in(folder: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return 0;
+        };
+        let count = |entry: std::io::Result<std::fs::DirEntry>| {
+            let path = entry.unwrap().path();
+            if path.is_dir() { kept_in(&path) } else { 1 }
+        };
+        entries.map(count).sum()
+    }
+
+    #[tokio::test]
+    async fn who_may_not_write_leaves_no_file() {
+        let w = World::new().await;
+        let case = w.new_case("SUM-C1").await;
+        let task = w.task("Work", "in_progress", &w.ann, false).await;
+        let agent = w.runs_on(task).await;
+        let folder = w.state.config.storage_dir.clone().unwrap();
+        // It was cancelled while it sent the file.
+        w.run("UPDATE heartbeat_runs SET status = 'cancelled'", &[])
+            .await;
+        assert_eq!(status_of(w.pins(&agent, "SUM-C1", NAMED).await), 409);
+        assert_eq!(kept_in(&folder), 0);
+        w.run("UPDATE heartbeat_runs SET status = 'running'", &[])
+            .await;
+        let file = w.pins(&agent, "SUM-C1", NAMED).await.unwrap();
+        assert_eq!(kept_in(&folder), 1);
+        assert_eq!(w.file_answers(&agent, &file).await, 200);
+        w.distrust().await;
+        assert_eq!(status_of(w.pins(&agent, "SUM-C1", NAMED).await), 403);
+        assert_eq!(w.file_answers(&agent, &file).await, 404);
+        let store = &w.state.store;
+        assert_eq!(store.case_files(w.company, case).await.unwrap().len(), 1);
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_is_for_the_readers_of_all_its_cases() {
+        let w = World::new().await;
+        let case = w.new_case("SUM-C1").await;
+        // Its key does not say that it is of a case.
+        let logo = w.puts(&w.ann, None, NAMED).await.unwrap();
+        w.run(
+            "INSERT INTO case_attachments (id, company_id, case_id, asset_id, created_at, \
+             updated_at) VALUES ('t', ?, ?, ?, 'x', 'x')",
+            &[
+                &w.company.to_string(),
+                &case.to_string(),
+                logo["assetId"].as_str().unwrap(),
+            ],
+        )
+        .await;
+        assert_eq!(w.file_answers(&w.ben, &logo).await, 200);
+        let change = paperclip_db::assets::Branding {
+            logo: Some(Some(id_in(&logo["assetId"]))),
+            ..Default::default()
+        };
+        let by = doer(&w.ann);
+        let store = &w.state.store;
+        let changed = store.rebrand_company(w.company, &change, &by, &json!({}));
+        assert!(matches!(changed.await, Err(StoreError::Conflict(_))));
+        let closed = w.task("Closed", "todo", &w.ann, true).await;
+        w.run(
+            "INSERT INTO case_access_sources (id, company_id, case_id, source_kind, source_id, \
+             created_at) VALUES ('s', ?, ?, 'issue', ?, 'x')",
+            &[
+                &w.company.to_string(),
+                &case.to_string(),
+                &closed.to_string(),
+            ],
+        )
+        .await;
+        assert_eq!(w.file_answers(&w.ann, &logo).await, 200);
+        assert_eq!(w.file_answers(&w.ben, &logo).await, 404);
+        w.clean_disk().await;
     }
 }

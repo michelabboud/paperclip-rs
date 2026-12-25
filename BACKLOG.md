@@ -159,3 +159,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Runs · Deleting the content of a run looks through the results of all runs of its agent for ids of sessions, while it holds the write lock. An own column for them would make that quick. Source: review of P17. Status: open.
 - 2026-12-25 · Files · Uploaded files are kept on the disk only. TS can also keep them in S3 (`storage/s3-provider.ts`). Source: W2-06. Status: open.
 - 2026-12-25 · Files · A comment that is sent together with a change of its task (`PATCH /issues/:id` with `comment`) cannot take files (`attachmentIds`). Source: W2-07. Status: open.
+- 2026-12-25 · Activity log · The rule who may read it uses `INSTR`, which PostgreSQL does not have (`resource_visibility.rs`). Source: review of W2-07. Status: open.

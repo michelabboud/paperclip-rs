@@ -4277,6 +4277,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Read a file of a task",
     ),
     (
+        "/api/cases/{id}/attachments",
+        &["post"],
+        "Attach a file to a case",
+    ),
+    (
         "/api/assets/{id}/content",
         &["get"],
         "Read an uploaded file",
