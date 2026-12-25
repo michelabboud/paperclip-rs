@@ -70,10 +70,19 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
 - P31 pictures of agents, P24 pictures of the org chart, P30 link previews
   and P28 announcements: landed 2026-12-25 (b42bf85). Announcements are on
   unless PAPERCLIP_ANNOUNCEMENTS_ENABLED=false.
-- Waiting, one on top of the other: lane/p17-agent-skills (the skills of an
-  agent in its runs, accepted), lane/p37-task-wakes (a task wakes its agent,
-  in review), lane/p38-run-prompt (what a run is told, being corrected).
-- The latest migration here is 0157.
+- P17b/c, P37 to P52: landed 2026-12-25 (867f8a2). Agents get their skills,
+  a task wakes its agent, a run is told why it runs, agents give work to
+  others, look again later (monitors), make the tasks of an accepted plan,
+  are tried again after a busy model or a restart, and watch tasks. Company
+  secrets reach runs. People answer in words, retry tasks, decide on reviews
+  nobody looks at, and vote on what agents write. Agents that are woken spend
+  tokens.
+- Waiting, one on top of the other: lane/p53-programs-from-outside (programs
+  that become agents, limited keys; accepted, tests running),
+  lane/p54-channels (channels; being corrected after its review),
+  lane/p55-channel-posts (tasks and posts in channels, and the log of
+  events; being written).
+- The latest migration here is 0163.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 

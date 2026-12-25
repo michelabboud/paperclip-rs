@@ -1,6 +1,6 @@
 # P43 · Tasks that are worked on
 
-Status: running. Written 2026-12-25. Mode: production. TS: `checkout` and `release` in `services/issues.ts`, and the checkout before a run in
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. TS: `checkout` and `release` in `services/issues.ts`, and the checkout before a run in
 `services/heartbeat.ts`.
 
 **Goal.** A task said "to do" while an agent worked on it, unless the agent said otherwise. Now it is in progress as soon as a run has it.

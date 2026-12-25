@@ -1,6 +1,6 @@
 # P42 · Answers in words
 
-Status: running. Written 2026-12-25. Mode: production. TS: `services/confirmation-comment-resolution.ts`.
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. TS: `services/confirmation-comment-resolution.ts`.
 
 **Goal.** An agent asks whether it may go on, and the person writes "yes, do it" below instead of pressing the button. The agent records that
 as the answer, so the question does not stay open.

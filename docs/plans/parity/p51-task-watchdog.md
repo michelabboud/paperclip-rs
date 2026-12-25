@@ -1,6 +1,6 @@
 # P51 · An agent that watches a task
 
-Status: running. Written 2026-12-25. Mode: production. Slice W2-20. TS: `services/task-watchdogs.ts`, `services/task-watchdog-scope.ts`,
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. Slice W2-20. TS: `services/task-watchdogs.ts`, `services/task-watchdog-scope.ts`,
 `/issues/:id/watchdog` in `routes/issues.ts`, the mandate in `adapter-utils/server-utils.ts`.
 
 **Goal.** Work does not end unseen. An agent can be set to watch a task: once nothing goes on with it and the tasks below it any more, the agent

@@ -1,6 +1,6 @@
 # P41 · Agents that look again later
 
-Status: running. Written 2026-12-25. Mode: production. Follows P37 to P40. TS: `services/issue-monitors.ts`, the monitors in
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. Follows P37 to P40. TS: `services/issue-monitors.ts`, the monitors in
 `services/heartbeat/scheduling.ts` and `services/issue-execution-policy.ts`.
 
 **Goal.** A task waits for something outside, such as a build. Its agent says when to look again, ends its run, and is woken then. The skills of

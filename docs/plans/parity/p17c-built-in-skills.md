@@ -1,6 +1,6 @@
 # P17 c · The skills that come with Paperclip
 
-Status: running. Written 2026-12-25. Mode: production. Follows P17 b. TS: `ensureBundledSkills` in `services/company-skills.ts`,
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. Follows P17 b. TS: `ensureBundledSkills` in `services/company-skills.ts`,
 `defaultRoleSkillSelections` in `routes/agents.ts`.
 
 **Goal.** Agents know how to work with this server, as in the original: each company has the skills that come with Paperclip, and leading

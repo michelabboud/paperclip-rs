@@ -1,6 +1,6 @@
 # P39 · Changing a task and talking about it in one call, and what it waits for
 
-Status: running. Written 2026-12-25. Mode: production. Follows P37 and P38.
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. Follows P37 and P38.
 
 **Goal.** What the skills of Paperclip tell agents to do, and what the board sends, works in one call: a new status with a comment, a comment
 that stops the run at work, and which other tasks a task waits for.
