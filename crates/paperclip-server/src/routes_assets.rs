@@ -911,8 +911,9 @@ pub(crate) mod tests {
         assert_eq!(status(&w.ann, &draft).await, 404);
         w.run(
             "INSERT INTO issue_attachments (id, company_id, issue_id, asset_id, created_at, \
-             updated_at) VALUES ('t', ?, ?, ?, 'x', 'x')",
+             updated_at) VALUES (?, ?, ?, ?, 'x', 'x')",
             &[
+                &Uuid::new_v4().to_string(),
                 &w.company.to_string(),
                 &closed.to_string(),
                 draft["assetId"].as_str().unwrap(),
