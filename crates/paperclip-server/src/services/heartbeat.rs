@@ -46,6 +46,7 @@ use crate::services::bar_guidance;
 use crate::services::dashboard_guidance;
 use crate::services::fast_responses;
 use crate::services::project_checkout::RunHost;
+use crate::services::routine_env::{SecretUser, add_agent_secrets, add_routine_env};
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
 use crate::services::run_services;
@@ -1755,9 +1756,22 @@ async fn prepare_heartbeat_execution(
         &mut ctx.env,
     )
     .await;
+    if resolved.is_ok() {
+        let user = SecretUser {
+            company: run.company_id,
+            agent: agent_id,
+            run: Some(run.id),
+            issue: run.issue_id,
+            person: responsible_raw.as_deref(),
+            owner: ("agent", agent_id),
+            allowed: low_trust_allowed_bindings.as_deref(),
+        };
+        let provider = provider.as_ref();
+        resolved = add_agent_secrets(store, provider, &user, &env_config, &mut ctx.env).await;
+    }
     // What the routine sets goes over what the agent has.
     if resolved.is_ok() {
-        resolved = crate::services::routine_env::add_routine_env(
+        resolved = add_routine_env(
             store,
             provider.as_ref(),
             run,

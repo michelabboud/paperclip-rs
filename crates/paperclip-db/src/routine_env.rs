@@ -326,13 +326,13 @@ impl Store {
         }))
     }
 
-    /// The company secret this name of a routine's environment stands for,
-    /// if it is bound there. `allowed` holds the only bindings that may be
+    /// The company secret this name of an environment stands for, if it is
+    /// bound there: that of a routine or an agent, which `target` says. `allowed` holds the only bindings that may be
     /// used, for a run that is not trusted.
-    pub async fn routine_secret(
+    pub async fn bound_secret(
         &self,
         company_id: Uuid,
-        routine_id: Uuid,
+        target: (&str, Uuid),
         name: &str,
         binding: &Value,
         allowed: Option<&[Uuid]>,
@@ -343,8 +343,8 @@ impl Store {
              AND target_id = ? AND config_path = ? AND secret_id = ?",
         )
         .bind(company_id.to_string())
-        .bind(ROUTINE)
-        .bind(routine_id.to_string())
+        .bind(target.0)
+        .bind(target.1.to_string())
         .bind(format!("env.{name}"))
         .bind(secret_id.clone())
         .fetch_optional(self.pool())
@@ -367,7 +367,10 @@ impl Store {
             provider: secret.provider,
             ciphertext: secret.ciphertext,
         };
-        let wanted = binding["version"].as_i64();
+        let wanted = &binding["version"];
+        let wanted = wanted
+            .as_i64()
+            .or(wanted.as_str().and_then(|one| one.parse().ok()));
         if let Some(wanted) = wanted.filter(|wanted| *wanted != found.version) {
             let material: Option<String> = sqlx::query_scalar(
                 "SELECT material FROM company_secret_versions WHERE secret_id = ? \

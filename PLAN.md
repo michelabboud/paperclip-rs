@@ -28,6 +28,7 @@
 | [docs/plans/parity/p40-agents-give-work.md](docs/plans/parity/p40-agents-give-work.md) | Part of the parity program: agents make tasks for other agents and change what they handed out | running (written 2026-12-25) |
 | [docs/plans/parity/p41-task-monitors.md](docs/plans/parity/p41-task-monitors.md) | Part of the parity program: agents that look again later at what a task waits for | running (written 2026-12-25) |
 | [docs/plans/parity/p42-answers-in-words.md](docs/plans/parity/p42-answers-in-words.md) | Part of the parity program: a person answers a confirmation in a comment | running (written 2026-12-25) |
+| [docs/plans/parity/p46-agent-secrets.md](docs/plans/parity/p46-agent-secrets.md) | Part of the parity program: company secrets among the variables of an agent | running (written 2026-12-25) |
 | [docs/plans/parity/p45-setup-test.md](docs/plans/parity/p45-setup-test.md) | Part of the parity program: testing whether an agent with certain settings could work | running (written 2026-12-25) |
 | [docs/plans/parity/p44-model-lists.md](docs/plans/parity/p44-model-lists.md) | Part of the parity program: lists of the models each kind of agent can work with, and the one a local program is set to | running (written 2026-12-25) |
 | [docs/plans/parity/p43-tasks-in-progress.md](docs/plans/parity/p43-tasks-in-progress.md) | Part of the parity program: a task is in progress while an agent works on it | running (written 2026-12-25) |

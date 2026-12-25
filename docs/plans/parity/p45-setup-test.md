@@ -20,7 +20,7 @@ folder. A command with another name than the usual is not started. For all other
 **Decisions.**
 - **ST-a** One test for all programs, by the adapter that runs them. TS has one for each, which can pass while a run fails.
 - **ST-b** Saved AI connections and environments other than this host are refused, as agents cannot use them here.
-- **ST-c** Company secrets among the variables give a warning, as runs do not get them yet.
+- **ST-c** Secrets among the variables are used only for a saved agent, to which they are bound. Else there is a warning.
 - **ST-d** `GET …/auth-signal` comes with the sign-in to programs (P22), as it tells of those.
 
 **Checks.** Tests in `routes_adapters.rs` (a program that says hello, is not signed in, is not there, is another one; who may test) and

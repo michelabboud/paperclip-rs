@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A company secret among the variables of an agent reaches its runs. Before, it
+  was saved and nothing else.
 - The settings of an agent can be tested before it is saved: its program is asked
   to say hello, and what is wrong is told.
 - The models that an agent can be set to are listed for each kind of agent:

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use paperclip_adapters::{Adapter, AdapterError, ExecCtx, ExecResult, Registry};
@@ -17,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::heartbeat::{config_env, ensure_home_env, resolve_user_secret_env_for};
-use super::secrets::global_provider;
+use super::routine_env::{SecretUser, add_agent_secrets};
+use super::secrets::{SecretProvider, global_provider};
 use crate::AppState;
 
 const HELLO: &str = "Respond with hello.";
@@ -193,52 +195,31 @@ async fn variables(
 ) -> BTreeMap<String, String> {
     let mut env = config_env(&trial.config);
     let bound = trial.config["env"].as_object().into_iter().flatten();
-    let (mut own, mut of_company) = (Map::new(), Vec::new());
-    for (name, binding) in bound.filter(|(name, _)| !trial.keys.contains_key(*name)) {
-        match binding["type"].as_str() {
-            Some("user_secret_ref") => {
-                own.insert(name.clone(), binding.clone());
-            }
-            Some("secret_ref") => of_company.push(name.as_str()),
-            _ => {}
-        }
-    }
-    if !of_company.is_empty() {
-        let names = of_company.join(", ");
-        report.add(
-            Level::Warn,
-            "company_secret_not_used",
-            format!("Company secrets are not given to agents yet: {names}."),
-        );
-    }
+    let bound = bound.filter(|(name, _)| !trial.keys.contains_key(*name));
+    let is_secret =
+        |binding: &Value| binding["type"] == "secret_ref" || binding["type"] == "user_secret_ref";
+    let secrets: Map<String, Value> = bound
+        .filter(|(_, binding)| is_secret(binding))
+        .map(|(name, binding)| (name.clone(), binding.clone()))
+        .collect();
     match trial.agent {
-        _ if own.is_empty() => {}
+        _ if secrets.is_empty() => {}
         None => {
-            let names: Vec<_> = own.keys().map(String::as_str).collect();
+            let names: Vec<_> = secrets.keys().map(String::as_str).collect();
             let names = names.join(", ");
             report.add(
                 Level::Warn,
-                "own_secret_not_tested",
+                "secrets_not_tested",
                 format!("Not tested with {names}: save the agent first."),
             );
         }
         Some(agent) => {
             let provider = global_provider(&state.config).ok();
-            let own = Value::Object(own);
-            let resolved = resolve_user_secret_env_for(
-                &state.store,
-                provider.as_ref(),
-                trial.company,
-                agent,
-                ("agent", agent),
-                None,
-                Some(&trial.person),
-                None,
-                &own,
-                &mut env,
-            );
-            if let Err(why) = resolved.await {
-                report.add(Level::Error, "own_secret_missing", short(&why));
+            let secrets = Value::Object(secrets);
+            if let Err(why) =
+                add_secrets(state, trial, agent, provider.as_ref(), &secrets, &mut env).await
+            {
+                report.add(Level::Error, "secret_missing", short(&why));
             }
         }
     }
@@ -246,6 +227,41 @@ async fn variables(
     let home = std::env::var("HOME").ok();
     ensure_home_env(&mut env, trial.kind == "grok_local", home);
     env
+}
+
+/// Only those that are bound to the saved agent, and of a person only their own.
+async fn add_secrets(
+    state: &AppState,
+    trial: &Trial,
+    agent: Uuid,
+    provider: Option<&Arc<dyn SecretProvider>>,
+    secrets: &Value,
+    env: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let owner = ("agent", agent);
+    resolve_user_secret_env_for(
+        &state.store,
+        provider,
+        trial.company,
+        agent,
+        owner,
+        None,
+        Some(&trial.person),
+        None,
+        secrets,
+        env,
+    )
+    .await?;
+    let user = SecretUser {
+        company: trial.company,
+        agent,
+        run: None,
+        issue: None,
+        person: Some(&trial.person),
+        owner,
+        allowed: None,
+    };
+    add_agent_secrets(&state.store, provider, &user, secrets, env).await
 }
 
 /// Try these settings. What is wrong with them is in the answer.
