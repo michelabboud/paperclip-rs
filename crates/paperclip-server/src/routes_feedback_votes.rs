@@ -195,6 +195,17 @@ mod tests {
         assert!(kept.starts_with("local_only"), "{kept}");
         assert!(kept.contains("Done, with token"), "{kept}");
         assert!(!kept.contains("ghp_abc"), "{kept}");
+        // Nor what is deleted.
+        let comment = id.as_str().unwrap().parse().unwrap();
+        let by = Some("someone");
+        let deleted = w.state.store.soft_delete_comment(comment, None, by).await;
+        deleted.unwrap();
+        let kept: String = sqlx::query_scalar(sql)
+            .bind(up["id"].as_str().unwrap().to_owned())
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert!(!kept.contains("Done, with token"), "{kept}");
 
         assert_eq!(status_of(w.votes(&w.viewer(), task, body("up")).await), 403);
         assert_eq!(status_of(w.votes(&agent, task, body("up")).await), 403);

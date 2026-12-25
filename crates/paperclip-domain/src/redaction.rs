@@ -27,7 +27,7 @@
 //!   `Bearer …` tokens become `Bearer ***REDACTED***`.
 //! - Booleans and numbers outside credential keys pass through.
 //!
-//! [`redact_text`] applies four hand-scanned replacements, in order:
+//! [`redact_text`] applies five hand-scanned replacements, in order:
 //!
 //! 1. `Bearer <token>` (the word `bearer`, case-insensitive, followed
 //!    by spaces/tabs and a non-whitespace token) becomes
@@ -46,6 +46,9 @@
 //!    the value is left to steps 1–2.
 //! 4. JWT-shaped substrings: three base64url segments
 //!    (`[A-Za-z0-9_-]{8,}`) separated by dots become `***REDACTED***`.
+//! 5. Words that begin as the keys of known services do (`ghp_…`,
+//!    `sk-…`, `AKIA…`; see `KNOWN_KEYS`) become `***REDACTED***`,
+//!    also where nothing says that a key follows.
 //!
 //! # Limits
 //!
@@ -157,7 +160,68 @@ pub fn redact_text(text: &str) -> String {
     let after_bearer = redact_bearer_tokens(text);
     let after_basic = redact_basic_tokens(&after_bearer);
     let after_key_values = redact_key_values(&after_basic);
-    redact_jwt_substrings(&after_key_values)
+    redact_known_keys(&redact_jwt_substrings(&after_key_values))
+}
+
+/// How the keys of known services begin (TS `SECRET_TEXT_HINTS`), and how much
+/// has to follow at least.
+const KNOWN_KEYS: [(&str, usize); 22] = [
+    ("sk-", 12),
+    ("sk_live_", 12),
+    ("sk_test_", 12),
+    ("rk_live_", 12),
+    ("rk_test_", 12),
+    ("ghp_", 12),
+    ("gho_", 12),
+    ("ghu_", 12),
+    ("ghs_", 12),
+    ("ghr_", 12),
+    ("github_pat_", 12),
+    ("glpat-", 12),
+    ("xoxa-", 10),
+    ("xoxb-", 10),
+    ("xoxp-", 10),
+    ("xoxr-", 10),
+    ("xoxs-", 10),
+    ("AKIA", 16),
+    ("ASIA", 16),
+    ("AIza", 30),
+    // Ours.
+    ("pc_", 32),
+    ("pcp_", 20),
+];
+
+/// Whether a whole word is the key of a known service. "sk-" also begins names
+/// such as `sk-learn-pipelines`, which have no digit.
+fn is_known_key(word: &str) -> bool {
+    KNOWN_KEYS.iter().any(|(begins, least)| {
+        word.strip_prefix(begins).is_some_and(|rest| {
+            rest.len() >= *least && (*begins != "sk-" || rest.bytes().any(|b| b.is_ascii_digit()))
+        })
+    })
+}
+
+fn redact_known_keys(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut last, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if !is_word_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_word_byte(bytes[i]) {
+            i += 1;
+        }
+        if is_known_key(&text[start..i]) {
+            out.push_str(&text[last..start]);
+            out.push_str(REDACTED);
+            last = i;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 fn is_jwt_byte(byte: u8) -> bool {
@@ -369,6 +433,29 @@ mod tests {
     const JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\
                        eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.\
                        SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+
+    #[test]
+    fn keys_of_known_services_are_found_without_a_name() {
+        for key in [
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "github_pat_11ABCDEFG0abcdefghijkl",
+            "sk-ant-api03-abcdefghijkl",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-1234567890-abc",
+        ] {
+            let said = redact_text(&format!("Done, with ({key}), ok"));
+            assert_eq!(said, "Done, with (***REDACTED***), ok");
+        }
+        for plain in [
+            "task-management-of-2026-and-more",
+            "sk-learn-pipelines-everywhere",
+            "ghp_short",
+            "a_ghp_abcdefghijklmnopqrstuvwxyz",
+            "Zahlen für Übersicht",
+        ] {
+            assert_eq!(redact_text(plain), plain);
+        }
+    }
 
     #[test]
     fn nested_object_redacts_credential_values() {
