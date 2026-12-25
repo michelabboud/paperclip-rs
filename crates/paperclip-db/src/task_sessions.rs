@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 use paperclip_domain::{HeartbeatRun, new_id, now};
 use serde_json::{Value, json};
 use sqlx::AnyConnection;
-use sqlx::Row;
 use sqlx::any::AnyRow;
 use uuid::Uuid;
 
