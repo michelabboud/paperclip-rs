@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Programs can wait for what happens in channels, or follow it as a stream, and
+  go on where they were.
 - Programs and people file posts and tasks in channels, which can be closed to
   all but their members.
 - A program that nobody here starts can become an agent with a key of its own,

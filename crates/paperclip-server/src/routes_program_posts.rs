@@ -22,7 +22,7 @@ use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_agent_instructions::{parsed, said};
 use crate::routes_core::path_uuid;
-use crate::routes_issues::{board_user_id, load_issue, ready_issue, save_new_issue};
+use crate::routes_issues::{board_user_id, load_issue, posted, ready_issue, save_new_issue};
 use crate::routes_privacy::note_change;
 use crate::routes_program_channels::{
     agent_meant, channel_path, known_channel, one_channel, project_meant,
@@ -206,9 +206,34 @@ async fn file(
     let (title, description) = body.words()?;
     let actor = &caller.actor;
     let scope = require_read_scope(actor)?;
-    let agent = match (&body.assignee_agent_id, &body.to) {
-        (Some(id), _) | (None, Some(id)) => Some(agent_meant(&state, company, id.trim()).await?),
-        (None, None) => None,
+    let to = body.assignee_agent_id.as_deref().or(body.to.as_deref());
+    let to = to.map(str::trim);
+    let what = json!({
+        "channel": path,
+        "status": status,
+        "title": title,
+        "description": description,
+        "projectId": body.project_id,
+        "board": body.board,
+        "priority": priority,
+        "for": to,
+        "labels": labels,
+        "tagLabels": body.tag_labels,
+    });
+    let once = body
+        .idempotency_key
+        .map(|key| (format!("headless:{key}"), sha256_hex(&what.to_string())));
+    // First, as its agent can be gone by now, or this one filled a limit.
+    if let Some(once) = &once
+        && let Some(before) = state.store.filed_before(company, &scope, once).await?
+    {
+        let (issue, _) = posted(before)?;
+        let told = filed_view(&state, &caller, company, issue.id).await?;
+        return Ok((StatusCode::OK, Json(told)));
+    }
+    let agent = match to {
+        Some(name) => Some(agent_meant(&state, company, name).await?),
+        None => None,
     };
     // One that they may not read is refused when it comes to filing it.
     let at = ChannelRef::Path(path.clone());
@@ -227,21 +252,6 @@ async fn file(
             None => None,
         },
     };
-    let what = json!({
-        "channel": path,
-        "status": status,
-        "title": title,
-        "description": description,
-        "projectId": body.project_id,
-        "board": body.board,
-        "priority": priority,
-        "assigneeAgentId": agent,
-        "labels": labels,
-        "tagLabels": body.tag_labels,
-    });
-    let once = body
-        .idempotency_key
-        .map(|key| (format!("headless:{key}"), sha256_hex(&what.to_string())));
     let new = parsed(json!({
         "title": title,
         "description": description,
@@ -272,17 +282,27 @@ async fn file(
             let action = "channel.created";
             note_change(&state, &caller.actor, company, action, on, &details).await;
         }
-        let last = state.store.last_event(company).await?;
-        let told = views(&state, &caller, company, &[task], last).await?;
         let status = if is_new {
             StatusCode::CREATED
         } else {
             StatusCode::OK
         };
-        let told = told.into_iter().next().unwrap_or_default();
+        let told = filed_view(&state, &caller, company, issue.id).await?;
         Ok((status, Json(told)))
     })
     .await
+}
+
+async fn filed_view(
+    state: &AppState,
+    caller: &Caller,
+    company: Uuid,
+    id: Uuid,
+) -> Result<Value, ApiError> {
+    let task = state.store.program_task(company, id).await?;
+    let last = state.store.last_event(company).await?;
+    let told = views(state, caller, company, &[task], last).await?;
+    Ok(told.into_iter().next().unwrap_or_default())
 }
 
 /// Tasks as programs see them. What one may not read is not named there.
@@ -635,6 +655,36 @@ mod tests {
             assert_eq!(his.1.get("title").is_some(), channel == "team");
         }
         assert_eq!(w.logged().await.len(), 2);
+
+        // The answer to it can get lost, and the agent be gone since.
+        let post = json!({
+            "channel": "team", "title": "For it", "for": "summarizer", "idempotencyKey": "k",
+        });
+        assert_eq!(w.posts(&ann, post.clone()).await.0, 201);
+        w.run("UPDATE agents SET status = 'terminated'", &[]).await;
+        assert_eq!(w.posts(&ann, post).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn no_key_gets_into_the_log() {
+        let w = World::new().await;
+        let ann = w.limited_key(None, None).await;
+        let key = format!("ghp_{}", "a1B2".repeat(9));
+        let post = json!({
+            "channel": "team",
+            "title": format!("Use {key}"),
+            "text": key,
+            "status": "todo",
+            "labels": { "token": key },
+            "tagLabels": [key],
+        });
+        assert_eq!(w.posts(&ann, post).await.0, 201);
+        let all = w.logged().await;
+        assert_eq!(all.len(), 2);
+        for (kind, told) in all {
+            assert!(told["kvLabels"]["token"].is_string(), "{kind}");
+            assert!(!told.to_string().contains(&key), "{kind}");
+        }
     }
 
     #[tokio::test]

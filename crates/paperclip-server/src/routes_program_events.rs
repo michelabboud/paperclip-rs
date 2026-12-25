@@ -176,7 +176,7 @@ async fn follow(
         has_begun: false,
         ends,
     };
-    let events = stream::unfold(streamed, async |mut streamed| {
+    let events = stream::unfold(streamed, |mut streamed| async move {
         let event = streamed.next().await?;
         Some((Ok::<_, Infallible>(event), streamed))
     });

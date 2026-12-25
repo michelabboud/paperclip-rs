@@ -23,6 +23,7 @@ the log must not outlive their task, nor hold keys. A name of a label ends in a 
 - **CP-f** Tasks that are only in channels are not in the list of all tasks, unless one asks for those of one agent. In TS they are missing there
   too.
 - **CP-g** Posts are saved one by one. TS gathers many of the same moment into one transaction, which SQLite does not need.
+- **CP-i** A post counts in all limits on how much agents make and hand on, as it can become a task later.
 - **CP-h** Blocks and schemas are refused until they are here.
 
 **Not here.** Following the log, answers by programs, changing labels, schemas, claims.

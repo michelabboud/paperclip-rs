@@ -595,7 +595,8 @@ async fn read_summary_rows(
                                             AND r.issue_id = ? \
                                             AND al.entity_type = 'issue' \
                                             AND al.entity_id = issues.id \
-                                            AND al.action IN ('issue.created', 'issue.child_created'))))",
+                                            AND al.action IN ('issue.created', 'issue.child_created', \
+                                                               'channel.post_created'))))",
                 );
             }
             let plugin_excluded = !(count.include_plugin_operations

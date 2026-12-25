@@ -118,8 +118,8 @@ impl Wanted {
 
     fn is(&self, event: &BoardEvent) -> bool {
         let is_named = |name: &String| {
-            let words = WORDS.iter().filter_map(|word| event.payload[word].as_str());
-            words.into_iter().any(|text| is_mentioned(text, name))
+            let mut words = WORDS.iter().filter_map(|word| event.payload[word].as_str());
+            words.any(|text| is_mentioned(text, name))
         };
         self.labels.iter().all(|label| has(event, label))
             && self.mentions.as_ref().is_none_or(is_named)
