@@ -1,6 +1,6 @@
 # P16 Agent instruction files
 
-Status: running, 2026-12-25. Twelve operations: `GET`, `PATCH /agents/:id/instructions-bundle`, `GET`, `PUT`, `DELETE
+Status: landed 2026-12-25. Twelve operations: `GET`, `PATCH /agents/:id/instructions-bundle`, `GET`, `PUT`, `DELETE
 …/file`, `GET …/candidates`, `POST …/candidates/:runId/resolve`, `GET …/diff`, `GET …/history`,
 `GET …/revision/:revisionId`, `POST …/restore`, `PATCH /agents/:id/instructions-path`. TS: `routes/agents.ts`
 5321-5700, `agent-instructions.ts`, `agent-instruction-files.ts`, `agent-instruction-revisions.ts`,

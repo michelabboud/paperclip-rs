@@ -711,3 +711,6 @@
 - 2026-12-25 — the settings of agents have a history and can go back
   to earlier versions (P15). Reviewed; all tests but the seven stale
   migration pins pass.
+- 2026-12-25 — agents have instruction files with a history, runs are
+  told them and keep files of their own between tasks (P16). Three
+  rounds of review; all tests but the seven stale pins pass.
