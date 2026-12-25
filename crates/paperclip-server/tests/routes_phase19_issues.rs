@@ -293,7 +293,7 @@ async fn preview_issue_plans_shape_recurring_policy_and_non_bool() {
 
 /// Apply create (pin 7 case 1): defaults backlog/medium,
 /// contiguous identifiers ignoring any manifest identifier,
-/// stripped `{id,title,action}` response rows, activity
+/// `{slug,id,title,action,reason}` response rows, activity
 /// `issueCount` pin.
 #[tokio::test]
 async fn apply_issues_create_defaults_identifiers_response_and_activity() {
@@ -332,7 +332,11 @@ async fn apply_issues_create_defaults_identifiers_response_and_activity() {
             .collect();
         let mut sorted = keys.clone();
         sorted.sort_unstable();
-        assert_eq!(sorted, vec!["action", "id", "title"], "{row}");
+        assert_eq!(
+            sorted,
+            vec!["action", "id", "reason", "slug", "title"],
+            "{row}"
+        );
         assert_eq!(row["action"], json!("created"), "{row}");
     }
     assert_eq!(issues_out[0]["title"], json!("First"));
