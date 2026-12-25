@@ -396,8 +396,12 @@ mod tests {
         found.unwrap().status
     }
 
-    #[tokio::test]
-    async fn the_same_package_goes_on_where_it_stopped() {
+    #[test]
+    fn the_same_package_goes_on_where_it_stopped() {
+        sqlx::test_block_on(goes_on());
+    }
+
+    async fn goes_on() {
         let store = Store::connect_memory().await.unwrap();
         let (id, gone) = begins(&store, "ann", "one").await;
         assert!(gone.is_empty());
@@ -425,8 +429,12 @@ mod tests {
         assert_ne!(begins(&store, "ann", "one").await.0, id);
     }
 
-    #[tokio::test]
-    async fn it_is_over_together_with_what_it_brought() {
+    #[test]
+    fn it_is_over_together_with_what_it_brought() {
+        sqlx::test_block_on(is_over());
+    }
+
+    async fn is_over() {
         let store = Store::connect_memory().await.unwrap();
         let (id, _) = begins(&store, "ann", "one").await;
         let none = BTreeMap::new();

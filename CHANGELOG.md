@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Large packages are uploaded in parts. After a broken connection the upload goes
+  on where it stopped, and nothing comes in twice.
 - An administrator can make a new company from a package, and members can bring
   one into theirs. It may be a zip file (`PAPERCLIP_IMPORT_ZIP_MAX_BYTES`, 256 MB
   by default), and the work can go on after the request was answered. Only some

@@ -21,11 +21,11 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_company_import::{
-    Asked, LARGEST_META, LONGEST_UPLOAD, Sent, go_on, hex, require_open, said_beside, told_why,
+    Asked, LARGEST_META, LONGEST_UPLOAD, Sent, go_on, hex, may_import, said_beside, show,
     too_large, with_zip,
 };
 use crate::routes_issues::board_user_id;
-use crate::routes_portability::{Target, preview_of, target_of};
+use crate::routes_portability::{Target, target_of};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::import_transfers::{expired, missing, remove, remove_part, whole, write_part};
 
@@ -123,11 +123,6 @@ impl Declaration {
     }
 }
 
-fn may(state: &AppState, actor: &Actor) -> Result<(), ApiError> {
-    require_open(&state.config)?;
-    actor.require_board()
-}
-
 /// The upload, which only whoever began it finds.
 async fn own(state: &AppState, actor: &Actor, id: &str) -> Result<ImportTransfer, ApiError> {
     let unknown = || ApiError::not_found("Import transfer not found");
@@ -156,7 +151,7 @@ async fn declare(
     actor: Actor,
     Json(said): Json<Declaration>,
 ) -> Result<Json<Value>, ApiError> {
-    may(&state, &actor)?;
+    may_import(&state, &actor)?;
     said.check(state.config.import_zip_max_bytes)?;
     let person = board_user_id(&actor);
     let parts = said.parts.iter().map(|part| TransferPart {
@@ -212,7 +207,7 @@ async fn look(
     actor: Actor,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    may(&state, &actor)?;
+    may_import(&state, &actor)?;
     let transfer = own(&state, &actor, &id).await?;
     let missing = missing(&state.config.paperclip_home, &transfer).await?;
     let has = match transfer.status.as_str() {
@@ -235,7 +230,7 @@ async fn take_part(
     Path((id, position)): Path<(String, String)>,
     body: Body,
 ) -> Result<Json<Value>, ApiError> {
-    may(&state, &actor)?;
+    may_import(&state, &actor)?;
     let transfer = own(&state, &actor, &id).await?;
     require_open_transfer(&transfer)?;
     let part = position.parse::<usize>().ok().and_then(|position| {
@@ -315,7 +310,7 @@ async fn preview(
     Path(id): Path<String>,
     said: Bytes,
 ) -> Result<Response, ApiError> {
-    may(&state, &actor)?;
+    may_import(&state, &actor)?;
     let transfer = own(&state, &actor, &id).await?;
     require_open_transfer(&transfer)?;
     let missing = missing(&state.config.paperclip_home, &transfer).await?;
@@ -323,10 +318,14 @@ async fn preview(
         return Ok(lacks(&missing));
     }
     let room = state.imports.room()?;
-    let mut sent = open(&state, &transfer, said, room).await?;
-    let target = target_of(&state, &actor, &mut sent.body, false).await?;
-    let told = preview_of(&state, &actor, &target, &mut sent.body).await?;
-    Ok(Json(told).into_response())
+    // The room stays taken for as long as something is done, also when whoever
+    // asked is gone.
+    let shows = async move {
+        let mut sent = open(&state, &transfer, said, room).await?;
+        let target = target_of(&state, &actor, &mut sent.body, false).await?;
+        show(&state, &actor, &target, sent.body, sent.room).await
+    };
+    to_the_end(shows).await
 }
 
 async fn apply(
@@ -336,7 +335,7 @@ async fn apply(
     Query(asked): Query<Asked>,
     said: Bytes,
 ) -> Result<Response, ApiError> {
-    may(&state, &actor)?;
+    may_import(&state, &actor)?;
     let transfer = own(&state, &actor, &id).await?;
     require_open_transfer(&transfer)?;
     let missing = missing(&state.config.paperclip_home, &transfer).await?;
@@ -354,7 +353,7 @@ async fn apply(
         let (target, sent) = match prepare(&state, &actor, &transfer, said, room).await {
             Ok(prepared) => prepared,
             Err(err) => {
-                let why = told_why(&err);
+                let why = err.told();
                 state
                     .store
                     .release_import_transfer(transfer.id, &why)
@@ -379,4 +378,180 @@ async fn prepare(
     let target = target_of(state, actor, &mut sent.body, true).await?;
     sent.transfer = Some(transfer.id);
     Ok((target, sent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::BoardSource;
+    use crate::routes_company_import::tests::{Server, files_in, zipped};
+
+    const SIZE: usize = 200;
+
+    fn hash(bytes: &[u8]) -> String {
+        hex(&Sha256::digest(bytes))
+    }
+
+    fn declaration(zip: &[u8]) -> Value {
+        let part = |(index, part): (usize, &[u8])| json!({ "index": index, "byteSize": part.len(), "sha256": hash(part) });
+        let parts: Vec<_> = zip.chunks(SIZE).enumerate().map(part).collect();
+        json!({
+            "totalBytes": zip.len(), "zipSha256": hash(zip), "partSizeBytes": SIZE, "parts": parts,
+        })
+    }
+
+    async fn puts(server: &Server, id: &str, position: usize, part: &[u8]) -> (u16, Value) {
+        let path = format!("/transfers/{id}/parts/{position}");
+        let kind = "application/octet-stream";
+        server.asks("PUT", &path, kind, part.to_vec()).await
+    }
+
+    async fn uploads(server: &Server, zip: &[u8]) -> String {
+        let (status, told) = server.sends_json("/transfers", &declaration(zip)).await;
+        assert_eq!(status, 200, "{told}");
+        let id = told["transferId"].as_str().unwrap().to_owned();
+        for (position, part) in zip.chunks(SIZE).enumerate() {
+            let (status, told) = puts(server, &id, position, part).await;
+            assert_eq!(status, 200, "{told}");
+        }
+        id
+    }
+
+    #[tokio::test]
+    async fn an_upload_goes_on_and_is_brought_in_once() {
+        let server = Server::new(&[]).await;
+        let zip = zipped();
+        let count = zip.chunks(SIZE).count();
+        assert!(count > 2);
+        let (_, told) = server.sends_json("/transfers", &declaration(&zip)).await;
+        assert_eq!(told["status"], "running");
+        assert_eq!(told["missingParts"].as_array().unwrap().len(), count);
+        let id = told["transferId"].as_str().unwrap();
+        let (status, told) = puts(&server, id, 0, &zip[..SIZE]).await;
+        assert_eq!((status, &told["alreadyCompleted"]), (200, &json!(false)));
+        assert_eq!(puts(&server, id, 0, b"").await.1["alreadyCompleted"], true);
+        assert_eq!(puts(&server, id, 1, &zip[..SIZE]).await.0, 422);
+        assert_eq!(puts(&server, id, count, b"x").await.0, 404);
+        // The connection breaks, and somebody begins again.
+        let (_, told) = server.sends_json("/transfers", &declaration(&zip)).await;
+        assert_eq!(told["transferId"], id);
+        assert_eq!(told["missingParts"][0], 1);
+        let target = json!({ "target": { "mode": "new_company" } });
+        let (preview, apply) = (
+            format!("/transfers/{id}/preview"),
+            format!("/transfers/{id}/apply"),
+        );
+        for path in [&preview, &apply] {
+            let (status, told) = server.sends_json(path, &target).await;
+            assert_eq!((status, &told["missingParts"][0]), (409, &json!(1)));
+        }
+        assert_eq!(uploads(&server, &zip).await, id);
+        let look = format!("/transfers/{id}");
+        let told = server.asks("GET", &look, "", "").await.1;
+        assert_eq!(
+            (&told["completedParts"], &told["missingParts"]),
+            (&json!(count), &json!([]))
+        );
+
+        let (status, told) = server.sends_json(&preview, &target).await;
+        assert_eq!(
+            (status, &told["targetCompanyName"]),
+            (200, &json!("Moon")),
+            "{told}"
+        );
+        // What is wrong with an import does not take the parts away.
+        let wrong = json!({ "target": { "mode": "new_company" }, "include": { "agents": 1 } });
+        assert_eq!(server.sends_json(&apply, &wrong).await.0, 422);
+        assert_eq!(server.sends_json(&apply, &json!({})).await.0, 422);
+        let store = &server.state.store;
+        assert!(store.list_companies().await.unwrap().is_empty());
+        let (status, told) = server.sends_json(&apply, &target).await;
+        assert_eq!(status, 200, "{told}");
+        assert!(!server.home.join("import-transfers").join(id).exists());
+        assert_eq!(server.sends_json(&apply, &target).await.0, 409);
+        assert_eq!(puts(&server, id, 0, &zip[..SIZE]).await.0, 409);
+        let (_, told) = server.sends_json("/transfers", &declaration(&zip)).await;
+        assert_eq!(
+            (&told["alreadyCompleted"], &told["company"]["name"]),
+            (&json!(true), &json!("Moon"))
+        );
+        assert_eq!(store.list_companies().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn it_can_go_on_after_the_request() {
+        let server = Server::new(&[]).await;
+        let id = uploads(&server, &zipped()).await;
+        let target = json!({ "target": { "mode": "new_company" } });
+        let path = format!("/transfers/{id}/apply?async=1");
+        let (status, told) = server.sends_json(&path, &target).await;
+        assert_eq!(status, 202, "{told}");
+        let job = format!("/jobs/{}", told["job"]["id"].as_str().unwrap());
+        assert_eq!(server.ended(&job).await["job"]["status"], "succeeded");
+        let told = server
+            .asks("GET", &format!("/transfers/{id}"), "", "")
+            .await
+            .1;
+        assert_eq!(told["status"], "completed");
+        // Its agents have theirs, and nothing else is left.
+        assert_eq!(files_in(&server.home.join("import-transfers")), 0);
+    }
+
+    #[tokio::test]
+    async fn only_whoever_began_it_finds_it() {
+        let server = Server::new(&[]).await;
+        let id = uploads(&server, &zipped()).await;
+        let person = |user_id: Uuid| Actor::Board {
+            user_id,
+            source: BoardSource::Session,
+            company_scope: None,
+            instance_admin: true,
+            memberships: vec![],
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: false,
+        };
+        assert!(own(&server.state, &person(Uuid::nil()), &id).await.is_ok());
+        let other = own(&server.state, &person(Uuid::new_v4()), &id).await;
+        assert_eq!(other.unwrap_err().status().as_u16(), 404);
+        for path in ["/transfers/x", "/transfers/..%2f..%2fx"] {
+            assert_eq!(server.asks("GET", path, "", "").await.0, 404);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_declared_wrongly_is_refused() {
+        let server = Server::new(&[("PAPERCLIP_IMPORT_ZIP_MAX_BYTES", "2000")]).await;
+        let good = declaration(&[7; 500]);
+        let changes: [(&str, Value); 8] = [
+            ("/totalBytes", json!(501)),
+            ("/totalBytes", json!(-1)),
+            ("/totalBytes", json!(2001)),
+            ("/partSizeBytes", json!(LARGEST_PART + 1)),
+            ("/partSizeBytes", json!(100)),
+            ("/zipSha256", json!("../../../../etc/passwd")),
+            ("/parts/1/index", json!(2)),
+            ("/parts", json!([])),
+        ];
+        for (at, wrong) in changes {
+            let mut said = good.clone();
+            *said.pointer_mut(at).unwrap() = wrong;
+            assert_eq!(server.sends_json("/transfers", &said).await.0, 422, "{at}");
+        }
+        // Each part is right, but not what they are together.
+        let mut said = good.clone();
+        said["zipSha256"] = json!(hash(b"other"));
+        let (_, told) = server.sends_json("/transfers", &said).await;
+        let id = told["transferId"].as_str().unwrap();
+        for (position, part) in [7; 500].chunks(SIZE).enumerate() {
+            assert_eq!(puts(&server, id, position, part).await.0, 200);
+        }
+        let path = format!("/transfers/{id}/apply");
+        assert_eq!(server.sends_json(&path, &json!({})).await.0, 422);
+        let (status, told) = server.sends_json(&path, &json!({})).await;
+        assert_eq!(
+            (status, told["missingParts"].as_array().unwrap().len()),
+            (409, 3)
+        );
+    }
 }

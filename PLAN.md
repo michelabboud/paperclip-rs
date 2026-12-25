@@ -59,6 +59,7 @@
 | [docs/plans/parity/p78-accounts-of-new-agents.md](docs/plans/parity/p78-accounts-of-new-agents.md) | A new agent may use the AI account it is made with; renewed sign-ins survive a crash | running (written 2026-12-25) |
 | [docs/plans/parity/p79-company-packages.md](docs/plans/parity/p79-company-packages.md) | A company can be brought in from a package of files, with the instructions of its agents | running (written 2026-12-25) |
 | [docs/plans/parity/p80-new-companies-from-packages.md](docs/plans/parity/p80-new-companies-from-packages.md) | A package becomes a new company, also as a zip file and while nobody waits for it | running (written 2026-12-25) |
+| [docs/plans/parity/p81-uploads-in-parts.md](docs/plans/parity/p81-uploads-in-parts.md) | A large package is uploaded in parts and goes on after a broken connection | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

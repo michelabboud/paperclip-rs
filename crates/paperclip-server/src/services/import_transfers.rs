@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::ApiError;
-use crate::routes_company_import::hex;
+use crate::routes_company_import::{hex, next};
 use crate::services::agent_files::blocking;
 
 const FOLDER: &str = "import-transfers";
@@ -116,7 +116,7 @@ pub(crate) async fn write_part(
     let most = usize::try_from(part.bytes).unwrap_or_default();
     let (mut size, mut hash) = (0, Sha256::new());
     let mut comes = body.into_data_stream();
-    while let Some(some) = comes.next().await {
+    while let Some(some) = next(comes.next()).await? {
         let some = some.map_err(|_| ApiError::bad_request("The upload is not complete"))?;
         size += some.len();
         if size > most {

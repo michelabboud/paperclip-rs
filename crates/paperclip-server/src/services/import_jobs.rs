@@ -19,6 +19,8 @@ const KEPT_FOR: Duration = Duration::HOUR;
 const MOST_KEPT: usize = 100;
 /// A package is in memory while it is brought in, and more than once.
 const AT_ONCE: usize = 2;
+/// Answers that somebody still reads. They are in memory until then.
+const SHOWN_AT_ONCE: usize = 8;
 const RETRY_AFTER_MS: u32 = 1000;
 
 #[derive(Debug)]
@@ -35,6 +37,7 @@ struct Job {
 pub(crate) struct ImportJobs {
     jobs: Mutex<HashMap<String, Job>>,
     room: Arc<Semaphore>,
+    shown: Arc<Semaphore>,
 }
 
 impl Default for ImportJobs {
@@ -42,6 +45,7 @@ impl Default for ImportJobs {
         Self {
             jobs: Mutex::default(),
             room: Arc::new(Semaphore::new(AT_ONCE)),
+            shown: Arc::new(Semaphore::new(SHOWN_AT_ONCE)),
         }
     }
 }
@@ -104,7 +108,16 @@ fn pointer(id: &str) -> Value {
 impl ImportJobs {
     /// Room for one more package. It is taken until this is dropped.
     pub(crate) fn room(&self) -> Result<OwnedSemaphorePermit, ApiError> {
-        let room = Arc::clone(&self.room).try_acquire_owned();
+        Self::take(&self.room)
+    }
+
+    /// The same for one more answer that shows a package.
+    pub(crate) fn room_to_show(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        Self::take(&self.shown)
+    }
+
+    fn take(of: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+        let room = Arc::clone(of).try_acquire_owned();
         room.map_err(|_| {
             ApiError::TooManyRequests(
                 "Other packages are being brought in. Try again in a moment.".to_owned(),

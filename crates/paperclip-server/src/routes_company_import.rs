@@ -5,17 +5,19 @@
 //! A package comes as JSON with its files, or as one zip file: as the field
 //! `package` of a form with `meta` beside it, or as the body with `?meta=`.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::to_bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::multipart::{Field, Multipart, MultipartError};
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,6 +44,9 @@ const LARGEST_FILE: usize = 512 * 1024 * 1024;
 const GROWS: usize = 4;
 /// Somebody who sends nothing any more must not keep others from it.
 pub(crate) const LONGEST_UPLOAD: Duration = Duration::from_secs(15 * 60);
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+/// How much of an answer goes out at a time.
+const AT_A_TIME: usize = 256 * 1024;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -66,6 +71,27 @@ pub(crate) fn require_open(config: &Config) -> Result<(), ApiError> {
         return Err(closed(message, "settings_operator_managed"));
     }
     Ok(())
+}
+
+/// See that there is something that somebody could bring a package into, before
+/// it is read.
+pub(crate) fn may_import(state: &AppState, actor: &Actor) -> Result<(), ApiError> {
+    require_open(&state.config)?;
+    actor.require_board()?;
+    let can_write = match actor {
+        Actor::Board {
+            memberships,
+            read_only_companies,
+            ..
+        } => memberships
+            .iter()
+            .any(|company| !read_only_companies.contains(company)),
+        _ => false,
+    };
+    if can_write {
+        return Ok(());
+    }
+    actor.require_instance_admin()
 }
 
 /// What somebody sent, with the room it takes.
@@ -129,42 +155,66 @@ pub(crate) fn read_json(sent: &[u8]) -> Result<Value, ApiError> {
     read.map_err(|_| ApiError::bad_request("The request is not valid JSON"))
 }
 
-/// Read a package. The caller was let in before, so that nobody else can have
-/// the server read much.
+/// Wait for what comes next, but not forever.
+pub(crate) async fn next<T>(comes: impl Future<Output = T>) -> Result<T, ApiError> {
+    let came = tokio::time::timeout(LONGEST_PAUSE, comes).await;
+    came.map_err(|_| ApiError::bad_request("The upload stopped"))
+}
+
+/// All that is sent, unless it is too much.
+async fn read_body(body: Body, most: usize) -> Result<Option<Vec<u8>>, ApiError> {
+    let (mut all, mut comes) = (Vec::new(), body.into_data_stream());
+    while let Some(some) = next(comes.next()).await? {
+        let some = some.map_err(|_| ApiError::bad_request("The upload is not complete"))?;
+        if some.len() > most - all.len() {
+            return Ok(None);
+        }
+        all.extend_from_slice(&some);
+    }
+    Ok(Some(all))
+}
+
+/// The bytes of a request, and what is said beside them when they are a zip file.
+async fn read_request(
+    meta: Option<String>,
+    request: Request,
+    most: usize,
+) -> Result<(Vec<u8>, Option<String>), ApiError> {
+    let kind = request.headers().get(CONTENT_TYPE);
+    let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
+    let kind = kind.to_ascii_lowercase();
+    let is_zip = ["application/zip", "application/x-zip-compressed"];
+    if kind.contains("multipart/form-data") {
+        let form = Multipart::from_request(request, &()).await;
+        let form = form.map_err(|_| ApiError::bad_request("The upload is not a form"))?;
+        let (zip, meta) = read_form(form, most).await?;
+        return Ok((zip, Some(meta.unwrap_or_default())));
+    }
+    if is_zip.iter().any(|zip| kind.contains(zip)) {
+        let zip = read_body(request.into_body(), most).await?;
+        let zip = zip.ok_or_else(|| too_large(most))?;
+        return Ok((zip, Some(meta.unwrap_or_default())));
+    }
+    let sent = read_body(request.into_body(), LARGEST_JSON).await?;
+    let sent = sent.ok_or_else(|| {
+        ApiError::PayloadTooLarge(
+            "The package is too large to be sent as JSON. Send it as a zip file.".to_owned(),
+        )
+    })?;
+    Ok((sent, None))
+}
+
+/// Read a package. Whoever calls this goes on with it when the request is given
+/// up, as the room has to stay taken for as long as something is done with it.
 async fn receive(
     state: &AppState,
     meta: Option<String>,
     request: Request,
 ) -> Result<Sent, ApiError> {
     let room = state.imports.room()?;
-    let kind = request.headers().get(CONTENT_TYPE);
-    let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
-    let kind = kind.to_ascii_lowercase();
     let most = state.config.import_zip_max_bytes;
-    let is_zip = ["application/zip", "application/x-zip-compressed"];
-    let reads = async {
-        if kind.contains("multipart/form-data") {
-            let form = Multipart::from_request(request, &()).await;
-            let form = form.map_err(|_| ApiError::bad_request("The upload is not a form"))?;
-            let (zip, meta) = read_form(form, most).await?;
-            return Ok((zip, Some(meta)));
-        }
-        if is_zip.iter().any(|zip| kind.contains(zip)) {
-            let zip = to_bytes(request.into_body(), most).await;
-            let zip = zip.map_err(|_| too_large(most))?;
-            return Ok((zip.into(), Some(meta)));
-        }
-        let sent = to_bytes(request.into_body(), LARGEST_JSON).await;
-        let sent = sent.map_err(|_| {
-            ApiError::PayloadTooLarge(
-                "The package is too large to be sent as JSON. Send it as a zip file.".to_owned(),
-            )
-        })?;
-        Ok((sent.into(), None))
-    };
-    let read = tokio::time::timeout(LONGEST_UPLOAD, reads).await;
-    let slow = |_| ApiError::bad_request("The upload took too long");
-    let (bytes, meta): (Vec<u8>, _) = read.map_err(slow)??;
+    let read = tokio::time::timeout(LONGEST_UPLOAD, read_request(meta, request, most)).await;
+    let (bytes, meta) = read.map_err(|_| ApiError::bad_request("The upload took too long"))??;
     // It takes a while when much is in it.
     let opens = move || {
         let mut signature = Sha256::new();
@@ -172,7 +222,6 @@ async fn receive(
         let body = match meta {
             None => read_json(&bytes)?,
             Some(meta) => {
-                let meta = meta.unwrap_or_default();
                 signature.update([0]);
                 signature.update(&meta);
                 with_zip(said_beside(&meta)?, &bytes, most)?
@@ -200,7 +249,7 @@ async fn read_form(
 ) -> Result<(Vec<u8>, Option<String>), ApiError> {
     let cut = |_: MultipartError| ApiError::bad_request("The upload is not a complete form");
     let (mut zip, mut meta) = (None, None);
-    while let Some(field) = form.next_field().await.map_err(cut)? {
+    while let Some(field) = next(form.next_field()).await?.map_err(cut)? {
         match field.name() {
             Some("package") if zip.is_none() => {
                 zip = Some(read_field(field, most).await?);
@@ -221,7 +270,7 @@ async fn read_form(
 async fn read_field(mut field: Field<'_>, most: usize) -> Result<Vec<u8>, ApiError> {
     let cut = |_: MultipartError| ApiError::bad_request("The upload is not a complete form");
     let mut all = Vec::new();
-    while let Some(part) = field.chunk().await.map_err(cut)? {
+    while let Some(part) = next(field.chunk()).await?.map_err(cut)? {
         if part.len() > most - all.len() {
             return Err(too_large(most));
         }
@@ -271,13 +320,46 @@ async fn preview(
     actor: Actor,
     Query(asked): Query<Asked>,
     request: Request,
-) -> Result<Json<Value>, ApiError> {
-    require_open(&state.config)?;
-    actor.require_board()?;
-    let mut sent = receive(&state, asked.meta, request).await?;
-    let target = target_of(&state, &actor, &mut sent.body, false).await?;
-    let told = preview_of(&state, &actor, &target, &mut sent.body).await?;
-    Ok(Json(told))
+) -> Result<Response, ApiError> {
+    may_import(&state, &actor)?;
+    let shows = async move {
+        let mut sent = receive(&state, asked.meta, request).await?;
+        let target = target_of(&state, &actor, &mut sent.body, false).await?;
+        show(&state, &actor, &target, sent.body, sent.room).await
+    };
+    to_the_end(shows).await
+}
+
+/// Answer with what would come of an import. The answer is large, and in memory
+/// until somebody read it.
+pub(crate) async fn show(
+    state: &AppState,
+    actor: &Actor,
+    target: &Target,
+    mut body: Value,
+    room: OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
+    let shown = state.imports.room_to_show()?;
+    let told = preview_of(state, actor, target, &mut body).await?;
+    drop(body);
+    let writes = move || {
+        let text = serde_json::to_vec(&told);
+        text.map_err(|err| ApiError::internal(err.to_string()))
+    };
+    let text = blocking(writes).await?;
+    drop(room);
+    let parts = futures::stream::unfold(
+        (Bytes::from(text), shown),
+        |(mut rest, shown): (Bytes, _)| async move {
+            if rest.is_empty() {
+                return None;
+            }
+            let part = rest.split_to(rest.len().min(AT_A_TIME));
+            Some((Ok::<_, Infallible>(part), (rest, shown)))
+        },
+    );
+    let kind = [(CONTENT_TYPE, "application/json")];
+    Ok((kind, Body::from_stream(parts)).into_response())
 }
 
 async fn import(
@@ -286,12 +368,14 @@ async fn import(
     Query(asked): Query<Asked>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    require_open(&state.config)?;
-    actor.require_board()?;
+    may_import(&state, &actor)?;
     let is_later = asked.is_later();
-    let mut sent = receive(&state, asked.meta, request).await?;
-    let target = target_of(&state, &actor, &mut sent.body, true).await?;
-    go_on(state, actor, target, sent, is_later).await
+    let begins = async move {
+        let mut sent = receive(&state, asked.meta, request).await?;
+        let target = target_of(&state, &actor, &mut sent.body, true).await?;
+        go_on(state, actor, target, sent, is_later).await
+    };
+    to_the_end(begins).await
 }
 
 /// Bring in what was sent, now or after the request was answered.
@@ -303,10 +387,10 @@ pub(crate) async fn go_on(
     is_later: bool,
 ) -> Result<Response, ApiError> {
     if !is_later {
-        return match to_the_end(bring_in_all(state, actor, target, sent)).await? {
-            Ok(told) => Ok(Json(told).into_response()),
-            Err(errors) => Ok(refused(&errors).into_response()),
-        };
+        return Ok(match bring_in_all(state, actor, target, sent).await? {
+            Ok(told) => Json(told).into_response(),
+            Err(errors) => refused(&errors).into_response(),
+        });
     }
     let begun = state.imports.begin(&board_user_id(&actor), &sent.signature);
     let (id, told) = match begun {
@@ -324,20 +408,11 @@ pub(crate) async fn go_on(
         let ended = match bring_in_all(state, actor, target, sent).await {
             Ok(Ok(told)) => Ok(told),
             Ok(Err(errors)) => Err(errors.join("; ")),
-            Err(err) => Err(told_why(&err)),
+            Err(err) => Err(err.told()),
         };
         jobs.end(&id, ended);
     });
     Ok((StatusCode::ACCEPTED, Json(told)).into_response())
-}
-
-/// Why something did not work, as whoever asked for it may know it.
-pub(crate) fn told_why(err: &ApiError) -> String {
-    if err.status().is_server_error() {
-        tracing::error!(%err, "an import did not work");
-        return "Something went wrong on the server".to_owned();
-    }
-    err.to_string()
 }
 
 /// The room is free again when it is done, and so is the upload.
@@ -362,7 +437,7 @@ async fn bring_in_all(
         let why = match &ended {
             Ok(Ok(_)) => None,
             Ok(Err(errors)) => Some(errors.join("; ")),
-            Err(err) => Some(told_why(err)),
+            Err(err) => Some(err.told()),
         };
         import_transfers::settle(&state, transfer, why.as_deref()).await;
     }
@@ -382,12 +457,13 @@ async fn job(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::SocketAddr;
 
-    use axum::body::Body;
+    use axum::body::to_bytes;
     use axum::extract::ConnectInfo;
     use axum::http::Request;
+    use paperclip_domain::AgentStatus;
     use tower::ServiceExt;
 
     use super::*;
@@ -398,13 +474,13 @@ mod tests {
                             type: claude_local\n  bob:\n    adapter:\n      type: claude_local\n\
                             company:\n  requireBoardApprovalForNewAgents: true\n";
 
-    struct Server {
-        home: std::path::PathBuf,
-        state: AppState,
+    pub(crate) struct Server {
+        pub home: std::path::PathBuf,
+        pub state: AppState,
     }
 
     impl Server {
-        async fn new(set: &[(&str, &str)]) -> Self {
+        pub(crate) async fn new(set: &[(&str, &str)]) -> Self {
             let store = paperclip_db::Store::connect_memory().await.unwrap();
             let home = std::env::temp_dir().canonicalize().unwrap();
             let home = home.join(format!("paperclip-p80-{}", Uuid::new_v4()));
@@ -422,6 +498,16 @@ mod tests {
 
         async fn sends(&self, path: &str, kind: &str, body: impl Into<Body>) -> (u16, Value) {
             let method = if kind.is_empty() { "GET" } else { "POST" };
+            self.asks(method, path, kind, body).await
+        }
+
+        pub(crate) async fn asks(
+            &self,
+            method: &str,
+            path: &str,
+            kind: &str,
+            body: impl Into<Body>,
+        ) -> (u16, Value) {
             let request = Request::builder()
                 .method(method)
                 .header("host", "localhost");
@@ -430,14 +516,27 @@ mod tests {
             let mut request = request.unwrap();
             let peer = SocketAddr::from(([127, 0, 0, 1], 49152));
             request.extensions_mut().insert(ConnectInfo(peer));
-            let router = routes().with_state(self.state.clone());
+            let router = routes().merge(crate::routes_import_transfers::routes());
+            let router = router.with_state(self.state.clone());
             let answer = router.oneshot(request).await.unwrap();
             let status = answer.status().as_u16();
             let told = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
             (status, serde_json::from_slice(&told).unwrap_or_default())
         }
 
-        async fn sends_json(&self, path: &str, body: &Value) -> (u16, Value) {
+        /// What became of a job.
+        pub(crate) async fn ended(&self, path: &str) -> Value {
+            for _ in 0..500 {
+                let told = self.sends(path, "", "").await.1;
+                if told["job"]["status"] != "running" {
+                    return told;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("{path} does not end")
+        }
+
+        pub(crate) async fn sends_json(&self, path: &str, body: &Value) -> (u16, Value) {
             self.sends(path, "application/json", body.to_string()).await
         }
     }
@@ -457,7 +556,16 @@ mod tests {
         })
     }
 
-    fn zipped() -> Vec<u8> {
+    pub(crate) fn files_in(folder: &std::path::Path) -> usize {
+        let all = std::fs::read_dir(folder).unwrap().map(Result::unwrap);
+        all.map(|one| match one.file_type().unwrap().is_dir() {
+            true => files_in(&one.path()),
+            false => 1,
+        })
+        .sum()
+    }
+
+    pub(crate) fn zipped() -> Vec<u8> {
         let files = files();
         let files = files.as_object().unwrap();
         let named: Vec<_> = files
@@ -515,7 +623,7 @@ mod tests {
         assert_eq!(agents.len(), 2);
         for agent in &agents {
             // Whoever makes the company lets them in, but they do nothing yet.
-            assert_eq!(agent.pause_reason.as_deref(), Some("import"));
+            assert_eq!(agent.status, AgentStatus::Paused);
             let entry = agent.adapter_config["instructionsFilePath"]
                 .as_str()
                 .unwrap();
@@ -528,15 +636,7 @@ mod tests {
         let (status, told) = server.sends(query, "application/zip", zip).await;
         assert_eq!(status, 202, "{told}");
         let job = told["job"]["id"].as_str().unwrap().to_owned();
-        let path = format!("/jobs/{job}");
-        let mut told = Value::Null;
-        for _ in 0..500 {
-            told = server.sends(&path, "", "").await.1;
-            if told["job"]["status"] != "running" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let told = server.ended(&format!("/jobs/{job}")).await;
         assert_eq!(told["job"]["status"], "succeeded", "{told}");
         assert_eq!(told["job"]["importResult"]["company"]["name"], "Moon (2)");
         assert_eq!(server.sends("/jobs/other", "", "").await.0, 404);
@@ -610,6 +710,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn who_only_reads_uploads_nothing() {
+        let server = Server::new(&[]).await;
+        let store = &server.state.store;
+        let company = store.create_company("Acme", "ACM").await.unwrap().id;
+        let other = store.create_company("Other", "OTH").await.unwrap().id;
+        let person = |of: &[Uuid], reads: &[Uuid], scope: Option<Uuid>| Actor::Board {
+            user_id: Uuid::new_v4(),
+            source: BoardSource::Session,
+            company_scope: scope,
+            instance_admin: false,
+            memberships: of.to_vec(),
+            read_only_companies: reads.to_vec(),
+            read_only: false,
+            restricted_key: false,
+        };
+        let agent = Actor::Agent {
+            agent_id: Uuid::new_v4(),
+            company_id: company,
+            responsible_user_id: String::new(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let outsider = person(&[], &[], None);
+        let viewer = person(&[company], &[company], None);
+        for actor in [&outsider, &viewer, &agent, &Actor::None] {
+            assert!(may_import(&server.state, actor).is_err());
+        }
+        let member = person(&[company], &[], None);
+        may_import(&server.state, &member).unwrap();
+        let into = async |actor: &Actor, company: Uuid, applies: bool| {
+            let target = json!({ "mode": "existing_company", "companyId": company });
+            let mut body = json!({ "target": target });
+            let target = target_of(&server.state, actor, &mut body, applies).await;
+            target.map_or_else(|err| err.status().as_u16(), |_| 200)
+        };
+        // Somebody who may not make agents can only look.
+        assert_eq!(into(&member, company, false).await, 200);
+        assert_eq!(into(&member, company, true).await, 403);
+        assert_ne!(into(&member, other, false).await, 200);
+        let narrow = person(&[company, other], &[], Some(company));
+        assert_ne!(into(&narrow, other, false).await, 200);
+        assert_eq!(into(&agent, company, false).await, 403);
+    }
+
+    #[tokio::test]
+    async fn all_of_a_company_comes_or_nothing() {
+        let server = Server::new(&[]).await;
+        let store = &server.state.store;
+        let mut files = files();
+        files["projects/base/PROJECT.md"] = json!("---\nname: Base\n---\nBuild it.");
+        files["tasks/fly/TASK.md"] =
+            json!("---\nname: Fly\nassignee: ada\nproject: base\n---\nGo.");
+        let key = "    inputs:\n      env:\n        API_KEY:\n          kind: secret\n          \
+                   requirement: required\n";
+        files[".paperclip.yaml"] = json!(SETTINGS.replace("  bob:\n", &format!("{key}  bob:\n")));
+        let mut body = json!({
+            "source": { "type": "inline", "files": files },
+            "target": { "mode": "new_company" },
+            "include": { "company": true, "agents": true, "projects": true, "issues": true },
+        });
+        let (status, told) = server.sends_json("", &body).await;
+        assert_eq!(status, 422, "{told}");
+        assert!(store.list_companies().await.unwrap().is_empty());
+        body["secretValues"] = json!({ "agent:ada:API_KEY": "hush" });
+        // The database does not take it.
+        let renames = async |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            let done = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(store.pool())
+                .await;
+            done.unwrap();
+        };
+        renames("principal_permission_grants", "gone").await;
+        let (status, told) = server.sends_json("", &body).await;
+        assert_eq!(
+            (status, &told["error"]),
+            (500, &json!("internal server error"))
+        );
+        let (_, told) = server.sends_json("?async=1", &body).await;
+        let path = format!("/jobs/{}", told["job"]["id"].as_str().unwrap());
+        let told = server.ended(&path).await;
+        assert_eq!(told["error"], "internal server error");
+        assert!(store.list_companies().await.unwrap().is_empty());
+        assert_eq!(files_in(&server.home), 0);
+        renames("gone", "principal_permission_grants").await;
+        let (status, told) = server.sends_json("", &body).await;
+        assert_eq!(status, 200, "{told}");
+        let company = Uuid::parse_str(told["companyId"].as_str().unwrap()).unwrap();
+        let tasks = store.list_issues(company, None, None).await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].project_id.is_some() && tasks[0].assignee_agent_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_answer_takes_room_until_it_is_read() {
+        let server = Server::new(&[]).await;
+        let body = json!({
+            "source": { "type": "inline", "files": files() },
+            "target": { "mode": "new_company" },
+        });
+        let actor = Actor::Board {
+            user_id: Uuid::nil(),
+            source: BoardSource::LocalImplicit,
+            company_scope: None,
+            instance_admin: true,
+            memberships: vec![],
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: false,
+        };
+        let imports = &server.state.imports;
+        let target = Target::New {
+            id: Uuid::new_v4(),
+            name: None,
+        };
+        let shows = async || {
+            let room = imports.room().unwrap();
+            show(&server.state, &actor, &target, body.clone(), room).await
+        };
+        let mut open = Vec::new();
+        while let Ok(answer) = shows().await {
+            open.push(answer);
+        }
+        assert_eq!(open.len(), 8);
+        let last = open.pop().unwrap();
+        let told = to_bytes(last.into_body(), usize::MAX).await.unwrap();
+        let told: Value = serde_json::from_slice(&told).unwrap();
+        assert_eq!(told["targetCompanyName"], "Moon");
+        shows().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn what_cannot_be_read_is_refused() {
         let server = Server::new(&[("PAPERCLIP_IMPORT_ZIP_MAX_BYTES", "2000")]).await;
         for kind in ["application/json", "application/zip"] {
@@ -621,13 +853,13 @@ mod tests {
             server.sends("", "application/zip", large.clone()).await.0,
             422
         );
-        let zip = zipped();
+        let whole = zipped();
         let wrong: [&[(&str, &[u8])]; 5] = [
             &[("package", &large)],
             &[("meta", b"{}")],
-            &[("package", &zip), ("package", &zip)],
-            &[("package", &zip), ("other", b"")],
-            &[("package", &zip), ("meta", b"[]")],
+            &[("package", &whole), ("package", &whole)],
+            &[("package", &whole), ("other", b"")],
+            &[("package", &whole), ("meta", b"[]")],
         ];
         for parts in wrong {
             let (kind, body) = form(parts);
@@ -636,7 +868,20 @@ mod tests {
         }
         // Little in a text may be much in memory.
         let many = format!("[{}0]", r#"{"a":1},"#.repeat(MOST_MEMORY / PER_OBJECT));
-        assert_eq!(server.sends("", "application/json", many).await.0, 413);
+        assert_eq!(
+            server.sends("", "application/json", many.clone()).await.0,
+            413
+        );
+        // Also in a file of the package, where it is one text at first.
+        let wide = Server::new(&[]).await;
+        let bomb = zip(&[("manifest.json", many.as_bytes())]);
+        let query = "/preview?meta=%7B%22target%22%3A%7B%22mode%22%3A%22new_company%22%7D%7D";
+        assert_eq!(wide.sends(query, "application/zip", bomb).await.0, 413);
+        let body = json!({
+            "source": { "type": "inline", "files": { "manifest.json": many } },
+            "target": { "mode": "new_company" },
+        });
+        assert_eq!(wide.sends_json("/preview", &body).await.0, 413);
         assert_eq!(
             memory_of(br#"{"a":"{[,\",{","b":[1,2]}"#),
             PER_OBJECT + 3 * PER_VALUE
