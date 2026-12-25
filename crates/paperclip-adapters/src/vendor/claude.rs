@@ -53,6 +53,8 @@ struct ClaudeConfig {
     managed_ai_connection: bool,
     dangerously_skip_permissions: bool,
     session_id: Option<String>,
+    /// What the server gives a run, and no setting.
+    skills: Option<PathBuf>,
     engine: Engine,
     acp_command: Option<String>,
     acp_cancel_grace_sec: Option<f64>,
@@ -119,6 +121,7 @@ impl ClaudeConfig {
             acp_command,
             acp_cancel_grace_sec,
             session_id,
+            skills: None,
         })
     }
 
@@ -186,6 +189,10 @@ impl ClaudeConfig {
             argv.push("--max-turns".into());
             argv.push(self.max_turns_per_run.to_string());
         }
+        if let Some(skills) = &self.skills {
+            // One word, as the flag takes all words up to the next one.
+            argv.push(format!("--add-dir={}", skills.display()));
+        }
         argv.extend(self.args.iter().cloned());
         argv.extend(self.extra_args.iter().cloned());
         argv
@@ -231,7 +238,8 @@ impl ClaudeAdapter {
     }
 
     fn resolved(&self, ctx: &ExecCtx) -> Result<(ClaudeConfig, String, PathBuf), AdapterError> {
-        let cfg = ClaudeConfig::parse(&merged_config(&self.config, &ctx.config))?;
+        let mut cfg = ClaudeConfig::parse(&merged_config(&self.config, &ctx.config))?;
+        cfg.skills = ctx.skills.clone();
         cfg.check_denylist()?;
         let command = cfg.resolved_command()?;
         let cwd = cfg.resolved_cwd(ctx);
@@ -736,6 +744,14 @@ mod tests {
             cfg.build_argv(),
             strings(&["--print", "--output-format", "stream-json", "--verbose"])
         );
+    }
+
+    #[test]
+    fn argv_has_the_folder_of_the_skills_as_one_word() {
+        let mut cfg = parse_ok(json!({ "skills": "/etc", "extraArgs": ["--foo"] }));
+        assert!(cfg.skills.is_none());
+        cfg.skills = Some("/run".into());
+        assert_eq!(cfg.build_argv()[4..], ["--add-dir=/run", "--foo"]);
     }
 
     #[test]

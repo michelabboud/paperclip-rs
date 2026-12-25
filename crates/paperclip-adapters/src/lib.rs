@@ -127,6 +127,9 @@ pub struct ExecCtx {
     pub config: Value,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// The folder with the skills of the agent, in `.claude/skills`, for
+    /// programs that can be given one. All others are told of it.
+    pub skills: Option<PathBuf>,
     /// Execute timeout; a `timeoutSec` in config takes precedence.
     /// `Duration::ZERO` means "no ctx timeout".
     pub timeout: Duration,
@@ -150,6 +153,7 @@ impl ExecCtx {
             config,
             cwd,
             env: BTreeMap::new(),
+            skills: None,
             timeout: Duration::ZERO,
             prompt: String::new(),
             cancellation: CancellationToken::new(),

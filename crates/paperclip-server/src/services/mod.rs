@@ -52,6 +52,7 @@ pub mod routines;
 pub mod run_folder;
 pub(crate) mod run_instructions;
 pub mod run_services;
+pub(crate) mod run_skills;
 pub mod run_token;
 pub mod runtime_tools_token;
 pub mod secrets;

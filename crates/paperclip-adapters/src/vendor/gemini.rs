@@ -52,6 +52,8 @@ struct GeminiConfig {
     sandbox: bool,
     dangerously_skip_permissions: bool,
     session_id: Option<String>,
+    /// What the server gives a run, and no setting.
+    skills: Option<PathBuf>,
     engine: Engine,
     acp_command: Option<String>,
     acp_cancel_grace_sec: Option<f64>,
@@ -106,6 +108,7 @@ impl GeminiConfig {
             acp_command,
             acp_cancel_grace_sec,
             session_id,
+            skills: None,
         })
     }
 
@@ -163,6 +166,10 @@ impl GeminiConfig {
             argv.push("--sandbox".into());
         } else {
             argv.push("--sandbox=none".into());
+        }
+        if let Some(skills) = &self.skills {
+            // Else it may not read them.
+            argv.push(format!("--include-directories={}", skills.display()));
         }
         argv.extend(self.args.iter().cloned());
         argv.extend(self.extra_args.iter().cloned());
@@ -229,7 +236,8 @@ impl GeminiAdapter {
     }
 
     fn resolved(&self, ctx: &ExecCtx) -> Result<(GeminiConfig, String, PathBuf), AdapterError> {
-        let cfg = GeminiConfig::parse(&merged_config(&self.config, &ctx.config))?;
+        let mut cfg = GeminiConfig::parse(&merged_config(&self.config, &ctx.config))?;
+        cfg.skills = ctx.skills.clone();
         cfg.check_denylist()?;
         let command = cfg.resolved_command()?;
         let cwd = cfg.resolved_cwd(ctx);
@@ -748,6 +756,13 @@ mod tests {
             cfg.build_argv(""),
             strings(&["--output-format", "stream-json", "--sandbox=none"])
         );
+    }
+
+    #[test]
+    fn argv_has_the_folder_of_the_skills() {
+        let mut cfg = parse_ok(json!({}));
+        cfg.skills = Some("/run".into());
+        assert_eq!(cfg.build_argv("")[3..], ["--include-directories=/run"]);
     }
 
     #[test]

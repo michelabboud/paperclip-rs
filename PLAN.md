@@ -20,6 +20,7 @@
 | [docs/plans/parity/w2-09-case-attachments.md](docs/plans/parity/w2-09-case-attachments.md) | Files of cases | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w2-10-workspace-files.md](docs/plans/parity/w2-10-workspace-files.md) | Looking at the files of a workspace | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p17-p18-run-log-and-sessions.md](docs/plans/parity/p17-p18-run-log-and-sessions.md) | Part of the parity program: the log of a run, and sessions that agents go on with from run to run | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p17b-agent-skills.md](docs/plans/parity/p17b-agent-skills.md) | The skills of an agent, and giving them to its runs | running (written 2026-12-25) |
 | [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | running (written 2026-12-25) |
 | [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | running (written 2026-12-25) |
 | [docs/plans/parity/p30-link-previews.md](docs/plans/parity/p30-link-previews.md) | Previews of linked pull requests | running (written 2026-12-25) |

@@ -31,6 +31,7 @@ pub mod routes_agent_project_access;
 pub mod routes_agent_sessions;
 pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
+pub mod routes_agent_skills;
 pub mod routes_ai_connections;
 pub mod routes_announcements;
 mod routes_assets;
@@ -431,6 +432,7 @@ pub fn app(state: AppState) -> Router {
         ))
         .merge(routes_action_audit::routes())
         .merge(routes_agent_sessions::routes())
+        .merge(routes_agent_skills::routes())
         .merge(routes_task_documents::routes())
         .merge(routes_sidebar_counts::routes())
         .merge(routes_runner::routes())

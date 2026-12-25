@@ -21,6 +21,7 @@ fn ctx_with(config: Value) -> ExecCtx {
         cwd: std::env::temp_dir(),
         env: BTreeMap::new(),
         timeout: Duration::from_secs(30),
+        skills: None,
         prompt: String::new(),
         cancellation: CancellationToken::new(),
         local_spawn_guard: None,

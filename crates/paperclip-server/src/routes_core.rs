@@ -45,6 +45,7 @@ use crate::services::agent_config::{masked, unmasked};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::{self as instructions, Owner, synced};
+use crate::services::agent_skills;
 use crate::services::attention_receipts::Handled;
 use crate::services::authorization::{
     issue_creator, issue_readable, read_scope, redact_issue_references, require_readable_approval,
@@ -1318,6 +1319,16 @@ pub(crate) async fn hire(
         Some(value) => value.clone(),
     };
     reject_credential_adapter_config(&adapter_config)?;
+    let adapter_config = match body.get("desiredSkills") {
+        None | Some(Value::Null) => adapter_config,
+        Some(said) => {
+            let asked = agent_skills::asked(said)?;
+            let asked = (agent_skills::Mode::Add, asked.as_slice());
+            let store = &state.store;
+            let chosen = agent_skills::chosen(store, actor, cid, &adapter_config, asked, true);
+            chosen.await?.0
+        }
+    };
     // Nobody knows its folder yet, so that each one named is the host's.
     let id = Uuid::new_v4();
     let owner = Owner::new(&state.config.paperclip_home, cid, id);

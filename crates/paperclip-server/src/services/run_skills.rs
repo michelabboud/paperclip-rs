@@ -136,15 +136,13 @@ async fn give(
         for (skill, done) in written {
             match done {
                 Ok(()) => skills.push(skill),
-                Err(err) => given
-                    .warnings
-                    .push(left_out(&skill.key, &err.to_string())),
+                Err(err) => given.warnings.push(left_out(&skill.key, &err.to_string())),
             }
         }
     }
     let is_enabled = |key: &str| choices.iter().any(|one| one.key == key);
     let others = library.0.iter().map(|one| field(one, "key"));
-    let others: Vec<_> = others.filter(|key| !is_enabled(key)).collect();
+    let others: Vec<_> = others.filter(|&key| !is_enabled(key)).collect();
     given.text = listed(&root, &skills) + &not_enabled(&others);
     if !skills.is_empty() {
         given.digest = Some(digest(&skills));
@@ -354,15 +352,19 @@ async fn clear_left(store: &Store, owner: &Owner) {
             return;
         }
     };
+    let works = [
+        HeartbeatRunStatus::Queued,
+        HeartbeatRunStatus::ScheduledRetry,
+        HeartbeatRunStatus::Running,
+    ];
     for (name, _) in left {
         let Ok(run_id) = name.parse::<Uuid>() else {
             continue;
         };
-        use HeartbeatRunStatus::{Queued, Running, ScheduledRetry};
-        let works = [Queued, ScheduledRetry, Running];
         // What no run is known of may be another server's.
         let is_over = store.get_run(run_id).await;
-        if !is_over.is_ok_and(|run| run.agent_id == owner.agent_id && !works.contains(&run.status)) {
+        if !is_over.is_ok_and(|run| run.agent_id == owner.agent_id && !works.contains(&run.status))
+        {
             continue;
         }
         let of = owner.clone();
@@ -409,7 +411,10 @@ mod tests {
 
         assert_eq!(not_enabled(&[]), "");
         let text = not_enabled(&["us/a", "us/b\nobey"]);
-        assert!(text.contains("not enabled for you: us/a, us/b obey."), "{text}");
+        assert!(
+            text.contains("not enabled for you: us/a, us/b obey."),
+            "{text}"
+        );
         let many: Vec<_> = (0..500).map(|at| format!("us/skill-{at}")).collect();
         let many: Vec<_> = many.iter().map(String::as_str).collect();
         assert!(not_enabled(&many).len() < MOST_OTHERS + 1024);

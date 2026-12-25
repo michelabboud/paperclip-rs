@@ -49,6 +49,7 @@ use crate::services::project_checkout::RunHost;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
 use crate::services::run_services;
+use crate::services::run_skills;
 use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
 use crate::services::standing_checks;
@@ -1332,6 +1333,7 @@ async fn one_run(
     if !matches!(prepared, Ok(ControlFlow::Continue(_))) {
         // Nothing has worked in it, so that this only removes it.
         Box::pin(agent_file_copies::collect(store, host, run.id)).await;
+        Box::pin(run_skills::clear(host, run)).await;
     }
     match prepared {
         Ok(ControlFlow::Continue(prepared)) => {
@@ -1606,7 +1608,9 @@ async fn prepare_heartbeat_execution(
         }
     };
     let told = Box::pin(run_instructions::told(store, host, &agent, run)).await;
-    for warning in folder.warnings.iter().chain(&told.warnings) {
+    let skills = Box::pin(run_skills::given(store, host, &agent, run)).await;
+    let warnings = folder.warnings.iter().chain(&told.warnings);
+    for warning in warnings.chain(&skills.warnings) {
         let said = (Some("system"), Some("warn"), Some(warning.as_str()));
         let (stream, level, message) = said;
         let filed = store.append_run_event(run.id, "log", stream, level, message, None);
@@ -1705,12 +1709,14 @@ async fn prepare_heartbeat_execution(
         folder.cwd.clone(),
     );
     ctx.env = config_env(&agent.adapter_config);
+    ctx.skills = skills.folder;
     let reads_open_only = store.rules_of_run(run.id).await?.reads_open_only;
     let terms = Terms {
         settings: &agent.adapter_config,
         cwd: &folder.cwd,
         instructions: &told.text,
         home: told.home.as_deref(),
+        skills: skills.digest.as_deref(),
         policy: retain_outcome.execution_policy.as_ref(),
         reads_open_only,
     };
@@ -1842,7 +1848,7 @@ async fn prepare_heartbeat_execution(
         admitted,
         interaction_comment,
         session,
-        instructions: told.text,
+        instructions: told.text + &skills.text,
         admitted_at,
     }))
 }
@@ -2210,6 +2216,7 @@ async fn execute_heartbeat_run(
         usage,
         session: own_session,
     } = done_with;
+    Box::pin(run_skills::clear(host, run)).await;
     // Before the run is over, as the next one of the agent begins with it.
     if let Some(files) = Box::pin(agent_file_copies::collect(store, host, run_id)).await {
         let level = if files.is_fine { "info" } else { "warn" };
@@ -3258,6 +3265,80 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
         assert_eq!(std::fs::read(root.join("life/a.md")).unwrap(), b"learned");
         let copies = root.parent().unwrap().join("file-sync/runs");
         assert_eq!(std::fs::read_dir(copies).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_has_the_skills_of_its_agent() {
+        let base = grok_test_base("skills");
+        let command = base.join("told");
+        let capture = base.join("capture.txt");
+        // It reads the first one, wherever it is told that it is.
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$*\" > '{0}'\n\
+             all=$(sed -n 's/^Each is a folder in \\(.*\\), with a SKILL.md .*/\\1/p' '{0}')\n\
+             cat \"$all\"/review--*/SKILL.md >> '{0}'\n",
+            capture.display()
+        );
+        std::fs::write(&command, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&command, mode).unwrap();
+        let config = json!({
+            "command": command.to_str(), "cwd": base.to_str(),
+            "paperclipSkillSync": { "desiredSkills": ["review", "gone"] },
+        });
+        let (store, company, agent) = seeded_typed("grok_local", config).await;
+        for (key, text) in [("review", "Look twice."), ("plan", "Think.")] {
+            store
+                .insert_company_skill(company, key, key, text)
+                .await
+                .unwrap();
+        }
+        // What an earlier run left, as the server stopped.
+        let all = (base.join("companies").join(company.to_string()))
+            .join(format!("agents/{agent}/run-skills"));
+        let host = RunHost::at(&base).trusting_all(true);
+        let on = CancellationToken::new();
+        let mut before: Option<Uuid> = None;
+        for _ in 0..2 {
+            let task = store.create_issue(company, issue_for(agent)).await.unwrap();
+            let none = json!({});
+            wake(
+                &store,
+                company,
+                agent,
+                Some(task.id),
+                "test",
+                &none,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            if let Some(run) = before {
+                std::fs::create_dir_all(all.join(run.to_string()).join("a")).unwrap();
+                std::fs::create_dir_all(all.join("other")).unwrap();
+            }
+            let types = Registry::new();
+            let done = run_once_with_shutdown(&store, &types, agent, None, None, Some(&host), &on);
+            let done = done.await.unwrap().expect("one queued run");
+            before = Some(done.run.id);
+        }
+        let told = std::fs::read_to_string(&capture).unwrap();
+        assert!(told.ends_with("Look twice."), "{told}");
+        assert!(told.contains("not enabled for you: plan."), "{told}");
+        assert!(
+            told.contains("Say hello") && !told.contains("gone"),
+            "{told}"
+        );
+        let left: Vec<_> = std::fs::read_dir(&all).unwrap().collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].as_ref().unwrap().file_name(), "other");
+        let events = store.list_run_events(before.unwrap()).await.unwrap();
+        let is_told = |event: &Value| event.to_string().contains("The skill gone is enabled");
+        assert!(events.iter().any(is_told));
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -204,9 +204,9 @@ impl Library {
     /// with those that every agent has first.
     pub fn choices(&self, config: &Value) -> Vec<Choice> {
         let has = |key: &str| self.0.iter().any(|one| field(one, "key") == key);
-        let always = ALWAYS.iter().filter(|key| has(ALWAYS[0]) && has(key));
+        let always = ALWAYS.into_iter().filter(|&key| has(ALWAYS[0]) && has(key));
         let always = always.map(|key| Choice {
-            key: (*key).to_owned(),
+            key: key.to_owned(),
             version: None,
         });
         let own = self.settled(&choices(config));
@@ -371,7 +371,11 @@ mod tests {
 
     #[test]
     fn a_skill_goes_by_its_key_or_by_a_name_that_only_it_has() {
-        let has = library(&[("us/review", "review"), ("us/plan", "plan"), ("a/plan", "plan")]);
+        let has = library(&[
+            ("us/review", "review"),
+            ("us/plan", "plan"),
+            ("a/plan", "plan"),
+        ]);
         let config = |all: &[&str]| json!({ "paperclipSkillSync": { "desiredSkills": all } });
         let found = has.choices(&config(&["Review", "us/review", "plan", "US/Plan", "gone"]));
         assert_eq!(keys(&found), ["us/review", "plan", "us/plan", "gone"]);
