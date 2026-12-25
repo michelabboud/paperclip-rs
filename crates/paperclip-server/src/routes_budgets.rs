@@ -779,7 +779,7 @@ mod tests {
         let all = w.all_budgets().await;
         let incident = id_in(&all["activeIncidents"][0]["id"]);
         let raise = json!({ "action": "raise_budget_and_resume", "amount": 20 });
-        w.answers(incident, raise).await.unwrap();
+        let _ = w.answers(incident, raise).await.unwrap();
         let next = |why: &str| vec![("scheduled_retry".to_owned(), why.to_owned())];
         assert_eq!(w.after(runs[0].1).await, next("budget_resume_retry"));
         // One that never began does what it was woken for.
