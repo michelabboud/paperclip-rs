@@ -1,4 +1,4 @@
-# HANDOFF: paperclip-rs migration (updated 2026-12-24)
+# HANDOFF: paperclip-rs migration (updated 2026-12-25)
 
 Goal: finish all Rust migration tasks. Branch
 lane/w2-42-recovery-actions. TS original, read-only:
@@ -26,20 +26,19 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   docs/plans/parity/w2-41-task-workspace.md: T1 (choosing one) landed
   (a8727da), T2 (sharing a worktree) and T3 (further repositories)
   landed (a54543a).
-- Renewal of GitHub sign-ins (ed51700, lane/w3-01-github-renewal):
-  done, landed.
-- P36 project repositories: step 1 on lane/w3-02-project-repositories
-  is being corrected after its review, step 2 on lane/p36-checkouts is
-  half written.
-- The latest migration here is 0128.
+- GitHub: sign-ins are renewed, a project has repositories chosen from a
+  list, the server fetches them for runs, and a person can choose a
+  private one for a single task (W2-41 T4). Landed 2026-12-25 (572ceda).
+  New projects that begin with repositories: lane/p36-new-projects,
+  review accepted, in test.
+- The latest migration here is 0130.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
 ## Next frontier
 
 Sources: docs/plans/parity/wave-{2,4,5}-split.md and the residuals in
-each plan's build record. Running: P36, then W2-41 T4 (repositories of
-connected accounts). Then P16 (no plan file), then the W4 cluster (w4-02/w4-03 plans exist;
+each plan's build record. Running: P36, its last step. Then P16 (no plan file), then the W4 cluster (w4-02/w4-03 plans exist;
 w4-30/35/36/37 need plans), deferred b/c slices, remaining wave 5
 (W5-01..19, W5-21, W5-22; W5-01, W5-07 and W5-19 have no
 prerequisites). FINAL PHASE (user-mandated): about 10 scenarios,
@@ -73,6 +72,6 @@ before the next slice builds on it.
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
   crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0128; 0129 is taken by lane/w3-02-project-repositories.
+  0130.
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.
