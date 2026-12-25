@@ -1,6 +1,6 @@
 # P80 · A new company from a package, and packages as zip files
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p80-new-companies-from-packages`, from P79 · **Next** P81 (large packages in parts)
+Status: landed 2026-12-25 (67570a2). Written 2026-12-25. Mode: production. **Lane** `lane/p80-new-companies-from-packages`, from P79 · **Next** P81 (large packages in parts)
 
 **What it is.** The page for bringing in a company sends a package to `/api/companies/import`, which was missing here. It takes a package as JSON or as one zip file, makes
 a new company of it or puts it into one that is there, and can answer at once and go on with the work. TS: `routes/companies.ts` and `importBundle` in

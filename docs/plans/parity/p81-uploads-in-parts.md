@@ -1,6 +1,6 @@
 # P81 · Uploading a package in parts
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p81-uploads-in-parts`, from P80 · **Next** P82 (what an import does not bring in yet)
+Status: landed 2026-12-25 (67570a2). Written 2026-12-25. Mode: production. **Lane** `lane/p81-uploads-in-parts`, from P80 · **Next** P82 (what an import does not bring in yet)
 
 **What it is.** The page for bringing in a company cuts a large zip file into parts and sends one after the other, so that a broken connection does not mean to begin again.
 TS: `/companies/import/transfers` in `routes/companies.ts`, `services/company-import-transfers.ts`, `services/company-transfer-runs.ts`. Finishes P25.
