@@ -79,6 +79,7 @@ pub mod task_wakes;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
+pub mod worded_answers;
 pub mod workflows;
 pub mod workspace_choice;
 pub mod workspace_files;

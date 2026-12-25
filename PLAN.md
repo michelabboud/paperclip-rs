@@ -26,6 +26,7 @@
 | [docs/plans/parity/p39-task-changes.md](docs/plans/parity/p39-task-changes.md) | Part of the parity program: changing a task and commenting in one call, interrupting a run, and tasks that wait for others | running (written 2026-12-25) |
 | [docs/plans/parity/p40-agents-give-work.md](docs/plans/parity/p40-agents-give-work.md) | Part of the parity program: agents make tasks for other agents and change what they handed out | running (written 2026-12-25) |
 | [docs/plans/parity/p41-task-monitors.md](docs/plans/parity/p41-task-monitors.md) | Part of the parity program: agents that look again later at what a task waits for | running (written 2026-12-25) |
+| [docs/plans/parity/p42-answers-in-words.md](docs/plans/parity/p42-answers-in-words.md) | Part of the parity program: a person answers a confirmation in a comment | running (written 2026-12-25) |
 | [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p30-link-previews.md](docs/plans/parity/p30-link-previews.md) | Previews of linked pull requests | landed 2026-12-25 (written 2026-12-25) |

@@ -2329,6 +2329,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Reject a confirmation interaction",
     ),
     (
+        "/api/issues/{id}/interactions/{interactionId}/resolve-from-comment",
+        &["post"],
+        "Record what a person answered to a confirmation in a comment",
+    ),
+    (
         "/api/issues/{id}/interactions/{interactionId}/respond",
         &["post"],
         "Respond to an ask-user-questions interaction",

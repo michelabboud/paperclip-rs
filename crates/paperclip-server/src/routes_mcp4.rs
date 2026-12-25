@@ -32,7 +32,7 @@
 //! deferred verbs/kinds (suggest-tasks effects, governed
 //! branches) stay loud 422s, never stubbed. Phase 13 T3 added
 //! `request_item_verdicts` submission (partial merges stay
-//! pending; resolve-from-comment stays absent 404, ADJ-2).
+//! pending). An agent records an answer given in a comment (P42).
 //! Document DELETE is
 //! board-only; an agent PUT on a locked document without
 //! `baseRevisionId` redirects to the next free key (section 5).
@@ -43,6 +43,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
+use paperclip_db::worded_answers::{AnswerAt, AnswerFacts};
 use paperclip_domain::{Issue, new_id, now};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -52,9 +53,10 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::services::attention::{is_governed, is_set};
 use crate::services::attention_receipts::Handled;
 use crate::services::trust_preset::{
-    Exposure, IssueTrustContext, LOW_TRUST_QUARANTINED_BODY, TrustDeny,
+    Exposure, IssueTrustContext, LOW_TRUST_QUARANTINED_BODY, TrustDeny, is_low_trust_quarantined,
 };
 
 /// Phase 9 pure modules (contract 5.1/5.2): registered as
@@ -121,6 +123,10 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/issues/{id}/interactions/{interactionId}/reject",
             post(reject_interaction),
+        )
+        .route(
+            "/api/issues/{id}/interactions/{interactionId}/resolve-from-comment",
+            post(resolve_from_comment),
         )
         .route(
             "/api/issues/{id}/interactions/{interactionId}/respond",
@@ -4390,9 +4396,8 @@ fn review_excludes_actor(restriction: &ResolverRestriction, is_agent: bool, id: 
 /// Relayed-human exception (Phase 9 contract 4.2, upstream
 /// resolution.ts relayed branch): an agent may resolve a
 /// `human_only` card only as the relay of a verified human
-/// decision on its OWN explicitly-requested card. Inert over
-/// HTTP until the minting flow exists (extractor always sets
-/// `relayed_human_user_id: None`).
+/// decision on its OWN explicitly-requested card. Only
+/// `resolve_from_comment` names such a person.
 fn relayed_human_decision_allowed(
     actor: &Actor,
     row: &InteractionRow,
@@ -4876,6 +4881,23 @@ async fn log_resolution(
     .await;
 }
 
+fn accepted(row: &InteractionRow, selected: Option<&[String]>) -> Result<Value, ApiError> {
+    let mut result = json!({ "version": 1, "outcome": "accepted" });
+    if row.kind == "request_checkbox_confirmation" {
+        result["selectedOptionIds"] = json!(resolve_checkbox_selection(row, selected)?);
+    }
+    Ok(result)
+}
+
+fn rejected(row: &InteractionRow, reason: Option<&str>) -> Result<Value, ApiError> {
+    if row.payload.get("rejectRequiresReason") == Some(&Value::Bool(true)) && reason.is_none() {
+        return Err(validation(
+            "A decline reason is required for this confirmation",
+        ));
+    }
+    Ok(json!({ "version": 1, "outcome": "rejected", "reason": reason }))
+}
+
 pub(crate) async fn accept_interaction(
     State(state): State<AppState>,
     actor: Actor,
@@ -4914,12 +4936,7 @@ pub(crate) async fn accept_interaction(
         ));
     }
     let selected = opt_selected_option_ids(&body)?;
-    let result = if row.kind == "request_checkbox_confirmation" {
-        let resolved = resolve_checkbox_selection(&row, selected.as_deref())?;
-        json!({ "version": 1, "outcome": "accepted", "selectedOptionIds": resolved })
-    } else {
-        json!({ "version": 1, "outcome": "accepted" })
-    };
+    let result = accepted(&row, selected.as_deref())?;
     let updated = claim_resolution(&state, &actor, &issue, &row, "accepted", &result).await?;
     wake_after_resolution(&state, &actor, &issue, &updated, "issue.interaction.accept").await;
     log_resolution(
@@ -4962,16 +4979,7 @@ async fn reject_interaction(
     require_issue_open_for_resolve(&issue)?;
     require_json_object(&body)?;
     let reason = opt_reason(&body)?;
-    if row.payload.get("rejectRequiresReason") == Some(&Value::Bool(true)) && reason.is_none() {
-        return Err(validation(
-            "A decline reason is required for this confirmation",
-        ));
-    }
-    let result = json!({
-        "version": 1,
-        "outcome": "rejected",
-        "reason": reason.clone().map(Value::String).unwrap_or(Value::Null),
-    });
+    let result = rejected(&row, reason.as_deref())?;
     let updated = claim_resolution(&state, &actor, &issue, &row, "rejected", &result).await?;
     wake_after_resolution(&state, &actor, &issue, &updated, "issue.interaction.reject").await;
     log_resolution(
@@ -4984,6 +4992,238 @@ async fn reject_interaction(
     )
     .await;
     ok(updated.to_value(false))
+}
+
+/// What an agent says a person has answered.
+struct ToldAnswer {
+    comment: Uuid,
+    is_yes: bool,
+    selected: Option<Vec<String>>,
+    reason: Option<String>,
+}
+
+impl ToldAnswer {
+    fn read(body: &Value) -> Result<Self, ApiError> {
+        require_json_object(body)?;
+        let known = ["commentId", "decision", "selectedOptionIds", "reason"];
+        if let Some(other) = body
+            .as_object()
+            .and_then(|body| body.keys().find(|key| !known.contains(&key.as_str())))
+        {
+            return Err(validation(format!("unknown field: {other}")));
+        }
+        let comment = opt_uuid_field(body, "commentId")?
+            .ok_or_else(|| validation("missing or invalid required field: commentId"))?;
+        let is_yes = match body.get("decision").and_then(Value::as_str) {
+            Some("accept") => true,
+            Some("reject") => false,
+            _ => return Err(validation("field decision must be accept or reject")),
+        };
+        let selected = opt_selected_option_ids(body)?;
+        if !is_yes && selected.is_some() {
+            return Err(validation("Selections apply only to acceptance"));
+        }
+        Ok(Self {
+            comment,
+            is_yes,
+            selected,
+            reason: opt_reason(body)?,
+        })
+    }
+
+    /// Whether `row` was already answered with the same.
+    fn is_saved_in(&self, row: &InteractionRow) -> bool {
+        let Some(saved) = &row.result else {
+            return false;
+        };
+        let mut before: Vec<&str> = saved["selectedOptionIds"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let mut told: Vec<&str> = self.selected.iter().flatten().map(String::as_str).collect();
+        before.sort_unstable();
+        told.sort_unstable();
+        row.status == self.status()
+            && saved["commentId"] == json!(self.comment)
+            && before == told
+            && (self.is_yes || saved["reason"].as_str() == self.reason.as_deref())
+    }
+
+    fn status(&self) -> &'static str {
+        if self.is_yes { "accepted" } else { "rejected" }
+    }
+}
+
+/// Who wrote the comment, if it can be an answer to `row`.
+fn who_answered(facts: &AnswerFacts, row: &InteractionRow) -> Result<String, ApiError> {
+    if !facts.is_run_of_task {
+        return Err(ApiError::forbidden(
+            "Only the active responding run can record a conversational decision",
+        ));
+    }
+    let answer = facts.answer.as_ref().filter(|answer| {
+        !is_low_trust_quarantined(answer.source_trust.as_ref())
+            && answer.created_at >= row.created_at
+            && answer.body.trim() != "/new"
+    });
+    let Some((answer, author)) = answer.and_then(|it| Some((it, it.author.clone()?))) else {
+        return Err(validation(
+            "The answer must be a user message posted after this confirmation on the same task",
+        ));
+    };
+    let is_other = |person: &Option<String>| person.as_ref().is_some_and(|id| *id != author);
+    if is_other(&facts.talk_person) || is_other(&facts.run_person) {
+        return Err(ApiError::forbidden(
+            "The answer is not from this conversation's user",
+        ));
+    }
+    if let Some(began_at) = &facts.talk_began_at
+        && [&row.created_at, &answer.created_at, &facts.run_created_at]
+            .iter()
+            .any(|at| *at <= began_at)
+    {
+        return Err(ApiError::conflict(
+            "A new conversation cannot answer a previous session's confirmation",
+        ));
+    }
+    if !answer.is_latest {
+        return Err(ApiError::conflict(
+            "A newer user message must be considered before resolving this confirmation",
+        ));
+    }
+    Ok(author)
+}
+
+/// Whether the agent may pass on what a person answered to a question that
+/// only people may answer.
+fn may_pass_on(facts: &AnswerFacts, row: &InteractionRow) -> bool {
+    let most = facts.governance[row.kind.as_str()]["cap"].as_str();
+    let is_for_somebody = row.addressee_user_id.is_some()
+        || facts.talk_person.is_some()
+        || facts.run_person.is_some();
+    is_for_somebody
+        && !is_set(&row.payload, "qualityReview")
+        && !matches!(most, Some("human_only" | "board_only"))
+}
+
+/// `POST /issues/{id}/interactions/{interactionId}/resolve-from-comment`: a
+/// person has answered in a comment, and the agent that works on the task
+/// records it (P42). The comment is where the answer comes from; whether the
+/// question may be answered is decided by who the agent is.
+async fn resolve_from_comment(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, interaction_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    let task = load_issue(&state, &actor, path_uuid(&id)?).await?;
+    let Actor::Agent {
+        agent_id,
+        run_id: Some(run),
+        ..
+    } = &actor
+    else {
+        return Err(ApiError::forbidden(
+            "Conversational resolution requires the responding agent run",
+        ));
+    };
+    let told = ToldAnswer::read(&body)?;
+    let at = AnswerAt {
+        company: task.company_id,
+        task: task.id,
+        agent: *agent_id,
+        run: *run,
+        comment: told.comment,
+    };
+    let facts = state.store.answer_facts(at).await?.ok_or_else(|| {
+        ApiError::forbidden("Only the active responding run can record a conversational decision")
+    })?;
+    let question = state
+        .store
+        .get_interaction(task.company_id, task.id, path_uuid(&interaction_id)?)
+        .await?
+        .ok_or_else(|| ApiError::not_found("interaction not found"))?;
+    let row = interaction_row_from_value(&question)?;
+    if !["request_confirmation", "request_checkbox_confirmation"].contains(&row.kind.as_str()) {
+        return Err(validation(
+            "Only confirmation cards can be answered from a conversation",
+        ));
+    }
+    if is_governed(&row.payload) {
+        return Err(ApiError::forbidden(
+            "Governed actions must use their dedicated approval controls",
+        ));
+    }
+    let author = who_answered(&facts, &row)?;
+    let mut answers = actor.clone();
+    if let Actor::Agent {
+        relayed_human_user_id,
+        ..
+    } = &mut answers
+    {
+        *relayed_human_user_id = may_pass_on(&facts, &row).then(|| author.clone());
+    }
+    evaluate_resolver_audience(&answers, &row, false, None)?;
+    let is_checkbox = row.kind == "request_checkbox_confirmation";
+    if is_checkbox && told.is_yes && told.selected.is_none() {
+        return Err(validation(
+            "Record the user's explicit selection; checkbox defaults are not an answer",
+        ));
+    }
+    if !is_checkbox && told.selected.is_some() {
+        return Err(validation(
+            "Selections apply only to checkbox confirmations",
+        ));
+    }
+    if row.status != "pending" {
+        if !told.is_saved_in(&row) {
+            return Err(ApiError::conflict(
+                "This confirmation already has a different decision",
+            ));
+        }
+        return ok(json!({ "interaction": row.to_value(false), "deduplicated": true }));
+    }
+    require_issue_open_for_resolve(&task)?;
+    let mut result = if told.is_yes {
+        accepted(&row, told.selected.as_deref())?
+    } else {
+        rejected(&row, told.reason.as_deref())?
+    };
+    result["commentId"] = json!(told.comment);
+    let is_saved = state
+        .store
+        .settle_in_words(at, &facts, &question, told.status(), &result)
+        .await?;
+    if !is_saved {
+        return Err(ApiError::conflict(
+            "The task, its conversation or this confirmation has just changed; read them again",
+        ));
+    }
+    // No wake-up: the agent that records the answer is the one that waited.
+    let mut details = json!({
+        "interactionId": row.id,
+        "interactionKind": row.kind,
+        "interactionStatus": told.status(),
+        "responseCommentId": told.comment,
+        "responseUserId": author,
+        "source": "conversation_reply",
+    });
+    if row.effective_resolver_policy == "human_only" {
+        details["resolverPolicy"] = json!("human_only");
+        details["resolution"] = json!("relayed_human_decision");
+    }
+    log_activity_best_effort(
+        &state,
+        &actor,
+        task.company_id,
+        &format!("issue.thread_interaction_{}", told.status()),
+        "issue_thread_interaction",
+        row.id,
+        details,
+    )
+    .await;
+    let saved = fetch_interaction_scoped(&state, &task, row.id).await?;
+    ok(json!({ "interaction": saved.to_value(false), "deduplicated": false }))
 }
 
 /// Respond body validation (upstream `askUserQuestionsAnswerSchema`):
@@ -7287,6 +7527,305 @@ mod tests {
             Actor::Agent { agent_id, .. } => *agent_id,
             _ => unreachable!(),
         }
+    }
+
+    /// An agent at work on a task, and what is said there.
+    struct Talk {
+        router: axum::Router,
+        store: paperclip_db::Store,
+        task: Uuid,
+        token: String,
+        run: Uuid,
+    }
+
+    impl Talk {
+        /// The run works for `user-1`.
+        async fn begin() -> Self {
+            let (router, store, seed) = setup_with_secret().await;
+            let task = seed.issue_a;
+            let company = store.get_issue(task).await.expect("task").company_id;
+            let (token, run) = run_actor(&store, company, seed.agent_a, task).await;
+            let talk = Self {
+                router,
+                store,
+                task,
+                token,
+                run,
+            };
+            let run = run.to_string();
+            talk.change("UPDATE issues SET execution_run_id = ? WHERE id = ?", &run)
+                .await;
+            sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = 'user-1' WHERE id = ?")
+                .bind(&run)
+                .execute(talk.store.pool())
+                .await
+                .expect("run");
+            talk
+        }
+
+        /// `sql` with `value`, for the task.
+        async fn change(&self, sql: &'static str, value: &str) {
+            sqlx::query(sql)
+                .bind(value)
+                .bind(self.task.to_string())
+                .execute(self.store.pool())
+                .await
+                .expect("change");
+        }
+
+        async fn posts(&self, uri: &str, body: Value) -> (StatusCode, Value) {
+            let request = run_request(Method::POST, uri, &self.token, self.run, Some(body));
+            send(self.router.clone(), request).await
+        }
+
+        /// The agent asks. Asked a minute ago, so that what is said is later.
+        async fn asks(&self, policy: &str, kind: &str, payload: Value) -> Uuid {
+            let body = json!({ "kind": kind, "resolverPolicy": policy, "payload": payload });
+            let (status, card) = self.posts(&interactions_uri(self.task), body).await;
+            assert_eq!(status, StatusCode::CREATED, "{card}");
+            let id = card["id"].as_str().expect("id");
+            sqlx::query("UPDATE issue_thread_interactions SET created_at = ? WHERE id = ?")
+                .bind(fmt_time(now() - time::Duration::minutes(1)))
+                .bind(id)
+                .execute(self.store.pool())
+                .await
+                .expect("asked");
+            id.parse().expect("id")
+        }
+
+        async fn asks_to_ship(&self, policy: &str) -> Uuid {
+            self.asks(policy, "request_confirmation", confirmation_payload())
+                .await
+        }
+
+        /// A person says something, `seconds` from now.
+        async fn hears(&self, person: &str, said: &str, seconds: i64) -> Uuid {
+            let id = new_id();
+            let at = fmt_time(now() + time::Duration::seconds(seconds));
+            sqlx::query(
+                "INSERT INTO issue_comments (id, company_id, issue_id, author_user_id, \
+                     author_type, body, created_at, updated_at) \
+                 SELECT ?, company_id, id, ?, 'user', ?, ?, ? FROM issues WHERE id = ?",
+            )
+            .bind(id.to_string())
+            .bind(person)
+            .bind(said)
+            .bind(&at)
+            .bind(&at)
+            .bind(self.task.to_string())
+            .execute(self.store.pool())
+            .await
+            .expect("comment");
+            id
+        }
+
+        async fn records(&self, card: Uuid, body: Value) -> (StatusCode, Value) {
+            let uri = verb_uri(self.task, card, "resolve-from-comment");
+            self.posts(&uri, body).await
+        }
+
+        async fn records_yes(&self, card: Uuid, comment: Uuid) -> (StatusCode, Value) {
+            self.records(card, json!({ "commentId": comment, "decision": "accept" }))
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_records_what_a_person_answered_in_words() {
+        let talk = Talk::begin().await;
+        let card = talk.asks_to_ship("human_only").await;
+        let yes = talk.hears("user-1", "yes, do it", 0).await;
+
+        // The agent cannot say yes itself.
+        let (status, body) = talk
+            .posts(&verb_uri(talk.task, card, "accept"), json!({}))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        let (status, body) = talk.records_yes(card, yes).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deduplicated"], json!(false));
+        let saved = &body["interaction"];
+        assert_eq!(saved["status"], json!("accepted"));
+        assert_eq!(saved["result"]["commentId"], json!(yes));
+        assert_eq!(saved["resolvedByRunId"], json!(talk.run));
+        assert_eq!(saved["resolvedByUserId"], Value::Null);
+
+        let details: String = sqlx::query_scalar(
+            "SELECT details FROM activity_log WHERE action = 'issue.thread_interaction_accepted'",
+        )
+        .fetch_one(talk.store.pool())
+        .await
+        .expect("feed");
+        let details: Value = serde_json::from_str(&details).expect("details");
+        assert_eq!(details["responseUserId"], json!("user-1"));
+        assert_eq!(details["resolution"], json!("relayed_human_decision"));
+
+        // The same again changes nothing, another answer is refused.
+        let (status, body) = talk.records_yes(card, yes).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deduplicated"], json!(true));
+        let no = json!({ "commentId": yes, "decision": "reject", "reason": "changed my mind" });
+        let (status, body) = talk.records(card, no).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn only_the_last_word_of_the_right_person_is_an_answer() {
+        let talk = Talk::begin().await;
+        let before = talk.hears("user-1", "yes to whatever comes", -120).await;
+        let card = talk.asks_to_ship("human_only").await;
+        let (status, body) = talk.records_yes(card, before).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        let other = talk.hears("user-2", "yes", 1).await;
+        let (status, body) = talk.records_yes(card, other).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        let yes = talk.hears("user-1", "yes", 2).await;
+        let wait = talk.hears("user-1", "no, wait", 3).await;
+        let (status, body) = talk.records_yes(card, yes).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        for sql in [
+            "UPDATE issue_comments SET author_type = 'agent' WHERE id = ?",
+            "UPDATE issue_comments SET author_type = 'user', source_trust = \
+                 '{\"preset\":\"low_trust_review\",\"disposition\":\"quarantined\"}' WHERE id = ?",
+            "UPDATE issue_comments SET source_trust = NULL, body = ' /new ' WHERE id = ?",
+            "UPDATE issue_comments SET body = 'yes', created_by_run_id = 'x' WHERE id = ?",
+        ] {
+            sqlx::query(sql)
+                .bind(wait.to_string())
+                .execute(talk.store.pool())
+                .await
+                .expect("comment");
+            let (status, body) = talk.records_yes(card, wait).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{sql}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn words_do_not_answer_what_people_must_answer_on_the_card() {
+        let talk = Talk::begin().await;
+        let yes = talk.hears("user-1", "yes", 60).await;
+
+        // What needs its own approval.
+        let card = talk.asks_to_ship("anyone").await;
+        for key in ["toolAction", "secretProposal", "connectionAuthorization"] {
+            let payload = json!({ "version": 1, "prompt": "Ship it?", key: { "id": "x" } });
+            sqlx::query("UPDATE issue_thread_interactions SET payload = ? WHERE id = ?")
+                .bind(payload.to_string())
+                .bind(card.to_string())
+                .execute(talk.store.pool())
+                .await
+                .expect("payload");
+            let (status, body) = talk.records_yes(card, yes).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{key}: {body}");
+        }
+
+        // What was asked of somebody else.
+        let card = talk.asks_to_ship("human_only").await;
+        sqlx::query(
+            "UPDATE issue_thread_interactions SET addressee_user_id = 'user-2' WHERE id = ?",
+        )
+        .bind(card.to_string())
+        .execute(talk.store.pool())
+        .await
+        .expect("addressee");
+        let (status, body) = talk.records_yes(card, yes).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // What the company wants people to answer themselves.
+        let card = talk.asks_to_ship("human_only").await;
+        let cap = r#"{"request_confirmation":{"cap":"human_only"}}"#;
+        let sql = "UPDATE companies SET interaction_resolver_governance = ? \
+             WHERE id = (SELECT company_id FROM issues WHERE id = ?)";
+        talk.change(sql, cap).await;
+        let (status, body) = talk.records_yes(card, yes).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        talk.change(sql, "{}").await;
+
+        // Only the run that works on the task now.
+        talk.change(
+            "UPDATE issues SET execution_run_id = ? WHERE id = ?",
+            "other",
+        )
+        .await;
+        let (status, body) = talk.records_yes(card, yes).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let run = talk.run.to_string();
+        talk.change("UPDATE issues SET execution_run_id = ? WHERE id = ?", &run)
+            .await;
+        let uri = verb_uri(talk.task, card, "resolve-from-comment");
+        let request = board_request(
+            Method::POST,
+            &uri,
+            Some(json!({ "commentId": yes, "decision": "accept" })),
+        );
+        let (status, body) = send(talk.router.clone(), request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        let (status, body) = talk.records_yes(card, yes).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_in_words_names_what_was_chosen() {
+        let talk = Talk::begin().await;
+        let kind = "request_checkbox_confirmation";
+        let card = talk.asks("human_only", kind, checkbox_payload()).await;
+        let said = talk.hears("user-1", "just b", 0).await;
+        let (status, body) = talk.records_yes(card, said).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let choice = |ids: Value| json!({ "commentId": said, "decision": "accept", "selectedOptionIds": ids });
+        let (status, body) = talk.records(card, choice(json!(["c"]))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = talk.records(card, choice(json!(["b"]))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result = &body["interaction"]["result"];
+        assert_eq!(result["selectedOptionIds"], json!(["b"]));
+
+        let card = talk.asks_to_ship("human_only").await;
+        let (status, body) = talk.records(card, choice(json!(["b"]))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let no = json!({ "commentId": said, "decision": "reject", "reason": "not today" });
+        let (status, body) = talk.records(card, no).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["interaction"]["status"], json!("rejected"));
+        assert_eq!(body["interaction"]["result"]["reason"], json!("not today"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_not_saved_once_a_newer_one_is_there() {
+        let talk = Talk::begin().await;
+        let card = talk.asks_to_ship("human_only").await;
+        let yes = talk.hears("user-1", "yes", 0).await;
+        let issue = talk.store.get_issue(talk.task).await.expect("task");
+        let at = AnswerAt {
+            company: issue.company_id,
+            task: talk.task,
+            agent: issue.assignee_agent_id.expect("agent"),
+            run: talk.run,
+            comment: yes,
+        };
+        let facts = talk.store.answer_facts(at).await.expect("facts");
+        let facts = facts.expect("a run");
+        let question = talk
+            .store
+            .get_interaction(at.company, at.task, card)
+            .await
+            .expect("question")
+            .expect("question");
+        talk.hears("user-1", "no, wait", 1).await;
+        let result = json!({ "outcome": "accepted" });
+        let is_saved = talk
+            .store
+            .settle_in_words(at, &facts, &question, "accepted", &result)
+            .await
+            .expect("settle");
+        assert!(!is_saved);
+        let after = talk.store.get_interaction(at.company, at.task, card).await;
+        assert_eq!(after.expect("question"), Some(question));
     }
 
     #[test]

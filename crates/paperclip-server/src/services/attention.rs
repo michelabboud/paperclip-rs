@@ -1353,14 +1353,14 @@ fn lead_rank(card: &Card) -> u8 {
     }
 }
 
-fn is_set(payload: &Value, key: &str) -> bool {
+pub(crate) fn is_set(payload: &Value, key: &str) -> bool {
     !matches!(
         payload.get(key),
         None | Some(Value::Null | Value::Bool(false))
     )
 }
 
-fn is_governed(payload: &Value) -> bool {
+pub(crate) fn is_governed(payload: &Value) -> bool {
     GOVERNED.iter().any(|key| is_set(payload, key))
 }
 
