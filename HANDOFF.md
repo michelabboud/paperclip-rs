@@ -67,12 +67,13 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
 - P17 and P18 (the log of a run, sessions that go on from run to run), P19
   silent runs, W2-06 uploads and logos, W2-07 files of tasks, W2-09 files of
   cases and W2-10 files of workspaces: landed 2026-12-25 (f4317a3).
-- Waiting to land, all reviewed and accepted, in test together on
-  lane/p28-announcements: P31 pictures of agents, P24 pictures of the org
-  chart, P30 link previews, P28 announcements.
-- Being built on lane/p17-agent-skills: the skills of an agent, and giving them
-  to its runs.
-- The latest migration here is 0154; the waiting lanes go up to 0157.
+- P31 pictures of agents, P24 pictures of the org chart, P30 link previews
+  and P28 announcements: landed 2026-12-25 (b42bf85). Announcements are on
+  unless PAPERCLIP_ANNOUNCEMENTS_ENABLED=false.
+- Waiting, one on top of the other: lane/p17-agent-skills (the skills of an
+  agent in its runs, accepted), lane/p37-task-wakes (a task wakes its agent,
+  in review), lane/p38-run-prompt (what a run is told, being corrected).
+- The latest migration here is 0157.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
@@ -113,6 +114,6 @@ before the next slice builds on it.
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
   crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0132.
+  0157.
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.
