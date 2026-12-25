@@ -35,6 +35,7 @@ pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
 pub mod dashboard_talks;
+pub mod database_copies;
 pub mod decision_history;
 pub mod decision_model;
 pub mod decision_queues;

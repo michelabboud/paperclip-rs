@@ -29,6 +29,7 @@ pub mod content_deletion_worker;
 pub mod cron;
 pub(crate) mod dashboard_changes;
 pub(crate) mod dashboard_guidance;
+pub mod database_backups;
 pub(crate) mod decision_history;
 pub mod decision_model;
 pub mod decision_provider;

@@ -140,6 +140,7 @@ pub struct Config {
     /// where uploaded files are kept. None when they were to be kept in S3,
     /// which this server cannot do yet.
     pub storage_dir: Option<PathBuf>,
+    pub backups: BackupSettings,
     /// `PAPERCLIP_ATTACHMENT_MAX_BYTES`, default 10 MB.
     pub attachment_max_bytes: u64,
     /// `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES`: types, and beginnings of types
@@ -198,6 +199,18 @@ pub struct Config {
 /// `{:?}` log of a full `Config` cannot print the signing
 /// secret, the secrets master key, or the GitHub token.
 /// Mirrors `HttpGitHubRead`'s redacted `Debug`.
+/// Copies of the database that the server makes by itself (P68).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupSettings {
+    pub enabled: bool,
+    pub every: std::time::Duration,
+    pub dir: PathBuf,
+    /// The last one is told to be old after so many hours.
+    pub max_age_hours: u64,
+    /// Is there when a copy could not be taken to somewhere else.
+    pub alert_file: Option<PathBuf>,
+}
+
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
@@ -395,6 +408,7 @@ impl Config {
         };
         let instance = paperclip_home.join("instances").join(&instance_id);
         let storage_dir = storage_dir(get, file, instance.join("data").join("storage"));
+        let backups = backup_settings(get, file, instance.join("data").join("backups"));
         let secrets_master_key = get("PAPERCLIP_SECRETS_MASTER_KEY");
         if let Some(value) = &secrets_master_key {
             let trimmed = value.trim();
@@ -512,6 +526,7 @@ impl Config {
             cloud_managed: get("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN").is_some()
                 || get("PAPERCLIP_MANAGED_CONFIG").is_some(),
             storage_dir,
+            backups,
             attachment_max_bytes: get(ATTACHMENT_MAX).map_or(MOST_ATTACHMENT, |most| {
                 let most = most.trim().parse().ok().filter(|most| *most > 0);
                 most.unwrap_or_else(|| {
@@ -650,11 +665,47 @@ fn storage_dir(
         return None;
     }
     let dir = get("PAPERCLIP_STORAGE_LOCAL_DIR").or_else(|| said("/localDisk/baseDir"));
-    let Some(dir) = dir.map(|dir| dir.trim().to_owned()) else {
-        return Some(usual);
+    Some(dir.map_or(usual, |dir| from_home(dir.trim())))
+}
+
+/// A path that can begin with `~/`.
+fn from_home(path: &str) -> PathBuf {
+    let home = path.strip_prefix("~/").zip(dirs::home_dir());
+    home.map_or_else(|| PathBuf::from(path), |(rest, home)| home.join(rest))
+}
+
+/// How the database is copied. The environment comes before the file.
+fn backup_settings(
+    get: impl Fn(&str) -> Option<String>,
+    file: Option<&serde_json::Value>,
+    usual: PathBuf,
+) -> BackupSettings {
+    const USUAL_MINUTES: u64 = 60;
+    let said = file.and_then(|file| file.pointer("/database/backup"));
+    let said = |name: &str| said.and_then(|said| said.get(name));
+    let number = |key: &str| {
+        let number = get(key).and_then(|text| text.trim().parse::<u64>().ok());
+        number.filter(|number| *number > 0)
     };
-    let home = dir.strip_prefix("~/").zip(dirs::home_dir());
-    Some(home.map_or_else(|| PathBuf::from(&dir), |(rest, home)| home.join(rest)))
+    let enabled = match get("PAPERCLIP_DB_BACKUP_ENABLED") {
+        Some(value) => value.trim() == "true",
+        None => said("enabled").and_then(serde_json::Value::as_bool) != Some(false),
+    };
+    let in_file = said("intervalMinutes").and_then(serde_json::Value::as_u64);
+    let minutes = number("PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES")
+        .or(in_file.filter(|minutes| *minutes > 0))
+        .unwrap_or(USUAL_MINUTES);
+    let dir = get("PAPERCLIP_DB_BACKUP_DIR")
+        .or_else(|| said("dir").and_then(|dir| dir.as_str().map(str::to_owned)))
+        .filter(|dir| !dir.trim().is_empty());
+    BackupSettings {
+        enabled,
+        every: std::time::Duration::from_secs(minutes.saturating_mul(60)),
+        dir: dir.map_or(usual, |dir| from_home(dir.trim())),
+        max_age_hours: number("PAPERCLIP_DB_BACKUP_MAX_AGE_HOURS")
+            .unwrap_or_else(|| minutes.div_ceil(30).max(26)),
+        alert_file: get("PAPERCLIP_DB_BACKUP_ALERT_FILE").map(|path| from_home(path.trim())),
+    }
 }
 
 /// File-side host derivation: explicit `server.host` wins; otherwise
@@ -844,6 +895,39 @@ mod tests {
         assert!(!local.auth_disable_sign_up);
         let authenticated = config_from(&[AUTHENTICATED, LONG_SECRET]).expect("authenticated");
         assert!(authenticated.auth_disable_sign_up);
+    }
+
+    #[test]
+    fn the_database_is_copied_as_it_is_said() {
+        let home = ("PAPERCLIP_HOME", "/home");
+        let usual = config_from(&[home]).expect("config").backups;
+        let expected = BackupSettings {
+            enabled: true,
+            every: std::time::Duration::from_secs(3600),
+            dir: PathBuf::from("/home/instances/default/data/backups"),
+            max_age_hours: 26,
+            alert_file: None,
+        };
+        assert_eq!(usual, expected);
+        let own = [
+            home,
+            ("PAPERCLIP_DB_BACKUP_ENABLED", "false"),
+            ("PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES", "1440"),
+            ("PAPERCLIP_DB_BACKUP_DIR", "/copies"),
+        ];
+        let own = config_from(&own).expect("config").backups;
+        assert!(!own.enabled);
+        assert_eq!(own.every, std::time::Duration::from_secs(86_400));
+        assert_eq!(own.dir, PathBuf::from("/copies"));
+        assert_eq!(own.max_age_hours, 48);
+        let file = serde_json::json!({ "database": { "backup": {
+            "enabled": false, "intervalMinutes": 5, "dir": "/from-file",
+        } } });
+        let none = |_: &str| None;
+        let from_file = backup_settings(none, Some(&file), PathBuf::from("/usual"));
+        assert!(!from_file.enabled);
+        assert_eq!(from_file.every, std::time::Duration::from_secs(300));
+        assert_eq!(from_file.dir, PathBuf::from("/from-file"));
     }
 
     #[test]

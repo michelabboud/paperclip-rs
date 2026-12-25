@@ -60,6 +60,7 @@ pub mod routes_company_search;
 pub mod routes_connection_intents;
 pub mod routes_core;
 pub mod routes_dashboard_talks;
+pub mod routes_database_backups;
 pub mod routes_decision_model;
 pub mod routes_decision_queues;
 pub mod routes_decision_training;
@@ -263,6 +264,8 @@ pub struct AppState {
     /// chain: PAPERCLIP_AGENT_JWT_SECRET → BETTER_AUTH_SECRET →
     /// config signing secret); None disables mint/verify.
     pub runtime_tools_secret: Option<String>,
+    /// Held while the database is copied.
+    pub(crate) copying: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Rung when something was added to the log of what happens in channels.
     pub(crate) log_bell: std::sync::Arc<services::program_followers::LogBell>,
     /// Cancelled when the server stops.
@@ -366,6 +369,7 @@ impl AppState {
                 })
                 .unwrap_or_else(|| "local-host".to_owned()),
             trusted_runtime_host,
+            copying: std::sync::Arc::default(),
             log_bell: std::sync::Arc::default(),
             shutdown: Default::default(),
             workspace_jobs: Default::default(),
@@ -476,6 +480,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_task_handling::routes())
         .merge(routes_task_questions::routes())
         .merge(routes_schedules::routes())
+        .merge(routes_database_backups::routes())
         .merge(routes_schemas::routes())
         .merge(routes_program_posts::routes())
         .merge(routes_sign_in::routes())
@@ -1141,11 +1146,18 @@ async fn ready(axum::extract::State(state): axum::extract::State<AppState>) -> R
 }
 
 async fn health(axum::extract::State(state): axum::extract::State<AppState>) -> Json<Value> {
-    Json(json!({
+    let mut told = json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "database": if state.store.sqlite { "sqlite" } else { "postgres" },
-    }))
+    });
+    if let Some(backup) = services::database_backups::health(&state).await {
+        if backup["status"] != "ok" {
+            told["warnings"] = backup["warnings"].clone();
+        }
+        told["databaseBackup"] = backup;
+    }
+    Json(told)
 }
 
 /// Static route catalog for the OpenAPI document: `(path, methods,
@@ -2409,6 +2421,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/instance/settings/experimental",
         &["get", "patch"],
         "Get or update experimental instance settings",
+    ),
+    (
+        "/api/instance/database-backups",
+        &["post"],
+        "Copy the database now",
     ),
     (
         "/api/instance/lifecycle",
