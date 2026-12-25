@@ -196,7 +196,7 @@ async fn grant_on(
     Ok(done.rows_affected() > 0)
 }
 
-fn subject_scope(kind: &str, subject: &str) -> StoreResult<ReadScope> {
+pub(crate) fn subject_scope(kind: &str, subject: &str) -> StoreResult<ReadScope> {
     Ok(if kind == "agent" {
         ReadScope::Agent {
             agent_id: parse_uuid("subject_id", subject)?,
@@ -852,6 +852,23 @@ pub(crate) async fn close_channel_tasks_on(
     .execute(&mut *conn)
     .await?;
     protect_on(conn, &closing, None, by).await
+}
+
+/// A new task is filed in a private channel. One that is private for another
+/// reason stays with those who can read it for that.
+pub(crate) async fn private_by_channel_on(
+    conn: &mut AnyConnection,
+    task: Uuid,
+    by: &IssueCreator,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id, \
+         closed_by_channel = 1 WHERE id = ? AND visibility = 'open'",
+    )
+    .bind(task.to_string())
+    .execute(&mut *conn)
+    .await?;
+    share_with_assignee_on(conn, task, by).await
 }
 
 /// What the members of a private channel can read there, before it is opened.

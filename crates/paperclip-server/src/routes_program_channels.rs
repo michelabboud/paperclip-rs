@@ -96,7 +96,7 @@ fn channel_ref(said: Option<&str>) -> Result<ChannelRef, ApiError> {
     }
 }
 
-fn not_found() -> ApiError {
+pub(crate) fn not_found() -> ApiError {
     let code = "channel_not_found";
     ApiError::detailed(StatusCode::NOT_FOUND, "Channel not found", code, json!({}))
 }
@@ -122,7 +122,7 @@ fn refused(why: ChannelRefused) -> ApiError {
 
 /// The channel somebody means, if they and their key may read it. One that a
 /// limited key names is refused before it is looked for.
-async fn known_channel(
+pub(crate) async fn known_channel(
     state: &AppState,
     caller: &Caller,
     program: &Program,
@@ -141,11 +141,11 @@ async fn known_channel(
     Ok(channel)
 }
 
-async fn user_of<'p>(
+async fn user_of(
     state: &AppState,
     caller: &Caller,
-    program: &'p Program,
-) -> Result<ChannelUser<'p>, ApiError> {
+    program: &Program,
+) -> Result<ChannelUser, ApiError> {
     let actor = &caller.actor;
     let role = resolve_actor_role(state, actor, program.company.id).await?;
     let is_person = matches!(actor, Actor::Board { .. });
@@ -153,7 +153,7 @@ async fn user_of<'p>(
         scope: require_read_scope(actor)?,
         by: issue_creator(actor),
         user: is_person.then(|| board_user_id(actor)),
-        profile: program.profile.as_deref().filter(|_| is_person),
+        profile: program.profile.clone().filter(|_| is_person),
         is_manager: matches!(role.as_deref(), Some("owner" | "admin")),
         may_change: program.may(MANAGE),
     })
@@ -546,7 +546,11 @@ impl MemberBody {
 }
 
 /// An agent at work here, by its id or as people write it, such as `@builder`.
-async fn agent_meant(state: &AppState, company: Uuid, name: &str) -> Result<Uuid, ApiError> {
+pub(crate) async fn agent_meant(
+    state: &AppState,
+    company: Uuid,
+    name: &str,
+) -> Result<Uuid, ApiError> {
     let missing = || {
         let code = "agent_not_found";
         ApiError::detailed(StatusCode::NOT_FOUND, "Agent not found", code, json!({}))

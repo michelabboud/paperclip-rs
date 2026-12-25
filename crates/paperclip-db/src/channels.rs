@@ -65,20 +65,20 @@ pub enum ChannelRef {
 
 /// Who does something with a channel.
 #[derive(Debug, Clone)]
-pub struct ChannelUser<'a> {
+pub struct ChannelUser {
     pub scope: ReadScope,
     pub by: IssueCreator,
     /// The person, when it is not an agent.
     pub user: Option<String>,
     /// By this name.
-    pub profile: Option<&'a str>,
+    pub profile: Option<String>,
     /// They manage all channels that they can read.
     pub is_manager: bool,
     /// Their key lets them change channels.
     pub may_change: bool,
 }
 
-impl ChannelUser<'_> {
+impl ChannelUser {
     fn made(&self, channel: &Channel) -> bool {
         match self.by.agent_id {
             Some(agent) => channel.made_by_agent == Some(agent.to_string()),
@@ -272,7 +272,7 @@ async fn close_on(
     conn: &mut AnyConnection,
     company: Uuid,
     path: &str,
-    who: &ChannelUser<'_>,
+    who: &ChannelUser,
 ) -> StoreResult<()> {
     let below = format!("{path}/");
     let open: Vec<String> = sqlx::query_scalar(
@@ -354,7 +354,7 @@ async fn save_on(conn: &mut AnyConnection, channel: &Channel) -> StoreResult<()>
 async fn make_on(
     conn: &mut AnyConnection,
     company: Uuid,
-    who: &ChannelUser<'_>,
+    who: &ChannelUser,
     path: &str,
     said: ChannelWords,
 ) -> StoreResult<Uuid> {
@@ -375,7 +375,7 @@ async fn make_on(
     .bind(Value::Object(said.queue.unwrap_or_default()).to_string())
     .bind(who.by.agent_id.map(|id| id.to_string()))
     .bind(who.user.clone().filter(|_| who.by.agent_id.is_none()))
-    .bind(who.profile.map(str::to_owned))
+    .bind(who.profile.clone())
     .bind(stamp.clone())
     .bind(stamp.clone())
     .bind(stamp)
@@ -387,6 +387,36 @@ async fn make_on(
         }
     }
     Ok(id)
+}
+
+/// The channel in which somebody files something, which is made when it is not
+/// there.
+pub(crate) async fn channel_for_post_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    who: &ChannelUser,
+    path: &str,
+) -> Answer<Channel> {
+    let below = match is_below_private(conn, company, path, &who.scope).await? {
+        Ok(below) => below,
+        Err(why) => return Ok(Err(why)),
+    };
+    let at = ChannelRef::Path(path.to_owned());
+    let mut scope = &who.scope;
+    if find_on(conn, company, &at, &ReadScope::System)
+        .await?
+        .is_none()
+    {
+        let said = ChannelWords {
+            private: Some(below),
+            ..ChannelWords::default()
+        };
+        make_on(conn, company, who, path, said).await?;
+        scope = &ReadScope::System;
+    }
+    let there = find_on(conn, company, &at, scope).await?;
+    let there = there.filter(|channel| channel.archived_at.is_none());
+    Ok(there.ok_or(ChannelRefused::NotFound))
 }
 
 impl Store {
@@ -478,7 +508,7 @@ impl Store {
     pub async fn put_channel(
         &self,
         company: Uuid,
-        who: &ChannelUser<'_>,
+        who: &ChannelUser,
         path: &str,
         mut said: ChannelWords,
     ) -> Answer<(Channel, ChannelDone)> {
@@ -544,7 +574,7 @@ impl Store {
     pub async fn change_channel(
         &self,
         company: Uuid,
-        who: &ChannelUser<'_>,
+        who: &ChannelUser,
         which: &ChannelRef,
         change: ChannelChange,
     ) -> Answer<Channel> {
@@ -596,7 +626,7 @@ impl Store {
     pub async fn add_channel_member(
         &self,
         company: Uuid,
-        who: &ChannelUser<'_>,
+        who: &ChannelUser,
         which: &ChannelRef,
         subject: (&str, &str),
     ) -> Answer<(Channel, ChannelMember, bool)> {
@@ -622,7 +652,7 @@ impl Store {
     pub async fn remove_channel_member(
         &self,
         company: Uuid,
-        who: &ChannelUser<'_>,
+        who: &ChannelUser,
         which: &ChannelRef,
         (kind, subject): (&str, &str),
     ) -> Answer<(Channel, bool)> {

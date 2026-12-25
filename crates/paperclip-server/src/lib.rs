@@ -103,6 +103,7 @@ pub mod routes_primary_agent;
 pub mod routes_privacy;
 pub mod routes_program_channels;
 pub mod routes_program_identity;
+pub mod routes_program_posts;
 pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
 pub mod routes_project_workspaces;
@@ -456,6 +457,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_task_watchdogs::routes())
         .merge(routes_program_channels::routes())
         .merge(routes_program_identity::routes())
+        .merge(routes_program_posts::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
         .merge(routes_secret_addresses::routes())
@@ -1742,6 +1744,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/channels/members",
         &["get", "post", "delete"],
         "Who may read a private channel",
+    ),
+    (
+        "/api/companies/{companyId}/channels/posts",
+        &["post"],
+        "File something in a channel",
+    ),
+    (
+        "/api/companies/{companyId}/channels/threads",
+        &["get"],
+        "What is filed in a channel",
     ),
     (
         "/api/issues/{id}/watchdog",

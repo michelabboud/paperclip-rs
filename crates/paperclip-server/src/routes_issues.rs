@@ -13,6 +13,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
+use paperclip_db::channel_posts::{NewPost, Posted};
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_blockers::TaskStop;
 use paperclip_db::task_workspace::TaskWorkspaceChange;
@@ -790,6 +791,12 @@ impl ReadyIssue {
         self.creator.part_of = Some(part);
         self
     }
+
+    /// The same, filed in a channel.
+    pub(crate) fn posted(mut self, post: NewPost) -> Self {
+        self.creator.post = Some(post);
+        self
+    }
 }
 
 /// Whether this task may be made. With `parent_override` it is one below that,
@@ -978,6 +985,17 @@ pub(crate) async fn save_issue(
     actor: &Actor,
     ready: ReadyIssue,
 ) -> Result<Issue, ApiError> {
+    save_new_issue(state, actor, ready)
+        .await
+        .map(|(issue, _)| issue)
+}
+
+/// The same, and whether it is new: a post can be there from before.
+pub(crate) async fn save_new_issue(
+    state: &AppState,
+    actor: &Actor,
+    ready: ReadyIssue,
+) -> Result<(Issue, bool), ApiError> {
     let ReadyIssue {
         id,
         company: company_id,
@@ -987,15 +1005,32 @@ pub(crate) async fn save_issue(
         is_child,
     } = ready;
     let trust = creator.trust.as_ref();
-    let saved = state
-        .store
-        .create_issue_stamped(company_id, id, trust, &new, &creator);
-    let issue = saved.await?;
+    let store = &state.store;
+    let issue = match &creator.post {
+        None => {
+            let saved = store.create_issue_stamped(company_id, id, trust, &new, &creator);
+            saved.await?
+        }
+        Some(_) => match store.create_post(company_id, id, &new, &creator).await? {
+            Posted::New(issue) => issue,
+            Posted::Before(issue) => return Ok((issue, false)),
+            Posted::KeyIsUsed => {
+                return Err(ApiError::detailed(
+                    StatusCode::CONFLICT,
+                    "Idempotency key has already been used for something else",
+                    "idempotency_conflict",
+                    json!({}),
+                ));
+            }
+        },
+    };
+    let is_mere_post = creator.post.is_some() && issue.status == IssueStatus::Backlog;
     let action = match is_child {
         true => "issue.child_created",
+        false if is_mere_post => "channel.post_created",
         false => "issue.created",
     };
-    let details = json!({
+    let mut details = json!({
         "identifier": issue.identifier,
         "status": issue.status,
         "projectId": issue.project_id,
@@ -1004,6 +1039,9 @@ pub(crate) async fn save_issue(
         "assigneeUserId": issue.assignee_user_id,
         "createdByRequest": true,
     });
+    if let Some(post) = &creator.post {
+        details["channel"] = json!(post.channel);
+    }
     let entity = ("issue", issue.id);
     note_change(state, actor, company_id, action, entity, &details).await;
     if !blockers.named.is_empty() {
@@ -1019,7 +1057,7 @@ pub(crate) async fn save_issue(
         task_watchdogs::note_new(state, actor, &issue).await;
     }
     synced?;
-    Ok(issue)
+    Ok((issue, true))
 }
 
 /// What of a task is different, for the feed: from what to what, and only

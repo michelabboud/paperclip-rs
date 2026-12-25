@@ -28,8 +28,10 @@ pub mod attention;
 pub mod automation;
 pub mod automation_talks;
 pub mod bar_talks;
+pub mod board_events;
 pub mod built_in_agents;
 pub mod case_attachments;
+pub mod channel_posts;
 pub mod channels;
 pub mod dashboard_talks;
 pub mod decision_history;
@@ -799,6 +801,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0165_channels",
         include_str!("../migrations/0165_channels.sql"),
+    ),
+    (
+        "0166_board_events",
+        include_str!("../migrations/0166_board_events.sql"),
     ),
 ];
 
@@ -1710,6 +1716,8 @@ pub struct IssueCreator {
     pub part_of: Option<plan_splits::PlanPart>,
     /// Who watches it from the start.
     pub watchdog: Option<task_watchdogs::NewWatchdog>,
+    /// The channel in which it is filed.
+    pub post: Option<channel_posts::NewPost>,
 }
 
 impl IssueCreator {
@@ -4774,6 +4782,10 @@ impl Store {
         if let Some(watchdog) = &creator.watchdog {
             Self::set_watchdog_on(conn, (company_id, id), watchdog).await?;
         }
+        if let Some(post) = &creator.post {
+            let named = (id, identifier.as_str());
+            channel_posts::file_on(conn, company_id, named, status, new, creator, post).await?;
+        }
         Ok(id)
     }
 
@@ -5089,7 +5101,8 @@ impl Store {
     }
 
     /// [`Self::list_issues`] for one reader: private tasks they may not
-    /// open are left out before anything is counted or cut.
+    /// open are left out before anything is counted or cut. What is filed in
+    /// channels only is there for whoever asks for one agent's tasks.
     pub async fn list_readable_issues(
         &self,
         company_id: Uuid,
@@ -5103,12 +5116,14 @@ impl Store {
             "SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE company_id = ? \
              AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) \
              AND (CAST(? AS TEXT) IS NULL OR assignee_agent_id = CAST(? AS TEXT)) \
+             AND (CAST(? AS TEXT) IS NOT NULL OR scope <> 'channel') \
              AND hidden_at IS NULL AND {} ORDER BY created_at, id LIMIT ?",
             condition.sql
         )))
         .bind(company_id.to_string())
         .bind(status.map(|s| s.as_str().to_owned()))
         .bind(status.map(|s| s.as_str().to_owned()))
+        .bind(assignee_agent_id.map(|u| u.to_string()))
         .bind(assignee_agent_id.map(|u| u.to_string()))
         .bind(assignee_agent_id.map(|u| u.to_string()));
         for value in condition.binds {

@@ -411,6 +411,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[162], "0163_task_watchdogs");
         assert_eq!(versions[163], "0164_agent_identity_policy");
         assert_eq!(versions[164], "0165_channels");
+        assert_eq!(versions[165], "0166_board_events");
     });
 }
 
