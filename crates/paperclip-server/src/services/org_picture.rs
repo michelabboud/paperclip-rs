@@ -656,7 +656,9 @@ static FONTS: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     let sans = ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Helvetica"];
     let sans = sans.map(str::to_owned).into_iter();
     let sans = sans.chain(first(&|_| true));
-    let sans = sans.into_iter().find(|name| known(&fonts, fontdb::Family::Name(name)));
+    let sans = sans
+        .into_iter()
+        .find(|name| known(&fonts, fontdb::Family::Name(name)));
     let mono = first(&|face| face.monospaced).or_else(|| sans.clone());
     if !known(&fonts, fontdb::Family::SansSerif) {
         match sans {
@@ -753,7 +755,10 @@ mod tests {
         let parts = "Agent 0 80 ×105 reports, Agent 1 5 ×5 reports, Agent 2, Agent 3";
         let whole = format!("Ann [{parts}, Agent 4, Agent 5, +24 more]");
         assert_eq!(shown(&all), whole);
-        assert_eq!(shown(&team(None, 500)), format!("Organization [{six}, +494 more]"));
+        assert_eq!(
+            shown(&team(None, 500)),
+            format!("Organization [{six}, +494 more]")
+        );
         // A line that is longer than any picture.
         let mut line = vec![ceo];
         for _ in 0..5000 {
@@ -805,14 +810,14 @@ mod tests {
                 let svg = chart_svg(agents, style);
                 assert!(!svg.contains("<script"), "{svg}");
                 let tree = roxmltree::Document::parse(&svg).unwrap();
-                let names = tree.descendants().filter_map(|node| node.text());
-                let head = names.filter(|text| *text == "<script>&\"").count();
+                let texts = tree.descendants().filter(|node| node.is_text());
+                let head = texts
+                    .filter(|text| text.text() == Some("<script>&\""))
+                    .count();
                 assert_eq!(head, usize::from(!agents.is_empty()));
                 let png = chart_png(&svg).unwrap();
                 let picture = image::load_from_memory(&png).unwrap().into_rgba8();
                 assert_eq!(picture.dimensions(), (WIDTH, HEIGHT));
-                let page = usvg::Color::new_rgb(0, 0, 0);
-                let _ = page;
                 assert_eq!(picture.get_pixel(640, 5).0[3], 255);
                 let colors: std::collections::HashSet<_> = picture.pixels().collect();
                 assert!(colors.len() > 20, "{name}: {}", colors.len());

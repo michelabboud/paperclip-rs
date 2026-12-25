@@ -14,6 +14,7 @@
 | [docs/plans/parity/w2-09-case-attachments.md](docs/plans/parity/w2-09-case-attachments.md) | Files of cases | running (written 2026-12-25) |
 | [docs/plans/parity/w2-10-workspace-files.md](docs/plans/parity/w2-10-workspace-files.md) | Looking at the files of a workspace | running (written 2026-12-25) |
 | [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | running (written 2026-12-25) |
+| [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | running (written 2026-12-25) |
 | [docs/plans/parity/p17-p18-run-log-and-sessions.md](docs/plans/parity/p17-p18-run-log-and-sessions.md) | Part of the parity program: the log of a run, and sessions that agents go on with from run to run | running (written 2026-12-25) |
 | [docs/plans/parity/p29-p32-audit-and-task-documents.md](docs/plans/parity/p29-p32-audit-and-task-documents.md) | Part of the parity program: what agents, people and the server did, to look through and to export, and the documents of many tasks at once | running (written 2026-12-25) |
 | [docs/plans/parity/p05-p06-sidebar-counts-live-runs.md](docs/plans/parity/p05-p06-sidebar-counts-live-runs.md) | Part of the parity program: the counts in the sidebar, the runs that work now on the dashboard and on a task, how it stands with a task, and what an agent may read of an inbox | running (written 2026-12-25) |

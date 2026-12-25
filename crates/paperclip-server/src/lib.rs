@@ -1137,6 +1137,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["get"],
         "Company org chart as a tree of agents",
     ),
+    (
+        "/api/companies/{cid}/org.svg",
+        &["get"],
+        "Company org chart as an SVG picture",
+    ),
+    (
+        "/api/companies/{cid}/org.png",
+        &["get"],
+        "Company org chart as a PNG picture",
+    ),
     ("/api/agents/me", &["get"], "Current agent (by API key)"),
     (
         "/api/agents/me/inbox-lite",
