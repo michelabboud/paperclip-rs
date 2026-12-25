@@ -6,7 +6,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use paperclip_db::Store;
-use paperclip_domain::{AdapterType, AgentRole, AgentStatus, ApprovalType};
+use paperclip_domain::{AgentStatus, ApprovalType};
 use paperclip_server::auth::sha256_hex;
 use paperclip_server::config::Config;
 use paperclip_server::{AppState, app};
@@ -94,20 +94,22 @@ async fn call(
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
+/// Written as it was then: the store of today knows columns that came later.
 async fn agent(store: &Store, company_id: Uuid, name: &str) -> Uuid {
-    store
-        .create_agent(
-            company_id,
-            name,
-            AgentRole::Engineer,
-            &AdapterType::new("process").unwrap(),
-            &json!({}),
-            None,
-            false,
-        )
-        .await
-        .unwrap()
-        .id
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, company_id, name, role, status, adapter_type, adapter_config, \
+         created_at, updated_at) VALUES (?, ?, ?, 'engineer', 'idle', 'process', '{}', ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(name)
+    .bind(STAMP)
+    .bind(STAMP)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    id
 }
 
 #[tokio::test]

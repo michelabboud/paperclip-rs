@@ -252,6 +252,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(store: paperclip_db::Store, config: Config) -> Self {
+        let announcements = services::announcement_feed::Feed::of(&config).into();
         let store = store.with_settings_mask(services::agent_config::masked);
         let (tx, _rx) = watch::channel(true);
         let plugins =
@@ -326,7 +327,7 @@ impl AppState {
             )),
             ai_account_reader: std::sync::Arc::new(services::ai_account_probe::HttpAiAccountReader),
             ai_key_verifier: std::sync::Arc::new(services::ai_api_key::HttpAiKeyVerifier::default()),
-            announcements: std::sync::Arc::new(services::announcement_feed::Feed::of(&config)),
+            announcements,
             model_http: std::sync::Arc::new(services::model_http::HttpModels::default()),
             summaries: std::sync::Arc::default(),
             composio_http,

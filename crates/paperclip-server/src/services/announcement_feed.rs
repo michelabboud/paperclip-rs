@@ -696,11 +696,14 @@ pub(crate) mod tests {
         ] {
             assert_eq!(feed(wrong, ""), None, "{wrong}");
         }
-        for inside in ["https://127.0.0.1/a.json", "https://10.0.0.1/a.json"] {
-            let url = Url::parse(inside).unwrap();
-            let answer = Internet.get(&url, "application/json", None, 1).await;
-            assert!(answer.is_none(), "{inside}");
-        }
+        // Nobody comes to a place in the network of the server.
+        let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = inside.local_addr().unwrap().port();
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/a.json")).unwrap();
+        let answer = Internet.get(&url, "application/json", None, 1).await;
+        assert!(answer.is_none());
+        let visit = tokio::time::timeout(Duration::from_millis(200), inside.accept());
+        assert!(visit.await.is_err());
     }
 
     #[tokio::test]
