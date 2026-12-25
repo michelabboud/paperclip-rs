@@ -50,6 +50,7 @@ pub mod mcp_skills;
 pub mod model_http;
 pub(crate) mod model_prices;
 pub(crate) mod org_picture;
+pub(crate) mod package_zip;
 pub mod plan_limits;
 pub mod plan_sign_ins;
 pub mod post_schemas;

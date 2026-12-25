@@ -54,6 +54,7 @@ pub mod link_previews;
 pub mod live_runs;
 pub mod managed_agent_profiles;
 pub mod model_calls;
+pub mod new_companies;
 pub mod outside_agents;
 pub mod plan_sign_ins;
 pub mod plan_splits;
@@ -2177,36 +2178,8 @@ impl Store {
             }
             other => StoreError::Database(other),
         })?;
-        if let Some((owner, grants)) = owner_setup {
-            sqlx::query(
-                "INSERT INTO company_memberships (id, company_id, principal_type, principal_id,
-                 status, membership_role, created_at, updated_at)
-                 VALUES (?, ?, 'user', ?, 'active', 'owner', ?, ?)",
-            )
-            .bind(new_id().to_string())
-            .bind(&company_id)
-            .bind(owner)
-            .bind(&stamp)
-            .bind(&stamp)
-            .execute(&mut *tx)
-            .await?;
-            let granted_by = (owner != "local-board").then_some(owner);
-            for grant in grants {
-                sqlx::query(
-                    "INSERT INTO principal_permission_grants (id, company_id, principal_type,
-                     principal_id, permission_key, scope, granted_by_user_id, created_at, updated_at)
-                     VALUES (?, ?, 'user', ?, ?, NULL, ?, ?, ?)",
-                )
-                .bind(new_id().to_string())
-                .bind(&company_id)
-                .bind(owner)
-                .bind(grant)
-                .bind(granted_by)
-                .bind(&stamp)
-                .bind(&stamp)
-                .execute(&mut *tx)
-                .await?;
-            }
+        if let Some(owner) = owner_setup {
+            Self::insert_owner_on(&mut tx, &company_id, owner, &stamp).await?;
         }
         tx.commit().await?;
         self.get_company(id).await
@@ -2690,6 +2663,31 @@ impl Store {
         issue_inputs: &[Value],
         secret_ciphertexts: &std::collections::BTreeMap<String, String>,
     ) -> StoreResult<Value> {
+        let brought = new_companies::Brought {
+            agents: inputs,
+            projects: project_inputs,
+            goals: goal_inputs,
+            issues: issue_inputs,
+            ciphertexts: secret_ciphertexts,
+        };
+        self.import_all(company_id, None, scope, &brought).await
+    }
+
+    /// The same, also for a company that is made in the same transaction.
+    pub(crate) async fn import_all(
+        &self,
+        company_id: Uuid,
+        new: Option<&new_companies::NewCompany<'_>>,
+        scope: &resource_visibility::ReadScope,
+        brought: &new_companies::Brought<'_>,
+    ) -> StoreResult<Value> {
+        let &new_companies::Brought {
+            agents: inputs,
+            projects: project_inputs,
+            goals: goal_inputs,
+            issues: issue_inputs,
+            ciphertexts: secret_ciphertexts,
+        } = brought;
         fn slugify(input: &str) -> String {
             let mut slug = String::with_capacity(input.len());
             let mut last_was_dash = true;
@@ -2916,6 +2914,9 @@ impl Store {
         }
 
         let mut tx = self.begin_write().await?;
+        if let Some(new) = new {
+            Self::insert_new_company_on(&mut tx, new).await?;
+        }
         let company = sqlx::query("SELECT id FROM companies WHERE id = ?")
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -3098,11 +3099,15 @@ impl Store {
                 adapter_config["env"] = Value::Object(env_out);
             }
 
+            let is_paused = input.get("paused").and_then(Value::as_bool) == Some(true);
             let status = if input.get("pending_approval").and_then(Value::as_bool) == Some(true) {
                 AgentStatus::PendingApproval.as_str()
+            } else if is_paused {
+                AgentStatus::Paused.as_str()
             } else {
                 AgentStatus::Idle.as_str()
             };
+            let is_paused = status == AgentStatus::Paused.as_str();
             let adapter_type = input
                 .get("adapter_type")
                 .and_then(Value::as_str)
@@ -3125,7 +3130,7 @@ impl Store {
             let appearance = Appearance::parse(&input["appearance"])
                 .map_or_else(Appearance::random, |sent| sent.character());
             sqlx::query(
-                "INSERT INTO agents (id, company_id, name, role, title, status, adapter_type, adapter_config, runtime_config, permissions, budget_monthly_cents, capabilities, appearance, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO agents (id, company_id, name, role, title, status, pause_reason, paused_at, adapter_type, adapter_config, runtime_config, permissions, budget_monthly_cents, capabilities, appearance, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&agent_id)
             .bind(company_id.to_string())
@@ -3133,6 +3138,8 @@ impl Store {
             .bind(role.as_str())
             .bind(input.get("title").and_then(Value::as_str))
             .bind(status)
+            .bind(is_paused.then_some("import"))
+            .bind(is_paused.then_some(stamp.as_str()))
             .bind(adapter_type)
             .bind(adapter_config.to_string())
             .bind(runtime_config.to_string())
