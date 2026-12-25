@@ -183,17 +183,32 @@ const KNOWN_KEYS: [(&str, usize); 22] = [
     ("xoxp-", 10),
     ("xoxr-", 10),
     ("xoxs-", 10),
-    ("AKIA", 16),
-    ("ASIA", 16),
     ("AIza", 30),
-    // Ours.
-    ("pc_", 32),
-    ("pcp_", 20),
+    ("npm_", 30),
+    ("hf_", 30),
+    ("lin_api_", 30),
+    // One of ours.
+    ("pcp_board_", 40),
 ];
 
 /// Whether a whole word is the key of a known service. "sk-" also begins names
 /// such as `sk-learn-pipelines`, which have no digit.
 fn is_known_key(word: &str) -> bool {
+    // These have one length, and begin as ordinary words do too.
+    let is_aws = |rest: &str| {
+        rest.len() == 16
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    };
+    let is_ours = |rest: &str| rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_hexdigit());
+    if ["AKIA", "ASIA"]
+        .iter()
+        .any(|begins| word.strip_prefix(begins).is_some_and(is_aws))
+        || word.strip_prefix("pc_").is_some_and(is_ours)
+    {
+        return true;
+    }
     KNOWN_KEYS.iter().any(|(begins, least)| {
         word.strip_prefix(begins).is_some_and(|rest| {
             rest.len() >= *least && (*begins != "sk-" || rest.bytes().any(|b| b.is_ascii_digit()))
@@ -450,6 +465,8 @@ mod tests {
             "task-management-of-2026-and-more",
             "sk-learn-pipelines-everywhere",
             "ghp_short",
+            "ASIA-PACIFIC-SALES-REPORT",
+            "pc_of_the_team_in_the_other_building",
             "a_ghp_abcdefghijklmnopqrstuvwxyz",
             "Zahlen für Übersicht",
         ] {

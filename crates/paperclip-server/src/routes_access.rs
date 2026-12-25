@@ -3559,9 +3559,15 @@ async fn create_board_key(
                     .map_err(|err| ApiError::internal(err.to_string()))?,
             )
         }
+        // What a program may do with it, as in TS.
+        Some(Value::Object(said)) => Some(
+            crate::services::program_scopes::Scopes::said(said)
+                .map_err(validation)?
+                .to_string(),
+        ),
         Some(_) => {
             return Err(validation(
-                "scopes must be an array of read/write/admin/* or null (bounded flat list)",
+                "scopes must be an array of read/write/admin/*, {channels, actions} or null",
             ));
         }
     };

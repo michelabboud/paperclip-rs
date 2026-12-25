@@ -791,6 +791,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0163_task_watchdogs",
         include_str!("../migrations/0163_task_watchdogs.sql"),
     ),
+    (
+        "0164_agent_identity_policy",
+        include_str!("../migrations/0164_agent_identity_policy.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

@@ -310,14 +310,14 @@ pub(crate) async fn may_ask(
     let parts: Vec<_> = path.split('/').skip(2).collect();
     let (name, what) = match parts.as_slice() {
         ["issues", name, rest @ ..] => (*name, rest.first()),
-        // Agents and routines would begin something outside of the tree. What
+        // Agents, routines and status cards would begin something outside of the tree. What
         // the run asks for itself is under `me`.
         ["agents", who, ..] if *who != "me" => ("", None),
-        ["routines" | "routine-triggers", ..]
+        ["routines" | "routine-triggers" | "status-cards", ..]
         | [
             "companies",
             _,
-            "agents" | "agent-hires" | "built-in-agents" | "routines",
+            "agents" | "agent-hires" | "built-in-agents" | "routines" | "status-cards",
             ..,
         ] => ("", None),
         _ => return Ok(()),

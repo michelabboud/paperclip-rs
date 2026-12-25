@@ -101,6 +101,7 @@ pub mod routes_plugins;
 pub mod routes_portability;
 pub mod routes_primary_agent;
 pub mod routes_privacy;
+pub mod routes_program_identity;
 pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
 pub mod routes_project_workspaces;
@@ -452,6 +453,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_plan_splits::routes())
         .merge(routes_task_moves::routes())
         .merge(routes_task_watchdogs::routes())
+        .merge(routes_program_identity::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
         .merge(routes_secret_addresses::routes())
@@ -1701,6 +1703,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/accepted-plan-decompositions",
         &["get", "post"],
         "The tasks made from accepted plans, and make them",
+    ),
+    (
+        "/api/whoami",
+        &["get"],
+        "By which name and in which company a program works",
+    ),
+    (
+        "/api/companies/resolve-default",
+        &["get"],
+        "The company that a program means",
+    ),
+    (
+        "/api/companies/{companyId}/agents/connect",
+        &["post"],
+        "Give a program from outside a key as an agent",
+    ),
+    (
+        "/api/companies/{companyId}/agent-identity-policy",
+        &["patch"],
+        "By which names programs may work in a company",
     ),
     (
         "/api/issues/{id}/watchdog",

@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 163);
+        assert_eq!(versions.len(), 164);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -409,6 +409,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[160], "0161_skill_versions_of_forks");
         assert_eq!(versions[161], "0162_plan_splits");
         assert_eq!(versions[162], "0163_task_watchdogs");
+        assert_eq!(versions[163], "0164_agent_identity_policy");
     });
 }
 
