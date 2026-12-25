@@ -5,16 +5,17 @@
 use std::time::Duration;
 
 use paperclip_db::task_monitors::{MonitorEnd, NewMonitor, TaskMonitor};
-use paperclip_db::{IssueCreator, NewComment, NewIssue, StoreError, fmt_time};
-use paperclip_domain::{Issue, IssuePriority, IssueStatus, now};
+use paperclip_db::{NewComment, NewIssue, StoreError, fmt_time};
+use paperclip_domain::{AgentStatus, Issue, IssuePriority, IssueStatus, now};
 use serde_json::{Map, Value, json};
-use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{heartbeat, task_giving};
+use super::heartbeat;
+use super::task_giving::{self, Given};
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
@@ -72,6 +73,8 @@ pub(crate) fn asked(policy: &Value, by: &Actor) -> Result<Option<Wanted>, ApiErr
         Some(value) => value
             .as_str()
             .and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok())
+            // In our time it can be past the last year that there is.
+            .and_then(|time| time.checked_to_offset(UtcOffset::UTC))
             .map(Some)
             .ok_or_else(|| {
                 wrong(&format!(
@@ -108,6 +111,7 @@ pub(crate) fn asked(policy: &Value, by: &Actor) -> Result<Option<Wanted>, ApiErr
         what: NewMonitor {
             notes: words("notes", LONGEST_NOTES)?,
             scheduled_by: scheduled_by.to_owned(),
+            set_by_run: by.run_id(),
             kind: one_of("kind", &["external_service"])?,
             service_name,
             has_external_ref: words("externalRef", LONGEST_REF)?.is_some(),
@@ -160,6 +164,12 @@ fn refused(status: IssueStatus, task: &Issue) -> Option<&'static str> {
     }
 }
 
+/// Whether nothing more comes of it than that the agent that wanted it looks.
+fn wakes_itself(what: &NewMonitor) -> bool {
+    let recovery = what.recovery_policy.as_deref().unwrap_or(WAKE_OWNER);
+    recovery == WAKE_OWNER && what.scheduled_by == "assignee"
+}
+
 fn refuse_without_trust() -> ApiError {
     ApiError::forbidden("A run that is not trusted can only have itself look at its own task again")
 }
@@ -180,10 +190,6 @@ pub(crate) async fn may_change(
                 "Only the assignee agent or a board user can manage issue monitors",
             ));
         }
-        let wakes_itself = |what: &NewMonitor| {
-            let recovery = what.recovery_policy.as_deref().unwrap_or(WAKE_OWNER);
-            recovery == WAKE_OWNER && what.scheduled_by == "assignee"
-        };
         let had = had.iter().filter(|had| had.is_scheduled);
         let mut both: Vec<_> = had.map(|had| &had.what).collect();
         if let Wanted::Set { what, .. } = wanted {
@@ -203,6 +209,25 @@ pub(crate) async fn may_change(
             "Monitor can only be scheduled on issues assigned to an agent in in_progress or \
              in_review",
         ));
+    }
+    if what.recovery_policy.as_deref() == Some(NEW_TASK) {
+        if store.is_for_a_monitor(task.id).await? {
+            return Err(ApiError::validation(
+                "This task was made for a monitor. Its own can only wake its owner or tell the \
+                 board",
+            ));
+        }
+        // The server makes it, but because this agent wants it.
+        if matches!(actor, Actor::Agent { .. }) {
+            let company = task.company_id;
+            let new = Given::New {
+                project: task.project_id,
+                parent: Some(task.id),
+            };
+            let to = (aim.assignee_agent_id, None);
+            task_giving::may_give(state, actor, company, new, to).await?;
+            task_giving::may_reach(state, actor, company, None).await?;
+        }
     }
     let count = had.map_or(0, |had| had.attempt_count);
     if what.max_attempts.is_some_and(|most| count >= most) {
@@ -397,6 +422,11 @@ pub(crate) async fn check_now(
                     "Only the assignee agent or a board user can manage issue monitors",
                 ));
             }
+            if !wakes_itself(&monitor.what) {
+                let (company, place) = (task.company_id, (task.id, task.project_id));
+                task_giving::require_trust(state, actor, company, place, refuse_without_trust)
+                    .await?;
+            }
             ("agent", agent_id.to_string())
         }
         Actor::Board { .. } => ("board", board_user_id(actor)),
@@ -422,10 +452,11 @@ pub(crate) async fn check_now(
         None => {}
     }
     match look(state, task, &monitor, now(), (kind, &who)).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(ApiError::conflict(
+        Ok(Look::Now) => Ok(()),
+        Ok(Look::Ended) => Err(ApiError::conflict(
             "The monitor check did not start. Refresh the task to see its current state.",
         )),
+        Ok(Look::NotYet(why)) => Err(ApiError::conflict(why)),
         Err(StoreError::IssuePaused(_)) => Err(ApiError::conflict(
             "The work on this task is paused. Resume it before you check.",
         )),
@@ -433,21 +464,51 @@ pub(crate) async fn check_now(
     }
 }
 
+/// What came of a monitor whose time has come.
+enum Look {
+    /// Its agent looks now.
+    Now,
+    /// Its agent cannot, for this reason. It is to be tried again.
+    NotYet(&'static str),
+    /// There is nothing to look at any more, or no more than so many times.
+    Ended,
+}
+
+/// Why a run of this agent would be stopped before it did anything. The look
+/// would be lost with it.
+async fn cannot_work(
+    state: &AppState,
+    company: Uuid,
+    agent: Uuid,
+) -> Result<Option<&'static str>, StoreError> {
+    let status = state.store.get_agent(agent).await?.status;
+    if matches!(
+        status,
+        AgentStatus::Paused | AgentStatus::Terminated | AgentStatus::PendingApproval
+    ) {
+        return Ok(Some("The agent of this task does not work at the moment."));
+    }
+    let spent = state.store.agent_spent(company, agent).await?;
+    Ok(spent.map(|_| "The agent of this task has reached its budget."))
+}
+
 /// Wake the agent of a task for its monitor, or do what was wanted for when a
-/// limit is reached. Whether the agent looks now.
+/// limit is reached.
 async fn look(
     state: &AppState,
     task: &Issue,
     monitor: &TaskMonitor,
     at: OffsetDateTime,
     (kind, who): (&str, &str),
-) -> Result<bool, StoreError> {
+) -> Result<Look, StoreError> {
     let (Some(agent), Some(next)) = (task.assignee_agent_id, &monitor.next_check_at) else {
-        return Ok(false);
+        return Ok(Look::Ended);
     };
     if let Some(limit) = monitor.limit_reached(at)? {
-        recover(state, task, monitor, (agent, limit)).await?;
-        return Ok(false);
+        return recover(state, task, monitor, (agent, limit)).await;
+    }
+    if let Some(why) = cannot_work(state, task.company_id, agent).await? {
+        return Ok(Look::NotYet(why));
     }
     let what = &monitor.what;
     let count = monitor.attempt_count + 1;
@@ -475,7 +536,7 @@ async fn look(
         details["requestedBy"] = json!(kind);
         file(state, task, "issue.monitor_triggered", &details).await;
     }
-    Ok(true)
+    Ok(Look::Now)
 }
 
 async fn wake(
@@ -506,12 +567,15 @@ async fn recover(
     task: &Issue,
     monitor: &TaskMonitor,
     (agent, limit): (Uuid, &str),
-) -> Result<(), StoreError> {
+) -> Result<Look, StoreError> {
     let store = &state.store;
     let what = &monitor.what;
     let policy = what.recovery_policy.as_deref().unwrap_or(WAKE_OWNER);
     let next = monitor.next_check_at.as_deref().unwrap_or_default();
     if policy == WAKE_OWNER {
+        if let Some(why) = cannot_work(state, task.company_id, agent).await? {
+            return Ok(Look::NotYet(why));
+        }
         let why = json!({
             "wakeReason": "issue_monitor_recovery",
             "source": "issue.monitor.recovery",
@@ -527,10 +591,6 @@ async fn recover(
         let key = format!("issue-monitor-recovery:{}:{next}:{count}", task.id);
         wake(state, task, agent, &why, &key, BY_SERVER).await?;
     }
-    // Once, also when two look at it.
-    if !clear(state, task, monitor, limit).await? {
-        return Ok(());
-    }
     let reason = match limit {
         "timeout_exceeded" => "its timeout was reached",
         _ => "its maximum attempt count was reached",
@@ -544,6 +604,9 @@ async fn recover(
          restore an explicit execution or waiting path if more work remains.",
         monitor.attempt_count
     );
+    // Before the monitor ends, as nothing would come back to it after that.
+    let mut details = ended(task, monitor, limit);
+    let mut new = None;
     if policy == TELL_BOARD {
         let said = NewComment {
             company: task.company_id,
@@ -558,10 +621,8 @@ async fn recover(
             files: &[],
         };
         store.create_comment_with_files(&said).await?;
-        let details = ended(task, monitor, limit);
-        file(state, task, "issue.monitor_escalated_to_board", &details).await;
     } else if policy == NEW_TASK {
-        let new = NewIssue {
+        let wanted = NewIssue {
             project_id: task.project_id,
             goal_id: task.goal_id,
             parent_id: Some(task.id),
@@ -572,33 +633,49 @@ async fn recover(
             assignee_user_id: None,
             blocked_by_issue_ids: vec![],
         };
-        let creator = IssueCreator {
-            status: Some(IssueStatus::Todo),
-            ..Default::default()
-        };
-        let company = task.company_id;
-        let new = store
-            .create_issue_stamped(company, Uuid::new_v4(), None, &new, &creator)
-            .await?;
-        let mut details = ended(task, monitor, limit);
+        let id = store.recovery_task(task, &wanted, what.set_by_run).await?;
+        new = Some(store.get_issue(id).await?);
+    }
+    // Once, also when two look at it.
+    if !clear(state, task, monitor, limit).await? {
+        return Ok(Look::Ended);
+    }
+    if policy == TELL_BOARD {
+        file(state, task, "issue.monitor_escalated_to_board", &details).await;
+    }
+    if let Some(new) = new {
         details["recoveryIssueId"] = json!(new.id);
         details["recoveryIdentifier"] = json!(new.identifier);
-        file(
-            state,
-            task,
-            "issue.monitor_recovery_issue_created",
-            &details,
-        )
-        .await;
-        let why = json!({
-            "wakeReason": "issue_monitor_recovery_issue",
-            "source": "issue.monitor.recovery_issue",
-            "issueId": new.id,
-        });
-        let key = format!("issue-monitor-recovery-issue:{}", new.id);
-        wake(state, &new, agent, &why, &key, BY_SERVER).await?;
+        let action = "issue.monitor_recovery_issue_created";
+        file(state, task, action, &details).await;
+        begin_recovery(state, &new, next).await;
     }
-    Ok(())
+    Ok(Look::Ended)
+}
+
+/// Wake whoever has the task that was made for a monitor.
+async fn begin_recovery(state: &AppState, new: &Issue, next: &str) {
+    let Some(agent) = new.assignee_agent_id else {
+        return;
+    };
+    let why = json!({
+        "wakeReason": "issue_monitor_recovery_issue",
+        "source": "issue.monitor.recovery_issue",
+        "issueId": new.id,
+    });
+    let key = format!("issue-monitor-recovery-issue:{}:{next}", new.id);
+    let woken = wake(state, new, agent, &why, &key, BY_SERVER).await;
+    let woken = match woken {
+        // It is made up for when the work goes on.
+        Err(StoreError::IssuePaused(gate)) => {
+            let owed = state.store.owe_run(new.company_id, agent, new.id, &gate);
+            owed.await.map(|_| ())
+        }
+        woken => woken,
+    };
+    if let Err(err) = woken {
+        tracing::warn!(%err, issue = %new.id, "nobody was woken for a task made for a monitor");
+    }
 }
 
 /// Look at each monitor whose time has come, and say how many agents look now.
@@ -606,7 +683,12 @@ pub(crate) async fn check_due(state: &AppState, at: OffsetDateTime) -> Result<us
     let mut looking = 0;
     for monitor in state.store.due_monitors(at).await? {
         match check(state, &monitor, at).await {
-            Ok(looks) => looking += usize::from(looks),
+            Ok(Look::Now) => looking += 1,
+            Ok(Look::Ended) => {}
+            Ok(Look::NotYet(why)) => {
+                tracing::debug!(why, issue = %monitor.task, "a monitor waits for its agent");
+                state.store.defer_monitor(&monitor).await?;
+            }
             // The others are not to wait for this one.
             Err(err) => {
                 tracing::warn!(%err, issue = %monitor.task, "a monitor could not wake its agent");
@@ -621,11 +703,16 @@ async fn check(
     state: &AppState,
     monitor: &TaskMonitor,
     at: OffsetDateTime,
-) -> Result<bool, StoreError> {
+) -> Result<Look, StoreError> {
+    // The ones before it took their time.
+    let now = state.store.task_monitor(monitor.task).await?;
+    if now.is_none_or(|now| now.next_check_at != monitor.next_check_at) {
+        return Ok(Look::Ended);
+    }
     let task = state.store.get_issue(monitor.task).await?;
     if let Some(why) = refused(task.status, &task) {
         clear(state, &task, monitor, why).await?;
-        return Ok(false);
+        return Ok(Look::Ended);
     }
     look(state, &task, monitor, at, BY_SERVER).await
 }

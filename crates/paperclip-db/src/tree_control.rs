@@ -813,6 +813,8 @@ pub(super) async fn is_told_of_task(
                 | "issue_status_changed"
                 | "issue_blockers_resolved"
                 | "issue_children_completed"
+                | "issue_monitor_due"
+                | "issue_monitor_recovery"
         )
     ))
 }

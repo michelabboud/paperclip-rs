@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS task_monitors (
   notes TEXT,
   -- assignee or board.
   scheduled_by TEXT NOT NULL,
+  -- The run of the agent that scheduled it, if one did.
+  set_by_run_id TEXT,
   kind TEXT,
   service_name TEXT,
   has_external_ref BIGINT NOT NULL DEFAULT 0,

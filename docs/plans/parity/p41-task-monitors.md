@@ -12,6 +12,8 @@ Paperclip tell agents to do so.
 - An agent has others work, or itself for somebody else. Only the agent of the task sets its monitor, and the run speaks for the person whose
   task it is. A run without trust can only have itself look.
 - An address with a secret in it is saved. Of `externalRef` only that there is one is saved.
+- A monitor that makes a task at its limit gives work. Who may not give a new task may not set that, and the task counts as made by the run
+  that did. The open one is used again, and it makes no more of them itself.
 - Checks without end cost money. `maxAttempts` and `timeoutAt` end them, and budgets hold.
 
 **`PATCH /issues/:id`** takes `executionPolicy.monitor`: `nextCheckAt`, `notes`, `kind`, `serviceName`, `externalRef`, `timeoutAt`,
@@ -22,7 +24,8 @@ Paperclip tell agents to do so.
 
 **The server** looks as often as for the timers of agents, and not in a copy for a worktree. It wakes the agent (`issue_monitor_due`), after
 which the monitor is done. At a limit it wakes the agent a last time, says so on the task (`escalate_to_board`) or makes a task
-(`create_recovery_issue`). What cannot be woken, as when the work is paused, is tried again after 30 seconds, then twice as long each time up
+(`create_recovery_issue`). What cannot be woken, as when the work or the agent
+is paused or its budget is reached, is tried again after 30 seconds, then twice as long each time up
 to an hour. A task that is closed, stopped or given to a person has no monitor any more.
 
 **Decisions.**
