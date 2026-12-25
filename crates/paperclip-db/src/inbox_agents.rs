@@ -76,7 +76,8 @@ pub struct PolicyWriter {
 
 fn policy_from(row: &AnyRow) -> StoreResult<InboxPolicy> {
     let mode = text(row, "mode")?;
-    let mode = InboxMode::parse(&mode).ok_or_else(|| StoreError::InvalidData("mode".into(), mode))?;
+    let mode =
+        InboxMode::parse(&mode).ok_or_else(|| StoreError::InvalidData("mode".into(), mode))?;
     let ids = json_text(row, "allowed_agent_ids")?;
     let agents = serde_json::from_value(ids.clone());
     let agents: BTreeSet<Uuid> = agents

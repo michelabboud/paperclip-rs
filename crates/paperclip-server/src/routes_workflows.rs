@@ -18,7 +18,7 @@ use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_cases::{actor_values, assert_enabled, body_object, reject_only_keys};
-use crate::services::trust_preset::{SourceTrustActor, assert_agent_can_write_case};
+use crate::services::trust_preset::agent_has_standard_trust;
 
 const NAME_MAX: usize = 200;
 const PROMPT_MAX: usize = 200_000;
@@ -75,11 +75,7 @@ async fn company_of(state: &AppState, actor: &Actor, cid: &str) -> Result<Uuid, 
 }
 
 /// The company of a template that `actor` may know of.
-async fn workflow_at(
-    state: &AppState,
-    actor: &Actor,
-    id: &str,
-) -> Result<(Uuid, Uuid), ApiError> {
+async fn workflow_at(state: &AppState, actor: &Actor, id: &str) -> Result<(Uuid, Uuid), ApiError> {
     assert_enabled(state).await?;
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
@@ -107,7 +103,9 @@ fn parse_body(body: Sent) -> Result<(Option<String>, Option<String>), ApiError> 
     let word = |key: &str| match map.get(key) {
         None => Ok(None),
         Some(Value::String(word)) => Ok(Some(word.clone())),
-        Some(_) => Err(ApiError::validation(format!("field {key} must be a string"))),
+        Some(_) => Err(ApiError::validation(format!(
+            "field {key} must be a string"
+        ))),
     };
     let name = word("name")?.map(|name| name.trim().to_owned());
     if let Some(name) = &name
@@ -134,18 +132,22 @@ fn parse_body(body: Sent) -> Result<(Option<String>, Option<String>), ApiError> 
 }
 
 /// Who writes. An agent has to be trusted with cases of the company.
-async fn writer(state: &AppState, actor: &Actor, company: Uuid) -> Result<WorkflowWriter, ApiError> {
+async fn writer(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+) -> Result<WorkflowWriter, ApiError> {
     // Those who may only look are held back here.
     actor.require_company(company)?;
     let (_, user, agent) = actor_values(actor);
     let run = actor.run_id();
-    let trust = SourceTrustActor {
-        agent_id: agent,
-        run_id: run,
-    };
-    assert_agent_can_write_case(&state.store, company, None, None, &trust)
-        .await
-        .map_err(|deny| ApiError::forbidden(deny.detail))?;
+    if let Some(agent) = agent
+        && !agent_has_standard_trust(&state.store, company, agent, run).await?
+    {
+        return Err(ApiError::forbidden(
+            "Low-trust work cannot write workflow templates",
+        ));
+    }
     Ok(WorkflowWriter { agent, run, user })
 }
 
@@ -257,13 +259,23 @@ mod tests {
         async fn with_cases() -> Self {
             let world = Self::new().await;
             let on = json!({ "enableCases": true });
-            world.state.store.set_instance_experimental(&on).await.unwrap();
+            world
+                .state
+                .store
+                .set_instance_experimental(&on)
+                .await
+                .unwrap();
             world
         }
 
         async fn template(&self, by: &Actor, body: Value) -> Result<Value, ApiError> {
             let company = Path(self.company.to_string());
-            let made = create(State(self.state.clone()), by.clone(), company, Ok(Json(body)));
+            let made = create(
+                State(self.state.clone()),
+                by.clone(),
+                company,
+                Ok(Json(body)),
+            );
             made.await.map(|(_, Json(made))| made)
         }
 
@@ -315,7 +327,12 @@ mod tests {
             assert!(made.get("prompt").is_none());
         }
         let all = w.page(&w.ben, "2", "1").await.unwrap();
-        let names: Vec<_> = all.as_array().unwrap().iter().map(|one| &one["name"]).collect();
+        let names: Vec<_> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| &one["name"])
+            .collect();
         assert_eq!(names, ["Look around", "Ship it"]);
         assert!(!all.to_string().contains("prompt"));
         for (limit, offset) in [("0", "0"), ("101", "0"), ("x", "0"), ("1", "-1")] {
@@ -335,10 +352,15 @@ mod tests {
         assert!(seen["createdByUserId"].is_string());
         assert_eq!(w.look(&w.ben, id, Some(&tag)).await.unwrap().0, tag);
         assert_eq!(status_of(w.look(&w.ben, id, Some("ABC")).await), 400);
-        w.reword(&w.ben, id, json!({ "prompt": "Ship." })).await.unwrap();
+        w.reword(&w.ben, id, json!({ "prompt": "Ship." }))
+            .await
+            .unwrap();
         assert_eq!(status_of(w.look(&w.ben, id, Some(&tag)).await), 409);
         let (_, seen) = w.look(&w.ben, id, None).await.unwrap();
-        assert_eq!((&seen["name"], &seen["prompt"]), (&json!("Ship"), &json!("Ship.")));
+        assert_eq!(
+            (&seen["name"], &seen["prompt"]),
+            (&json!("Ship"), &json!("Ship."))
+        );
     }
 
     #[tokio::test]
@@ -396,7 +418,14 @@ mod tests {
         w.run(
             "INSERT INTO heartbeat_runs (id, company_id, agent_id, issue_id, status, \
              created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, ?)",
-            &[&run.to_string(), &company, &agent, &task.to_string(), now, now],
+            &[
+                &run.to_string(),
+                &company,
+                &agent,
+                &task.to_string(),
+                now,
+                now,
+            ],
         )
         .await;
         let works = Actor::Agent {

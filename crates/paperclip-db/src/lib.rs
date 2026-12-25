@@ -23,7 +23,9 @@ pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
 pub mod grant_renewal;
+pub mod inbox_agents;
 pub mod issue_privacy;
+pub mod managed_agent_profiles;
 pub mod project_git_authorization;
 pub mod project_repositories;
 pub mod project_workspaces;
@@ -36,14 +38,12 @@ pub mod routine_gates;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod secret_removal;
-pub mod inbox_agents;
-pub mod managed_agent_profiles;
 pub mod status_cards;
 pub mod summary_slots;
-pub mod workflows;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
+pub mod workflows;
 pub mod workspace_choice;
 mod workspace_leases;
 pub mod workspace_operations;
@@ -28505,9 +28505,8 @@ impl Store {
                 referenced.insert(secret_id.clone());
             }
             let mut conn = self.pool.acquire().await?;
-            let profile = managed_agent_profiles::profile_with_secret_on(
-                &mut conn, company_id, secret_id,
-            );
+            let profile =
+                managed_agent_profiles::profile_with_secret_on(&mut conn, company_id, secret_id);
             if profile.await?.is_some() {
                 referenced.insert(secret_id.clone());
             }
@@ -32134,8 +32133,15 @@ impl Store {
         .await?
         .ok_or_else(|| StoreError::NotFound("inbox archive vanished".to_owned()))?;
         let value = inbox_archive_from(&row)?;
-        self.log_inbox_on(conn, company_id, user_id, by, "issue.inbox_archived", issue_id)
-            .await?;
+        self.log_inbox_on(
+            conn,
+            company_id,
+            user_id,
+            by,
+            "issue.inbox_archived",
+            issue_id,
+        )
+        .await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -32174,8 +32180,15 @@ impl Store {
         .bind(user_id)
         .execute(&mut *conn)
         .await?;
-        self.log_inbox_on(conn, company_id, user_id, by, "issue.inbox_unarchived", issue_id)
-            .await?;
+        self.log_inbox_on(
+            conn,
+            company_id,
+            user_id,
+            by,
+            "issue.inbox_unarchived",
+            issue_id,
+        )
+        .await?;
         tx.commit().await?;
         Ok(Some(value))
     }

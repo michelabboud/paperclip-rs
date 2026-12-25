@@ -58,7 +58,12 @@ fn validation(message: &str) -> ApiError {
 /// Company fence first (404 for bad, missing or inaccessible
 /// companies), then board admission; writes also run the viewer
 /// read-only check.
-pub(crate) async fn gate(state: &AppState, actor: &Actor, cid: &str, write: bool) -> Result<Uuid, ApiError> {
+pub(crate) async fn gate(
+    state: &AppState,
+    actor: &Actor,
+    cid: &str,
+    write: bool,
+) -> Result<Uuid, ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
@@ -206,7 +211,11 @@ fn run_after(value: &str, prefix: &str, min: usize, accept: impl Fn(char) -> boo
 
 // -- input validation ----------------------------------------------------------
 
-pub(crate) fn name_field(object: &Map<String, Value>, key: &str, label: &str) -> Result<String, ApiError> {
+pub(crate) fn name_field(
+    object: &Map<String, Value>,
+    key: &str,
+    label: &str,
+) -> Result<String, ApiError> {
     let Some(Value::String(text)) = object.get(key) else {
         return Err(validation(label));
     };
