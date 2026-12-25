@@ -1,6 +1,6 @@
 # W4-27, W4-09 How a responsibility stands, in words
 
-Status: running, written 2026-12-25. Covers W4-09 (the two reads) as well. Follows W4-22 and W4-35. TS:
+Status: landed 2026-12-25 (e958a2e), written 2026-12-25. Covers W4-09 (the two reads) as well. Follows W4-22 and W4-35. TS:
 `routes/responsibility-status-reports.ts`, `services/responsibility-status-reports.ts`,
 `services/responsibility-status-reporter.ts`, `services/responsibility-status-guidance.ts`.
 

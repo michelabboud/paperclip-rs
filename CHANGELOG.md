@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An agent or a person can say in words how a responsibility stands, and one
+  can ask for a new report.
 - A person can make or change their dashboard by talking to an agent. It asks
   what it needs, then proposes changes. The person accepts all or some of them
   at once, and can go back.

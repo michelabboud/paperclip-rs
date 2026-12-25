@@ -740,3 +740,5 @@
 - 2026-12-25 — second part of W4-22 landed (9252c94; migration 0144): changing a
   dashboard by talking to an agent. Reviewed twice; an answer now wakes the
   agent of every task, and a proposal that is out of date does nothing.
+- 2026-12-25 — W4-27 and W4-09 landed (e958a2e; migration 0145): how a
+  responsibility stands, in words. Reviewed and accepted.
