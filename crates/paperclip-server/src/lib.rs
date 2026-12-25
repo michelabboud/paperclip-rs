@@ -19,6 +19,7 @@ pub mod plugin_worker;
 pub mod responsibility_bars;
 pub mod routes_access;
 pub mod routes_accounting_health;
+pub mod routes_action_audit;
 pub mod routes_adapters;
 pub mod routes_agent_file_candidates;
 pub mod routes_agent_file_edits;
@@ -124,6 +125,7 @@ pub mod routes_skills;
 pub mod routes_status_cards;
 pub mod routes_status_reports;
 pub mod routes_summary_slots;
+pub mod routes_task_documents;
 pub mod routes_task_workspace;
 pub mod routes_tool_access_handoff;
 pub mod routes_tool_applications;
@@ -411,6 +413,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tree_control::routes())
         .merge(routes_live::routes())
         .merge(routes_live_runs::routes())
+        .merge(routes_action_audit::routes())
+        .merge(routes_task_documents::routes())
         .merge(routes_sidebar_counts::routes())
         .merge(routes_runner::routes())
         .merge(routes_routine_offers::routes())

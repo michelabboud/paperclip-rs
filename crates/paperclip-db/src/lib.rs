@@ -14,6 +14,7 @@
 // grouping them into param structs is deferred churn, not correctness.
 #![allow(clippy::too_many_arguments)]
 
+pub mod action_audit;
 pub mod agent_file_copies;
 pub mod agent_file_history;
 pub mod agent_settings;
@@ -62,6 +63,7 @@ pub mod status_cards;
 pub mod status_reports;
 pub mod summary_calls;
 pub mod summary_slots;
+pub mod task_documents;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;

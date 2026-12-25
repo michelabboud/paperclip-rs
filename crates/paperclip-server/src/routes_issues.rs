@@ -3044,7 +3044,7 @@ pub(crate) async fn keep_visible_skills(
 
 /// Leave out of feed entries the parent and project of a task where the
 /// caller may not read those, as the task's own answer does (D75).
-async fn redact_entry_places(
+pub(crate) async fn redact_entry_places(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
