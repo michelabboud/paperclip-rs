@@ -17,9 +17,13 @@ as the answer, so the question does not stay open.
 `selectedOptionIds` and `reason`; for confirmations with and without options. Only the run that works on the task now can call it. It gives
 `{ interaction, deduplicated }`; the same again changes nothing. No agent is woken, as the one that asked is at work.
 
+**`supersedeOnUserComment`** of a question was saved and did nothing. Now a comment of a person ends such a question that was asked before
+(`superseded_by_comment`), before the agent is woken. The questions of an agent in a talk stay, and what waits for a tool.
+
 **Decisions.**
 - **AW-a** The number of a conversation's session is not known of a run here. The run, the question and the answer have to be from after
   the conversation began anew.
 - **AW-b** No review of quality is bound to a question here yet (`qualityReview`). A question that has one is refused.
 
-**Checks.** Tests in `routes_mcp4.rs`: a yes, whose words count, what stays on the card, options, a newer comment while it is saved.
+**Checks.** Tests in `routes_mcp4.rs`: a yes, whose words count, what stays on the card, options, a newer comment while it is saved. In
+`routes_issues.rs`: which questions a comment ends.

@@ -2197,6 +2197,8 @@ async fn file_comment(
         true => take_up_again(state, actor, issue).await,
         false => None,
     };
+    // Before anybody is woken, who else would still see them open.
+    outdate_questions(state, actor, issue, comment_id).await;
     // As it is now, as somebody can have closed it or handed it on since.
     match state.store.get_issue(issue.id).await {
         Ok(now) => {
@@ -2227,6 +2229,35 @@ async fn file_comment(
         .find(|c| c.get("id").and_then(Value::as_str) == Some(comment_id.to_string().as_str()))
         .unwrap_or_else(|| json!({ "id": comment_id.to_string(), "issueId": issue.id.to_string(), "body": ready.text }));
     Ok(created)
+}
+
+/// Ends the questions that were not to outlast a comment of a person. The
+/// comment is saved by then, so that a failure does not undo it.
+async fn outdate_questions(state: &AppState, actor: &Actor, issue: &Issue, comment: Uuid) {
+    if !matches!(actor, Actor::Board { .. }) {
+        return;
+    }
+    let company = issue.company_id;
+    let ended = state.store.outdate_questions(company, issue.id, comment);
+    let ended = match ended.await {
+        Ok(ended) => ended,
+        Err(err) => {
+            tracing::warn!(%err, issue = %issue.id, "questions stay open after a comment");
+            return;
+        }
+    };
+    for question in ended {
+        let details = json!({
+            "identifier": issue.identifier,
+            "interactionId": question["id"],
+            "interactionKind": question["kind"],
+            "interactionStatus": question["status"],
+            "source": "issue.comment",
+            "result": question["result"],
+        });
+        let (action, entity) = ("issue.thread_interaction_expired", ("issue", issue.id));
+        note_change(state, actor, company, action, entity, &details).await;
+    }
 }
 
 /// D: fetch one comment by id (issue gates first: 404/401 as usual).
@@ -5614,6 +5645,54 @@ pub(crate) mod tests {
         assert_eq!(checked.status, IssueStatus::InReview);
         let told = store.claimed_queued_comments(w.company, task, run.id).await;
         assert_eq!(told.unwrap()[0].body, "Not yet.");
+    }
+
+    #[tokio::test]
+    async fn a_comment_of_a_person_ends_the_questions_that_ask_for_it() {
+        let w = World::new().await;
+        let given = json!({ "title": "Fix it", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let ends = json!({ "supersedeOnUserComment": true });
+        let stays = json!({ "supersedeOnUserComment": false });
+        let tool =
+            json!({ "supersedeOnUserComment": true, "toolAction": { "actionRequestId": "x" } });
+        let later = fmt_time(now() + time::Duration::hours(1));
+        let mut asked = Vec::new();
+        for (kind, payload, at) in [
+            ("request_confirmation", &ends, None),
+            ("ask_user_questions", &ends, None),
+            ("request_item_verdicts", &ends, None),
+            ("request_confirmation", &stays, None),
+            ("request_confirmation", &tool, None),
+            ("request_confirmation", &ends, Some(&later)),
+        ] {
+            let more = json!({ "payload": payload, "at": at });
+            asked.push(w.question(task, kind, more).await);
+        }
+        let agent = w.on(task).await;
+        let said = |text: &str| json!({ "body": text });
+        w.speaks(&agent, task, said("I wait.")).await.unwrap();
+        let mut seen = Vec::new();
+        for by in [None, Some(&w.ann)] {
+            if let Some(by) = by {
+                w.speaks(by, task, said("Blue, please.")).await.unwrap();
+            }
+            for id in &asked {
+                let id = id.parse().unwrap();
+                let one = w.state.store.get_interaction(w.company, task, id).await;
+                seen.push(one.unwrap().unwrap());
+            }
+        }
+        let open: Vec<bool> = seen.iter().map(|one| one["status"] == "pending").collect();
+        assert_eq!(open[..6], [true; 6]);
+        assert_eq!(open[6..], [false, false, false, true, true, true]);
+        assert_eq!(seen[6]["result"]["outcome"], "superseded_by_comment");
+        assert_eq!(
+            seen[7]["result"]["expirationReason"],
+            "superseded_by_comment"
+        );
+        assert_eq!(seen[8]["result"]["complete"], false);
+        assert!(seen[6]["resolvedByUserId"].is_string());
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 //! A question on a task that a person answers in a comment. The agent of the
 //! task says which comment is the answer (P42).
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -88,6 +88,84 @@ impl Store {
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Ends the questions on a task that were not to outlast a comment of a
+    /// person (`supersedeOnUserComment`), and gives them as they are then.
+    pub async fn outdate_questions(
+        &self,
+        company: Uuid,
+        task: Uuid,
+        comment: Uuid,
+    ) -> StoreResult<Vec<Value>> {
+        let mut tx = self.begin_write().await?;
+        let rows = sqlx::query(
+            "SELECT q.* FROM issue_thread_interactions q \
+             JOIN issue_comments c ON c.issue_id = q.issue_id AND c.id = ? \
+             JOIN issues i ON i.id = q.issue_id \
+             WHERE q.company_id = ? AND q.issue_id = ? AND q.status = 'pending' \
+                 AND q.created_at <= c.created_at \
+                 AND c.author_type = 'user' AND c.created_by_run_id IS NULL \
+                 AND (q.kind IN ('request_confirmation', 'request_checkbox_confirmation', \
+                         'request_item_verdicts') \
+                     OR (q.kind = 'ask_user_questions' AND i.conversation_agent_id IS NULL)) \
+             ORDER BY q.created_at, q.id",
+        )
+        .bind(comment.to_string())
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let by: Option<String> =
+            sqlx::query_scalar("SELECT author_user_id FROM issue_comments WHERE id = ?")
+                .bind(comment.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+        let mut ended = Vec::new();
+        for row in &rows {
+            let mut question = interaction_value(row)?;
+            let payload = &question["payload"];
+            // A tool that waits for a yes has a request of its own that stays.
+            if payload["supersedeOnUserComment"] != true || !payload["toolAction"].is_null() {
+                continue;
+            }
+            let result = outdated(&question, comment);
+            let stamp = fmt_time(now());
+            sqlx::query(
+                "UPDATE issue_thread_interactions SET status = 'expired', result = ?, \
+                     resolved_by_user_id = ?, resolved_at = ?, updated_at = ? \
+                 WHERE id = ? AND status = 'pending'",
+            )
+            .bind(result.to_string())
+            .bind(by.as_deref())
+            .bind(&stamp)
+            .bind(&stamp)
+            .bind(text(row, "id")?)
+            .execute(&mut *tx)
+            .await?;
+            question["status"] = json!("expired");
+            question["result"] = result;
+            ended.push(question);
+        }
+        tx.commit().await?;
+        Ok(ended)
+    }
+}
+
+/// What is saved as the answer to a question that `comment` has ended.
+fn outdated(question: &Value, comment: Uuid) -> Value {
+    match question["kind"].as_str() {
+        Some("ask_user_questions") => json!({
+            "version": 1, "answers": [], "expirationReason": "superseded_by_comment",
+            "commentId": comment, "summaryMarkdown": null,
+        }),
+        Some("request_item_verdicts") => json!({
+            "version": 1, "outcome": "superseded_by_comment", "complete": false,
+            "items": question["result"]["items"].as_array().cloned().unwrap_or_default(),
+            "commentId": comment,
+        }),
+        _ => json!({ "version": 1, "outcome": "superseded_by_comment", "commentId": comment }),
     }
 }
 

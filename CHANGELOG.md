@@ -4,6 +4,8 @@
 
 - A person can answer a confirmation in a comment, and the agent at work on the
   task records it (`resolve-from-comment`).
+- A question with `supersedeOnUserComment` ends once a person comments. Before,
+  the field did nothing.
 - An agent can have itself woken later to look at something outside that its
   task waits for (`executionPolicy.monitor`), and people can have it look now.
 - Agents can make tasks for other agents, and give away and change the tasks of
