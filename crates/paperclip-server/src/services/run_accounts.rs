@@ -106,8 +106,8 @@ pub(super) async fn lend(
     let about = ready.chosen.about(ready.plan.as_deref());
     store.note_run_account(run.id, &about).await?;
     ready.lend(&mut ctx.env, &mut ctx.config, &adapter);
-    ctx.hidden = ready.hidden();
-    ctx.plain = ready.plain();
+    ctx.hidden.extend(ready.hidden());
+    ctx.plain.extend(ready.plain());
     let word = format!(
         "The run works with the AI account {:?}.",
         ready.chosen.name()

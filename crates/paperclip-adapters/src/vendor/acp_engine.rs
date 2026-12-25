@@ -30,7 +30,7 @@ use tokio::process::ChildStdin;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{
-    AdapterError, AdapterEvent, ExecCtx, ExecResult, append_tail_async, as_object,
+    AdapterError, AdapterEvent, ExecCtx, ExecResult, RedactHoldback, append_tail_async, as_object,
     cooperative_shutdown_grace, get_secs, redact_secrets, sort_secrets, stream_reader,
     terminate_group,
 };
@@ -437,6 +437,8 @@ struct Session {
     inbound: mpsc::UnboundedReceiver<String>,
     events: mpsc::Sender<AdapterEvent>,
     secrets: Vec<String>,
+    /// What it says right now, and on which stream, as far as it was not told.
+    talk: Option<(&'static str, RedactHoldback)>,
     choices: Choices,
     /// The model it works with, as far as that is known.
     model: Option<String>,
@@ -554,12 +556,41 @@ impl Session {
         }
     }
 
+    /// Tell a piece of what it says. A secret can be in several of them.
+    async fn say(&mut self, stream: &'static str, text: &str) {
+        if self.talk.as_ref().is_none_or(|(of, _)| *of != stream) {
+            self.settle_talk().await;
+            let held = RedactHoldback::of_talk(self.secrets.clone());
+            self.talk = Some((stream, held));
+        }
+        let Some((_, held)) = &mut self.talk else {
+            return;
+        };
+        let chunk = held.push(text);
+        if !chunk.is_empty() {
+            let _ = self.events.send(AdapterEvent::Log { stream, chunk }).await;
+        }
+    }
+
+    /// Tell what of it still waits.
+    async fn settle_talk(&mut self) {
+        let Some((stream, mut held)) = self.talk.take() else {
+            return;
+        };
+        let chunk = held.flush();
+        if !chunk.is_empty() {
+            let _ = self.events.send(AdapterEvent::Log { stream, chunk }).await;
+        }
+    }
+
     async fn emit_log(&mut self, stream: &'static str, chunk: String) {
+        self.settle_talk().await;
         let chunk = redact_secrets(&chunk, &self.secrets);
         let _ = self.events.send(AdapterEvent::Log { stream, chunk }).await;
     }
 
     async fn flush_pending_tools(&mut self) {
+        self.settle_talk().await;
         let mut ids: Vec<String> = self.pending_tools.keys().cloned().collect();
         ids.sort();
         for id in ids {
@@ -586,11 +617,11 @@ impl Session {
         match kind.as_str() {
             "agent_message_chunk" => {
                 let text = content_text(&update);
-                self.emit_log("stdout", text).await;
+                self.say("stdout", &text).await;
             }
             "agent_thought_chunk" => {
                 let text = content_text(&update);
-                self.emit_log("thought", text).await;
+                self.say("thought", &text).await;
             }
             "tool_call" | "tool_call_update" => {
                 let tool_id = update
@@ -918,6 +949,7 @@ pub(crate) async fn execute_with_options(
         inbound: line_rx,
         events,
         secrets: secrets.clone(),
+        talk: None,
         model: choices.model.clone(),
         choices,
         last_usage: None,
@@ -1190,6 +1222,7 @@ pub(crate) async fn execute_with_options(
         }
     };
 
+    session.settle_talk().await;
     drop(session);
     if error.is_none() {
         // Closing stdin lets a successful agent exit cooperatively, leaving

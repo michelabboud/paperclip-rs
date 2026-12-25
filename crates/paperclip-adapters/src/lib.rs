@@ -593,10 +593,12 @@ fn collect_string_values(value: &Value, out: &mut Vec<String>) {
 /// as bytes here, which covers at least 512 chars for ASCII and never
 /// splits a char boundary).
 const HOLD_BACK_BYTES: usize = 512;
+/// So much of a secret at the very end is hidden, though its rest never came.
+const TELLING_BYTES: usize = 8;
 
-/// Accumulates streamed text and emits only the redacted prefix that is
-/// safely more than one secret-length away from the newest text, so a
-/// secret split across chunks is whole in the buffer when redacted.
+/// Accumulates streamed text and emits only what no more text can turn into a
+/// secret, so that one split across chunks is whole in the buffer when
+/// redacted, and none is cut in two when a part is emitted.
 /// The remainder is emitted (redacted) by [`RedactHoldback::flush`].
 pub(crate) struct RedactHoldback {
     pending: String,
@@ -606,17 +608,53 @@ pub(crate) struct RedactHoldback {
 
 impl RedactHoldback {
     pub(crate) fn new(secrets: Vec<String>) -> Self {
-        // Hold back at least one secret-length so a secret crossing the
-        // emit boundary is fully inside the held-back tail.
-        let longest = secrets
-            .iter()
-            .map(|s| s.len().saturating_sub(1))
-            .max()
-            .unwrap_or(0);
         Self {
             pending: String::new(),
             secrets,
-            hold_back_bytes: longest.max(HOLD_BACK_BYTES),
+            hold_back_bytes: HOLD_BACK_BYTES,
+        }
+    }
+
+    /// For what somebody reads while it is written: nothing waits that cannot
+    /// be the beginning of a secret.
+    pub(crate) fn of_talk(secrets: Vec<String>) -> Self {
+        Self {
+            hold_back_bytes: 0,
+            ..Self::new(secrets)
+        }
+    }
+
+    /// How much at the end is the beginning of this secret, but not all of it.
+    fn begun(&self, secret: &str) -> usize {
+        let longest = self.pending.len().min(secret.len().saturating_sub(1));
+        (1..=longest)
+            .rev()
+            .filter(|size| secret.is_char_boundary(*size))
+            .find(|size| self.pending.ends_with(&secret[..*size]))
+            .unwrap_or(0)
+    }
+
+    /// Up to where no secret is, or only whole ones.
+    fn settled(&self) -> usize {
+        let end = self.pending.len();
+        let mut settled = end.saturating_sub(self.hold_back_bytes);
+        while !self.pending.is_char_boundary(settled) {
+            settled -= 1;
+        }
+        for secret in &self.secrets {
+            settled = settled.min(end - self.begun(secret));
+        }
+        loop {
+            // Whatever stands across that place is emitted later, as a whole.
+            let across = self.secrets.iter().filter_map(|secret| {
+                let found = self.pending.match_indices(secret.as_str());
+                let mut before = found.map(|(at, _)| at).take_while(|at| *at < settled);
+                before.find(|at| at + secret.len() > settled)
+            });
+            match across.min() {
+                Some(at) => settled = at,
+                None => return settled,
+            }
         }
     }
 
@@ -627,18 +665,25 @@ impl RedactHoldback {
         if self.pending.len() <= self.hold_back_bytes {
             return String::new();
         }
-        let mut emit_up_to = self.pending.len() - self.hold_back_bytes;
-        while emit_up_to > 0 && !self.pending.is_char_boundary(emit_up_to) {
-            emit_up_to -= 1;
-        }
-        let raw: String = self.pending.drain(..emit_up_to).collect();
+        let raw: String = self.pending.drain(..self.settled()).collect();
         redact_secrets(&raw, &self.secrets)
     }
 
     /// Emit everything still held back, redacted.
     pub(crate) fn flush(&mut self) -> String {
+        // Most of a secret is one too.
+        let begun = self.secrets.iter().filter_map(|secret| {
+            let begun = self.begun(secret);
+            (begun >= TELLING_BYTES && begun * 2 >= secret.len()).then_some(begun)
+        });
+        let begun = begun.max().unwrap_or(0);
+        let end = self.pending.split_off(self.pending.len() - begun);
         let raw = std::mem::take(&mut self.pending);
-        redact_secrets(&raw, &self.secrets)
+        let mut told = redact_secrets(&raw, &self.secrets);
+        if !end.is_empty() {
+            told.push_str("***");
+        }
+        told
     }
 }
 
@@ -1879,5 +1924,44 @@ mod tests {
         );
         let empty: Vec<String> = ["--single="].iter().map(|s| s.to_string()).collect();
         assert!(secrets_from_args(&empty).is_empty());
+    }
+
+    #[test]
+    fn no_secret_is_cut_in_two_wherever_it_stands() {
+        let secret = "plum-tree-42-in-the-garden-of-ann";
+        let secrets = vec![secret.to_owned(), "plum".to_owned(), "of-ann-é".to_owned()];
+        for hold in [RedactHoldback::new, RedactHoldback::of_talk] {
+            let places = (0..620).flat_map(|before| [(before, 300), (before, 4096)]);
+            for (before, size) in places.chain([(0, 1), (1, 1), (9, 7), (300, 1)]) {
+                let text = format!("{}{secret}{}", "é".repeat(before), "x".repeat(600));
+                let mut holdback = hold(secrets.clone());
+                let mut told = String::new();
+                let all: Vec<char> = text.chars().collect();
+                for part in all.chunks(size) {
+                    told += &holdback.push(&part.iter().collect::<String>());
+                }
+                told += &holdback.flush();
+                let wanted = format!("{}***{}", "é".repeat(before), "x".repeat(600));
+                assert_eq!(told, wanted, "{before} before, {size} at once");
+            }
+        }
+    }
+
+    #[test]
+    fn talk_waits_only_for_what_can_be_a_secret() {
+        let mut talk = RedactHoldback::of_talk(vec!["plum-tree-42".to_owned()]);
+        assert_eq!(talk.push("Hello"), "Hello");
+        assert_eq!(talk.push(" p"), " ");
+        assert_eq!(talk.push("ear, plum-tr"), "pear, ");
+        assert_eq!(talk.push("ee-42!"), "***!");
+        // Most of one is hidden at the end, too, and a little is not.
+        assert_eq!(talk.push("A plum-tree"), "A ");
+        assert_eq!(talk.flush(), "***");
+        assert_eq!(talk.push("A plum"), "A ");
+        assert_eq!(talk.flush(), "plum");
+        // The same letters again and again do not wait for ever.
+        let mut talk = RedactHoldback::of_talk(vec!["aaaa".to_owned()]);
+        assert_eq!(talk.push(&"a".repeat(11)), "******");
+        assert_eq!(talk.push("b"), "aaab");
     }
 }

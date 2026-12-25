@@ -308,18 +308,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-      - name: Shell job tests
-        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib shell_job
-      - name: Service process tests
-        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib service_process
-      - name: Git worktree tests
-        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib git_
-      - name: Terminal tests
-        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib terminal
-      - name: Agent key tests
-        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib agent_key
-      - name: Codex tests
-        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib vendor::codex
+      - name: Adapter tests
+        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters
       - name: Domain tests
         run: cargo test --no-fail-fast -j 8 -p paperclip-domain
       - name: Remaining server unit tests

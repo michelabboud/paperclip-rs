@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Secrets are hidden in the output of runs also where that is cut into pieces while it is
+  written; before, one could show in two halves.
 - Each agent has a key pair of its own (Ed25519) and its program can sign with it
   (`PAPERCLIP_AGENT_PRIVATE_KEY`). `GET /agents/{id}/identity` shows the public half.
 - A company can have the programs of its agents tell a service what they do: Claude Code

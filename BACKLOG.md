@@ -245,3 +245,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Observability · Codex over ACP or with its own home, and all programs but Claude Code and Codex, tell the company's service nothing; each run says so. Source: P101. Status: open.
 - 2026-12-26 · Observability · Only Codex 0.170.0 is told where to send what it does. Check newer versions and let them do it too. Source: P101. Status: open.
 - 2026-12-26 · Observability · Settings that a repository brings (`.claude/settings.json`) go over what the company says about telemetry of Claude Code, as in TS. `--settings` on the command line would go over them, but takes the place of one that the agent has. Source: review of P101. Status: open.
+- 2026-12-26 · Agents · When the master key for secrets is lost for good, agents that have a key can never run again, as in TS. An admin needs a way to give them new ones. Source: review of P102. Status: open.
+- 2026-12-26 · Observability · Nobody can look up when the key for telemetry was opened: it is filed, but the list asks by secret. Source: review of P101. Status: open.

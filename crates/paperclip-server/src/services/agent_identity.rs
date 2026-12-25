@@ -19,13 +19,13 @@ const PRIVATE_KEY: &str = "PAPERCLIP_AGENT_PRIVATE_KEY";
 const NOT_OPENED: &str =
     "The key of the agent cannot be opened. Is the master key for secrets the right one?";
 
-/// The programs that are started with variables of ours.
-const WITH_VARIABLES: [&str; 12] = [
+/// The programs that are started with variables of ours. Cursor in the cloud gets
+/// only what its settings say.
+const WITH_VARIABLES: [&str; 11] = [
     "acpx_local",
     "claude_local",
     "codex_local",
     "cursor",
-    "cursor_cloud",
     "gemini_local",
     "grok_local",
     "hermes_local",
@@ -79,6 +79,9 @@ async fn saved(
     let key = opened.ok().and_then(|pem| AgentKey::from_pem(&pem));
     let shown = &saved.identity;
     // Never one that others do not know it by, and never a new one instead.
+    if key.is_none() {
+        tracing::error!(agent_id = %agent.id, "the key of an agent cannot be opened");
+    }
     key.filter(|key| key.key_id == shown.key_id && key.public_pem == shown.public_key_pem)
         .map(Some)
         .ok_or_else(|| NOT_OPENED.to_owned())
@@ -101,7 +104,8 @@ pub(crate) async fn give(
     let Some(provider) = provider else {
         // A server that keeps no secrets makes no keys either.
         let saved = store.agent_identity(agent.id).await;
-        if !matches!(saved, Ok(None)) {
+        let saved = saved.map_err(|err| format!("The key of the agent cannot be read: {err}"))?;
+        if saved.is_some() {
             return Err(NOT_OPENED.to_owned());
         }
         tracing::warn!(agent_id = %agent.id, "an agent works without a key of its own");
@@ -122,10 +126,13 @@ pub(crate) async fn give(
 
 #[cfg(test)]
 mod tests {
+    use paperclip_domain::HeartbeatRunStatus;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::routes_ai_connections::tests::post as save_account;
     use crate::routes_summary_slots::tests::World;
+    use crate::services::run_accounts::tests::{TALKS, names, own, works_for, world};
     use crate::services::secrets::global_provider;
 
     impl World {
@@ -218,5 +225,60 @@ mod tests {
         let id = made["id"].as_str().unwrap().parse().unwrap();
         let shown = w.identity_shown(id).await;
         assert_eq!(shown["algorithm"], "Ed25519");
+    }
+
+    #[tokio::test]
+    async fn a_run_signs_with_the_key_and_does_not_show_it() {
+        // As a whole, line by line, and as one line of JSON.
+        let does = format!(
+            "echo \"$PAPERCLIP_AGENT_PRIVATE_KEY\"\n\
+             echo \"$PAPERCLIP_AGENT_PRIVATE_KEY\" | while read -r l; do echo \"> $l\"; done\n\
+             echo \"$PAPERCLIP_AGENT_PRIVATE_KEY\" | awk '{{printf \"%s\\\\n\", $0}}'\n\
+             echo \"id $PAPERCLIP_AGENT_KEY_ID\"\n{TALKS}"
+        );
+        let (w, told) = world("claude_local", &does).await;
+        let config = "UPDATE agents SET adapter_config = \
+             json_set(adapter_config, '$.env.PAPERCLIP_AGENT_PRIVATE_KEY', 'mine')";
+        w.run(config, &[]).await;
+        names(&w, own("anthropic")).await;
+        let body = json!({
+            "provider": "anthropic", "method": "api_key", "name": "Mine",
+            "ownership": "personal", "apiKey": "key-of-ann", "allAgents": true,
+        });
+        let saved = save_account(&w.state, w.ann.clone(), w.company, body);
+        saved.await.unwrap();
+        let run = works_for(&w, &w.ann).await;
+        assert_eq!(run.status, HeartbeatRunStatus::Succeeded, "{:?}", run.error);
+
+        let said = std::fs::read_to_string(&told).unwrap();
+        let (_, private) = said.split_once("PAPERCLIP_AGENT_PRIVATE_KEY=").unwrap();
+        let end = "-----END PRIVATE KEY-----\n";
+        let private = &private[..private.find(end).unwrap() + end.len()];
+        let key = AgentKey::from_pem(private).unwrap();
+        let shown = w.identity_shown(w.writer).await;
+        assert_eq!(shown["publicKeyPem"], key.public_pem);
+
+        let pool = w.state.store.pool();
+        let events: Vec<String> = sqlx::query_scalar(
+            "SELECT COALESCE(message, '') || COALESCE(payload, '') FROM heartbeat_run_events \
+             ORDER BY created_at, id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let events = events.concat();
+        let secret = private.lines().nth(1).unwrap();
+        // Which key it has is no secret.
+        assert!(events.contains(&key.key_id), "{events}");
+        assert!(!events.contains(secret), "{events}");
+        let kept = store_kept(&w, w.writer).await;
+        assert!(!kept.contains(secret) && !kept.contains("PRIVATE"));
+        let run = serde_json::to_string(&run).unwrap();
+        assert!(!run.contains(secret));
+    }
+
+    async fn store_kept(w: &World, agent: uuid::Uuid) -> String {
+        let saved = w.state.store.agent_identity(agent).await.unwrap();
+        saved.unwrap().private_key
     }
 }
