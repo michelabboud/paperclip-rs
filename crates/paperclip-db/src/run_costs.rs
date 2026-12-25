@@ -309,17 +309,17 @@ impl Store {
     /// a program that tells of all of it.
     pub async fn session_totals(
         &self,
-        agent: Uuid,
-        run: Uuid,
+        (company, agent, run): (Uuid, Uuid, Uuid),
         session: &str,
     ) -> StoreResult<Option<Value>> {
         let totals: Option<String> = sqlx::query_scalar(
             "SELECT json_extract(usage_json, '$.sessionTotals') FROM heartbeat_runs \
-             WHERE agent_id = ? AND id <> ? \
+             WHERE company_id = ? AND agent_id = ? AND id <> ? \
                AND CASE WHEN json_valid(usage_json) \
                  THEN json_extract(usage_json, '$.sessionTotals.session') END = ? \
              ORDER BY COALESCE(finished_at, created_at) DESC, id DESC LIMIT 1",
         )
+        .bind(company.to_string())
         .bind(agent.to_string())
         .bind(run.to_string())
         .bind(session.to_owned())

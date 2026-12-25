@@ -205,11 +205,11 @@ const COUNTS: [&str; 4] = [
 ];
 
 /// Take off what earlier runs used, when a program told of its whole session
-/// (Codex; TS books it again with each run). Whether it `resumed` that session
-/// says if there was anything before.
+/// (Codex up to 0.180 at least; TS books it again with each run). `resumed` is
+/// the session that this run went on with.
 pub(crate) async fn only_of_this(
     store: &Store,
-    (agent, run): (Uuid, Uuid),
+    (company, agent, run): (Uuid, Uuid, Uuid),
     resumed: Option<&str>,
     usage: &mut Value,
 ) {
@@ -219,27 +219,37 @@ pub(crate) async fn only_of_this(
     let Some(session) = totals["session"].as_str() else {
         return;
     };
-    let before = match store.session_totals(agent, run, session).await {
+    let before = match store.session_totals((company, agent, run), session).await {
         Ok(before) => before,
         Err(err) => {
             tracing::error!(%run, %err, "what a session used before is not known");
             None
         }
     };
-    let count = |of: &Value, key: &str| of[key].as_i64().unwrap_or(0);
-    match before {
-        // Less than before is a count that began again.
-        Some(before)
-            if COUNTS
-                .iter()
-                .all(|key| count(&totals, key) >= count(&before, key)) =>
-        {
-            for key in COUNTS.iter().filter(|key| totals[**key].as_i64().is_some()) {
-                usage[*key] = json!(count(&totals, key) - count(&before, key));
-            }
+    let Some(before) = before else {
+        // Also when it has another name now, as it can begin with all of that.
+        if resumed.is_some() {
+            usage["usageBasis"] = json!(WHOLE_SESSION);
         }
-        None if resumed == Some(session) => usage["usageBasis"] = json!(WHOLE_SESSION),
-        _ => {}
+        return;
+    };
+    // Not every version tells all of them.
+    let both = COUNTS.iter().filter_map(|key| {
+        let (now, before) = (totals[*key].as_i64(), before[*key].as_i64());
+        Some((*key, now?.checked_sub(before?)?))
+    });
+    let both: Vec<_> = both.collect();
+    // Less than before is a count that began again.
+    if both.iter().any(|(_, more)| *more < 0) {
+        return;
+    }
+    for key in COUNTS {
+        let more = both.iter().find(|(known, _)| *known == key);
+        match more {
+            Some((_, more)) => usage[key] = json!(more),
+            None if totals[key].is_null() => {}
+            None => usage[key] = Value::Null,
+        }
     }
 }
 

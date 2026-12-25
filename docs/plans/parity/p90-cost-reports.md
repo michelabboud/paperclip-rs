@@ -27,6 +27,6 @@ run of Codex with a key, which until now counted as free for every budget, and o
 - **BJ-g** A wrong period or date is 400 in all these reports, as in TS. Before, it was 422 in those by provider, biller, project, and agent with model.
 - **BJ-h** A stopped run of Claude whose messages are of several models gets no estimate, as no one price is right.
 
-**Known limits.** Runs over ACP are still without a price. Codex without a model in its settings does not say which it used, so that such a run stays `unpriced`.
+**Known limits.** When Codex shortens a long session it can begin to count anew, so that the run after that is booked with a little too much or too little. Runs over ACP are still without a price. Codex without a model in its settings does not say which it used, so that such a run stays `unpriced`.
 
 **Checks.** `paperclip-db/tests/store.rs`, `tests/routes_issues.rs`, `services/run_costs.rs`, `vendor/claude.rs`. Also what the reviews of P88 and P89 missed, in `services/run_accounts.rs`.
