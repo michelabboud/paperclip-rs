@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use paperclip_db::StoreError;
 use paperclip_db::case_handoffs::{Handoff, Look, Refused, STILL_RUNS};
 use paperclip_db::tree_control::TaskStop;
@@ -69,6 +69,37 @@ pub(crate) async fn require_trusted(
     Ok(())
 }
 
+/// Whether a run may still ask for this: one that gave its task away has to
+/// end. That is asked of every request of a run, so that no address is left
+/// out. What it cost and what it has to say about its work it can still tell.
+pub(crate) async fn may_ask(
+    state: &AppState,
+    run: Uuid,
+    method: &Method,
+    path: &str,
+) -> Result<(), ApiError> {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return Ok(());
+    }
+    let parts: Vec<_> = path.split('/').skip(1).collect();
+    match parts.as_slice() {
+        // Asked again, it is told what became of it.
+        [
+            "api",
+            "companies",
+            _,
+            "case-handoffs" | "cost-events" | "agent-commentary",
+        ]
+        | ["api", "agents", "me", ..] => return Ok(()),
+        ["api", ..] => {}
+        _ => return Ok(()),
+    }
+    if state.store.has_given_away(run).await? {
+        return Err(task_giving::must_end());
+    }
+    Ok(())
+}
+
 /// Whether somebody may give this task, with its case, to that agent.
 pub(crate) async fn may_hand_on(
     state: &AppState,
@@ -89,8 +120,9 @@ pub(crate) async fn may_hand_on(
 async fn still_may(state: &AppState, handoff: &Handoff) -> Result<(), ApiError> {
     let came_with: CameWith = serde_json::from_str(&handoff.came_with)
         .map_err(|_| ApiError::forbidden("Who asked for this cannot be read any more"))?;
+    // A name that goes with the key is no limit here, as when it was asked.
     let (actor, limits) = came_with.now(state).await?;
-    if limits.profile.is_some() || limits.scopes.is_some() {
+    if limits.scopes.is_some() {
         return Err(ApiError::forbidden("The key is only for some things now"));
     }
     // It is there, so that they only may not see it any more.
@@ -129,18 +161,33 @@ async fn wake(state: &AppState, handoff: &Handoff) -> Result<(), ApiError> {
         "agent" => "agent",
         _ => "board",
     };
-    let woken = heartbeat::wake(
-        &state.store,
-        handoff.company,
-        to,
-        Some(handoff.task),
-        "assignment",
-        &why,
-        Some(&handoff.wake_key()),
-        Some(kind),
-        Some(&handoff.actor_id),
-    );
-    match woken.await {
+    let key = handoff.wake_key();
+    let woken = || {
+        heartbeat::wake(
+            &state.store,
+            handoff.company,
+            to,
+            Some(handoff.task),
+            "assignment",
+            &why,
+            Some(&key),
+            Some(kind),
+            Some(&handoff.actor_id),
+        )
+    };
+    let mut done = woken().await;
+    if let Err(StoreError::IssuePaused(gate)) = &done {
+        let owed = state.store.owe_run(handoff.company, to, handoff.task, gate);
+        if owed.await? {
+            // Made up for when the work goes on.
+            state.store.handoff_delivered(handoff.id).await?;
+            state.log_bell.ring(handoff.company);
+            return Ok(());
+        }
+        // It went on in between.
+        done = woken().await;
+    }
+    match done {
         // Those that others do not start look for their tasks themselves.
         Ok(_) | Err(StoreError::NotStartedByOthers) => {
             state.store.handoff_delivered(handoff.id).await?;

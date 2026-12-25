@@ -31,11 +31,11 @@ use crate::routes_cases::{
     load_case, only_its_agent, opt_uuid, present, reject_only_keys, req_trimmed,
 };
 use crate::routes_issues::{load_issue, ready_issue, sync_issue_title_description};
-use crate::routes_privacy::note_change;
+use crate::routes_privacy::{note_change, require_issue_privacy_manager};
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::issue_creator;
 use crate::services::case_handoffs::{may_hand_on, require_trusted, see_to};
-use crate::services::task_giving;
+use crate::services::{task_giving, task_wakes};
 
 const LONGEST_KEY: usize = 240;
 const LONGEST_TYPE: usize = 120;
@@ -436,7 +436,11 @@ async fn known_task(
             }
             task_giving::may_change(state, actor, &task).await?;
             may_hand_on(state, actor, &task, to).await?;
+            task_wakes::may_go_on(state, actor, &task, to).await?;
         }
+    }
+    if state.store.is_untrusted_task(task.id).await? {
+        return Err(ApiError::forbidden(UNTRUSTED));
     }
     let place = (task.id, task.project_id);
     let refused = || ApiError::forbidden(UNTRUSTED);
@@ -522,6 +526,8 @@ fn asker(actor: &Actor, parts: &Parts) -> Result<HandoffActor, ApiError> {
     })
 }
 
+type Told = (StatusCode, Json<Value>);
+
 async fn told(
     state: &AppState,
     actor: &Actor,
@@ -559,23 +565,57 @@ async fn hand_over(
     let wanted = Wanted::read(&body)?;
     let asker = asker(&actor, &parts)?;
     // Else it could be saved and nobody be told of it.
-    to_the_end(async move { hand_it_over(&state, &actor, company, wanted, asker).await }).await
+    to_the_end(async move {
+        let fingerprint = wanted.fingerprint();
+        let key = wanted.key.clone();
+        if let Some(told) =
+            told_before(&state, &actor, (company, &asker), (&key, &fingerprint)).await?
+        {
+            return Ok(told);
+        }
+        let done = hand_it_over(
+            &state,
+            &actor,
+            (company, &fingerprint),
+            wanted,
+            asker.clone(),
+        );
+        match done.await {
+            Err(err) if err.status().is_client_error() => {
+                // The same can have been asked for at once, and be done since.
+                let of = (company, &asker);
+                let told = told_before(&state, &actor, of, (&key, &fingerprint)).await;
+                told.ok().flatten().ok_or(err)
+            }
+            done => done,
+        }
+    })
+    .await
+}
+
+/// What became of the same request, when it was sent before.
+async fn told_before(
+    state: &AppState,
+    actor: &Actor,
+    (company, asker): (Uuid, &HandoffActor),
+    (key, fingerprint): (&str, &str),
+) -> Result<Option<Told>, ApiError> {
+    let before = state.store.handoff_before(company, asker, key, fingerprint);
+    let Some(before) = before.await? else {
+        return Ok(None);
+    };
+    load_case(state, actor, &before.case.to_string()).await?;
+    Ok(Some(told(state, actor, &before, true).await?))
 }
 
 async fn hand_it_over(
     state: &AppState,
     actor: &Actor,
-    company: Uuid,
+    (company, fingerprint): (Uuid, &str),
     mut wanted: Wanted,
     mut asker: HandoffActor,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+) -> Result<Told, ApiError> {
     let store = &state.store;
-    let fingerprint = wanted.fingerprint();
-    let before = store.handoff_before(company, &asker, &wanted.key, &fingerprint);
-    if let Some(before) = before.await? {
-        load_case(state, actor, &before.case.to_string()).await?;
-        return told(state, actor, &before, true).await;
-    }
     let at_work = task_at_work(state, actor, company).await?;
     let case = match wanted.case {
         Some(id) => {
@@ -592,7 +632,7 @@ async fn hand_it_over(
     let known = known_task(state, actor, &wanted, of).await?;
     let is_new = known.is_none();
     let task = match known {
-        Some(known) => TaskOf::There(known.task.id, known.version),
+        Some(known) => TaskOf::There(known.task.id, known.version, &wanted.documents),
         None => {
             let (project, parent) = place_of_new(state, actor, &wanted, of).await?;
             let said = case.as_ref().map_or(&wanted.new_case, |case| &case.row);
@@ -622,7 +662,7 @@ async fn hand_it_over(
     let new = NewHandoff {
         company,
         key: &wanted.key,
-        fingerprint: &fingerprint,
+        fingerprint,
         actor: &asker,
         case: match (wanted.case, wanted.case_version) {
             (Some(case), Some(version)) => CaseOf::There(case, version),
@@ -684,12 +724,17 @@ fn decode_cursor(cursor: &str) -> Option<(String, String)> {
     Some((read_time(last["at"].as_str()?)?, id.to_string()))
 }
 
-/// Whether somebody may have an open one tried again, or call it off.
-async fn may_control(state: &AppState, actor: &Actor, handoff: &Handoff) -> Result<(), ApiError> {
+/// Whether somebody may call an open one off.
+async fn may_control(
+    state: &AppState,
+    actor: &Actor,
+    handoff: &Handoff,
+) -> Result<Issue, ApiError> {
     let task = load_issue(state, actor, handoff.task).await?;
-    let Some(to) = handoff.to else {
-        return may_close(state, actor, &task).await;
-    };
+    if handoff.to.is_none() {
+        may_close(state, actor, &task).await?;
+        return Ok(task);
+    }
     if let Actor::Agent {
         agent_id, run_id, ..
     } = actor
@@ -705,8 +750,11 @@ async fn may_control(state: &AppState, actor: &Actor, handoff: &Handoff) -> Resu
                 "This run handed off the task and must end its turn",
             ));
         }
+    } else if task.visibility != "open" {
+        require_issue_privacy_manager(state, actor, &task).await?;
     }
-    may_hand_on(state, actor, &task, to).await
+    // Whether the other one can get it is no matter for that.
+    Ok(task)
 }
 
 async fn list(
@@ -751,7 +799,7 @@ async fn list(
     let mut can_control = false;
     if let Some(open) = all.iter().find(|one| one.is_open()) {
         can_control = match may_control(&state, &actor, open).await {
-            Ok(()) => true,
+            Ok(_) => true,
             Err(err) if err.status().is_server_error() => return Err(err),
             Err(_) => false,
         };
@@ -781,14 +829,14 @@ async fn found(
     state: &AppState,
     actor: &Actor,
     (case, id): (&str, &str),
-) -> Result<Handoff, ApiError> {
+) -> Result<(Handoff, Issue), ApiError> {
     let not_found = || ApiError::not_found("Handoff not found");
     let id = Uuid::parse_str(id).map_err(|_| not_found())?;
     let case = load_case(state, actor, case).await?;
     let handoff = state.store.handoff_of_case(case.case_id, id).await?;
     let handoff = handoff.ok_or_else(not_found)?;
-    may_control(state, actor, &handoff).await?;
-    Ok(handoff)
+    let task = may_control(state, actor, &handoff).await?;
+    Ok((handoff, task))
 }
 
 async fn retry(
@@ -797,11 +845,12 @@ async fn retry(
     Path((case, id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     assert_enabled(&state).await?;
-    let handoff = found(&state, &actor, (&case, &id)).await?;
+    let (handoff, task) = found(&state, &actor, (&case, &id)).await?;
     // The end of a task is seen to by itself.
-    if handoff.to.is_none() || !handoff.is_open() {
+    let Some(to) = handoff.to.filter(|_| handoff.is_open()) else {
         return Ok(Json(handoff.shown));
-    }
+    };
+    may_hand_on(&state, &actor, &task, to).await?;
     to_the_end(async move {
         state.store.hurry_handoff(&handoff).await?;
         let entity = ("case", handoff.case);
@@ -825,7 +874,7 @@ async fn cancel(
     actor: Actor,
     Path((case, id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let handoff = found(&state, &actor, (&case, &id)).await?;
+    let (handoff, _) = found(&state, &actor, (&case, &id)).await?;
     if !handoff.is_open() {
         return Ok(Json(handoff.shown));
     }
@@ -838,6 +887,7 @@ async fn cancel(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::Method;
     use paperclip_db::fmt_time;
     use paperclip_domain::{AgentRole, now};
 
@@ -845,7 +895,7 @@ mod tests {
     use crate::auth::hash_agent_key;
     use crate::routes_program_identity::tests::asks;
     use crate::routes_summary_slots::tests::{World, id_in};
-    use crate::services::case_handoffs::see_to_due;
+    use crate::services::case_handoffs::{may_ask, see_to_due};
 
     /// A company with a second agent, and keys for Ann and the first agent, who
     /// works for her.
@@ -1074,7 +1124,8 @@ mod tests {
         let state = &d.w.state;
         let wanted = Wanted::read(&d.around("on", task).await).unwrap();
         let asker = asker(&works, &parts).unwrap();
-        let done = hand_it_over(state, &works, d.w.company, wanted, asker).await;
+        let of = (d.w.company, "same");
+        let done = hand_it_over(state, &works, of, wanted, asker).await;
         let (status, Json(told)) = done.unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(told["state"], "awaiting_release");
@@ -1083,6 +1134,38 @@ mod tests {
         let held = state.store.get_issue(task).await.unwrap();
         let refused = task_giving::may_change(state, &works, &held).await;
         assert_eq!(refused.unwrap_err().status(), 409);
+        // At no address, but for what it cost.
+        let asks = async |method: Method, path: &str| {
+            let run = run.parse().unwrap();
+            may_ask(state, run, &method, path).await.is_ok()
+        };
+        let let_go = format!("/api/issues/{task}/release");
+        assert!(!asks(Method::POST, &let_go).await);
+        assert!(!asks(Method::PATCH, "/api/cases/SUM-C1").await);
+        assert!(asks(Method::GET, "/api/cases/SUM-C1").await);
+        let costs = format!("/api/companies/{}/cost-events", d.w.company);
+        assert!(asks(Method::POST, &costs).await);
+        // Nor does its agent begin another run there, also when this one is over.
+        let more = d.w.failed_run(d.w.writer, Some(task)).await;
+        d.w.run(
+            "UPDATE heartbeat_runs SET status = 'queued' WHERE id = ?",
+            &[&more],
+        )
+        .await;
+        d.w.run(
+            "UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?",
+            &[&run],
+        )
+        .await;
+        let begun = state.store.claim_next_run(d.w.writer).await.unwrap();
+        assert!(begun.is_none());
+        d.w.run("DELETE FROM heartbeat_runs WHERE id = ?", &[&more])
+            .await;
+        d.w.run(
+            "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?",
+            &[&run],
+        )
+        .await;
         d.sees_to().await;
         assert_eq!(d.state().await, "awaiting_release");
 
@@ -1116,6 +1199,9 @@ mod tests {
             "{}",
             got.1
         );
+        let text = "SELECT d.latest_body FROM issue_documents t \
+                    JOIN documents d ON d.id = t.document_id WHERE t.key = 'workflow'";
+        assert_eq!(d.text(text).await.as_deref(), Some("draft, then done"));
         // It belongs to somebody else since.
         let more = json!({
             "idempotencyKey": "d", "toAgentId": d.w.writer, "phase": "back",
@@ -1252,6 +1338,74 @@ mod tests {
         let much_later = now() + time::Duration::minutes(10);
         see_to_due(&d.w.state, much_later).await.unwrap();
         assert_eq!(d.state().await, "delivered");
+    }
+
+    #[tokio::test]
+    async fn agents_do_not_hand_it_to_each_other_for_ever() {
+        let d = Desk::new().await;
+        let task = d.own_task().await;
+        for _ in 0..task_wakes::MOST_AMONG_AGENTS {
+            d.w.failed_run(d.w.writer, Some(task)).await;
+        }
+        let later = "UPDATE heartbeat_runs SET created_at = '2999-01-01T00:00:00.000Z'";
+        d.w.run(later, &[]).await;
+        let body = d.around("a", task).await;
+        assert_eq!(d.hands(&d.writer, body.clone()).await.0, 429);
+        let held = "SELECT action FROM activity_log WHERE action = 'issue.wake_held_back'";
+        assert!(d.text(held).await.is_some());
+        // A person can.
+        assert_eq!(d.hands(&d.ann, body).await.0, 202);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_waits_for_a_paused_task_gets_its_run_after_that() {
+        let d = Desk::new().await;
+        let task = d.own_task().await;
+        let holds = format!("/api/issues/{task}/tree-holds");
+        let paused = d
+            .asks(&d.ann, "POST", &holds, json!({ "mode": "pause" }))
+            .await;
+        assert_eq!(paused.0, 201, "{}", paused.1);
+        let got = d.hands(&d.ann, d.around("a", task).await).await;
+        assert_eq!(got.1["state"], "delivered", "{}", got.1);
+        let hold = paused.1["hold"]["id"].as_str().unwrap();
+        let go_on = format!("{holds}/{hold}/release");
+        let released = d.asks(&d.ann, "POST", &go_on, json!({})).await;
+        assert_eq!(released.0, 200, "{}", released.1);
+        let run = d.w.state.store.claim_next_run(d.next).await.unwrap();
+        assert_eq!(run.unwrap().issue_id, Some(task));
+    }
+
+    #[tokio::test]
+    async fn what_waits_can_be_called_off_and_keeps_its_task() {
+        let d = Desk::new().await;
+        let task = d.own_task().await;
+        let run = d.w.failed_run(d.w.writer, Some(task)).await;
+        d.w.run(
+            "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?",
+            &[&run],
+        )
+        .await;
+        let got = d.hands(&d.ann, d.around("a", task).await).await;
+        assert_eq!(got.1["state"], "awaiting_release", "{}", got.1);
+        assert!(d.w.state.store.delete_issue(task).await.is_err());
+        // Nobody can give that agent anything now.
+        d.w.run(
+            "UPDATE agents SET status = 'terminated' WHERE id = ?",
+            &[&d.next.to_string()],
+        )
+        .await;
+        let case = got.1["caseId"].as_str().unwrap();
+        let one = got.1["handoffId"].as_str().unwrap();
+        let one = format!("/api/cases/{case}/handoffs/{one}");
+        let again = d
+            .asks(&d.ann, "POST", &format!("{one}/retry"), json!({}))
+            .await;
+        assert_eq!(again.0, 422, "{}", again.1);
+        let ended = d
+            .asks(&d.ann, "POST", &format!("{one}/cancel"), json!({}))
+            .await;
+        assert_eq!((ended.0, &ended.1["state"]), (200, &json!("cancelled")));
     }
 
     #[tokio::test]

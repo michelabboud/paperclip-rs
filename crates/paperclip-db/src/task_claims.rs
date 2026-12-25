@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::board_events::{
     EventActor, LabelChange, LabelsDone, append_on, change_labels_on, place_on, told,
 };
+use super::case_handoffs::ON_ITS_WAY;
 use super::channel_posts::{LabelFilter, label_conditions, put_in_channel_on};
 use super::channels::{ChannelUser, channel_for_post_on};
 use super::issue_privacy::share_with_assignee_on;
@@ -288,6 +289,8 @@ pub(crate) fn why_not(statuses: &[IssueStatus]) -> String {
            WHEN i.status NOT IN {statuses} THEN 'status' \
            WHEN i.claim_token_hash IS NOT NULL OR i.checkout_run_id IS NOT NULL \
              OR i.execution_run_id IS NOT NULL OR i.tree_released_execution_run_id IS NOT NULL \
+             OR EXISTS (SELECT 1 FROM case_handoffs h WHERE h.issue_id = i.id \
+               AND h.state IN {ON_ITS_WAY}) \
              THEN 'already_claimed_or_running' \
            WHEN i.status = 'in_review' AND EXISTS (SELECT 1 FROM issue_thread_interactions q \
              WHERE q.company_id = i.company_id AND q.issue_id = i.id AND q.status = 'pending') \
