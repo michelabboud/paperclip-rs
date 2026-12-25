@@ -516,6 +516,116 @@ pub fn status_rule(metric: &BarMetric) -> Option<String> {
     }
 }
 
+fn says_word(metric: &BarMetric) -> bool {
+    let unit = metric.unit.as_deref();
+    let name = metric.name.to_lowercase();
+    unit.is_some_and(|unit| !name.contains(&unit.to_lowercase()))
+}
+
+/// A reading in plain words (TS `formatResponsibilityReading`).
+pub fn reading_text(metric: &BarMetric, value: f64) -> String {
+    match metric.kind {
+        "yes_no" if value == 1.0 => "Yes".to_owned(),
+        "yes_no" => "No".to_owned(),
+        _ => with_unit(value, metric.unit.as_deref(), says_word(metric)),
+    }
+}
+
+/// What the bar asks for. `None` while it is incomplete (TS
+/// `responsibilityTargetLabel`).
+pub fn target_text(metric: &BarMetric) -> Option<String> {
+    let unit = metric.unit.as_deref();
+    let say = |value: f64| with_unit(value, unit, says_word(metric));
+    match metric.kind {
+        "yes_no" => Some("Yes".to_owned()),
+        "range" => Some(format!(
+            "Between {} and {}",
+            with_unit(metric.low?, unit, false),
+            say(metric.high?)
+        )),
+        _ => {
+            let most = metric.direction.as_deref() == Some("at_most");
+            let bound = if most { "At most" } else { "At least" };
+            Some(format!("{bound} {}", say(metric.target?)))
+        }
+    }
+}
+
+/// What the number alone says (TS `responsibilityStatusSentence`).
+pub fn status_sentence(metric: Option<&BarMetric>, current: Option<f64>) -> String {
+    let Some(metric) = metric else {
+        return "Not measured: no metric is set".to_owned();
+    };
+    let name = &metric.name;
+    let mut letters = name.chars();
+    let label = match (letters.next(), letters.next()) {
+        (_, Some(second)) if second.is_ascii_uppercase() => name.clone(),
+        (Some(first), _) => format!("{}{}", first.to_lowercase(), &name[first.len_utf8()..]),
+        _ => String::new(),
+    };
+    let unit = metric.unit.as_deref();
+    let say = |value: f64| with_unit(value, unit, says_word(metric));
+    match metric.kind {
+        "yes_no" => match current {
+            None => format!("Not measured yet: no yes-or-no reading of {label}"),
+            Some(1.0) => format!("{name}: yes"),
+            Some(_) => format!("{name}: no, the bar is yes"),
+        },
+        "range" => {
+            let (Some(low), Some(high)) = (metric.low, metric.high) else {
+                return format!("Not measured: {label} has no range");
+            };
+            let range = format!("{} to {}", with_unit(low, unit, false), say(high));
+            match current {
+                None => {
+                    format!("Not measured yet: no reading of {label} against a range of {range}")
+                }
+                Some(at) if at < low => format!(
+                    "{name}: {}, {} below the range of {range}",
+                    say(at),
+                    say(low - at)
+                ),
+                Some(at) if at > high => format!(
+                    "{name}: {}, {} above the range of {range}",
+                    say(at),
+                    say(at - high)
+                ),
+                Some(at) => format!("{name}: {}, inside the range of {range}", say(at)),
+            }
+        }
+        _ => {
+            let Some(target) = metric.target else {
+                return format!("Not measured: {label} has no target");
+            };
+            let goal = say(target);
+            let most = metric.direction.as_deref() == Some("at_most");
+            let bound = if most { "at most " } else { "" };
+            let Some(at) = current else {
+                return format!(
+                    "Not measured yet: no reading of {label} against a target of {bound}{goal}"
+                );
+            };
+            if most {
+                return format!("{name}: {} against a target of at most {goal}", say(at));
+            }
+            if metric.kind == "percentage" {
+                return format!("{name}: {} against a target of at least {goal}", say(at));
+            }
+            let head = format!("{} of {goal} {label}", with_unit(at, unit, false));
+            if target <= 0.0 {
+                let met = if at >= target {
+                    "target met"
+                } else {
+                    "below target"
+                };
+                return format!("{head}, {met}");
+            }
+            let share = attainment(metric, current).unwrap_or_default();
+            format!("{head}, {:.0}% of target", (share * 100.0 + 0.5).floor())
+        }
+    }
+}
+
 // -- row readers ---------------------------------------------------------------
 // Store rows are camelCase JSON Values; metric numbers may arrive
 // as f64 or as numeric strings (portable REAL), so readers coerce.
@@ -993,6 +1103,81 @@ mod tests {
             metric_high: None,
             metric_current: Some(Reading::Number(3.0)),
         }
+    }
+
+    #[test]
+    fn a_status_is_said_in_a_sentence() {
+        let bar = |kind: &'static str, unit: Option<&str>, target: Option<f64>| BarMetric {
+            kind,
+            name: "Notes sent".to_owned(),
+            unit: unit.map(str::to_owned),
+            direction: Some("at_least".to_owned()),
+            target,
+            low: Some(12.0),
+            high: Some(24.0),
+        };
+        for (metric, at, says) in [
+            (
+                bar("volume", Some("calls"), Some(8.0)),
+                Some(3.0),
+                "3 of 8 calls notes sent, 38% of target",
+            ),
+            (
+                bar("volume", None, Some(0.0)),
+                Some(-1.0),
+                "-1 of 0 notes sent, below target",
+            ),
+            (
+                bar("volume", None, Some(0.0)),
+                Some(2.0),
+                "2 of 0 notes sent, target met",
+            ),
+            (
+                bar("volume", None, None),
+                Some(2.0),
+                "Not measured: notes sent has no target",
+            ),
+            (
+                bar("percentage", Some("%"), Some(90.0)),
+                Some(45.0),
+                "Notes sent: 45% against a target of at least 90%",
+            ),
+            (
+                bar("percentage", Some("%"), Some(90.0)),
+                None,
+                "Not measured yet: no reading of notes sent against a target of 90%",
+            ),
+            (bar("yes_no", None, None), Some(1.0), "Notes sent: yes"),
+            (
+                bar("yes_no", None, None),
+                Some(0.0),
+                "Notes sent: no, the bar is yes",
+            ),
+            (
+                bar("yes_no", None, None),
+                None,
+                "Not measured yet: no yes-or-no reading of notes sent",
+            ),
+            (
+                bar("range", Some("months"), None),
+                Some(10.0),
+                "Notes sent: 10 months, 2 months below the range of 12 to 24 months",
+            ),
+            (
+                bar("range", Some("months"), None),
+                Some(30.5),
+                "Notes sent: 30.5 months, 6.5 months above the range of 12 to 24 months",
+            ),
+            (
+                bar("range", Some("months"), None),
+                Some(12.0),
+                "Notes sent: 12 months, inside the range of 12 to 24 months",
+            ),
+        ] {
+            assert_eq!(status_sentence(Some(&metric), at), says);
+        }
+        let none = status_sentence(None, None);
+        assert_eq!(none, "Not measured: no metric is set");
     }
 
     #[test]

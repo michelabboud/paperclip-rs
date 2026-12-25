@@ -371,6 +371,8 @@ struct SummaryRow {
     execution_run_id: Option<String>,
     checkout_run_id: Option<String>,
     responsible_user_id: Option<String>,
+    /// Only this person reads it, and its agent.
+    personal_to: Option<String>,
     origin_kind: Option<String>,
     origin_id: Option<String>,
     origin_run_id: Option<String>,
@@ -390,7 +392,7 @@ const SUMMARY_COLUMNS: &str = "id, company_id, title, identifier, status, update
     parent_id, project_id, assignee_agent_id, assignee_user_id, visibility, scope, \
     created_by_user_id, created_by_agent_id, \
     created_at, completed_at, execution_run_id, checkout_run_id, responsible_user_id, \
-    origin_kind, origin_id, origin_run_id, origin_issue_id, project_workspace_id, \
+    personal_to, origin_kind, origin_id, origin_run_id, origin_issue_id, project_workspace_id, \
     execution_workspace_id";
 
 fn row_text(row: &sqlx::any::AnyRow, name: &str) -> StoreResult<String> {
@@ -425,6 +427,7 @@ fn summary_row_from(
         execution_run_id: row_opt_text(row, "execution_run_id")?,
         checkout_run_id: row_opt_text(row, "checkout_run_id")?,
         responsible_user_id: row_opt_text(row, "responsible_user_id")?,
+        personal_to: row_opt_text(row, "personal_to")?,
         origin_kind: row_opt_text(row, "origin_kind")?,
         origin_id: row_opt_text(row, "origin_id")?,
         origin_run_id: row_opt_text(row, "origin_run_id")?,
@@ -751,12 +754,9 @@ async fn readable_summary_ids(
                     .as_deref()
                     .is_some_and(|kind| DASHBOARD_ORIGINS.contains(&kind));
                 if is_dashboard {
-                    let owner = if row.origin_kind.as_deref() == Some("responsibility_dashboard") {
-                        row.origin_id.as_deref()
-                    } else {
-                        row.responsible_user_id.as_deref()
-                    };
-                    if owner != Some(board_user.as_str()) {
+                    let owner = row.personal_to.as_ref();
+                    let owner = owner.or(row.responsible_user_id.as_ref());
+                    if owner != Some(&board_user) {
                         out.remove(&id);
                         continue;
                     }

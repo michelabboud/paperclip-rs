@@ -44,6 +44,7 @@ use crate::services::run_instructions;
 use crate::services::run_services;
 use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
+use crate::services::status_guidance;
 
 /// Signing context for minting per-run JWTs in [`run_once`].
 ///
@@ -1843,14 +1844,21 @@ async fn execute_heartbeat_run(
         };
         // Written anew for each run, as the dashboard changes in between.
         if let Some(issue) = &issue {
-            match dashboard_guidance::for_run(store, run.agent_id, issue.id).await {
+            let guidance = match dashboard_guidance::for_run(store, run.agent_id, issue.id).await {
+                Ok(None) => {
+                    let is_local = host.is_some_and(RunHost::is_local_trusted);
+                    status_guidance::for_run(store, run, issue, is_local).await
+                }
+                told => told,
+            };
+            match guidance {
                 Ok(Some(guidance)) => {
                     ctx.prompt.push_str("\n\n");
                     ctx.prompt.push_str(&guidance);
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::error!(run_id = %run.id, %err, "a run without the guidance of its conversation");
+                    tracing::error!(run_id = %run.id, %err, "a run without the guidance for its task");
                 }
             }
         }

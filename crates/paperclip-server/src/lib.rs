@@ -112,6 +112,7 @@ pub mod routes_skill_test_reads;
 pub mod routes_skill_test_runs;
 pub mod routes_skills;
 pub mod routes_status_cards;
+pub mod routes_status_reports;
 pub mod routes_summary_slots;
 pub mod routes_task_workspace;
 pub mod routes_tool_access_handoff;
@@ -467,6 +468,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_built_in_agents::routes())
         .merge(routes_summary_slots::routes())
         .merge(routes_status_cards::routes())
+        .merge(routes_status_reports::routes())
         .merge(routes_workflows::routes())
         .merge(routes_inbox_agent_policy::routes())
         .merge(routes_managed_agent_profiles::routes())
@@ -2783,6 +2785,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/responsibilities/{id}/links/{link_id}",
         &["delete"],
         "Unlink a responsibility link",
+    ),
+    (
+        "/api/companies/{cid}/responsibilities/status-reports",
+        &["get"],
+        "How each active responsibility of a person stands",
+    ),
+    (
+        "/api/responsibilities/{id}/status-report",
+        &["get", "post"],
+        "How a responsibility stands, and writing that",
+    ),
+    (
+        "/api/responsibilities/{id}/status-report/request",
+        &["post"],
+        "Ask the agent that reports on a responsibility for an update",
     ),
     (
         "/api/companies/{cid}/responsibility-dashboard",
