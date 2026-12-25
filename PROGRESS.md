@@ -716,3 +716,6 @@
   rounds of review; all tests but the seven stale pins pass.
 - 2026-12-25 — a company can set up the agents that Paperclip brings
   along (W4-19). Reviewed; all tests but the seven stale pins pass.
+- 2026-12-25 — short texts on how projects and workspaces stand (W4-28),
+  and status cards that follow what somebody described (W4-16). Reviewed;
+  all tests but the seven stale pins pass.

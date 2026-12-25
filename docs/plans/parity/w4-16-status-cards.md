@@ -1,6 +1,6 @@
 # W4-16 Status cards
 
-Status: built on `lane/w4-16-status-cards`, waiting for tests and review, written 2026-12-25. Eight writing operations, and the four reads of W4-11 and W4-12, whose briefs stay the
+Status: landed 2026-12-25 (3c8c95e), reviewed three times. Eight writing operations, and the four reads of W4-11 and W4-12, whose briefs stay the
 contract for what they answer. TS: `routes/status-cards.ts`, `services/status-cards.ts` and
 `services/status-card-*.ts`. Follows W4-28.
 

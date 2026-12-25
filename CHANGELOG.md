@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A project, a workspace and the overview of all workspaces can show a short
+  text on how things stand and what to do next. The Summarizer writes it when
+  a person asks, and earlier texts are kept. An administrator turns this on
+  (`enableSummaries`).
+- Status cards: somebody describes what they want to follow, and an agent
+  turns that into saved searches and keeps a short text up to date. An
+  administrator turns this on (`enableStatusCards`).
 - Paperclip brings four agents along: Briefs, Learning, Reflection Coach and
   Summarizer. A company can set them up, see whether they are still as
   delivered, take a newer delivery or go back to it. An administrator turns

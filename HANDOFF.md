@@ -36,11 +36,14 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   docs/plans/parity/p16-agent-instructions.md: landed 2026-12-25. Runs are
   told their instructions and work in a copy of the agent's files.
 - W4-19 built-in agents: landed 2026-12-25 (3f0477a).
-- Waiting to land, each on the one before: W4-28 summaries
-  (lane/w4-28-summaries), W4-16 status cards (lane/w4-16-status-cards),
-  W4-36/37/31 (lane/w4-36-templates-inbox-profiles), W4-14/15 decision
-  queues (lane/w4-14-decision-queues, being built).
-- The latest migration here is 0133; the waiting lanes go up to 0139.
+- W4-28 summaries and W4-16 status cards, with the reads W4-10, W4-11 and
+  W4-12: landed 2026-12-25 (3c8c95e).
+- Waiting to land, each on the one before: W4-36/37/31
+  (lane/w4-36-templates-inbox-profiles, reviewed), W4-14/15 decision queues
+  with the attention feed W4-17/13 (lane/w4-14-decision-queues, in test),
+  W4-18 claim, close and transfer (lane/w4-18-claim-close-transfer, being
+  built).
+- The latest migration here is 0135; the waiting lanes go up to 0139.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
