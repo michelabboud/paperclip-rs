@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A new agent can be tested with an AI account of the company before it is made, by
+  whoever may give it that account.
 - The limits of a ChatGPT plan are shown also when no agent used it for days: the
   server renews its sign-in then.
 - A company can be brought in from a public repository on GitHub, by its address, a
