@@ -24,8 +24,8 @@ asks `Caller::known(company, action)`. Scopes are in `services/program_scopes.rs
 - **PI-d** The first company of a new machine is made only for the local operator, and complete as by `POST /api/companies`. In TS it has no owner.
 - **PI-e** Such an agent is nobody's first agent to talk to.
 - **PI-f** A key with an end date can make an agent key without one, as in TS: whoever has it may make agents anyway.
-- **PI-g** Limited keys get only to the addresses in `FOR_PROGRAMS` (`services/programs.rs`). The gate before all addresses knows them too. Any key
-  can be given up with itself (`POST /api/cli-auth/revoke-current`).
+- **PI-g** Limited keys get only to the addresses in `FOR_PROGRAMS` (`services/programs.rs`). The gate before all addresses knows them too. A limited
+  key can be given up with itself (`POST /api/cli-auth/revoke-current`), one that only reads cannot, as before.
 - **PI-h** Checking out a task for such an agent works, as it starts nobody. A start by hand answers 202 `skipped`, a skill test is refused.
 
 **Not here.** Channels, the numbered log of events, claims and the short addresses for tasks come next.

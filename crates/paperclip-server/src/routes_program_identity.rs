@@ -526,7 +526,7 @@ mod tests {
                 _ => (person.as_str(), json!({ "agentId": agent })),
             };
             let got = asks(&w, Some(key), ("POST", &at), body).await;
-            assert_eq!(got.0, 200, "{by}: {}", got.1);
+            assert_eq!(got.0, 201, "{by}: {}", got.1);
             let status = w.state.store.get_issue(task).await.unwrap().status;
             assert_eq!(status.as_str(), "in_progress");
         }

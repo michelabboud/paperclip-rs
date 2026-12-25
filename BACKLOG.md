@@ -195,3 +195,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Watchdogs · When several tasks of a watched tree are stuck, the first repair makes the tree live, the others get a 409, and what is left is "less of what was looked at" and stays quiet (as in TS). Keep the ones that were not decided on. Source: review of P51. Status: open.
 - 2026-12-25 · Watchdogs · A watchdog run that fails for good leaves its review open, and the same standstill is not looked at again (as in TS). Source: review of P51. Status: open.
 - 2026-12-25 · Programs from outside · A monitor on the task of an agent that nobody starts never looks, and nobody is told: refuse it when it is set. Source: review of P53. Status: open.
+- 2026-12-25 · Programs from outside · A task that an outside agent checks out is taken from it after about an hour, as its run is taken for stuck. Claims with a lease are to replace that. Source: review of P53. Status: open.

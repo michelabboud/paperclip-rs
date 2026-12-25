@@ -3652,7 +3652,7 @@ async fn revoke_current_key(
     caller: Caller,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    // Any key can be given up, a limited one too.
+    // A key that may change something can be given up, a limited one too.
     let actor_user = match &caller.actor {
         Actor::Board {
             user_id,
