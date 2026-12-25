@@ -227,25 +227,21 @@ pub const WORKSPACE_TASKS: &str = "_issuePrivacySources";
 /// not close it.
 pub fn workspace_read_condition(scope: &ReadScope) -> ReadCondition {
     let project = project_read_condition("p", scope);
-    let issue = task_read_condition("i", scope);
+    let needed = format!(
+        "SELECT t.id AS id, 0 AS strict FROM issues t \
+           WHERE t.company_id = w.company_id AND t.execution_workspace_id = w.id \
+         UNION ALL SELECT w.source_issue_id, 0 \
+         UNION ALL SELECT held.key, 1 FROM json_each(CASE WHEN json_valid(w.metadata_json) \
+           THEN w.metadata_json ELSE '{{}}' END, '$.{WORKSPACE_TASKS}') held"
+    );
+    let tasks = all_readable(&needed, "w.company_id", &task_read_condition("i", scope));
     let sql = format!(
         "(w.project_id IS NULL OR EXISTS (SELECT 1 FROM projects p \
-           WHERE p.id = w.project_id AND p.company_id = w.company_id AND {})) \
-         AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.company_id = w.company_id \
-           AND i.execution_workspace_id = w.id AND NOT {task}) \
-         AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.company_id = w.company_id \
-           AND i.id = w.source_issue_id AND NOT {task}) \
-         AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(w.metadata_json) \
-             THEN w.metadata_json ELSE '{{}}' END, '$.{WORKSPACE_TASKS}') held \
-           WHERE NOT EXISTS (SELECT 1 FROM issues i WHERE i.id = held.key \
-             AND i.company_id = w.company_id AND {task}))",
-        project.sql,
-        task = issue.sql,
+           WHERE p.id = w.project_id AND p.company_id = w.company_id AND {})) AND {}",
+        project.sql, tasks.sql,
     );
     let mut binds = project.binds;
-    for _ in 0..3 {
-        binds.extend(issue.binds.iter().cloned());
-    }
+    binds.extend(tasks.binds);
     ReadCondition { sql, binds }
 }
 
@@ -360,6 +356,22 @@ pub(crate) fn tool_event_read_condition(alias: &str, scope: &ReadScope) -> ReadC
     tool_call_condition(alias, scope).and(named_call_condition(alias, scope))
 }
 
+/// `scope` may read every task in `needed`, a query of ids as `id` with
+/// `strict` 1 where one that is not there counts as hidden. The rule stands
+/// in it once: SQLite takes 1000 tables in a statement, and the rule for an
+/// agent and its person has 36.
+fn all_readable(needed: &str, company: &str, issue: &ReadCondition) -> ReadCondition {
+    ReadCondition {
+        sql: format!(
+            "NOT EXISTS (SELECT 1 FROM ({needed}) need \
+             LEFT JOIN issues i ON i.id = need.id AND i.company_id = {company} \
+             WHERE CASE WHEN i.id IS NULL THEN need.strict = 1 ELSE NOT {} END)",
+            issue.sql
+        ),
+        binds: issue.binds.clone(),
+    }
+}
+
 /// Who may read an approval (TS `approvalReadSqlCondition`): whoever
 /// may read every task it is linked to or names in its payload. A task
 /// that is named but does not exist hides it too.
@@ -370,27 +382,18 @@ pub(crate) fn approval_read_condition(alias: &'static str, scope: &ReadScope) ->
             binds: Vec::new(),
         };
     }
-    let issue = issue_read_condition("i", scope);
     let named = |key: &str| {
         let id = format!("json_extract({alias}.payload, '$.{key}')");
-        format!(
-            "({id} IS NULL OR EXISTS (SELECT 1 FROM issues i WHERE i.id = LOWER(TRIM({id})) \
-             AND i.company_id = {alias}.company_id AND {}))",
-            issue.sql
-        )
+        format!("SELECT LOWER(TRIM({id})) AS id, 1 AS strict WHERE {id} IS NOT NULL")
     };
-    ReadCondition {
-        sql: format!(
-            "({} AND {} AND NOT EXISTS (SELECT 1 FROM issue_approvals ia \
-             JOIN issues i ON i.id = ia.issue_id AND i.company_id = {alias}.company_id \
-             WHERE ia.approval_id = {alias}.id AND ia.company_id = {alias}.company_id \
-               AND NOT {}))",
-            named("issueId"),
-            named("sourceIssueId"),
-            issue.sql
-        ),
-        binds: std::iter::repeat_n(issue.binds, 3).flatten().collect(),
-    }
+    let needed = format!(
+        "{} UNION ALL {} UNION ALL SELECT ia.issue_id, 0 FROM issue_approvals ia \
+         WHERE ia.approval_id = {alias}.id AND ia.company_id = {alias}.company_id",
+        named("issueId"),
+        named("sourceIssueId"),
+    );
+    let issue = issue_read_condition("i", scope);
+    all_readable(&needed, &format!("{alias}.company_id"), &issue)
 }
 
 /// Who may read a decision: whoever may read the task it came from and
@@ -403,24 +406,17 @@ pub(crate) fn decision_read_condition(alias: &'static str, scope: &ReadScope) ->
             binds: Vec::new(),
         };
     }
+    let needed = format!(
+        "SELECT {alias}.origin_issue_id AS id, 1 AS strict \
+         UNION ALL SELECT t.issue_id, 0 FROM decision_target_issues t \
+           WHERE t.decision_id = {alias}.id \
+         UNION ALL SELECT below.value, 0 \
+           FROM json_each(COALESCE({alias}.target_snapshots_json, '{{}}')) s \
+           CROSS JOIN json_each(CASE WHEN s.type = 'object' THEN s.value ELSE '{{}}' END, \
+             '$.descendantIds') below"
+    );
     let issue = issue_read_condition("i", scope);
-    ReadCondition {
-        sql: format!(
-            "(EXISTS (SELECT 1 FROM issues i WHERE i.id = {alias}.origin_issue_id \
-               AND i.company_id = {alias}.company_id AND {rule}) \
-             AND NOT EXISTS (SELECT 1 FROM decision_target_issues t \
-               JOIN issues i ON i.id = t.issue_id \
-               WHERE t.decision_id = {alias}.id AND NOT {rule}) \
-             AND NOT EXISTS (SELECT 1 \
-               FROM json_each(COALESCE({alias}.target_snapshots_json, '{{}}')) s \
-               CROSS JOIN json_each(CASE WHEN s.type = 'object' THEN s.value ELSE '{{}}' END, \
-                 '$.descendantIds') below \
-               JOIN issues i ON i.id = below.value AND i.company_id = {alias}.company_id \
-               WHERE NOT {rule}))",
-            rule = issue.sql
-        ),
-        binds: std::iter::repeat_n(issue.binds, 3).flatten().collect(),
-    }
+    all_readable(&needed, &format!("{alias}.company_id"), &issue)
 }
 
 /// Who may read a case (TS `caseReadSqlCondition`): whoever may read
@@ -1145,5 +1141,49 @@ impl Store {
             query = query.bind(value);
         }
         Ok(query.fetch_optional(&self.pool).await?.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SQLite refuses a statement with more than 1000 tables, when it is
+    /// asked for the first time.
+    #[test]
+    fn the_activity_rule_leaves_room_for_more() {
+        sqlx::test_block_on(async {
+            let store = Store::connect_memory().await.unwrap();
+            let company = store.create_company("Company", "ROOM").await.unwrap().id;
+            let person = new_id().to_string();
+            for scope in [
+                ReadScope::System,
+                ReadScope::Admin(person.clone()),
+                ReadScope::User(person.clone()),
+                ReadScope::Agent {
+                    agent_id: new_id(),
+                    on_behalf_of: None,
+                },
+                ReadScope::Agent {
+                    agent_id: new_id(),
+                    on_behalf_of: Some(person.clone()),
+                },
+            ] {
+                store.list_activity(company, &scope, 5).await.unwrap();
+                let since = store.list_activity_since(company, &scope, None, 5);
+                since.await.unwrap();
+                let times = store.list_user_profile_activity_times(company, &person, &scope);
+                times.await.unwrap();
+                let recent = store.list_user_profile_recent_activity(company, &person, &scope, 5);
+                recent.await.unwrap();
+                let rules = [
+                    activity_read_condition("a", &scope).sql,
+                    shown_run_id("a", &scope).sql,
+                ]
+                .concat();
+                let tables = rules.matches("FROM ").count() + rules.matches("JOIN ").count();
+                assert!(tables < 800, "{scope:?}: {tables}");
+            }
+        });
     }
 }

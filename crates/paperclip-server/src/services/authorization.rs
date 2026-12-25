@@ -1236,6 +1236,13 @@ pub fn issue_creator(actor: &Actor) -> IssueCreator {
     match actor {
         Actor::Board { .. } => IssueCreator {
             user_id: crate::routes_issues::d1_person(&crate::routes_issues::board_user_id(actor)),
+            is_operator: matches!(
+                actor,
+                Actor::Board {
+                    source: BoardSource::LocalImplicit,
+                    ..
+                }
+            ),
             ..IssueCreator::default()
         },
         Actor::Agent {
