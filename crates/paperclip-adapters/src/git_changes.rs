@@ -24,6 +24,8 @@ pub async fn changed_files(folder: &Path) -> Result<Vec<String>, GitError> {
         "status",
         "--porcelain=v1",
         "--untracked-files=all",
+        // One would be looked at by its own settings, which may name a program.
+        "--ignore-submodules=all",
         "-z",
         "--",
         ".",

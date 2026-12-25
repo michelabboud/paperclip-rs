@@ -155,6 +155,7 @@ pub mod routes_user_profiles;
 pub mod routes_work_products;
 pub mod routes_workflows;
 pub mod routes_workspace_commands;
+pub mod routes_workspace_files;
 pub mod routes_workspace_operations;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
@@ -461,6 +462,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_execution_workspace_close::routes())
         .merge(routes_workspace_operations::routes())
         .merge(routes_workspace_commands::routes())
+        .merge(routes_workspace_files::routes())
         .merge(routes_task_workspace::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
@@ -2180,6 +2182,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/issues/pull-request-work-products",
         &["get"],
         "List pull-request work products by issue",
+    ),
+    (
+        "/api/issues/{id}/file-resources/list",
+        &["get"],
+        "List files of the workspaces of an issue",
+    ),
+    (
+        "/api/issues/{id}/file-resources/resolve",
+        &["get"],
+        "Describe a workspace file or folder",
+    ),
+    (
+        "/api/issues/{id}/file-resources/content",
+        &["get"],
+        "Read or download a workspace file",
+    ),
+    (
+        "/api/issues/{id}/file-resources/availability",
+        &["post"],
+        "Say which of many workspace files can be opened",
     ),
     (
         "/api/issues/{id}/work-products",

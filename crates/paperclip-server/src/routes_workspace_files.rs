@@ -12,6 +12,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures::StreamExt;
 use paperclip_adapters::git_changes::changed_files;
 use paperclip_db::workspace_files::{FilePlace, Wanted};
 use paperclip_domain::Issue;
@@ -37,6 +38,8 @@ const MOST_WORDS: usize = 128;
 const USUAL_LIMIT: usize = 25;
 const MOST_LIMIT: usize = 100;
 const MOST_OFFSET: usize = 10_000;
+/// Letters of a path in the log.
+const MOST_LOGGED: usize = 4096;
 const MINUTE: Duration = Duration::from_secs(60);
 
 type Said = HashMap<String, String>;
@@ -332,12 +335,28 @@ impl Log {
 
     /// Which path, as far as it can be repeated.
     fn path(mut self, said: &Said) -> Self {
-        let path = said.get("path").filter(|path| !has_control(path));
+        let path = said.get("path");
+        let path = path.filter(|path| !has_control(path) && path.len() <= MOST_LOGGED);
         self.about.insert("displayPath".to_owned(), json!(path));
         for name in ["projectId", "workspaceId"] {
             let id = said.get(name).and_then(|id| Uuid::parse_str(id).ok());
             if let Some(id) = id {
                 self.about.insert(name.to_owned(), json!(id));
+            }
+        }
+        self
+    }
+
+    /// Which list, also when it is refused. The words are in no log.
+    fn list(mut self, said: &Said) -> Self {
+        for (name, asked, usual) in [
+            ("workspaceSelector", "workspace", "auto"),
+            ("mode", "mode", "all"),
+        ] {
+            let known = ["auto", "execution", "project", "all", "recent", "changed"];
+            let one = said.get(asked).map_or(usual, String::as_str);
+            if known.contains(&one) {
+                self.about.insert(name.to_owned(), json!(one));
             }
         }
         self
@@ -476,8 +495,8 @@ async fn content(
     };
     let opened: Result<_, ApiError> = place.await;
     if is_download {
-        let (file, _turn) = log.end(who, opened, |(file, _)| told(&file.shown)).await?;
-        return Ok(download_of(file));
+        let (file, turn) = log.end(who, opened, |(file, _)| told(&file.shown)).await?;
+        return Ok(download_of(file, turn));
     }
     let read = match opened {
         Ok((file, turn)) => {
@@ -492,7 +511,7 @@ async fn content(
     Ok((safe, Json(read)).into_response())
 }
 
-fn download_of(found: FoundFile) -> Response {
+fn download_of(found: FoundFile, turn: Turn) -> Response {
     let mut headers = HeaderMap::new();
     let name = found.shown["title"].as_str().unwrap_or("workspace-file");
     for (key, value) in [
@@ -512,7 +531,11 @@ fn download_of(found: FoundFile) -> Response {
     }
     // It may grow while it is sent.
     let file = tokio::fs::File::from_std(found.file).take(found.size);
-    (headers, Body::from_stream(ReaderStream::new(file))).into_response()
+    // The turn lasts until all is sent, or nobody takes it any more.
+    let parts = ReaderStream::new(file).inspect(move |_| {
+        let _turn = &turn;
+    });
+    (headers, Body::from_stream(parts)).into_response()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,8 +713,11 @@ async fn list(
     Path(task): Path<String>,
     Query(said): Query<Said>,
 ) -> Result<Json<Value>, ApiError> {
-    let log = Log::new("issue.file_resource_list", "issue.file_resource_list_denied");
-    let log = log.path(&said);
+    let log = Log::new(
+        "issue.file_resource_list",
+        "issue.file_resource_list_denied",
+    );
+    let log = log.path(&said).list(&said);
     let task = task_of(&state, &actor, &task, &log).await?;
     let who = (&state, &actor, &task);
     let found = async {
@@ -784,7 +810,8 @@ impl Named {
         });
         if !is_open {
             let why = why.or_else(|| found["denialReason"].as_str().map(str::to_owned));
-            answer["unavailableReason"] = json!(why.unwrap_or_else(|| "unsupported_resource".into()));
+            answer["unavailableReason"] =
+                json!(why.unwrap_or_else(|| "unsupported_resource".into()));
         }
         Ok(answer)
     }
@@ -833,4 +860,401 @@ async fn availability(
         "kind": "workspace_file_availability",
         "results": results,
     })))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::routes_assets::tests::told as read_answer;
+    use crate::routes_summary_slots::tests::World;
+    use std::path::PathBuf;
+
+    type Got = Result<Value, (u16, String)>;
+
+    fn said(pairs: &[(&str, &str)]) -> Said {
+        let pairs = pairs.iter();
+        let pairs = pairs.map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+        pairs.collect()
+    }
+
+    fn no(status: u16, code: &str) -> Got {
+        Err((status, code.to_owned()))
+    }
+
+    fn paths(list: &Value) -> Vec<&str> {
+        let items = list["items"].as_array().unwrap().iter();
+        items
+            .map(|item| item["relativePath"].as_str().unwrap())
+            .collect()
+    }
+
+    impl World {
+        /// A folder on the disk with these files.
+        fn folder_with(&self, name: &str, files: &[(&str, &str)]) -> PathBuf {
+            let folder = self
+                .state
+                .config
+                .paperclip_home
+                .join("looked-at")
+                .join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            for (path, text) in files {
+                let path = folder.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            folder
+        }
+
+        async fn project_folder(&self, project: Uuid, folder: &std::path::Path) -> Uuid {
+            let id = Uuid::now_v7();
+            self.run(
+                "INSERT INTO project_workspaces (id, company_id, project_id, name, cwd, \
+                   is_primary, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'Main', ?, 1, '2026-12-25T00:00:00.000Z', \
+                   '2026-12-25T00:00:00.000Z')",
+                &[
+                    &id.to_string(),
+                    &self.company.to_string(),
+                    &project.to_string(),
+                    folder.to_str().unwrap(),
+                ],
+            )
+            .await;
+            id
+        }
+
+        async fn task_folder(&self, task: Uuid, folder: &std::path::Path) {
+            self.run(
+                "INSERT INTO execution_workspaces (id, company_id, source_issue_id, name, cwd, \
+                   created_at, updated_at) \
+                 VALUES (?, ?, ?, 'secret-name', ?, '2026-12-25T00:00:00.000Z', \
+                   '2026-12-25T00:00:00.000Z')",
+                &[
+                    &Uuid::now_v7().to_string(),
+                    &self.company.to_string(),
+                    &task.to_string(),
+                    folder.to_str().unwrap(),
+                ],
+            )
+            .await;
+        }
+
+        async fn vault(&self) -> Uuid {
+            let store = &self.state.store;
+            let vault = store.create_project(self.company, None, "Vault", None);
+            let vault = vault.await.unwrap().id;
+            self.run(
+                "UPDATE projects SET visibility = 'private' WHERE id = ?",
+                &[&vault.to_string()],
+            )
+            .await;
+            vault
+        }
+
+        async fn looks_at(&self, by: &Actor, what: &str, task: Uuid, q: &[(&str, &str)]) -> Got {
+            let (state, at) = (State(self.state.clone()), Path(task.to_string()));
+            let (by, q) = (by.clone(), Query(said(q)));
+            let answer = match what {
+                "list" => list(state, by, at, q).await.map(|answer| answer.0),
+                "resolve" => resolve(state, by, at, q).await.map(|answer| answer.0),
+                _ => match content(state, by, at, q).await {
+                    Ok(answer) => {
+                        let (_, _, body) = read_answer(answer).await;
+                        Ok(serde_json::from_slice(&body).unwrap())
+                    }
+                    Err(err) => Err(err),
+                },
+            };
+            answer.map_err(|err| (err.status().as_u16(), code_of(&err)))
+        }
+
+        async fn looks_noted(&self, action: &str) -> Vec<Value> {
+            let sql = "SELECT details FROM activity_log WHERE action = ? ORDER BY created_at, id";
+            let rows = sqlx::query_scalar::<_, String>(sql).bind(action.to_owned());
+            let rows = rows.fetch_all(self.state.store.pool()).await.unwrap();
+            let rows = rows.iter();
+            rows.map(|row| serde_json::from_str(row).unwrap()).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_files_are_for_people_who_may_read_the_task() {
+        let w = World::new().await;
+        let folder = w.folder_with("a", &[("docs/a.md", "Hello"), (".env", "KEY=1")]);
+        w.project_folder(w.project, &folder).await;
+        let open = w.task("Open", "todo", &w.ann, false).await;
+        let closed = w.task("Closed", "todo", &w.ann, true).await;
+        let file = [("path", "./docs//a.md")];
+
+        let shown = w.looks_at(&w.ann, "resolve", closed, &file).await.unwrap();
+        assert_eq!(shown["kind"], "file");
+        assert_eq!(shown["displayPath"], "docs/a.md");
+        assert_eq!(shown["previewKind"], "text");
+        assert_eq!(shown["byteSize"], 5);
+        assert_eq!(shown["workspaceLabel"], "Main");
+        let read = w.looks_at(&w.ann, "content", closed, &file).await.unwrap();
+        assert_eq!(
+            read["content"],
+            json!({ "encoding": "utf8", "data": "Hello" })
+        );
+        assert!(
+            w.looks_at(&w.viewer(), "content", open, &file)
+                .await
+                .is_ok()
+        );
+
+        for what in ["list", "resolve", "content"] {
+            let got = w.looks_at(&w.ben, what, closed, &file).await;
+            assert_eq!(got, no(404, "not_found"), "{what}");
+            let got = w.looks_at(&w.agent_in(None), what, open, &file).await;
+            assert_eq!(got, no(403, "forbidden"), "{what}");
+        }
+        let secret = [("path", "docs/../.env")];
+        let got = w.looks_at(&w.ann, "content", open, &secret).await;
+        assert_eq!(got, no(403, "denied_secret"));
+        // Nor is it in a list.
+        let all = w.looks_at(&w.ann, "list", open, &[]).await.unwrap();
+        assert_eq!(paths(&all), ["docs"]);
+
+        let noted = w.looks_noted("issue.file_resource_content_read").await;
+        assert_eq!(noted.len(), 2);
+        assert_eq!(noted[0]["outcome"], "success");
+        assert_eq!(noted[0]["displayPath"], "docs/a.md");
+        let noted = w.looks_noted("issue.file_resource_content_denied").await;
+        let why: Vec<&Value> = noted.iter().map(|one| &one["denialReason"]).collect();
+        assert_eq!(why, ["forbidden", "denied_secret"]);
+        assert!(!json!(noted).to_string().contains("KEY"));
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn a_download_is_never_shown_as_a_page() {
+        let w = World::new().await;
+        let folder = w.folder_with("a", &[("a.html", "<script>1</script>")]);
+        w.project_folder(w.project, &folder).await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let (state, at) = (State(w.state.clone()), Path(task.to_string()));
+        let query = Query(said(&[("path", "a.html"), ("download", "true")]));
+        let answer = content(state, w.ben.clone(), at, query).await.unwrap();
+        let headers = answer.headers().clone();
+        // It takes a turn until it is read.
+        let key = (FILES.name, task, board_user_id(&w.ben));
+        let now = || LOOKS.lock().unwrap()[&key].now;
+        assert_eq!(now(), 1);
+        let (_, _, body) = read_answer(answer).await;
+        assert_eq!(&body[..], b"<script>1</script>");
+        assert_eq!(now(), 0);
+        assert_eq!(headers["content-length"], "18");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        let policy = headers["content-security-policy"].to_str().unwrap();
+        assert!(policy.starts_with("sandbox"));
+        let kept = headers["content-disposition"].to_str().unwrap();
+        assert!(kept.starts_with("attachment"), "{kept}");
+        let noted = w.looks_noted("issue.file_resource_download").await;
+        assert_eq!(noted.len(), 1);
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn a_hidden_project_is_as_none() {
+        let w = World::new().await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let empty = w.folder_with("empty", &[]);
+        w.project_folder(w.project, &empty).await;
+        let vault = w.vault().await;
+        let folder = w.folder_with("vault", &[("only-here.md", "Secret")]);
+        let place = w.project_folder(vault, &folder).await;
+        let (project, place) = (vault.to_string(), place.to_string());
+        let file = ("path", "only-here.md");
+        let named = [
+            file,
+            ("projectId", project.as_str()),
+            ("workspaceId", place.as_str()),
+        ];
+        for what in ["resolve", "content", "list"] {
+            let got = w.looks_at(&w.ben, what, task, &named).await;
+            assert_eq!(got, no(404, "not_found"), "{what}");
+        }
+        // Without a name it is not found there either.
+        let got = w.looks_at(&w.ben, "resolve", task, &[file]).await;
+        assert_eq!(got, no(404, "not_found"));
+
+        w.run("UPDATE projects SET visibility = 'open'", &[]).await;
+        let shown = w.looks_at(&w.ben, "resolve", task, &named).await.unwrap();
+        assert_eq!(shown["displayPath"], "Vault / only-here.md");
+        let found = w.looks_at(&w.ben, "resolve", task, &[file]).await;
+        assert_eq!(found.unwrap(), shown);
+        let other = w.project.to_string();
+        let wrong = [
+            file,
+            ("projectId", other.as_str()),
+            ("workspaceId", place.as_str()),
+        ];
+        let got = w.looks_at(&w.ben, "resolve", task, &wrong).await;
+        assert_eq!(got, no(422, "workspace_project_mismatch"));
+        let half = [file, ("projectId", project.as_str())];
+        let got = w.looks_at(&w.ben, "resolve", task, &half).await;
+        assert_eq!(got, no(422, "invalid_target"));
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn the_folder_of_a_private_parent_stays_private() {
+        let w = World::new().await;
+        let parent = w.task("Closed", "todo", &w.ann, true).await;
+        let child = w.task("Open", "todo", &w.ann, false).await;
+        w.run(
+            "UPDATE issues SET parent_id = ? WHERE id = ?",
+            &[&parent.to_string(), &child.to_string()],
+        )
+        .await;
+        let folder = w.folder_with("parent", &[("a.md", "Secret")]);
+        w.task_folder(parent, &folder).await;
+        let file = [("path", "a.md"), ("workspace", "execution")];
+        let shown = w.looks_at(&w.ann, "resolve", child, &file).await.unwrap();
+        assert_eq!(shown["workspaceKind"], "execution_workspace");
+        assert_eq!(shown["workspaceLabel"], "Task workspace");
+        let got = w.looks_at(&w.ben, "resolve", child, &file).await;
+        assert_eq!(got, no(422, "no_workspace"));
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn changed_files_are_those_git_names() {
+        let w = World::new().await;
+        let folder = w.folder_with("a", &[("a.md", "1"), ("sub/b.md", "2")]);
+        w.project_folder(w.project, &folder).await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let changed = [("mode", "changed")];
+        // The folder may lie below another repository, but not here.
+        let list = w.looks_at(&w.ann, "list", task, &changed).await.unwrap();
+        assert_eq!(list["state"], "unavailable");
+        assert_eq!(list["unavailableReason"], "changed_unavailable");
+        let noted = w.looks_noted("issue.file_resource_list").await;
+        assert_eq!(noted[0]["outcome"], "unavailable");
+
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&folder)
+            .status();
+        assert!(git.unwrap().success());
+        let list = w.looks_at(&w.ann, "list", task, &changed).await.unwrap();
+        assert_eq!(list["state"], "available");
+        assert_eq!(paths(&list), ["a.md", "sub/b.md"]);
+        let words = [("q", "B.MD"), ("limit", "1")];
+        let list = w.looks_at(&w.ann, "list", task, &words).await.unwrap();
+        assert_eq!(paths(&list), ["sub/b.md"]);
+        assert_eq!(list["query"]["q"], "B.MD");
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn a_list_says_why_it_is_empty() {
+        let w = World::new().await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let list = w.looks_at(&w.ann, "list", task, &[]).await.unwrap();
+        assert_eq!(list["unavailableReason"], "no_workspace");
+        for wrong in [
+            ("mode", "new"),
+            ("limit", "0"),
+            ("limit", "101"),
+            ("offset", "-1"),
+            ("q", "a\u{7}"),
+            ("workspace", "mine"),
+        ] {
+            let got = w.looks_at(&w.ann, "list", task, &[wrong]).await;
+            assert_eq!(got, no(422, "invalid_query"), "{wrong:?}");
+        }
+        let words = [("q", "é".repeat(65))];
+        let words = words
+            .each_ref()
+            .map(|(name, words)| (*name, words.as_str()));
+        let got = w.looks_at(&w.ann, "list", task, &words).await;
+        assert_eq!(got, no(422, "invalid_query"));
+        let noted = w.looks_noted("issue.file_resource_list_denied").await;
+        let last = noted.last().unwrap();
+        assert_eq!(last["workspaceSelector"], "auto");
+        assert_eq!(last["mode"], "all");
+        assert!(!last.to_string().contains('é'));
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn many_files_are_asked_for_at_once() {
+        let w = World::new().await;
+        let folder = w.folder_with("a", &[("docs/a.md", "1")]);
+        w.project_folder(w.project, &folder).await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let ask = |queries: Value| {
+            let (state, at) = (State(w.state.clone()), Path(task.to_string()));
+            let body = Json(json!({ "queries": queries }));
+            availability(state, w.ben.clone(), at, body)
+        };
+        let answer = ask(json!([
+            { "path": "docs/a.md" },
+            { "path": "./docs/a.md" },
+            { "path": "docs/" },
+            { "path": "none.md" },
+            { "path": "/home/someone/else.md" },
+        ]));
+        let answer = answer.await.unwrap().0;
+        let results = answer["results"].as_array().unwrap();
+        let brief = |one: &Value| {
+            let path = one["query"]["path"].as_str().unwrap().to_owned();
+            let why = one["unavailableReason"].as_str().unwrap_or_default();
+            (path, one["openable"] == true, why.to_owned())
+        };
+        let brief: Vec<_> = results.iter().map(brief).collect();
+        let is = |path: &str, open: bool, why: &str| (path.to_owned(), open, why.to_owned());
+        assert_eq!(
+            brief,
+            [
+                is("docs/a.md", true, ""),
+                is("docs/", true, ""),
+                is("none.md", false, "not_found"),
+                is("else.md", false, "invalid_path"),
+            ]
+        );
+        let noted = w.looks_noted("issue.file_resource_availability").await;
+        assert_eq!(noted[0]["requestedCount"], 5);
+        assert_eq!(noted[0]["openableCount"], 2);
+        let many = json!(vec![json!({ "path": "a" }); MOST_QUERIES + 1]);
+        for wrong in [many, json!([{}]), json!("a")] {
+            let err = ask(wrong).await.unwrap_err();
+            assert_eq!(code_of(&err), "invalid_availability_request");
+        }
+        w.clean_disk().await;
+    }
+
+    #[test]
+    fn who_looks_too_often_waits() {
+        let person = |user_id| Actor::Board {
+            user_id,
+            source: crate::auth::BoardSource::Session,
+            company_scope: None,
+            instance_admin: false,
+            memberships: Vec::new(),
+            read_only_companies: Vec::new(),
+            read_only: false,
+            restricted_key: false,
+        };
+        let (ann, ben) = (person(Uuid::new_v4()), person(Uuid::new_v4()));
+        let limit = Limit {
+            name: "test",
+            a_minute: 4,
+            at_once: 2,
+        };
+        let task = Uuid::new_v4();
+        let first = limit.take(&ann, task).unwrap();
+        let _second = limit.take(&ann, task).unwrap();
+        let err = limit.take(&ann, task).unwrap_err();
+        assert_eq!(code_of(&err), "concurrency_limited");
+        assert!(limit.take(&ben, task).is_ok());
+        assert!(limit.take(&ann, Uuid::new_v4()).is_ok());
+        drop(first);
+        drop(limit.take(&ann, task).unwrap());
+        let err = limit.take(&ann, task).unwrap_err();
+        assert_eq!(code_of(&err), "rate_limited");
+    }
 }

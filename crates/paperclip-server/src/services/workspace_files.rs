@@ -644,3 +644,253 @@ pub(crate) fn search_others<T>(
     }
     Ok(found)
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use uuid::Uuid;
+
+    struct Folders(PathBuf);
+
+    impl Drop for Folders {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Folders {
+        fn new() -> Self {
+            let top = std::env::temp_dir().join(format!("workspace-files-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(top.join("work")).unwrap();
+            Self(top.canonicalize().unwrap())
+        }
+
+        fn write(&self, path: &str, bytes: &[u8]) {
+            let path = self.0.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        fn place(&self, name: &str) -> Place {
+            let root = self.0.join(name);
+            let about = FilePlace {
+                kind: paperclip_db::workspace_files::OF_PROJECT,
+                id: Uuid::new_v4(),
+                project_id: None,
+                project_name: None,
+                provider: "local_fs".to_owned(),
+                label: "Main".to_owned(),
+                root: Some(root.to_string_lossy().into_owned()),
+            };
+            Place {
+                about,
+                root: Some(root),
+            }
+        }
+    }
+
+    fn why<T>(answer: Result<T, ApiError>) -> String {
+        match answer {
+            Ok(_) => "ok".to_owned(),
+            Err(ApiError::Detailed { code, .. }) => code,
+            Err(ApiError::NotFound(_)) => "not_found".to_owned(),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    fn page(words: Option<&str>, limit: usize, offset: usize) -> Page {
+        let words = words.map(str::to_owned);
+        Page {
+            words,
+            limit,
+            offset,
+        }
+    }
+
+    fn paths(list: &List) -> Vec<&str> {
+        let items = list.items.iter();
+        items
+            .map(|item| item["relativePath"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_path_stays_below_the_top() {
+        for (said, is) in [("a/./b//c", "a/b/c"), (" a/../b/ ", "b"), ("...", "...")] {
+            assert_eq!(relative(said).unwrap(), is);
+        }
+        let long = "a".repeat(MOST_PATH + 1);
+        for said in [
+            "",
+            " ",
+            "/etc/passwd",
+            "~/a",
+            "C:/a",
+            "c:a",
+            "a\\b",
+            "File:///a",
+            "a\0b",
+            &long,
+        ] {
+            assert_eq!(why(relative(said)), "invalid_path", "{said:?}");
+        }
+        for said in ["..", "a/../../b", ".", "a/.."] {
+            assert_eq!(why(relative(said)), "outside_workspace", "{said:?}");
+        }
+    }
+
+    #[test]
+    fn secrets_and_tools_are_hidden() {
+        for path in [
+            ".env",
+            "a/.ENV.local",
+            "a/server.pem",
+            ".ssh/config",
+            "id_rsa",
+            ".docker/config.json",
+            "a/.kube/config",
+            "x/.aws/a",
+        ] {
+            assert_eq!(hidden(path), Some("denied_secret"), "{path}");
+        }
+        for path in [".git/config", "a/node_modules/b", "Dist/a"] {
+            assert_eq!(hidden(path), Some("denied_path_segment"), "{path}");
+        }
+        for path in [
+            "env",
+            ".environment",
+            "a/config.json",
+            "distant/a",
+            "keys.md",
+        ] {
+            assert_eq!(hidden(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_link_leads_nowhere_else() {
+        let on = Folders::new();
+        on.write("outside/a.md", b"Secret");
+        on.write("work/.env", b"KEY=1");
+        on.write("work/docs/a.md", b"Hello");
+        let work = on.0.join("work");
+        symlink(on.0.join("outside"), work.join("out")).unwrap();
+        symlink(on.0.join("outside/a.md"), work.join("out.md")).unwrap();
+        symlink(".env", work.join("harmless.md")).unwrap();
+        symlink("docs", work.join("in")).unwrap();
+        std::fs::hard_link(on.0.join("outside/a.md"), work.join("hard.md")).unwrap();
+        let place = on.place("work");
+        for (path, is) in [
+            ("out/a.md", "outside_workspace"),
+            ("out.md", "outside_workspace"),
+            ("harmless.md", "denied_secret"),
+            ("hard.md", "not_regular_file"),
+            ("docs", "not_regular_file"),
+            ("none.md", "not_found"),
+            ("in/a.md", "ok"),
+        ] {
+            assert_eq!(why(place.look_at_file(path)), is, "{path}");
+        }
+        assert_eq!(why(place.look_at_folder("out")), "outside_workspace");
+        assert_eq!(why(place.look_at_folder("docs/a.md")), "not_directory");
+        assert_eq!(why(place.look_at_folder("in")), "ok");
+        // Links are in no list.
+        let all = place.list_all(&work, "", false, &page(None, 100, 0));
+        assert_eq!(paths(&all), ["hard.md", "docs/a.md"]);
+        let named = ["out.md", "out/a.md", "in/a.md", "docs/a.md", "../a", ".env"];
+        let named = named.map(str::to_owned).to_vec();
+        let named = place.list_named(named, &page(None, 100, 0));
+        assert_eq!(paths(&named), ["docs/a.md"]);
+    }
+
+    #[test]
+    fn a_file_is_shown_as_what_it_is() {
+        let on = Folders::new();
+        on.write("work/a.png", b"\x89PNG");
+        on.write("work/notes", "Grüße".as_bytes());
+        on.write("work/binary", b"a\0b");
+        on.write("work/wrong.txt", b"a\0b");
+        on.write("work/empty.md", b"");
+        on.write("work/big.txt", &vec![b'a'; MOST_TEXT as usize + 1]);
+        on.write("work/full.txt", &vec![b'a'; MOST_TEXT as usize]);
+        let place = on.place("work");
+        let look = |path: &str| place.look_at_file(path).unwrap();
+        let png = look("a.png").content().unwrap();
+        assert_eq!(png["content"]["encoding"], "base64");
+        assert_eq!(png["content"]["data"], STANDARD.encode(b"\x89PNG"));
+        assert_eq!(png["resource"]["previewKind"], "image");
+        let notes = look("notes").content().unwrap();
+        assert_eq!(notes["content"]["data"], "Grüße");
+        assert_eq!(look("empty.md").content().unwrap()["content"]["data"], "");
+        assert!(look("full.txt").content().is_ok());
+        for (path, is) in [
+            ("binary", "unsupported_content"),
+            ("wrong.txt", "binary_content"),
+            ("big.txt", "too_large"),
+        ] {
+            assert_eq!(look(path).shown["capabilities"]["download"], true);
+            assert_eq!(why(look(path).content()), is, "{path}");
+        }
+        let grows = look("notes");
+        on.write("work/notes", b"It is longer than it was before");
+        assert_eq!(why(grows.content()), "file_changed");
+    }
+
+    #[test]
+    fn lists_come_in_pages() {
+        let on = Folders::new();
+        for path in ["B.md", "a.md", "c/d.md", "c/e/f.md", "node_modules/x.js"] {
+            on.write(&format!("work/{path}"), b"1");
+        }
+        let (place, top) = (on.place("work"), on.0.join("work"));
+        let first = place.list_folder(&top, "", &page(None, 2, 0));
+        assert_eq!((paths(&first), first.truncated), (vec!["c", "a.md"], true));
+        let rest = place.list_folder(&top, "", &page(None, 2, 2));
+        assert_eq!((paths(&rest), rest.truncated), (vec!["B.md"], false));
+        let below = place.list_folder(&top.join("c"), "c", &page(None, 9, 0));
+        assert_eq!(paths(&below), ["c/e", "c/d.md"]);
+
+        let all = place.list_all(&top, "", false, &page(None, 3, 0));
+        assert_eq!(
+            (paths(&all), all.truncated),
+            (vec!["a.md", "B.md", "c/d.md"], true)
+        );
+        let some = place.list_all(&top, "", false, &page(Some("c/"), 9, 1));
+        assert_eq!((paths(&some), some.truncated), (vec!["c/e/f.md"], false));
+
+        let file = File::options().write(true).open(top.join("c/d.md"));
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        file.unwrap().set_modified(later).unwrap();
+        let newest = place.list_all(&top, "", true, &page(None, 1, 0));
+        assert_eq!(paths(&newest), ["c/d.md"]);
+    }
+
+    #[test]
+    fn only_one_other_project_may_have_it() {
+        let on = Folders::new();
+        on.write("one/a.md", b"1");
+        on.write("one/b.md", b"1");
+        on.write("two/b.md", b"1");
+        let places = || vec![on.place("one"), on.place("two")];
+        let look = |path: &'static str| move |place: &Place| place.look_at_file(path);
+        let found = search_others(places(), look("a.md")).unwrap();
+        assert!(found.unwrap().0.root.unwrap().ends_with("one"));
+        assert!(search_others(places(), look("c.md")).unwrap().is_none());
+        assert_eq!(
+            why(search_others(places(), look("b.md"))),
+            "ambiguous_workspace_path"
+        );
+        // Of its own the first one counts.
+        let own = search(places(), true, look("b.md")).unwrap();
+        assert!(
+            matches!(own, Search::Found(place, _) if place.about.root.as_ref().is_some_and(|root| root.ends_with("/one")))
+        );
+        let mut remote = on.place("one");
+        remote.root = None;
+        let own = search(vec![remote.clone()], true, look("b.md")).unwrap();
+        assert!(matches!(own, Search::NoneHere(Some(_))));
+        let own = search(vec![remote], false, look("b.md")).unwrap();
+        assert!(matches!(own, Search::Elsewhere(_)));
+    }
+}
