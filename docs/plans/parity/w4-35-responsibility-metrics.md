@@ -1,6 +1,6 @@
 # W4-35 What a responsibility is measured by
 
-Status: running, written 2026-12-25. Four routes on `/responsibilities/:id/metrics`: `GET`, `PUT`,
+Status: landed 2026-12-25 (written 2026-12-25). Four routes on `/responsibilities/:id/metrics`: `GET`, `PUT`,
 `PATCH|DELETE /:metricId`, `POST /:metricId/readings`. TS: `routes/responsibility-metrics.ts`,
 `services/responsibility-metrics.ts`, `services/responsibility-metric-store.ts`,
 `packages/shared/src/responsibility-metrics.ts`. Follows W4-30.

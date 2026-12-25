@@ -1,6 +1,6 @@
 # W4-30, W4-08 Work under a responsibility
 
-Status: running, written 2026-12-25. Four operations on `/responsibilities/:id`: `POST file`, `POST unfile`,
+Status: landed 2026-12-25 (written 2026-12-25). Four operations on `/responsibilities/:id`: `POST file`, `POST unfile`,
 `POST delegate`, `GET runs`. TS: `routes/responsibilities.ts`, `routes/responsibility-runs.ts`,
 `routes/responsibility-owner.ts`, `services/responsibilities.ts`, `services/responsibility-runs.ts`.
 

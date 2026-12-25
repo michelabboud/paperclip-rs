@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Projects, tasks, routines and skills can be filed under a responsibility,
+  and taken out again. An agent can be given a task there, or the whole
+  responsibility, and one can see what ran for it.
+- A responsibility has a history of its readings, and up to two more metrics
+  beside its own. An agent that works under it can record a reading.
+- The activity feed failed for agents that work for a named person. It works
+  again.
 - One list shows all that waits for a person: approvals, questions, decisions,
   reviews, blocked work, failed runs, budgets and more. Each entry says why it
   is there and what can be done.
