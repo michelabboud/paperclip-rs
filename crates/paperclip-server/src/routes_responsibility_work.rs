@@ -1,0 +1,813 @@
+//! Filing work under a responsibility, handing it to an agent, and what ran
+//! for it (W4-30, W4-08; TS `routes/responsibilities.ts`,
+//! `routes/responsibility-runs.ts`). Plan:
+//! `docs/plans/parity/w4-30-responsibility-work.md`.
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use paperclip_db::StoreError;
+use paperclip_db::responsibility_work::{Delegation, MoveFrom, WorkKind};
+use paperclip_domain::{AgentStatus, Issue};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::Actor;
+use crate::error::ApiError;
+use crate::routes_access::can_assign_agent;
+use crate::routes_cases::actor_values;
+use crate::routes_issues::sync_issue_title_description;
+use crate::routes_privacy::note_change;
+use crate::routes_responsibility::{LoadedResponsibility, assert_enabled, load_responsibility};
+use crate::services::authorization::{issue_creator, require_read_scope};
+use crate::services::heartbeat;
+
+const MOST_ITEMS: usize = 50;
+const MOST_TITLE: usize = 200;
+const MOST_TEXT: usize = 10_000;
+const RUNS: i64 = 8;
+const MOST_RUNS: i64 = 20;
+
+type Answer = Result<Json<Value>, ApiError>;
+
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route("/api/responsibilities/{id}/file", post(file))
+        .route("/api/responsibilities/{id}/unfile", post(unfile))
+        .route("/api/responsibilities/{id}/delegate", post(delegate))
+        .route("/api/responsibilities/{id}/runs", get(runs))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ItemKind {
+    Project,
+    Task,
+    Routine,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Item {
+    kind: ItemKind,
+    id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FileBody {
+    items: Vec<Item>,
+    move_from: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnfileBody {
+    items: Vec<Item>,
+}
+
+/// How the agent works with the person.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    PlanWithMe,
+    PrepareIDecide,
+    HandleAndTellMe,
+    OwnFromNowOn,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DelegateBody {
+    title: String,
+    instructions: Option<String>,
+    assignee_agent_id: Uuid,
+    mode: Mode,
+    project_id: Option<Uuid>,
+}
+
+fn sent<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, ApiError> {
+    serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))
+}
+
+fn work(items: &[Item]) -> Result<Vec<(WorkKind, Uuid)>, ApiError> {
+    if items.is_empty() || items.len() > MOST_ITEMS {
+        return Err(ApiError::validation(format!(
+            "items must name 1 to {MOST_ITEMS} things"
+        )));
+    }
+    let named = items.iter().map(|item| {
+        let kind = match item.kind {
+            ItemKind::Project => WorkKind::Project,
+            ItemKind::Task => WorkKind::Task,
+            ItemKind::Routine => WorkKind::Routine,
+        };
+        (kind, item.id)
+    });
+    Ok(named.collect())
+}
+
+/// What the store names as missing is told by that name.
+fn named_missing(err: StoreError) -> ApiError {
+    match err {
+        StoreError::NotFound(what) => ApiError::not_found(what),
+        other => ApiError::from(other),
+    }
+}
+
+/// Load it for its owner, who alone may change it.
+async fn owned(
+    state: &AppState,
+    actor: &Actor,
+    id: &str,
+) -> Result<(Uuid, LoadedResponsibility), ApiError> {
+    assert_enabled(state).await?;
+    let loaded = load_responsibility(state, actor, id, true).await?;
+    Ok((id_of(id)?, loaded))
+}
+
+fn id_of(id: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(id).map_err(|_| ApiError::not_found("Responsibility not found"))
+}
+
+/// What a link stands for, as the activity log says it.
+fn target(link: &Value) -> Value {
+    let kinds = [
+        (WorkKind::Project, "projectId"),
+        (WorkKind::Task, "issueId"),
+        (WorkKind::Routine, "routineId"),
+    ];
+    let found = kinds.iter().find(|(_, key)| link[*key].is_string());
+    let (kind, id) = found.map_or(("skill", &link["skillId"]), |(kind, key)| {
+        (kind.as_str(), &link[*key])
+    });
+    json!({ "linkId": link["id"], "targetType": kind, "targetId": id })
+}
+
+async fn note_unfiled(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    links: &[Value],
+    moved_to: Option<Uuid>,
+) {
+    for link in links {
+        let from = link["responsibilityId"].as_str();
+        let Some(from) = from.and_then(|id| id.parse().ok()) else {
+            continue;
+        };
+        let mut details = target(link);
+        if let Some(to) = moved_to {
+            details["movedToResponsibilityId"] = json!(to);
+        }
+        let on = ("responsibility", from);
+        note_change(
+            state,
+            actor,
+            company,
+            "responsibility.unlinked",
+            on,
+            &details,
+        )
+        .await;
+    }
+}
+
+async fn file(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Answer {
+    let (id, loaded) = owned(&state, &actor, &id).await?;
+    let company = loaded.company_id;
+    let body: FileBody = sent(body)?;
+    let work = work(&body.items)?;
+    let from = match body.move_from.as_deref() {
+        None => MoveFrom::Nowhere,
+        Some("all") => MoveFrom::All,
+        Some(source) => {
+            let wrong = || ApiError::validation("moveFrom must be a UUID or \"all\"");
+            let source = Uuid::parse_str(source).map_err(|_| wrong())?;
+            let missing = || ApiError::not_found("Responsibility to move from not found");
+            let row = state.store.get_responsibility(source).await;
+            let row = row.map_err(|err| match err {
+                StoreError::NotFound(_) => missing(),
+                other => ApiError::from(other),
+            })?;
+            let is_theirs =
+                row["companyId"] == json!(company) && row["ownerUserId"] == loaded.owner.as_str();
+            if !is_theirs {
+                return Err(missing());
+            }
+            MoveFrom::One(source)
+        }
+    };
+    let scope = require_read_scope(&actor)?;
+    let done = state
+        .store
+        .file_responsibility_work(company, id, &work, from, &scope)
+        .await
+        .map_err(named_missing)?;
+    for (link, _) in done.filed.iter().filter(|(_, is_new)| *is_new) {
+        let (action, on) = ("responsibility.linked", ("responsibility", id));
+        note_change(&state, &actor, company, action, on, &target(link)).await;
+    }
+    note_unfiled(&state, &actor, company, &done.unfiled, Some(id)).await;
+    let filed = done.filed.iter();
+    let filed = filed.map(|(link, is_new)| json!({ "link": link, "created": is_new }));
+    Ok(Json(json!({
+        "filed": filed.collect::<Vec<_>>(),
+        "unfiled": done.unfiled,
+    })))
+}
+
+async fn unfile(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Answer {
+    let (id, loaded) = owned(&state, &actor, &id).await?;
+    let company = loaded.company_id;
+    let body: UnfileBody = sent(body)?;
+    let work = work(&body.items)?;
+    let store = &state.store;
+    let unfiled = store.unfile_responsibility_work(company, id, &work).await?;
+    note_unfiled(&state, &actor, company, &unfiled, None).await;
+    Ok(Json(json!({ "unfiled": unfiled })))
+}
+
+async fn delegate(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (id, loaded) = owned(&state, &actor, &id).await?;
+    let company = loaded.company_id;
+    let body: DelegateBody = sent(body)?;
+    let title = body.title.trim();
+    if title.is_empty() || title.chars().count() > MOST_TITLE {
+        return Err(ApiError::validation(format!(
+            "title must have 1 to {MOST_TITLE} characters"
+        )));
+    }
+    let instructions = body.instructions.as_deref().unwrap_or_default().trim();
+    if instructions.chars().count() > MOST_TEXT {
+        return Err(ApiError::validation(format!(
+            "instructions must have at most {MOST_TEXT} characters"
+        )));
+    }
+    if loaded.row["status"] != "active" {
+        return Err(ApiError::validation(
+            "Confirm this responsibility before handing work to an agent under it",
+        ));
+    }
+    let agent = body.assignee_agent_id;
+    if !can_assign_agent(&state, &actor, company, agent).await? {
+        return Err(ApiError::forbidden("You cannot assign work to this agent"));
+    }
+    assert_works(&state, company, agent).await?;
+    if let Some(project) = body.project_id {
+        let scope = require_read_scope(&actor)?;
+        let is_there = state.store.project_readable(company, &scope, project);
+        if !is_there.await? {
+            return Err(ApiError::not_found("Project not found"));
+        }
+    }
+    let by = issue_creator(&actor);
+    let new = Delegation {
+        responsibility: id,
+        project: body.project_id,
+        title,
+        description: &description(body.mode, &loaded.row, instructions),
+        agent,
+        takes_over: body.mode == Mode::OwnFromNowOn,
+        by: &by,
+    };
+    let (issue, link) = state.store.delegate_responsibility(company, &new).await?;
+    tell(&state, &actor, &loaded, &issue, &link, new.takes_over).await;
+    let issue =
+        serde_json::to_value(&issue).map_err(|err| ApiError::internal(format!("issue: {err}")))?;
+    let answer = json!({ "issue": issue, "link": link });
+    Ok((StatusCode::CREATED, Json(answer)))
+}
+
+/// Work can wait for an agent that is paused, not for one that was not hired
+/// or is gone.
+async fn assert_works(state: &AppState, company: Uuid, agent: Uuid) -> Result<(), ApiError> {
+    let missing = || ApiError::not_found("Agent not found");
+    let agent = match state.store.get_agent(agent).await {
+        Ok(agent) if agent.company_id == company => agent,
+        Ok(_) | Err(StoreError::NotFound(_)) => return Err(missing()),
+        Err(err) => return Err(err.into()),
+    };
+    match agent.status {
+        AgentStatus::PendingApproval => Err(ApiError::conflict(
+            "Cannot assign work to pending approval agents",
+        )),
+        AgentStatus::Terminated => Err(ApiError::conflict(
+            "Cannot assign work to terminated agents",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The task is there: log it and wake the agent. What fails here is not worth
+/// a second task.
+async fn tell(
+    state: &AppState,
+    actor: &Actor,
+    loaded: &LoadedResponsibility,
+    issue: &Issue,
+    link: &Value,
+    takes_over: bool,
+) {
+    if let Err(err) = sync_issue_title_description(state, issue).await {
+        tracing::error!(?err, issue = %issue.id, "references of a delegated task not kept");
+    }
+    let company = issue.company_id;
+    let details =
+        json!({ "identifier": issue.identifier, "assigneeAgentId": issue.assignee_agent_id });
+    let on = ("issue", issue.id);
+    note_change(state, actor, company, "issue.created", on, &details).await;
+    let agent = issue.assignee_agent_id;
+    let mut details = json!({
+        "issueId": issue.id,
+        "identifier": issue.identifier,
+        "linkId": link["id"],
+        "assigneeAgentId": agent,
+    });
+    if takes_over && loaded.row["runByAgentId"] != json!(agent) {
+        details["fromRunByAgentId"] = loaded.row["runByAgentId"].clone();
+        details["toRunByAgentId"] = json!(agent);
+    }
+    if let Some(id) = loaded.row["id"].as_str().and_then(|id| id.parse().ok()) {
+        let (action, on) = ("responsibility.delegated", ("responsibility", id));
+        note_change(state, actor, company, action, on, &details).await;
+    }
+    let Some(agent) = agent else {
+        return;
+    };
+    let payload = json!({
+        "issueId": issue.id,
+        "reason": "issue_assigned",
+        "mutation": "create",
+        "source": "responsibility.delegate",
+    });
+    let (kind, user, _) = actor_values(actor);
+    let woken = heartbeat::wake(
+        &state.store,
+        company,
+        agent,
+        Some(issue.id),
+        "assignment",
+        &payload,
+        None,
+        Some(kind),
+        user.as_deref(),
+    );
+    if let Err(err) = woken.await {
+        tracing::warn!(%err, %agent, issue = %issue.id, "agent not woken for a delegated task");
+    }
+}
+
+/// What the agent reads (TS `buildDelegationDescription`).
+fn description(mode: Mode, row: &Value, instructions: &str) -> String {
+    let how = match mode {
+        Mode::PlanWithMe => {
+            "Plan this with me. Propose a plan and wait for my approval before you do any of the work."
+        }
+        Mode::PrepareIDecide => {
+            "Prepare this and let me decide. Do the preparation, then bring the decision back to me. Do not make the decision yourself."
+        }
+        Mode::HandleAndTellMe => {
+            "Handle this end to end. Tell me when it is done and what you did."
+        }
+        Mode::OwnFromNowOn => {
+            "Own this from now on as a standing duty. You now run this responsibility: set up whatever recurring routine it needs, file that routine under this responsibility, keep its metric current, and tell me what you set up."
+        }
+    };
+    let said = |key: &str| row[key].as_str().map(str::trim).unwrap_or_default();
+    let mut lines = vec![
+        format!("**How to work:** {how}"),
+        String::new(),
+        format!("**Responsibility:** {}", said("title")),
+    ];
+    if !said("standard").is_empty() {
+        lines.push(format!("**What good looks like:** {}", said("standard")));
+    }
+    if mode == Mode::OwnFromNowOn {
+        let at = format!("/api/responsibilities/{}", said("id"));
+        lines.push(String::new());
+        lines.push(format!(
+            "To file a routine under this responsibility, link it with `POST {at}/links` and \
+             `{{ \"routineId\": \"<routine id>\" }}`."
+        ));
+        let name = said("metricName");
+        if !name.is_empty() && said("metricKind") == "yes_no" {
+            lines.push(format!(
+                "To report whether \"{name}\" holds, send `PATCH {at}` with \
+                 `{{ \"metricCurrent\": true }}` or `{{ \"metricCurrent\": false }}`."
+            ));
+        } else if !name.is_empty() {
+            lines.push(format!(
+                "To report the latest {name}, send `PATCH {at}` with \
+                 `{{ \"metricCurrent\": <number> }}`."
+            ));
+        }
+    }
+    if !instructions.is_empty() {
+        let more = ["", "**Instructions:**", "", instructions];
+        lines.extend(more.map(str::to_owned));
+    }
+    lines.join("\n")
+}
+
+async fn runs(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Answer {
+    assert_enabled(&state).await?;
+    let loaded = load_responsibility(&state, &actor, &id, false).await?;
+    let id = id_of(&id)?;
+    let limit = limit(query.get("limit").map(String::as_str));
+    let scope = require_read_scope(&actor)?;
+    let runs = state
+        .store
+        .responsibility_runs(loaded.company_id, id, &scope, limit)
+        .await?;
+    Ok(Json(json!({
+        "responsibilityId": id,
+        "runs": runs,
+        "limit": limit,
+    })))
+}
+
+/// As much of it as is a number, like `parseInt`.
+fn limit(asked: Option<&str>) -> i64 {
+    let asked = asked.unwrap_or_default().trim_start();
+    let (sign, digits) = match asked.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, asked.strip_prefix('+').unwrap_or(asked)),
+    };
+    let end = digits
+        .find(|one: char| !one.is_ascii_digit())
+        .unwrap_or(digits.len());
+    if end == 0 {
+        return RUNS;
+    }
+    // More digits than fit are more than the most.
+    let number: i64 = digits[..end].parse().unwrap_or(i64::MAX);
+    number.saturating_mul(sign).clamp(1, MOST_RUNS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes_issues::board_user_id;
+    use crate::routes_summary_slots::tests::{World, id_in, status_of};
+
+    impl World {
+        async fn duties_on(&self) {
+            let on = json!({ "enableResponsibilities": true });
+            let store = &self.state.store;
+            store.set_instance_experimental(&on).await.unwrap();
+        }
+
+        async fn duty(&self, of: &Actor, title: &str, status: &str) -> Uuid {
+            let new = json!({ "title": title, "status": status, "standard": "Every day" });
+            let store = &self.state.store;
+            let made = store.create_responsibility(self.company, &board_user_id(of), &new);
+            id_in(&made.await.unwrap()["id"])
+        }
+
+        async fn routine(&self) -> Uuid {
+            let id = Uuid::now_v7();
+            self.run(
+                "INSERT INTO routines (id, company_id, title, created_at, updated_at) \
+                 VALUES (?, ?, 'Weekly', '2026-01-01', '2026-01-01')",
+                &[&id.to_string(), &self.company.to_string()],
+            )
+            .await;
+            id
+        }
+
+        async fn put_under(&self, by: &Actor, duty: Uuid, body: Value) -> Answer {
+            let state = State(self.state.clone());
+            file(state, by.clone(), Path(duty.to_string()), Json(body)).await
+        }
+
+        async fn put_out(&self, by: &Actor, duty: Uuid, body: Value) -> Answer {
+            let state = State(self.state.clone());
+            unfile(state, by.clone(), Path(duty.to_string()), Json(body)).await
+        }
+
+        async fn hand_over(&self, by: &Actor, duty: Uuid, body: Value) -> Result<Value, ApiError> {
+            let state = State(self.state.clone());
+            let made = delegate(state, by.clone(), Path(duty.to_string()), Json(body)).await;
+            made.map(|(_, Json(made))| made)
+        }
+
+        async fn ran_for(&self, by: &Actor, duty: Uuid, limit: &str) -> Answer {
+            let state = State(self.state.clone());
+            let query = HashMap::from([("limit".to_owned(), limit.to_owned())]);
+            runs(state, by.clone(), Path(duty.to_string()), Query(query)).await
+        }
+
+        /// The tasks, projects and routines under it.
+        async fn under(&self, duty: Uuid) -> Vec<String> {
+            let store = &self.state.store;
+            let links = store.list_responsibility_links(duty).await.unwrap();
+            let id = |link: &Value| target(link)["targetId"].as_str().unwrap().to_owned();
+            links.iter().map(id).collect()
+        }
+
+        /// The agent, in a run on this task that works for `person`.
+        async fn at_work(&self, task: Uuid, person: &Actor) -> Actor {
+            let run = self.failed_run(self.writer, Some(task)).await;
+            self.run(
+                "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?",
+                &[&run],
+            )
+            .await;
+            Actor::Agent {
+                agent_id: self.writer,
+                company_id: self.company,
+                responsible_user_id: board_user_id(person),
+                run_id: Some(run.parse().unwrap()),
+                relayed_human_user_id: None,
+            }
+        }
+    }
+
+    fn item(kind: &str, id: Uuid) -> Value {
+        json!({ "kind": kind, "id": id })
+    }
+
+    #[tokio::test]
+    async fn work_is_filed_and_moved() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let one = w.duty(&w.ann, "One", "active").await;
+        let two = w.duty(&w.ann, "Two", "proposed").await;
+        let past = w.duty(&w.ann, "Past", "let_go").await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let routine = w.routine().await;
+        let items = json!([
+            item("task", task),
+            item("routine", routine),
+            item("project", w.project),
+        ]);
+        let body = json!({ "items": items });
+        for duty in [one, past] {
+            let done = w.put_under(&w.ann, duty, body.clone()).await.unwrap();
+            assert_eq!(done["filed"].as_array().unwrap().len(), 3);
+            assert_eq!(done["filed"][0]["created"], true);
+            assert_eq!(done["unfiled"], json!([]));
+        }
+        let again = w.put_under(&w.ann, one, body.clone()).await.unwrap();
+        assert_eq!(again["filed"][0]["created"], false);
+
+        // To another one, out of all that are still alive.
+        let body = json!({ "items": items, "moveFrom": "all" });
+        let moved = w.put_under(&w.ann, two, body).await.unwrap();
+        assert_eq!(moved["unfiled"].as_array().unwrap().len(), 3);
+        assert_eq!(moved["unfiled"][0]["responsibilityId"], json!(one));
+        assert!(w.under(one).await.is_empty());
+        assert_eq!(
+            (w.under(two).await.len(), w.under(past).await.len()),
+            (3, 3)
+        );
+        // And back from this one alone. From itself nothing moves.
+        for (to, from) in [(one, two), (one, one)] {
+            let body = json!({ "items": [item("task", task)], "moveFrom": from });
+            let _ = w.put_under(&w.ann, to, body).await.unwrap();
+        }
+        assert_eq!(w.under(one).await, [task.to_string()]);
+        assert_eq!(w.under(two).await.len(), 2);
+
+        let body = json!({ "items": [item("task", task), item("routine", routine)] });
+        let gone = w.put_out(&w.ann, one, body).await.unwrap();
+        assert_eq!(gone["unfiled"].as_array().unwrap().len(), 1);
+        assert!(w.under(one).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_its_owner_files_and_only_what_they_can_read() {
+        let w = World::new().await;
+        let duty = w.duty(&w.ann, "Hers", "active").await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let own = w.task("His", "todo", &w.ben, true).await;
+        let body = |item: Value| json!({ "items": [item] });
+        let off = w.put_under(&w.ann, duty, body(item("task", task))).await;
+        assert_eq!(status_of(off), 404);
+        w.duties_on().await;
+
+        // Nothing is filed when one of them cannot be read.
+        let items = json!([item("task", task), item("task", own)]);
+        let done = w.put_under(&w.ann, duty, json!({ "items": items })).await;
+        assert_eq!(status_of(done), 404);
+        assert!(w.under(duty).await.is_empty());
+
+        let agent = w.at_work(task, &w.ann).await;
+        for by in [&w.ben, &agent] {
+            let open = || body(item("task", task));
+            assert_eq!(status_of(w.put_under(by, duty, open()).await), 403);
+            assert_eq!(status_of(w.put_out(by, duty, open()).await), 403);
+        }
+        let his = w.duty(&w.ben, "His", "active").await;
+        let from = json!({ "items": [item("task", task)], "moveFrom": his });
+        assert_eq!(status_of(w.put_under(&w.ann, duty, from).await), 404);
+        for bad in [
+            json!({ "items": [] }),
+            json!({ "items": vec![item("task", task); 51] }),
+            json!({ "items": [item("skill", task)] }),
+            json!({ "items": [item("task", task)], "moveFrom": "some" }),
+            json!({ "items": [item("task", task)], "more": 1 }),
+        ] {
+            assert_eq!(status_of(w.put_under(&w.ann, duty, bad).await), 422);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_gets_a_task_under_it() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let duty = w.duty(&w.ann, "Mail", "active").await;
+        let body = |mode: &str| {
+            json!({
+                "title": " Answer ", "instructions": "Be kind", "mode": mode,
+                "assigneeAgentId": w.writer, "projectId": w.project,
+            })
+        };
+        // An operator may not give work to agents.
+        assert_eq!(
+            status_of(w.hand_over(&w.ann, duty, body("plan_with_me")).await),
+            403
+        );
+        w.run(
+            "UPDATE company_memberships SET membership_role = 'admin' WHERE principal_id = ?",
+            &[&board_user_id(&w.ann)],
+        )
+        .await;
+        let made = w.hand_over(&w.ann, duty, body("own_from_now_on")).await;
+        let made = made.unwrap();
+        let issue = &made["issue"];
+        assert_eq!(issue["title"], "Answer");
+        assert_eq!(issue["status"], "todo");
+        assert_eq!(issue["assigneeAgentId"], json!(w.writer));
+        assert_eq!(issue["responsibleUserId"], json!(board_user_id(&w.ann)));
+        let told = issue["description"].as_str().unwrap();
+        assert!(told.starts_with("**How to work:** Own this from now on"));
+        assert!(told.contains(&format!("POST /api/responsibilities/{duty}/links")));
+        assert!(told.ends_with("**Instructions:**\n\nBe kind"));
+        assert_eq!(w.under(duty).await, [issue["id"].as_str().unwrap()]);
+        let store = &w.state.store;
+        let row = store.get_responsibility(duty).await.unwrap();
+        assert_eq!(row["runByAgentId"], json!(w.writer));
+        let run = store.claim_next_run(w.writer).await.unwrap().unwrap();
+        assert_eq!(json!(run.issue_id), issue["id"]);
+
+        let idea = w.duty(&w.ann, "Idea", "proposed").await;
+        assert_eq!(
+            status_of(w.hand_over(&w.ann, idea, body("plan_with_me")).await),
+            422
+        );
+        for (wrong, status) in [
+            (json!({ "title": " " }), 422),
+            (json!({ "mode": "other" }), 422),
+            (json!({ "projectId": Uuid::now_v7() }), 404),
+            (json!({ "assigneeAgentId": Uuid::now_v7() }), 404),
+        ] {
+            let mut body = body("plan_with_me");
+            for (key, value) in wrong.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            assert_eq!(status_of(w.hand_over(&w.ann, duty, body).await), status);
+        }
+        w.run("UPDATE agents SET status = 'terminated'", &[]).await;
+        assert_eq!(
+            status_of(w.hand_over(&w.ann, duty, body("plan_with_me")).await),
+            409
+        );
+    }
+
+    #[tokio::test]
+    async fn its_runs_are_those_of_its_work() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let duty = w.duty(&w.ann, "Hers", "active").await;
+        let empty = w.ran_for(&w.ann, duty, "").await.unwrap();
+        assert_eq!(
+            empty.0,
+            json!({ "responsibilityId": duty, "runs": [], "limit": 8 })
+        );
+
+        let (filed, made) = (
+            w.task("Filed", "todo", &w.ann, false).await,
+            w.task("Made", "todo", &w.ann, false).await,
+        );
+        let private = w.task("His", "todo", &w.ben, true).await;
+        let other = w.task("Other", "todo", &w.ann, false).await;
+        let routine = w.routine().await;
+        w.run(
+            "INSERT INTO routine_runs (id, company_id, routine_id, source, triggered_at, \
+             linked_issue_id, created_at, updated_at) \
+             VALUES ('r', ?, ?, 'schedule', '2026-01-01', ?, '2026-01-01', '2026-01-01')",
+            &[
+                &w.company.to_string(),
+                &routine.to_string(),
+                &made.to_string(),
+            ],
+        )
+        .await;
+        let mut ran = Vec::new();
+        for task in [filed, made, private, other] {
+            ran.push(w.failed_run(w.writer, Some(task)).await);
+        }
+        // As if it had been open when it was filed.
+        w.run(
+            "INSERT INTO responsibility_links (id, company_id, responsibility_id, issue_id, \
+             created_at) VALUES ('l', ?, ?, ?, '2026-01-01')",
+            &[
+                &w.company.to_string(),
+                &duty.to_string(),
+                &private.to_string(),
+            ],
+        )
+        .await;
+        let items = json!([item("task", filed), item("routine", routine)]);
+        let body = json!({ "items": items });
+        let _ = w.put_under(&w.ann, duty, body).await.unwrap();
+        let shown = |answer: &Value| -> Vec<(String, Value)> {
+            let runs = answer["runs"].as_array().unwrap().iter();
+            runs.map(|run| {
+                (
+                    run["id"].as_str().unwrap().to_owned(),
+                    run["routineId"].clone(),
+                )
+            })
+            .collect()
+        };
+        let seen = shown(&w.ran_for(&w.ann, duty, "500").await.unwrap());
+        assert_eq!(
+            seen,
+            [
+                (ran[1].clone(), json!(routine)),
+                (ran[0].clone(), Value::Null),
+            ]
+        );
+        assert_eq!(shown(&w.ran_for(&w.ann, duty, "0").await.unwrap()).len(), 1);
+
+        // The agent sees it when she directed the run, not when Ben did.
+        let agent = w.at_work(other, &w.ann).await;
+        assert_eq!(shown(&w.ran_for(&agent, duty, "").await.unwrap()).len(), 2);
+        let agent = w.at_work(private, &w.ben).await;
+        assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 404);
+        // Nor when it works for her on a task of his.
+        let agent = w.at_work(private, &w.ann).await;
+        assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 403);
+        assert_eq!(status_of(w.ran_for(&w.ben, duty, "").await), 404);
+    }
+
+    #[tokio::test]
+    async fn the_log_of_a_dashboard_is_for_its_owner() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let duty = w.duty(&w.ann, "Hers", "active").await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let body = json!({ "items": [item("task", task)] });
+        let _ = w.put_under(&w.ann, duty, body).await.unwrap();
+        for (by, seen) in [(&w.ann, 1), (&w.ben, 0)] {
+            let scope = require_read_scope(by).unwrap();
+            let log = w.state.store.list_activity(w.company, &scope, 50).await;
+            let log = log.unwrap();
+            let its = log.iter().filter(|one| one["entityId"] == json!(duty));
+            assert_eq!(its.count(), seen);
+        }
+    }
+
+    #[test]
+    fn a_limit_is_read_like_a_number() {
+        for (asked, limit_of) in [
+            (None, 8),
+            (Some("nope"), 8),
+            (Some("0"), 1),
+            (Some("-3"), 1),
+            (Some("3.5"), 3),
+            (Some(" 12x"), 12),
+            (Some("99999999999999999999"), 20),
+        ] {
+            assert_eq!(limit(asked), limit_of, "{asked:?}");
+        }
+    }
+}

@@ -35,6 +35,7 @@ pub mod project_repositories;
 pub mod project_workspaces;
 pub mod queued_comments;
 pub mod resource_visibility;
+pub mod responsibility_work;
 pub mod routine_changes;
 pub mod routine_dispatch;
 pub mod routine_env;

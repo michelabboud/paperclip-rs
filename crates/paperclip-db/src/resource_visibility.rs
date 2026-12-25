@@ -444,6 +444,23 @@ fn summary_place_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
     }
 }
 
+/// Whose dashboard this is on. It is private, for administrators too (TS
+/// `dashboardActivityCondition`).
+fn dashboard_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
+    let person = match scope {
+        // The caller let it through before.
+        ReadScope::System => None,
+        // The dashboards of the local operator are kept under the empty id.
+        ReadScope::Admin(id) if id == "local-board" => Some(Uuid::nil().to_string()),
+        ReadScope::Admin(id) | ReadScope::User(id) => Some(id.clone()),
+        ReadScope::Agent { on_behalf_of, .. } => on_behalf_of.clone(),
+    };
+    ReadCondition {
+        sql: format!("COALESCE({alias}.owner_user_id = ?, FALSE)"),
+        binds: vec![person.unwrap_or_default()],
+    }
+}
+
 /// Who may see an activity entry: whoever may read what it is about.
 /// Entries about other things are the caller's to judge.
 pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
@@ -509,6 +526,18 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
             "summary_slots s",
             "s",
             summary_place_condition("s", scope),
+        ),
+        (
+            "responsibility",
+            "responsibilities rs",
+            "rs",
+            dashboard_condition("rs", scope),
+        ),
+        (
+            "responsibility_area",
+            "responsibility_areas ra",
+            "ra",
+            dashboard_condition("ra", scope),
         ),
     ];
     let mut kinds = Vec::new();

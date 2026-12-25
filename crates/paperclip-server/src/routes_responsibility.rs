@@ -10,22 +10,13 @@
 //! it`; a requested `ownerUserId` mismatch answers 404. Agent
 //! writes are ALL deferred loud (403 before the store; no
 //! `onBehalfOfUserId` / directed-run substrate in Rust). Agent
-//! reads are company-scoped with an explicit `ownerUserId` on
-//! lists, or any owner row in their own company on get/detail
-//! (recorded bounded divergence D3). Deferred loud with no
+//! reads are for the dashboard of the person who directed the
+//! run ([`dashboard_owner`]). Deferred loud with no
 //! route: overview totals/loose, detail embeds, rollups, metric
 //! history, agent changes.
 //!
-//! Phase 11 S7-F2 entry audit (gap-fix): `lookup` read ships
-//! (`GET /companies/{cid}/responsibility-links/lookup`, board
-//! leg via `resolve_list_owner`; agent leg 403 loud — the
-//! directed-run/person substrate `dashboardOwner` needs is
-//! absent). `file`/`unfile` stay DEFERRED loud: bodies need
-//! `agentActsForResponsibilityOwner` + dashboard-version change
-//! recording (absent substrate). `delegate` stays DEFERRED loud:
-//! body needs `access.decide` + issue-create/wakeup wiring
-//! (absent substrate). No route is registered for the deferred
-//! three, so they answer the loud 404 fallback — never a stub.
+//! `file`, `unfile`, `delegate` and `runs` are in
+//! `routes_responsibility_work` (W4-30, W4-08).
 //!
 //! Shapes (S1.3): rows are the store's camelCase rows with the
 //! effective metric kind resolved plus additive `health` +
@@ -59,8 +50,10 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::responsibility_bars as bars;
 use crate::services::authorization::{
-    blank_hidden_references, names_readable_project, readable_projects, require_read_scope,
+    agent_person, blank_hidden_references, names_readable_project, readable_projects,
+    require_read_scope,
 };
+use crate::services::trust_preset::agent_has_standard_trust;
 
 const OWNER_WRITE_MESSAGE: &str = "Only the person who owns this responsibility can change it";
 const MAX_LONG_TEXT_CHARS: usize = 10_000;
@@ -113,7 +106,7 @@ fn fmt_now() -> String {
 // -- gates ---------------------------------------------------------------------
 
 /// Flag check FIRST on every S1 route (contract section 2.3).
-async fn assert_enabled(state: &AppState) -> Result<(), ApiError> {
+pub(crate) async fn assert_enabled(state: &AppState) -> Result<(), ApiError> {
     let settings = state.store.get_instance_settings().await?;
     let enabled = settings
         .get("experimental")
@@ -149,26 +142,53 @@ fn parse_uuid(raw: &str, label: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found(format!("{label} not found")))
 }
 
-/// List owner resolution: board defaults to itself (requested
-/// mismatch -> 404); agents must name the owner explicitly
-/// (upstream `dashboardOwner` directed-run rule, bounded).
-fn resolve_list_owner(actor: &Actor, requested: Option<&str>) -> Result<String, ApiError> {
-    match actor {
-        Actor::Board { user_id, .. } => {
-            let own = user_id.to_string();
-            match requested {
-                Some(req) if req != own => Err(ApiError::not_found("Dashboard item not found")),
-                _ => Ok(own),
+/// Whose dashboard this is about (TS `dashboardOwner`): the signed-in
+/// person's own, or for an agent that of the person who directed its run. A run
+/// that only works for somebody sees none.
+pub(crate) async fn dashboard_owner(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    requested: Option<&str>,
+) -> Result<String, ApiError> {
+    let store = &state.store;
+    let owner = match actor {
+        Actor::Board { user_id, .. } => Some(user_id.to_string()),
+        Actor::Agent {
+            agent_id,
+            responsible_user_id,
+            run_id,
+            ..
+        } => {
+            if !agent_has_standard_trust(store, company, *agent_id, *run_id).await? {
+                return Err(ApiError::forbidden(
+                    "Responsibilities are outside this agent's authorization boundary",
+                ));
+            }
+            match (agent_person(responsible_user_id), run_id) {
+                (Some(person), Some(run))
+                    if store
+                        .find_membership(company, "user", &person)
+                        .await?
+                        .is_some_and(|row| row["status"] == "active")
+                        && store
+                            .run_directed_by(company, *agent_id, *run, &person)
+                            .await? =>
+                {
+                    Some(person)
+                }
+                _ => None,
             }
         }
-        Actor::Agent { .. } => match requested {
-            Some(req) if !req.trim().is_empty() => Ok(req.trim().to_owned()),
-            _ => Err(ApiError::forbidden(
-                "A personal dashboard requires a user or a run directed by that user",
-            )),
-        },
-        Actor::None => Err(ApiError::unauthorized("authentication required")),
+        Actor::None => return Err(ApiError::unauthorized("authentication required")),
+    };
+    let owner = owner.ok_or_else(|| {
+        ApiError::forbidden("A personal dashboard requires a user or a run directed by that user")
+    })?;
+    if requested.is_some_and(|requested| requested != owner) {
+        return Err(ApiError::not_found("Dashboard item not found"));
     }
+    Ok(owner)
 }
 
 fn query_bool(params: &HashMap<String, String>, key: &str) -> Result<bool, ApiError> {
@@ -502,7 +522,13 @@ async fn list_areas(
     assert_enabled(&state).await?;
     let company_id = parse_company(&cid)?;
     actor.require_company(company_id)?;
-    let owner = resolve_list_owner(&actor, params.get("ownerUserId").map(String::as_str))?;
+    let owner = dashboard_owner(
+        &state,
+        &actor,
+        company_id,
+        params.get("ownerUserId").map(String::as_str),
+    )
+    .await?;
     let include_archived = query_bool(&params, "includeArchived")?;
     let rows = state
         .store
@@ -744,13 +770,13 @@ async fn delete_area(
 
 // -- responsibility loaders -------------------------------------------------------
 
-struct LoadedResponsibility {
-    row: Value,
-    company_id: Uuid,
-    owner: String,
+pub(crate) struct LoadedResponsibility {
+    pub(crate) row: Value,
+    pub(crate) company_id: Uuid,
+    pub(crate) owner: String,
 }
 
-async fn load_responsibility(
+pub(crate) async fn load_responsibility(
     state: &AppState,
     actor: &Actor,
     raw_id: &str,
@@ -776,7 +802,9 @@ async fn load_responsibility(
         Actor::Agent { .. } if write => {
             return Err(ApiError::forbidden("board access required"));
         }
-        _ => {}
+        _ => {
+            dashboard_owner(state, actor, company_id, Some(&owner)).await?;
+        }
     }
     Ok(LoadedResponsibility {
         row,
@@ -1295,7 +1323,13 @@ async fn list_responsibilities(
     assert_enabled(&state).await?;
     let company_id = parse_company(&cid)?;
     actor.require_company(company_id)?;
-    let owner = resolve_list_owner(&actor, params.get("ownerUserId").map(String::as_str))?;
+    let owner = dashboard_owner(
+        &state,
+        &actor,
+        company_id,
+        params.get("ownerUserId").map(String::as_str),
+    )
+    .await?;
     let include_let_go = query_bool(&params, "includeLetGo")?;
     let rows = state
         .store
@@ -1406,11 +1440,7 @@ async fn get_responsibility(
 /// under, directly or (task/routine) through its project — port
 /// of upstream `responsibilities.ts:596-604` + service `lookup`
 /// (`responsibilities.ts:1751-1787`). Owner = `dashboardOwner`
-/// without a requested owner: board own id; agents 403 loud
-/// (directed-run substrate absent, Phase 10 D3 shape via
-/// `resolve_list_owner`). Target visibility scope conditions
-/// collapse to the company check for board readers (Phase 10
-/// D3 recorded divergence). Direct pool reads: no pinned store
+/// without a requested owner. Direct pool reads: no pinned store
 /// op covers target assertion or the joined lookup (header
 /// precedent `load_area_by_id`).
 async fn lookup_responsibility_links(
@@ -1422,7 +1452,7 @@ async fn lookup_responsibility_links(
     assert_enabled(&state).await?;
     let company_id = parse_company(&cid)?;
     actor.require_company(company_id)?;
-    let owner = resolve_list_owner(&actor, None)?;
+    let owner = dashboard_owner(&state, &actor, company_id, None).await?;
 
     // Exactly one target id (upstream zod refine).
     let present: Vec<(&str, &str)> = [
@@ -2420,13 +2450,13 @@ mod tests {
             );
         }
 
-        // Agent of the same company may read any owner's row.
+        // An agent that nobody directed reads no dashboard.
         let (status, body) = send(
             router.clone(),
             agent_request(Method::GET, &resp_uri(&their_id), &seed.key_a, None),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 
         // Agent of another company: 404 everywhere.
         let (status, _) = send(
@@ -2511,7 +2541,7 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri} {body}");
         }
 
-        // Agent list needs an explicit owner; with one it reads.
+        // Nor a list, whoever it names.
         let (status, body) = send(
             router.clone(),
             agent_request(Method::GET, &resps_uri(seed.company_a), &seed.key_a, None),
@@ -2528,8 +2558,7 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["proposed"].as_array().expect("proposed").len(), 1);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     }
 
     #[tokio::test]
