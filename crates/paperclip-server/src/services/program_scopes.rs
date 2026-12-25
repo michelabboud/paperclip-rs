@@ -32,6 +32,10 @@ impl Scopes {
         {
             return Err(format!("unknown board key scope {name:?}"));
         }
+        // Else a limit that got lost on the way would be none.
+        if let Some((name, _)) = said.iter().find(|(_, value)| value.is_null()) {
+            return Err(format!("scopes.{name} must be a list of names"));
+        }
         Self::read(&Value::Object(said.clone()))
             .ok_or_else(|| "scopes.channels and scopes.actions must be lists of names".to_owned())
     }
@@ -206,6 +210,8 @@ mod tests {
         assert!(Scopes::sent(r#"{"actions":[""]}"#).is_err());
         let unknown = json!({ "projects": ["x"] });
         assert!(Scopes::said(unknown.as_object().unwrap()).is_err());
+        let lost = json!({ "actions": null });
+        assert!(Scopes::said(lost.as_object().unwrap()).is_err());
         let known = json!({ "actions": ["x"] });
         let known = Scopes::said(known.as_object().unwrap()).unwrap();
         assert_eq!(Scopes::stored(&known.to_string()), Ok(Some(known)));

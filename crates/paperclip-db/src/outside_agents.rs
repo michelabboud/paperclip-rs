@@ -38,6 +38,8 @@ pub struct NewOutsider<'a> {
     pub name: &'a str,
     pub role: AgentRole,
     pub created_by: &'a str,
+    /// Whether an agent with the first name is meant by the second.
+    pub is_name_of: fn(&str, &str) -> bool,
 }
 
 /// A key for it, of which only the hash is kept.
@@ -171,16 +173,25 @@ async fn make_on(
     company: Uuid,
     new: &NewOutsider<'_>,
 ) -> StoreResult<Uuid> {
-    // Two that connect at once by the same name are one agent.
-    let same: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM agents WHERE company_id = ? AND status <> 'terminated' \
-         AND LOWER(TRIM(name)) = LOWER(?)",
+    let approves: i64 = sqlx::query_scalar(
+        "SELECT require_board_approval_for_new_agents FROM companies WHERE id = ?",
     )
     .bind(company.to_string())
-    .bind(new.name.to_owned())
     .fetch_one(&mut *conn)
     .await?;
-    if same > 0 {
+    if approves != 0 {
+        return Err(StoreError::Conflict(
+            "Direct agent creation requires board approval.".to_owned(),
+        ));
+    }
+    // Two that connect at once by the same name are one agent.
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM agents WHERE company_id = ? AND status <> 'terminated'",
+    )
+    .bind(company.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    if names.iter().any(|name| (new.is_name_of)(name, new.name)) {
         return Err(StoreError::Conflict(format!(
             "An agent {} was made just now. Connect again.",
             new.name

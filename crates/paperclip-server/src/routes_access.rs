@@ -111,6 +111,7 @@ use crate::config::Config;
 use crate::error::ApiError;
 use crate::routes_agent_instructions::require_host_right;
 use crate::services::agent_instructions::{Owner, synced};
+use crate::services::programs::Caller;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -3648,10 +3649,11 @@ async fn delete_board_key(
 /// a key that no longer resolves live answers the same 422.
 async fn revoke_current_key(
     State(state): State<AppState>,
-    actor: Actor,
+    caller: Caller,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let actor_user = match &actor {
+    // Any key can be given up, a limited one too.
+    let actor_user = match &caller.actor {
         Actor::Board {
             user_id,
             source: BoardSource::BoardKey,

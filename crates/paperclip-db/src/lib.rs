@@ -12480,9 +12480,10 @@ impl Store {
                 return Self::get_run_on(conn, parse_uuid("run_id", &run_id)?).await;
             }
         }
-        // Before a pause is looked at, which would keep the start for later.
-        if source != "timer" && !outside_agents::starts_on(&mut *conn, company_id, agent_id).await?
-        {
+        // Before a pause is looked at, which would keep the start for later. To
+        // check a task out starts nobody: the agent is at it already.
+        let starts = source != "timer" && admission != WakeAdmission::Checkout;
+        if starts && !outside_agents::starts_on(&mut *conn, company_id, agent_id).await? {
             return Err(StoreError::NotStartedByOthers);
         }
         if let Some(iid) = issue_id {

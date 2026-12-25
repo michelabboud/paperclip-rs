@@ -165,7 +165,7 @@ pub fn redact_text(text: &str) -> String {
 
 /// How the keys of known services begin (TS `SECRET_TEXT_HINTS`), and how much
 /// has to follow at least.
-const KNOWN_KEYS: [(&str, usize); 22] = [
+const KNOWN_KEYS: [(&str, usize); 25] = [
     ("sk-", 12),
     ("sk_live_", 12),
     ("sk_test_", 12),
@@ -187,8 +187,11 @@ const KNOWN_KEYS: [(&str, usize); 22] = [
     ("npm_", 30),
     ("hf_", 30),
     ("lin_api_", 30),
-    // One of ours.
+    // Ours.
     ("pcp_board_", 40),
+    ("pcp_claim_", 40),
+    ("pcp_cli_auth_", 40),
+    ("pcp_invite_", 40),
 ];
 
 /// Whether a whole word is the key of a known service. "sk-" also begins names
@@ -465,12 +468,28 @@ mod tests {
             "task-management-of-2026-and-more",
             "sk-learn-pipelines-everywhere",
             "ghp_short",
+            "pcp_invite_people_to_the_company",
             "ASIA-PACIFIC-SALES-REPORT",
             "pc_of_the_team_in_the_other_building",
             "a_ghp_abcdefghijklmnopqrstuvwxyz",
             "Zahlen für Übersicht",
         ] {
             assert_eq!(redact_text(plain), plain);
+        }
+    }
+
+    #[test]
+    fn our_own_keys_are_found_too() {
+        let secret = "0123456789abcdef".repeat(4);
+        for begins in [
+            "pc_",
+            "pcp_board_",
+            "pcp_claim_",
+            "pcp_cli_auth_",
+            "pcp_invite_",
+        ] {
+            let said = redact_text(&format!("It is {begins}{secret}."));
+            assert_eq!(said, "It is ***REDACTED***.", "{begins}");
         }
     }
 

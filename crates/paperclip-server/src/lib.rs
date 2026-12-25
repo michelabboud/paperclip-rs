@@ -640,7 +640,14 @@ async fn require_auth(
         return next.run(request).await;
     }
     let (mut parts, body) = request.into_parts();
-    match <Actor as FromRequestParts<AppState>>::from_request_parts(&mut parts, &state).await {
+    // An address for programs looks at the limits of a key by itself.
+    let actor = if services::programs::is_for_programs(&method, &path) {
+        let known = auth::actor_of_program(&state, &mut parts).await;
+        known.map(|(actor, _)| actor)
+    } else {
+        <Actor as FromRequestParts<AppState>>::from_request_parts(&mut parts, &state).await
+    };
+    match actor {
         Ok(Actor::None) => ApiError::unauthorized("authentication required").into_response(),
         Ok(_) => next.run(Request::from_parts(parts, body)).await,
         Err(err) => err.into_response(),

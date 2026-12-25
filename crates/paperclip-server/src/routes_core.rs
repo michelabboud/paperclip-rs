@@ -2057,6 +2057,19 @@ pub(crate) async fn agent_wakeup(
             Some(&actor_id),
         )
         .await;
+    if matches!(wake, Err(paperclip_db::StoreError::NotStartedByOthers)) {
+        // As it was set to, which is no error (TS `buildSkippedWakeupResponse`).
+        let told = json!({
+            "status": "skipped",
+            "reason": "wakeup_skipped",
+            "message": "Wakeup was skipped.",
+            "issueId": issue_id,
+            "executionRunId": null,
+            "executionAgentId": null,
+            "executionAgentName": null,
+        });
+        return Ok((StatusCode::ACCEPTED, Json(told)));
+    }
     let run = ApiError::with_tree_access(&state, &actor, agent.company_id, wake).await?;
     // A run from before has other things to do first, or did it already.
     let is_new = fmt_time(run.created_at) >= fmt_time(accepted_at);

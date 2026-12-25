@@ -679,8 +679,12 @@ async fn begin_recovery(state: &AppState, new: &Issue, next: &str) {
             Err(err) => Err(err),
         };
     }
-    if let Err(err) = woken {
-        tracing::warn!(%err, issue = %new.id, "nobody was woken for a task made for a monitor");
+    match woken {
+        // It finds the task by itself.
+        Ok(()) | Err(StoreError::NotStartedByOthers) => {}
+        Err(err) => {
+            tracing::warn!(%err, issue = %new.id, "nobody was woken for a task made for a monitor");
+        }
     }
 }
 

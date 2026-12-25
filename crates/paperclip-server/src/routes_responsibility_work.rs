@@ -394,8 +394,12 @@ pub(crate) async fn wake_assigned(state: &AppState, actor: &Actor, issue: &Issue
         Some(kind),
         user.as_deref(),
     );
-    if let Err(err) = woken.await {
-        tracing::warn!(%err, %agent, issue = %issue.id, source, "agent not woken for a new task");
+    match woken.await {
+        // It finds the task by itself.
+        Ok(_) | Err(StoreError::NotStartedByOthers) => {}
+        Err(err) => {
+            tracing::warn!(%err, %agent, issue = %issue.id, source, "agent not woken for a new task");
+        }
     }
 }
 

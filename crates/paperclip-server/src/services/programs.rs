@@ -4,7 +4,7 @@
 
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use paperclip_db::outside_agents::CompanyCard;
 use paperclip_domain::{Agent, AgentStatus};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,27 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource, KeyLimits, actor_of_program};
 use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
+
+/// The addresses for programs, which are the only ones that a limited key gets
+/// to. Each of them asks for a [`Caller`] and says what it does.
+const FOR_PROGRAMS: [(Method, &str); 5] = [
+    (Method::GET, "/api/whoami"),
+    (Method::GET, "/api/companies/resolve-default"),
+    (Method::POST, "/api/companies/{}/agents/connect"),
+    (Method::PATCH, "/api/companies/{}/agent-identity-policy"),
+    (Method::POST, "/api/cli-auth/revoke-current"),
+];
+
+pub(crate) fn is_for_programs(method: &Method, path: &str) -> bool {
+    FOR_PROGRAMS.iter().any(|(does, shape)| {
+        does == method
+            && path.split('/').count() == shape.split('/').count()
+            && path
+                .split('/')
+                .zip(shape.split('/'))
+                .all(|(part, wanted)| part == wanted || (wanted == "{}" && !part.is_empty()))
+    })
+}
 
 /// By which names programs may work in a company.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,13 +161,14 @@ pub(crate) fn scope_denied(why: &str) -> ApiError {
 }
 
 fn is_named(agent: &Agent, name: &str) -> bool {
-    let name = name.trim().to_lowercase();
-    agent.name.trim().to_lowercase() == name || url_key(agent) == name
+    is_name_of(&agent.name, name) || agent.id.to_string() == name.trim().to_lowercase()
 }
 
-/// The name of an agent in an address (TS `deriveAgentUrlKey`).
-fn url_key(agent: &Agent) -> String {
-    normalize_agent_url_key(&agent.name).unwrap_or_else(|| agent.id.to_string())
+/// Whether an agent called `theirs` is meant by `name`, which can be as in its
+/// address (TS `deriveAgentUrlKey`).
+pub(crate) fn is_name_of(theirs: &str, name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    theirs.trim().to_lowercase() == name || normalize_agent_url_key(theirs).as_ref() == Some(&name)
 }
 
 /// The agent of a company with this name that has not been let go.

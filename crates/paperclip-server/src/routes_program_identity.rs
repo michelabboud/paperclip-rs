@@ -22,7 +22,7 @@ use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
 use crate::services::agent_files::to_the_end;
 use crate::services::built_in_skills;
-use crate::services::programs::{Caller, IdentityPolicy, agent_named};
+use crate::services::programs::{Caller, IdentityPolicy, agent_named, is_name_of};
 
 /// The company that is made for whoever begins on their own machine without
 /// one.
@@ -248,6 +248,7 @@ async fn connect(
             name: &name,
             role,
             created_by: &person,
+            is_name_of,
         });
         let (agent, key_id) = state.store.connect_agent(company, agent, &key).await?;
         let agent = state.store.get_agent(agent).await?;
@@ -454,6 +455,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(runs, 0);
+    }
+
+    /// Through all that is before an address.
+    async fn asks(
+        w: &World,
+        key: Option<&str>,
+        (method, path): (&str, &str),
+        body: Value,
+    ) -> (u16, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("content-type", "application/json");
+        if let Some(key) = key {
+            request = request.header("authorization", format!("Bearer {key}"));
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        let app = crate::app(w.state.clone());
+        let answer = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        let status = answer.status().as_u16();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let body = serde_json::from_slice(&body.unwrap()).unwrap_or_default();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn a_limited_key_gets_to_the_addresses_for_programs() {
+        let w = World::new().await;
+        let scopes = json!({ "actions": ["agents.connect"] });
+        let key = w.limited_key(Some(scopes), None).await;
+        let me = asks(&w, Some(&key), ("GET", "/api/whoami"), json!({})).await;
+        assert_eq!((me.0, &me.1["companyPrefix"]), (200, &json!("SUM")));
+        let at = format!("/api/companies/{}/agents/connect", w.company);
+        let new = json!({ "name": "Tool" });
+        let told = asks(&w, Some(&key), ("POST", &at), new).await;
+        assert_eq!(told.0, 201, "{}", told.1);
+        // Everything else is closed to it, and says so before it is looked for.
+        for path in ["agents", "agents/connect", "nothing"] {
+            let at = format!("/api/companies/{}/{path}", w.company);
+            let got = asks(&w, Some(&key), ("GET", &at), json!({})).await;
+            assert_eq!(got.0, 403, "{path}");
+        }
+        let wrong = Some("pcp_board_x");
+        for key in [Some("x"), wrong] {
+            let got = asks(&w, key, ("GET", "/api/whoami"), json!({})).await;
+            assert_eq!(got.0, 401);
+        }
+        // It can be given up by whoever has it.
+        let at = ("POST", "/api/cli-auth/revoke-current");
+        assert_eq!(asks(&w, Some(&key), at, json!({})).await.0, 200);
+        let gone = asks(&w, Some(&key), ("GET", "/api/whoami"), json!({})).await;
+        assert_eq!(gone.0, 401);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_nobody_starts_checks_out_its_tasks() {
+        let w = World::new().await;
+        let told = w.connects(&plain(&w.ann), json!({ "name": "Tool" })).await;
+        let told = told.unwrap();
+        let (agent, key) = (id_in(&told["agentId"]), told["apiKey"].as_str().unwrap());
+        for by in ["agent", "person"] {
+            let new = json!({ "title": "Build it", "assigneeAgentId": agent });
+            let task = w.files_task(&w.ann, new).await;
+            let at = format!("/api/issues/{task}/checkout");
+            let person = w.limited_key(None, None).await;
+            let (key, body) = match by {
+                "agent" => (key, json!({})),
+                _ => (person.as_str(), json!({ "agentId": agent })),
+            };
+            let got = asks(&w, Some(key), ("POST", &at), body).await;
+            assert_eq!(got.0, 200, "{by}: {}", got.1);
+            let status = w.state.store.get_issue(task).await.unwrap().status;
+            assert_eq!(status.as_str(), "in_progress");
+        }
+        // To start it is another matter.
+        let at = format!("/api/agents/{agent}/wakeup");
+        let person = w.limited_key(None, None).await;
+        let got = asks(&w, Some(&person), ("POST", &at), json!({})).await;
+        assert_eq!((got.0, &got.1["status"]), (202, &json!("skipped")));
     }
 
     #[tokio::test]
