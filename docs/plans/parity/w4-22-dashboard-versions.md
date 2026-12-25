@@ -41,3 +41,5 @@ back any of the last 30.
 - **V-l** Unlike TS, a deletion by an agent saves a version and names it, like its other changes.
 - **V-m** A restore files projects, tasks and routines as they were, also those that the person cannot read now. The
   reading routes still hide them.
+- **V-n** A reading by an agent names a person in the log only when that person directed the run. TS names the owner
+  also when the run only works for them.
