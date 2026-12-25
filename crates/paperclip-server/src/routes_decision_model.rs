@@ -8,6 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use paperclip_db::decision_model::{DecisionSettings, NewDecisionSettings};
+use paperclip_db::resource_visibility::ReadScope;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
