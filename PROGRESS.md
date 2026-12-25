@@ -708,3 +708,6 @@
   seven stale migration-count tests at 74. Sixteen plans remain
   blocked on prerequisite tables. Rust scenarios 10/10. See
   docs/handoffs/2026-12-17-handoff-parity-lanes-2.md.
+- 2026-12-25 — the settings of agents have a history and can go back
+  to earlier versions (P15). Reviewed; all tests but the seven stale
+  migration pins pass.

@@ -29,16 +29,19 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
 - GitHub: sign-ins are renewed, a project has repositories chosen from a
   list, the server fetches them for runs, and a person can choose a
   private one for a single task (W2-41 T4). Landed 2026-12-25 (572ceda).
-  New projects that begin with repositories: lane/p36-new-projects,
-  review accepted, in test.
-- The latest migration here is 0130.
+  New projects that begin with repositories: landed (c720df0).
+- P15 history of agent settings, plan
+  docs/plans/parity/p15-agent-settings-history.md: landed 2026-12-25.
+- P16 instruction files of agents: lane/p16-agent-instructions, all four
+  steps built, review accepted, in test. Its plan is on that lane.
+- The latest migration here is 0131 (0132 comes with P16).
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
 ## Next frontier
 
 Sources: docs/plans/parity/wave-{2,4,5}-split.md and the residuals in
-each plan's build record. Running: P36, its last step. Then P16 (no plan file), then the W4 cluster (w4-02/w4-03 plans exist;
+each plan's build record. Running: P16, in test. Then W4-19 (built-in agents), then the W4 cluster (w4-02/w4-03 plans exist;
 w4-30/35/36/37 need plans), deferred b/c slices, remaining wave 5
 (W5-01..19, W5-21, W5-22; W5-01, W5-07 and W5-19 have no
 prerequisites). FINAL PHASE (user-mandated): about 10 scenarios,
@@ -72,6 +75,6 @@ before the next slice builds on it.
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
   crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0130.
+  0131.
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.
