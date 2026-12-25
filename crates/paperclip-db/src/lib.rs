@@ -4606,6 +4606,7 @@ impl Store {
                 blockers.push(*blocker);
             }
         }
+        task_blockers::refuse_circle_on(conn, company_id, id, &blockers).await?;
         for blocker in &blockers {
             Self::validate_same_company_ref_tx(
                 conn,
@@ -4616,7 +4617,6 @@ impl Store {
             )
             .await?;
         }
-        task_blockers::refuse_circle_on(conn, company_id, id, &blockers).await?;
         let stamp = fmt_time(now());
         // Allocate the number in-tx (tx variant of
         // `allocate_issue_number`); the identifier unique is the
