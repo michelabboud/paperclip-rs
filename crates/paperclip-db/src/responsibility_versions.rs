@@ -772,13 +772,22 @@ struct Back<'a> {
 impl Back<'_> {
     async fn put(&mut self, target: &Snapshot, current: &Snapshot) -> StoreResult<()> {
         // Which area each of the version is now. A name that another area
-        // holds can be free once all others are in place.
+        // holds can be free once others are in place, so this goes on as long
+        // as that helps.
         let mut places: HashMap<String, String> = HashMap::new();
-        let mut waiting = Vec::new();
-        for area in &target.areas {
-            match self.put_area(area, false).await? {
-                Some(place) => drop(places.insert(area.id.clone(), place)),
-                None => waiting.push(area),
+        let mut waiting: Vec<&Area> = target.areas.iter().collect();
+        loop {
+            let mut left = Vec::new();
+            for area in &waiting {
+                match self.put_area(area, false).await? {
+                    Some(place) => drop(places.insert(area.id.clone(), place)),
+                    None => left.push(*area),
+                }
+            }
+            let is_stuck = left.len() == waiting.len();
+            waiting = left;
+            if is_stuck {
+                break;
             }
         }
         for area in waiting {

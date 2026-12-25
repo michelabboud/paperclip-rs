@@ -376,35 +376,36 @@ mod tests {
         w.duties_on().await;
         let store = &w.state.store;
         let mut made = Vec::new();
-        for (title, area) in [("Mail", "Office"), ("Roses", "Home")] {
+        for (title, area) in [("Mail", "Office"), ("Dust", "Home"), ("Roses", "Garden")] {
             let new = json!({ "title": title, "areaTitle": area });
             made.push(seen(w.makes(&w.ann, new).await).await.1);
         }
         let list = w.all_versions(&w.ann).await.unwrap();
         let first = list["versions"][0]["id"].as_str().unwrap().to_owned();
-        // Office goes, and Home takes its name.
-        let (office, home) = (&made[0]["areaId"], &made[1]["areaId"]);
+        // Office goes, and each of the others takes the name before its own.
+        let office = &made[0]["areaId"];
         let (state, path) = (State(w.state.clone()), Path(id_in(office).to_string()));
         let query = Query(HashMap::new());
         let _ = delete_area(state, w.ann.clone(), path, query)
             .await
             .unwrap();
-        w.run(
+        for (row, sql) in made[1..].iter().zip([
             "UPDATE responsibility_areas SET title = 'Office' WHERE id = ?",
-            &[&id_in(home).to_string()],
-        )
-        .await;
+            "UPDATE responsibility_areas SET title = 'Home' WHERE id = ?",
+        ]) {
+            w.run(sql, &[&id_in(&row["areaId"]).to_string()]).await;
+        }
         let _ = w.back_to(&w.ann, &first).await.unwrap();
         let areas = store
             .list_responsibility_areas(w.company, &board_user_id(&w.ann), false)
             .await
             .unwrap();
-        for (row, title) in made.iter().zip(["Office", "Home"]) {
+        for (row, title) in made.iter().zip(["Office", "Home", "Garden"]) {
             let row = store.get_responsibility(id_in(&row["id"])).await.unwrap();
             let area = areas.iter().find(|area| area["id"] == row["areaId"]);
             assert_eq!(area.unwrap()["title"], title);
         }
-        assert_eq!(areas.len(), 2);
+        assert_eq!(areas.len(), 3);
     }
 
     #[tokio::test]
