@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(code(end(&w, Some(&told["ownerId"])).await), 200);
         // It is not his any more.
         assert_eq!(code(end(&w, Some(&told["ownerId"])).await), 409);
-        begin(&w, json!({})).await.unwrap();
+        let _ = begin(&w, json!({})).await.unwrap();
         assert_eq!(code(begin(&w, idle).await), 409);
         for bad in [
             json!({ "ttlMs": 0 }),
