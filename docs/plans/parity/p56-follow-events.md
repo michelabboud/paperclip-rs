@@ -1,6 +1,6 @@
 # P56 · Programs follow what happens in channels
 
-Status: running. Written 2026-12-25. Mode: production. Fourth part of what programs from outside need. TS:
+Status: landed 2026-12-25 (3509859). Written 2026-12-25. Mode: production. Fourth part of what programs from outside need. TS:
 `services/headless-board-event-stream.ts`, `GET /events/wait` and `/events/stream` in `routes/headless-queues-events.ts`.
 
 **Goal.** A program waits for the next thing that happens, or gets all as a stream, and misses nothing when it comes back.

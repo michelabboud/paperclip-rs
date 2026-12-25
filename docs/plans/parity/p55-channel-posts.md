@@ -1,6 +1,6 @@
 # P55 · Posts and tasks in channels, and the log of events
 
-Status: running. Written 2026-12-25. Mode: production. Third part of what programs from outside need. TS: `services/headless-post-group-commit.ts`,
+Status: landed 2026-12-25 (3509859). Written 2026-12-25. Mode: production. Third part of what programs from outside need. TS: `services/headless-post-group-commit.ts`,
 `createChannelPost` and `listChannelThreads` in `services/headless-channels.ts`, `services/headless-board-events-write.ts`.
 
 **Goal.** A program files something in a channel with one call: a mere post, or a task that somebody takes up. It lists what is in a channel.
