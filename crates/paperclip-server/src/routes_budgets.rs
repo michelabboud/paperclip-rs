@@ -737,6 +737,13 @@ mod tests {
             rows.into_iter().map(read).collect()
         }
 
+        /// The program of a run is there.
+        async fn launched(&self, run: Uuid) {
+            let store = &self.state.store;
+            let filed = store.append_run_event(run, "spawn", None, None, None, None);
+            filed.await.unwrap();
+        }
+
         async fn status_of_run(&self, run: Uuid) -> HeartbeatRunStatus {
             self.state.store.get_run(run).await.unwrap().status
         }
@@ -757,6 +764,7 @@ mod tests {
         let begun = store.claim_next_run(w.writer).await.unwrap().unwrap();
         assert_eq!(begun.id, runs[0].1);
         assert_eq!(w.admits(&begun).await, Admission::Yes);
+        w.launched(begun.id).await;
         w.spends(10, false).await;
         w.judged().await;
         for (_, run) in &runs {
@@ -781,6 +789,122 @@ mod tests {
         // Once more nothing is repeated.
         w.budget(("agent", w.writer), 30, json!({})).await;
         assert_eq!(w.after(runs[0].1).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn who_speaks_to_an_agent_without_money_does_not_end_its_task() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        w.budget(("agent", w.writer), 10, json!({})).await;
+        let task = w.task("Work", "in_progress", &w.ann, false).await;
+        let first = w.waiting(task).await;
+        store.claim_next_run(w.writer).await.unwrap().unwrap();
+        w.launched(first).await;
+        w.spends(10, false).await;
+        w.judged().await;
+        assert_eq!(w.status_of_agent().await, AgentStatus::Paused);
+        let second = w.waiting(task).await;
+        let done = run_once(store, &Registry::new(), w.writer, None, None).await;
+        let done = done.unwrap().unwrap();
+        assert_eq!(done.run.id, second);
+        assert!(done.budget_blocked);
+        assert_eq!(done.run.status, HeartbeatRunStatus::Cancelled);
+        assert_eq!(done.run.error.as_deref(), Some("budget_exceeded"));
+        w.budget(("agent", w.writer), 20, json!({})).await;
+        // The newer one says more, and one is enough.
+        assert_eq!(w.after(second).await.len(), 1);
+        assert!(w.after(first).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_that_was_taken_back_before_it_began_is_in_nobodys_way() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        w.budget(("agent", w.writer), 10, json!({})).await;
+        let task = w.task("Work", "in_progress", &w.ann, false).await;
+        let first = w.waiting(task).await;
+        w.spends(10, false).await;
+        w.judged().await;
+        let second = w.waiting(task).await;
+        store.claim_next_run(w.writer).await.unwrap().unwrap();
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'cancelled' WHERE id = ?",
+            &[&second.to_string()],
+        )
+        .await;
+        w.budget(("agent", w.writer), 20, json!({})).await;
+        assert_eq!(w.after(first).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_raise_starts_only_what_the_server_starts_and_what_is_not_done() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        for (what, change) in [
+            (
+                "of a program outside",
+                "UPDATE heartbeat_runs SET invocation_source = 'checkout'",
+            ),
+            (
+                "nobody starts it",
+                r#"UPDATE agents SET runtime_config = '{"heartbeat":{"wakeOnDemand":false}}'"#,
+            ),
+        ] {
+            let before = "UPDATE agents SET runtime_config = '{}'";
+            w.run(before, &[]).await;
+            w.run("DELETE FROM cost_events", &[]).await;
+            w.budget(("agent", w.writer), 10, json!({})).await;
+            let task = w.task(what, "in_progress", &w.ann, false).await;
+            let run = w.waiting(task).await;
+            w.run(change, &[]).await;
+            w.spends(10, false).await;
+            w.judged().await;
+            let stopped = HeartbeatRunStatus::Cancelled;
+            assert_eq!(w.status_of_run(run).await, stopped, "{what}");
+            w.budget(("agent", w.writer), 20, json!({})).await;
+            assert!(w.after(run).await.is_empty(), "{what}");
+        }
+        // Its program was done in that moment.
+        w.run("UPDATE agents SET runtime_config = '{}'", &[]).await;
+        w.run("DELETE FROM cost_events", &[]).await;
+        w.budget(("agent", w.writer), 10, json!({})).await;
+        let task = w.task("Done", "in_progress", &w.ann, false).await;
+        let id = w.waiting(task).await;
+        let run = store.claim_next_run(w.writer).await.unwrap().unwrap();
+        assert_eq!(run.id, id);
+        let ids = [id.to_string(), task.to_string()];
+        w.run(
+            "UPDATE issues SET checkout_run_id = ?, execution_run_id = ? WHERE id = ?",
+            &[&ids[0], &ids[0], &ids[1]],
+        )
+        .await;
+        let (run, _) = store.admit_heartbeat_execution(&run).await.unwrap();
+        w.launched(id).await;
+        w.spends(10, false).await;
+        w.judged().await;
+        let end = paperclip_db::RunSettlement {
+            exit_code: Some(0),
+            ..Default::default()
+        };
+        let done = HeartbeatRunStatus::Succeeded;
+        let settled = store.settle_heartbeat_execution(&run, done, &end).await;
+        assert_eq!(settled.unwrap().status, HeartbeatRunStatus::Cancelled);
+        w.budget(("agent", w.writer), 20, json!({})).await;
+        assert!(w.after(id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_budget_that_is_set_lower_stops_what_works() {
+        let w = World::new().await;
+        w.budget(("agent", w.writer), 20, json!({})).await;
+        w.spends(10, false).await;
+        let run = w.working(None).await;
+        w.judged().await;
+        let works = HeartbeatRunStatus::Running;
+        assert_eq!(w.status_of_run(run.id).await, works);
+        w.budget(("agent", w.writer), 10, json!({})).await;
+        let stopped = HeartbeatRunStatus::Cancelled;
+        assert_eq!(w.status_of_run(run.id).await, stopped);
     }
 
     #[tokio::test]

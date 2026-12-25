@@ -9,8 +9,11 @@
   next month work goes on. An answer to a used-up budget says `raise_budget_and_resume`
   with an amount, or `keep_paused`.
 - A budget that is used up also stops the runs that already work for it. What an agent
-  over ACP says it cost so far counts at once. When the budget is raised, each task
-  whose run was stopped gets another one.
+  over ACP says it cost so far counts within a minute. When the budget is raised, each
+  open task whose run was stopped gets one more, unless a program outside works on it
+  or others may not start its agent.
+- An agent that records costs itself (`POST …/cost-events`) names its own task, or the
+  project of that, or none.
 - Until now the limit of an agent, and one of the company set with
   `budget policy-upsert`, counted only for the runs of a timer. They count for all runs
   after this update, so look at them first.

@@ -1332,6 +1332,17 @@ async fn prepare_heartbeat_execution(
     let agent_id = run.agent_id;
     let mut agent = store.get_agent(agent_id).await?;
 
+    // One that a budget paused goes on later with what it was woken for.
+    if agent.status == AgentStatus::Paused {
+        if let Some(settled) = store.stop_for_paused_budget(run).await? {
+            return Ok(ControlFlow::Break(RunOutcome {
+                run: settled,
+                budget_blocked: true,
+            }));
+        }
+        agent = store.get_agent(agent_id).await?;
+    }
+
     // Runnable gate: paused/terminated/pending-approval agents never execute.
     if matches!(
         agent.status,

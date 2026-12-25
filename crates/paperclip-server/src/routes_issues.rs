@@ -663,7 +663,7 @@ impl PatchIssueBody {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CostEventBody {
+pub(crate) struct CostEventBody {
     amount_sub_cents: Option<i64>,
     amount_cents: Option<f64>,
     provider: Option<String>,
@@ -3168,7 +3168,53 @@ async fn costs_by_agent(
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
-async fn create_cost_event(
+/// Refuse a cost that an agent wants to record for work which is not its own:
+/// its task is that of its run or one it was given, and its project that of
+/// this task. People may record any.
+async fn require_own_cost(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    (task, project): (Option<Uuid>, Option<Uuid>),
+) -> Result<(), ApiError> {
+    let Actor::Agent {
+        agent_id, run_id, ..
+    } = actor
+    else {
+        return Ok(());
+    };
+    if task.is_none() && project.is_none() {
+        return Ok(());
+    }
+    let refused = || {
+        Err(ApiError::forbidden(
+            "agents may only record cost events for their own task and its project",
+        ))
+    };
+    let at_work_on = match run_id {
+        Some(run) => match state.store.get_run(*run).await {
+            Ok(run) if run.agent_id == *agent_id => run.issue_id,
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => None,
+            Err(err) => return Err(ApiError::from(err)),
+        },
+        None => None,
+    };
+    let Some(id) = task.or(at_work_on) else {
+        return refused();
+    };
+    let own = match load_issue(state, actor, id).await {
+        Ok(own) if own.company_id == company => own,
+        Ok(_) | Err(ApiError::NotFound(_)) => return refused(),
+        Err(err) => return Err(err),
+    };
+    let is_own = at_work_on == Some(own.id) || own.assignee_agent_id == Some(*agent_id);
+    if !is_own || (project.is_some() && project != own.project_id) {
+        return refused();
+    }
+    Ok(())
+}
+
+pub(crate) async fn create_cost_event(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
@@ -3226,6 +3272,7 @@ async fn create_cost_event(
     };
     let issue_id = parse_opt_uuid(&body.issue_id, "issueId")?;
     let project_id = parse_opt_uuid(&body.project_id, "projectId")?;
+    require_own_cost(&state, &actor, cid, (issue_id, project_id)).await?;
     // H4: every referenced agent/issue/project must belong to cid.
     if let Some(target) = agent_id {
         match state.store.get_agent(target).await {

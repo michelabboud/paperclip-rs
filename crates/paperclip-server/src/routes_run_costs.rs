@@ -54,6 +54,7 @@ mod tests {
     use sqlx::Row;
 
     use super::*;
+    use crate::routes_issues::create_cost_event;
     use crate::routes_program_identity::tests::asks;
     use crate::routes_summary_slots::tests::World;
 
@@ -208,6 +209,71 @@ mod tests {
         assert_eq!(asks(&w, Some(&ann), ("POST", &at), many).await.0, 422);
         assert!(w.books(run).await);
         assert_eq!(w.costs(run).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_agent_records_costs_for_its_own_work_only() {
+        let w = World::new().await;
+        let (own, given, other) = (
+            w.task("Own", "in_progress", &w.ann, false).await,
+            w.task("Given", "todo", &w.ann, false).await,
+            w.task("Other", "todo", &w.ann, false).await,
+        );
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&w.writer.to_string(), &given.to_string()],
+        )
+        .await;
+        let run = w.failed_run(w.writer, Some(own)).await;
+        let works = |run: Option<&str>| Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: "unknown".to_owned(),
+            run_id: run.map(|run| run.parse().unwrap()),
+            relayed_human_user_id: None,
+        };
+        let (in_run, without) = (works(Some(&run)), works(None));
+        let (project, elsewhere) = (w.project, Uuid::now_v7());
+        for (actor, place, status) in [
+            (&in_run, json!({}), 201),
+            (&in_run, json!({ "issueId": own }), 201),
+            (
+                &in_run,
+                json!({ "issueId": own, "projectId": project }),
+                201,
+            ),
+            (&in_run, json!({ "projectId": project }), 201),
+            (&in_run, json!({ "issueId": given }), 201),
+            (&in_run, json!({ "issueId": other }), 403),
+            (&in_run, json!({ "issueId": elsewhere }), 403),
+            (
+                &in_run,
+                json!({ "issueId": own, "projectId": elsewhere }),
+                403,
+            ),
+            (&in_run, json!({ "projectId": elsewhere }), 403),
+            (&without, json!({}), 201),
+            (
+                &without,
+                json!({ "issueId": given, "projectId": project }),
+                201,
+            ),
+            (&without, json!({ "issueId": own }), 403),
+            (&without, json!({ "projectId": project }), 403),
+            (
+                &w.ann,
+                json!({ "issueId": other, "projectId": project }),
+                201,
+            ),
+        ] {
+            let mut cost = place.clone();
+            cost["amountCents"] = json!(1);
+            let (state, at) = (State(w.state.clone()), Path(w.company.to_string()));
+            let body = Json(serde_json::from_value(cost).unwrap());
+            let done = create_cost_event(state, actor.clone(), at, body).await;
+            let got = done.map_or_else(|refused| refused.status(), |done| done.status());
+            assert_eq!(got, status, "{place}");
+        }
     }
 
     #[tokio::test]

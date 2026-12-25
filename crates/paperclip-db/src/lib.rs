@@ -13240,6 +13240,9 @@ impl Store {
         .await?;
         if settled.rows_affected() == 0 {
             if preserve_terminal {
+                if status == HeartbeatRunStatus::Succeeded {
+                    budgets::was_done_on(conn, company_id, run_id).await?;
+                }
                 tree_control::clear_stopped_run_locks(conn, company_id, run_id, &stamp).await?;
                 return Self::get_run_on(conn, run_id).await;
             }
