@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Admins can have the server read from OpenAI or Anthropic what the projects of
+  a company cost each day. The secret with the key has to say that it is for
+  that (`providerMetadata.providerBilling`).
 - A cost can be corrected with a reason, also with a line of an invoice as its
   proof. What it was before stays there.
 - What a run cost is booked with its tokens, its models and who is billed, and

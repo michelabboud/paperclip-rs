@@ -113,6 +113,7 @@ pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
 pub mod routes_project_workspaces;
 pub mod routes_prompt_injection_prevention;
+pub mod routes_provider_costs;
 pub mod routes_public_mcp;
 pub mod routes_queued_comments;
 pub mod routes_recent_tasks;
@@ -239,6 +240,8 @@ pub struct AppState {
     /// ssrf-guarded client; tests assign a fake after
     /// `AppState::new` (skill_scan injection precedent).
     pub arcade_http: std::sync::Arc<dyn routes_tool_arcade::ArcadeHttp>,
+    /// Who asks a provider what its projects cost (fake in tests).
+    pub cost_reports: std::sync::Arc<dyn services::provider_costs::CostReports>,
     /// W5-20 AI account usage/identity reads (fake in tests).
     pub ai_account_reader: std::sync::Arc<dyn services::ai_account_probe::AiAccountReader>,
     /// W5-20 AI key check against the provider (fake in tests).
@@ -357,6 +360,7 @@ impl AppState {
             arcade_http: std::sync::Arc::new(routes_tool_arcade::SsrfArcadeHttp::new(
                 arcade_allow_private,
             )),
+            cost_reports: std::sync::Arc::new(services::provider_costs::HttpCostReports),
             ai_account_reader: std::sync::Arc::new(services::ai_account_probe::HttpAiAccountReader),
             ai_key_verifier: std::sync::Arc::new(services::ai_api_key::HttpAiKeyVerifier::default()),
             announcements,
@@ -452,6 +456,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_accounting_health::routes())
         .merge(routes_run_costs::routes())
         .merge(routes_cost_corrections::routes())
+        .merge(routes_provider_costs::routes())
         .merge(routes_billing_invoices::routes())
         .merge(routes_feedback_reads::routes())
         .merge(routes_queued_comments::routes())
@@ -3163,6 +3168,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/accounting/events/{event}/adjustments",
         &["get", "post"],
         "See how a cost was corrected, and correct it",
+    ),
+    (
+        "/api/companies/{cid}/accounting/provider-costs/import",
+        &["post"],
+        "Book what OpenAI or Anthropic says that projects cost",
     ),
     (
         "/api/companies/{cid}/accounting/retry",

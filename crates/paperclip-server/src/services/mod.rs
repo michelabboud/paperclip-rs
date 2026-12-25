@@ -53,6 +53,7 @@ pub(crate) mod program_labels;
 pub(crate) mod program_scopes;
 pub(crate) mod programs;
 pub mod project_checkout;
+pub mod provider_costs;
 pub mod public_mcp_oauth;
 pub mod repository_catalog;
 pub(crate) mod responsibility_rollup;

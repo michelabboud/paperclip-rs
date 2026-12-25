@@ -61,6 +61,7 @@ pub mod program_changes;
 pub mod project_git_authorization;
 pub mod project_repositories;
 pub mod project_workspaces;
+pub mod provider_costs;
 pub mod queued_comments;
 pub mod resource_visibility;
 pub mod responsibility_metrics;
@@ -848,6 +849,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0174_cost_adjustments",
         include_str!("../migrations/0174_cost_adjustments.sql"),
+        (
+            "0175_provider_costs",
+            include_str!("../migrations/0175_provider_costs.sql"),
+        ),
     ),
 ];
 
@@ -17458,6 +17463,8 @@ pub struct SecretRow {
     pub owner_agent_id: Option<String>,
     pub owner_project_id: Option<String>,
     pub owner_plugin_id: Option<String>,
+    /// What it is for, as whoever keeps it says (migration 0175).
+    pub provider_metadata: Option<Value>,
     pub last_resolved_at: Option<OffsetDateTime>,
     pub last_rotated_at: Option<OffsetDateTime>,
     pub deleted_at: Option<OffsetDateTime>,
@@ -17657,6 +17664,7 @@ fn secret_from(row: &sqlx::any::AnyRow) -> StoreResult<SecretRow> {
         owner_agent_id: opt_text(row, "owner_agent_id")?,
         owner_project_id: opt_text(row, "owner_project_id")?,
         owner_plugin_id: opt_text(row, "owner_plugin_id")?,
+        provider_metadata: opt_json(row, "provider_metadata")?,
         last_resolved_at: opt_time(row, "last_resolved_at")?,
         last_rotated_at: opt_time(row, "last_rotated_at")?,
         deleted_at: opt_time(row, "deleted_at")?,
@@ -23397,7 +23405,7 @@ impl Store {
     }
 
     pub async fn get_secret(&self, id: Uuid) -> StoreResult<Option<SecretRow>> {
-        let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -23416,7 +23424,7 @@ impl Store {
         id: Uuid,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at \
              FROM company_secrets WHERE company_id = ? AND id = ? AND scope = 'company' \
              AND status = 'active' AND deleted_at IS NULL",
         )
@@ -23434,7 +23442,7 @@ impl Store {
         scope: &str,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE company_id = ? AND name = ? AND scope = ? AND deleted_at IS NULL",
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE company_id = ? AND name = ? AND scope = ? AND deleted_at IS NULL",
         )
         .bind(company_id.to_string())
         .bind(name)
@@ -23453,7 +23461,7 @@ impl Store {
     /// are excluded.
     pub async fn list_secrets(&self, company_id: Uuid) -> StoreResult<Vec<SecretRow>> {
         let rows = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE company_id = ? AND deleted_at IS NULL ORDER BY name, scope, id",
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE company_id = ? AND deleted_at IS NULL ORDER BY name, scope, id",
         )
         .bind(company_id.to_string())
         .fetch_all(&self.pool)
@@ -23496,7 +23504,7 @@ impl Store {
         scope: &str,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
              WHERE company_id = ? AND key = ? AND scope = ? AND deleted_at IS NULL",
         )
         .bind(company_id.to_string())
@@ -23552,6 +23560,15 @@ impl Store {
     /// `local_encrypted` are refused (`InvalidData`); `key`
     /// defaults to `name`.
     pub async fn create_secret_wide(&self, new: NewSecret) -> StoreResult<SecretRow> {
+        self.create_secret_for(new, None).await
+    }
+
+    /// The same, with what it is for.
+    pub async fn create_secret_for(
+        &self,
+        new: NewSecret,
+        purpose: Option<&Value>,
+    ) -> StoreResult<SecretRow> {
         let provider = new.provider.as_deref().unwrap_or("local_encrypted");
         if provider != "local_encrypted" {
             return Err(StoreError::InvalidData(
@@ -23610,6 +23627,13 @@ impl Store {
         }
         let mut tx = self.begin_write().await?;
         let id = Self::insert_secret_on(&mut tx, &new).await?;
+        if let Some(purpose) = purpose {
+            sqlx::query("UPDATE company_secrets SET provider_metadata = ? WHERE id = ?")
+                .bind(purpose.to_string())
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         self.get_secret(id)
             .await?
@@ -23758,7 +23782,7 @@ impl Store {
         created_by_user_id: Option<&str>,
         created_by_agent_id: Option<&str>,
     ) -> StoreResult<()> {
-        let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *conn)
             .await?
@@ -23886,6 +23910,11 @@ impl Store {
             None => current.owner_plugin_id.clone(),
             Some(cleared) => cleared,
         };
+        let purpose = match patch.get("providerMetadata") {
+            None => current.provider_metadata.clone(),
+            Some(Value::Null) => None,
+            Some(purpose) => Some(purpose.clone()),
+        };
         let shape_bad = StoreError::InvalidData(
             "scope".to_owned(),
             "patched owners violate the secret scope shape".to_owned(),
@@ -23916,7 +23945,8 @@ impl Store {
             "UPDATE company_secrets SET name = ?, key = ?, provider = ?, status = ?, \
              managed_mode = ?, description = ?, external_ref = ?, provider_config_id = ?, \
              owner_user_id = ?, user_secret_definition_id = ?, owner_agent_id = ?, \
-             owner_project_id = ?, owner_plugin_id = ?, updated_at = ? WHERE id = ?",
+             owner_project_id = ?, owner_plugin_id = ?, provider_metadata = ?, \
+             updated_at = ? WHERE id = ?",
         )
         .bind(&name)
         .bind(&key)
@@ -23931,6 +23961,7 @@ impl Store {
         .bind(&owner_agent_id)
         .bind(&owner_project_id)
         .bind(&owner_plugin_id)
+        .bind(purpose.map(|purpose| purpose.to_string()))
         .bind(fmt_time(now()))
         .bind(id.to_string())
         .execute(&self.pool)
@@ -24592,7 +24623,7 @@ impl Store {
         definition_id: Uuid,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
              WHERE company_id = ? AND scope = 'user' AND owner_user_id = ? \
              AND user_secret_definition_id = ? AND deleted_at IS NULL",
         )
@@ -24615,7 +24646,7 @@ impl Store {
         owner_user_id: &str,
     ) -> StoreResult<Vec<SecretRow>> {
         let rows = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
              WHERE company_id = ? AND scope = 'user' AND owner_user_id = ? \
              AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
         )
@@ -46794,14 +46825,6 @@ impl Store {
                 return Err(p10_invalid("metadataJson", "must be an object"));
             }
         };
-        if let Some(meta) = &metadata_json
-            && meta.get("source").and_then(Value::as_str) == Some("provider_cost_report")
-        {
-            return Err(p10_invalid(
-                "metadataJson.source",
-                "provider_cost_report source is server-forced",
-            ));
-        }
         let occurred_raw = p10_req_str(input, "occurredAt")?;
         let occurred_at = fmt_time(parse_time("occurredAt", &occurred_raw)?);
         let receipt_values = serde_json::json!({
@@ -46990,6 +47013,20 @@ impl Store {
         company_id: Uuid,
         input: &Value,
     ) -> StoreResult<Value> {
+        // Only `apply_provider_costs` makes these.
+        if input["metadataJson"]["source"] == provider_costs::SOURCE {
+            return Err(p10_invalid(
+                "metadataJson.source",
+                "provider_cost_report source is server-forced",
+            ));
+        }
+        let key = input["idempotencyKey"].as_str().unwrap_or_default();
+        if key.trim().starts_with(provider_costs::KEYS) {
+            return Err(p10_invalid(
+                "idempotencyKey",
+                "is reserved for provider cost reports",
+            ));
+        }
         let mut tx = self.begin_write().await?;
         self.lock_invoice_company_on(&mut tx, company_id).await?;
         let value = self
