@@ -30,7 +30,7 @@ use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
-use crate::routes_agent_settings::fingerprint;
+use crate::routes_agent_settings::{fingerprint, settings_as_read};
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
 use crate::services::agent_config::{masked, unmasked};
@@ -1368,6 +1368,11 @@ pub(crate) async fn save_settings(
             "status pending_approval cannot be set via PATCH; use the hire approval flow",
         ));
     }
+    if agent.status == AgentStatus::PendingApproval
+        && status.is_some_and(|status| status != AgentStatus::Terminated)
+    {
+        return Err(waits_for_approval());
+    }
     if let Some(adapter_config) = body.get("adapterConfig") {
         reject_credential_adapter_config(adapter_config)?;
     }
@@ -1435,10 +1440,16 @@ pub(crate) async fn save_settings(
         (None, None) => state.store.update_agent(id, upd).await?,
         _ => unreachable!("adapterConfig presence resolves both binding sets"),
     };
-    if let Some(cents) = budget.filter(|cents| *cents != agent.budget_monthly_cents) {
+    // Also when it is the same: the limit may be missing.
+    if let Some(cents) = budget {
         limit_spending(state, agent, cents).await?;
     }
     Ok(updated)
+}
+
+/// Nothing but an approval lets an agent out of waiting for one.
+fn waits_for_approval() -> ApiError {
+    ApiError::conflict("The agent waits for its approval; approve or terminate it")
 }
 
 /// The limit that goes with an agent's monthly budget.
@@ -1513,6 +1524,13 @@ pub(crate) async fn patch_agent(
             ));
         }
         change.from = Some(now.settings);
+    }
+    let has_settings = ["adapterConfig", "runtimeConfig"]
+        .iter()
+        .any(|field| body.get(field).is_some());
+    if has_settings && change.from.is_none() {
+        // What was masked is put back from the agent as it was read.
+        change.from = Some(settings_as_read(&state, &agent).await?);
     }
     let body = unmask_settings(body, Some(&agent))?;
     let updated = save_settings(&state, &agent, &body, change).await?;
@@ -1644,6 +1662,9 @@ async fn agent_pause(
     require_agent_manager(&state, &actor, agent.company_id).await?;
     if agent.status == AgentStatus::Terminated {
         return Err(ApiError::conflict("agent is terminated"));
+    }
+    if agent.status == AgentStatus::PendingApproval {
+        return Err(waits_for_approval());
     }
     transition_agent(
         &state,

@@ -23,7 +23,7 @@ use crate::routes_core::{
     agent_value, changed_keys, fetch_agent, path_uuid, require_agent_manager, save_settings,
 };
 use crate::routes_privacy::note_change;
-use crate::services::agent_config::{masked, unmasked};
+use crate::services::agent_config::{masked, masked_places, unmasked};
 use crate::services::authorization::issue_creator;
 use crate::services::trust_preset::{agent_has_standard_trust, validate_trust_policy};
 
@@ -185,8 +185,22 @@ fn has_outside_instructions(adapter_config: &Value) -> bool {
     adapter_config["instructionsBundleMode"] == "external"
 }
 
+/// All settings of an agent, unless they are others by now than when the
+/// agent was read.
+pub(crate) async fn settings_as_read(state: &AppState, agent: &Agent) -> Result<Value, ApiError> {
+    let now = state.store.agent_settings(agent.id).await?.settings;
+    if now["adapterConfig"] != agent.adapter_config || now["runtimeConfig"] != agent.runtime_config
+    {
+        return Err(ApiError::conflict(
+            "Agent configuration changed meanwhile. Reload it and try again.",
+        ));
+    }
+    Ok(now)
+}
+
 /// Give an agent the settings it had after a change. A secret in them is
-/// not kept in history, so the one that is there now stays.
+/// not kept in history, so the one that is there now stays, and the answer
+/// says where: a whole command or address with a secret in it is one.
 async fn roll_back(
     State(state): State<AppState>,
     actor: Actor,
@@ -225,6 +239,9 @@ async fn roll_back(
     if to["budgetMonthlyCents"] != now.settings["budgetMonthlyCents"] {
         body["budgetMonthlyCents"] = to["budgetMonthlyCents"].clone();
     }
+    let kept = masked_places(&json!({
+        "adapterConfig": to["adapterConfig"], "runtimeConfig": to["runtimeConfig"],
+    }));
     let revision_id = revision["id"].as_str().unwrap_or_default();
     let change = SettingsChange {
         by: issue_creator(&actor),
@@ -233,7 +250,7 @@ async fn roll_back(
         from: Some(now.settings),
     };
     let updated = save_settings(&state, &agent, &body, change).await?;
-    let details = json!({ "revisionId": revision_id });
+    let details = json!({ "revisionId": revision_id, "keptAsTheyWere": kept });
     note_change(
         &state,
         &actor,
@@ -243,7 +260,17 @@ async fn roll_back(
         &details,
     )
     .await;
-    Ok(Json(agent_value(&actor, &updated)?))
+    let mut value = agent_value(&actor, &updated)?;
+    if !kept.is_empty() {
+        let kept = kept.iter().map(|field| {
+            json!({
+                "code": "secret_kept", "field": field,
+                "message": "History does not keep secrets. This setting stayed as it was before.",
+            })
+        });
+        value["configurationWarnings"] = kept.collect();
+    }
+    Ok(Json(value))
 }
 
 #[derive(Deserialize)]
@@ -544,6 +571,9 @@ mod tests {
 
         let back = w.back_to(&w.ann, &all[1]).await.unwrap().0;
         assert_eq!(back["title"], "First");
+        let told = &back["configurationWarnings"];
+        assert_eq!(told[0]["field"], "adapterConfig.env.MODE.value");
+        assert_eq!(told.as_array().unwrap().len(), 1);
         let expected = json!({ "command": "run", "env": { "MODE": "value-two" } });
         assert_eq!(w.saved_config().await, expected);
         let newest = &w.revisions().await[0];
@@ -656,6 +686,9 @@ mod tests {
         assert_eq!(saved.adapter_config["command"], "run");
         let allow = json!({ "canCreateAgents": true, "canAssignTasks": true });
         assert_eq!(status(w.allow(&w.ann, new.id, allow).await), 409);
+        // No other state is a way out of waiting.
+        let idle = json!({ "status": "idle" });
+        assert_eq!(status(w.patch_as(&w.ann, new.id, idle).await), 409);
         // It can wait in the place it is to have.
         let boss = w.agent.id;
         sqlx::query("UPDATE companies SET require_board_approval_for_new_agents = 1")
@@ -754,6 +787,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_revision_is_one_of_its_agent_and_its_adapter() {
+        let w = World::new().await;
+        let bob = hire(&w.state, w.company, "Bob", AgentRole::General, false).await;
+        let revision = w.revisions().await[0]["id"].as_str().unwrap().to_owned();
+        let ids = |agent: Uuid| Path((agent.to_string(), revision.clone()));
+        let state = || State(w.state.clone());
+        assert_eq!(
+            status(get_revision(state(), w.ann.clone(), ids(bob.id)).await),
+            404
+        );
+        assert_eq!(
+            status(roll_back(state(), w.ann.clone(), ids(bob.id)).await),
+            404
+        );
+        let stranger = signed_in(Uuid::new_v4(), Uuid::new_v4());
+        let theirs = roll_back(state(), stranger.clone(), ids(w.agent.id)).await;
+        assert_eq!(status(theirs), 404);
+        assert_eq!(status(w.allow(&stranger, w.agent.id, json!({})).await), 404);
+        sqlx::query("UPDATE agents SET adapter_type = 'claude_local'")
+            .execute(w.state.store.pool())
+            .await
+            .unwrap();
+        let other = roll_back(state(), w.ann.clone(), ids(w.agent.id)).await;
+        assert_eq!(status(other), 422);
+    }
+
+    #[tokio::test]
+    async fn a_monthly_budget_limits_what_is_spent() {
+        let w = World::new().await;
+        let limit = async || {
+            let all = w.state.store.list_budget_policies(w.company).await.unwrap();
+            let of = |one: &&Value| one["scopeId"] == json!(w.agent.id);
+            all.iter().find(of).map(|one| one["amountCents"].clone())
+        };
+        w.change(json!({ "budgetMonthlyCents": 500 })).await;
+        assert_eq!(limit().await, Some(json!(500)));
+        sqlx::query("DELETE FROM budget_policies")
+            .execute(w.state.store.pool())
+            .await
+            .unwrap();
+        // Saved again, a limit that is missing is there again.
+        w.change(json!({ "budgetMonthlyCents": 500 })).await;
+        assert_eq!(limit().await, Some(json!(500)));
+    }
+
+    #[tokio::test]
+    async fn settings_that_changed_since_they_were_read_are_not_replaced() {
+        let w = World::new().await;
+        let from = w.state.store.agent_settings(w.agent.id).await.unwrap();
+        let save = async || {
+            let change = SettingsChange {
+                from: Some(from.settings.clone()),
+                ..SettingsChange::default()
+            };
+            let body = json!({ "title": "Late" });
+            save_settings(&w.state, &w.agent, &body, change).await
+        };
+        w.change(json!({ "title": "Early" })).await;
+        assert!(matches!(save().await, Err(ApiError::Conflict(_))));
+        w.change(json!({ "title": "First" })).await;
+        assert!(save().await.is_ok());
+    }
+
+    #[tokio::test]
     async fn a_ceo_hires_until_a_person_turns_it_off() {
         let w = World::new().await;
         let ceo = hire(&w.state, w.company, "Boss", AgentRole::Ceo, false).await;
@@ -792,6 +889,11 @@ mod tests {
         let gives = json!({ "canCreateAgents": false, "canAssignTasks": true });
         assert_eq!(status(w.allow(&w.viewer, id, gives).await), 403);
         let none = json!({ "canCreateAgents": false, "canAssignTasks": false });
-        assert_eq!(status(w.allow(&w.viewer, id, none).await), 200);
+        assert_eq!(status(w.allow(&w.viewer, id, none.clone()).await), 200);
+        // They can hold back a CEO without giving it the right on the way.
+        let ceo = hire(&w.state, w.company, "Boss", AgentRole::Ceo, false).await;
+        let now = w.allow(&w.viewer, ceo.id, none).await.unwrap().0;
+        assert_eq!(now["permissions"]["canCreateAgents"], false);
+        assert_eq!(now["access"]["grants"], json!([]));
     }
 }

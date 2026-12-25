@@ -345,6 +345,11 @@ impl Store {
             let agent = match used.kind.as_str() {
                 "agent" => match settings_on(&mut tx, used.target).await {
                     Err(StoreError::NotFound(_)) => None,
+                    // A row that is broken elsewhere does not keep a secret.
+                    Err(StoreError::InvalidJson(column, _)) => {
+                        tracing::warn!(agent = %used.target, column, "settings without history");
+                        None
+                    }
                     found => Some(found?),
                 },
                 _ => None,
