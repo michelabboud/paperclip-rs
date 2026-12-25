@@ -34,7 +34,20 @@ pub struct LocalChild {
 }
 
 impl LocalChild {
-    pub fn spawn(mut command: Command) -> io::Result<Self> {
+    pub fn spawn(command: Command) -> io::Result<Self> {
+        Self::launch(command, false)
+    }
+
+    /// The same for a program whose standard input is a terminal, which then
+    /// is its own: it ends when nobody is at the other side any more.
+    #[cfg(unix)]
+    pub(crate) fn spawn_in_terminal(command: Command) -> io::Result<Self> {
+        Self::launch(command, true)
+    }
+
+    fn launch(mut command: Command, has_terminal: bool) -> io::Result<Self> {
+        #[cfg(not(unix))]
+        let _ = has_terminal;
         #[cfg(unix)]
         let _launch = {
             if FORCING_EXIT.load(Ordering::Acquire) {
@@ -43,9 +56,15 @@ impl LocalChild {
             let guard = LAUNCH_GATE.read().unwrap_or_else(|err| err.into_inner());
             // A private session gives the run a group unrelated commands
             // cannot join. Its group ID is the PID returned by spawn.
-            // SAFETY: setsid is async-signal-safe and uses no shared state.
+            // SAFETY: setsid and ioctl are system calls that use no shared state.
             unsafe {
-                command.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(io::Error::from));
+                command.pre_exec(move || {
+                    nix::unistd::setsid().map_err(io::Error::from)?;
+                    if has_terminal && nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
             if FORCING_EXIT.load(Ordering::Acquire) {
                 return Err(launch_closed());

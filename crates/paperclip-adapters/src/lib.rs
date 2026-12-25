@@ -32,6 +32,8 @@ pub mod git_worktree;
 mod local_child;
 pub mod service_process;
 pub mod shell_job;
+#[cfg(unix)]
+pub mod terminal;
 pub mod vendor;
 
 pub use local_child::{LocalChild, kill_local_groups_for_exit};
