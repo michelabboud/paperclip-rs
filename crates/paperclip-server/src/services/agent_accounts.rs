@@ -165,6 +165,17 @@ const IN_BETWEEN: [&str; 9] = [
     "SSL_CERT_FILE",
 ];
 
+/// What an account sets beside its key: which model, and where.
+const PLAIN: [&str; 7] = [
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_MODEL",
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+];
+
 /// Who asks, for OpenRouter (TS `openrouter-attribution.ts`).
 const OPENROUTER_HEADERS: [(&str, &str); 4] = [
     ("HTTP-Referer", "https://paperclip.ing"),
@@ -715,8 +726,9 @@ fn private_file(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// Whether what an agent says with an account is still there for its next run.
+/// Pi keeps it in the folder where it works.
 pub(crate) fn keeps_talks(adapter: &str) -> bool {
-    talks_of(adapter).is_some()
+    adapter == "pi_local" || talks_of(adapter).is_some()
 }
 
 /// The folder below its own where a program keeps its talks.
@@ -1049,6 +1061,12 @@ impl Ready {
         }
     }
 
+    /// The variables of it that can be in the output of the program.
+    pub(crate) fn plain(&self) -> Vec<String> {
+        let names = PLAIN.iter().filter(|name| self.env.contains_key(**name));
+        names.map(|name| (*name).to_owned()).collect()
+    }
+
     /// What must not be in the output of the program. It finds a sign-in with a
     /// plan in a file, where nobody else would know of it.
     pub(crate) fn hidden(&self) -> Vec<String> {
@@ -1226,7 +1244,8 @@ pub(crate) fn in_the_way(
             "Remove authentication/configuration overrides before selecting a managed AI connection",
         ));
     }
-    if adapter == "claude_local" && config["engine"] == "acp" {
+    let engine = config["engine"].as_str().unwrap_or_default().trim();
+    if adapter == "claude_local" && engine == "acp" {
         // It cannot be kept from reading the settings of the project.
         return Some(wrong(
             INCOMPATIBLE,
@@ -1267,12 +1286,12 @@ pub(crate) fn in_the_way(
     None
 }
 
-/// Whether the variables of a project send a program to somebody else.
+/// Whether the variables of a project send a program to somebody else. A name
+/// is enough, also in a comment: programs do not agree on what a line is, and
+/// here it would only be known how one of them reads it.
 fn leads_elsewhere(text: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim_start();
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let name = line.split(['=', ':']).next().unwrap_or_default().trim();
+    let is_in_name = |sign: char| sign.is_ascii_alphanumeric() || sign == '_';
+    text.split(|sign| !is_in_name(sign)).any(|name| {
         let mut all = ELSEWHERE.iter().chain(&IN_BETWEEN);
         all.any(|other| other.eq_ignore_ascii_case(name))
     })
@@ -1290,12 +1309,17 @@ fn signs_in(text: &str, adapter: &str) -> bool {
         return true;
     }
     if adapter == "gemini_local" {
-        const OF_GEMINI: [&str; 5] = [
+        // The last ones are commands that it starts by itself.
+        const OF_GEMINI: [&str; 9] = [
             "\"auth\"",
             "\"proxy\"",
             "selectedAuthType",
             "selectedType",
             "baseUrl",
+            "hooks",
+            "mcpServers",
+            "discoveryCommand",
+            "callCommand",
         ];
         return OF_GEMINI.iter().any(|word| text.contains(word));
     }
@@ -1582,9 +1606,18 @@ mod tests {
             std::fs::remove_file(path).unwrap();
         }
         // Its own variables are no reason.
-        std::fs::write(project.join(".env"), "PORT=1\n# OPENAI_BASE_URL\nKEY=a").unwrap();
+        std::fs::write(project.join(".env"), "PORT=1\n# MY_OPENAI_BASE_URL\nKEY=a").unwrap();
         assert!(!blocks("opencode_local", json!({})));
-        assert!(blocks("claude_local", json!({ "engine": "acp" })));
+        for text in [
+            "export\tNODE_TLS_REJECT_UNAUTHORIZED=0",
+            "A=1\rHTTPS_PROXY=x",
+            "\u{feff}OPENAI_BASE_URL=x",
+            "# OPENAI_BASE_URL=x",
+        ] {
+            std::fs::write(project.join(".env"), text).unwrap();
+            assert!(blocks("gemini_local", json!({})), "{text:?}");
+        }
+        assert!(blocks("claude_local", json!({ "engine": " acp " })));
         assert!(blocks(
             "codex_local",
             json!({ "extraArgs": ["-cmodel_provider=x"] })

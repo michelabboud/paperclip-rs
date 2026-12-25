@@ -29,7 +29,7 @@ variables, or files in a folder of this run alone. Other sign-ins of the setting
 - **AR-f** A sign-in that a program renewed is saved before the folder goes, if it is of the same account and later than the one that is saved.
 - **AR-g** `runtimeConfig` counts when an agent is made, too. It was left out without a word before.
 - **AR-h** An account of somebody is given to an agent only by whoever may use it. The choice "whoever it works for" needs no account yet.
-- **AR-j** Programs that keep their talks with their account's folder (all but Claude, Codex and Grok) begin anew at each run with an account.
+- **AR-j** Programs that keep their talks with their account's folder (OpenCode, Gemini and Hermes) begin anew at each run with an account.
 - **AR-i** The test of a setup works with the account, and an agent that tests one with those of its person.
 
 **Known limits.** Pools of accounts, signing in to plans, GitHub Copilot and Antigravity are not here. When the server is killed during a run, a sign-in that

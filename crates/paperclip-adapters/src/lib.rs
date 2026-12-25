@@ -124,17 +124,6 @@ pub const WAKE_ENV: [&str; 7] = [
     "PAPERCLIP_LINKED_ISSUE_IDS",
 ];
 
-/// Which model a program asks for, and where. No secrets, and in every text.
-pub const MODEL_ENV: [&str; 7] = [
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_MODEL",
-    "AWS_DEFAULT_REGION",
-    "AWS_REGION",
-    "CLAUDE_CODE_SUBAGENT_MODEL",
-];
-
 /// Words of JSON itself: without them, nothing a program writes can be read.
 const PLAIN_WORDS: [&str; 3] = ["true", "false", "null"];
 
@@ -144,7 +133,6 @@ pub fn is_shown(name: &str) -> bool {
     [AGENT_HOME_ENV, API_URL_ENV, "HOME"].contains(&name)
         || WORKSPACE_ENV.contains(&name)
         || WAKE_ENV.contains(&name)
-        || MODEL_ENV.contains(&name)
 }
 
 /// The folder of an agent's own files. Not hidden either.
@@ -170,6 +158,9 @@ pub struct ExecCtx {
     /// Secrets that the program finds in files, which must not be in its
     /// output either.
     pub hidden: Vec<String>,
+    /// Variables with no secret in them, though nobody else could know: those
+    /// that the server set beside the key of an account.
+    pub plain: Vec<String>,
     /// Execute timeout; a `timeoutSec` in config takes precedence.
     /// `Duration::ZERO` means "no ctx timeout".
     pub timeout: Duration,
@@ -195,6 +186,7 @@ impl ExecCtx {
             env: BTreeMap::new(),
             skills: None,
             hidden: Vec::new(),
+            plain: Vec::new(),
             timeout: Duration::ZERO,
             prompt: String::new(),
             cancellation: CancellationToken::new(),
@@ -233,7 +225,10 @@ impl ExecCtx {
         let mut secrets: Vec<String> = self
             .env
             .iter()
-            .filter(|(key, v)| v.len() >= 4 && !is_shown(key) && !PLAIN_WORDS.contains(&v.as_str()))
+            .filter(|(key, v)| {
+                let is_plain = is_shown(key) || self.plain.contains(key);
+                v.len() >= 4 && !is_plain && !PLAIN_WORDS.contains(&v.as_str())
+            })
             .map(|(_, v)| v.clone())
             .collect();
         let hidden = self.hidden.iter().filter(|value| value.len() >= 4);
@@ -1683,9 +1678,12 @@ mod tests {
         }
         ctx.env.insert("MY_KEY".to_owned(), "k3y-value".to_owned());
         assert_eq!(ctx.secret_values(), ["k3y-value"]);
-        for (key, value) in [("SWITCH", "true"), ("ANTHROPIC_MODEL", "big-model")] {
+        for (key, value) in [("SWITCH", "true"), ("AWS_REGION", "eu-west-1")] {
             ctx.env.insert(key.to_owned(), value.to_owned());
         }
+        // It can be a secret of the agent.
+        assert!(ctx.secret_values().contains(&"eu-west-1".to_owned()));
+        ctx.plain = vec!["AWS_REGION".to_owned()];
         ctx.hidden = vec!["in-a-file-too".to_owned()];
         assert_eq!(ctx.secret_values(), ["in-a-file-too", "k3y-value"]);
     }
