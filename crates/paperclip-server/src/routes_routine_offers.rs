@@ -210,6 +210,11 @@ fn refused(refusal: Refused) -> ApiError {
             "routine_from_task_cancelled",
             json!({}),
         ),
+        Refused::Closed => conflict(
+            "This task was cancelled, so its offer is closed",
+            "interaction_issue_closed",
+            json!({}),
+        ),
         Refused::NotYours => {
             ApiError::forbidden("Only the agent assigned to the task can offer a routine for it")
         }
@@ -973,6 +978,15 @@ mod tests {
         assert_eq!(status_of(w.suggests(&agent, plain, offered()).await), 409);
         w.turns(plain, "cancelled").await;
         assert_eq!(status_of(w.repeats(&w.ann, plain, wanted).await), 409);
+        // Below a private task, from before children were marked for that.
+        let secret = w.task("Secret", "todo", &w.ann, true).await;
+        let (below, agent) = w.in_hand("Below", false).await;
+        w.run(
+            "UPDATE issues SET privacy_parent_issue_id = ? WHERE id = ?",
+            &[&secret.to_string(), &below.to_string()],
+        )
+        .await;
+        assert_eq!(status_of(w.suggests(&agent, below, offered()).await), 422);
         // Another agent's task.
         let (theirs, agent) = w.in_hand("Theirs", false).await;
         w.run(
