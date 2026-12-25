@@ -1106,6 +1106,81 @@ mod tests {
     }
 
     #[test]
+    fn a_status_is_said_in_a_sentence() {
+        let bar = |kind: &'static str, unit: Option<&str>, target: Option<f64>| BarMetric {
+            kind,
+            name: "Notes sent".to_owned(),
+            unit: unit.map(str::to_owned),
+            direction: Some("at_least".to_owned()),
+            target,
+            low: Some(12.0),
+            high: Some(24.0),
+        };
+        for (metric, at, says) in [
+            (
+                bar("volume", Some("calls"), Some(8.0)),
+                Some(3.0),
+                "3 of 8 calls notes sent, 38% of target",
+            ),
+            (
+                bar("volume", None, Some(0.0)),
+                Some(-1.0),
+                "-1 of 0 notes sent, below target",
+            ),
+            (
+                bar("volume", None, Some(0.0)),
+                Some(2.0),
+                "2 of 0 notes sent, target met",
+            ),
+            (
+                bar("volume", None, None),
+                Some(2.0),
+                "Not measured: notes sent has no target",
+            ),
+            (
+                bar("percentage", Some("%"), Some(90.0)),
+                Some(45.0),
+                "Notes sent: 45% against a target of at least 90%",
+            ),
+            (
+                bar("percentage", Some("%"), Some(90.0)),
+                None,
+                "Not measured yet: no reading of notes sent against a target of 90%",
+            ),
+            (bar("yes_no", None, None), Some(1.0), "Notes sent: yes"),
+            (
+                bar("yes_no", None, None),
+                Some(0.0),
+                "Notes sent: no, the bar is yes",
+            ),
+            (
+                bar("yes_no", None, None),
+                None,
+                "Not measured yet: no yes-or-no reading of notes sent",
+            ),
+            (
+                bar("range", Some("months"), None),
+                Some(10.0),
+                "Notes sent: 10 months, 2 months below the range of 12 to 24 months",
+            ),
+            (
+                bar("range", Some("months"), None),
+                Some(30.5),
+                "Notes sent: 30.5 months, 6.5 months above the range of 12 to 24 months",
+            ),
+            (
+                bar("range", Some("months"), None),
+                Some(12.0),
+                "Notes sent: 12 months, inside the range of 12 to 24 months",
+            ),
+        ] {
+            assert_eq!(status_sentence(Some(&metric), at), says);
+        }
+        let none = status_sentence(None, None);
+        assert_eq!(none, "Not measured: no metric is set");
+    }
+
+    #[test]
     fn templates_match_upstream_fields_and_required() {
         let volume = template_for("volume").expect("volume");
         assert_eq!(volume.label, "Volume");

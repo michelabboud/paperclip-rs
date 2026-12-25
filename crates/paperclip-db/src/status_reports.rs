@@ -666,7 +666,7 @@ impl Store {
         })
     }
 
-    /// The names of agents, by id.
+    /// The name of an agent, also of one that is gone.
     pub async fn agent_name(&self, agent: &str) -> StoreResult<Option<String>> {
         let name = sqlx::query_scalar("SELECT name FROM agents WHERE id = ?")
             .bind(agent.to_owned())

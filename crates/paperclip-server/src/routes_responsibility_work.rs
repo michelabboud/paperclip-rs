@@ -523,7 +523,7 @@ pub(crate) mod tests {
             id_in(&made.unwrap()["id"])
         }
 
-        async fn routine(&self) -> Uuid {
+        pub(crate) async fn routine(&self) -> Uuid {
             let id = Uuid::now_v7();
             self.run(
                 "INSERT INTO routines (id, company_id, title, created_at, updated_at) \
