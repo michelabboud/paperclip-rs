@@ -18,6 +18,7 @@ pub mod agent_file_copies;
 pub mod agent_file_history;
 pub mod agent_settings;
 pub mod ai_connections;
+pub mod attention;
 pub mod built_in_agents;
 pub mod decision_queues;
 pub mod execution_workspace_close;
