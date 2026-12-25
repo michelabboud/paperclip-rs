@@ -26,7 +26,7 @@ reports readings.
 - **M-a** Every reading of the bar goes into its history, by whichever way it came. Both change in one transaction. A
   reading that is older than what the bar reads only joins the history.
 - **M-b** An agent may report through `PATCH /responsibilities/:id` as well, with `metricCurrent` and nothing else, as
-  in TS. All other changes by agents wait for W4-22.
+  in TS. In a run that the owner directed it changes more since W4-22, and needs no work under it for that.
 - **M-c** A value was checked against the bar as it was. When the bar measures something else by the time it is
   stored, the answer is 409. TS checks a change of the bar again, and stores a reading.
 - **M-d** Correcting the newest reading changes what the bar reads only when the bar reads that one. In TS it also

@@ -7,13 +7,14 @@
 //! (LocalImplicit nil UUID string, deterministic recorded
 //! divergence); board writes require row owner == actor else
 //! 403 `Only the person who owns this responsibility can change
-//! it`; a requested `ownerUserId` mismatch answers 404. Agent
-//! writes answer 403 before the store until W4-22, but for the
-//! reading of a bar the agent works under ([`load_to_report`]). Agent
-//! reads are for the dashboard of the person who directed the
-//! run ([`dashboard_owner`]). Deferred loud with no
-//! route: overview totals/loose, detail embeds, rollups,
-//! agent changes.
+//! it`; a requested `ownerUserId` mismatch answers 404. An agent
+//! reads and changes the dashboard of the person who directed its
+//! run ([`dashboard_owner`]), and records the reading of a bar it
+//! works under ([`load_to_report`]). Deferred loud with no
+//! route: overview totals/loose, detail embeds, rollups.
+//!
+//! What an agent changes is saved as a version (W4-22):
+//! `routes_responsibility_versions`.
 //!
 //! `file`, `unfile`, `delegate` and `runs` are in
 //! `routes_responsibility_work` (W4-30, W4-08), metrics and their
@@ -44,6 +45,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use paperclip_db::StoreError;
 use paperclip_db::responsibility_metrics::ReadBy;
+use paperclip_db::responsibility_versions::{Change, NewArea};
 use paperclip_db::workspace_repositories::LOCAL_BOARD;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -133,12 +135,6 @@ fn board_user_id(actor: &Actor) -> Result<String, ApiError> {
     }
 }
 
-/// Board writes only: every agent write is deferred loud (403
-/// before the store, contract S1.1/S1.2).
-fn require_board_writer(actor: &Actor) -> Result<String, ApiError> {
-    board_user_id(actor)
-}
-
 fn parse_company(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("company not found"))
 }
@@ -214,34 +210,6 @@ fn query_bool(params: &HashMap<String, String>, key: &str) -> Result<bool, ApiEr
         Some(_) => Err(ApiError::validation(format!(
             "query parameter {key} must be a boolean"
         ))),
-    }
-}
-
-async fn log_activity_best_effort(
-    state: &AppState,
-    company_id: Uuid,
-    actor_id: &str,
-    action: &str,
-    entity_type: &str,
-    entity_id: &str,
-    details: &Value,
-) {
-    if let Err(err) = state
-        .store
-        .log_activity(
-            company_id,
-            "user",
-            actor_id,
-            action,
-            entity_type,
-            entity_id,
-            None,
-            None,
-            details,
-        )
-        .await
-    {
-        tracing::warn!(%err, %action, %entity_id, "responsibility activity log failed");
     }
 }
 
@@ -452,6 +420,17 @@ fn optional_uuid(
     }
 }
 
+/// The title of an area to use or make, in place of the id of one.
+fn area_title(body: &Value) -> Result<Option<String>, ApiError> {
+    if !present(body, "areaTitle") {
+        return Ok(None);
+    }
+    if present(body, "areaId") {
+        return Err(ApiError::validation("Send areaId or areaTitle, not both"));
+    }
+    trimmed_string(body, "areaTitle", true, MAX_TITLE_CHARS)
+}
+
 fn optional_sort_order(body: &Value, patch: &mut Map<String, Value>) -> Result<(), ApiError> {
     if present(body, "sortOrder") {
         match body.get("sortOrder").and_then(Value::as_i64) {
@@ -519,12 +498,128 @@ async fn load_area_by_id(
     })
 }
 
-fn require_owner(actor: &Actor, owner: &str) -> Result<String, ApiError> {
-    let own = board_user_id(actor)?;
-    if own != owner {
+/// Who may change this dashboard: its owner, or an agent in a run that they
+/// directed.
+async fn require_writer(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    owner: &str,
+) -> Result<(), ApiError> {
+    if matches!(actor, Actor::Agent { .. }) {
+        dashboard_owner(state, actor, company, Some(owner)).await?;
+    } else if board_user_id(actor)? != owner {
         return Err(ApiError::forbidden(OWNER_WRITE_MESSAGE));
     }
-    Ok(own)
+    Ok(())
+}
+
+pub(crate) fn agent_of(actor: &Actor) -> Option<Uuid> {
+    match actor {
+        Actor::Agent { agent_id, .. } => Some(*agent_id),
+        _ => None,
+    }
+}
+
+/// An entry in the activity log. That of an agent names whom it works for.
+pub(crate) async fn log_change(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    owner: &str,
+    (action, on): (&str, (&str, Uuid)),
+    mut details: Value,
+) {
+    if agent_of(actor).is_some() {
+        details["onBehalfOfUserId"] = json!(owner);
+    }
+    note_change(state, actor, company, action, on, &details).await;
+}
+
+/// Tells an agent the version that holds its change, so that it can say how to
+/// take it back.
+pub(crate) fn with_version(mut answer: Response, saved: Option<Uuid>, owner: &str) -> Response {
+    let said = |text: &str| axum::http::HeaderValue::from_str(text).ok();
+    if let (Some(version), Some(owner)) = (saved.and_then(|id| said(&id.to_string())), said(owner))
+    {
+        let headers = answer.headers_mut();
+        headers.insert("x-paperclip-dashboard-version", version);
+        headers.insert("x-paperclip-dashboard-owner", owner);
+    }
+    answer
+}
+
+fn id_of(row: &Value) -> Result<Uuid, ApiError> {
+    let id = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+    id.ok_or_else(|| ApiError::internal("row without an id"))
+}
+
+/// Nothing brings back what an agent deletes, so it does that only when the
+/// owner accepted the card on which it asked, at `since` or later. Returns the
+/// card.
+async fn assert_confirmed(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    owner: &str,
+    params: &HashMap<String, String>,
+    (key, since): (&str, &str),
+) -> Result<Option<Uuid>, ApiError> {
+    let Some(agent) = agent_of(actor) else {
+        return Ok(None);
+    };
+    let card = params.get("confirmationId");
+    let card = card.and_then(|id| Uuid::parse_str(id).ok());
+    let by = match card {
+        Some(card) => {
+            let store = &state.store;
+            store
+                .deletion_confirmed_by(company, agent, card, (key, since))
+                .await?
+        }
+        None => None,
+    };
+    let is_local = owner == Uuid::nil().to_string();
+    let is_owner = by.is_some_and(|by| by == owner || (is_local && by == LOCAL_BOARD));
+    let is_member = is_local
+        || state
+            .store
+            .find_membership(company, "user", owner)
+            .await?
+            .is_some_and(|row| row["status"] == "active");
+    if is_owner && is_member {
+        return Ok(card);
+    }
+    Err(ApiError::detailed(
+        StatusCode::FORBIDDEN,
+        "A permanent delete needs the person's confirmation: post a confirmation card, then delete with its id after they accept it",
+        "responsibility_delete_confirmation_required",
+        json!({ "confirmationKey": key }),
+    ))
+}
+
+/// The area with this title, made when there is none, and whether it is new.
+async fn area_called(change: &mut Change, title: &str) -> Result<(Uuid, Option<Value>), ApiError> {
+    let new = NewArea {
+        title,
+        description: None,
+        sort_order: 0,
+        status: "active",
+        source: "manual",
+        by_agent: change.agent(),
+    };
+    let (area, is_new) = change.create_area(&new).await?;
+    Ok((id_of(&area)?, is_new.then_some(area)))
+}
+
+async fn log_area_made(state: &AppState, actor: &Actor, company: Uuid, owner: &str, area: &Value) {
+    let Ok(id) = id_of(area) else {
+        return;
+    };
+    let details =
+        json!({ "title": area["title"], "status": area["status"], "source": area["source"] });
+    let what = ("responsibility_area.created", ("responsibility_area", id));
+    log_change(state, actor, company, owner, what, details).await;
 }
 
 // -- area handlers ---------------------------------------------------------------
@@ -558,16 +653,16 @@ async fn list_areas(
 
 const AREA_CREATE_KEYS: [&str; 5] = ["title", "description", "sortOrder", "status", "source"];
 
-async fn create_area(
+pub(crate) async fn create_area(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
     Json(body): Json<Value>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
-    let owner = require_board_writer(&actor)?;
     let company_id = parse_company(&cid)?;
     actor.require_company(company_id)?;
+    let owner = dashboard_owner(&state, &actor, company_id, None).await?;
     body_object(&body)?;
     reject_only_keys(&body, &AREA_CREATE_KEYS)?;
     let title =
@@ -610,38 +705,31 @@ async fn create_area(
         .and_then(Value::as_str)
         .map(str::to_owned);
     let sort_order = patch.get("sortOrder").and_then(Value::as_i64).unwrap_or(0);
-    let (area, created) = state
-        .store
-        .create_responsibility_area(
-            company_id,
-            &owner,
-            &title,
-            description.as_deref(),
-            sort_order,
-            status,
-            source,
-            None,
-        )
+    let agent = agent_of(&actor);
+    let store = &state.store;
+    let mut change = store
+        .change_dashboard(company_id, &owner, agent, &[])
         .await?;
-    let area = area_json(&area);
-    if !created {
-        return json_response(StatusCode::OK, area);
+    let new = NewArea {
+        title: &title,
+        description: description.as_deref(),
+        sort_order,
+        status,
+        source,
+        by_agent: agent,
+    };
+    let (area, created) = change.create_area(&new).await?;
+    let saved = change.keep().await?;
+    if created {
+        log_area_made(&state, &actor, company_id, &owner, &area).await;
     }
-    log_activity_best_effort(
-        &state,
-        company_id,
-        &owner,
-        "responsibility_area.created",
-        "responsibility_area",
-        area.get("id").and_then(Value::as_str).unwrap_or_default(),
-        &json!({
-            "title": area.get("title").cloned().unwrap_or(Value::Null),
-            "status": area.get("status").cloned().unwrap_or(Value::Null),
-            "source": area.get("source").cloned().unwrap_or(Value::Null),
-        }),
-    )
-    .await;
-    json_response(StatusCode::CREATED, area)
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let answer = json_response(status, area_json(&area))?;
+    Ok(with_version(answer, saved, &owner))
 }
 
 const AREA_UPDATE_KEYS: [&str; 4] = ["title", "description", "sortOrder", "status"];
@@ -679,16 +767,20 @@ async fn patch_area(
     Json(body): Json<Value>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
-    require_board_writer(&actor)?;
     let patch = parse_area_patch(&body)?;
     let loaded = load_area_by_id(&state, &actor, &id).await?;
-    require_owner(&actor, &loaded.owner)?;
+    require_writer(&state, &actor, loaded.company_id, &loaded.owner).await?;
     let from_status = row_str(&loaded.row, "status");
     let from_title = row_str(&loaded.row, "title");
-    let updated = state
+    let (company_id, owner) = (loaded.company_id, &loaded.owner);
+    let area_id = parse_uuid(&id, "Area")?;
+    let agent = agent_of(&actor);
+    let mut change = state
         .store
-        .update_responsibility_area(loaded.company_id, parse_uuid(&id, "Area")?, &patch)
+        .change_dashboard(company_id, owner, agent, &[area_id])
         .await?;
+    let updated = change.update_area(area_id, &patch).await?;
+    let saved = change.keep().await?;
     let mut details = json!({
         "fields": patch.as_object().map(|o| Value::Array(o.keys().map(|k| json!(k)).collect())).unwrap_or(Value::Null),
     });
@@ -708,27 +800,22 @@ async fn patch_area(
             );
         }
     }
-    log_activity_best_effort(
-        &state,
-        loaded.company_id,
-        &loaded.owner,
+    let what = (
         "responsibility_area.updated",
-        "responsibility_area",
-        &id,
-        &details,
-    )
-    .await;
-    json_response(StatusCode::OK, area_json(&updated))
+        ("responsibility_area", area_id),
+    );
+    log_change(&state, &actor, company_id, owner, what, details).await;
+    let answer = json_response(StatusCode::OK, area_json(&updated))?;
+    Ok(with_version(answer, saved, owner))
 }
 
-async fn delete_area(
+pub(crate) async fn delete_area(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
-    require_board_writer(&actor)?;
     let move_to = match params.get("moveResponsibilitiesTo") {
         None => None,
         Some(raw) => Some(Uuid::parse_str(raw).map_err(|_| {
@@ -736,13 +823,23 @@ async fn delete_area(
         })?),
     };
     let loaded = load_area_by_id(&state, &actor, &id).await?;
-    require_owner(&actor, &loaded.owner)?;
+    require_writer(&state, &actor, loaded.company_id, &loaded.owner).await?;
     let area_id = parse_uuid(&id, "Area")?;
-    let removed = state
+    let (company_id, owner) = (loaded.company_id, &loaded.owner);
+    // An area that is put back has a new id, so a card works once.
+    let key = format!("responsibility-area-delete:{area_id}");
+    let card = assert_confirmed(&state, &actor, company_id, owner, &params, (&key, "")).await?;
+    let mut touched = vec![area_id];
+    touched.extend(move_to);
+    let mut change = state
         .store
-        .remove_responsibility_area(loaded.company_id, area_id, move_to)
+        .change_dashboard(company_id, owner, agent_of(&actor), &touched)
+        .await?;
+    let removed = change
+        .remove_area(area_id, move_to)
         .await?
         .ok_or_else(|| ApiError::not_found("Area not found"))?;
+    let saved = change.keep().await?;
     // The store returns the deleted area; normalize the moved
     // count key to the contract shape when the store reports it
     // under the upstream service name.
@@ -771,17 +868,16 @@ async fn delete_area(
                 .unwrap_or(Value::Null),
         );
     }
-    log_activity_best_effort(
-        &state,
-        loaded.company_id,
-        &loaded.owner,
+    if let Some(card) = card {
+        details["confirmationInteractionId"] = json!(card);
+    }
+    let what = (
         "responsibility_area.deleted",
-        "responsibility_area",
-        &id,
-        &details,
-    )
-    .await;
-    json_response(StatusCode::OK, area_json(&removed))
+        ("responsibility_area", area_id),
+    );
+    log_change(&state, &actor, company_id, owner, what, details).await;
+    let answer = json_response(StatusCode::OK, area_json(&removed))?;
+    Ok(with_version(answer, saved, owner))
 }
 
 // -- responsibility loaders -------------------------------------------------------
@@ -790,6 +886,8 @@ pub(crate) struct LoadedResponsibility {
     pub(crate) row: Value,
     pub(crate) company_id: Uuid,
     pub(crate) owner: String,
+    /// Whether this caller may see the dashboard. Who only reports may not.
+    pub(crate) is_seen: bool,
 }
 
 pub(crate) async fn load_responsibility(
@@ -815,9 +913,6 @@ pub(crate) async fn load_responsibility(
                 return Err(ApiError::resource_not_found());
             }
         }
-        Actor::Agent { .. } if write => {
-            return Err(ApiError::forbidden("board access required"));
-        }
         _ => {
             dashboard_owner(state, actor, company_id, Some(&owner)).await?;
         }
@@ -826,17 +921,19 @@ pub(crate) async fn load_responsibility(
         row,
         company_id,
         owner,
+        is_seen: true,
     })
 }
 
 /// Load it for a reading: for its owner, or for an agent that works under it.
 /// In a run that works for somebody else, an agent needs what it needs to see
-/// the dashboard. With `only_active`, so it does until it is active.
+/// the dashboard. The older way (`by_patch`) asks nothing more of an agent
+/// that can see the dashboard, and that of all others until it is active.
 pub(crate) async fn load_to_report(
     state: &AppState,
     actor: &Actor,
     raw_id: &str,
-    only_active: bool,
+    by_patch: bool,
 ) -> Result<LoadedResponsibility, ApiError> {
     let Actor::Agent {
         agent_id,
@@ -861,9 +958,20 @@ pub(crate) async fn load_to_report(
         person => person,
     };
     let is_for_another = person.is_some_and(|person| person != owner);
-    if is_for_another || (only_active && !is_active) {
-        dashboard_owner(state, actor, company_id, Some(&owner)).await?;
-    } else if !agent_has_standard_trust(store, company_id, *agent_id, *run_id).await? {
+    let sees = dashboard_owner(state, actor, company_id, Some(&owner)).await;
+    let is_seen = sees.is_ok();
+    if is_for_another || (by_patch && !is_active) {
+        sees?;
+    }
+    if by_patch && is_seen {
+        return Ok(LoadedResponsibility {
+            row,
+            company_id,
+            owner,
+            is_seen,
+        });
+    }
+    if !agent_has_standard_trust(store, company_id, *agent_id, *run_id).await? {
         return Err(ApiError::forbidden(
             "Responsibilities are outside this agent's authorization boundary",
         ));
@@ -888,6 +996,7 @@ pub(crate) async fn load_to_report(
         row,
         company_id,
         owner,
+        is_seen,
     })
 }
 
@@ -929,41 +1038,30 @@ async fn assert_agent_in_company(
     Ok(())
 }
 
-async fn activate_area_for(state: &AppState, actor_id: &str, row: &Value) -> Result<(), ApiError> {
-    let company_id = match row_company_id(row) {
-        Some(cid) => cid,
-        None => return Ok(()),
-    };
-    let owner = match row_str(row, "ownerUserId") {
-        Some(owner) => owner,
-        None => return Ok(()),
-    };
-    if row_str(row, "status").as_deref() != Some("active") {
-        return Ok(());
+/// The area of an active responsibility, when it was only proposed until now.
+async fn activated_area(change: &mut Change, row: &Value) -> Result<Option<Value>, ApiError> {
+    let area = row["areaId"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok());
+    match area {
+        Some(area) if row["status"] == "active" => Ok(change.activate_area(area).await?),
+        _ => Ok(None),
     }
-    let Some(area_id) = row_str(row, "areaId").and_then(|s| Uuid::parse_str(&s).ok()) else {
-        return Ok(());
+}
+
+async fn log_area_activated(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    owner: &str,
+    (area, responsibility): (&Value, &Value),
+) {
+    let Ok(id) = id_of(area) else {
+        return;
     };
-    if let Some(area) = state
-        .store
-        .activate_responsibility_area_if_proposed(company_id, &owner, area_id)
-        .await?
-    {
-        log_activity_best_effort(
-            state,
-            company_id,
-            actor_id,
-            "responsibility_area.activated",
-            "responsibility_area",
-            &area_id.to_string(),
-            &json!({
-                "title": area.get("title").cloned().unwrap_or(Value::Null),
-                "responsibilityId": row.get("id").cloned().unwrap_or(Value::Null),
-            }),
-        )
-        .await;
-    }
-    Ok(())
+    let details = json!({ "title": area["title"], "responsibilityId": responsibility["id"] });
+    let what = ("responsibility_area.activated", ("responsibility_area", id));
+    log_change(state, actor, company, owner, what, details).await;
 }
 
 // -- responsibility body parsing ---------------------------------------------------
@@ -1005,16 +1103,12 @@ struct ParsedCreate {
     input: Value,
     owner_requested: Option<String>,
     area_id: Option<Uuid>,
+    area_title: Option<String>,
     run_by_agent_id: Option<Uuid>,
 }
 
 fn parse_create_body(body: &Value) -> Result<ParsedCreate, ApiError> {
     body_object(body)?;
-    if present(body, "areaTitle") {
-        return Err(ApiError::validation(
-            "areaTitle is not supported in this bounded slice",
-        ));
-    }
     reject_only_keys(body, &CREATE_KEYS)?;
     let title =
         trimmed_string(body, "title", true, MAX_TITLE_CHARS)?.expect("required title validated");
@@ -1120,6 +1214,7 @@ fn parse_create_body(body: &Value) -> Result<ParsedCreate, ApiError> {
 
     let mut uuids = Map::new();
     let area_id = optional_uuid(body, "areaId", &mut uuids)?;
+    let area_title = area_title(body)?;
     let run_by_agent_id = optional_uuid(body, "runByAgentId", &mut uuids)?;
     let owner_requested = if present(body, "ownerUserId") {
         Some(
@@ -1200,6 +1295,7 @@ fn parse_create_body(body: &Value) -> Result<ParsedCreate, ApiError> {
         input,
         owner_requested,
         area_id,
+        area_title,
         run_by_agent_id,
     })
 }
@@ -1228,13 +1324,11 @@ const UPDATE_KEYS: [&str; 19] = [
 
 fn parse_update_patch(body: &Value) -> Result<Value, ApiError> {
     body_object(body)?;
-    if present(body, "areaTitle") {
-        return Err(ApiError::validation(
-            "areaTitle is not supported in this bounded slice",
-        ));
-    }
     reject_only_keys(body, &UPDATE_KEYS)?;
     let mut patch = Map::new();
+    if let Some(title) = area_title(body)? {
+        patch.insert("areaTitle".to_owned(), json!(title));
+    }
     if present(body, "title") {
         let title = trimmed_string(body, "title", true, MAX_TITLE_CHARS)?
             .expect("required title validated");
@@ -1454,53 +1548,67 @@ async fn list_responsibilities(
     )
 }
 
-async fn create_responsibility(
+pub(crate) async fn create_responsibility(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
     Json(body): Json<Value>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
-    let owner = require_board_writer(&actor)?;
     let company_id = parse_company(&cid)?;
     actor.require_company(company_id)?;
-    let parsed = parse_create_body(&body)?;
-    if let Some(requested) = &parsed.owner_requested
-        && requested != &owner
-    {
-        return Err(ApiError::not_found("Dashboard item not found"));
+    let agent = agent_of(&actor);
+    if agent.is_some() {
+        // Before it learns what is wrong with its request.
+        dashboard_owner(&state, &actor, company_id, None).await?;
     }
+    let mut parsed = parse_create_body(&body)?;
+    let requested = parsed.owner_requested.as_deref();
+    let owner = dashboard_owner(&state, &actor, company_id, requested).await?;
     if let Some(area_id) = parsed.area_id {
         assert_area_usable(&state, company_id, &owner, area_id).await?;
     }
     if let Some(agent_id) = parsed.run_by_agent_id {
         assert_agent_in_company(&state, company_id, agent_id).await?;
     }
-    let created = state
-        .store
-        .create_responsibility(company_id, &owner, &parsed.input)
+    let store = &state.store;
+    let mut change = store
+        .change_dashboard(company_id, &owner, agent, &[])
         .await?;
-    activate_area_for(&state, &owner, &created).await?;
-    log_activity_best_effort(
-        &state,
-        company_id,
-        &owner,
-        "responsibility.created",
-        "responsibility",
-        created
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        &json!({
-            "title": created.get("title").cloned().unwrap_or(Value::Null),
-            "ownerUserId": owner,
-            "status": created.get("status").cloned().unwrap_or(Value::Null),
-            "source": created.get("source").cloned().unwrap_or(Value::Null),
-            "areaId": created.get("areaId").cloned().unwrap_or(Value::Null),
-        }),
-    )
-    .await;
-    json_response(StatusCode::CREATED, responsibility_json(&created))
+    let mut made = None;
+    if let Some(title) = &parsed.area_title {
+        let (area, new) = area_called(&mut change, title).await?;
+        parsed.input["areaId"] = json!(area);
+        made = new;
+    }
+    parsed.input["proposedByAgentId"] = json!(agent);
+    let (row, is_new) = change.create(&parsed.input).await?;
+    let activated = match is_new {
+        true => activated_area(&mut change, &row).await?,
+        false => None,
+    };
+    let saved = change.keep().await?;
+    if let Some(area) = &made {
+        log_area_made(&state, &actor, company_id, &owner, area).await;
+    }
+    if is_new {
+        let details = json!({
+            "title": row["title"], "ownerUserId": owner, "status": row["status"],
+            "source": row["source"], "areaId": row["areaId"],
+        });
+        let what = ("responsibility.created", ("responsibility", id_of(&row)?));
+        log_change(&state, &actor, company_id, &owner, what, details).await;
+    }
+    if let Some(area) = &activated {
+        log_area_activated(&state, &actor, company_id, &owner, (area, &row)).await;
+    }
+    let status = if is_new {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let answer = json_response(status, responsibility_json(&row))?;
+    Ok(with_version(answer, saved, &owner))
 }
 
 async fn get_responsibility(
@@ -1697,19 +1805,13 @@ pub(crate) async fn patch_responsibility(
     Json(body): Json<Value>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
-    // What an agent may send is a reading of the bar, and nothing beside it.
-    let agent = match &actor {
-        Actor::Agent { agent_id, .. } if is_reading(&body) => Some(*agent_id),
-        _ => None,
+    let agent = agent_of(&actor);
+    let loaded = if agent.is_some() && is_reading(&body) {
+        load_to_report(&state, &actor, &id, true).await?
+    } else {
+        load_responsibility(&state, &actor, &id, true).await?
     };
-    if agent.is_none() {
-        require_board_writer(&actor)?;
-    }
-    let patch = parse_update_patch(&body)?;
-    let loaded = match agent {
-        Some(_) => load_to_report(&state, &actor, &id, true).await?,
-        None => load_responsibility(&state, &actor, &id, true).await?,
-    };
+    let mut patch = parse_update_patch(&body)?;
     let resp_id = parse_uuid(&id, "Responsibility")?;
     let row = &loaded.row;
 
@@ -1845,17 +1947,31 @@ pub(crate) async fn patch_responsibility(
         user: agent.is_none().then(|| loaded.owner.clone()),
         ..ReadBy::default()
     };
-    let updated = state
+    let (company_id, owner) = (loaded.company_id, &loaded.owner);
+    // What one that may only report changes is not on the dashboard.
+    let versioned = agent.filter(|_| loaded.is_seen);
+    let mut change = state
         .store
-        .update_responsibility(
-            loaded.company_id,
-            resp_id,
-            &Value::Object(set),
-            &by,
-            Some(row),
-        )
+        .change_dashboard(company_id, owner, versioned, &[])
         .await?;
-    activate_area_for(&state, &loaded.owner, &updated).await?;
+    let mut made = None;
+    let title = patch
+        .as_object_mut()
+        .and_then(|patch| patch.remove("areaTitle"));
+    if let Some(title) = title.as_ref().and_then(Value::as_str) {
+        let (area, new) = area_called(&mut change, title).await?;
+        set.insert("areaId".to_owned(), json!(area));
+        patch["areaId"] = json!(area);
+        made = new;
+    }
+    let updated = change
+        .update(resp_id, &Value::Object(set), &by, row)
+        .await?;
+    let activated = activated_area(&mut change, &updated).await?;
+    let saved = change.keep().await?;
+    if let Some(area) = &made {
+        log_area_made(&state, &actor, company_id, owner, area).await;
+    }
 
     let other_fields: Vec<Value> = patch
         .as_object()
@@ -1905,72 +2021,73 @@ pub(crate) async fn patch_responsibility(
                 updated.get("runByAgentId").cloned().unwrap_or(Value::Null),
             );
         }
-        log_activity_best_effort(
-            &state,
-            loaded.company_id,
-            &loaded.owner,
-            "responsibility.updated",
-            "responsibility",
-            &id,
-            &Value::Object(details),
-        )
-        .await;
+        let what = ("responsibility.updated", ("responsibility", resp_id));
+        let details = Value::Object(details);
+        log_change(&state, &actor, company_id, owner, what, details).await;
     }
     if present(&patch, "metricCurrent") {
         let from = bars::row_number(row, "metricCurrent");
         let to = bars::row_number(&updated, "metricCurrent");
-        note_change(
-            &state,
-            &actor,
-            loaded.company_id,
-            "responsibility.metric_updated",
-            ("responsibility", resp_id),
-            &json!({
-                "metricName": updated.get("metricName").cloned().unwrap_or(Value::Null),
-                "from": from.map_or(Value::Null, |v| json!(v)),
-                "to": to.map_or(Value::Null, |v| json!(v)),
-            }),
-        )
-        .await;
+        let details = json!({
+            "metricName": updated["metricName"],
+            "from": from.map_or(Value::Null, |v| json!(v)),
+            "to": to.map_or(Value::Null, |v| json!(v)),
+        });
+        let (action, on) = ("responsibility.metric_updated", ("responsibility", resp_id));
+        if loaded.is_seen {
+            log_change(&state, &actor, company_id, owner, (action, on), details).await;
+        } else {
+            // Its run may work for nobody, so it names nobody.
+            note_change(&state, &actor, company_id, action, on, &details).await;
+        }
+    }
+    if let Some(area) = &activated {
+        log_area_activated(&state, &actor, company_id, owner, (area, &updated)).await;
     }
     // Who may report does not see the dashboard by that.
-    if agent.is_some()
-        && dashboard_owner(&state, &actor, loaded.company_id, Some(&loaded.owner))
-            .await
-            .is_err()
-    {
+    if !loaded.is_seen {
         let keys = ["id", "metricName", "metricCurrent", "metricUpdatedAt"];
         let shown = keys.map(|key| (key.to_owned(), updated[key].clone()));
         return json_response(StatusCode::OK, Value::Object(shown.into_iter().collect()));
     }
-    json_response(StatusCode::OK, responsibility_json(&updated))
+    let answer = json_response(StatusCode::OK, responsibility_json(&updated))?;
+    Ok(with_version(answer, saved, owner))
 }
 
-async fn delete_responsibility(
+pub(crate) async fn delete_responsibility(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
-    require_board_writer(&actor)?;
     let loaded = load_responsibility(&state, &actor, &id, true).await?;
     let resp_id = parse_uuid(&id, "Responsibility")?;
-    let removed = state
+    let (company_id, owner) = (loaded.company_id, &loaded.owner);
+    let key = format!("responsibility-delete:{resp_id}");
+    // It can be put back under its id. A card from before then is used up.
+    let since = loaded.row["createdAt"]
+        .as_str()
+        .ok_or_else(|| ApiError::internal("responsibility row missing its time"))?;
+    let asked = (key.as_str(), since);
+    let card = assert_confirmed(&state, &actor, company_id, owner, &params, asked).await?;
+    let mut change = state
         .store
-        .remove_responsibility(loaded.company_id, resp_id)
+        .change_dashboard(company_id, owner, agent_of(&actor), &[])
+        .await?;
+    let removed = change
+        .remove(resp_id)
         .await?
         .ok_or_else(|| ApiError::not_found("Responsibility not found"))?;
-    log_activity_best_effort(
-        &state,
-        loaded.company_id,
-        &loaded.owner,
-        "responsibility.deleted",
-        "responsibility",
-        &id,
-        &json!({ "title": removed.get("title").cloned().unwrap_or(Value::Null) }),
-    )
-    .await;
-    json_response(StatusCode::OK, responsibility_json(&removed))
+    let saved = change.keep().await?;
+    let mut details = json!({ "title": removed["title"] });
+    if let Some(card) = card {
+        details["confirmationInteractionId"] = json!(card);
+    }
+    let what = ("responsibility.deleted", ("responsibility", resp_id));
+    log_change(&state, &actor, company_id, owner, what, details).await;
+    let answer = json_response(StatusCode::OK, responsibility_json(&removed))?;
+    Ok(with_version(answer, saved, owner))
 }
 
 // -- link handlers -------------------------------------------------------------------
@@ -1982,7 +2099,6 @@ async fn create_link(
     Json(body): Json<Value>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
-    require_board_writer(&actor)?;
     let loaded = load_responsibility(&state, &actor, &id, true).await?;
     let resp_id = parse_uuid(&id, "Responsibility")?;
     body_object(&body)?;
@@ -2067,34 +2183,25 @@ async fn create_link(
         }
         _ => assert_sees_skill(&state, &actor, loaded.company_id, target_id).await?,
     }
-    let (link, created) = state
+    let (company_id, owner) = (loaded.company_id, &loaded.owner);
+    let mut change = state
         .store
-        .link_responsibility(loaded.company_id, resp_id, kind, target_id)
+        .change_dashboard(company_id, owner, agent_of(&actor), &[])
         .await?;
+    let (link, created) = change.link(resp_id, kind, target_id).await?;
+    let saved = change.keep().await?;
     if created {
-        log_activity_best_effort(
-            &state,
-            loaded.company_id,
-            &loaded.owner,
-            "responsibility.linked",
-            "responsibility",
-            &id,
-            &json!({
-                "linkId": link.get("id").cloned().unwrap_or(Value::Null),
-                "targetType": kind,
-                "targetId": target_id.to_string(),
-            }),
-        )
-        .await;
+        let details = json!({ "linkId": link["id"], "targetType": kind, "targetId": target_id });
+        let what = ("responsibility.linked", ("responsibility", resp_id));
+        log_change(&state, &actor, company_id, owner, what, details).await;
     }
-    json_response(
-        if created {
-            StatusCode::CREATED
-        } else {
-            StatusCode::OK
-        },
-        json!({ "link": link }),
-    )
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let answer = json_response(status, json!({ "link": link }))?;
+    Ok(with_version(answer, saved, owner))
 }
 
 async fn delete_link(
@@ -2103,7 +2210,6 @@ async fn delete_link(
     Path((id, link_id)): Path<(String, String)>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
-    require_board_writer(&actor)?;
     let loaded = load_responsibility(&state, &actor, &id, true).await?;
     let resp_id = parse_uuid(&id, "Responsibility")?;
     let link_uuid = parse_uuid(&link_id, "Link")?;
@@ -2114,11 +2220,16 @@ async fn delete_link(
     {
         return Err(ApiError::not_found("Link not found"));
     }
-    let removed = state
+    let (company_id, owner) = (loaded.company_id, &loaded.owner);
+    let mut change = state
         .store
-        .unlink_responsibility(resp_id, link_uuid)
+        .change_dashboard(company_id, owner, agent_of(&actor), &[])
+        .await?;
+    let removed = change
+        .unlink(resp_id, link_uuid)
         .await?
         .ok_or_else(|| ApiError::not_found("Link not found"))?;
+    let saved = change.keep().await?;
     let (target_type, target_id) = if removed.get("projectId").is_some_and(|v| !v.is_null()) {
         (
             "project",
@@ -2140,21 +2251,11 @@ async fn delete_link(
             removed.get("skillId").cloned().unwrap_or(Value::Null),
         )
     };
-    log_activity_best_effort(
-        &state,
-        loaded.company_id,
-        &loaded.owner,
-        "responsibility.unlinked",
-        "responsibility",
-        &id,
-        &json!({
-            "linkId": link_uuid.to_string(),
-            "targetType": target_type,
-            "targetId": target_id,
-        }),
-    )
-    .await;
-    json_response(StatusCode::OK, removed)
+    let details = json!({ "linkId": link_uuid, "targetType": target_type, "targetId": target_id });
+    let what = ("responsibility.unlinked", ("responsibility", resp_id));
+    log_change(&state, &actor, company_id, owner, what, details).await;
+    let answer = json_response(StatusCode::OK, removed)?;
+    Ok(with_version(answer, saved, owner))
 }
 
 #[cfg(test)]
@@ -2710,8 +2811,17 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
-        // areaTitle deferred loud; unknown keys 422.
-        let (status, _) = post(router.clone(), json!({ "title": "T", "areaTitle": "Ops" })).await;
+        // An area is named or given by its id, not both; unknown keys 422.
+        let (status, first) =
+            post(router.clone(), json!({ "title": "T", "areaTitle": "Ops" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let (status, next) =
+            post(router.clone(), json!({ "title": "U", "areaTitle": "ops" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{next}");
+        assert!(first["areaId"].is_string());
+        assert_eq!(first["areaId"], next["areaId"]);
+        let both = json!({ "title": "T", "areaTitle": "Ops", "areaId": first["areaId"] });
+        let (status, _) = post(router.clone(), both).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (status, _) = post(router.clone(), json!({ "title": "T", "bogus": 1 })).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);

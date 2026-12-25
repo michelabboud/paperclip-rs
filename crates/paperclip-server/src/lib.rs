@@ -95,6 +95,7 @@ pub mod routes_remote_agent_profiles;
 pub mod routes_resource_memberships;
 pub mod routes_responsibility;
 pub mod routes_responsibility_metrics;
+pub mod routes_responsibility_versions;
 pub mod routes_responsibility_work;
 pub mod routes_routine_annotations;
 pub mod routes_routines;
@@ -434,6 +435,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
         .merge(routes_responsibility_metrics::routes())
+        .merge(routes_responsibility_versions::routes())
         .merge(routes_responsibility_work::routes())
         .merge(routes_decisions::routes())
         .merge(routes_cases::routes())
@@ -2779,6 +2781,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/responsibilities/{id}/links/{link_id}",
         &["delete"],
         "Unlink a responsibility link",
+    ),
+    (
+        "/api/companies/{cid}/responsibility-dashboard/versions",
+        &["get"],
+        "List the saved versions of a person's dashboard",
+    ),
+    (
+        "/api/responsibility-dashboard-versions/{id}/restore",
+        &["post"],
+        "Put a person's dashboard back to a saved version",
     ),
     (
         "/api/responsibilities/{id}/file",

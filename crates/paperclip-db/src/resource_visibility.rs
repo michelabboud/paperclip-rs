@@ -537,6 +537,12 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
             "ra",
             dashboard_condition("ra", scope),
         ),
+        (
+            "responsibility_dashboard_version",
+            "responsibility_dashboard_versions rv",
+            "rv",
+            dashboard_condition("rv", scope),
+        ),
     ];
     let mut kinds = Vec::new();
     let mut sql = String::new();

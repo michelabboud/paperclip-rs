@@ -36,6 +36,7 @@ pub mod project_workspaces;
 pub mod queued_comments;
 pub mod resource_visibility;
 pub mod responsibility_metrics;
+pub mod responsibility_versions;
 pub mod responsibility_work;
 pub mod routine_changes;
 pub mod routine_dispatch;
@@ -667,6 +668,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0142_responsibility_metrics",
         include_str!("../migrations/0142_responsibility_metrics.sql"),
+    ),
+    (
+        "0143_dashboard_versions",
+        include_str!("../migrations/0143_dashboard_versions.sql"),
     ),
 ];
 
@@ -47521,7 +47526,7 @@ impl Store {
     }
 
     async fn responsibility_area_live_by_title(
-        &self,
+        conn: &mut sqlx::AnyConnection,
         company_id: Uuid,
         owner_user_id: &str,
         title: &str,
@@ -47534,7 +47539,7 @@ impl Store {
         .bind(company_id.to_string())
         .bind(owner_user_id)
         .bind(title)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await?;
         match row {
             Some(row) => Ok(Some(responsibility_area_from(&row)?)),
@@ -47546,64 +47551,64 @@ impl Store {
         &self,
         company_id: Uuid,
         owner_user_id: &str,
-        title: &str,
-        description: Option<&str>,
-        sort_order: i64,
-        status: &str,
-        source: &str,
-        proposed_by_agent_id: Option<Uuid>,
+        new: &responsibility_versions::NewArea<'_>,
     ) -> StoreResult<(Value, bool)> {
-        if !matches!(status, "proposed" | "active" | "archived") {
+        let mut tx = self.begin_write().await?;
+        let made =
+            Self::create_responsibility_area_on(&mut tx, company_id, owner_user_id, new).await?;
+        tx.commit().await?;
+        Ok(made)
+    }
+
+    /// The area, and whether it is new: a live one with this title is used.
+    async fn create_responsibility_area_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        owner_user_id: &str,
+        new: &responsibility_versions::NewArea<'_>,
+    ) -> StoreResult<(Value, bool)> {
+        if !matches!(new.status, "proposed" | "active" | "archived") {
             return Err(p10_invalid("status", "unsupported area status"));
         }
-        if !matches!(source, "manual" | "onboarding") {
+        if !matches!(new.source, "manual" | "onboarding") {
             return Err(p10_invalid("source", "unsupported area source"));
         }
-        if let Some(existing) = self
-            .responsibility_area_live_by_title(company_id, owner_user_id, title)
-            .await?
-        {
+        let live =
+            Self::responsibility_area_live_by_title(conn, company_id, owner_user_id, new.title);
+        if let Some(existing) = live.await? {
             return Ok((existing, false));
         }
         let id = new_id();
         let stamp = fmt_time(now());
-        let result = sqlx::query(
+        let row = sqlx::query(
             "INSERT INTO responsibility_areas (id, company_id, owner_user_id, title, description, \
              status, source, proposed_by_agent_id, sort_order, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING \
+             RETURNING id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
-        .bind(owner_user_id)
-        .bind(title)
-        .bind(description)
-        .bind(status)
-        .bind(source)
-        .bind(proposed_by_agent_id.map(|u| u.to_string()))
-        .bind(sort_order)
+        .bind(owner_user_id.to_owned())
+        .bind(new.title.to_owned())
+        .bind(new.description.map(str::to_owned))
+        .bind(new.status)
+        .bind(new.source)
+        .bind(new.by_agent.map(|u| u.to_string()))
+        .bind(new.sort_order)
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&self.pool)
-        .await;
-        if let Err(e) = result {
-            let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
-            if unique
-                && let Some(existing) = self
-                    .responsibility_area_live_by_title(company_id, owner_user_id, title)
-                    .await?
-            {
-                return Ok((existing, false));
-            }
-            return Err(constraint_conflict(
-                e,
-                format!("Another area is already called \"{title}\""),
-            ));
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| constraint_conflict(e, "responsibility area owner is gone".to_owned()))?;
+        if let Some(row) = row {
+            return Ok((responsibility_area_from(&row)?, true));
         }
-        let row = sqlx::query("SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE id = ?")
-            .bind(id.to_string())
-            .fetch_one(&self.pool)
-            .await?;
-        Ok((responsibility_area_from(&row)?, true))
+        Self::responsibility_area_live_by_title(conn, company_id, owner_user_id, new.title)
+            .await?
+            .map(|existing| (existing, false))
+            .ok_or_else(|| {
+                StoreError::Conflict(format!("Another area is already called \"{}\"", new.title))
+            })
     }
 
     pub async fn update_responsibility_area(
@@ -47612,10 +47617,22 @@ impl Store {
         area_id: Uuid,
         patch: &Value,
     ) -> StoreResult<Value> {
+        let mut tx = self.begin_write().await?;
+        let done = Self::update_responsibility_area_on(&mut tx, company_id, area_id, patch).await?;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    async fn update_responsibility_area_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        area_id: Uuid,
+        patch: &Value,
+    ) -> StoreResult<Value> {
         let row = sqlx::query("SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE id = ? AND company_id = ?")
             .bind(area_id.to_string())
             .bind(company_id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("responsibility area {area_id}")))?;
         let title = match patch.get("title") {
@@ -47657,14 +47674,14 @@ impl Store {
         .bind(fmt_time(now()))
         .bind(area_id.to_string())
         .bind(company_id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(|e| {
             constraint_conflict(e, format!("Another area is already called \"{title}\""))
         })?;
         let row = sqlx::query("SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE id = ?")
             .bind(area_id.to_string())
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *conn)
             .await?;
         responsibility_area_from(&row)
     }
@@ -47676,10 +47693,22 @@ impl Store {
         move_to: Option<Uuid>,
     ) -> StoreResult<Option<Value>> {
         let mut tx = self.begin_write().await?;
+        let done =
+            Self::remove_responsibility_area_on(&mut tx, company_id, area_id, move_to).await?;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    async fn remove_responsibility_area_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        area_id: Uuid,
+        move_to: Option<Uuid>,
+    ) -> StoreResult<Option<Value>> {
         let row = sqlx::query("SELECT id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at FROM responsibility_areas WHERE id = ? AND company_id = ?")
             .bind(area_id.to_string())
             .bind(company_id.to_string())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -47699,7 +47728,7 @@ impl Store {
             .bind(target_id.to_string())
             .bind(company_id.to_string())
             .bind(&owner)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(|| {
                 StoreError::NotFound("Area to move responsibilities to not found".to_owned())
@@ -47718,7 +47747,7 @@ impl Store {
             .bind(&stamp)
             .bind(company_id.to_string())
             .bind(area_id.to_string())
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
             moved = result.rows_affected() as i64;
         }
@@ -47726,9 +47755,8 @@ impl Store {
         sqlx::query("DELETE FROM responsibility_areas WHERE id = ? AND company_id = ?")
             .bind(area_id.to_string())
             .bind(company_id.to_string())
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        tx.commit().await?;
         let mut value = area;
         value["movedResponsibilities"] = serde_json::json!(moved);
         Ok(Some(value))
@@ -47740,21 +47768,36 @@ impl Store {
         owner_user_id: &str,
         area_id: Uuid,
     ) -> StoreResult<Option<Value>> {
-        let result = sqlx::query(
+        let mut tx = self.begin_write().await?;
+        let done = Self::activate_responsibility_area_if_proposed_on(
+            &mut tx,
+            company_id,
+            owner_user_id,
+            area_id,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    async fn activate_responsibility_area_if_proposed_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        owner_user_id: &str,
+        area_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(
             "UPDATE responsibility_areas SET status = 'active', updated_at = ? \
-             WHERE id = ? AND company_id = ? AND owner_user_id = ? AND status = 'proposed'",
+             WHERE id = ? AND company_id = ? AND owner_user_id = ? AND status = 'proposed' \
+             RETURNING id,company_id,owner_user_id,title,description,status,source,proposed_by_agent_id,sort_order,created_at,updated_at",
         )
         .bind(fmt_time(now()))
         .bind(area_id.to_string())
         .bind(company_id.to_string())
         .bind(owner_user_id)
-        .execute(&self.pool)
+        .fetch_optional(&mut *conn)
         .await?;
-        if result.rows_affected() == 0 {
-            return Ok(None);
-        }
-        self.get_responsibility_area_in_company(company_id, owner_user_id, area_id)
-            .await
+        row.as_ref().map(responsibility_area_from).transpose()
     }
 
     pub async fn list_responsibilities(
@@ -47816,14 +47859,26 @@ impl Store {
         owner_user_id: &str,
         input: &Value,
     ) -> StoreResult<Value> {
+        let mut tx = self.begin_write().await?;
+        let done =
+            Self::create_responsibility_on(&mut tx, company_id, owner_user_id, input).await?;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    async fn create_responsibility_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        owner_user_id: &str,
+        input: &Value,
+    ) -> StoreResult<Value> {
         if !input.is_object() {
             return Err(p10_invalid("responsibility", "must be a JSON object"));
         }
         let title = p10_req_str(input, "title")?;
-        let mut tx = self.begin_write().await?;
         let area_id = p10_uuid(input, "areaId")?;
         if let Some(area) = area_id {
-            Self::responsibility_area_owner_check(&mut tx, company_id, owner_user_id, area).await?;
+            Self::responsibility_area_owner_check(conn, company_id, owner_user_id, area).await?;
         }
         let description = p10_str(input, "description")?.map(str::to_owned);
         let standard = p10_str(input, "standard")?.map(str::to_owned);
@@ -47908,12 +47963,12 @@ impl Store {
         .bind(&confirmed_at)
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(|e| constraint_conflict(e, "responsibility reference does not exist".to_owned()))?;
         // The first reading starts the history.
         if let Some(value) = metric_current {
-            let made = responsibility_metrics::responsibility_on(&mut tx, company_id, id).await?;
+            let made = responsibility_metrics::responsibility_on(conn, company_id, id).await?;
             let by = responsibility_metrics::ReadBy {
                 agent: proposed_by_agent_id,
                 user: proposed_by_agent_id
@@ -47921,11 +47976,10 @@ impl Store {
                     .then(|| owner_user_id.to_owned()),
                 ..Default::default()
             };
-            responsibility_metrics::keep_reading(&mut tx, company_id, &made, value, &stamp, &by)
+            responsibility_metrics::keep_reading(conn, company_id, &made, value, &stamp, &by)
                 .await?;
         }
-        tx.commit().await?;
-        self.get_responsibility(id).await
+        responsibility_metrics::responsibility_on(conn, company_id, id).await
     }
 
     /// `loaded` is the row that `set` was made from. When its bar changed
@@ -47939,9 +47993,22 @@ impl Store {
         loaded: Option<&Value>,
     ) -> StoreResult<Value> {
         let mut tx = self.begin_write().await?;
+        let done = Self::update_responsibility_on(&mut tx, company_id, id, set, by, loaded).await?;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    async fn update_responsibility_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        id: Uuid,
+        set: &Value,
+        by: &responsibility_metrics::ReadBy,
+        loaded: Option<&Value>,
+    ) -> StoreResult<Value> {
         let row = sqlx::query("SELECT id,company_id,owner_user_id,area_id,title,description,standard,metric_kind,metric_name,metric_unit,metric_target,metric_low,metric_high,metric_current,metric_direction,metric_updated_at,run_by_agent_id,status,source,evidence,health_override,health_note,sort_order,proposed_by_agent_id,confirmed_at,created_at,updated_at FROM responsibilities WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("responsibility {id}")))?;
         if parse_uuid("company_id", &text(&row, "company_id")?)? != company_id {
@@ -47957,8 +48024,7 @@ impl Store {
         if has("areaId")
             && let Some(area) = new_area_id
         {
-            Self::responsibility_area_owner_check(&mut tx, company_id, &owner_user_id, area)
-                .await?;
+            Self::responsibility_area_owner_check(conn, company_id, &owner_user_id, area).await?;
         }
         let pick_str = |key: &str, column: &str| -> StoreResult<Option<String>> {
             if has(key) {
@@ -48101,25 +48167,24 @@ impl Store {
         .bind(&confirmed_at)
         .bind(&stamp)
         .bind(id.to_string())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(|e| {
             constraint_conflict(e, "responsibility reference does not exist".to_owned())
         })?;
-        let is_now = responsibility_metrics::responsibility_on(&mut tx, company_id, id).await?;
+        let is_now = responsibility_metrics::responsibility_on(conn, company_id, id).await?;
         let (had, has) = (
             responsibility_metrics::Bar::of(&was),
             responsibility_metrics::Bar::of(&is_now),
         );
         // It measures something else, or nothing: its history starts again.
         if had.map(|bar| bar.kind) != has.map(|bar| bar.kind) {
-            responsibility_metrics::end_history(&mut tx, &id.to_string()).await?;
+            responsibility_metrics::end_history(conn, &id.to_string()).await?;
         }
         if let Some(value) = reading {
-            responsibility_metrics::keep_reading(&mut tx, company_id, &is_now, value, &read_at, by)
+            responsibility_metrics::keep_reading(conn, company_id, &is_now, value, &read_at, by)
                 .await?;
         }
-        tx.commit().await?;
         Ok(is_now)
     }
 
@@ -48128,9 +48193,20 @@ impl Store {
         company_id: Uuid,
         id: Uuid,
     ) -> StoreResult<Option<Value>> {
+        let mut tx = self.begin_write().await?;
+        let done = Self::remove_responsibility_on(&mut tx, company_id, id).await?;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    async fn remove_responsibility_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<Value>> {
         let existing = sqlx::query("SELECT id,company_id,owner_user_id,area_id,title,description,standard,metric_kind,metric_name,metric_unit,metric_target,metric_low,metric_high,metric_current,metric_direction,metric_updated_at,run_by_agent_id,status,source,evidence,health_override,health_note,sort_order,proposed_by_agent_id,confirmed_at,created_at,updated_at FROM responsibilities WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await?;
         let Some(row) = existing else {
             return Ok(None);
@@ -48141,7 +48217,7 @@ impl Store {
         let value = responsibility_from(&row)?;
         sqlx::query("DELETE FROM responsibilities WHERE id = ?")
             .bind(id.to_string())
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         Ok(Some(value))
     }
@@ -48167,146 +48243,52 @@ impl Store {
         target_kind: &str,
         target_id: Uuid,
     ) -> StoreResult<(Value, bool)> {
-        let (column, label): (&str, &str) = match target_kind {
-            "project" => ("project_id", "Project"),
-            "issue" => ("issue_id", "Issue"),
-            "routine" => ("routine_id", "Routine"),
-            "skill" => ("skill_id", "Company skill"),
-            other => {
-                return Err(p10_invalid(
-                    "targetKind",
-                    format!("unsupported link target kind {other}"),
-                ));
-            }
-        };
-        let resp = sqlx::query("SELECT company_id FROM responsibilities WHERE id = ?")
-            .bind(responsibility_id.to_string())
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("responsibility {responsibility_id}")))?;
-        if parse_uuid("company_id", &text(&resp, "company_id")?)? != company_id {
-            return Err(StoreError::NotFound(format!(
-                "responsibility {responsibility_id}"
-            )));
-        }
-        let target_row = match column {
-            "project_id" => {
-                sqlx::query("SELECT company_id FROM projects WHERE id = ?")
-                    .bind(target_id.to_string())
-                    .fetch_optional(&self.pool)
-                    .await?
-            }
-            "issue_id" => {
-                sqlx::query("SELECT company_id FROM issues WHERE id = ?")
-                    .bind(target_id.to_string())
-                    .fetch_optional(&self.pool)
-                    .await?
-            }
-            "routine_id" => {
-                sqlx::query("SELECT company_id FROM routines WHERE id = ?")
-                    .bind(target_id.to_string())
-                    .fetch_optional(&self.pool)
-                    .await?
-            }
-            _ => {
-                sqlx::query("SELECT company_id FROM company_skills WHERE id = ?")
-                    .bind(target_id.to_string())
-                    .fetch_optional(&self.pool)
-                    .await?
-            }
-        };
-        let Some(target_row) = target_row else {
-            return Err(StoreError::NotFound(format!("{label} {target_id}")));
-        };
-        if parse_uuid("company_id", &text(&target_row, "company_id")?)? != company_id {
-            return Err(StoreError::NotFound(format!("{label} {target_id}")));
-        }
-        let existing = sqlx::query(
-            "SELECT id,company_id,responsibility_id,project_id,issue_id,routine_id,skill_id,created_at FROM responsibility_links WHERE responsibility_id = ? AND project_id = ? \
-             OR responsibility_id = ? AND issue_id = ? \
-             OR responsibility_id = ? AND routine_id = ? \
-             OR responsibility_id = ? AND skill_id = ?",
+        let mut tx = self.begin_write().await?;
+        let made = Self::link_responsibility_on(
+            &mut tx,
+            company_id,
+            responsibility_id,
+            target_kind,
+            target_id,
         )
-        .bind(responsibility_id.to_string())
-        .bind(if column == "project_id" {
-            Some(target_id.to_string())
-        } else {
-            None
-        })
-        .bind(responsibility_id.to_string())
-        .bind(if column == "issue_id" {
-            Some(target_id.to_string())
-        } else {
-            None
-        })
-        .bind(responsibility_id.to_string())
-        .bind(if column == "routine_id" {
-            Some(target_id.to_string())
-        } else {
-            None
-        })
-        .bind(responsibility_id.to_string())
-        .bind(if column == "skill_id" {
-            Some(target_id.to_string())
-        } else {
-            None
-        })
-        .fetch_optional(&self.pool)
         .await?;
-        if let Some(row) = existing {
-            return Ok((responsibility_link_from(&row)?, false));
-        }
-        let id = new_id();
-        let stamp = fmt_time(now());
-        let (project_id, issue_id, routine_id, skill_id) = match column {
-            "project_id" => (Some(target_id.to_string()), None, None, None),
-            "issue_id" => (None, Some(target_id.to_string()), None, None),
-            "routine_id" => (None, None, Some(target_id.to_string()), None),
-            _ => (None, None, None, Some(target_id.to_string())),
-        };
-        let result = sqlx::query(
-            "INSERT INTO responsibility_links (id, company_id, responsibility_id, project_id, \
-             issue_id, routine_id, skill_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(responsibility_id.to_string())
-        .bind(&project_id)
-        .bind(&issue_id)
-        .bind(&routine_id)
-        .bind(&skill_id)
-        .bind(&stamp)
-        .execute(&self.pool)
-        .await;
-        if let Err(e) = result {
-            let unique = matches!(&e, sqlx::Error::Database(d) if d.is_unique_violation());
-            if unique {
-                for link in &self.list_responsibility_links(responsibility_id).await? {
-                    let hit = match column {
-                        "project_id" => link["projectId"].as_str() == Some(&target_id.to_string()),
-                        "issue_id" => link["issueId"].as_str() == Some(&target_id.to_string()),
-                        "routine_id" => link["routineId"].as_str() == Some(&target_id.to_string()),
-                        _ => link["skillId"].as_str() == Some(&target_id.to_string()),
-                    };
-                    if hit {
-                        return Ok((link.clone(), false));
-                    }
-                }
-            }
-            return Err(constraint_conflict(
-                e,
-                "responsibility link target does not exist".to_owned(),
-            ));
-        }
-        let row = sqlx::query("SELECT id,company_id,responsibility_id,project_id,issue_id,routine_id,skill_id,created_at FROM responsibility_links WHERE id = ?")
-            .bind(id.to_string())
-            .fetch_one(&self.pool)
+        tx.commit().await?;
+        Ok(made)
+    }
+
+    async fn link_responsibility_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        responsibility_id: Uuid,
+        target_kind: &str,
+        target_id: Uuid,
+    ) -> StoreResult<(Value, bool)> {
+        let kind = responsibility_work::WorkKind::named(target_kind).ok_or_else(|| {
+            p10_invalid(
+                "targetKind",
+                format!("unsupported link target kind {target_kind}"),
+            )
+        })?;
+        responsibility_metrics::responsibility_on(conn, company_id, responsibility_id).await?;
+        let everything = resource_visibility::ReadScope::System;
+        responsibility_work::assert_readable_on(conn, company_id, kind, target_id, &everything)
             .await?;
-        Ok((responsibility_link_from(&row)?, true))
+        responsibility_work::link_on(conn, company_id, responsibility_id, kind, target_id).await
     }
 
     pub async fn unlink_responsibility(
         &self,
+        responsibility_id: Uuid,
+        link_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let mut tx = self.begin_write().await?;
+        let done = Self::unlink_responsibility_on(&mut tx, responsibility_id, link_id).await?;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    async fn unlink_responsibility_on(
+        conn: &mut sqlx::AnyConnection,
         responsibility_id: Uuid,
         link_id: Uuid,
     ) -> StoreResult<Option<Value>> {
@@ -48315,7 +48297,7 @@ impl Store {
         )
         .bind(link_id.to_string())
         .bind(responsibility_id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -48323,7 +48305,7 @@ impl Store {
         let value = responsibility_link_from(&row)?;
         sqlx::query("DELETE FROM responsibility_links WHERE id = ?")
             .bind(link_id.to_string())
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         Ok(Some(value))
     }
