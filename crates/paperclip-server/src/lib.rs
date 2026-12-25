@@ -61,6 +61,7 @@ pub mod routes_execution_workspace_branch;
 pub mod routes_execution_workspace_close;
 pub mod routes_execution_workspaces;
 pub mod routes_external_objects;
+pub mod routes_fast_responses;
 pub mod routes_feedback_reads;
 pub mod routes_folders;
 pub mod routes_github_oauth;
@@ -207,8 +208,8 @@ pub struct AppState {
     pub ai_account_reader: std::sync::Arc<dyn services::ai_account_probe::AiAccountReader>,
     /// W5-20 AI key check against the provider (fake in tests).
     pub ai_key_verifier: std::sync::Arc<dyn services::ai_api_key::AiKeyVerifier>,
-    /// W4-25 small questions to a model (fake in tests).
-    pub decision_http: std::sync::Arc<dyn services::decision_provider::DecisionHttp>,
+    /// Calls that the server itself makes to models (fake in tests).
+    pub model_http: std::sync::Arc<dyn services::model_http::ModelHttp>,
     /// W3-16 Composio MCP transport slot (fake in tests).
     pub composio_http: std::sync::Arc<dyn routes_tool_composio::ComposioMcpHttp>,
     /// W3-20b remote-tool probe slot (fake in tests).
@@ -308,7 +309,7 @@ impl AppState {
             )),
             ai_account_reader: std::sync::Arc::new(services::ai_account_probe::HttpAiAccountReader),
             ai_key_verifier: std::sync::Arc::new(services::ai_api_key::HttpAiKeyVerifier::default()),
-            decision_http: std::sync::Arc::new(services::decision_provider::HttpDecisions),
+            model_http: std::sync::Arc::new(services::model_http::HttpModels::default()),
             composio_http,
             tool_probe_http: std::sync::Arc::new(routes_tool_onboarding::SsrfToolProbeHttp::new(
                 arcade_allow_private,
@@ -450,6 +451,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_automation::routes())
         .merge(routes_automation_talks::routes())
         .merge(routes_decision_model::routes())
+        .merge(routes_fast_responses::routes())
         .merge(routes_bar_talks::routes())
         .merge(routes_dashboard_talks::routes())
         .merge(routes_responsibility_versions::routes())
@@ -2897,6 +2899,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/companies/{companyId}/decision-model/history",
+        &["get"],
+        "What that model was asked for, and the cost",
+    ),
+    (
+        "/api/companies/{companyId}/fast-response",
+        &["get", "put"],
+        "The model that writes short acknowledgements",
+    ),
+    (
+        "/api/companies/{companyId}/fast-response/models",
+        &["get"],
+        "The models that a shared connection offers for that",
+    ),
+    (
+        "/api/companies/{companyId}/fast-response/availability",
+        &["get"],
+        "Whether the caller can use that model",
+    ),
+    (
+        "/api/companies/{companyId}/fast-response/test",
+        &["post"],
+        "Let that model write a sample, which costs a little",
+    ),
+    (
+        "/api/companies/{companyId}/fast-response/history",
         &["get"],
         "What that model was asked for, and the cost",
     ),

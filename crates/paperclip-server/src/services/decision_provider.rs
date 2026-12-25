@@ -4,16 +4,15 @@
 //! What a provider says when it fails is never passed on: it can repeat the
 //! question or the credential.
 
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use paperclip_db::decision_model::Receipt;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use paperclip_db::model_calls::Receipt;
 use serde_json::{Map, Value, json};
 
+use super::model_http::{Lost, ModelCall, ModelHttp, Reply, TO_OPENROUTER, failure, is_early};
+
 const TIMEOUT: Duration = Duration::from_secs(30);
-const MOST_BYTES: usize = 1_000_000;
 /// OpenAI takes 10 cents for a million tokens of these, as of 2026-10-07.
 const OPENAI_SUB_CENTS_PER_TOKEN: i64 = 100;
 /// That price is for questions up to this length.
@@ -72,16 +71,10 @@ impl DecisionProvider {
         }
     }
 
-    /// Who asks, which OpenRouter wants to know.
-    fn headers(self) -> &'static [(&'static str, &'static str)] {
+    fn headers(self) -> Vec<(&'static str, &'static str)> {
         match self {
-            Self::OpenAi => &[],
-            Self::OpenRouter => &[
-                ("http-referer", "https://paperclip.ing"),
-                ("x-title", "Paperclip"),
-                ("x-openrouter-title", "Paperclip"),
-                ("x-openrouter-categories", "cloud-agent,programming-app"),
-            ],
+            Self::OpenAi => Vec::new(),
+            Self::OpenRouter => TO_OPENROUTER.to_vec(),
         }
     }
 }
@@ -131,97 +124,19 @@ pub struct Outcome {
     pub receipt: Receipt,
 }
 
-/// What came back. The body is `null` when it is no JSON.
-#[derive(Debug, Clone)]
-pub struct Reply {
-    pub status: u16,
-    pub request_id: Option<String>,
-    pub body: Value,
-}
-
-/// Nothing came back.
-#[derive(Debug, Clone, Copy)]
-pub enum Lost {
-    TimedOut,
-    Failed,
-}
-
-/// One question on its way. No `Debug`: it carries the credential.
-pub struct DecisionCall {
-    pub url: &'static str,
-    pub key: String,
-    pub headers: &'static [(&'static str, &'static str)],
-    pub body: Value,
-}
-
-pub type DecisionFuture = Pin<Box<dyn Future<Output = Result<Reply, Lost>> + Send>>;
-
-/// Injection slot (`AiKeyVerifier` precedent): tests assign a fake on
-/// `AppState`.
-pub trait DecisionHttp: Send + Sync {
-    fn send(self: Arc<Self>, call: DecisionCall) -> DecisionFuture;
-}
-
-pub struct HttpDecisions;
-
-async fn sent(call: DecisionCall) -> Result<Reply, Lost> {
-    let lost = |err: reqwest::Error| match err.is_timeout() {
-        true => Lost::TimedOut,
-        false => Lost::Failed,
-    };
-    let bearer = HeaderValue::from_str(&format!("Bearer {}", call.key));
-    let mut bearer = bearer.map_err(|_| Lost::Failed)?;
-    bearer.set_sensitive(true);
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(lost)?;
-    let mut request = client
-        .post(call.url)
-        .header(AUTHORIZATION, bearer)
-        .header(CONTENT_TYPE, "application/json")
-        .body(call.body.to_string());
-    for (name, value) in call.headers {
-        request = request.header(*name, *value);
-    }
-    let mut response = request.send().await.map_err(lost)?;
-    let status = response.status().as_u16();
-    let request_id = response.headers().get("x-request-id");
-    let request_id = request_id.and_then(|id| id.to_str().ok().map(str::to_owned));
-    let mut body: Vec<u8> = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(lost)? {
-        if body.len() + chunk.len() > MOST_BYTES {
-            return Err(Lost::Failed);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(Reply {
-        status,
-        request_id,
-        body: serde_json::from_slice(&body).unwrap_or_default(),
-    })
-}
-
-impl DecisionHttp for HttpDecisions {
-    fn send(self: Arc<Self>, call: DecisionCall) -> DecisionFuture {
-        Box::pin(sent(call))
-    }
-}
-
 /// Ask once. It is never asked again, as each time costs.
 pub async fn ask(
-    http: Arc<dyn DecisionHttp>,
+    http: Arc<dyn ModelHttp>,
     provider: DecisionProvider,
     key: String,
     request: &DecisionRequest,
 ) -> Outcome {
-    let call = DecisionCall {
-        url: provider.url(),
-        key,
+    let call = ModelCall {
+        url: provider.url().to_owned(),
+        credential: Some(("authorization", format!("Bearer {key}"))),
         headers: provider.headers(),
         body: body_of(provider, request),
+        timeout: TIMEOUT,
     };
     outcome(provider, request, http.send(call).await)
 }
@@ -470,16 +385,11 @@ fn outcome(
             },
         };
     }
-    let error = match reply.status {
-        _ if is_refused => "refused",
-        401 | 403 => "provider_auth_failed",
-        429 => "provider_rate_limited",
-        _ => "provider_failed",
+    let error = match is_refused {
+        true => "refused",
+        false => failure(reply.status),
     };
-    // These are said before a model does anything. After other errors nobody
-    // knows what it cost.
-    let is_early = matches!(reply.status, 400 | 401 | 403 | 404 | 422 | 429);
-    if receipt.sub_cents.is_some() || !is_early {
+    if receipt.sub_cents.is_some() || !is_early(reply.status) {
         return failed(error, receipt);
     }
     Outcome {

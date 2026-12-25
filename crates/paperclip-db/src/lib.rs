@@ -32,10 +32,12 @@ pub mod decision_training;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
+pub mod fast_responses;
 pub mod grant_renewal;
 pub mod inbox_agents;
 pub mod issue_privacy;
 pub mod managed_agent_profiles;
+pub mod model_calls;
 pub mod project_git_authorization;
 pub mod project_repositories;
 pub mod project_workspaces;
@@ -693,6 +695,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0146_decision_model",
         include_str!("../migrations/0146_decision_model.sql"),
+    ),
+    (
+        "0147_fast_responses",
+        include_str!("../migrations/0147_fast_responses.sql"),
+    ),
+    (
+        "0148_fast_response_comments",
+        include_str!("../migrations/0148_fast_response_comments.sql"),
     ),
 ];
 
@@ -5330,39 +5340,19 @@ impl Store {
     pub async fn list_comments(&self, issue_id: Uuid) -> StoreResult<Vec<Value>> {
         let rows = sqlx::query(
             "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, source_trust, \
-                    author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, created_at \
+                    author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, \
+                    origin, fast_response_request_id, \
+                    (SELECT f.source_comment_id FROM fast_response_requests f \
+                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, created_at \
              FROM issue_comments WHERE issue_id = ? AND deleted_at IS NULL ORDER BY created_at, id",
         )
         .bind(issue_id.to_string())
         .fetch_all(&self.pool)
         .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            // Read-half redaction (Phase 8 contract section 9, S7):
-            // comments are stored verbatim (`create_comment` does
-            // not redact), so the credential walker applies here.
-            // Plain bodies pass through unchanged.
-            out.push(paperclip_domain::redaction::redact_value(
-                &serde_json::json!({
-                    "id": text(row, "id")?,
-                    "companyId": text(row, "company_id")?,
-                    "issueId": text(row, "issue_id")?,
-                    "authorAgentId": opt_text(row, "author_agent_id")?,
-                    "authorUserId": opt_text(row, "author_user_id")?,
-                    "body": text(row, "body")?,
-                    "sourceTrust": opt_json_or_null(row, "source_trust")?,
-                    "authorType": opt_text(row, "author_type")?,
-                    "createdByRunId": opt_text(row, "created_by_run_id")?,
-                    "conversationSessionGeneration": opt_int(
-                        row,
-                        "conversation_session_generation",
-                    )?,
-                    "onBehalfOfUserId": opt_text(row, "on_behalf_of_user_id")?,
-                    "createdAt": text(row, "created_at")?,
-                }),
-            ));
-        }
-        Ok(out)
+        // Read-half redaction (Phase 8 contract section 9, S7): comments
+        // are stored verbatim (`create_comment` does not redact), so the
+        // credential walker applies here. Plain bodies pass unchanged.
+        rows.iter().map(comment_value_from).collect()
     }
 
     // -- heartbeat-context sub-reads (Phase 8 contract section 3.6,
@@ -5377,7 +5367,10 @@ impl Store {
     pub async fn get_issue_comment(&self, comment_id: Uuid) -> StoreResult<Option<Value>> {
         let row = sqlx::query(
             "SELECT id, company_id, issue_id, author_agent_id, author_user_id, body, source_trust, \
-                    author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, created_at \
+                    author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, \
+                    origin, fast_response_request_id, \
+                    (SELECT f.source_comment_id FROM fast_response_requests f \
+                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, created_at \
              FROM issue_comments WHERE id = ? AND deleted_at IS NULL \
              AND EXISTS (SELECT 1 FROM issues \
                          WHERE issues.id = issue_comments.issue_id \
@@ -5386,28 +5379,7 @@ impl Store {
         .bind(comment_id.to_string())
         .fetch_optional(&self.pool)
         .await?;
-        match row {
-            Some(row) => Ok(Some(paperclip_domain::redaction::redact_value(
-                &serde_json::json!({
-                    "id": text(&row, "id")?,
-                    "companyId": text(&row, "company_id")?,
-                    "issueId": text(&row, "issue_id")?,
-                    "authorAgentId": opt_text(&row, "author_agent_id")?,
-                    "authorUserId": opt_text(&row, "author_user_id")?,
-                    "body": text(&row, "body")?,
-                    "sourceTrust": opt_json_or_null(&row, "source_trust")?,
-                    "authorType": opt_text(&row, "author_type")?,
-                    "createdByRunId": opt_text(&row, "created_by_run_id")?,
-                    "conversationSessionGeneration": opt_int(
-                        &row,
-                        "conversation_session_generation",
-                    )?,
-                    "onBehalfOfUserId": opt_text(&row, "on_behalf_of_user_id")?,
-                    "createdAt": text(&row, "created_at")?,
-                }),
-            ))),
-            None => Ok(None),
-        }
+        row.as_ref().map(comment_value_from).transpose()
     }
 
     /// `{totalComments, latestCommentId, latestCommentAt}` over live
@@ -21282,22 +21254,28 @@ fn issue_summary_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
 }
 
 fn comment_value_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
-    Ok(paperclip_domain::redaction::redact_value(
-        &serde_json::json!({
-            "id": text(row, "id")?,
-            "companyId": text(row, "company_id")?,
-            "issueId": text(row, "issue_id")?,
-            "authorAgentId": opt_text(row, "author_agent_id")?,
-            "authorUserId": opt_text(row, "author_user_id")?,
-            "body": text(row, "body")?,
-            "sourceTrust": opt_json_or_null(row, "source_trust")?,
-            "authorType": opt_text(row, "author_type")?,
-            "createdByRunId": opt_text(row, "created_by_run_id")?,
-            "conversationSessionGeneration": opt_int(row, "conversation_session_generation")?,
-            "onBehalfOfUserId": opt_text(row, "on_behalf_of_user_id")?,
-            "createdAt": text(row, "created_at")?,
-        }),
-    ))
+    let acknowledgement = opt_text(row, "fast_response_request_id")?;
+    let is_one = acknowledgement.is_some();
+    let mut value = serde_json::json!({
+        "id": text(row, "id")?,
+        "companyId": text(row, "company_id")?,
+        "issueId": text(row, "issue_id")?,
+        "authorAgentId": opt_text(row, "author_agent_id")?,
+        "authorUserId": opt_text(row, "author_user_id")?,
+        "body": text(row, "body")?,
+        "sourceTrust": opt_json_or_null(row, "source_trust")?,
+        "authorType": opt_text(row, "author_type")?,
+        "createdByRunId": opt_text(row, "created_by_run_id")?,
+        "conversationSessionGeneration": opt_int(row, "conversation_session_generation")?,
+        "onBehalfOfUserId": opt_text(row, "on_behalf_of_user_id")?,
+        "origin": text(row, "origin")?,
+        "fastResponseRequestId": acknowledgement,
+        "createdAt": text(row, "created_at")?,
+    });
+    if is_one {
+        value["fastResponseSourceCommentId"] = opt_text(row, "acknowledges")?.into();
+    }
+    Ok(paperclip_domain::redaction::redact_value(&value))
 }
 
 fn activity_value_with_details(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
@@ -33007,7 +32985,11 @@ impl Store {
             let row = sqlx::query(
                 "SELECT id, company_id, issue_id, author_agent_id, author_user_id, \
                         body, source_trust, author_type, created_by_run_id, \
-                        conversation_session_generation, on_behalf_of_user_id, created_at \
+                        conversation_session_generation, on_behalf_of_user_id, origin, \
+                        fast_response_request_id, \
+                        (SELECT f.source_comment_id FROM fast_response_requests f \
+                         WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
+                        created_at \
                  FROM issue_comments \
                  WHERE id = ? AND company_id = ? AND issue_id = ? AND deleted_at IS NULL",
             )
@@ -33567,7 +33549,11 @@ impl Store {
             sqlx::query(
                 "SELECT id, company_id, issue_id, author_agent_id, author_user_id, \
                         body, source_trust, author_type, created_by_run_id, \
-                        conversation_session_generation, on_behalf_of_user_id, created_at \
+                        conversation_session_generation, on_behalf_of_user_id, origin, \
+                        fast_response_request_id, \
+                        (SELECT f.source_comment_id FROM fast_response_requests f \
+                         WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
+                        created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
                    AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \
@@ -33583,7 +33569,11 @@ impl Store {
             sqlx::query(
                 "SELECT id, company_id, issue_id, author_agent_id, author_user_id, \
                         body, source_trust, author_type, created_by_run_id, \
-                        conversation_session_generation, on_behalf_of_user_id, created_at \
+                        conversation_session_generation, on_behalf_of_user_id, origin, \
+                        fast_response_request_id, \
+                        (SELECT f.source_comment_id FROM fast_response_requests f \
+                         WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
+                        created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
                    AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \

@@ -43,6 +43,7 @@ use crate::services::agent_file_copies;
 use crate::services::automation_guidance;
 use crate::services::bar_guidance;
 use crate::services::dashboard_guidance;
+use crate::services::fast_responses;
 use crate::services::project_checkout::RunHost;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
@@ -1920,7 +1921,8 @@ async fn execute_heartbeat_run(
             let is_local = host.is_some_and(RunHost::is_local_trusted);
             let guidance = task_guidance(store, run, issue, is_local).await;
             let offer = routes_routine_offers::guidance(store, run.agent_id, issue).await;
-            for guidance in [guidance, offer] {
+            let receipt = fast_responses::guidance(store, issue.company_id, issue.id).await;
+            for guidance in [guidance, offer, receipt] {
                 match guidance {
                     Ok(Some(guidance)) => {
                         ctx.prompt.push_str("\n\n");
