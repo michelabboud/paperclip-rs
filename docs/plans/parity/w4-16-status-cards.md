@@ -1,6 +1,6 @@
 # W4-16 Status cards
 
-Status: next, written 2026-12-25. Eight writing operations, and the four reads of W4-11 and W4-12, whose briefs stay the
+Status: built on `lane/w4-16-status-cards`, waiting for tests and review, written 2026-12-25. Eight writing operations, and the four reads of W4-11 and W4-12, whose briefs stay the
 contract for what they answer. TS: `routes/status-cards.ts`, `services/status-cards.ts` and
 `services/status-card-*.ts`. Follows W4-28.
 
@@ -42,3 +42,7 @@ until an administrator turns on `enableStatusCards`.
 - **C-6. The reason of a failure does not name the task.** In TS it has its title.
 - **C-7. The tie between a card and its task, and what the task is for, are kept in the database**, not read back from
   the description of the task, which people can edit.
+- **C-8. What a card costs is read from what its tasks cost**, also those that failed. TS copies it once, when the text
+  is saved, and before the run has ended.
+- **C-9. The number of watched tasks is that of the last text**, not of a new search each time that the page is opened.
+- **C-10. Labels are left out of what the agent is told about searches**, as the search of the port has none yet.

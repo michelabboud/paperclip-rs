@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime, Time};
 use uuid::Uuid;
 
 use super::routines::{local, time_zone};
+use crate::auth::sha256_hex;
 
 /// The tasks named in a text that a card watches along with those it finds.
 pub const MOST_MENTIONED: usize = 200;
@@ -347,12 +347,7 @@ pub fn changes_hash(changes: &[Change]) -> String {
         })
         .collect();
     stable.sort_unstable();
-    let mut hash = Sha256::new();
-    for one in stable {
-        hash.update(one);
-        hash.update("\n");
-    }
-    format!("{:x}", hash.finalize())
+    sha256_hex(&stable.join("\n"))
 }
 
 /// What the next text of a card is decided by.

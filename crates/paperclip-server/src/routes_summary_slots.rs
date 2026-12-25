@@ -405,7 +405,7 @@ fn description(place: &SummaryPlace, task: Uuid, snapshot: &str) -> String {
 }
 
 /// A text without the space around it, that is there and not too long.
-fn bounded(text: &str, field: &str, most: usize) -> Result<String, ApiError> {
+pub(crate) fn bounded(text: &str, field: &str, most: usize) -> Result<String, ApiError> {
     let text = text.trim();
     // As TS counts it.
     let long = text.encode_utf16().count();
@@ -499,7 +499,7 @@ async fn write(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use paperclip_db::{IssueCreator, NewIssue, Store};
     use paperclip_domain::{AgentRole, IssuePriority};
 
@@ -513,14 +513,15 @@ mod tests {
 
     const SECRET: &str = "summary-test-secret-0123456789";
 
-    struct World {
-        state: AppState,
-        company: Uuid,
-        ann: Actor,
+    pub(crate) struct World {
+        pub state: AppState,
+        pub company: Uuid,
+        pub ann: Actor,
         /// In the company, and in no private project.
-        ben: Actor,
-        writer: Uuid,
-        project: Uuid,
+        pub ben: Actor,
+        /// The Summarizer.
+        pub writer: Uuid,
+        pub project: Uuid,
     }
 
     fn member_of(user_id: Uuid, company: Uuid) -> Actor {
@@ -536,11 +537,11 @@ mod tests {
         }
     }
 
-    fn status_of<T>(answer: Result<T, ApiError>) -> u16 {
+    pub(crate) fn status_of<T>(answer: Result<T, ApiError>) -> u16 {
         answer.map_or_else(|err| err.status().as_u16(), |_| 200)
     }
 
-    fn id_in(value: &Value) -> Uuid {
+    pub(crate) fn id_in(value: &Value) -> Uuid {
         value.as_str().unwrap().parse().unwrap()
     }
 
@@ -551,7 +552,7 @@ mod tests {
     }
 
     impl World {
-        async fn new() -> Self {
+        pub(crate) async fn new() -> Self {
             let home = std::env::temp_dir().join(format!("paperclip-w428-{}", Uuid::new_v4()));
             let config = crate::config::Config::from_getter(move |key| match key {
                 "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
@@ -603,7 +604,7 @@ mod tests {
             world
         }
 
-        async fn run(&self, sql: &'static str, binds: &[&str]) {
+        pub(crate) async fn run(&self, sql: &'static str, binds: &[&str]) {
             let mut query = sqlx::query(sql);
             for bind in binds {
                 query = query.bind((*bind).to_owned());
@@ -611,7 +612,13 @@ mod tests {
             query.execute(self.state.store.pool()).await.unwrap();
         }
 
-        async fn task(&self, title: &str, status: &str, by: &Actor, private: bool) -> Uuid {
+        pub(crate) async fn task(
+            &self,
+            title: &str,
+            status: &str,
+            by: &Actor,
+            private: bool,
+        ) -> Uuid {
             let new = NewIssue {
                 project_id: Some(self.project),
                 goal_id: None,
@@ -670,6 +677,11 @@ mod tests {
             let (status, answer) = self.generate_as(actor).await.unwrap();
             assert_eq!(status, StatusCode::ACCEPTED);
             let task = id_in(&answer.0["generatingIssue"]["id"]);
+            (task, self.on(task).await)
+        }
+
+        /// The Summarizer, in its next run, which has to be on this task.
+        pub(crate) async fn on(&self, task: Uuid) -> Actor {
             let store = &self.state.store;
             let run = store.claim_next_run(self.writer).await.unwrap().unwrap();
             assert_eq!(run.issue_id, Some(task));
@@ -693,11 +705,11 @@ mod tests {
                 .unwrap();
             let (mut parts, ()) = request.into_parts();
             let works = Actor::from_request_parts(&mut parts, &self.state).await;
-            (task, works.unwrap())
+            works.unwrap()
         }
 
         /// Its run ends.
-        async fn end_runs(&self) {
+        pub(crate) async fn end_runs(&self) {
             self.run("UPDATE heartbeat_runs SET status = 'succeeded'", &[])
                 .await;
         }
