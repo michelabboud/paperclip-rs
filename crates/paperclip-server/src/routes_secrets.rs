@@ -1734,13 +1734,14 @@ pub(crate) async fn agent_me_secret_value(
             "outcome": "failure",
             "errorCode": "too_many_secrets",
         });
+        let secret = entry.secret.id.to_string();
         let filed = state.store.log_activity(
             ctx.actor.company_id,
             "agent",
             &agent_id_text,
             "secret.value.read",
             "secret",
-            &entry.secret.id.to_string(),
+            &secret,
             Some(ctx.actor.agent_id),
             Some(ctx.actor.run_id),
             &details,
