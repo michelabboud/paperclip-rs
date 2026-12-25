@@ -166,6 +166,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/issues/{ref}/activity", get(issue_activity))
         .route("/api/issues/{ref}/runs", get(issue_runs))
         .route("/api/issues/{ref}/context-usage", get(issue_context_usage))
+        .route("/api/issues/{ref}/context/compact", post(compact_context))
         .route("/api/heartbeat-runs/{runId}/issues", get(issues_for_run))
         .route("/api/issues/{ref}/recent-comments", get(recent_comments))
         .route(
@@ -1902,12 +1903,24 @@ async fn stop_run(
     let Some(run) = stopped.await? else {
         return Ok(());
     };
-    heartbeat::signal_cancel(&run);
     let source = match why {
         TaskStop::Interrupted => "issue_comment_interrupt",
         TaskStop::Reassigned => "issue_reassigned",
         TaskStop::Cancelled => "issue_cancelled",
     };
+    end_stopped(state, actor, issue, run, source).await
+}
+
+/// Have the program of a stopped run end, and file by whom that was.
+pub(crate) async fn end_stopped(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    run: Uuid,
+    source: &str,
+) -> Result<(), ApiError> {
+    let (store, company) = (&state.store, issue.company_id);
+    heartbeat::signal_cancel(&run);
     // Not always that of whoever has the task now.
     let agent = store.get_run(run).await?.agent_id;
     let details = json!({ "agentId": agent, "issueId": issue.id, "source": source });
@@ -5766,6 +5779,36 @@ async fn issue_context_usage(
         map.insert("compaction".to_owned(), compaction);
     }
     Ok(json_response(StatusCode::OK, usage))
+}
+
+/// Have the agent of a task sum up what it has in mind, so that it goes on with
+/// less. Only the native runner of the original can do that when asked, so that
+/// this says why it cannot be done here.
+async fn compact_context(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(reference): Path<String>,
+) -> HandlerResult {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    actor.require_board()?;
+    actor.require_company(issue.company_id)?;
+    if issue.conversation_agent_id.is_some()
+        && issue.conversation_user_id.as_deref() != Some(board_user_id(&actor).as_str())
+    {
+        return Err(ApiError::forbidden(
+            "Only the conversation owner can compact a chat agent's context",
+        ));
+    }
+    let now = p13_compaction_availability(&state, &issue).await?;
+    let code = now["reasonCode"].as_str().unwrap_or("unsupported");
+    let why = now["reason"]
+        .as_str()
+        .unwrap_or("The native runner that can compact on request is not part of this server.");
+    let status = match code {
+        "agent_busy" => StatusCode::CONFLICT,
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    Err(ApiError::detailed(status, why, code, json!({})))
 }
 
 async fn issues_for_run(

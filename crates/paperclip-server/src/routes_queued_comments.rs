@@ -7,8 +7,8 @@ use axum::Json;
 use axum::extract::{Path, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, put};
-use paperclip_db::queued_comments::{QueuedCommentChange, QueuedCommentResult};
+use axum::routing::{get, patch, post, put};
+use paperclip_db::queued_comments::{QueueInterrupt, QueuedCommentChange, QueuedCommentResult};
 use paperclip_domain::Issue;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -17,7 +17,9 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::{ApiError, ApiResult};
 use crate::routes_external_objects::issue_for_external_objects;
-use crate::routes_issues::board_user_id;
+use crate::routes_issues::{board_user_id, end_stopped};
+use crate::services::agent_files::to_the_end;
+use crate::services::task_wakes;
 use crate::services::trust_preset::{
     Exposure, IssueTrustContext, reader_exposure, sanitize_quarantined_comment,
 };
@@ -35,6 +37,14 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/issues/{id}/queued-comments/{commentId}",
             patch(edit_queued_comment).delete(discard_queued_comment),
+        )
+        .route(
+            "/api/issues/{id}/queued-comments/interrupt",
+            post(interrupt_for_queued_comments),
+        )
+        .route(
+            "/api/issues/{id}/queued-comments/{commentId}/steer",
+            post(steer_queued_comment),
         )
 }
 
@@ -331,6 +341,121 @@ fn parse_comment_uuid(raw: &str) -> ApiResult<Uuid> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("Comment not found"))
 }
 
+/// The run that somebody saw at work. An answer to `null` is that none was.
+fn parse_run(body: &Result<Json<Value>, JsonRejection>) -> ApiResult<Option<String>> {
+    // What else is wrong with it is told with the rest.
+    let Ok(Json(value)) = body else {
+        return Ok(None);
+    };
+    match value.get("targetRunId") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(run)) if !run.is_empty() => Ok(Some(run.clone())),
+        _ => Err(ApiError::bad_request("Validation error")),
+    }
+}
+
+fn not_as_seen(refused: QueuedCommentResult) -> Response {
+    match map_change_result(refused, &Value::Null) {
+        Ok(snapshot) => snapshot_response(snapshot),
+        Err(response) => response,
+    }
+}
+
+/// `POST /api/issues/{id}/queued-comments/interrupt`: stop the run at work, so
+/// that the messages that wait are heard at once.
+async fn interrupt_for_queued_comments(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    actor.require_board()?;
+    let issue = load_queued_comment_issue(&state, &actor, &id).await?;
+    actor.require_company(issue.company_id)?;
+    let writer_id = require_board_user_context(&actor)?;
+    let target = parse_run(&body)?;
+    let (queue_id, revision) = parse_target(body)?;
+    if issue.conversation_agent_id.is_some()
+        && issue.conversation_user_id.as_deref() != Some(writer_id.as_str())
+    {
+        return Err(ApiError::forbidden(
+            "Only the conversation owner can interrupt a chat to send queued messages",
+        ));
+    }
+    // As for stopping it with what is said now.
+    if let Some(agent) = issue.assignee_agent_id
+        && !task_wakes::may_speak_for(&state, &actor, &issue, agent).await
+    {
+        return Err(ApiError::forbidden(
+            "Only who takes part in a private task can interrupt its run",
+        ));
+    }
+    // Else a run could be stopped and its program go on.
+    to_the_end(async move {
+        let (of, queue) = (
+            (issue.company_id, issue.id),
+            (queue_id.as_str(), revision.as_str()),
+        );
+        let done = state
+            .store
+            .interrupt_for_queue(of, &writer_id, queue, target.as_deref());
+        match done.await? {
+            QueueInterrupt::Stopped { run, snapshot } => {
+                let source = "queued_comment_interrupt";
+                end_stopped(&state, &actor, &issue, run, source).await?;
+                Ok(snapshot_response(snapshot))
+            }
+            QueueInterrupt::Refused(refused) => Ok(not_as_seen(refused)),
+            QueueInterrupt::NotWaiting => Ok(conflict_response(
+                "This queue does not support interruption",
+                "queued_comment_not_waiting",
+            )),
+            QueueInterrupt::StaleTarget => Ok(conflict_response(
+                "The queued message targets a stale run",
+                "queued_comment_stale_target",
+            )),
+        }
+    })
+    .await
+}
+
+/// `POST /api/issues/{id}/queued-comments/{commentId}/steer`: have the run at
+/// work hear a message in the turn it is in. No agent that works here can.
+async fn steer_queued_comment(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, comment_id)): Path<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    actor.require_board()?;
+    let issue = load_queued_comment_issue(&state, &actor, &id).await?;
+    actor.require_company(issue.company_id)?;
+    require_board_user_context(&actor)?;
+    let comment = parse_comment_uuid(&comment_id)?;
+    let target = parse_run(&body)?;
+    let (queue_id, revision) = parse_target(body)?;
+    if target.is_none() {
+        return Err(ApiError::bad_request("Validation error"));
+    }
+    if issue.conversation_agent_id.is_some() {
+        return Err(ApiError::conflict(
+            "Conversation messages are processed in order at turn boundaries",
+        ));
+    }
+    let (of, queue) = (
+        (issue.company_id, issue.id),
+        (queue_id.as_str(), revision.as_str()),
+    );
+    let checked = state.store.check_queued_comments(of, queue, comment);
+    Ok(match checked.await? {
+        Some(refused) => not_as_seen(refused),
+        None => conflict_response(
+            "This runner does not support same-turn steering",
+            "steering_unsupported",
+        ),
+    })
+}
+
 /// `PATCH /api/issues/{id}/queued-comments/{commentId}`
 async fn edit_queued_comment(
     State(state): State<AppState>,
@@ -467,8 +592,10 @@ mod tests {
     use axum::http::{Method, Request};
     use paperclip_db::NewIssue;
     use paperclip_db::external_objects::ExternalSource;
-    use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
+    use paperclip_domain::{AdapterType, AgentRole, HeartbeatRunStatus, IssuePriority};
     use tower::ServiceExt;
+
+    use crate::routes_summary_slots::tests::World;
 
     const BASE: &str = "2026-01-01T00:00:00.000Z";
 
@@ -1652,5 +1779,81 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{text}");
         let (status, _body, _text) = call_get(&state, board_v, &issue.to_string()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A run of the first agent for Ann, and a message of hers that waits.
+    async fn at_work_with_a_message() -> (World, Uuid, Uuid) {
+        let w = World::new().await;
+        let given = json!({ "title": "Fix it", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let agent = w.works_for_ann(task).await;
+        let said = w.speaks(&w.ann, task, json!({ "body": "Use blue." })).await;
+        said.unwrap();
+        (w, task, agent.run_id().unwrap())
+    }
+
+    async fn asks_for(w: &World, by: &Actor, task: Uuid, body: Value) -> (StatusCode, Value) {
+        let (state, body) = (State(w.state.clone()), Ok(Json(body)));
+        let done = interrupt_for_queued_comments(state, by.clone(), Path(task.to_string()), body);
+        let (status, value, _) = decode(done.await).await;
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn waiting_messages_are_heard_at_once_when_the_run_is_interrupted() {
+        let (w, task, run) = at_work_with_a_message().await;
+        let seen = call_get(&w.state, w.ann.clone(), &task.to_string()).await.1;
+        assert_eq!(seen["state"], "deferred", "{seen}");
+        assert_eq!(seen["targetRunId"], json!(run));
+        let good = json!({
+            "queueId": seen["queueId"], "revision": seen["revision"], "targetRunId": run,
+        });
+        for (name, value, status) in [
+            ("targetRunId", json!(Uuid::now_v7()), 409),
+            ("targetRunId", Value::Null, 409),
+            ("targetRunId", json!(1), 400),
+            ("revision", json!("old"), 409),
+            ("queueId", json!(Uuid::now_v7()), 409),
+        ] {
+            let mut bad = good.clone();
+            bad[name] = value;
+            let got = asks_for(&w, &w.ann, task, bad.clone()).await;
+            assert_eq!(got.0, status, "{bad}: {}", got.1);
+        }
+        let store = &w.state.store;
+        let status = store.get_run(run).await.unwrap().status;
+        assert_eq!(status, HeartbeatRunStatus::Running);
+
+        let got = asks_for(&w, &w.ann, task, good.clone()).await;
+        assert_eq!(got.0, 200, "{}", got.1);
+        assert_eq!(got.1["entries"][0]["comment"]["body"], "Use blue.");
+        let status = store.get_run(run).await.unwrap().status;
+        assert_eq!(status, HeartbeatRunStatus::Cancelled);
+        // Now they are next anyway.
+        let mut again = good;
+        again["revision"] = got.1["revision"].clone();
+        again["targetRunId"] = Value::Null;
+        assert_eq!(asks_for(&w, &w.ann, task, again).await.0, 409);
+        let next = store.claim_next_run(w.writer).await.unwrap().unwrap().id;
+        let told = store.claimed_queued_comments(w.company, task, next).await;
+        assert_eq!(told.unwrap()[0].body, "Use blue.");
+    }
+
+    #[tokio::test]
+    async fn no_agent_here_hears_a_message_within_its_turn() {
+        let (w, task, run) = at_work_with_a_message().await;
+        let seen = call_get(&w.state, w.ann.clone(), &task.to_string()).await.1;
+        let body = json!({
+            "queueId": seen["queueId"], "revision": seen["revision"], "targetRunId": run,
+        });
+        let comment = seen["entries"][0]["comment"]["id"].as_str().unwrap();
+        let at = Path((task.to_string(), comment.to_owned()));
+        let state = State(w.state.clone());
+        let got = steer_queued_comment(state, w.ann.clone(), at, Ok(Json(body)));
+        let (status, told, _) = decode(got.await).await;
+        assert_eq!(status, 409, "{told}");
+        assert_eq!(told["details"]["code"], "steering_unsupported");
+        let status = w.state.store.get_run(run).await.unwrap().status;
+        assert_eq!(status, HeartbeatRunStatus::Running);
     }
 }

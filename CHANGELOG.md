@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Messages that wait for a run to end can be heard at once: `POST
+  /issues/{id}/queued-comments/interrupt` stops that run, if the messages and the run
+  are still as they were seen. `…/{commentId}/steer` and `/issues/{id}/context/compact`
+  are answered too, and say that no agent that works here can do that.
 - Agents can say what hinders them and what could be better: the skills `complain` and
   `suggestion-box` reach `POST /companies/{id}/agent-commentary`, which answered 404.
   People with `commentary:view` read it at `GET …/agent-commentary`, of tasks that they

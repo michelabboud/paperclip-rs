@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use time::Duration;
 use uuid::Uuid;
 
-use super::tree_control;
+use super::tree_control::{self, TaskStop};
 use super::{
     Store, StoreError, StoreResult, fmt_time, opt_int, opt_json_or_null, opt_text, parse_time,
     parse_uuid, text,
@@ -326,6 +326,24 @@ async fn select_pending_queue(
     Ok(agent_only)
 }
 
+impl PendingQueue {
+    /// The messages with when they were changed last.
+    fn revision_pairs(&self) -> Vec<(Uuid, String)> {
+        let pair = |entry: &QueueEntry| {
+            let id = Uuid::parse_str(entry.comment["id"].as_str()?).ok()?;
+            Some((id, entry.updated_at.clone()))
+        };
+        self.entries.iter().filter_map(pair).collect()
+    }
+
+    fn ids(&self) -> Vec<Uuid> {
+        self.revision_pairs()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+}
+
 struct IssueQueueRow {
     assignee_agent_id: Option<Uuid>,
     execution_run_id: Option<Uuid>,
@@ -373,6 +391,24 @@ async fn verified_running_target(
     Ok(linked == Some(issue_id))
 }
 
+/// The run that works on the task now, other than the one that waits with the
+/// messages.
+async fn running_before(
+    conn: &mut sqlx::AnyConnection,
+    (cid, issue_id): (Uuid, Uuid),
+    row: &IssueQueueRow,
+    waiting: Option<Uuid>,
+) -> StoreResult<Option<Uuid>> {
+    for pointer in [row.execution_run_id, row.checkout_run_id] {
+        if let Some(pointer) = pointer.filter(|pointer| Some(*pointer) != waiting)
+            && verified_running_target(conn, cid, issue_id, pointer).await?
+        {
+            return Ok(Some(pointer));
+        }
+    }
+    Ok(None)
+}
+
 async fn build_snapshot(
     conn: &mut sqlx::AnyConnection,
     cid: Uuid,
@@ -400,21 +436,10 @@ async fn build_snapshot(
     };
     // A different running run holding the issue pointers displays the
     // waiting queue as deferred, targeting that run.
-    let mut other_running: Option<Uuid> = None;
-    if let Some(row) = &issue_row {
-        for pointer in [row.execution_run_id, row.checkout_run_id] {
-            let Some(pointer) = pointer else {
-                continue;
-            };
-            if Some(pointer) == queue.run_id {
-                continue;
-            }
-            if verified_running_target(conn, cid, issue_id, pointer).await? {
-                other_running = Some(pointer);
-                break;
-            }
-        }
-    }
+    let other_running = match &issue_row {
+        Some(row) => running_before(conn, (cid, issue_id), row, queue.run_id).await?,
+        None => None,
+    };
     let deferred = queue.wake_status == "deferred_issue_execution" || other_running.is_some();
     let target_run_id: Option<Uuid> = if deferred {
         other_running.or_else(|| {
@@ -427,16 +452,7 @@ async fn build_snapshot(
     } else {
         None
     };
-    let revision_pairs: Vec<(Uuid, String)> = queue
-        .entries
-        .iter()
-        .filter_map(|entry| {
-            entry.comment["id"]
-                .as_str()
-                .and_then(|text| Uuid::parse_str(text).ok())
-                .map(|id| (id, entry.updated_at.clone()))
-        })
-        .collect();
+    let revision_pairs = queue.revision_pairs();
     let entries: Vec<Value> = queue
         .entries
         .iter()
@@ -720,6 +736,79 @@ fn next_stamp_after(previous: &str) -> StoreResult<String> {
     Ok(fmt_time(parsed + Duration::milliseconds(1)))
 }
 
+/// The queue that somebody means, if it is still as they saw it.
+async fn queue_on(
+    conn: &mut sqlx::AnyConnection,
+    (cid, issue_id): (Uuid, Uuid),
+    (queue_id, revision): (&str, &str),
+    stamp: &str,
+) -> StoreResult<Result<PendingQueue, QueuedCommentResult>> {
+    let issue_row = load_issue_queue_row(&mut *conn, cid, issue_id).await?;
+    let Some(issue_row) = issue_row else {
+        return Ok(Err(QueuedCommentResult::IssueNotFound));
+    };
+    let selected =
+        select_pending_queue(&mut *conn, cid, issue_id, issue_row.assignee_agent_id).await?;
+    let Some(mut queue) = selected else {
+        if receipt_is_dispatching(
+            &mut *conn,
+            cid,
+            issue_id,
+            issue_row.assignee_agent_id,
+            queue_id,
+        )
+        .await?
+        {
+            return Ok(Err(QueuedCommentResult::AlreadyDispatching));
+        }
+        return Ok(Err(QueuedCommentResult::NotPending));
+    };
+    if queue.wake_id != queue_id {
+        if receipt_is_dispatching(
+            &mut *conn,
+            cid,
+            issue_id,
+            issue_row.assignee_agent_id,
+            queue_id,
+        )
+        .await?
+        {
+            return Ok(Err(QueuedCommentResult::AlreadyDispatching));
+        }
+        return Ok(Err(QueuedCommentResult::StaleQueue));
+    }
+    if queue.legacy_comment.is_some() {
+        materialize_legacy_queue_on(
+            &mut *conn,
+            cid,
+            issue_id,
+            &queue.wake_id,
+            &queue.wake_payload.clone(),
+            queue.requested_by_actor_type.as_deref(),
+            queue.requested_by_actor_id.as_deref(),
+            stamp,
+        )
+        .await?;
+        queue.legacy_comment = None;
+    }
+    if queue_revision(Some(&queue.wake_id), &queue.revision_pairs()) != revision {
+        return Ok(Err(QueuedCommentResult::StaleRevision));
+    }
+    Ok(Ok(queue))
+}
+
+/// What became of a wish to have the waiting messages heard at once.
+pub enum QueueInterrupt {
+    /// This run was stopped for them. Its program is still to be told.
+    Stopped { run: Uuid, snapshot: Value },
+    /// They are not as they were seen.
+    Refused(QueuedCommentResult),
+    /// No run works before them, so that they are heard next anyway.
+    NotWaiting,
+    /// Another run works now.
+    StaleTarget,
+}
+
 impl Store {
     /// Board queue snapshot for one issue. `writer_id` is the board
     /// caller's effective identity for canEdit/canDiscard; viewers
@@ -732,6 +821,68 @@ impl Store {
     ) -> StoreResult<Value> {
         let mut conn = self.pool().acquire().await?;
         build_snapshot(&mut conn, cid, issue_id, writer_id).await
+    }
+
+    /// Whether the messages that somebody means still wait as they saw them.
+    pub async fn check_queued_comments(
+        &self,
+        (cid, issue_id): (Uuid, Uuid),
+        (queue_id, revision): (&str, &str),
+        comment: Uuid,
+    ) -> StoreResult<Option<QueuedCommentResult>> {
+        let mut tx = self.begin_tree_write(cid).await?;
+        let stamp = fmt_time(super::now());
+        let queue = queue_on(&mut tx, (cid, issue_id), (queue_id, revision), &stamp).await?;
+        Ok(match queue {
+            Ok(queue) if queue.ids().contains(&comment) => None,
+            Ok(_) => Some(QueuedCommentResult::NotPending),
+            Err(refused) => Some(refused),
+        })
+    }
+
+    /// Stop the run that works before the waiting messages, so that they are
+    /// heard next. `target` is the run that somebody saw at work.
+    pub async fn interrupt_for_queue(
+        &self,
+        (cid, issue_id): (Uuid, Uuid),
+        writer_id: &str,
+        (queue_id, revision): (&str, &str),
+        target: Option<&str>,
+    ) -> StoreResult<QueueInterrupt> {
+        // With the lock under which the next run begins.
+        let mut tx = self.begin_tree_write(cid).await?;
+        let stamp = fmt_time(super::now());
+        let queue = queue_on(&mut tx, (cid, issue_id), (queue_id, revision), &stamp).await?;
+        let queue = match queue {
+            Ok(queue) => queue,
+            Err(refused) => return Ok(QueueInterrupt::Refused(refused)),
+        };
+        let Some(row) = load_issue_queue_row(&mut tx, cid, issue_id).await? else {
+            return Ok(QueueInterrupt::Refused(QueuedCommentResult::IssueNotFound));
+        };
+        let running = running_before(&mut tx, (cid, issue_id), &row, queue.run_id).await?;
+        let Some(running) = running else {
+            return Ok(QueueInterrupt::NotWaiting);
+        };
+        if target != Some(running.to_string().as_str()) {
+            return Ok(QueueInterrupt::StaleTarget);
+        }
+        let issue = Self::get_issue_on(&mut *tx, issue_id).await?;
+        let (who, why) = ((row.assignee_agent_id, None), TaskStop::Interrupted);
+        let stopped =
+            tree_control::interrupt_running_issue(&mut tx, &issue, who, why, &stamp).await?;
+        if stopped != Some(running) {
+            return Ok(QueueInterrupt::StaleTarget);
+        }
+        let details = json!({ "queueId": queue_id, "targetRunId": running });
+        let action = "issue.queued_comments_interrupted";
+        insert_queue_activity(&mut tx, cid, writer_id, action, issue_id, details, &stamp).await?;
+        let snapshot = build_snapshot(&mut tx, cid, issue_id, Some(writer_id)).await?;
+        tx.commit().await?;
+        Ok(QueueInterrupt::Stopped {
+            run: running,
+            snapshot,
+        })
     }
 
     /// One locked edit/reorder/discard. Classification uses the
@@ -750,68 +901,12 @@ impl Store {
     ) -> StoreResult<QueuedCommentResult> {
         let mut tx = self.begin_tree_write(cid).await?;
         let stamp = fmt_time(super::now());
-        let issue_row = load_issue_queue_row(&mut tx, cid, issue_id).await?;
-        let Some(issue_row) = issue_row else {
-            return Ok(QueuedCommentResult::IssueNotFound);
+        let queue = queue_on(&mut tx, (cid, issue_id), (queue_id, revision), &stamp).await?;
+        let queue = match queue {
+            Ok(queue) => queue,
+            Err(refused) => return Ok(refused),
         };
-        let selected =
-            select_pending_queue(&mut tx, cid, issue_id, issue_row.assignee_agent_id).await?;
-        let Some(mut queue) = selected else {
-            if receipt_is_dispatching(
-                &mut tx,
-                cid,
-                issue_id,
-                issue_row.assignee_agent_id,
-                queue_id,
-            )
-            .await?
-            {
-                return Ok(QueuedCommentResult::AlreadyDispatching);
-            }
-            return Ok(QueuedCommentResult::NotPending);
-        };
-        if queue.wake_id != queue_id {
-            if receipt_is_dispatching(
-                &mut tx,
-                cid,
-                issue_id,
-                issue_row.assignee_agent_id,
-                queue_id,
-            )
-            .await?
-            {
-                return Ok(QueuedCommentResult::AlreadyDispatching);
-            }
-            return Ok(QueuedCommentResult::StaleQueue);
-        }
-        if queue.legacy_comment.is_some() {
-            materialize_legacy_queue_on(
-                &mut tx,
-                cid,
-                issue_id,
-                &queue.wake_id,
-                &queue.wake_payload.clone(),
-                queue.requested_by_actor_type.as_deref(),
-                queue.requested_by_actor_id.as_deref(),
-                &stamp,
-            )
-            .await?;
-            queue.legacy_comment = None;
-        }
-        let revision_pairs: Vec<(Uuid, String)> = queue
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                entry.comment["id"]
-                    .as_str()
-                    .and_then(|text| Uuid::parse_str(text).ok())
-                    .map(|id| (id, entry.updated_at.clone()))
-            })
-            .collect();
-        if queue_revision(Some(&queue.wake_id), &revision_pairs) != revision {
-            return Ok(QueuedCommentResult::StaleRevision);
-        }
-        let entry_ids: Vec<Uuid> = revision_pairs.iter().map(|(id, _)| *id).collect();
+        let entry_ids = queue.ids();
         match change {
             QueuedCommentChange::Edit { comment_id, body } => {
                 let Some(entry) = queue

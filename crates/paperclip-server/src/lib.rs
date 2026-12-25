@@ -4755,6 +4755,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Edit or discard a queued comment",
     ),
     (
+        "/api/issues/{id}/queued-comments/interrupt",
+        &["post"],
+        "Stop the run at work so that queued comments are heard at once",
+    ),
+    (
+        "/api/issues/{id}/queued-comments/{commentId}/steer",
+        &["post"],
+        "Have the run at work hear a queued comment within its turn",
+    ),
+    (
+        "/api/issues/{ref}/context/compact",
+        &["post"],
+        "Have the agent of a task compact its context",
+    ),
+    (
         "/api/companies/{cid}/issues/chat-bootstrap",
         &["get"],
         "Chat bootstrap for company issues",
