@@ -67,3 +67,318 @@ fn words(limit: &Limit) -> String {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use paperclip_db::ai_connections::AiActor;
+    use paperclip_db::fmt_time;
+    use paperclip_domain::{HeartbeatRunStatus, IssueStatus};
+    use serde_json::{Value, json};
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration, OffsetDateTime};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::auth::Actor;
+    use crate::routes_ai_connections::tests::post;
+    use crate::routes_core::save_settings;
+    use crate::routes_issues::board_user_id;
+    use crate::routes_summary_slots::tests::World;
+    use crate::services::agent_accounts::SETTING;
+    use crate::services::run_accounts::tests::{TALKS, names, own, works_for, world};
+
+    /// The program says so until there is a file with the name `free`.
+    fn used_up(words: &str) -> String {
+        format!(
+            "if [ ! -e \"$(dirname \"$0\")/free\" ]; then\necho '{{\"type\":\"result\",\
+             \"subtype\":\"success\",\"is_error\":true,\"result\":\"{words}\"}}'\nexit 1\nfi\n\
+             {TALKS}"
+        )
+    }
+
+    /// A full hour from two to three hours from now, and how Claude says it.
+    fn later() -> (OffsetDateTime, String) {
+        let at = now() + Duration::hours(3);
+        let at = at.replace_time(time::Time::from_hms(at.hour(), 0, 0).unwrap());
+        let (hour, half) = match at.hour() {
+            0 => (12, "am"),
+            hour @ 1..12 => (hour, "am"),
+            12 => (12, "pm"),
+            hour => (hour - 12, "pm"),
+        };
+        let words = format!("Claude usage limit reached, resets {hour}{half} (UTC)");
+        (at, words)
+    }
+
+    struct Row {
+        code: Option<String>,
+        result: Value,
+        context: Value,
+        /// When the run after it begins, and why there is one.
+        next: Option<(OffsetDateTime, String)>,
+    }
+
+    impl World {
+        async fn row(&self, run: &HeartbeatRun) -> Row {
+            let (code, result, context): (Option<String>, Option<String>, Option<String>) =
+                sqlx::query_as(
+                    "SELECT error_code, result_json, context_snapshot FROM heartbeat_runs \
+                     WHERE id = ?",
+                )
+                .bind(run.id.to_string())
+                .fetch_one(self.state.store.pool())
+                .await
+                .unwrap();
+            let next: Option<(String, String)> = sqlx::query_as(
+                "SELECT scheduled_retry_at, scheduled_retry_reason FROM heartbeat_runs \
+                 WHERE retry_of_run_id = ? AND status = 'scheduled_retry'",
+            )
+            .bind(run.id.to_string())
+            .fetch_optional(self.state.store.pool())
+            .await
+            .unwrap();
+            let json = |text: Option<String>| {
+                text.map_or(Value::Null, |t| serde_json::from_str(&t).unwrap())
+            };
+            Row {
+                code,
+                result: json(result),
+                context: json(context),
+                next: next.map(|(at, why)| (OffsetDateTime::parse(&at, &Rfc3339).unwrap(), why)),
+            }
+        }
+
+        async fn waits(&self, run: &HeartbeatRun) -> bool {
+            let next = self.row(run).await.next;
+            next.expect("a run after it").0 > now()
+        }
+
+        async fn key(&self, person: &Actor, name: &str) -> Value {
+            let body = json!({
+                "provider": "anthropic", "method": "api_key", "name": name,
+                "ownership": "personal", "apiKey": name, "allAgents": true,
+            });
+            let saved = post(&self.state, person.clone(), self.company, body);
+            saved.await.unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn work_waits_until_the_account_is_free() {
+        let (until, words) = later();
+        let (w, given) = world("claude_local", &used_up(&words)).await;
+        let first = works_for(&w, &w.ann).await;
+        assert_eq!(first.status, HeartbeatRunStatus::Failed);
+        let heard = w.row(&first).await;
+        assert_eq!(heard.code.as_deref(), Some("provider_quota"));
+        assert_eq!(heard.result["retryNotBefore"], fmt_time(until));
+
+        std::fs::remove_file(&given).unwrap();
+        let free = given.with_file_name("free");
+        std::fs::write(&free, "").unwrap();
+        let held = works_for(&w, &w.ann).await;
+        // Nothing is started for it, and nothing taken.
+        assert!(!given.exists());
+        assert_eq!(held.status, HeartbeatRunStatus::Cancelled);
+        let why = held.error.clone().unwrap();
+        assert!(why.contains("as its provider said"), "{why}");
+        let row = w.row(&held).await;
+        assert_eq!(row.code.as_deref(), Some("provider_limit_wait"));
+        let about = &row.result["providerLimitWait"];
+        assert_eq!(about["sourceRunId"], first.id.to_string());
+        assert_eq!(about["resetReported"], true);
+        assert_eq!(about["resetAt"], fmt_time(until));
+        assert_eq!(about["grantId"], Value::Null);
+        let (at, why) = row.next.unwrap();
+        assert_eq!(at, until + Duration::SECOND);
+        assert_eq!(why, "ai_connection_pool_wait");
+        let task = held.issue_id.unwrap();
+        let task = w.state.store.get_issue(task).await.unwrap();
+        assert_eq!(task.status, IssueStatus::Todo);
+
+        // It begins when that is over, and is not held again.
+        let past = fmt_time(now() - Duration::MINUTE);
+        let result = json!({ "retryNotBefore": past }).to_string();
+        let id = first.id.to_string();
+        w.run(
+            "UPDATE heartbeat_runs SET result_json = ? WHERE id = ?",
+            &[&result, &id],
+        )
+        .await;
+        let next = works_for(&w, &w.ann).await;
+        assert_eq!(
+            next.status,
+            HeartbeatRunStatus::Succeeded,
+            "{:?}",
+            next.error
+        );
+    }
+
+    #[tokio::test]
+    async fn it_is_tried_after_an_hour_when_nobody_said_until_when() {
+        let (w, _) = world("claude_local", &used_up("Usage limit reached")).await;
+        let first = works_for(&w, &w.ann).await;
+        let heard = w.row(&first).await;
+        assert_eq!(heard.code.as_deref(), Some("provider_quota"));
+        assert!(heard.result["retryNotBefore"].is_null());
+        assert!(heard.next.is_none());
+        let held = works_for(&w, &w.ann).await;
+        let row = w.row(&held).await;
+        assert_eq!(row.code.as_deref(), Some("provider_limit_wait"));
+        assert_eq!(row.result["providerLimitWait"]["resetReported"], false);
+        let wait = row.next.unwrap().0 - now();
+        assert!(
+            wait > Duration::minutes(55) && wait < Duration::minutes(61),
+            "{wait}"
+        );
+        // A run that went well since then says that it is free.
+        let (id, stamp) = (held.id.to_string(), fmt_time(now()));
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'succeeded', error_code = NULL, started_at = ?, \
+             finished_at = ? WHERE id = ?",
+            &[&stamp, &stamp, &id],
+        )
+        .await;
+        let after = works_for(&w, &w.ann).await;
+        assert_eq!(w.row(&after).await.code.as_deref(), Some("provider_quota"));
+    }
+
+    #[tokio::test]
+    async fn who_waits_for_an_answer_is_not_held() {
+        let (w, _) = world("claude_local", &used_up("Usage limit reached")).await;
+        let first = works_for(&w, &w.ann).await;
+        let held = works_for(&w, &w.ann).await;
+        let store = &w.state.store;
+        let could = async || store.could_be_used_up(held.id, now()).await.unwrap();
+        assert!(could().await);
+        // It heard that itself, and nobody else did.
+        assert!(!store.could_be_used_up(first.id, now()).await.unwrap());
+        let id = held.id.to_string();
+        let by = "UPDATE heartbeat_runs SET invocation_source = 'on_demand', trigger_detail = ? \
+                  WHERE id = ?";
+        w.run(by, &["ping", &id]).await;
+        assert!(could().await);
+        w.run(by, &["manual", &id]).await;
+        assert!(!could().await);
+        w.run(by, &["ping", &id]).await;
+        let writer = w.writer.to_string();
+        w.run("UPDATE issues SET conversation_agent_id = ?", &[&writer])
+            .await;
+        assert!(!could().await);
+        w.run("UPDATE issues SET conversation_agent_id = NULL", &[])
+            .await;
+        // What was heard long ago does not count.
+        let day = now() + Duration::hours(25);
+        assert!(!store.could_be_used_up(held.id, day).await.unwrap());
+        let limit = store.used_up_until(&held, None, day).await.unwrap();
+        assert_eq!(limit, None);
+    }
+
+    #[tokio::test]
+    async fn only_what_goes_by_the_same_account_waits_and_only_as_long() {
+        let (_, words) = later();
+        let (w, given) = world("claude_local", &used_up(&words)).await;
+        names(&w, own("anthropic")).await;
+        let old = w.key(&w.ann, "old").await;
+        w.key(&w.ben, "of-ben").await;
+        let first = works_for(&w, &w.ann).await;
+        assert_eq!(
+            w.row(&first).await.context[SETTING]["grantId"],
+            old["grantId"]
+        );
+        std::fs::write(given.with_file_name("free"), "").unwrap();
+        let other = works_for(&w, &w.ben).await;
+        assert_eq!(
+            other.status,
+            HeartbeatRunStatus::Succeeded,
+            "{:?}",
+            other.error
+        );
+        let held = works_for(&w, &w.ann).await;
+        let about = w.row(&held).await.result["providerLimitWait"].clone();
+        assert_eq!(about["grantId"], old["grantId"]);
+        assert_eq!(about["connectionId"], old["connectionId"]);
+        assert!(w.waits(&first).await && w.waits(&held).await);
+
+        // Ann has another one from here on.
+        let new = w.key(&w.ann, "new").await;
+        let grant = new["grantId"].as_str().unwrap().parse::<Uuid>().unwrap();
+        let ann = board_user_id(&w.ann);
+        let by = AiActor {
+            kind: "user",
+            id: &ann,
+            agent_id: None,
+            run_id: None,
+        };
+        let store = &w.state.store;
+        let chosen = store.choose_ai_provider_default(w.company, &ann, grant, &by);
+        chosen.await.unwrap();
+        assert!(!w.waits(&first).await && !w.waits(&held).await);
+        let filed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_log \
+             WHERE action = 'issue.scheduled_retry_retry_now' AND actor_id = ?",
+        )
+        .bind(&ann)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(filed, 2);
+        let next = works_for(&w, &w.ann).await;
+        assert_eq!(
+            next.status,
+            HeartbeatRunStatus::Succeeded,
+            "{:?}",
+            next.error
+        );
+    }
+
+    #[tokio::test]
+    async fn work_goes_on_when_its_account_is_taken_away_or_changed() {
+        let (_, words) = later();
+        let (w, _) = world("claude_local", &used_up(&words)).await;
+        names(&w, own("anthropic")).await;
+        let account = w.key(&w.ann, "k").await;
+        works_for(&w, &w.ann).await;
+        let held = works_for(&w, &w.ann).await;
+        let store = &w.state.store;
+        let later = fmt_time(now() + Duration::HOUR);
+        let waits_again = async || {
+            w.run(
+                "UPDATE heartbeat_runs SET scheduled_retry_at = ? \
+                 WHERE status = 'scheduled_retry'",
+                &[&later],
+            )
+            .await;
+            assert!(w.waits(&held).await);
+        };
+        let agent = async || store.get_agent(w.writer).await.unwrap();
+        let saves = async |runtime: Value| {
+            let body = json!({ "runtimeConfig": runtime });
+            let saved = save_settings(&w.state, &agent().await, &body, Default::default());
+            saved.await.unwrap();
+        };
+        // Other settings are no reason.
+        let mut runtime = agent().await.runtime_config;
+        runtime["heartbeat"] = json!({ "intervalSec": 600 });
+        saves(runtime.clone()).await;
+        assert!(w.waits(&held).await);
+        runtime.as_object_mut().unwrap().remove(SETTING);
+        saves(runtime).await;
+        assert!(!w.waits(&held).await);
+
+        waits_again().await;
+        let one = Uuid::new_v4();
+        let stamp = fmt_time(now());
+        let revokes = async |connection: Uuid| {
+            store
+                .revoke_all_connection_grants(w.company, connection, None, None, &stamp)
+                .await
+                .unwrap()
+        };
+        revokes(one).await;
+        assert!(w.waits(&held).await);
+        let connection = account["connectionId"].as_str().unwrap();
+        revokes(connection.parse().unwrap()).await;
+        assert!(!w.waits(&held).await);
+    }
+}

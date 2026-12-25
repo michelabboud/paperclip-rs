@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- While the AI account of an agent is used up, its other work is not started but
+  waits until the account is free, or until the agent gets another one. Runs
+  that somebody starts by hand and conversations are not held back.
 - When the provider does not take the sign-in of an AI account any more, the
   account is marked and nothing works with it until somebody signs in again.
   Whoever the failed run worked for is asked for it in the task, and the agent

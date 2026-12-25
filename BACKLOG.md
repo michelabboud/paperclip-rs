@@ -186,7 +186,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Secrets · Whether a binding may use a class 3 lease is checked when it is saved, not on each use as in TS. Source: review of P46. Status: open.
 - 2026-12-25 · Agents · Signing in to a program from the browser (P22 `login-sessions`, P23 setup token) needs a sandbox that a plugin provides. Source: P47. Status: open, waits for sandboxes.
 - 2026-12-25 · Tasks · An agent to which a person gave `tasks:retry` cannot retry a task yet (TS `services/agent-task-retry.ts`: at most 3 a day for each task). Source: P49. Status: open.
-- 2026-12-25 · Runs · New runs are not held back while the account of an agent is used up (TS `heartbeat/provider-limit-wait.ts`), and a crash of Codex without an answer is not tried again (TS `isCodexHarnessCrash`). Source: P50. Status: open.
+- 2026-12-25 · Runs · A crash of Codex without an answer is not tried again (TS `isCodexHarnessCrash`). Source: P50. Status: open.
 - 2026-12-25 · Tasks · `monitor/check-now` does not start a run that waits to be tried again. Source: P41, P50. Status: open.
 - 2026-12-25 · Tasks · A watchdog cannot make a follow-up for a bug of Paperclip outside of what it watches (`watchdogDiscovery` at `POST /companies/:id/issues`), and the tasks it makes do not wait for each other. Source: P51. Status: open.
 - 2026-12-25 · Runs · A comment wakes the agent of a task that waits for others; if that run ends because the model is busy, it is not tried again, and the comment is heard with the next run. Source: review of P50. Status: open.

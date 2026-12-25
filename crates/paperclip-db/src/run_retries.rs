@@ -674,6 +674,24 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_never_began_waits_without_being_counted() {
+        let mut counts = Counts {
+            failures: 2,
+            ..Counts::default()
+        };
+        let before = counts;
+        let none = json!({});
+        let until = NOW + Duration::hours(3);
+        let at = |until, counts: &mut Counts| {
+            let next = next(Ended::Held(until), &none, counts, NOW, 0.5);
+            next.expect("a next run").at
+        };
+        assert_eq!(at(until, &mut counts), until);
+        assert_eq!(at(NOW - Duration::HOUR, &mut counts), NOW);
+        assert_eq!(counts, before);
+    }
+
+    #[test]
     fn restarts_long_ago_do_not_count() {
         let mut counts = Counts {
             failures: 1,
