@@ -1,6 +1,6 @@
 # P77 · AI accounts that are used up
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p77-used-up-accounts`, from P76 · **Next** P78 (several accounts in turn)
+Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p77-used-up-accounts`, from P76 · **Next** P78
 
 **What it is.** When a provider says that an account is used up, other runs of the agent with the same account are not started, as they would only be told the
 same. They wait until the account is free, or until the agent works with another one. TS: `heartbeat/provider-limit-wait.ts`, `native-startup-retry.ts`.
@@ -28,6 +28,6 @@ same. They wait until the account is free, or until the agent works with another
 - **AX-c** Only runs of the same agent say something about an account. Others with the same account each hear it once themselves. TS does the same.
 - **AX-d** When it cannot be found out whether an account is used up, the run goes on: the provider says it then.
 
-**Known limits.** Several accounts that take turns are P78. The time a provider gives outside of its words, in a header, is not read.
+**Known limits.** Pools of accounts that take turns come with the plugins (W5-22): in TS a plugin chooses the account, and they are off unless an operator turns them on. The time a provider gives outside of its words, in a header, is not read.
 
 **Checks.** `services/used_up_accounts.rs` with whole runs, `run_retries.rs` in the db for the time of the next one.
