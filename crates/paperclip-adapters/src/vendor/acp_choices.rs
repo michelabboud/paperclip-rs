@@ -23,6 +23,8 @@ pub(super) struct Choices {
     pub(super) model: Option<String>,
     effort: Option<String>,
     is_fast: bool,
+    /// How fast it works, when its own settings say so.
+    tier: Option<String>,
 }
 
 fn word(config: &Map<String, Value>, key: &str) -> Option<String> {
@@ -49,6 +51,26 @@ impl Choices {
             model: word(config, "model").filter(|model| model != usual),
             effort: efforts.iter().find_map(|key| word(config, key)),
             is_fast: program == "codex" && config.get("fastMode") == Some(&json!(true)),
+            tier: None,
+        }
+    }
+
+    /// Take in what its variables say, which goes before the settings.
+    pub(super) fn learn(&mut self, env: &BTreeMap<String, String>) {
+        let set = |key: &str| env.get(key).map(|value| value.trim());
+        let set = |key: &str| set(key).filter(|value| !value.is_empty());
+        match self.program.as_str() {
+            "claude" => {
+                if let Some(model) = set("ANTHROPIC_MODEL") {
+                    self.model = Some(model.to_owned());
+                }
+            }
+            "codex" => {
+                let own = set(CODEX_CONFIG);
+                let own = own.and_then(|own| serde_json::from_str::<Value>(own).ok());
+                self.tier = own.and_then(|own| Some(own["service_tier"].as_str()?.to_owned()));
+            }
+            _ => {}
         }
     }
 
@@ -136,9 +158,20 @@ impl Choices {
     /// The model a session begins with, if it says so. Codex adds how hard it
     /// thinks, as in `gpt-6-sol[high]`.
     pub(super) fn model_of(&self, session: &Value) -> Option<String> {
-        if self.model.is_some() {
-            return self.model.clone();
+        let said = self.said_by(session);
+        // Claude takes another when it does not know the one it was told. It can
+        // also say a name of its list, as `opus`.
+        let is_sure = self.program == "claude"
+            && said
+                .as_ref()
+                .is_some_and(|said| said.starts_with("claude-"));
+        if is_sure {
+            return said;
         }
+        self.model.clone().or(said)
+    }
+
+    fn said_by(&self, session: &Value) -> Option<String> {
         let options = session["configOptions"].as_array();
         let option = options.and_then(|all| all.iter().find(|one| one["id"] == "model"));
         let said = session["models"]["currentModelId"].as_str();
@@ -183,6 +216,8 @@ impl Choices {
         }
         if self.is_fast {
             usage["serviceTier"] = json!("fast");
+        } else if let Some(tier) = &self.tier {
+            usage["serviceTier"] = json!(tier);
         }
         // It tells what the last request to its model used, not all of the turn
         // (`codex-acp` 1.6).
@@ -306,6 +341,21 @@ mod tests {
         assert!(said.is_some() && wrong.is_some());
         let bare = of("codex_local", json!({}));
         assert_eq!(bare.env(&there), (None, None));
+    }
+
+    #[test]
+    fn what_its_variables_say_goes_before_its_settings() {
+        let mut opus = of("claude_local", json!({ "model": "claude-opus-5-5" }));
+        opus.learn(&env(&[("ANTHROPIC_MODEL", "claude-haiku-5-5")]));
+        assert_eq!(opus.model.as_deref(), Some("claude-haiku-5-5"));
+        let took = json!({ "models": { "currentModelId": "claude-sonnet-5-5" } });
+        assert_eq!(opus.model_of(&took).as_deref(), Some("claude-sonnet-5-5"));
+        let listed = json!({ "models": { "currentModelId": "default" } });
+        assert_eq!(opus.model_of(&listed).as_deref(), Some("claude-haiku-5-5"));
+        let mut codex = of("codex_local", json!({}));
+        codex.learn(&env(&[(CODEX_CONFIG, r#"{"service_tier":"priority"}"#)]));
+        let told = codex.usage(None, (None, None), &Value::Null, true);
+        assert_eq!(told["serviceTier"], "priority");
     }
 
     #[test]
