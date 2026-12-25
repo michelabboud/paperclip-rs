@@ -218,6 +218,11 @@ type Stopped = (&'static str, &'static str);
 /// Whether a run was to go on with what another one had begun, before it had to
 /// wait for its account.
 fn goes_on(context: &Value) -> bool {
+    // Somebody spoke to it since, which is answered whatever became of the task.
+    let said = context["wakeCommentIds"].as_array();
+    if said.is_some_and(|said| !said.is_empty()) {
+        return false;
+    }
     let all = [Lane::Failure, Lane::Turns, Lane::Restart];
     let why = context["wakeReason"].as_str();
     all.iter().any(|lane| why == Some(lane.wake_reason()))
@@ -713,6 +718,17 @@ mod tests {
         assert_eq!(times(Ended::OutOfTurns, &more).len(), 10);
         let off = json!({ "heartbeat": { "maxTurnContinuation": { "enabled": false } } });
         assert!(times(Ended::OutOfTurns, &off).is_empty());
+    }
+
+    #[test]
+    fn a_word_said_meanwhile_is_answered() {
+        let mut context = json!({ "wakeReason": Lane::Failure.wake_reason() });
+        assert!(goes_on(&context));
+        context["wakeCommentIds"] = json!([]);
+        assert!(goes_on(&context));
+        context["wakeCommentIds"] = json!(["one"]);
+        assert!(!goes_on(&context));
+        assert!(!goes_on(&json!({ "wakeReason": "issue_assigned" })));
     }
 
     #[test]

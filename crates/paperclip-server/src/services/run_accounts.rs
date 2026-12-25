@@ -461,6 +461,20 @@ pub(crate) mod tests {
         assert!(!left.exists());
         let (_, kept) = stored_key(&w.state, w.company, grant).await;
         assert_eq!(kept, third);
+        // It waits for a secret that is switched off, but not for one that was put
+        // away.
+        let status = "UPDATE company_secrets SET status = ?";
+        for (is, stays) in [("disabled", true), ("archived", false)] {
+            leaves(&auth("late", "2026-01-03T12:00:00Z"));
+            w.run(status, &[is]).await;
+            run_skills::tidy(store, &host, provider.as_ref())
+                .await
+                .unwrap();
+            assert_eq!(left.exists(), stays, "{is}");
+        }
+        w.run(status, &["active"]).await;
+        let (_, kept) = stored_key(&w.state, w.company, grant).await;
+        assert_eq!(kept, third);
         // An older one is of no use, nor is any for an account that is gone.
         leaves(&new);
         run_skills::tidy(store, &host, provider.as_ref())
@@ -651,9 +665,73 @@ pub(crate) mod tests {
         assert_eq!(refused.status(), 403);
         let again = shared["connectionId"].as_str().unwrap().parse().unwrap();
         let by = board_user_id(&w.ann);
-        let twice = store.install_ai_connection(w.company, again, third, &by);
+        let twice = store.install_connection(w.company, again, third, &by);
         assert!(!twice.await.unwrap());
-        let stranger = store.install_ai_connection(Uuid::new_v4(), again, third, &by);
+        let stranger = store.install_connection(Uuid::new_v4(), again, third, &by);
         assert!(!stranger.await.unwrap());
+        // A key that is only for some things gives no account, not even an own one.
+        let mut key = w.ann.clone();
+        if let crate::auth::Actor::Board { restricted_key, .. } = &mut key {
+            *restricted_key = true;
+        }
+        let refused = hires(&key, own("anthropic")).await.unwrap_err();
+        assert_eq!(refused.status(), 403);
+        hires(&key, Value::Null).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_some_give_a_new_agent_an_account_of_the_company() {
+        let (w, _) = world("claude_local", "true").await;
+        let store = &w.state.store;
+        let company = store.get_company(w.company).await.unwrap();
+        let body = json!({
+            "provider": "anthropic", "method": "api_key", "name": "For all",
+            "ownership": "shared", "apiKey": "for-all", "agentIds": [w.writer],
+        });
+        let saved = post(&w.state, w.ann.clone(), w.company, body);
+        let saved = saved.await.unwrap();
+        let connection = saved["connectionId"].as_str().unwrap();
+        let tries = async || {
+            let account = json!({
+                "provider": "anthropic", "method": "api_key", "mode": "shared",
+                "connectionId": connection, "grantId": saved["grantId"],
+            });
+            let body = json!({
+                "name": "New", "adapterType": "claude_local",
+                "runtimeConfig": { SETTING: account },
+            });
+            let new = crate::routes_core::hire(&w.state, &w.ben, &company, body, None).await;
+            new.map_or_else(|err| err.status().as_u16(), |_| 200)
+        };
+        let ben = board_user_id(&w.ben);
+        let is_a = async |role: &str| {
+            let set = "UPDATE company_memberships SET membership_role = ? WHERE principal_id = ?";
+            w.run(set, &[role, &ben]).await;
+        };
+        assert_eq!(tries().await, 200);
+        is_a("operator").await;
+        assert_eq!(tries().await, 403);
+        // They connected it.
+        let made = "UPDATE tool_connections SET created_by_user_id = ? WHERE id = ?";
+        w.run(made, &[&ben, connection]).await;
+        assert_eq!(tries().await, 200);
+        is_a("viewer").await;
+        assert_eq!(tries().await, 403);
+        is_a("operator").await;
+        w.run("UPDATE tool_connections SET created_by_user_id = NULL", &[])
+            .await;
+        assert_eq!(tries().await, 403);
+        // All agents have it.
+        w.run(
+            "DELETE FROM tool_connection_installs WHERE target_id <> ?",
+            &[&w.writer.to_string()],
+        )
+        .await;
+        w.run(
+            "UPDATE tool_connection_installs SET target_type = 'company', target_id = company_id",
+            &[],
+        )
+        .await;
+        assert_eq!(tries().await, 200);
     }
 }

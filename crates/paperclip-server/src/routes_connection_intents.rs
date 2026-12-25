@@ -4191,7 +4191,7 @@ async fn install_for(
 ) -> Result<(), ApiError> {
     let store = &state.store;
     store
-        .install_ai_connection(company, connection, agent, by)
+        .install_connection(company, connection, agent, by)
         .await?;
     Ok(())
 }

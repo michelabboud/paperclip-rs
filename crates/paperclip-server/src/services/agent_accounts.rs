@@ -28,8 +28,8 @@ use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_ai_connections::{
-    LOCAL_BOARD, Opener, account_secret, active_role, ai_metadata, can_use, canonical_uuid,
-    grant_audiences, is_connected, open_for,
+    LOCAL_BOARD, Opener, SCOPED_KEY_MSG, account_secret, active_role, ai_metadata, can_use,
+    canonical_uuid, credential_refusal, grant_audiences, is_connected, open_for, stampable,
 };
 use crate::routes_connection_intents::can_manage_connections;
 use crate::routes_issues::board_user_id;
@@ -414,7 +414,16 @@ pub(crate) async fn of_new_agent(
     let Some(named) = Named::read(said)? else {
         return Ok(None);
     };
+    // Such a key does not get at accounts otherwise either.
+    if let Actor::Board {
+        restricted_key: true,
+        ..
+    } = actor
+    {
+        return Err(ApiError::forbidden(SCOPED_KEY_MSG));
+    }
     let person = person_of(actor);
+    let is_known = stampable(&person) || person == LOCAL_BOARD;
     let may_share = match &named {
         Named::One {
             is_shared: true,
@@ -429,7 +438,7 @@ pub(crate) async fn of_new_agent(
             true => ForAgent::Shared,
             false => ForAgent::New,
         },
-        person: Some(&person),
+        person: is_known.then_some(person.as_str()),
         is_local: state.config.is_local_trusted(),
         adapter,
         model: config["model"].as_str(),
@@ -473,7 +482,7 @@ async fn may_share_with(
         return Ok(true);
     }
     let role = active_role(&state.store, company, person).await?;
-    if role.is_none_or(|role| role == "viewer") {
+    if role.is_none_or(|role| role.as_deref() == Some("viewer")) {
         return Ok(false);
     }
     let rows = state.store.list_ai_connection_rows(company).await?;
@@ -1304,6 +1313,9 @@ pub(super) async fn save_left(
     about: &Value,
     folder: &Path,
 ) -> Result<bool, ApiError> {
+    let cannot = |err: &dyn std::fmt::Display| {
+        ApiError::internal(format!("A sign-in that is left was not saved: {err}"))
+    };
     let word = |name: &str| about[name].as_str().unwrap_or_default();
     if !has_file(word("provider"), word("method")) {
         return Ok(false);
@@ -1313,10 +1325,9 @@ pub(super) async fn save_left(
     let left = match left.await? {
         Ok(Some(left)) => left,
         Ok(None) => return Ok(false),
-        Err(err) => {
-            tracing::warn!(%company, %err, "a sign-in that is left cannot be read");
-            return Ok(false);
-        }
+        // It is none.
+        Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => return Ok(false),
+        Err(err) => return Err(cannot(&err)),
     };
     let rows = store.list_ai_connection_rows(company).await?;
     let Some(row) = rows.iter().find(|row| row.grant_id == word("grantId")) else {
@@ -1334,17 +1345,25 @@ pub(super) async fn save_left(
         return Ok(false);
     }
     let secret = match account_secret(store, company, row).await {
-        Ok(secret) => secret.id,
+        Ok(secret) => secret,
         Err(err) if err.status().is_server_error() => return Err(err),
         // It was taken away.
         Err(_) => return Ok(false),
     };
+    // It may be switched on again, unlike one that was put away.
+    if secret.status == "disabled" {
+        return Err(cannot(&"the secret of the account is switched off"));
+    }
+    let refusal = credential_refusal(store, company, &secret, &row.connection_id).await?;
+    if refusal.is_some() {
+        return Ok(false);
+    }
     save_renewed(
         store,
         provider,
         company,
         (&of, &row.grant_id),
-        secret,
+        secret.id,
         &left,
     )
     .await
@@ -1360,7 +1379,8 @@ fn read_small(path: &Path, most: u64) -> std::io::Result<Option<String>> {
     match std::fs::metadata(path) {
         Ok(what) if !what.is_file() => return Ok(None),
         Ok(what) if what.len() > most => {
-            return Err(Error::other(format!("{} is too large", path.display())));
+            let why = format!("{} is too large", path.display());
+            return Err(Error::new(ErrorKind::FileTooLarge, why));
         }
         Ok(_) => {}
         Err(err) if is_absent(&err) => return Ok(None),

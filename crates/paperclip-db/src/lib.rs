@@ -2508,7 +2508,7 @@ impl Store {
             Self::update_agent_on(&mut tx, id, org_upd).await?;
         }
         if let Some((connection, by)) = account {
-            Self::install_ai_connection_on(&mut tx, company_id, connection, id, by).await?;
+            Self::install_connection_on(&mut tx, company_id, connection, id, by).await?;
         }
         tx.commit().await?;
         self.get_agent(id).await

@@ -16,13 +16,16 @@ a sign-in of a plan that a program renewed while the server was killed is saved 
 | Part | Where |
 |---|---|
 | Which connection a new agent gets | `services/agent_accounts.rs` `of_new_agent`, called by `hire` |
-| Letting it use that, in the same step as making it | db `install_ai_connection_on` |
+| Letting it use that, in the same step as making it | db `install_connection_on` |
 | Saving what is left | `agent_accounts::save_left`, called by `run_skills::clear_left` before a folder goes |
 
 **Decisions.**
 - **AY-a** A person without an account can make such an agent all the same; the first run asks for it (P76). As in TS.
 - **AY-b** Agents do not give accounts of the company that not all agents have, whatever rights they were given. TS lets those do it that manage connections.
-- **AY-c** A folder stays when its sign-in could not be saved, and is looked at again. It goes when it is of no use.
+- **AY-c** A folder stays when its sign-in could not be saved, and is looked at again: also when the secret of the account is switched off, or cannot be decrypted,
+  as either may be put right. It goes when it is of no use, as when the secret was put away.
+- **AY-d** A key that is only for some things makes no agent with an account, as it does not get at accounts otherwise. TS only looks at this for the account routes.
+- **AY-e** As in TS, an agent is refused when whoever makes it is no member of the company, or when their own account does not go with its program and model.
 
 **Known limits.** A run that begins before the server has looked at the folders still gets the old sign-in, and is refused; the mark goes when the new one is saved.
 The test of settings before an agent is made refuses an account of the company that not all agents have.
