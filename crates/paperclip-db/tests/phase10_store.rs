@@ -1263,6 +1263,7 @@ fn skills_star_comment_version_and_fork() {
             .await
             .expect("source after fork");
         assert_eq!(source["forkCount"], 1);
+        assert_eq!(source["currentVersionId"], v2["id"]);
         let err = store
             .fork_skill_db_only(company.id, skill_id, "Again", "greet-fork")
             .await

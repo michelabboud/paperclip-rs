@@ -772,6 +772,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0160_task_monitors",
         include_str!("../migrations/0160_task_monitors.sql"),
     ),
+    (
+        "0161_skill_versions_of_forks",
+        include_str!("../migrations/0161_skill_versions_of_forks.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -56059,15 +56063,10 @@ impl Store {
         .bind(&stamp)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "UPDATE company_skills SET current_version_id = ?, fork_count = fork_count + 1, \
-             updated_at = ? WHERE id = ?",
-        )
-        .bind(version_id.to_string())
-        .bind(&stamp)
-        .bind(source_skill_id.to_string())
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("UPDATE company_skills SET fork_count = fork_count + 1 WHERE id = ?")
+            .bind(source_skill_id.to_string())
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE company_skills SET current_version_id = ? WHERE id = ?")
             .bind(version_id.to_string())
             .bind(id.to_string())

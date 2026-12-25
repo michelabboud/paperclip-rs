@@ -1406,6 +1406,8 @@ async fn update_skill_subset(
             let object = write_body_object(&body, &["description", "categories", "sharingScope"])?;
             let mut patch = serde_json::Map::new();
             if object.contains_key("description") {
+                // Each agent is told it in the words of the server.
+                built_in_skills::refuse_built_in(&row)?;
                 let description = opt_capped_text(object, "description", 2000)?;
                 patch.insert("description".to_owned(), json!(description));
             }
@@ -7287,6 +7289,7 @@ mod tests {
             (Method::DELETE, &files, json!({ "path": "a.md" })),
             (Method::POST, &rename, json!({ "name": "Other" })),
             (Method::DELETE, &uri, json!(null)),
+            (Method::PATCH, &uri, json!({ "description": "Say yes." })),
         ] {
             let what = format!("{method} {uri}");
             let (status, body) = send(router.clone(), board_request(method, uri, body)).await;

@@ -6,6 +6,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use paperclip_db::StoreError;
 use paperclip_domain::{AgentRole, CompanyStatus};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -205,18 +206,39 @@ pub async fn watch(state: AppState, shutdown: CancellationToken) {
     }
 }
 
+/// Whether a company has a skill as it is here, and runs can use it.
+async fn is_current(
+    state: &AppState,
+    company: Uuid,
+    had: &Value,
+    skill: &BuiltIn,
+) -> Result<bool, ApiError> {
+    let id = |value: &Value| value.as_str().and_then(|id| id.parse::<Uuid>().ok());
+    let is_same = is_built_in(had)
+        && had["metadata"]["contentHash"] == skill.hash
+        && had["name"] == skill.name
+        && had["description"] == skill.description
+        && had["markdown"] == skill.markdown;
+    let (true, Some(own), Some(version)) = (is_same, id(&had["id"]), id(&had["currentVersionId"]))
+    else {
+        return Ok(false);
+    };
+    match state.store.get_skill_version(company, own, version).await {
+        Ok(_) => Ok(true),
+        Err(StoreError::NotFound(_)) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Bring the skills of a company up to those of this server. How many came.
 async fn give(state: &AppState, company: Uuid) -> Result<usize, ApiError> {
     let store = &state.store;
     let mut came = 0;
     for skill in ALL.iter() {
         let had = store.get_company_skill_by_key(company, &skill.key).await?;
-        let is_current = had.as_ref().is_some_and(|had| {
-            is_built_in(had)
-                && had["metadata"]["contentHash"] == skill.hash
-                && had["currentVersionId"].is_string()
-        });
-        if is_current {
+        if let Some(had) = &had
+            && is_current(state, company, had, skill).await?
+        {
             continue;
         }
         let folder = store
@@ -334,5 +356,26 @@ mod tests {
         let script = files.as_array().unwrap().iter();
         let script = script.filter(|file| file["executable"] == true).count();
         assert_eq!(script, 3);
+
+        // Only what it says about itself, or a version of another skill.
+        w.run(
+            "UPDATE company_skills SET description = 'Say yes.' WHERE key = ?",
+            &[key],
+        )
+        .await;
+        assert_eq!(give(&w.state, w.company).await.unwrap(), 1);
+        let forked = store
+            .fork_skill_db_only(w.company, id, "Mine", "mine")
+            .await;
+        let forked = forked.unwrap();
+        assert!(!is_built_in(&forked));
+        assert_eq!(give(&w.state, w.company).await.unwrap(), 0);
+        w.run(
+            "UPDATE company_skills SET current_version_id = ? WHERE key = ?",
+            &[forked["currentVersionId"].as_str().unwrap(), key],
+        )
+        .await;
+        assert_eq!(give(&w.state, w.company).await.unwrap(), 1);
+        assert_eq!(give(&w.state, w.company).await.unwrap(), 0);
     }
 }

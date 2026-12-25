@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A skill that was forked can still be used by agents. Before, forking it took
+  its version away; those are given back.
 - Each company has the skills that come with Paperclip, read-only and always
   those of the server it runs on. A new CEO and the first agent of a company
   begin with the ones their instructions speak of. The description of a skill

@@ -24,5 +24,8 @@ everybody, nothing else can be imported under their keys, and what is found ther
 **Not yet.** The texts name some addresses that are not here: handing over cases, `schemas`, `kv-labels` of a task, resolving a card from a
 comment, checking a monitor now. An agent gets 404 there (BACKLOG).
 
+**Found by the review.** Forking a skill took the version of the skill that was forked, any skill and not only these. Migration 0161 gives such
+skills their last version back. The description of a built-in skill can no longer be changed, and what differs from the server's is replaced.
+
 **Checks.** Tests in `services/built_in_skills.rs` (each file is part of a skill; given once; replaced when changed), `routes_skills.rs`
 (read-only), `routes_agent_file_edits.rs` (what a new agent has), `services/skill_scan.rs` (long descriptions).
