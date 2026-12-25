@@ -413,7 +413,7 @@ mod tests {
                 agent: hire(&state, company.id, "Ada", AgentRole::General, false).await,
                 state,
             };
-            world.patch(json!({ "title": "First" })).await.unwrap();
+            world.change(json!({ "title": "First" })).await;
             world.agent = fetch_agent(&world.state.store, world.agent.id)
                 .await
                 .unwrap();
@@ -428,6 +428,10 @@ mod tests {
 
         async fn patch(&self, body: Value) -> Answer {
             self.patch_as(&self.ann, self.agent.id, body).await
+        }
+
+        async fn change(&self, body: Value) {
+            assert_eq!(status(self.patch(body).await), 200);
         }
 
         async fn configuration(&self, actor: &Actor) -> Answer {
@@ -480,17 +484,12 @@ mod tests {
     async fn each_change_of_the_settings_is_kept_without_its_secrets() {
         let w = World::new().await;
         let env = |mode: &str| json!({ "command": "run", "env": { "MODE": mode } });
-        w.patch(json!({ "adapterConfig": env("value-two") }))
-            .await
-            .unwrap();
+        w.change(json!({ "adapterConfig": env("value-two") })).await;
         // The same once more, and another status, change no settings.
-        w.patch(json!({ "adapterConfig": env("value-two") }))
-            .await
-            .unwrap();
-        w.patch(json!({ "status": "idle" })).await.unwrap();
-        w.patch(json!({ "title": null, "budgetMonthlyCents": 500 }))
-            .await
-            .unwrap();
+        w.change(json!({ "adapterConfig": env("value-two") })).await;
+        w.change(json!({ "status": "idle" })).await;
+        w.change(json!({ "title": null, "budgetMonthlyCents": 500 }))
+            .await;
 
         let all = w.revisions().await;
         let keys: Vec<_> = all.iter().map(|one| one["changedKeys"].clone()).collect();
@@ -528,11 +527,10 @@ mod tests {
     #[tokio::test]
     async fn going_back_keeps_the_secrets_of_today() {
         let w = World::new().await;
-        w.patch(json!({ "adapterConfig": {
+        w.change(json!({ "adapterConfig": {
             "command": "other", "env": { "MODE": "value-two" },
         }, "title": "Second" }))
-            .await
-            .unwrap();
+            .await;
         let all = w.revisions().await;
         assert_eq!(status(w.back_to(&w.viewer, &all[1]).await), 403);
         let own = as_agent(w.agent.id, w.company);
@@ -547,9 +545,8 @@ mod tests {
         assert_eq!(newest["rolledBackFromRevisionId"], all[1]["id"]);
 
         // A secret that is not there any more cannot come back.
-        w.patch(json!({ "adapterConfig": { "command": "bare" } }))
-            .await
-            .unwrap();
+        w.change(json!({ "adapterConfig": { "command": "bare" } }))
+            .await;
         assert_eq!(status(w.back_to(&w.ann, &all[1]).await), 422);
         assert_eq!(w.saved_config().await, json!({ "command": "bare" }));
     }
@@ -564,18 +561,15 @@ mod tests {
             .execute(w.state.store.pool())
             .await
             .unwrap();
-        w.patch(json!({ "adapterConfig": { "command": "run" } }))
-            .await
-            .unwrap();
-        w.patch(json!({ "adapterConfig": outside, "title": "Out" }))
-            .await
-            .unwrap();
+        w.change(json!({ "adapterConfig": { "command": "run" } }))
+            .await;
+        w.change(json!({ "adapterConfig": outside, "title": "Out" }))
+            .await;
         let all = w.revisions().await;
         // From it, and to it.
         assert_eq!(status(w.back_to(&w.ann, &all[1]).await), 403);
-        w.patch(json!({ "adapterConfig": { "command": "run" } }))
-            .await
-            .unwrap();
+        w.change(json!({ "adapterConfig": { "command": "run" } }))
+            .await;
         assert_eq!(status(w.back_to(&w.ann, &all[0]).await), 403);
         let mut admin = w.ann.clone();
         if let Actor::Board { instance_admin, .. } = &mut admin {
@@ -591,7 +585,7 @@ mod tests {
         let version = opened["configurationRevision"].clone();
         // Only a secret changes, which the form cannot show.
         let env = json!({ "command": "run", "env": { "MODE": "value-two" } });
-        w.patch(json!({ "adapterConfig": env })).await.unwrap();
+        w.change(json!({ "adapterConfig": env })).await;
         let stale = json!({ "title": "Mine", "expectedConfigurationRevision": version });
         assert_eq!(status(w.patch(stale).await), 409);
         let now = w.configuration(&w.ann).await.unwrap().0;
@@ -678,7 +672,7 @@ mod tests {
             status(w.patch(json!({ "reportsTo": w.agent.id })).await),
             409
         );
-        w.patch(json!({ "reportsTo": bob.id })).await.unwrap();
+        w.change(json!({ "reportsTo": bob.id })).await;
         let back = json!({ "reportsTo": w.agent.id });
         assert_eq!(status(w.patch_as(&w.ann, bob.id, back).await), 409);
     }
@@ -692,9 +686,7 @@ mod tests {
             .await
             .unwrap();
         let env = json!({ "KEY": { "type": "secret_ref", "secretId": secret } });
-        w.patch(json!({ "adapterConfig": { "env": env } }))
-            .await
-            .unwrap();
+        w.change(json!({ "adapterConfig": { "env": env } })).await;
         let uses: Vec<SecretUse> = store.secret_uses(w.company, secret).await.unwrap();
         assert_eq!(uses.len(), 1);
         store
@@ -774,7 +766,7 @@ mod tests {
         let by = &now["permissions"]["ceoHiringDeniedBy"];
         assert_eq!(by["actorId"], json!(user_id));
         let on = json!({ "canCreateAgents": true, "canAssignTasks": true });
-        w.allow(&w.ann, ceo.id, on).await.unwrap();
+        assert_eq!(status(w.allow(&w.ann, ceo.id, on).await), 200);
         assert_eq!(allowed().await, true);
     }
 
