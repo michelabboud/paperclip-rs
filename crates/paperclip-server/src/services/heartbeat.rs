@@ -581,7 +581,7 @@ async fn task_guidance(
 /// keys are likewise stripped: `PAPERCLIP_RUN_TOKEN` and
 /// `PAPERCLIP_RUN_ID` are only ever set by the minted-token path in
 /// [`run_once`], never by agent config.
-fn config_env(config: &Value) -> BTreeMap<String, String> {
+pub(crate) fn config_env(config: &Value) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if let Some(obj) = config.get("env").and_then(Value::as_object) {
         for (k, v) in obj {
@@ -630,7 +630,7 @@ async fn record_guard_access_event(
     company_id: Uuid,
     agent_id: Uuid,
     consumer: (&str, Uuid),
-    run_id: Uuid,
+    run_id: Option<Uuid>,
     responsible_user_id: Option<&str>,
     definition_id: Option<Uuid>,
     secret_id: Option<Uuid>,
@@ -659,7 +659,7 @@ async fn record_guard_access_event(
             consumer_id: consumer.1.to_string(),
             config_path: Some(config_path.to_owned()),
             issue_id: None,
-            heartbeat_run_id: Some(run_id),
+            heartbeat_run_id: run_id,
             plugin_id: None,
             outcome: outcome.to_owned(),
             error_code: error_code.map(str::to_owned),
@@ -736,7 +736,7 @@ async fn resolve_user_secret_env(
         company_id,
         agent_id,
         ("agent", agent_id),
-        run_id,
+        Some(run_id),
         responsible_user_id,
         low_trust_allowed_bindings,
         env_config,
@@ -754,7 +754,7 @@ pub(crate) async fn resolve_user_secret_env_for(
     company_id: Uuid,
     agent_id: Uuid,
     consumer: (&str, Uuid),
-    run_id: Uuid,
+    run_id: Option<Uuid>,
     responsible_user_id: Option<&str>,
     low_trust_allowed_bindings: Option<&[Uuid]>,
     env_config: &Value,
@@ -1113,7 +1113,7 @@ pub(crate) async fn resolve_user_secret_env_for(
 /// `ctx.env`, so the server `HOME` would otherwise never reach it.
 /// A config `HOME` always wins; nothing is invented when the server
 /// `HOME` is unset or empty, so the run still fails closed.
-fn ensure_home_env(
+pub(crate) fn ensure_home_env(
     env: &mut BTreeMap<String, String>,
     adapter_type_ok: bool,
     server_home: Option<String>,

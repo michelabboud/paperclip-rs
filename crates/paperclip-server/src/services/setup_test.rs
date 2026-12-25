@@ -1,0 +1,533 @@
+//! Whether an agent with these settings could work here (P45; TS
+//! `testEnvironment` of the adapters). The program is started the way a run
+//! starts it, and asked to say hello.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use paperclip_adapters::{AdapterError, ExecCtx, ExecResult, Registry};
+use paperclip_db::fmt_time;
+use paperclip_domain::now;
+use paperclip_domain::redaction::redact_text;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use tokio::sync::{Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::heartbeat::{config_env, ensure_home_env, resolve_user_secret_env_for};
+use super::secrets::global_provider;
+use crate::AppState;
+
+const HELLO: &str = "Respond with hello.";
+const HELLO_TIMEOUT: f64 = 45.0;
+const LONGEST_HELLO: f64 = 120.0;
+const LONGEST_DETAIL: usize = 300;
+/// So many programs answer at the same time. Others wait for their turn.
+static TURNS: Semaphore = Semaphore::const_new(4);
+
+/// The keys of providers that somebody may send along for one test.
+pub(crate) const TEST_KEYS: [&str; 12] = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENCODE_API_KEY",
+    "CURSOR_API_KEY",
+    "KIMI_MODEL_API_KEY",
+    "API_SERVER_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
+/// A program that can be asked: how its checks begin, how it is called, and
+/// which variables hold its credentials.
+struct Program {
+    prefix: &'static str,
+    command: &'static str,
+    keys: &'static [&'static str],
+}
+
+fn program(kind: &str) -> Option<Program> {
+    const CLAUDE: &[&str] = &[
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+    ];
+    const OF_MANY: &[&str] = &[
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
+        "XAI_API_KEY",
+        "GROQ_API_KEY",
+        "OPENCODE_API_KEY",
+    ];
+    let (prefix, command, keys): (_, _, &[&str]) = match kind {
+        "claude_local" => ("claude", "claude", CLAUDE),
+        "codex_local" => ("codex", "codex", &["OPENAI_API_KEY"]),
+        "cursor" => ("cursor", "agent", &["CURSOR_API_KEY"]),
+        "gemini_local" => ("gemini", "gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+        "grok_local" => ("grok", "grok", &["XAI_API_KEY"]),
+        "hermes_local" => ("hermes", "hermes", OF_MANY),
+        "kimi_local" => ("kimi", "kimi", &["KIMI_MODEL_API_KEY"]),
+        "opencode_local" => ("opencode", "opencode", OF_MANY),
+        "pi_local" => ("pi", "pi", OF_MANY),
+        _ => return None,
+    };
+    Some(Program {
+        prefix,
+        command,
+        keys,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Check {
+    pub(crate) code: String,
+    pub(crate) level: Level,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'static str>,
+}
+
+/// What was found, each check with a code that begins with the program.
+struct Report {
+    prefix: String,
+    checks: Vec<Check>,
+}
+
+impl Report {
+    fn add(&mut self, level: Level, code: &str, message: impl Into<String>) -> &mut Check {
+        self.checks.push(Check {
+            code: format!("{}_{code}", self.prefix),
+            level,
+            message: message.into(),
+            detail: None,
+            hint: None,
+        });
+        self.checks.last_mut().expect("just added")
+    }
+
+    fn worst(&self) -> Level {
+        let levels = self.checks.iter().map(|check| check.level);
+        levels.max().unwrap_or(Level::Info)
+    }
+}
+
+/// What is to be tested. The settings are whole, with nothing masked.
+pub(crate) struct Trial {
+    pub(crate) company: Uuid,
+    pub(crate) kind: &'static str,
+    pub(crate) config: Value,
+    /// The agent that has these settings, when it is saved.
+    pub(crate) agent: Option<Uuid>,
+    /// Who tests it, whose own secrets it may use.
+    pub(crate) person: String,
+    /// Keys only for this test.
+    pub(crate) keys: BTreeMap<String, String>,
+}
+
+/// A folder of its own for a test, which goes with it.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("paperclip-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!(%err, path = %self.0.display(), "the folder of a test stays");
+        }
+    }
+}
+
+/// A folder that the settings name. One that is not there is made, as for a
+/// run.
+fn folder(named: &str) -> Result<PathBuf, String> {
+    let path = Path::new(named);
+    if !path.is_absolute() {
+        return Err("The working directory must be an absolute path".to_owned());
+    }
+    if !path.is_dir() {
+        std::fs::create_dir_all(path)
+            .map_err(|err| format!("The working directory cannot be used: {err}"))?;
+    }
+    Ok(path.to_owned())
+}
+
+fn short(text: &str) -> String {
+    let text = redact_text(text.trim());
+    match text.char_indices().nth(LONGEST_DETAIL) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+/// The variables that a run would get, and what is missing from them.
+async fn variables(
+    state: &AppState,
+    trial: &Trial,
+    report: &mut Report,
+) -> BTreeMap<String, String> {
+    let mut env = config_env(&trial.config);
+    let bound = trial.config["env"].as_object().into_iter().flatten();
+    let (mut own, mut of_company) = (Map::new(), Vec::new());
+    for (name, binding) in bound.filter(|(name, _)| !trial.keys.contains_key(*name)) {
+        match binding["type"].as_str() {
+            Some("user_secret_ref") => {
+                own.insert(name.clone(), binding.clone());
+            }
+            Some("secret_ref") => of_company.push(name.as_str()),
+            _ => {}
+        }
+    }
+    if !of_company.is_empty() {
+        let names = of_company.join(", ");
+        report.add(
+            Level::Warn,
+            "company_secret_not_used",
+            format!("Company secrets are not given to agents yet: {names}."),
+        );
+    }
+    match trial.agent {
+        _ if own.is_empty() => {}
+        None => {
+            let names: Vec<_> = own.keys().map(String::as_str).collect();
+            let names = names.join(", ");
+            report.add(
+                Level::Warn,
+                "own_secret_not_tested",
+                format!("Not tested with {names}: save the agent first."),
+            );
+        }
+        Some(agent) => {
+            let provider = global_provider(&state.config).ok();
+            let resolved = resolve_user_secret_env_for(
+                &state.store,
+                provider.as_ref(),
+                trial.company,
+                agent,
+                ("agent", agent),
+                None,
+                Some(&trial.person),
+                None,
+                &Value::Object(own),
+                &mut env,
+            );
+            if let Err(why) = resolved.await {
+                report.add(Level::Error, "own_secret_missing", short(&why));
+            }
+        }
+    }
+    env.extend(trial.keys.clone());
+    let home = std::env::var("HOME").ok();
+    ensure_home_env(&mut env, trial.kind == "grok_local", home);
+    env
+}
+
+/// Try these settings. What is wrong with them is in the answer.
+pub(crate) async fn run(state: &AppState, trial: Trial, stop: CancellationToken) -> Value {
+    let known = program(trial.kind);
+    let mut report = Report {
+        prefix: match &known {
+            Some(known) => known.prefix.to_owned(),
+            None => trial.kind.to_owned(),
+        },
+        checks: Vec::new(),
+    };
+    report.add(
+        Level::Info,
+        "environment_target",
+        "Probing on the Paperclip host.",
+    );
+    look(state, &trial, known.as_ref(), &mut report, stop).await;
+    let status = match report.worst() {
+        Level::Info => "pass",
+        Level::Warn => "warn",
+        Level::Error => "fail",
+    };
+    json!({
+        "adapterType": trial.kind,
+        "status": status,
+        "checks": report.checks,
+        "testedAt": fmt_time(now()),
+    })
+}
+
+async fn look(
+    state: &AppState,
+    trial: &Trial,
+    known: Option<&Program>,
+    report: &mut Report,
+    stop: CancellationToken,
+) {
+    let named = trial.config["cwd"].as_str().map(str::trim);
+    let mut scratch = None;
+    let cwd = match named.filter(|named| !named.is_empty()) {
+        Some(named) => folder(named),
+        None => Scratch::new()
+            .map(|folder| scratch.insert(folder).0.clone())
+            .map_err(|err| format!("There is no folder for the test: {err}")),
+    };
+    let cwd = match cwd {
+        Ok(cwd) => cwd,
+        Err(why) => {
+            report.add(Level::Error, "cwd_invalid", why);
+            return;
+        }
+    };
+    if scratch.is_none() && known.is_some() {
+        let words = format!("Working directory is valid: {}", cwd.display());
+        report.add(Level::Info, "cwd_valid", words);
+    }
+
+    let mut ctx = ExecCtx::new(
+        Uuid::new_v4(),
+        trial.agent.unwrap_or_default(),
+        trial.company,
+        settings_of(trial),
+        cwd,
+    );
+    ctx.env = variables(state, trial, report).await;
+    ctx.cancellation = stop;
+    HELLO.clone_into(&mut ctx.prompt);
+
+    let adapter = match Registry::new().from_config(trial.kind, ctx.config.clone()) {
+        Ok(adapter) => adapter,
+        Err(why) => {
+            report.add(Level::Error, "config_invalid", short(&why.to_string()));
+            return;
+        }
+    };
+    match adapter.probe(&ctx).await {
+        Ok(found) => {
+            let code = match known {
+                Some(_) => "command_resolvable",
+                None => "config_valid",
+            };
+            report.add(Level::Info, code, short(&found.message));
+        }
+        Err(why) => {
+            let code = match why {
+                AdapterError::Config(_) => "config_invalid",
+                _ => "command_unresolvable",
+            };
+            report.add(Level::Error, code, short(&why.to_string()));
+            return;
+        }
+    }
+    let Some(known) = known else {
+        let check = report.add(
+            Level::Info,
+            "hello_probe_skipped",
+            "Only the settings were checked. Nothing was started or called.",
+        );
+        check.hint = Some("Give the agent a small task to see it work.");
+        return;
+    };
+    match known.keys.iter().find(|key| ctx.env.contains_key(**key)) {
+        Some(key) => report.add(
+            Level::Info,
+            "credentials_configured",
+            format!("{key} is set for this agent."),
+        ),
+        None => report.add(
+            Level::Info,
+            "login_expected",
+            "No key is set for this agent, so the program has to be signed in on the host.",
+        ),
+    };
+    if report.worst() == Level::Error {
+        return;
+    }
+    let command = trial.config["command"].as_str().map(str::trim);
+    let command = command.filter(|command| !command.is_empty());
+    if let Some(command) = command
+        && Path::new(command).file_name() != Some(known.command.as_ref())
+    {
+        let words = format!(
+            "Skipped hello probe because command is not `{}`.",
+            known.command
+        );
+        report.add(Level::Info, "hello_probe_skipped_custom_command", words);
+        return;
+    }
+
+    let Ok(_turn) = TURNS.acquire().await else {
+        return;
+    };
+    let (sender, mut events) = mpsc::channel(64);
+    // Nobody reads along, but a full channel would hold it up.
+    let (ended, ()) = tokio::join!(adapter.execute(&ctx, sender), async {
+        while events.recv().await.is_some() {}
+    });
+    tell(known, ended, report);
+}
+
+/// The settings as a run would have them, but as a short talk of its own.
+fn settings_of(trial: &Trial) -> Value {
+    let mut config = trial.config.clone();
+    if let Some(config) = config.as_object_mut() {
+        config.remove("sessionId");
+        let seconds = config.remove("helloProbeTimeoutSec");
+        let seconds = seconds.and_then(|seconds| seconds.as_f64());
+        let seconds = seconds.unwrap_or(HELLO_TIMEOUT).clamp(1.0, LONGEST_HELLO);
+        config.insert("timeoutSec".to_owned(), json!(seconds));
+        // The gateway itself is signed in to with a field of its own.
+        if trial.kind == "hermes_gateway"
+            && let Some(key) = trial.keys.get("API_SERVER_KEY")
+        {
+            config.insert("apiKey".to_owned(), json!(key));
+        }
+    }
+    config
+}
+
+/// Why a program could not say hello, as far as its words tell.
+fn reason(words: &str) -> (&'static str, Level, &'static str, &'static str) {
+    let words = words.to_lowercase();
+    let has = |some: &[&str]| some.iter().any(|one| words.contains(one));
+    if has(&["usage limit", "session limit", "limit reached", "quota"]) {
+        return (
+            "usage_limited",
+            Level::Warn,
+            "hit the usage limit of its account.",
+            "The sign-in works. Wait for the limit to reset, then test again.",
+        );
+    }
+    if has(&[
+        "not logged in",
+        "log in",
+        "login",
+        "sign in",
+        "unauthorized",
+        "unauthenticated",
+        "authentication",
+        "invalid api key",
+        "api key not",
+        "invalid x-api-key",
+        "401",
+    ]) {
+        return (
+            "auth_required",
+            Level::Warn,
+            "is installed, but not signed in.",
+            "Sign in to the program on the host, or set its API key for this agent.",
+        );
+    }
+    if has(&["rate limit", "overloaded", "429", "503", "529"]) {
+        return (
+            "transient_upstream",
+            Level::Warn,
+            "could not reach a free model just now.",
+            "This is usually temporary. Wait a moment and test again.",
+        );
+    }
+    (
+        "failed",
+        Level::Error,
+        "did not answer.",
+        "Run the program by hand in the same folder and ask it to respond with hello.",
+    )
+}
+
+/// Whether it said hello. Some programs repeat what they were asked, which
+/// does not count.
+fn says_hello(output: &str) -> bool {
+    let is_asked = |line: &str| {
+        line.contains(HELLO)
+            || serde_json::from_str::<Value>(line).is_ok_and(|line| line["type"] == "user")
+    };
+    let mut answers = output.lines().filter(|line| !is_asked(line));
+    answers.any(|line| line.to_lowercase().contains("hello"))
+}
+
+fn tell(known: &Program, ended: Result<ExecResult, AdapterError>, report: &mut Report) {
+    let name = known.command;
+    let (words, all) = match ended {
+        Ok(done) if done.timed_out => {
+            let words = format!("`{name}` did not answer in time.");
+            let check = report.add(Level::Warn, "hello_probe_timed_out", words);
+            check.hint = Some("Test again. If it stays so, run the program by hand.");
+            return;
+        }
+        Ok(ExecResult {
+            error: None,
+            stdout_tail,
+            ..
+        }) => {
+            match says_hello(&stdout_tail) {
+                true => {
+                    let words = format!("`{name}` said hello.");
+                    report.add(Level::Info, "hello_probe_passed", words);
+                }
+                false => {
+                    let words = format!("`{name}` ran, but did not say hello as asked.");
+                    report.add(Level::Warn, "hello_probe_unexpected_output", words);
+                }
+            }
+            return;
+        }
+        Ok(done) => {
+            let error = done.error.unwrap_or_default();
+            let all = format!("{error}\n{}\n{}", done.stderr_tail, done.stdout_tail);
+            (error, all)
+        }
+        Err(why) => (why.to_string(), why.to_string()),
+    };
+    let (code, level, what, hint) = reason(&all);
+    let check = report.add(
+        level,
+        &format!("hello_probe_{code}"),
+        format!("`{name}` {what}"),
+    );
+    check.detail = Some(short(&words)).filter(|words| !words.is_empty());
+    check.hint = Some(hint);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_counts_only_as_an_answer() {
+        assert!(says_hello("{\"type\":\"result\",\"result\":\"Hello!\"}"));
+        assert!(!says_hello(
+            "{\"type\":\"user\",\"message\":\"say hello\"}\nRespond with hello.\nNo."
+        ));
+    }
+
+    #[test]
+    fn the_reason_is_told_from_the_words() {
+        for (words, code) in [
+            ("Claude usage limit reached", "usage_limited"),
+            ("Invalid API key · Please run /login", "auth_required"),
+            ("HTTP 529: Overloaded", "transient_upstream"),
+            ("Segmentation fault", "failed"),
+        ] {
+            assert_eq!(reason(words).0, code, "{words}");
+        }
+    }
+}

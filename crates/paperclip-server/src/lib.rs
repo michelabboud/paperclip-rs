@@ -2126,6 +2126,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "List the models of an adapter type",
     ),
     (
+        "/api/companies/{cid}/adapters/{type}/test-environment",
+        &["post"],
+        "Test whether an agent with these settings could work",
+    ),
+    (
         "/api/companies/{cid}/adapters/{type}/detect-model",
         &["get"],
         "Show the model a local program is set to",

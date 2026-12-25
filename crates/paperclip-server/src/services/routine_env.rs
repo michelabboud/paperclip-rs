@@ -218,7 +218,7 @@ pub(crate) async fn add_routine_env(
         run.company_id,
         run.agent_id,
         (ROUTINE, routine.routine_id),
-        run.id,
+        Some(run.id),
         person,
         low_trust_allowed,
         &Value::Object(own),

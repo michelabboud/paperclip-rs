@@ -60,6 +60,7 @@ pub mod run_token;
 pub(crate) mod run_wake;
 pub mod runtime_tools_token;
 pub mod secrets;
+pub(crate) mod setup_test;
 pub(crate) mod shared_account;
 pub mod skill_access;
 pub mod skill_audit;

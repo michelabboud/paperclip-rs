@@ -12,18 +12,30 @@
 //! `meta` is ever emitted. The optional create/patch validation of
 //! section 10.5 is not part of this lane.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, Query, State};
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_core::path_uuid;
+use crate::routes_access::assert_company_permission;
+use crate::routes_agent_instructions::{owner_of, require_host_right};
+use crate::routes_core::{
+    fetch_agent, path_uuid, reject_credential_adapter_config, require_agent_manager,
+};
+use crate::routes_issues::board_user_id;
+use crate::routes_privacy::note_change;
 use crate::services::adapter_models::{self, AdapterModels, Model};
+use crate::services::agent_config::unmasked;
+use crate::services::agent_instructions::Owner;
+use crate::services::setup_test;
 
 /// Concrete adapter types the catalog advertises, in the sorted
 /// order `GET /api/adapters` returns (contract section 10.1). A type
@@ -58,7 +70,14 @@ pub fn routes() -> Router<AppState> {
             "/api/companies/{cid}/adapters/{type}/detect-model",
             get(detect_model),
         )
+        .route(
+            "/api/companies/{cid}/adapters/{type}/test-environment",
+            post(test_setup),
+        )
 }
+
+/// More than any key of a provider has.
+const LONGEST_KEY: usize = 16_384;
 
 /// List query parameters (contract section 10.1): `companyId` is
 /// accepted and ignored in Phase 3 (no runner targets to scope by);
@@ -203,6 +222,114 @@ async fn detect_model(
     actor.require_company(path_uuid(&cid)?)?;
     let found = state.adapter_models.detect(concrete(&type_id)?).await;
     Ok(Json(json!(found)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetupBody {
+    adapter_config: Option<Value>,
+    agent_id: Option<String>,
+    environment_id: Option<String>,
+    ai_connection: Option<Value>,
+    test_credentials: Option<BTreeMap<String, String>>,
+}
+
+/// `POST …/adapters/{type}/test-environment`: whether an agent with these
+/// settings could work (P45). It starts what such an agent would, so that
+/// whoever may make one can test it.
+async fn test_setup(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, type_id)): Path<(String, String)>,
+    Json(body): Json<SetupBody>,
+) -> Result<Json<Value>, ApiError> {
+    let company = path_uuid(&cid)?;
+    require_agent_manager(&state, &actor, company).await?;
+    let kind = concrete(&type_id)?;
+    let sent = body.adapter_config.filter(|config| !config.is_null());
+    let sent = sent.unwrap_or_else(|| json!({}));
+    if !sent.is_object() {
+        return Err(ApiError::validation("adapterConfig must be an object"));
+    }
+    let agent = match &body.agent_id {
+        None => None,
+        Some(id) => {
+            let agent = fetch_agent(&state.store, path_uuid(id)?).await?;
+            if agent.company_id != company {
+                return Err(ApiError::resource_not_found());
+            }
+            assert_company_permission(&state, &actor, company, "agents:configure").await?;
+            Some(agent)
+        }
+    };
+    // What people are shown masked is put back, but not into another program.
+    let saved = agent
+        .as_ref()
+        .filter(|agent| agent.adapter_type.as_str() == kind);
+    let nothing = json!({});
+    let saved = saved.map_or(&nothing, |agent| &agent.adapter_config);
+    let config = unmasked(&sent, saved)?;
+    let owner = match &agent {
+        Some(agent) => owner_of(&state, agent),
+        None => Owner::new(&state.config.paperclip_home, company, Uuid::new_v4()),
+    };
+    if agent.is_none() {
+        reject_credential_adapter_config(&config)?;
+    }
+    require_host_right(&actor, &owner, &config)?;
+    if body.ai_connection.is_some_and(|one| !one.is_null()) {
+        return Err(ApiError::validation(
+            "Agents do not work with saved AI connections here yet",
+        ));
+    }
+    if let Some(id) = body.environment_id.filter(|id| !id.trim().is_empty()) {
+        let found = match id.trim().parse() {
+            Ok(id) => state.store.get_environment(id).await?,
+            Err(_) => None,
+        };
+        let found = found.ok_or_else(|| ApiError::not_found("Environment not found"))?;
+        if found.driver != "local" {
+            return Err(ApiError::validation(
+                "Agents work only on the host of the server here, so another environment cannot \
+                 be tested",
+            ));
+        }
+    }
+    let keys = body.test_credentials.unwrap_or_default();
+    for (name, key) in &keys {
+        if !setup_test::TEST_KEYS.contains(&name.as_str()) || key.len() > LONGEST_KEY {
+            return Err(ApiError::validation(
+                "testCredentials holds something that is no key of a provider",
+            ));
+        }
+    }
+    let trial = setup_test::Trial {
+        company,
+        kind,
+        config,
+        agent: agent.as_ref().map(|agent| agent.id),
+        person: board_user_id(&actor),
+        keys,
+    };
+    let stop = state.shutdown.child_token();
+    // Whoever goes away does not wait for it, so it need not go on.
+    let _stops = stop.clone().drop_guard();
+    let told = setup_test::run(&state, trial, stop).await;
+    let entity = match &agent {
+        Some(agent) => ("agent", agent.id),
+        None => ("company", company),
+    };
+    let details = json!({ "adapterType": kind, "status": told["status"] });
+    note_change(
+        &state,
+        &actor,
+        company,
+        "agent.setup_tested",
+        entity,
+        &details,
+    )
+    .await;
+    Ok(Json(told))
 }
 
 /// `GET /api/adapters/{type}/config-schema`: `{ "fields": [...] }`
@@ -772,5 +899,116 @@ mod tests {
             assert_eq!(found.unwrap().0, expected);
         }
         std::fs::remove_dir_all(home).unwrap();
+    }
+    impl World {
+        async fn tests(&self, by: &Actor, type_id: &str, body: Value) -> Result<Value, ApiError> {
+            let at = Path((self.company.to_string(), type_id.to_owned()));
+            let body = Json(serde_json::from_value(body).unwrap());
+            let answer = test_setup(State(self.state.clone()), by.clone(), at, body);
+            answer.await.map(|Json(told)| told)
+        }
+
+        async fn makes_managers(&self) {
+            self.run(
+                "UPDATE company_memberships SET membership_role = 'owner'",
+                &[],
+            )
+            .await;
+        }
+    }
+
+    fn codes(told: &Value) -> Vec<&str> {
+        let checks = told["checks"].as_array().unwrap().iter();
+        checks
+            .map(|check| check["code"].as_str().unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_is_tested_before_it_is_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new().await;
+        w.makes_managers().await;
+        let home = std::env::temp_dir().join(format!("p45-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let claude = home.join("claude");
+        let program = |does: &str| {
+            std::fs::write(&claude, format!("#!/bin/sh\ncat > asked\n{does}\n")).unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let config = json!({ "command": claude, "cwd": home });
+        let test =
+            |config: &Value| w.tests(&w.ann, "claude_local", json!({ "adapterConfig": config }));
+
+        program(
+            r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"Hello!"}'"#,
+        );
+        let told = test(&config).await.unwrap();
+        assert_eq!(told["status"], "pass", "{told}");
+        assert_eq!(codes(&told).last(), Some(&"claude_hello_probe_passed"));
+        let asked = std::fs::read_to_string(home.join("asked")).unwrap();
+        assert!(asked.contains("Respond with hello."));
+
+        program("echo 'Invalid API key. Please run /login' >&2; exit 1");
+        let told = test(&config).await.unwrap();
+        assert_eq!(told["status"], "warn", "{told}");
+        assert_eq!(
+            codes(&told).last(),
+            Some(&"claude_hello_probe_auth_required")
+        );
+
+        let gone = json!({ "command": home.join("gone/claude"), "cwd": home });
+        let told = test(&gone).await.unwrap();
+        assert_eq!(told["status"], "fail", "{told}");
+        assert_eq!(codes(&told).last(), Some(&"claude_command_unresolvable"));
+        let other = json!({ "command": "/bin/sh", "cwd": home });
+        let told = test(&other).await.unwrap();
+        assert_eq!(
+            codes(&told).last(),
+            Some(&"claude_hello_probe_skipped_custom_command")
+        );
+        let told = test(&json!({ "cwd": "here" })).await.unwrap();
+        assert_eq!(codes(&told).last(), Some(&"claude_cwd_invalid"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_who_can_make_agents_tests_them() {
+        let w = World::new().await;
+        let agent = w
+            .on(w
+                .files_task(
+                    &w.ann,
+                    json!({ "title": "Fix it", "assigneeAgentId": w.writer }),
+                )
+                .await)
+            .await;
+        let nothing = json!({});
+        assert_eq!(
+            status_of(w.tests(&w.ann, "http", nothing.clone()).await),
+            403
+        );
+        assert_eq!(
+            status_of(w.tests(&agent, "http", nothing.clone()).await),
+            403
+        );
+        w.makes_managers().await;
+        let told = w.tests(&w.ann, "http", nothing).await.unwrap();
+        assert_eq!(codes(&told).last(), Some(&"http_config_invalid"));
+        let url = json!({ "adapterConfig": { "url": "https://example.test/hook" } });
+        let told = w.tests(&w.ann, "http", url).await.unwrap();
+        assert_eq!(told["status"], "pass", "{told}");
+        assert_eq!(codes(&told).last(), Some(&"http_hello_probe_skipped"));
+        for wrong in [
+            json!({ "agentId": Uuid::new_v4() }),
+            json!({ "environmentId": "gone" }),
+            json!({ "aiConnection": { "mode": "responsible_user" } }),
+            json!({ "testCredentials": { "PATH": "/evil" } }),
+            json!({ "adapterConfig": { "apiKey": "***REDACTED***" } }),
+        ] {
+            let status = status_of(w.tests(&w.ann, "http", wrong.clone()).await);
+            assert!([404, 422].contains(&status), "{wrong}: {status}");
+        }
     }
 }
