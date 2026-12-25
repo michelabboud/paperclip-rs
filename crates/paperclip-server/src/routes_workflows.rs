@@ -428,8 +428,8 @@ mod tests {
         let (run, now) = (Uuid::now_v7(), "2026-01-01T00:00:00.000Z");
         let (company, agent) = (w.company.to_string(), w.writer.to_string());
         w.run(
-            "INSERT INTO heartbeat_runs (id, company_id, agent_id, issue_id, status, \
-             created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, ?)",
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, \
+             status, created_at, updated_at) VALUES (?, ?, ?, 'issue', ?, 'running', ?, ?)",
             &[
                 &run.to_string(),
                 &company,
