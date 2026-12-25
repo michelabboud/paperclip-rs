@@ -464,7 +464,7 @@ fn any_text(value: &Value, is: fn(&str) -> bool) -> bool {
     }
 }
 
-/// Whether a line starts as one of a list does.
+/// Whether a line, with its end, starts as one of a list does.
 fn is_listed(line: &str) -> bool {
     let line = line.trim_start();
     let rest = line.strip_prefix(['-', '*', '•']).or_else(|| {
@@ -475,9 +475,10 @@ fn is_listed(line: &str) -> bool {
     rest.is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
-/// Whether there is a tag of HTML in it.
+/// Whether there is a tag of HTML in it, which may have another `<` in it.
 fn has_tag(text: &str) -> bool {
-    text.split('<').skip(1).any(|rest| {
+    text.match_indices('<').any(|(at, _)| {
+        let rest = &text[at + 1..];
         let rest = rest.strip_prefix('/').unwrap_or(rest);
         rest.starts_with(|sign: char| sign.is_ascii_alphabetic()) && rest.contains('>')
     })
@@ -504,7 +505,7 @@ pub(crate) fn accepted(text: &str, facts: &Facts) -> Option<String> {
     ];
     let is_odd = paragraph.is_empty()
         || paragraph.starts_with(['{', '['])
-        || text.lines().any(is_listed)
+        || text.split_inclusive('\n').any(is_listed)
         || odd.iter().any(|sign| small.contains(sign))
         || has_tag(&small);
     // Tasks are not called that, unless something has it in its name.
@@ -593,7 +594,7 @@ mod tests {
 
     #[test]
     fn a_text_stays_short_with_long_names() {
-        let long = "a very long name that goes on and on for many words indeed ".repeat(2);
+        let long = "a very long name that goes on and on for many words indeed ".repeat(3);
         let duties = (0..8).map(|_| duty(&long, BEHIND, &long, true)).collect();
         let text = stand_text(&stand(duties));
         // Only the last sentence is left.
@@ -649,7 +650,8 @@ mod tests {
             "This responsibility is behind: it is at 40% of target. \
              The project “Rocket” is 3 days past its target date and the task “Reply” (PAP-1) is \
              blocked and unassigned; 2 other items also need attention. \
-             Meanwhile, the task “Write” (PAP-1) is in progress with Ada. \
+             Meanwhile, the task “Write” (PAP-1) is in progress with Ada \
+             and the routine “Check” is active. \
              The last reading is 20 days old, so the number may not show this work yet."
         );
         let empty = NumberFacts {
@@ -678,6 +680,7 @@ mod tests {
             "",
             "{\"text\": 1}",
             "- one\n- two",
+            "-\none thing",
             "Look:\n 1. this",
             "## Head",
             "**bold**",
@@ -685,6 +688,7 @@ mod tests {
             "[a](b)",
             "see www.example.com",
             "hello <b>you</b>",
+            "fine <img src=x onerror=a() <3> ok",
             "@Here, look",
             "One issue is open.",
         ] {

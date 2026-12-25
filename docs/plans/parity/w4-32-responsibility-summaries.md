@@ -41,6 +41,8 @@ had it. Part 2: `GET /companies/:companyId/responsibilities/summary` and `GET /r
 - **F-h** A server that wants no key can write here too. TS wants one.
 - **F-i** What a model wrote is refused when it has lists, links, marks of a format, mentions of all, or is too long. Its cost
   is booked all the same.
+- **F-j** When only proposed responsibilities wait, the text counts all that are not named; the original counts only the
+  five names that it kept.
 - Skills and artifacts in the page of one (`skillsFor`, `artifactsFor`) are not here yet; see `BACKLOG.md`.
 
 Tests: `routes_responsibility.rs` (`rollup_tests`), `routes_responsibility_summaries.rs`,
