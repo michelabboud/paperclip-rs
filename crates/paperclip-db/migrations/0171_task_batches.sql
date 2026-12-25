@@ -13,3 +13,7 @@ CREATE TABLE IF NOT EXISTS task_batches (
   created_at TEXT NOT NULL,
   PRIMARY KEY (company_id, author, idempotency_key)
 );
+
+-- What a task waits for is looked up from the task, and now for many at once.
+CREATE INDEX IF NOT EXISTS issue_relations_waiting_idx
+  ON issue_relations (company_id, related_issue_id, type);

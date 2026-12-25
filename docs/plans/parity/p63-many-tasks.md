@@ -24,6 +24,10 @@ in one transaction, each after those it waits for. What tells of a new task (`te
 - **MT-g** A need that is neither a key of the plan nor looks like a task is an unknown key. One that looks like a task and cannot be read is not
   found.
 
+- **MT-h** An agent makes one plan at a time, and gets 429 for another meanwhile. Else each would be counted as if the others were not there.
+- **MT-i** Whatever is wrong with a plan itself is told with 422, also where the address for one post says 400.
+- **MT-j** The log does not tell what a new task waits for, as not everybody who reads the log may know of these tasks. TS tells it.
+
 **Not here.** Changing tasks and listing them for programs, and managed pools.
 
 **Checks.** Tests in `routes_task_batches.rs`.

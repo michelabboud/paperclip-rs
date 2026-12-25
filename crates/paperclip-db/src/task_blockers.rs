@@ -9,6 +9,15 @@ use uuid::Uuid;
 pub use super::tree_control::TaskStop;
 use super::{Store, StoreError, StoreResult, fmt_time, new_id, parse_uuid, text, tree_control};
 
+pub(super) fn refuse_itself(task: Uuid, blockers: &[Uuid]) -> StoreResult<()> {
+    if blockers.contains(&task) {
+        return Err(StoreError::Conflict(
+            "an issue cannot block itself".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a list by which a task would wait for itself in the end.
 pub(super) async fn refuse_circle_on(
     conn: &mut sqlx::AnyConnection,
@@ -16,11 +25,7 @@ pub(super) async fn refuse_circle_on(
     task: Uuid,
     blockers: &[Uuid],
 ) -> StoreResult<()> {
-    if blockers.contains(&task) {
-        return Err(StoreError::Conflict(
-            "an issue cannot block itself".to_owned(),
-        ));
-    }
+    refuse_itself(task, blockers)?;
     let mut seen = BTreeSet::new();
     let mut open = blockers.to_vec();
     while let Some(current) = open.pop() {

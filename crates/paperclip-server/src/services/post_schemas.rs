@@ -3,6 +3,7 @@
 //! `services/headless-schemas.ts`). It is a small part of JSON Schema: what is
 //! not looked at here is kept, and holds nobody back.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::iter::Peekable;
 use std::str::Chars;
@@ -938,17 +939,17 @@ pub(crate) async fn checked_blocks(
     let place = place(company).await?;
     let mut known: HashMap<String, Value> = HashMap::new();
     for block in blocks {
-        let name = block.schema.to_string();
-        if !known.contains_key(&name) {
-            let Some(schema) = schema_named(state, company, &block.schema).await? else {
-                let why = format!("Unknown schema '{name}'");
-                return Err(refuse(
-                    why.clone(),
-                    json!({ "schema": name, "errors": [why] }),
-                ));
-            };
-            known.insert(name, schema);
-        }
+        let Entry::Vacant(free) = known.entry(block.schema.to_string()) else {
+            continue;
+        };
+        let Some(schema) = schema_named(state, company, &block.schema).await? else {
+            let why = format!("Unknown schema '{}'", block.schema);
+            return Err(refuse(
+                why.clone(),
+                json!({ "schema": free.key(), "errors": [why] }),
+            ));
+        };
+        free.insert(schema);
     }
     let blocks = blocks.to_vec();
     let wrong = aside(place, move || {

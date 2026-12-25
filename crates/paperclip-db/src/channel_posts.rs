@@ -154,11 +154,15 @@ pub(crate) async fn file_on(
     };
     append_on(conn, company, &post.actor, event).await?;
     if is_ready {
+        let mut payload = json!({ "kvLabels": labels, "tagLabels": tags });
+        if let Some(key) = &post.key {
+            payload["key"] = json!(redact_text(key));
+        }
         let event = NewEvent {
             kind: "task.ready",
             channel,
             task,
-            payload: json!({ "kvLabels": labels, "tagLabels": tags }),
+            payload,
         };
         append_on(conn, company, &post.actor, event).await?;
     }
