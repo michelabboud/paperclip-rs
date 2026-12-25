@@ -28,10 +28,13 @@ that is not.
 
 - **LP-a** Who may use no credentials of the company, as a viewer, is shown public repositories only. TS asks with the
   token of the company for them too.
+  The same holds for who has no GitHub sign-in in a company that has a GitHub connection, where TS shows nothing.
 - **LP-b** All GitHub sign-ins that a person may use are tried, three at most, until one sees the pull request. TS takes
   their own one, and shows nothing if there are several accounts.
 - **LP-c** The environment of the server (`GITHUB_TOKEN`) is not used, as for the objects of tasks.
 - **LP-d** What was seen is kept in the database alone, not in memory too.
 - **LP-e** When 32 are being asked for, a further one is answered with what was known before.
+
+- **LP-f** When GitHub refuses, what was seen before is forgotten. TS goes on showing it.
 
 Tests: `routes_link_previews.rs`, `services/link_previews.rs`, `link_previews.rs` in the database crate.

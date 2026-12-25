@@ -20,12 +20,12 @@ use crate::services::external_object_refresh::{ExternalTransport, Login, resolve
 use crate::services::project_checkout::GitHubAccess;
 use crate::services::repository_catalog::turn_named;
 use crate::services::skill_github_auth::{
-    Person, SkillScanFallback, may_use_credentials, reachable, scan_caller,
+    Person, SkillScanFallback, has_github, may_use_credentials, reachable, scan_caller,
 };
 use crate::services::skill_publish::scan_api_error;
 
 pub(crate) const LONGEST_LINK: usize = 2048;
-/// For one preview, waiting for others included.
+/// To wait for one who asks the same, and to ask.
 const TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 const AT_ONCE: usize = 32;
 /// Sign-ins that are tried for one pull request.
@@ -137,8 +137,8 @@ pub(crate) async fn known(
         .filter_map(|it| PullRequest::linked(it))
         .collect();
     let urls: Vec<String> = links.iter().map(PullRequest::url).collect();
-    let saved = state.store.link_previews(company, &viewer(actor), &urls);
-    let saved = saved.await?;
+    let viewer = viewer(actor);
+    let saved = state.store.link_previews(company, &viewer, &urls).await?;
     let now = now_ms();
     let mut results = Map::new();
     for (link, url) in links.iter().zip(urls) {
@@ -165,98 +165,149 @@ pub(crate) async fn preview(
         let saved = state.store.link_previews(company, &viewer, &urls).await;
         saved.map(|mut saved| saved.remove(&urls[0]))
     };
-    let mut before = saved().await?;
-    let checked_at = now_ms();
-    let is_fresh = |seen: &SavedPreview| seen.expires_at > checked_at;
-    let mut is_mine = false;
-    if !before.as_ref().is_some_and(is_fresh) {
-        let ask = async {
-            let turn = turn_named(format!("{company}:{viewer}:{}", urls[0]));
-            let _turn = turn.lock().await;
-            // Somebody may have asked the same meanwhile.
-            if let Some(seen) = saved().await? {
-                let fresh = is_fresh(&seen);
-                before = Some(seen);
-                if fresh {
-                    return Ok(None);
-                }
-            }
-            let Ok(_place) = ASKING.try_acquire() else {
-                return Ok(None);
-            };
-            is_mine = true;
-            asked(state, actor, company, &link, github).await.map(Some)
-        };
-        let answer = match tokio::time::timeout(TIME, ask).await {
-            Ok(answer) => answer?,
-            Err(_) => is_mine.then_some((None, FRESH_MS)),
-        };
-        let Some((preview, lasts)) = answer else {
-            // Of this one another request takes care.
-            let expires_at = match before.as_ref().filter(|seen| is_fresh(seen)) {
-                Some(seen) => seen.expires_at,
-                None => checked_at + FRESH_MS,
-            };
-            let shown = SavedPreview {
-                preview: before.and_then(|before| before.preview),
-                checked_at,
-                expires_at,
-            };
-            return Ok(link.shown(&shown, checked_at));
-        };
-        // What was known is better than nothing.
-        let preview = preview.or_else(|| before.and_then(|before| before.preview));
-        let seen = SavedPreview {
-            preview,
-            checked_at,
-            expires_at: now_ms() + lasts.clamp(FRESH_MS, LONGEST_FRESH_MS),
-        };
-        let kept = state
-            .store
-            .save_link_preview(company, &viewer, &urls[0], &seen);
-        kept.await?;
-        before = Some(seen);
+    let before = saved().await?;
+    if let Some(seen) = before.as_ref().filter(|seen| seen.expires_at > now_ms()) {
+        return Ok(link.shown(seen, now_ms()));
     }
-    let seen = before.ok_or_else(|| ApiError::internal("a link preview was lost"))?;
+    let as_before = |before: Option<SavedPreview>| {
+        let now = now_ms();
+        let seen = SavedPreview {
+            preview: before.and_then(|before| before.preview),
+            checked_at: now,
+            expires_at: now + FRESH_MS,
+        };
+        link.shown(&seen, now)
+    };
+    // One asks, and the others have the answer. So it is kept until that is
+    // saved.
+    let turn = turn_named(format!("{company}:{viewer}:{}", urls[0]));
+    let Ok(_turn) = tokio::time::timeout(TIME, turn.lock()).await else {
+        return Ok(as_before(before));
+    };
+    let before = saved().await?;
+    if let Some(seen) = before.as_ref().filter(|seen| seen.expires_at > now_ms()) {
+        return Ok(link.shown(seen, now_ms()));
+    }
+    let Ok(_place) = ASKING.try_acquire() else {
+        return Ok(as_before(before));
+    };
+    let checked_at = now_ms();
+    let answer = tokio::time::timeout(TIME, asked(state, actor, company, &link, github)).await;
+    let answer = answer.unwrap_or(Ok(Answer::Nothing(FRESH_MS)));
+    let answer = answer.unwrap_or_else(|err| {
+        tracing::warn!(%err, "nothing to ask GitHub with for a link preview");
+        Answer::Nothing(FRESH_MS)
+    });
+    let (preview, lasts) = match answer {
+        Answer::Found(preview) => (Some(preview), FRESH_MS),
+        Answer::Refused(lasts) => (None, lasts),
+        // What was known is better than nothing.
+        Answer::Nothing(lasts) => (before.and_then(|before| before.preview), lasts),
+    };
+    let seen = SavedPreview {
+        preview,
+        checked_at,
+        expires_at: now_ms() + lasts.clamp(FRESH_MS, LONGEST_FRESH_MS),
+    };
+    let kept = state
+        .store
+        .save_link_preview(company, &viewer, &urls[0], &seen);
+    if let Err(err) = kept.await {
+        tracing::warn!(%err, "a link preview was not kept");
+    }
     Ok(link.shown(&seen, now_ms()))
 }
 
-/// The preview, and how many milliseconds it lasts.
+/// What GitHub said, and for how many milliseconds not to ask it again.
+enum Answer {
+    Found(Value),
+    /// This person may not see it, or not any more.
+    Refused(i64),
+    /// It could not be asked, or knows nothing to show.
+    Nothing(i64),
+}
+
 async fn asked(
     state: &AppState,
     actor: &Actor,
     company: Uuid,
     link: &PullRequest,
     github: &dyn ExternalTransport,
-) -> Result<(Option<Value>, i64), ApiError> {
-    let PullRequest {
-        owner,
-        repo,
-        number,
-    } = link;
-    let id = format!("{owner}/{repo}#pull/{number}");
-    let mut answer = None;
-    for login in logins(state, actor, company).await? {
+) -> Result<Answer, ApiError> {
+    let id = format!("{}/{}#pull/{}", link.owner, link.repo, link.number);
+    let ask = async |login: Login| {
         let outcome = resolve_pull_request(state, company, &id, login, github).await;
-        let is_closed = matches!(
-            outcome,
-            ExternalRefreshOutcome::Failed {
-                liveness: "auth_required",
-                ..
+        match outcome {
+            ExternalRefreshOutcome::Resolved(found) => {
+                preview_of(&found).map_or(Answer::Nothing(FRESH_MS), Answer::Found)
             }
-        );
-        answer = Some(outcome);
-        if !is_closed {
+            ExternalRefreshOutcome::Failed {
+                liveness,
+                retry_after_secs,
+                ..
+            } => {
+                let lasts = i64::from(retry_after_secs) * 1000;
+                match liveness {
+                    "auth_required" => Answer::Refused(lasts),
+                    _ => Answer::Nothing(lasts),
+                }
+            }
+            ExternalRefreshOutcome::NoResolver => Answer::Nothing(FRESH_MS),
+        }
+    };
+    let store = &state.store;
+    let person = Person::behind(store, actor, company).await?;
+    let may = may_use_credentials(store, company, &person).await;
+    // Who may use no credentials, as a viewer, sees what all see.
+    if !may.map_err(scan_api_error)? {
+        return Ok(ask(Login::None).await);
+    }
+    // Where people have sign-ins of their own, these decide who sees what.
+    // The token of the company would show all of them the same.
+    if !has_github(store, company).await.map_err(scan_api_error)? {
+        return Ok(ask(Login::OfCompany).await);
+    }
+    let found = reachable(store, company, &person).await;
+    let found = found.map_err(scan_api_error)?;
+    // Sign-ins of another GitHub are not sent to this one.
+    let Some(access) = GitHubAccess::of(state).filter(|_| !found.is_empty()) else {
+        return Ok(ask(Login::None).await);
+    };
+    let caller = scan_caller(actor, company);
+    let shared = access.shared.apart();
+    let sign_ins = SkillScanFallback {
+        store,
+        provider: &access.provider,
+        shared: &shared,
+        base_url: &access.api_base,
+        caller: &caller,
+        actor,
+    };
+    let grants = found.iter().flat_map(|one| {
+        let id = one.connection.id;
+        one.grants.iter().map(move |grant| (id, grant.as_deref()))
+    });
+    let mut answer = Answer::Nothing(FRESH_MS);
+    // Until one sees it.
+    for (id, grant) in grants.take(MOST_SIGN_INS) {
+        let place = sign_ins.admit().map_err(scan_api_error)?;
+        let reader = match place.run(sign_ins.reader_for(&person, id, grant)).await {
+            Ok(reader) => reader,
+            Err(err) => {
+                tracing::warn!(connection = %id, %err, "no sign-in for a link preview");
+                None
+            }
+        };
+        let token = reader.as_ref().and_then(|reader| reader.token());
+        let Some(token) = token.map(str::to_owned) else {
+            continue;
+        };
+        answer = ask(Login::Token(token)).await;
+        if !matches!(answer, Answer::Refused(_)) {
             break;
         }
     }
-    Ok(match answer {
-        Some(ExternalRefreshOutcome::Resolved(found)) => (preview_of(&found), FRESH_MS),
-        Some(ExternalRefreshOutcome::Failed {
-            retry_after_secs, ..
-        }) => (None, i64::from(retry_after_secs) * 1000),
-        Some(ExternalRefreshOutcome::NoResolver) | None => (None, FRESH_MS),
-    })
+    Ok(answer)
 }
 
 fn preview_of(found: &Value) -> Option<Value> {
@@ -278,58 +329,6 @@ fn preview_of(found: &Value) -> Option<Value> {
         "author": data["authorLogin"],
         "updatedAt": found["remoteVersion"],
     }))
-}
-
-/// With what to ask for somebody, best first: the GitHub sign-ins that they
-/// may use, or else the token of the company. Who may use no credentials, as
-/// a viewer, sees what all see.
-async fn logins(state: &AppState, actor: &Actor, company: Uuid) -> Result<Vec<Login>, ApiError> {
-    let store = &state.store;
-    let person = Person::behind(store, actor, company).await?;
-    let may = may_use_credentials(store, company, &person).await;
-    if !may.map_err(scan_api_error)? {
-        return Ok(vec![Login::None]);
-    }
-    let found = reachable(store, company, &person).await;
-    let found = found.map_err(scan_api_error)?;
-    // Sign-ins of another GitHub are not sent to this one.
-    let access = GitHubAccess::of(state);
-    let Some(access) = access.filter(|_| !found.is_empty()) else {
-        return Ok(vec![Login::OfCompany]);
-    };
-    let caller = scan_caller(actor, company);
-    let shared = access.shared.apart();
-    let sign_ins = SkillScanFallback {
-        store,
-        provider: &access.provider,
-        shared: &shared,
-        base_url: &access.api_base,
-        caller: &caller,
-        actor,
-    };
-    let mut logins = Vec::new();
-    let work = async {
-        for one in &found {
-            for grant in &one.grants {
-                if logins.len() == MOST_SIGN_INS {
-                    return;
-                }
-                let id = one.connection.id;
-                match sign_ins.reader_for(&person, id, grant.as_deref()).await {
-                    Ok(Some(reader)) => {
-                        let token = reader.token().map(str::to_owned);
-                        logins.extend(token.map(Login::Token));
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::warn!(connection = %id, %err, "no sign-in for a link preview");
-                    }
-                }
-            }
-        }
-    };
-    sign_ins.admit().map_err(scan_api_error)?.run(work).await;
-    Ok(logins)
 }
 
 #[cfg(test)]

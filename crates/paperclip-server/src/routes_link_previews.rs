@@ -214,6 +214,24 @@ mod tests {
             .await;
         }
 
+        /// A connection to GitHub where only Ben signed in.
+        async fn connects_github(&self) {
+            use crate::services::skill_github_auth::tests::seed_github_connection;
+            let id = seed_github_connection(&self.state.store, self.company).await;
+            self.run(
+                "INSERT INTO connection_grants (id, company_id, connection_id, kind, \
+                 subject_user_id, status, created_at, updated_at) \
+                 VALUES ('grant-1', ?, ?, 'user', ?, 'active', \
+                 '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z')",
+                &[
+                    &self.company.to_string(),
+                    &id.to_string(),
+                    &board_user_id(&self.ben),
+                ],
+            )
+            .await;
+        }
+
         /// A token of the company, and Ann who may use such.
         async fn with_token() -> Self {
             let w = Self::new().await;
@@ -264,6 +282,31 @@ mod tests {
             ..GitHub::default()
         };
         assert_eq!(w.follows(&w.ben, &open).await["preview"], *preview);
+    }
+
+    #[tokio::test]
+    async fn two_who_ask_the_same_ask_github_once() {
+        let w = World::with_token().await;
+        let github = GitHub::default();
+        let both = tokio::join!(w.follows(&w.ann, &github), w.follows(&w.ann, &github));
+        assert_eq!(both.0["preview"], both.1["preview"]);
+        assert_eq!(both.0["preview"]["title"], "Fix it");
+        assert_eq!(github.asked().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_token_of_the_company_is_not_for_where_people_sign_in() {
+        let w = World::with_token().await;
+        let github = GitHub::default();
+        assert_ne!(w.follows(&w.ann, &github).await["preview"], Value::Null);
+        github.asked();
+        w.outdate_links().await;
+        // GitHub is connected, but Ann has no sign-in there.
+        w.connects_github().await;
+        assert_eq!(w.follows(&w.ann, &github).await["preview"], Value::Null);
+        assert!(github.asked().iter().all(|(_, has_token)| !has_token));
+        // Nor does what she saw before stay.
+        assert_eq!(w.followed(&w.ann).await[URL]["preview"], Value::Null);
     }
 
     #[tokio::test]

@@ -141,9 +141,10 @@ impl std::fmt::Debug for ResolvedReader {
 /// `sourceTemplateKey == "github"` (lenient parse;
 /// malformed/missing fails the gate, never panics).
 fn passes_github_gate(row: &ToolConnectionRow) -> bool {
-    if !row.enabled || row.status != "active" {
-        return false;
-    }
+    row.enabled && row.status == "active" && is_github(row)
+}
+
+fn is_github(row: &ToolConnectionRow) -> bool {
     serde_json::from_str::<Value>(&row.config)
         .ok()
         .and_then(|value| {
@@ -992,6 +993,14 @@ async fn load_board_access(
     access_of(store, caller.company_id, &Person::on_board(actor)).await
 }
 
+/// Whether the company has a connection to GitHub, even one that is off or
+/// that this person may not use.
+pub(crate) async fn has_github(store: &Store, company_id: Uuid) -> Result<bool, ScanError> {
+    let connections = store.list_tool_connections(company_id).await;
+    let connections = connections.map_err(|_| provider_abort())?;
+    Ok(connections.iter().any(is_github))
+}
+
 /// A GitHub connection, and with which of its sign-ins somebody may use it.
 /// `None` stands for the one credential that all share.
 pub(crate) struct Reachable {
@@ -1444,7 +1453,7 @@ where
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use paperclip_db::{NewToolApplication, NewToolConnection};
@@ -1467,10 +1476,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(in crate::services) async fn seed_github_connection(
-        store: &Store,
-        company_id: Uuid,
-    ) -> Uuid {
+    pub(crate) async fn seed_github_connection(store: &Store, company_id: Uuid) -> Uuid {
         let app_id = Uuid::new_v4();
         let connection_id = Uuid::new_v4();
         let secret_id = store
