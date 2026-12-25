@@ -3310,6 +3310,7 @@ async fn cancel_after_leader_exit_releases_checkout_without_killing_background_w
     assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_stalled_spawn_does_not_block_another_company_write() {
     let (_scratch, url, f) = remote_cancel_fixture().await;

@@ -30,6 +30,7 @@ const SESSIONED: [&str; 9] = [
     "opencode_local",
     "pi_local",
 ];
+const HERMES: &str = "hermes_local";
 /// What programs take for the id of a session. A longer one stops the run.
 const MOST_ID: usize = 128;
 /// A task that begins anew for the agent, or that it now has to judge.
@@ -272,6 +273,10 @@ impl SessionPlan {
         let Some(session) = &self.resumed else {
             return false;
         };
+        // It writes plain text, and may work for long before the first of it.
+        if self.adapter == HERMES {
+            return false;
+        }
         let has_failed = end.exit_code.is_some_and(|code| code != 0) || end.error.is_some();
         if !has_failed || end.timed_out || end.signal.is_some() || used_tokens(usage) {
             return false;
@@ -318,7 +323,7 @@ impl SessionPlan {
                 .drop_session(run.agent_id, self.task, &self.adapter)
                 .await;
         }
-        let is_hermes = self.adapter == "hermes_local";
+        let is_hermes = self.adapter == HERMES;
         let own = end.session.filter(|id| is_id(id));
         // Hermes also tells of sessions that it does not keep.
         let own = own.filter(|id| !is_hermes || (end.succeeded && is_kept_by_hermes(id)));
@@ -527,7 +532,7 @@ mod tests {
 
     #[test]
     fn a_program_that_worked_is_not_started_again() {
-        let plan = SessionPlan {
+        let plan = || SessionPlan {
             task: Uuid::nil(),
             adapter: "claude_local".to_owned(),
             digest: String::new(),
@@ -561,8 +566,14 @@ mod tests {
             (r#"{"role":"assistant"}"#, false),
             (long.as_str(), false),
         ] {
-            assert_eq!(plan.is_lost(&end(stdout), None), is_lost, "{stdout}");
+            assert_eq!(plan().is_lost(&end(stdout), None), is_lost, "{stdout}");
         }
+        let hermes = SessionPlan {
+            adapter: HERMES.to_owned(),
+            ..plan()
+        };
+        assert!(!hermes.is_lost(&end("Session s-1 not found"), None));
+        let plan = plan();
         let used = json!({ "outputTokens": 1 });
         assert!(!plan.is_lost(&end(""), Some(&used)));
         let killed = ExecResult {

@@ -185,6 +185,14 @@ impl Store {
 
     /// Has a run go on with a session, unless that was forgotten meanwhile.
     pub async fn resume_session(&self, run: Uuid, from: &TaskSession) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        if !self.sqlite {
+            // Whoever has it forgotten waits, or is waited for.
+            sqlx::query("SELECT id FROM agent_task_sessions WHERE id = ? FOR SHARE")
+                .bind(from.id.clone())
+                .fetch_optional(&mut *tx)
+                .await?;
+        }
         let done = sqlx::query(
             "UPDATE heartbeat_runs SET session_id_before = ?, session_root = \
                (SELECT s.session_root FROM agent_task_sessions s WHERE s.id = ?) \
@@ -196,8 +204,9 @@ impl Store {
         .bind(run.to_string())
         .bind(from.id.clone())
         .bind(from.session.clone())
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
 
