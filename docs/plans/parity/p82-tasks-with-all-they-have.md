@@ -1,6 +1,6 @@
 # P82 · Tasks of a package come with all they have
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p82-tasks-with-all-they-have`, from P81 · **Next** P83 (skills, files and pictures of a package)
+Status: landed 2026-12-25 (67570a2). Written 2026-12-25. Mode: production. **Lane** `lane/p82-tasks-with-all-they-have`, from P81 · **Next** P83 (skills, files and pictures of a package)
 
 **What it is.** So far the tasks of a package came with their texts, comments and links only, and one that repeats stopped the import. Now they bring their labels, documents and
 results along, and what repeats becomes a routine. TS: `importBundle` and `resolvePortableRoutineDefinition` in `services/company-portability.ts`.

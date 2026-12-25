@@ -1,6 +1,6 @@
 # P83 · Files and pictures of a package come along
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p83-files-of-packages`, from P82 · **Next** P84 (skills of a package, and which agent has which)
+Status: landed 2026-12-25 (812b734). Written 2026-12-25. Mode: production. **Lane** `lane/p83-files-of-packages`, from P82 · **Next** P84 (skills of a package, and which agent has which)
 
 **What it is.** What is attached to the tasks of a package, the pictures in its texts and the logo of its company were left behind. Now they are kept here like files that somebody
 uploads. TS: `importBundle` in `services/company-portability.ts`.

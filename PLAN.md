@@ -58,11 +58,11 @@
 | [docs/plans/parity/p77-used-up-accounts.md](docs/plans/parity/p77-used-up-accounts.md) | Work waits while an AI account is used up | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p78-accounts-of-new-agents.md](docs/plans/parity/p78-accounts-of-new-agents.md) | A new agent may use the AI account it is made with; renewed sign-ins survive a crash | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p79-company-packages.md](docs/plans/parity/p79-company-packages.md) | A company can be brought in from a package of files, with the instructions of its agents | running (written 2026-12-25) |
-| [docs/plans/parity/p80-new-companies-from-packages.md](docs/plans/parity/p80-new-companies-from-packages.md) | A package becomes a new company, also as a zip file and while nobody waits for it | running (written 2026-12-25) |
-| [docs/plans/parity/p81-uploads-in-parts.md](docs/plans/parity/p81-uploads-in-parts.md) | A large package is uploaded in parts and goes on after a broken connection | running (written 2026-12-25) |
-| [docs/plans/parity/p82-tasks-with-all-they-have.md](docs/plans/parity/p82-tasks-with-all-they-have.md) | Tasks of a package bring labels, documents and results, and what repeats becomes a routine | running (written 2026-12-25) |
-| [docs/plans/parity/p83-files-of-packages.md](docs/plans/parity/p83-files-of-packages.md) | Attachments, pictures and the logo of a package come along | running (written 2026-12-25) |
-| [docs/plans/parity/p84-skills-of-packages.md](docs/plans/parity/p84-skills-of-packages.md) | Skills of a package come along, and its agents have them | running (written 2026-12-25) |
+| [docs/plans/parity/p80-new-companies-from-packages.md](docs/plans/parity/p80-new-companies-from-packages.md) | A package becomes a new company, also as a zip file and while nobody waits for it | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p81-uploads-in-parts.md](docs/plans/parity/p81-uploads-in-parts.md) | A large package is uploaded in parts and goes on after a broken connection | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p82-tasks-with-all-they-have.md](docs/plans/parity/p82-tasks-with-all-they-have.md) | Tasks of a package bring labels, documents and results, and what repeats becomes a routine | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p83-files-of-packages.md](docs/plans/parity/p83-files-of-packages.md) | Attachments, pictures and the logo of a package come along | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p84-skills-of-packages.md](docs/plans/parity/p84-skills-of-packages.md) | Skills of a package come along, and its agents have them | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p85-exports-that-are-packages.md](docs/plans/parity/p85-exports-that-are-packages.md) | An export of a company is a package that can be brought in again | running (written 2026-12-25) |
 | [docs/plans/parity/p86-tasks-in-exports.md](docs/plans/parity/p86-tasks-in-exports.md) | Projects, tasks and routines in exports | running (written 2026-12-25) |
 | [docs/plans/parity/p87-packages-from-github.md](docs/plans/parity/p87-packages-from-github.md) | Bringing in a package that is on GitHub | running (written 2026-12-25) |

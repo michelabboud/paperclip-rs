@@ -1,6 +1,6 @@
 # P84 · Skills of a package, and which agent has which
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p84-skills-of-packages`, from P83 · **Next** an export that is a package itself
+Status: landed 2026-12-25 (8ee600e). Written 2026-12-25. Mode: production. **Lane** `lane/p84-skills-of-packages`, from P83 · **Next** an export that is a package itself
 
 **What it is.** The agents of a package came without their skills. Now its skills come into the library of the company, and each agent has those that the package gives it. TS:
 `importPackageFiles` in `services/company-skills.ts` and `desiredSkillRefMap` in `services/company-portability.ts`.

@@ -800,3 +800,10 @@
   used up and goes on when it is free again, a new agent may use the account it
   is made with, and a renewed sign-in survives a crash. Accepted in review. All
   tests pass but the 7 old ledger pins.
+- 2026-12-25 — P79 landed (398ad90): an import takes a package of files as the
+  original writes it, with limits on how much is in one. Accepted in review. All
+  tests pass but the 7 old ledger pins.
+- 2026-12-25 — P80 to P84 landed (67570a2, 812b734, 8ee600e): an administrator
+  makes a new company from a package, also from a zip file or in parts, with
+  tasks and all they have, attachments, pictures and skills. Accepted in review.
+  All tests pass but the 7 old ledger pins.

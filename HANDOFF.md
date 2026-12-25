@@ -99,11 +99,15 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   (eee758e). Migration 0177.
 - P77 work waits while an AI account is used up, and P78 new agents may use the
   account they are made with: landed 2026-12-25 (8e1e1f2).
-- Waiting, each on top of the one before: lane/p79-company-packages and
-  p80-new-companies-from-packages, accepted in review, their tests run;
-  p81-uploads-in-parts (migration 0178), in review. Next: P82, what an import
-  does not bring in yet (labels, documents, work products, repeating tasks).
-- The latest migration here is 0177.
+- P79 agents, projects and tasks come in from a package of files as the original
+  writes it: landed 2026-12-25 (398ad90).
+- P80 to P84 a package becomes a new company, also as a zip file, in parts and
+  while nobody waits, with all that its tasks have, its files, and its skills:
+  landed 2026-12-25 (67570a2, 812b734, 8ee600e). Migration 0178.
+- Waiting, each on top of the one before: lane/p85-exports-that-are-packages,
+  accepted in review, its tests run; p86-tasks-in-exports and
+  p87-packages-from-github, in review.
+- The latest migration here is 0178.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
