@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A task can be changed and commented on in one call, and a comment of a person
+  can stop what the agent does so that it hears it at once. A task that is taken
+  from an agent stops its run.
+- One can say which other tasks a task waits for. Its agent begins once they are
+  done.
 - A run is told in words why it runs, with the new comments, their files, the
   answer it waited for and the state of related tasks. Before, it got ids.
   Agents of the types `process` and `http` get the same text and no longer the
