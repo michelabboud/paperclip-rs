@@ -745,7 +745,7 @@ async fn list_issues(
         read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
     let mut issues = state
         .store
-        .list_readable_issues(cid, &scope, status, assignee, None)
+        .list_readable_issues(cid, &scope, status, assignee, (None, chosen.is_some()))
         .await
         .map_err(ApiError::from)?;
     if let Some(chosen) = chosen {
@@ -888,13 +888,10 @@ async fn create_issue_inner(
     actor: &Actor,
     company_id: Uuid,
     parent_override: Option<Uuid>,
-    mut body: CreateIssueBody,
+    body: CreateIssueBody,
 ) -> Result<Issue, ApiError> {
-    let data = std::mem::take(&mut body.data);
-    let words = body.description.clone();
-    let ready = ready_issue(state, actor, company_id, parent_override, body).await?;
-    let post = task_data::of_new(state, actor, company_id, data, words.as_deref()).await?;
-    let Some(post) = post else {
+    let ready = ready_with_data(state, actor, company_id, parent_override, body).await?;
+    let Some(post) = &ready.creator.post else {
         return save_issue(state, actor, ready).await;
     };
     let is_there = match &post.channel {
@@ -905,11 +902,29 @@ async fn create_issue_inner(
         }
         None => true,
     };
-    let issue = save_issue(state, actor, ready.posted(post)).await?;
+    let issue = save_issue(state, actor, ready).await?;
     if !is_there {
         tell_of_channel(state, actor, &issue).await?;
     }
     Ok(issue)
+}
+
+/// A new task that may be made, with its labels, its data and its channel.
+pub(crate) async fn ready_with_data(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    parent: Option<Uuid>,
+    mut body: CreateIssueBody,
+) -> Result<ReadyIssue, ApiError> {
+    let data = std::mem::take(&mut body.data);
+    let words = body.description.clone();
+    let ready = ready_issue(state, actor, company, parent, body).await?;
+    let post = task_data::of_new(state, actor, company, data, words.as_deref()).await?;
+    Ok(match post {
+        Some(post) => ready.posted(post),
+        None => ready,
+    })
 }
 
 /// Tell that the channel of a task was just made for it.
@@ -1653,6 +1668,9 @@ async fn change_issue(
         }
         // Nobody asks for something else until it is saved.
         body.expected.demand = Some(asked);
+    } else if status == Some(IssueStatus::Done) && matches!(actor, Actor::Agent { .. }) {
+        // It was done already. Whoever takes it up again meanwhile is heard.
+        body.expected.status = Some(IssueStatus::Done);
     }
     let has_other_fields = body.title.is_some()
         || body.description.is_some()
@@ -2504,10 +2522,14 @@ async fn create_comment(
     to_the_end(say(state, caller, id, body)).await
 }
 
-async fn say(state: AppState, caller: Caller, id: String, body: CommentBody) -> HandlerResult {
+async fn say(state: AppState, caller: Caller, id: String, mut body: CommentBody) -> HandlerResult {
+    // The board has these labels too.
+    let labels = body.more.kv_labels.take();
     if body.more.is_there() || caller.is_program() {
+        body.more.kv_labels = labels;
         return answer(state, caller, id, body).await;
     }
+    body.labels = labels;
     let actor = caller.actor;
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;

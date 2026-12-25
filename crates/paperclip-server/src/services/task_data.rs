@@ -113,6 +113,14 @@ pub(crate) async fn of_new(
     data: NewData,
     description: Option<&str>,
 ) -> Result<Option<NewPost>, ApiError> {
+    match (data.scope.as_deref(), &data.channel) {
+        (None | Some("board"), _) | (Some("channel"), Some(_)) => {}
+        _ => {
+            return Err(ApiError::validation(
+                "scope must be board, or channel with a channel",
+            ));
+        }
+    }
     let labels = data.kv_labels.unwrap_or_default();
     program_labels::checked(&labels)?;
     let mut blocks = said_blocks(data.schema_blocks, None)?;
@@ -321,7 +329,7 @@ pub(crate) async fn require_result(
         _ => None,
     };
     // Nothing that others say who are not trusted is the result.
-    let mut said = state.store.replies_with_data(issue.id).await?;
+    let mut said = state.store.replies_with_data(issue.id, &at.name).await?;
     said.retain(|reply| !reply.is_quarantined || reply.author_agent == me);
     let is_there = |blocks: &Value| {
         let blocks = blocks.as_array();
@@ -530,6 +538,7 @@ mod tests {
                 422,
             ),
             (json!({ "description": written("size", &one) }), 422),
+            (json!({ "scope": "everywhere" }), 422),
         ] {
             let told = d.changes(&d.ann, task, new.clone()).await;
             assert_eq!(told.0, status, "{new}: {}", told.1);
@@ -553,6 +562,18 @@ mod tests {
             (&told["channelPath"], &told["scope"]),
             (&json!("team/a"), &json!("channel"))
         );
+        // It is not among all others, but there for who asks for its channel.
+        let titles = async |query: &str| {
+            let at = d.at(&format!("issues{query}"));
+            let told = asks(&d.w, Some(&d.ann), ("GET", &at), json!({})).await;
+            let all = told.1.as_array().unwrap().clone();
+            let title = |one: &Value| one["title"].as_str().unwrap().to_owned();
+            all.iter().map(title).collect::<Vec<_>>()
+        };
+        assert!(titles("").await.is_empty());
+        for query in ["?channel=team/a", "?channel=team/*&status=todo"] {
+            assert_eq!(titles(query).await, ["One"], "{query}");
+        }
         let told = d.changes(&d.ann, task, json!({ "channel": null })).await.1;
         assert_eq!(
             (&told["channelPath"], &told["scope"]),
@@ -615,6 +636,14 @@ mod tests {
         let said = d.says(&d.ann, task, both).await;
         assert_eq!(said.0, 201, "{}", said.1);
         assert_eq!(said.1["schemaBlocks"], json!([block(&two), block(&one)]));
+        let labelled = json!({
+            "body": written("size@1", &one),
+            "kvLabels": { "kind": "note" },
+        });
+        let said = d.says(&d.ann, task, labelled).await;
+        assert_eq!(said.0, 201, "{}", said.1);
+        assert_eq!(said.1["kvLabels"], json!({ "kind": "note" }));
+        assert_eq!(said.1["schemaBlocks"], json!([block(&one)]));
         let change = json!({
             "priority": "high",
             "comment": "Look",

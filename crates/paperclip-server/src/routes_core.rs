@@ -1497,7 +1497,7 @@ async fn agent_inbox_lite(State(state): State<AppState>, actor: Actor) -> JsonRe
             &scope,
             None,
             Some(agent_id),
-            Some(INBOX_LITE_LIMIT),
+            (Some(INBOX_LITE_LIMIT), false),
         )
         .await?;
     let mut first = Vec::new();

@@ -25,8 +25,10 @@ is checked and saved in one way. `services/schema_fences.rs` reads blocks of cod
 - **DB-g** `kvLabel=name` also finds a label without a value, as at the addresses for programs.
 - **DB-h** What the result has to be like is compared again when the end is saved. A result is not, as comments are seldom deleted in that moment.
 - **DB-i** People end a task without its result, as in TS.
+- **DB-j** The list of the board leaves out what is filed in channels only, but not where it is asked for by channel or by label.
+- **DB-k** A program that changes the description of a task writes data into it as the board does.
 
-**Not here.** Runs of native runtimes that end a task by themselves, as none do here. Data from what programs write in a text, which is only looked at for
-the result. Managed pools.
+**Not here.** Runs of native runtimes that end a task by themselves, as none do here. Data in the text of new tasks and comments of programs, which is only
+looked at for the result. Managed pools.
 
 **Checks.** Tests in `services/task_data.rs` and `services/schema_fences.rs`.

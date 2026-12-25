@@ -1116,7 +1116,7 @@ pub(crate) mod tests {
         // Neither is in the lists.
         let scope = require_read_scope(&w.ann).unwrap();
         let store = &w.state.store;
-        let listed = store.list_readable_issues(w.company, &scope, None, None, None);
+        let listed = store.list_readable_issues(w.company, &scope, None, None, (None, false));
         assert!(listed.await.unwrap().is_empty());
         let counted = store.count_readable_issues(w.company, &scope).await;
         assert!(counted.unwrap().is_empty());
