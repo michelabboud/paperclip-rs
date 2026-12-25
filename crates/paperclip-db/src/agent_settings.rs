@@ -434,10 +434,15 @@ impl Store {
         .bind(ASSIGN)
         .fetch_one(&mut *tx)
         .await?;
-        let gives = assigns && had == 0;
+        let mut gives = assigns && had == 0;
         if gives && !change.may_give_assigning {
-            return Ok(PermissionsOutcome::NotTheirsToGive);
+            if hires || change.can_assign_tasks {
+                return Ok(PermissionsOutcome::NotTheirsToGive);
+            }
+            // Nobody asked for it: it goes with being the CEO.
+            gives = false;
         }
+        let assigns = gives || (had > 0 && assigns);
         // Turned off, no right that was given by name keeps either going.
         for (key, taken) in [("agents:create", !hires), (ASSIGN, !assigns || gives)] {
             if taken {

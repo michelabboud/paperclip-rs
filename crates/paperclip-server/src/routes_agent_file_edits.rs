@@ -802,3 +802,430 @@ pub(crate) async fn restore(
     let shown = work.shown(&state, &body.path).await?;
     Ok(Json(with_receipt(shown, false)))
 }
+
+#[cfg(test)]
+mod tests {
+    use paperclip_domain::{AdapterType, AgentRole};
+
+    use super::*;
+    use crate::auth::BoardSource;
+
+    struct World {
+        state: AppState,
+        company: Uuid,
+        ann: Actor,
+        ann_id: Uuid,
+        viewer: Actor,
+        admin: Actor,
+        agent: Uuid,
+        home: std::path::PathBuf,
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    fn status(answer: &Answer) -> u16 {
+        match answer {
+            Ok(_) => 200,
+            Err(err) => err.status().as_u16(),
+        }
+    }
+
+    fn code(answer: Answer) -> String {
+        match answer {
+            Err(ApiError::Detailed { code, .. }) => code,
+            other => format!("{other:?}"),
+        }
+    }
+
+    impl World {
+        async fn new() -> Self {
+            let home = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("paperclip-p16-{}", Uuid::new_v4()));
+            let config = crate::config::Config::from_getter(|key| match key {
+                "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+                _ => None,
+            });
+            let store = paperclip_db::Store::connect_memory().await.unwrap();
+            let state = AppState::new(store, config.unwrap());
+            let store = &state.store;
+            let company = store.create_company("Company", "FIL").await.unwrap().id;
+            let mut people = Vec::new();
+            for (name, role) in [("ann", "operator"), ("vic", "viewer")] {
+                let mail = format!("{name}@example.test");
+                let user = store.create_user(name, &mail, None).await.unwrap().id;
+                store
+                    .ensure_membership(company, "user", &user.to_string(), Some(role))
+                    .await
+                    .unwrap();
+                people.push(user);
+            }
+            let person = |user_id, instance_admin| Actor::Board {
+                user_id,
+                source: BoardSource::Session,
+                company_scope: None,
+                instance_admin,
+                memberships: vec![company],
+                read_only_companies: Vec::new(),
+                read_only: false,
+                restricted_key: false,
+            };
+            let kind = AdapterType::new("claude_local").unwrap();
+            let config = json!({ "promptTemplate": "Old." });
+            let agent = store
+                .create_agent(
+                    company,
+                    "Ada",
+                    AgentRole::General,
+                    &kind,
+                    &config,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap();
+            Self {
+                ann: person(people[0], false),
+                ann_id: people[0],
+                viewer: person(people[1], false),
+                admin: person(people[0], true),
+                agent: agent.id,
+                company,
+                home,
+                state,
+            }
+        }
+
+        fn working(&self, agent: Uuid, person: &str) -> Actor {
+            Actor::Agent {
+                agent_id: agent,
+                company_id: self.company,
+                responsible_user_id: person.to_owned(),
+                run_id: None,
+                relayed_human_user_id: None,
+            }
+        }
+
+        async fn put(&self, actor: &Actor, body: Value) -> Answer {
+            let id = Path(self.agent.to_string());
+            put_file(State(self.state.clone()), actor.clone(), id, Json(body)).await
+        }
+
+        async fn delete(&self, path: &str, base: Option<&str>) -> Answer {
+            let query = DeleteQuery {
+                path: Some(path.to_owned()),
+                base_hash: base.map(str::to_owned),
+            };
+            let id = Path(self.agent.to_string());
+            delete_file(
+                State(self.state.clone()),
+                self.ann.clone(),
+                id,
+                Query(query),
+            )
+            .await
+        }
+
+        fn asked(path: &str) -> VersionsQuery {
+            VersionsQuery {
+                path: Some(path.to_owned()),
+                cursor: None,
+                from: None,
+                to: None,
+            }
+        }
+
+        async fn versions(&self, query: VersionsQuery) -> Value {
+            let id = Path(self.agent.to_string());
+            let all = list_versions(
+                State(self.state.clone()),
+                self.ann.clone(),
+                id,
+                Query(query),
+            );
+            all.await.unwrap().0
+        }
+
+        async fn version(&self, id: &str) -> Answer {
+            let ids = Path((self.agent.to_string(), id.to_owned()));
+            let query = Query(Self::asked("AGENTS.md"));
+            read_version(State(self.state.clone()), self.viewer.clone(), ids, query).await
+        }
+
+        async fn config(&self) -> Value {
+            let agent = fetch_agent(&self.state.store, self.agent).await.unwrap();
+            agent.adapter_config
+        }
+
+        fn at(&self, path: &str) -> std::path::PathBuf {
+            Owner::new(&self.home, self.company, self.agent)
+                .managed_root()
+                .join(path)
+        }
+    }
+
+    fn entry(content: &str, base: &Value) -> Value {
+        json!({ "path": "AGENTS.md", "content": content, "baseRevisionId": base })
+    }
+
+    #[tokio::test]
+    async fn who_saves_the_entry_file_has_seen_the_one_there_is() {
+        let w = World::new().await;
+        let blind = json!({ "path": "AGENTS.md", "content": "One" });
+        assert_eq!(
+            code(w.put(&w.ann, blind).await),
+            "INSTRUCTION_BASE_REQUIRED"
+        );
+        let none = Value::Null;
+        let first = w.put(&w.ann, entry("One", &none)).await.unwrap().0;
+        assert_eq!(first["receipt"]["changed"], true);
+        assert_eq!(first["revision"]["actorUserId"], json!(w.ann_id));
+        assert_eq!(first["revision"]["source"], "board");
+        assert!(first.get("createdAt").is_some() && first.get("updatedAt").is_none());
+        // The settings say where it is from now on.
+        assert_eq!(w.config().await["instructionsBundleMode"], "managed");
+        let one = first["revision"]["id"].clone();
+
+        let late = w.put(&w.ann, entry("Two", &none)).await;
+        assert_eq!(code(late), "INSTRUCTION_REVISION_CONFLICT");
+        let second = w.put(&w.ann, entry("Two", &one)).await.unwrap().0;
+        assert!(second.get("createdAt").is_none());
+        let stale = w.put(&w.ann, entry("Three", &one)).await;
+        assert_eq!(code(stale), "INSTRUCTION_REVISION_CONFLICT");
+        assert_eq!(std::fs::read(w.at("AGENTS.md")).unwrap(), b"Two");
+        // The same content again is no change, whatever it is based on.
+        let again = w.put(&w.ann, entry("Two", &one)).await.unwrap().0;
+        assert_eq!(again["receipt"]["changed"], false);
+
+        let all = w.versions(World::asked("AGENTS.md")).await;
+        let all = all["revisions"].as_array().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["contentHash"], second["contentHash"]);
+        // The id in the history names the content as well as its mark does.
+        let third = w.put(&w.ann, entry("Three", &all[0]["id"])).await;
+        assert_eq!(status(&third), 200);
+        // What a version held is there while the file still has it.
+        let gone = w.version(all[0]["id"].as_str().unwrap()).await;
+        assert_eq!(code(gone), "INSTRUCTION_REVISION_CONTENT_NOT_RETAINED");
+        let all = w.versions(World::asked("AGENTS.md")).await;
+        let newest = all["revisions"][0]["id"].as_str().unwrap();
+        assert_eq!(w.version(newest).await.unwrap().0["content"], "Three");
+        assert_eq!(status(&w.version("x").await), 422);
+        assert_eq!(status(&w.version(&Uuid::new_v4().to_string()).await), 404);
+    }
+
+    #[tokio::test]
+    async fn an_agent_writes_only_what_whom_it_works_for_may() {
+        let w = World::new().await;
+        let Actor::Board { user_id: vic, .. } = &w.viewer else {
+            unreachable!()
+        };
+        let ann = w.ann_id.to_string();
+        let body = entry("Mine", &Value::Null);
+        assert_eq!(status(&w.put(&w.viewer, body.clone()).await), 403);
+        let for_viewer = w.working(w.agent, &vic.to_string());
+        assert_eq!(status(&w.put(&for_viewer, body.clone()).await), 403);
+        let for_nobody = w.working(w.agent, "somebody");
+        assert_eq!(status(&w.put(&for_nobody, body.clone()).await), 403);
+        let own = w.working(w.agent, &ann);
+        let saved = w.put(&own, body.clone()).await.unwrap().0;
+        assert_eq!(saved["revision"]["actorAgentId"], json!(w.agent));
+        assert_eq!(saved["revision"]["responsibleUserId"], json!(ann));
+
+        // Its other files, and another agent's, take the right by name.
+        let other = json!({ "path": "b.md", "content": "b", "baseHash": null });
+        assert_eq!(status(&w.put(&own, other.clone()).await), 403);
+        let kind = AdapterType::new("claude_local").unwrap();
+        let store = &w.state.store;
+        let bob = store
+            .create_agent(
+                w.company,
+                "Bob",
+                AgentRole::General,
+                &kind,
+                &json!({}),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let bob_at_work = w.working(bob.id, &ann);
+        let theirs = entry("Bob's", &saved["revision"]["id"]);
+        assert_eq!(status(&w.put(&bob_at_work, theirs.clone()).await), 403);
+        let grants = [(CONFIGURE.to_owned(), None)];
+        store
+            .set_principal_grants(w.company, "agent", &bob.id.to_string(), &grants, None)
+            .await
+            .unwrap();
+        assert_eq!(status(&w.put(&bob_at_work, theirs).await), 200);
+        assert_eq!(status(&w.put(&bob_at_work, other).await), 200);
+        // Work of low trust changes nothing.
+        sqlx::query("UPDATE agents SET permissions = '{\"trustPreset\":\"low_trust_review\"}'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let now = w.put(&own, entry("Low", &Value::Null)).await;
+        assert_eq!(status(&now), 403);
+    }
+
+    #[tokio::test]
+    async fn other_files_are_saved_renamed_and_removed() {
+        let w = World::new().await;
+        let new = json!({ "path": "docs/a.md", "content": "a", "baseHash": null });
+        let saved = w.put(&w.ann, new.clone()).await.unwrap().0;
+        assert_eq!(
+            (&saved["content"], &saved["isEntryFile"]),
+            (&json!("a"), &json!(false))
+        );
+        // The first file came with an entry file from the text there was.
+        assert_eq!(std::fs::read(w.at("AGENTS.md")).unwrap(), b"Old.");
+        let hash = saved["contentHash"].as_str().unwrap().to_owned();
+        let mut change = new;
+        change["content"] = json!("b");
+        assert_eq!(
+            code(w.put(&w.ann, change.clone()).await),
+            "AGENT_FILE_CONFLICT"
+        );
+        change.as_object_mut().unwrap().remove("baseHash");
+        assert_eq!(status(&w.put(&w.ann, change).await), 422);
+
+        let renamed = |to: &str, base: &str| json!({ "path": "docs/a.md", "renameTo": to, "content": "a2", "baseHash": base });
+        for (to, base, expected) in [
+            ("docs/a.md", hash.as_str(), 422),
+            ("agents.MD", &hash, 409),
+            ("docs", &hash, 409),
+            ("../a.md", &hash, 422),
+            ("promptTemplate.legacy.md", &hash, 422),
+            ("c.md", "0", 409),
+            ("c.md", &hash, 200),
+        ] {
+            let answer = w.put(&w.ann, renamed(to, base)).await;
+            assert_eq!(status(&answer), expected, "{to} {base}");
+        }
+        assert!(!w.at("docs/a.md").exists());
+        let hash = hash_of("a2");
+        assert_eq!(status(&w.delete("c.md", None).await), 422);
+        assert_eq!(status(&w.delete("c.md", Some("0")).await), 409);
+        let entry_hash = hash_of("Old.");
+        assert_eq!(status(&w.delete("AGENTS.md", Some(&entry_hash)).await), 422);
+        let left = w.delete("c.md", Some(&hash)).await.unwrap().0;
+        assert_eq!(
+            left["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|one| one["virtual"] == false)
+                .count(),
+            1
+        );
+        // A renamed entry file is the one from then on.
+        let body = json!({
+            "path": "AGENTS.md", "renameTo": "GUIDE.md", "content": "New.", "baseHash": entry_hash,
+        });
+        let guide = w.put(&w.ann, body).await.unwrap().0;
+        assert_eq!(guide["isEntryFile"], true);
+        assert_eq!(w.config().await["instructionsEntryFile"], "GUIDE.md");
+        assert!(!w.at("AGENTS.md").exists());
+    }
+
+    #[tokio::test]
+    async fn a_link_an_agent_left_is_not_written_through() {
+        let w = World::new().await;
+        let saved = w.put(&w.ann, entry("One", &Value::Null)).await.unwrap().0;
+        let key = w.home.join("key");
+        std::fs::write(&key, "secret").unwrap();
+        std::fs::remove_file(w.at("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink(&key, w.at("AGENTS.md")).unwrap();
+        for base in [&saved["revision"]["id"], &Value::Null] {
+            let refused = w.put(&w.ann, entry("Two", base)).await;
+            assert_eq!(code(refused), "INSTRUCTION_PATH_INVALID");
+        }
+        assert_eq!(std::fs::read(&key).unwrap(), b"secret");
+    }
+
+    #[tokio::test]
+    async fn the_history_comes_in_pages_and_versions_compare() {
+        let w = World::new().await;
+        let mut base = Value::Null;
+        for nth in 0..VERSIONS_SHOWN + 2 {
+            let text = format!("Version {nth}.");
+            let saved = w.put(&w.ann, entry(&text, &base)).await.unwrap().0;
+            base = saved["revision"]["id"].clone();
+        }
+        let page = w.versions(World::asked("AGENTS.md")).await;
+        assert_eq!(page["revisions"].as_array().unwrap().len(), 50);
+        let mut next = World::asked("AGENTS.md");
+        next.cursor = page["nextCursor"].as_str().map(str::to_owned);
+        let rest = w.versions(next).await;
+        assert_eq!(rest["revisions"].as_array().unwrap().len(), 2);
+        assert_eq!(rest["nextCursor"], Value::Null);
+        assert_eq!(rest["revisions"][1]["byteLength"], 10);
+
+        let mut query = World::asked("AGENTS.md");
+        query.from = base.as_str().map(str::to_owned);
+        query.to = page["revisions"][0]["id"].as_str().map(str::to_owned);
+        let id = Path(w.agent.to_string());
+        let same = compare(State(w.state.clone()), w.ann.clone(), id, Query(query)).await;
+        let same = same.unwrap().0;
+        assert_eq!(
+            (&same["prefix"], &same["removed"]),
+            (&json!("Version 51."), &json!(""))
+        );
+
+        let back = |revision: &Value, path: &str| {
+            let body = json!({ "path": path, "revisionId": revision, "baseRevisionId": base });
+            let id = Path(w.agent.to_string());
+            restore(State(w.state.clone()), w.ann.clone(), id, Json(body))
+        };
+        let now = back(&page["revisions"][0]["id"], "AGENTS.md")
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(now["receipt"]["changed"], false);
+        let older = back(&page["revisions"][1]["id"], "AGENTS.md").await;
+        assert_eq!(code(older), "INSTRUCTION_REVISION_CONTENT_NOT_RETAINED");
+        let other = back(&page["revisions"][0]["id"], "B.md").await;
+        assert_eq!(code(other), "INSTRUCTION_ENTRY_CHANGED");
+    }
+
+    #[tokio::test]
+    async fn files_of_the_host_are_changed_by_administrators_without_history() {
+        let w = World::new().await;
+        let work = w.home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("A.md"), "Host").unwrap();
+        let config = json!({ "instructionsFilePath": work.join("A.md").to_str() });
+        sqlx::query("UPDATE agents SET adapter_config = ?")
+            .bind(config.to_string())
+            .execute(w.state.store.pool())
+            .await
+            .unwrap();
+        let body = json!({ "path": "b.md", "content": "b" });
+        assert_eq!(status(&w.put(&w.ann, body.clone()).await), 403);
+        assert_eq!(status(&w.delete("b.md", None).await), 403);
+        let saved = w.put(&w.admin, body).await.unwrap().0;
+        assert!(saved["createdAt"].is_string() && saved.get("revision").is_none());
+        let mut entry = entry("Mine", &Value::Null);
+        entry["path"] = json!("A.md");
+        let refused = w.put(&w.admin, entry).await;
+        assert_eq!(code(refused), "INSTRUCTION_MANAGED_BUNDLE_REQUIRED");
+        assert_eq!(std::fs::read(work.join("A.md")).unwrap(), b"Host");
+    }
+
+    #[tokio::test]
+    async fn a_large_text_and_unknown_fields_are_refused() {
+        let w = World::new().await;
+        let large = "x".repeat(MAX_TEXT_BYTES as usize + 1);
+        let refused = w.put(&w.ann, entry(&large, &Value::Null)).await;
+        assert_eq!(code(refused), "INSTRUCTION_CONTENT_INVALID");
+        let mut more = entry("x", &Value::Null);
+        more["mode"] = json!("external");
+        assert_eq!(status(&w.put(&w.ann, more).await), 422);
+        assert!(!w.at("AGENTS.md").exists());
+    }
+}

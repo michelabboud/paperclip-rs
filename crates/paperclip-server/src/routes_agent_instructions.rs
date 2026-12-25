@@ -18,7 +18,7 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_agent_file_edits;
-use crate::routes_agent_settings::require_reader;
+use crate::routes_agent_settings::{require_reader, settings_as_read};
 use crate::routes_core::{fetch_agent, path_uuid, save_settings};
 use crate::routes_privacy::note_change;
 use crate::services::agent_files::blocking;
@@ -119,18 +119,6 @@ pub(crate) async fn save_place(
     };
     let body = json!({ "adapterConfig": next });
     save_settings(state, agent, &body, change).await
-}
-
-/// All settings of an agent, unless its adapter has others by now than when
-/// the agent was read.
-pub(crate) async fn settings_as_read(state: &AppState, agent: &Agent) -> Result<Value, ApiError> {
-    let now = state.store.agent_settings(agent.id).await?.settings;
-    if now["adapterConfig"] != agent.adapter_config {
-        return Err(ApiError::conflict(
-            "Agent configuration changed meanwhile. Reload it and try again.",
-        ));
-    }
-    Ok(now)
 }
 
 async fn read_bundle(

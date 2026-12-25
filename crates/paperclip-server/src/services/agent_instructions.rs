@@ -25,9 +25,6 @@ pub(crate) const PROMPT: &str = "promptTemplate";
 const FIRST_PROMPT: &str = "bootstrapPromptTemplate";
 pub(crate) const DEFAULT_ENTRY: &str = "AGENTS.md";
 
-/// The settings that say where instructions are.
-pub(crate) const PLACE_KEYS: [&str; 5] = [MODE, ROOT, ENTRY, FILE, "agentsMdPath"];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     /// In the folder that the server keeps for the agent.
