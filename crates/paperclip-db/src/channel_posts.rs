@@ -34,6 +34,10 @@ pub struct NewPost {
     pub labels: BTreeMap<String, String>,
     /// Labels without a value.
     pub tags: Vec<String>,
+    /// Data that is as its schema says, see `issues.schema_blocks`.
+    pub blocks: Vec<Value>,
+    /// What its result has to be like, as `name@version`.
+    pub result_schema: Option<String>,
     /// It is shown among all tasks of the company as well.
     pub on_board: bool,
     /// To file it once: a key, and a digest of what is filed with it.
@@ -86,11 +90,14 @@ pub(crate) async fn file_on(
     let (key, digest) = post.once.clone().unzip();
     sqlx::query(
         "UPDATE issues SET scope = ?, kv_labels = ?, created_by_profile = ?, \
+         schema_blocks = ?, result_schema_ref = ?, \
          origin_id = ?, origin_fingerprint = COALESCE(?, origin_fingerprint) WHERE id = ?",
     )
     .bind(if post.on_board { "board" } else { "channel" })
     .bind(json!(post.labels).to_string())
     .bind(post.actor.profile.clone())
+    .bind(json!(post.blocks).to_string())
+    .bind(post.result_schema.clone())
     .bind(key)
     .bind(digest)
     .bind(id.to_string())
@@ -106,7 +113,7 @@ pub(crate) async fn file_on(
     let tags: BTreeSet<String> = tags.iter().map(|tag| redact_text(tag)).collect();
     let mut payload = json!({
         "title": redact_text(&new.title),
-        "blocks": [],
+        "blocks": redact_value(&json!(post.blocks)),
         "labels": labels,
         "kvLabels": labels,
         "tagLabels": tags,
@@ -278,6 +285,9 @@ pub struct ProgramTask {
     /// Who has it for now, and until when.
     pub claim: TaskClaim,
     pub tags: Vec<String>,
+    pub blocks: Value,
+    /// What its result has to be like.
+    pub result_schema: Option<String>,
     /// Those that are not done.
     pub blockers: Vec<Uuid>,
     /// The last entry of the log about it.
@@ -298,6 +308,7 @@ pub struct Reply {
     /// The name by which a program made it.
     pub profile: Option<String>,
     pub labels: Value,
+    pub blocks: Value,
     pub is_internal: bool,
     /// An agent that is not trusted made it: not for all to read.
     pub is_quarantined: bool,
@@ -305,7 +316,7 @@ pub struct Reply {
 }
 
 const REPLY: &str = "SELECT m.issue_id AS task, m.id, m.body, m.author_type, m.author_agent_id, \
-     m.author_user_id, m.actor_profile, m.kv_labels, m.no_sync, m.created_at, \
+     m.author_user_id, m.actor_profile, m.kv_labels, m.schema_blocks, m.no_sync, m.created_at, \
      COALESCE(JSON_EXTRACT(m.source_trust, '$.disposition') = 'quarantined', 0) AS quarantined \
      FROM issue_comments m";
 
@@ -318,6 +329,7 @@ fn reply(row: &AnyRow) -> StoreResult<Reply> {
         author_user: opt_text(row, "author_user_id")?,
         profile: opt_text(row, "actor_profile")?,
         labels: json_text(row, "kv_labels")?,
+        blocks: json_text(row, "schema_blocks")?,
         is_internal: int(row, "no_sync")? != 0,
         is_quarantined: int(row, "quarantined")? != 0,
         created_at: text(row, "created_at")?,
@@ -355,6 +367,8 @@ fn program_task(row: &AnyRow) -> StoreResult<ProgramTask> {
             expires_at: opt_text(row, "claim_lease_expires_at")?,
         },
         tags: Vec::new(),
+        blocks: json_text(row, "schema_blocks")?,
+        result_schema: opt_text(row, "result_schema_ref")?,
         blockers: Vec::new(),
         seq: (seq > 0).then_some(seq),
         created_at: text(row, "created_at")?,
@@ -369,6 +383,7 @@ const TASK: &str = "SELECT i.id, i.identifier, i.title, i.description, i.status,
      i.claim_epoch, i.claim_attempt_count, i.claim_holder_agent_id, i.claim_holder_user_id, \
      i.claim_holder_profile, i.claim_lease_expires_at, \
      i.assignee_user_id, i.created_by_profile, i.kv_labels, i.created_at, i.updated_at, \
+     i.schema_blocks, i.result_schema_ref, \
      COALESCE((SELECT MAX(e.seq) FROM board_events e WHERE e.issue_id = i.id), 0) AS seq, \
      (SELECT COUNT(*) FROM issue_comments m WHERE m.issue_id = i.id AND m.deleted_at IS NULL) \
        AS replies \

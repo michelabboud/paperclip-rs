@@ -129,6 +129,8 @@ pub struct Moving {
     /// Not to an agent if the task was made private meanwhile.
     pub assign_only_open: bool,
     pub priority: Option<IssuePriority>,
+    /// What its result has to be like, or nothing in particular.
+    pub result_schema: Option<Option<String>>,
     /// What it waits for from now on besides, and what no longer.
     pub blockers: (Vec<Uuid>, Vec<Uuid>),
     pub by: IssueCreator,
@@ -144,6 +146,8 @@ pub enum ClaimEnd {
     Complete {
         /// The address of a pull request.
         pull_request: Option<String>,
+        /// The result as data, which comes with the comment too.
+        blocks: Vec<Value>,
         /// Not while something that it asked to use is looked at.
         waits_for_tools: bool,
     },
@@ -701,6 +705,13 @@ impl Store {
                         .execute(&mut *tx)
                         .await?;
                 }
+                if let Some(schema) = &moving.result_schema {
+                    sqlx::query("UPDATE issues SET result_schema_ref = ? WHERE id = ?")
+                        .bind(schema.clone())
+                        .bind(task.to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 if let Some(channel) = &moving.channel
                     && let Err(why) = move_on(&mut tx, on, channel).await?
                 {
@@ -737,7 +748,11 @@ impl Store {
                 let_go_on(&mut tx, task, IssueStatus::Cancelled, (1, held.attempts)).await?;
                 tell_on(&mut tx, on, by, "task.cancelled", json!({})).await?
             }
-            ClaimEnd::Complete { pull_request, .. } => {
+            ClaimEnd::Complete {
+                pull_request,
+                blocks,
+                ..
+            } => {
                 if let Some(url) = pull_request {
                     let stamp = fmt_time(now());
                     sqlx::query(
@@ -757,7 +772,8 @@ impl Store {
                     .await?;
                 }
                 let_go_on(&mut tx, task, IssueStatus::Done, (0, held.attempts)).await?;
-                let mut payload = json!({ "claimEpoch": epoch, "blocks": [] });
+                let mut payload =
+                    json!({ "claimEpoch": epoch, "blocks": redact_value(&json!(blocks)) });
                 if let Some(url) = pull_request {
                     payload["prUrl"] = json!(told(url));
                 }

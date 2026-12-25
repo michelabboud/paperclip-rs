@@ -22,7 +22,7 @@ const MOST_TRIES: i64 = 5;
 const MOST_SHOWN: i64 = 500;
 
 const COLUMNS: &str = "id, company_id, target, issue_id, message, post_only, kv_labels, \
-     interval_ms, until_at, next_run_at, last_run_at, run_count, error, status, author_user_id, \
+     schema_blocks, interval_ms, until_at, next_run_at, last_run_at, run_count, error, status, author_user_id, \
      author_agent_id, author_profile, came_with, asked_scopes, created_at";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +34,8 @@ pub struct ScheduledPost {
     pub message: String,
     pub is_post_only: bool,
     pub labels: BTreeMap<String, String>,
+    /// Data that is as its schema says.
+    pub blocks: Vec<Value>,
     /// In milliseconds, if again and again.
     pub every: Option<i64>,
     pub until: Option<String>,
@@ -59,6 +61,8 @@ fn post_of(row: &AnyRow) -> StoreResult<ScheduledPost> {
     };
     let labels = serde_json::from_value(json_text(row, "kv_labels")?)
         .map_err(|err| StoreError::InvalidData("kv_labels".to_owned(), err.to_string()))?;
+    let blocks = serde_json::from_value(json_text(row, "schema_blocks")?)
+        .map_err(|err| StoreError::InvalidData("schema_blocks".to_owned(), err.to_string()))?;
     let every: Option<i64> = sqlx::Row::try_get(row, "interval_ms")?;
     Ok(ScheduledPost {
         id: parse_uuid("id", &text(row, "id")?)?,
@@ -68,6 +72,7 @@ fn post_of(row: &AnyRow) -> StoreResult<ScheduledPost> {
         message: text(row, "message")?,
         is_post_only: int(row, "post_only")? != 0,
         labels,
+        blocks,
         every,
         until: opt_text(row, "until_at")?,
         next: text(row, "next_run_at")?,
@@ -122,8 +127,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO scheduled_board_posts (id, company_id, target, issue_id, message, \
                post_only, kv_labels, interval_ms, until_at, next_run_at, author_user_id, \
-               author_agent_id, author_profile, came_with, asked_scopes, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               author_agent_id, author_profile, came_with, asked_scopes, created_at, updated_at, \
+               schema_blocks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(new.id.to_string())
         .bind(new.company.to_string())
@@ -142,6 +147,7 @@ impl Store {
         .bind(new.asked.clone())
         .bind(new.created_at.clone())
         .bind(new.created_at.clone())
+        .bind(json!(new.blocks).to_string())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -262,11 +268,12 @@ impl Store {
         let every: Option<i64> = sqlx::Row::try_get(&row, "interval_ms")?;
         let until = opt_text(&row, "until_at")?;
         let last = text(&row, "next_run_at")?;
+        let until = until.as_deref();
         let (tries, status, next) = match done {
             Ok(()) => {
                 let next = every
                     .map(|every| fmt_time(at + Duration::milliseconds(every)))
-                    .filter(|next| until.as_ref().is_none_or(|until| next <= until));
+                    .filter(|next| until.is_none_or(|until| next.as_str() <= until));
                 match next {
                     Some(next) => (0, "scheduled", next),
                     None => (0, "completed", last),
@@ -278,7 +285,12 @@ impl Store {
                 tries if not.for_good || tries >= MOST_TRIES => (tries, "failed", last),
                 tries => {
                     let longer = 4_i32.pow(u32::try_from(tries - 1).unwrap_or_default());
-                    (tries, "scheduled", fmt_time(at + AGAIN * longer))
+                    let next = fmt_time(at + AGAIN * longer);
+                    if until.is_some_and(|until| next.as_str() > until) {
+                        (tries, "failed", last)
+                    } else {
+                        (tries, "scheduled", next)
+                    }
                 }
             },
         };

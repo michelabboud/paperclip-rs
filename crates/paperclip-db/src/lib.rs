@@ -52,6 +52,7 @@ pub mod managed_agent_profiles;
 pub mod model_calls;
 pub mod outside_agents;
 pub mod plan_splits;
+pub mod post_schemas;
 pub mod project_git_authorization;
 pub mod project_repositories;
 pub mod project_workspaces;
@@ -820,6 +821,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0169_scheduled_posts",
         include_str!("../migrations/0169_scheduled_posts.sql"),
+    ),
+    (
+        "0170_post_schemas",
+        include_str!("../migrations/0170_post_schemas.sql"),
     ),
 ];
 
@@ -5485,14 +5490,19 @@ impl Store {
             || "{}".to_owned(),
             |program| serde_json::json!(program.labels).to_string(),
         );
+        let blocks = new
+            .program
+            .map(|program| program.blocks.as_slice())
+            .unwrap_or_default();
+        let blocks = serde_json::json!(blocks).to_string();
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
              author_type, created_by_run_id, client_request_id, body, source_trust, \
              on_behalf_of_user_id, conversation_session_generation, created_at, updated_at, \
-             kv_labels, actor_profile, no_sync) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
+             kv_labels, actor_profile, no_sync, schema_blocks) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(new.company.to_string())
@@ -5510,6 +5520,7 @@ impl Store {
         .bind(labels)
         .bind(new.program.and_then(|program| program.actor.profile.clone()))
         .bind(i64::from(new.program.is_some_and(|program| program.is_internal)))
+        .bind(blocks)
         .execute(&mut *conn)
         .await
         .map_err(|e| match e {

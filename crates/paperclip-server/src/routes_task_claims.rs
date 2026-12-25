@@ -42,6 +42,7 @@ use crate::routes_program_events::{LONGEST_WAIT, duration};
 use crate::routes_program_posts::{event_actor, filed_view, wrong};
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{DecideAction, issue_creator, require_read_scope};
+use crate::services::post_schemas::{in_words, known_schema, result_blocks, said_blocks};
 use crate::services::program_followers::Standing;
 use crate::services::program_labels::{self, MOST_LABELS};
 use crate::services::programs::{Caller, Program};
@@ -624,8 +625,13 @@ impl Ending {
         let (company, on) = (issue.company_id, (issue.company_id, issue.id));
         let says = match self.says {
             Some(text) => {
+                let blocks = match &self.end {
+                    ClaimEnd::Complete { blocks, .. } => blocks.clone(),
+                    _ => Vec::new(),
+                };
                 let program = ProgramComment {
                     actor: self.by.clone(),
+                    blocks,
                     ..ProgramComment::default()
                 };
                 let mut body = CommentBody::on_claim(text, program, is_shown);
@@ -779,6 +785,7 @@ async fn release(
         agent: None,
         assign_only_open: false,
         priority: None,
+        result_schema: None,
         blockers: Default::default(),
         by: issue_creator(&caller.actor),
     };
@@ -804,10 +811,10 @@ struct CompleteBody {
     message: Option<String>,
     comment: Option<String>,
     pr_url: Option<String>,
-    // What needs schemas, which are not here yet.
+    /// The result, as `result_schema` or what the task asks for says.
     data: Option<Value>,
     blocks: Option<Vec<Value>>,
-    result_schema: Option<Value>,
+    result_schema: Option<String>,
 }
 
 async fn complete(
@@ -819,12 +826,14 @@ async fn complete(
 ) -> Result<Json<Value>, ApiError> {
     let (issue, program) = program_task(&state, &caller, &id, "tasks.complete").await?;
     let body: CompleteBody = parsed(body.map_or_else(|| json!({}), |Json(body)| body))?;
-    let has_blocks = body.blocks.is_some_and(|blocks| !blocks.is_empty());
-    if has_blocks || body.data.is_some() || body.result_schema.is_some() {
-        return Err(ApiError::validation(
-            "This server has no schemas for results yet",
-        ));
-    }
+    let company = issue.company_id;
+    let task = state.store.program_task(company, issue.id).await?;
+    let said = (
+        body.data,
+        body.result_schema,
+        said_blocks(body.blocks, None)?,
+    );
+    let blocks = result_blocks(&state, company, task.result_schema.as_deref(), said).await?;
     let pull_request = filled(body.pr_url);
     if let Some(url) = &pull_request {
         let is_web = reqwest::Url::parse(url)
@@ -836,11 +845,13 @@ async fn complete(
     let made = pull_request
         .as_ref()
         .map(|url| format!("Completed ({url})"));
+    let made = in_words(&blocks).or(made);
     let ending = Ending {
         by: event_actor(&caller, &program),
         proof: proof(&headers, body.claim_token.as_deref(), body.claim_epoch).1,
         end: ClaimEnd::Complete {
             pull_request,
+            blocks,
             waits_for_tools: program.agent.is_some(),
         },
         says: filled(body.message).or(filled(body.comment)).or(made),
@@ -951,7 +962,7 @@ struct HandOffBody {
     #[serde(default)]
     unassign: bool,
     priority: Option<IssuePriority>,
-    // What needs schemas, which are not here yet.
+    /// What its result has to be like, or null for nothing in particular.
     #[serde(default, deserialize_with = "said")]
     result_schema: Option<Option<String>>,
     comment: Option<String>,
@@ -967,12 +978,25 @@ async fn hand_off(
 ) -> Result<Json<Value>, ApiError> {
     let (issue, program) = program_task(&state, &caller, &id, "tasks.handoff").await?;
     let body: HandOffBody = parsed(body.map_or_else(|| json!({}), |Json(body)| body))?;
-    if matches!(body.result_schema, Some(Some(_))) {
-        return Err(ApiError::validation(
-            "This server has no schemas for results yet",
-        ));
-    }
     let (company, actor) = (issue.company_id, &caller.actor);
+    let result_schema = match body.result_schema {
+        Some(Some(said)) => Some(Some(known_schema(&state, company, &said).await?)),
+        said => said,
+    };
+    if let Some(next) = &result_schema
+        && matches!(actor, Actor::Agent { .. })
+    {
+        let now = state.store.program_task(company, issue.id).await?;
+        // Else it could complete the task without the result that is asked for.
+        if now.result_schema.is_some() && now.result_schema != *next {
+            return Err(ApiError::detailed(
+                StatusCode::FORBIDDEN,
+                "Only people can change or take away what the result of a task has to be like",
+                "result_schema_ref_immutable_for_agent",
+                json!({}),
+            ));
+        }
+    }
     let agent = match body.assignee {
         _ if body.unassign => Some(None),
         Some(None) => Some(None),
@@ -998,6 +1022,7 @@ async fn hand_off(
         agent,
         assign_only_open: issue.visibility == "open",
         priority: body.priority,
+        result_schema,
         blockers: Default::default(),
         by: issue_creator(&caller.actor),
     };

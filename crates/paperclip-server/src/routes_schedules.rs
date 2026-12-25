@@ -14,6 +14,7 @@ use paperclip_db::board_events::event_cursor;
 use paperclip_db::channels::ChannelRef;
 use paperclip_db::fmt_time;
 use paperclip_db::scheduled_posts::{NotPosted, ScheduledPost};
+use paperclip_domain::redaction::redact_value;
 use paperclip_domain::{new_id, now};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,9 +37,10 @@ use crate::routes_program_posts::{file_post, wrong};
 use crate::routes_task_claims::{Span, channel_to};
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::DecideAction;
+use crate::services::post_schemas::{checked_blocks, said_blocks};
 use crate::services::program_labels;
 use crate::services::program_scopes::Scopes;
-use crate::services::programs::{Caller, Program, scope_denied};
+use crate::services::programs::{Caller, Program, is_in_private, scope_denied};
 use crate::services::trust_preset::agent_has_standard_trust;
 
 /// In characters.
@@ -78,7 +80,7 @@ struct NewBody {
     post: bool,
     #[serde(default)]
     labels: BTreeMap<String, String>,
-    // What needs schemas, which are not here yet.
+    /// Data that is as its schema says.
     blocks: Option<Vec<Value>>,
 }
 
@@ -176,10 +178,7 @@ async fn target_of(
     if !is_task(target) {
         needs(files_as(body.post))?;
         // What it files now is private below its task. Later there is no run.
-        if let Some(run) = caller.actor.run_id()
-            && let Some(task) = state.store.task_of_run(company, run).await?
-            && state.store.get_issue(task).await?.visibility != "open"
-        {
+        if is_in_private(state, &caller.actor, company).await? {
             return Err(ApiError::forbidden(
                 "A run on a private task cannot have something posted in a channel later, as \
                  others would read it",
@@ -214,6 +213,7 @@ fn view(post: &ScheduledPost) -> Value {
         "target": post.target,
         "message": post.message,
         "labels": post.labels,
+        "blocks": redact_value(&json!(post.blocks)),
         "nextRunAt": post.next,
         "lastRunAt": post.last,
         "runCount": post.count,
@@ -246,12 +246,9 @@ async fn create(
             "This agent works with limited trust and cannot have something posted later",
         ));
     }
-    let body: NewBody = parsed(body)?;
-    if body.blocks.as_ref().is_some_and(|all| !all.is_empty()) {
-        return Err(ApiError::validation(
-            "This server has no schemas for posts yet",
-        ));
-    }
+    let mut body: NewBody = parsed(body)?;
+    let blocks = said_blocks(body.blocks.take(), None)?;
+    let blocks = checked_blocks(&state, company, &blocks).await?;
     let message = body.message.trim();
     if message.is_empty() || message.chars().count() > LONGEST_MESSAGE {
         return Err(wrong(&format!(
@@ -274,6 +271,7 @@ async fn create(
         message: message.to_owned(),
         is_post_only: body.post,
         labels: body.labels,
+        blocks,
         every: times.every,
         until: times.until.map(fmt_time),
         next: fmt_time(times.first),
@@ -486,8 +484,8 @@ async fn post_it(state: AppState, post: ScheduledPost) -> Result<(), ApiError> {
     let key = format!("schedule:{}:{}", post.id, post.count);
     match post.task {
         Some(task) => {
-            let words = (post.message, post.labels, key);
-            say_later(&state, caller, task, words, post.is_post_only).await?;
+            let words = (post.message, post.labels, post.blocks);
+            say_later(&state, caller, task, words, key, post.is_post_only).await?;
         }
         None => {
             let status = if post.is_post_only { "backlog" } else { "todo" };
@@ -495,6 +493,7 @@ async fn post_it(state: AppState, post: ScheduledPost) -> Result<(), ApiError> {
                 "channel": post.target,
                 "text": post.message,
                 "labels": post.labels,
+                "blocks": post.blocks,
                 "status": status,
             });
             let (_status, _view) =

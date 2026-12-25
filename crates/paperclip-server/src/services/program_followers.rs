@@ -19,6 +19,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use uuid::Uuid;
 
 use super::authorization::require_read_scope;
+use super::post_schemas::{SchemaRef, is_schema_name};
 use super::program_labels;
 use super::programs::{Caller, Program};
 use super::trust_preset::LOW_TRUST_QUARANTINED_BODY;
@@ -151,6 +152,8 @@ struct Wanted {
     labels: Vec<LabelFilter>,
     /// A name without `@`, in lower case.
     mentions: Option<String>,
+    /// Only what comes with such data, in this version or in any.
+    schema: Option<(String, Option<i64>)>,
 }
 
 impl Wanted {
@@ -160,11 +163,16 @@ impl Wanted {
             said.map(|text| text.trim()).filter(|text| !text.is_empty())
         };
         // To follow everything where only some was wanted would be worse.
-        if one("schema").is_some() {
-            return Err(ApiError::validation(
-                "This server has no schemas for posts yet",
-            ));
-        }
+        let schema = one("schema").map(|said| {
+            let named = match said.contains('@') {
+                true => SchemaRef::read(said).map(|at| (at.name, Some(at.version))),
+                false => is_schema_name(said).then(|| (said.to_owned(), None)),
+            };
+            named.ok_or_else(|| {
+                wrong("schema must be a name, or a name and version as in finding@1")
+            })
+        });
+        let schema = schema.transpose()?;
         let kinds: BTreeSet<String> = listed(asked, "event").into_iter().collect();
         if let Some(kind) = kinds.iter().find(|kind| !KINDS.contains(&kind.as_str())) {
             return Err(wrong(&format!("Invalid board event type \"{kind}\"")));
@@ -188,6 +196,7 @@ impl Wanted {
                 .map(|label| program_labels::filter(label))
                 .collect::<Result<_, _>>()?,
             mentions,
+            schema,
         })
     }
 
@@ -198,6 +207,13 @@ impl Wanted {
         };
         self.labels.iter().all(|label| has(event, label))
             && self.mentions.as_ref().is_none_or(is_named)
+            && self.schema.as_ref().is_none_or(|(name, version)| {
+                let blocks = event.payload["blocks"].as_array();
+                blocks.into_iter().flatten().any(|block| {
+                    block["schema"] == name.as_str()
+                        && version.is_none_or(|version| block["version"] == version)
+                })
+            })
     }
 }
 
@@ -324,6 +340,9 @@ impl Follower {
                     event.payload["body"] = json!(LOW_TRUST_QUARANTINED_BODY);
                 }
                 event.payload["labels"] = json!({});
+                if event.payload.get("blocks").is_some() {
+                    event.payload["blocks"] = json!([]);
+                }
                 for said in COMMENT_WORDS {
                     if event.payload.get(said).is_some() {
                         event.payload[said] = json!(LOW_TRUST_QUARANTINED_BODY);
@@ -384,7 +403,8 @@ mod tests {
             ("mentions", "@"),
             ("label", "A"),
             ("channel", "a//b"),
-            ("schema", "note"),
+            ("schema", "Note"),
+            ("schema", "note@0"),
         ] {
             assert!(of(name, value).is_err(), "{name}={value}");
         }

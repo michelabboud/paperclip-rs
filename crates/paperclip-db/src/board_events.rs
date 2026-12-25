@@ -114,6 +114,8 @@ pub struct ProgramComment {
     pub labels: BTreeMap<String, String>,
     /// It is not to be passed on to other places.
     pub is_internal: bool,
+    /// Data that is as its schema says, see `issue_comments.schema_blocks`.
+    pub blocks: Vec<Value>,
     pub after: Option<SeenAnswer>,
 }
 
@@ -200,6 +202,7 @@ pub(crate) async fn tell_comment_on(
 ) -> StoreResult<()> {
     let row = sqlx::query(
         "SELECT m.body, m.author_agent_id, m.author_user_id, a.name, m.kv_labels, m.no_sync, \
+           m.schema_blocks, \
            COALESCE(JSON_EXTRACT(m.source_trust, '$.disposition') = 'quarantined', 0) \
              AS quarantined \
          FROM issue_comments m LEFT JOIN agents a ON a.id = m.author_agent_id WHERE m.id = ?",
@@ -231,7 +234,7 @@ pub(crate) async fn tell_comment_on(
     let mut payload = json!({
         "commentId": id,
         "body": told(&text(&row, "body")?),
-        "blocks": [],
+        "blocks": redact_value(&json_text(&row, "schema_blocks")?),
         "labels": redact_value(&json_text(&row, "kv_labels")?),
         "kvLabels": redact_value(&place.labels),
         "tagLabels": place.tags,
@@ -261,12 +264,15 @@ pub(crate) async fn retell_comment_on(
 ) -> StoreResult<()> {
     sqlx::query(
         "UPDATE board_events SET payload = JSON_SET(payload, '$.body', ?, '$.labels', \
-           CASE WHEN ? = 1 THEN JSON_EXTRACT(payload, '$.labels') ELSE JSON('{}') END) \
+           CASE WHEN ? = 1 THEN JSON_EXTRACT(payload, '$.labels') ELSE JSON('{}') END, \
+           '$.blocks', \
+           CASE WHEN ? = 1 THEN JSON_EXTRACT(payload, '$.blocks') ELSE JSON('[]') END) \
          WHERE event_type = 'comment.posted' \
            AND issue_id = (SELECT issue_id FROM issue_comments WHERE id = ?) \
            AND JSON_EXTRACT(payload, '$.commentId') = ?",
     )
     .bind(body.map(told).unwrap_or_default())
+    .bind(i64::from(body.is_some()))
     .bind(i64::from(body.is_some()))
     .bind(comment.to_string())
     .bind(comment.to_string())
@@ -277,7 +283,7 @@ pub(crate) async fn retell_comment_on(
         .map(|name| format!(", '$.{name}'"))
         .collect();
     let sql = format!(
-        "UPDATE board_events SET payload = JSON_REMOVE(payload{words}) \
+        "UPDATE board_events SET payload = JSON_REMOVE(payload, '$.blocks'{words}) \
          WHERE event_type <> 'comment.posted' \
            AND issue_id = (SELECT issue_id FROM issue_comments WHERE id = ?) \
            AND JSON_EXTRACT(payload, '$.commentId') = ?"

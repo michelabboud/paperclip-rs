@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Programs send data along with posts, answers and results, which has to be as a
+  schema says. A company adds schemas of its own, and a task can ask for a
+  result like one of them.
 - Programs and people have something posted later, once or again and again, in a
   channel or on a task. It ends when who asked for it could not do it any more.
 - Programs ask something on a task, which waits until a person or an agent has

@@ -20,7 +20,7 @@ use crate::routes_issues::board_user_id;
 
 /// The addresses for programs, which are the only ones that a limited key gets
 /// to. Each of them asks for a [`Caller`] and says what it does.
-const FOR_PROGRAMS: [(Method, &str); 35] = [
+const FOR_PROGRAMS: [(Method, &str); 38] = [
     (Method::GET, "/api/whoami"),
     (Method::GET, "/api/companies/resolve-default"),
     (Method::POST, "/api/companies/{}/agents/connect"),
@@ -56,6 +56,9 @@ const FOR_PROGRAMS: [(Method, &str); 35] = [
     (Method::POST, "/api/companies/{}/schedules"),
     (Method::GET, "/api/companies/{}/schedules"),
     (Method::DELETE, "/api/companies/{}/schedules/{}"),
+    (Method::GET, "/api/companies/{}/schemas"),
+    (Method::POST, "/api/companies/{}/schemas"),
+    (Method::GET, "/api/companies/{}/schemas/{}"),
 ];
 
 pub(crate) fn is_for_programs(method: &Method, path: &str) -> bool {
@@ -214,6 +217,22 @@ impl Program {
 
 fn refuse(why: String, code: &str, details: Value) -> ApiError {
     ApiError::detailed(StatusCode::FORBIDDEN, why, code, details)
+}
+
+/// Whether somebody calls from a run on a task that not everybody may read.
+/// What it files is private then, but what has no place below that task is not.
+pub(crate) async fn is_in_private(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+) -> Result<bool, ApiError> {
+    let Some(run) = actor.run_id() else {
+        return Ok(false);
+    };
+    let Some(task) = state.store.task_of_run(company, run).await? else {
+        return Ok(false);
+    };
+    Ok(state.store.get_issue(task).await?.visibility != "open")
 }
 
 pub(crate) fn scope_denied(why: &str) -> ApiError {

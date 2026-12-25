@@ -49,6 +49,7 @@ async-trait.workspace = true
 sqlx.workspace = true
 tower = { version = "0.5", features = ["util"] }
 futures.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 nix = { version = "=0.32.0", features = ["signal", "process", "fs", "dir"] }
 

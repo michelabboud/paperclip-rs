@@ -2332,9 +2332,8 @@ async fn answer(
         return Err(scope_denied("Scoped credentials can only say something"));
     }
     let more = std::mem::take(&mut body.more);
-    if more.schema.is_some() || more.blocks.is_some_and(|blocks| !blocks.is_empty()) {
-        return Err(validation("This server has no schemas for posts yet"));
-    }
+    let blocks = said_blocks(more.blocks, more.schema)?;
+    let blocks = checked_blocks(&state, issue.company_id, &blocks).await?;
     let mut labels = more.labels.unwrap_or_default();
     labels.extend(more.kv_labels.unwrap_or_default());
     program_labels::checked(&labels)?;
@@ -2347,7 +2346,8 @@ async fn answer(
         })?)),
     };
     let filled = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
-    body.body = filled(body.body).or(filled(more.text));
+    let text = filled(body.body).or(filled(more.text));
+    body.body = text.or_else(|| in_words(&blocks));
     let key = filled(more.idempotency_key).or(filled(body.client_request_id));
     let user = matches!(actor, Actor::Board { .. }).then(|| board_user_id(actor));
     let who = (program.agent.as_ref().map(|agent| agent.0), user.as_deref());
@@ -2365,6 +2365,7 @@ async fn answer(
         actor: event_actor(&caller, &program),
         labels,
         is_internal: more.internal.unwrap_or_default(),
+        blocks,
         after,
     });
     let (status, said) = match speak(&state, actor, &issue, body).await {
@@ -2388,12 +2389,14 @@ pub(crate) async fn say_later(
     state: &AppState,
     caller: Caller,
     task: Uuid,
-    (text, labels, key): (String, BTreeMap<String, String>, String),
+    (text, labels, blocks): (String, BTreeMap<String, String>, Vec<Value>),
+    key: String,
     is_quiet: bool,
 ) -> Result<(), ApiError> {
     let body = CommentBody {
         more: ProgramWords {
             labels: Some(labels),
+            blocks: Some(blocks),
             idempotency_key: Some(key),
             ..ProgramWords::default()
         },
