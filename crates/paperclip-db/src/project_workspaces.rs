@@ -155,7 +155,7 @@ fn filled(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-pub(super) pub(super) fn folder(value: Option<String>) -> Option<String> {
+pub(super) fn folder(value: Option<String>) -> Option<String> {
     filled(value).filter(|cwd| cwd != NO_FOLDER)
 }
 
