@@ -164,7 +164,7 @@ fn meaning(reason: &str) -> Option<&'static str> {
         "issue_status_changed" => "the task can be worked on now",
         "issue_commented" => "somebody said something on the task",
         "issue_reopened_via_comment" => "a comment took the task up again",
-        "issue_blockers_resolved" => "every task that this one waited for is done",
+        "issue_blockers_resolved" => "this task does not have to wait for others any more",
         "issue_children_completed" => "every part of this task is closed",
         _ => return None,
     })

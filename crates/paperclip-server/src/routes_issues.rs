@@ -1131,12 +1131,6 @@ async fn change_issue(
         }
         None => None,
     };
-    // Nothing is refused from here on that could have been before.
-    if let Some((ready, _)) = &said
-        && ready.interrupt
-    {
-        interrupt(&state, &actor, &issue).await?;
-    }
     let has_other_fields = body.title.is_some()
         || body.description.is_some()
         || priority.is_some()
@@ -1175,6 +1169,12 @@ async fn change_issue(
             .map_err(ApiError::from)?;
     }
     let rest = async {
+        // Not before what can still be refused, but before anybody is woken.
+        if let Some((ready, _)) = &said
+            && ready.interrupt
+        {
+            interrupt(&state, &actor, &issue).await?;
+        }
         if let Some(agent) = issue.assignee_agent_id
             && (aim.assignee_agent_id, &aim.assignee_user_id)
                 != (issue.assignee_agent_id, &issue.assignee_user_id)
@@ -1299,7 +1299,7 @@ async fn change_issue(
     // RS1: re-sync title + description references after update.
     let synced = sync_issue_title_description(&state, &updated).await;
     task_wakes::changed(&state, &actor, &issue, &updated).await;
-    if was_waiting && !is_waiting {
+    if was_waiting && !is_waiting && status != Some(IssueStatus::Blocked) {
         task_wakes::let_go(&state, &actor, &updated).await;
     }
     let said = match said {
@@ -1352,6 +1352,8 @@ async fn stop_run(
         TaskStop::Reassigned => "issue_reassigned",
         TaskStop::Cancelled => "issue_cancelled",
     };
+    // Not always that of whoever has the task now.
+    let agent = store.get_run(run).await?.agent_id;
     let details = json!({ "agentId": agent, "issueId": issue.id, "source": source });
     let (entity, action) = (("heartbeat_run", run), "heartbeat.cancelled");
     note_change(state, actor, company, action, entity, &details).await;
@@ -5697,6 +5699,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_change_that_is_refused_stops_no_run() {
+        let w = World::new().await;
+        let secret = json!({ "title": "Secret", "visibility": "private" });
+        let secret = w.files_task(&w.ann, secret).await;
+        let part = json!({ "title": "Part", "parentId": secret, "assigneeAgentId": w.writer });
+        let part = w.files_task(&w.ann, part).await;
+        let agent = w.works_for_ann(part).await;
+        // Only the store knows that a part of a private task stays private.
+        let mut open = json!({ "visibility": "open", "comment": "Stop.", "interrupt": true });
+        assert!(w.tries(&w.ann, part, open.clone()).await.is_err());
+        let run = run_of(&agent);
+        assert_eq!(w.run_status(run).await, HeartbeatRunStatus::Running);
+        assert!(w.words(part).await.is_empty());
+        open["visibility"] = json!("private");
+        w.alters(&w.ann, part, open).await;
+        assert_eq!(w.run_status(run).await, HeartbeatRunStatus::Cancelled);
+    }
+
+    #[tokio::test]
     async fn a_task_that_is_taken_away_stops_its_run() {
         let w = World::new().await;
         let given = json!({ "title": "Fix it", "assigneeAgentId": w.writer });
@@ -5771,6 +5792,12 @@ pub(crate) mod tests {
         w.alters(&w.ann, gone, json!({ "status": "cancelled" }))
             .await;
         assert!(w.awaits(last).await.is_empty());
+        // Not while something else is in the way.
+        let other = json!({ "blockedByIssueIds": [], "status": "blocked" });
+        w.alters(&w.ann, last, other).await;
+        assert!(w.awaits(last).await.is_empty());
+        w.alters(&w.ann, last, json!({ "blockedByIssueIds": [gone] }))
+            .await;
         w.alters(&w.ann, last, json!({ "blockedByIssueIds": [] }))
             .await;
         assert_eq!(w.awaits(last).await, ["issue_blockers_resolved"]);
