@@ -36,7 +36,7 @@ const NEW_TASK: &str = "create_recovery_issue";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Wanted {
     Clear,
-    Set { at: String, what: NewMonitor },
+    Set { at: String, what: Box<NewMonitor> },
 }
 
 /// Read `monitor` of an `executionPolicy`. None when it is not there.
@@ -108,7 +108,7 @@ pub(crate) fn asked(policy: &Value, by: &Actor) -> Result<Option<Wanted>, ApiErr
     };
     Ok(Some(Wanted::Set {
         at: fmt_time(at),
-        what: NewMonitor {
+        what: Box::new(NewMonitor {
             notes: words("notes", LONGEST_NOTES)?,
             scheduled_by: scheduled_by.to_owned(),
             set_by_run: by.run_id(),
@@ -118,7 +118,7 @@ pub(crate) fn asked(policy: &Value, by: &Actor) -> Result<Option<Wanted>, ApiErr
             timeout_at: timeout_at.map(fmt_time),
             max_attempts,
             recovery_policy: one_of("recoveryPolicy", &[WAKE_OWNER, TELL_BOARD, NEW_TASK])?,
-        },
+        }),
     }))
 }
 
