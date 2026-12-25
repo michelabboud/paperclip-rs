@@ -215,6 +215,14 @@ fn next(
 /// Why the next run cannot begin, in a word and in words.
 type Stopped = (&'static str, &'static str);
 
+/// Whether a run was to go on with what another one had begun, before it had to
+/// wait for its account.
+fn goes_on(context: &Value) -> bool {
+    let all = [Lane::Failure, Lane::Turns, Lane::Restart];
+    let why = context["wakeReason"].as_str();
+    all.iter().any(|lane| why == Some(lane.wake_reason()))
+}
+
 /// Whether an agent can go on with a task after this run.
 async fn stopped_on(
     conn: &mut AnyConnection,
@@ -223,7 +231,8 @@ async fn stopped_on(
     lane: &str,
 ) -> StoreResult<Option<Stopped>> {
     let row = sqlx::query(
-        "SELECT r.agent_id, r.issue_id, r.scope_kind, r.created_at, a.status AS agent_status, \
+        "SELECT r.agent_id, r.issue_id, r.scope_kind, r.created_at, r.context_snapshot, \
+         a.status AS agent_status, \
          c.status AS company_status, i.status AS task_status, i.assignee_agent_id \
          FROM heartbeat_runs r JOIN agents a ON a.id = r.agent_id \
          JOIN companies c ON c.id = r.company_id \
@@ -258,7 +267,9 @@ async fn stopped_on(
     // A run that never began is still the first one of whatever woke it, and
     // people can speak to an agent about any open task.
     let is_first = lane == Lane::Wait.name();
-    let is_due = !is_first || matches!(news_of_task(&mut *conn, run).await?, TaskNews::Given);
+    let is_due = !is_first
+        || goes_on(&json_text(&row, "context_snapshot").unwrap_or_default())
+        || matches!(news_of_task(&mut *conn, run).await?, TaskNews::Given);
     if is_due && is(IssueStatus::Backlog) {
         return Ok(Some(("issue_set_aside", "The task was set aside")));
     }
@@ -391,7 +402,16 @@ pub(super) async fn follow_on(
     }
     let due = fmt_time(next.at);
     if let Some(fields) = why.as_object_mut() {
-        fields.remove(BY_HAND);
+        // Those are looked up anew for each run.
+        for name in [
+            BY_HAND,
+            "activeTreeHold",
+            "executionPolicy",
+            "paperclipSecrets",
+            "treeHoldInteraction",
+        ] {
+            fields.remove(name);
+        }
     }
     let is_told = ["wakeReason", "reason"]
         .iter()
@@ -465,7 +485,7 @@ pub(super) async fn follow_on(
 }
 
 /// In the context of a run for which somebody did not want to wait.
-pub(super) const BY_HAND: &str = "startedByHand";
+pub const BY_HAND: &str = "startedByHand";
 
 /// Have a run that waits begin now, or give it up. None when it waits no more.
 pub(super) async fn begin_on(

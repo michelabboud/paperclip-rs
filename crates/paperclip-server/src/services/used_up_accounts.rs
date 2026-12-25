@@ -70,6 +70,7 @@ fn words(limit: &Limit) -> String {
 
 #[cfg(test)]
 mod tests {
+    use axum::extract::{Path, State};
     use paperclip_db::ai_connections::AiActor;
     use paperclip_db::fmt_time;
     use paperclip_domain::{HeartbeatRunStatus, IssueStatus};
@@ -300,6 +301,42 @@ mod tests {
         assert_eq!(begun.await.unwrap().outcome, "promoted");
         let run = runs_next(&w).await;
         assert_eq!(run.status, HeartbeatRunStatus::Succeeded, "{:?}", run.error);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_somebody_starts_is_not_held() {
+        let (_, words) = later();
+        let (w, _) = world("claude_local", &used_up(&words)).await;
+        works_for(&w, &w.ann).await;
+        let at = Path(w.writer.to_string());
+        let state = State(w.state.clone());
+        let started = crate::routes_core::agent_wakeup(state, w.ann.clone(), at, None);
+        started.await.unwrap();
+        let run = runs_next(&w).await;
+        // It is told so itself. What follows that waits like all else.
+        assert_eq!(w.row(&run).await.code.as_deref(), Some("provider_quota"));
+        w.is_due().await;
+        w.state.store.begin_due_retries(now()).await.unwrap();
+        for _ in 0..2 {
+            let after = runs_next(&w).await;
+            let code = w.row(&after).await.code;
+            assert_eq!(code.as_deref(), Some("provider_limit_wait"));
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_begun_does_not_go_on_with_a_task_that_is_set_aside() {
+        let (_, words) = later();
+        let (w, _) = world("claude_local", &used_up(&words)).await;
+        works_for(&w, &w.ann).await;
+        let task = w.task("Do it", "todo", &w.ann, false).await;
+        let why = json!({ "wakeReason": "server_restart_retry" });
+        let held = works_on(&w, task, &w.ann, &why).await;
+        assert!(w.waits(&held).await);
+        w.run("UPDATE issues SET status = 'backlog'", &[]).await;
+        w.is_free().await;
+        let begun = w.state.store.begin_due_retries(now()).await.unwrap();
+        assert_eq!(begun, 0);
     }
 
     #[tokio::test]
