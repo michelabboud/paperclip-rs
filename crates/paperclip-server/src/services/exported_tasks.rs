@@ -893,7 +893,7 @@ tasks:
   fuel:
     status: done
     priority: high
-    labels: [bug]
+    labels: [\"bug\"]
     completedAt: 2026-01-02T03:04:05Z
     comments:
       - body: It is full
@@ -919,7 +919,7 @@ tasks:
   launch:
     status: todo
     parent: fuel
-    blockedBy: [fuel]
+    blockedBy: [\"fuel\"]
 routines:
   daily:
     status: active
@@ -1047,6 +1047,11 @@ embeddedAssets:
             issues: true,
             ..Asked::default()
         };
+        // What is below a private task is as private.
+        let told = export(&server.state, &agent, &whole, &asked, true).await;
+        assert!(!told.unwrap().to_string().contains("Launch"));
+        let apart = "UPDATE issues SET privacy_parent_issue_id = NULL WHERE title = 'Launch'";
+        sqlx::query(apart).execute(store.pool()).await.unwrap();
         let told = export(&server.state, &agent, &whole, &asked, true).await;
         let told = told.unwrap();
         let text = told.to_string();
