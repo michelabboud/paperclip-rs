@@ -79,6 +79,7 @@ pub mod task_monitors;
 pub mod task_moves;
 pub mod task_sessions;
 pub mod task_wakes;
+pub mod task_watchdogs;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
@@ -783,6 +784,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0162_plan_splits",
         include_str!("../migrations/0162_plan_splits.sql"),
+    ),
+    (
+        "0163_task_watchdogs",
+        include_str!("../migrations/0163_task_watchdogs.sql"),
     ),
 ];
 

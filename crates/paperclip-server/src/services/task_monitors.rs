@@ -476,7 +476,7 @@ enum Look {
 
 /// Why a run of this agent would be stopped before it did anything. The look
 /// would be lost with it.
-async fn cannot_work(
+pub(crate) async fn cannot_work(
     state: &AppState,
     company: Uuid,
     agent: Uuid,

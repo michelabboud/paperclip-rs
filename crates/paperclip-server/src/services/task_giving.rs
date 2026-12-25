@@ -10,6 +10,7 @@ use paperclip_domain::Issue;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::task_watchdogs;
 use super::trust_preset::{IssueTrustContext, resolve_document_write_source_trust};
 use crate::AppState;
 use crate::auth::{Actor, EVERYBODY, UNKNOWN_RESPONSIBLE_USER};
@@ -113,6 +114,7 @@ pub(crate) async fn may_change(
     else {
         return Ok(());
     };
+    task_watchdogs::may_change(state, actor, task).await?;
     if task.assignee_agent_id == Some(*agent_id) {
         return Ok(());
     }

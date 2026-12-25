@@ -137,6 +137,7 @@ pub mod routes_status_reports;
 pub mod routes_summary_slots;
 pub mod routes_task_documents;
 pub mod routes_task_moves;
+pub mod routes_task_watchdogs;
 pub mod routes_task_workspace;
 pub mod routes_tool_access_handoff;
 pub mod routes_tool_applications;
@@ -449,6 +450,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_adapters::routes())
         .merge(routes_plan_splits::routes())
         .merge(routes_task_moves::routes())
+        .merge(routes_task_watchdogs::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
         .merge(routes_secret_addresses::routes())

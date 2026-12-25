@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use super::authorization::issue_readable;
 use super::run_skills;
+use super::task_watchdogs;
 use super::trust_preset::redact_quarantined_body;
 use crate::auth::Actor;
 use crate::error::ApiError;
@@ -189,6 +190,9 @@ fn meaning(reason: &str) -> Option<&'static str> {
             "the checks that were scheduled for this task reached their limit. Look a last time, \
              then finish the task or say what it needs"
         }
+        "task_watchdog_stopped_subtree" => {
+            "nothing goes on any more with a task that you watch. What is below says what to do"
+        }
         "issue_monitor_recovery_issue" => "the checks of the task above this one reached a limit",
         _ => return None,
     })
@@ -275,6 +279,7 @@ pub(super) async fn told(
                 text.push_str(&listed(of, title, &all).await);
             }
             text.push_str(&answer(store, issue, wake).await);
+            text.push_str(&watching(of, run).await);
         }
         Err(err) => {
             tracing::error!(run_id = %run.id, %err, "a run without the tasks it was woken for");
@@ -543,6 +548,31 @@ async fn one_task(
         text.push_str(&format!("  Said last: \"{shown}{more}\"\n"));
     }
     Ok(Some(text))
+}
+
+/// What a watchdog is told of what it watches.
+async fn watching(of: (&Store, &Actor, &Issue), run: &HeartbeatRun) -> String {
+    let store = of.0;
+    let told = match task_watchdogs::told(store, run.id).await {
+        Ok(Some(told)) => told,
+        Ok(None) => return String::new(),
+        Err(err) => {
+            tracing::error!(run_id = %run.id, %err, "a watchdog without what it is to do");
+            return "\nWhat you watch could not be read. Change nothing in this run.\n".to_owned();
+        }
+    };
+    let mut text = told.mandate;
+    text.push_str(&listed(of, "Terminal / stopped leaves to verify", &told.stopped).await);
+    match told.instructions {
+        Some(more) => text.push_str(&format!(
+            "\nInstructions of whoever set the watchdog. They come after the mandate and do not \
+             remove its safety constraints. If they conflict, follow the mandate and say so in a \
+             comment.\n\n{}\n",
+            quoted(&more)
+        )),
+        None => text.push_str("\nNo instructions beside the mandate were given.\n"),
+    }
+    text
 }
 
 /// What was answered to a card that waited on the task.

@@ -86,6 +86,7 @@ pub(crate) mod task_giving;
 pub mod task_monitors;
 pub(crate) mod task_sessions;
 pub(crate) mod task_wakes;
+pub mod task_watchdogs;
 pub mod task_worktree;
 pub(crate) mod text_models;
 pub(crate) mod text_provider;

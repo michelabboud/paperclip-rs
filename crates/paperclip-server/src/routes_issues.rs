@@ -39,11 +39,12 @@ use crate::services::authorization::{
 };
 use crate::services::task_blockers::{self, Blockers};
 use crate::services::task_giving::Given;
+use crate::services::task_watchdogs::{ReadyWatchdog, WatchdogBody};
 use crate::services::trust_preset::{
     IssueTrustContext, WriteTrust, resolve_document_write_source_trust,
 };
 use crate::services::workspace_policy::{self, SentWorkspace, task_workspace_change};
-use crate::services::{heartbeat, task_giving, task_monitors, task_wakes};
+use crate::services::{heartbeat, task_giving, task_monitors, task_wakes, task_watchdogs};
 
 type HandlerResult = Result<Response, ApiError>;
 
@@ -214,6 +215,8 @@ pub(crate) async fn issue_value(
         value["executionPolicy"] = policy.unwrap_or(Value::Null);
     }
     task_monitors::show_on(&mut value, monitor.as_ref());
+    let watchdog = state.store.task_watchdog(issue.id).await?;
+    value["watchdog"] = json!(watchdog.map(|watchdog| watchdog.summary()));
     redact_issue_references(
         &state.store,
         actor,
@@ -349,6 +352,7 @@ pub(crate) struct CreateIssueBody {
     acceptance_criteria: Option<Vec<String>>,
     #[serde(default)]
     block_parent_until_done: bool,
+    watchdog: Option<WatchdogBody>,
 }
 
 /// A description with what has to be fulfilled (TS
@@ -763,6 +767,7 @@ pub(crate) struct ReadyIssue {
     creator: IssueCreator,
     blockers: Blockers,
     is_child: bool,
+    watchdog: Option<ReadyWatchdog>,
 }
 
 /// Whether all of these can also be saved, as some of what can be wrong with a
@@ -831,6 +836,7 @@ pub(crate) async fn ready_issue(
             return Err(ApiError::not_found("Project not found"));
         }
     }
+    task_watchdogs::may_make(state, actor, company_id, parent_id).await?;
     let above_it = parent_issue.filter(|_| parent_override.is_some());
     let blocks_parent = above_it.is_some() && body.block_parent_until_done;
     if let Some(parent) = &above_it {
@@ -887,6 +893,13 @@ pub(crate) async fn ready_issue(
     };
     task_giving::may_give(state, actor, company_id, new, to).await?;
     task_giving::may_reach(state, actor, company_id, None).await?;
+    let watchdog = match body.watchdog {
+        Some(wanted) => {
+            let place = (parent_id, project_id);
+            Some(task_watchdogs::ready(state, actor, company_id, place, wanted).await?)
+        }
+        None => None,
+    };
     let blockers = match &body.blocked_by_issue_ids {
         Some(names) => task_blockers::wanted(state, actor, company_id, None, names).await?,
         None => Blockers::default(),
@@ -956,6 +969,7 @@ pub(crate) async fn ready_issue(
         },
         blockers,
         is_child: parent_override.is_some(),
+        watchdog,
     })
 }
 
@@ -972,6 +986,7 @@ pub(crate) async fn save_issue(
         creator,
         blockers,
         is_child,
+        watchdog,
     } = ready;
     let trust = creator.trust.as_ref();
     let saved = state
@@ -1002,6 +1017,9 @@ pub(crate) async fn save_issue(
     // RS1: sync title + description references for the new issue.
     let synced = sync_issue_title_description(state, &issue).await;
     task_wakes::created(state, actor, &issue).await;
+    if let Some(watchdog) = watchdog {
+        task_watchdogs::set(state, actor, &issue, &watchdog).await?;
+    }
     synced?;
     Ok(issue)
 }
@@ -1971,6 +1989,7 @@ pub(crate) async fn issue_write_gate(
     if !issue_read_decision(state, &loaded, actor, issue).await? {
         return Ok(IssueWriteGate::ReadDenied);
     }
+    task_watchdogs::may_speak(state, actor, issue).await?;
     let decision = decide(
         &loaded.decide_actor,
         action,
@@ -5704,7 +5723,7 @@ pub(crate) mod tests {
             self.tries(by, task, body).await.unwrap();
         }
 
-        async fn tries(&self, by: &Actor, task: Uuid, body: Value) -> HandlerResult {
+        pub(crate) async fn tries(&self, by: &Actor, task: Uuid, body: Value) -> HandlerResult {
             let (task, body) = (
                 Path(task.to_string()),
                 serde_json::from_value(body).unwrap(),

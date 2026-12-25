@@ -206,7 +206,8 @@ impl Store {
         Ok(freed)
     }
 
-    /// The parts of a task that an agent works on, once none is open.
+    /// The parts of a task that an agent works on, once none is open. What a
+    /// watchdog looks at it in is none.
     pub async fn closed_parts(
         &self,
         company: Uuid,
@@ -227,7 +228,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT id, status, COALESCE(completed_at, cancelled_at, '') AS at FROM issues \
              WHERE company_id = ? AND parent_id = ? \
-             ORDER BY issue_number, id",
+             AND COALESCE(origin_kind, '') <> 'task_watchdog' ORDER BY issue_number, id",
         )
         .bind(company.to_string())
         .bind(task.to_string())
