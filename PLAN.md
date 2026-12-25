@@ -38,6 +38,7 @@
 | [docs/plans/parity/p45-setup-test.md](docs/plans/parity/p45-setup-test.md) | Part of the parity program: testing whether an agent with certain settings could work | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p44-model-lists.md](docs/plans/parity/p44-model-lists.md) | Part of the parity program: lists of the models each kind of agent can work with, and the one a local program is set to | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p43-tasks-in-progress.md](docs/plans/parity/p43-tasks-in-progress.md) | Part of the parity program: a task is in progress while an agent works on it | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p53-programs-identity.md](docs/plans/parity/p53-programs-identity.md) | Programs from outside: who they are, and their keys | running (written 2026-12-25) |
 | [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p30-link-previews.md](docs/plans/parity/p30-link-previews.md) | Previews of linked pull requests | landed 2026-12-25 (written 2026-12-25) |

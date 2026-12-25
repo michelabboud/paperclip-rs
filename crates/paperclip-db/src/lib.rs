@@ -47,6 +47,7 @@ pub mod link_previews;
 pub mod live_runs;
 pub mod managed_agent_profiles;
 pub mod model_calls;
+pub mod outside_agents;
 pub mod plan_splits;
 pub mod project_git_authorization;
 pub mod project_repositories;
@@ -790,6 +791,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0163_task_watchdogs",
         include_str!("../migrations/0163_task_watchdogs.sql"),
     ),
+    (
+        "0164_agent_identity_policy",
+        include_str!("../migrations/0164_agent_identity_policy.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -805,6 +810,9 @@ pub enum StoreError {
     Conflict(String),
     #[error("{0}")]
     IssuePaused(Box<tree_control::TreePauseGate>),
+    /// The settings of the agent say that nothing but its own clock starts it.
+    #[error("This agent is set not to be started by others. It takes up its tasks by itself")]
+    NotStartedByOthers,
     #[error("{0}")]
     TreeControlInvalid(String),
     #[error("The issue tree contains an issue you cannot read")]
@@ -12471,6 +12479,12 @@ impl Store {
             if let Some(run_id) = run {
                 return Self::get_run_on(conn, parse_uuid("run_id", &run_id)?).await;
             }
+        }
+        // Before a pause is looked at, which would keep the start for later. To
+        // check a task out starts nobody: the agent is at it already.
+        let starts = source != "timer" && admission != WakeAdmission::Checkout;
+        if starts && !outside_agents::starts_on(&mut *conn, company_id, agent_id).await? {
+            return Err(StoreError::NotStartedByOthers);
         }
         if let Some(iid) = issue_id {
             let issue = Self::get_issue_on(&mut *conn, iid).await?;

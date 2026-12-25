@@ -1585,6 +1585,9 @@ pub fn adapter_from_config(type_id: &str, config: Value) -> Result<Arc<dyn Adapt
         "paperclip_runner" => Err(AdapterError::Config(
             "paperclip_runner_coordinator_required: paperclip_runner requires the native runner coordinator, which is not available in this build".to_owned(),
         )),
+        "headless" => Err(AdapterError::Config(
+            "An agent that connects from outside takes up its tasks by itself; nobody can start it here".to_owned(),
+        )),
         other if BUILT_IN_ADAPTER_TYPES.contains(&other) => {
             tracing::warn!(
                 adapter_type = other,

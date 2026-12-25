@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::ApiError;
+use crate::services::program_scopes::Scopes;
 
 /// SHA-256 hex digest of a raw agent API key: the only form stored.
 pub fn hash_agent_key(raw_key: &str) -> String {
@@ -260,22 +261,11 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
         let app = AppState::from_ref(state);
 
-        let Some(header) = parts.headers.get(axum::http::header::AUTHORIZATION) else {
+        let Some(raw_key) = bearer(parts)? else {
             return session_or_local_actor(&app, parts).await;
         };
-        let header = header
-            .to_str()
-            .map_err(|_| ApiError::unauthorized("invalid authorization header"))?;
 
-        let raw_key = header
-            .strip_prefix("Bearer ")
-            .or_else(|| header.strip_prefix("bearer "))
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| ApiError::unauthorized("invalid authorization header"))?;
-
-        // Run-token JWTs are the only three-segment bearer tokens.
-        if raw_key.matches('.').count() == 2 {
+        if is_run_token(raw_key) {
             return run_token_actor(&app, parts, raw_key).await;
         }
 
@@ -302,15 +292,85 @@ where
     }
 }
 
+/// The key that a request comes with, if any.
+fn bearer(parts: &Parts) -> Result<Option<&str>, ApiError> {
+    let invalid = || ApiError::unauthorized("invalid authorization header");
+    let Some(header) = parts.headers.get(axum::http::header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let header = header.to_str().map_err(|_| invalid())?;
+    let key = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|key| !key.is_empty());
+    key.map(Some).ok_or_else(invalid)
+}
+
+/// Run-token JWTs are the only three-segment bearer tokens.
+fn is_run_token(key: &str) -> bool {
+    key.matches('.').count() == 2
+}
+
+/// What a board key is limited to, besides its company.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct KeyLimits {
+    /// The only name that may be used with it.
+    pub(crate) profile: Option<String>,
+    /// What a program may do with it.
+    pub(crate) scopes: Option<Scopes>,
+    /// It has the plain list instead (`read`, `write`).
+    pub(crate) has_plain_scopes: bool,
+}
+
+/// Who asks at an address for programs, by a key that may be limited to some
+/// of these.
+pub(crate) async fn actor_of_program(
+    app: &AppState,
+    parts: &mut Parts,
+) -> Result<(Actor, KeyLimits), ApiError> {
+    let hash = bearer(parts)?
+        .filter(|key| !is_run_token(key))
+        .map(sha256_hex);
+    if let Some(hash) = hash
+        && let Some(found) = limited_board_key(&app.store, &hash, &parts.method).await?
+    {
+        return Ok(found);
+    }
+    let actor = Actor::from_request_parts(parts, app).await?;
+    Ok((actor, KeyLimits::default()))
+}
+
 fn is_mutating(method: &Method) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
+/// Who has this key. One that is limited to some of what programs do is
+/// refused, as only the addresses for programs know these limits.
 pub(crate) async fn board_key_actor(
     store: &Store,
     key_hash: &str,
     method: &Method,
 ) -> Result<Option<Actor>, ApiError> {
+    let Some((actor, limits)) = limited_board_key(store, key_hash, method).await? else {
+        return Ok(None);
+    };
+    if limits.scopes.as_ref().is_some_and(Scopes::is_narrow) {
+        return Err(ApiError::detailed(
+            axum::http::StatusCode::FORBIDDEN,
+            "Scoped board API key cannot access unrestricted company routes",
+            "scope_denied",
+            serde_json::json!({}),
+        ));
+    }
+    Ok(Some(actor))
+}
+
+async fn limited_board_key(
+    store: &Store,
+    key_hash: &str,
+    method: &Method,
+) -> Result<Option<(Actor, KeyLimits)>, ApiError> {
     let Some(key) = store.get_board_key_by_hash(key_hash).await? else {
         return Ok(None);
     };
@@ -320,7 +380,20 @@ pub(crate) async fn board_key_actor(
     let restricted_key = key.locked_profile.is_some() || key.scopes.is_some();
     let instance_admin = owner_is_admin && key.company_id.is_none() && !restricted_key;
 
-    let scopes = parse_board_scopes(key.scopes.as_deref());
+    let for_programs = match key.scopes.as_deref().map(Scopes::stored) {
+        Some(Err(())) => return Err(ApiError::unauthorized("invalid key")),
+        Some(Ok(scopes)) => scopes,
+        None => None,
+    };
+    let limits = KeyLimits {
+        profile: key.locked_profile.clone(),
+        has_plain_scopes: key.scopes.is_some() && for_programs.is_none(),
+        scopes: for_programs,
+    };
+    let scopes = match limits.scopes {
+        Some(_) => Vec::new(),
+        None => parse_board_scopes(key.scopes.as_deref()),
+    };
     let read_only = !scopes.is_empty()
         && !scopes
             .iter()
@@ -331,7 +404,7 @@ pub(crate) async fn board_key_actor(
 
     let (memberships, read_only_companies) =
         board_memberships(store, key.user_id, key.company_id, instance_admin, method).await?;
-    Ok(Some(Actor::Board {
+    let actor = Actor::Board {
         user_id: key.user_id,
         source: BoardSource::BoardKey,
         company_scope: key.company_id,
@@ -340,7 +413,8 @@ pub(crate) async fn board_key_actor(
         read_only_companies,
         read_only,
         restricted_key,
-    }))
+    };
+    Ok(Some((actor, limits)))
 }
 
 pub(crate) async fn session_board_actor(

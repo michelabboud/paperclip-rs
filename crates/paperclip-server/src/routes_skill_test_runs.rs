@@ -21,6 +21,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
+use paperclip_db::outside_agents::is_started_by_others;
 use paperclip_db::{NewSkillTestRun, SkillTestRunRow, StoreError};
 use paperclip_domain::{Agent, AgentStatus, IssueStatus, now};
 use serde_json::{Value, json};
@@ -652,6 +653,11 @@ async fn create_run(
     if agent.status == AgentStatus::Paused {
         return Err(ApiError::validation(
             "Paused agents cannot run skill tests.",
+        ));
+    }
+    if !is_started_by_others(&agent.runtime_config) {
+        return Err(ApiError::validation(
+            "Agents that others may not start cannot run skill tests.",
         ));
     }
     let (resolved_input_id, raw_snapshot) = match input.input_id {

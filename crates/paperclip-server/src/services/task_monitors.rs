@@ -481,9 +481,12 @@ pub(crate) async fn cannot_work(
     company: Uuid,
     agent: Uuid,
 ) -> Result<Option<&'static str>, StoreError> {
-    let status = state.store.get_agent(agent).await?.status;
+    let who = state.store.get_agent(agent).await?;
+    if !paperclip_db::outside_agents::is_started_by_others(&who.runtime_config) {
+        return Ok(Some("The agent of this task is not started by others."));
+    }
     if matches!(
-        status,
+        who.status,
         AgentStatus::Paused | AgentStatus::Terminated | AgentStatus::PendingApproval
     ) {
         return Ok(Some("The agent of this task does not work at the moment."));
@@ -676,8 +679,12 @@ async fn begin_recovery(state: &AppState, new: &Issue, next: &str) {
             Err(err) => Err(err),
         };
     }
-    if let Err(err) = woken {
-        tracing::warn!(%err, issue = %new.id, "nobody was woken for a task made for a monitor");
+    match woken {
+        // It finds the task by itself.
+        Ok(()) | Err(StoreError::NotStartedByOthers) => {}
+        Err(err) => {
+            tracing::warn!(%err, issue = %new.id, "nobody was woken for a task made for a monitor");
+        }
     }
 }
 

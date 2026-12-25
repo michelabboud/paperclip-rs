@@ -4706,6 +4706,7 @@ async fn wake_after_resolution(
             Some(&actor_id),
         )
         .await
+        && !matches!(err, paperclip_db::StoreError::NotStartedByOthers)
     {
         tracing::error!(%err, interaction_id=%row.id, "interaction wake enqueue failed after commit");
     }
@@ -5628,6 +5629,7 @@ async fn wake_after_verdicts(
             Some(&actor_id),
         )
         .await
+        && !matches!(err, paperclip_db::StoreError::NotStartedByOthers)
     {
         tracing::error!(%err, interaction_id=%row.id, "verdict wake enqueue failed after commit");
     }

@@ -665,7 +665,8 @@ impl Store {
             .enqueue_wakeup_inner(conn, &wake, WakeAdmission::Normal)
             .await
         {
-            Ok(_) => {}
+            // An agent that nobody starts finds the task by itself.
+            Ok(_) | Err(StoreError::NotStartedByOthers) => {}
             // Work under a paused task waits with it.
             Err(StoreError::IssuePaused(gate)) => {
                 owe_run_on(conn, request.company_id, assignee, issue_id, &gate).await?;

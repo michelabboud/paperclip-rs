@@ -2898,7 +2898,11 @@ impl Store {
                     },
                     super::WakeAdmission::TreeControl,
                 )
-                .await?;
+                .await;
+            let run = match run {
+                Err(StoreError::NotStartedByOthers) => continue,
+                run => run?,
+            };
             let stamp = fmt_time(now());
             if let Some(owed) = owed {
                 sqlx::query("UPDATE heartbeat_runs SET tree_pause_resumed_at = ? WHERE company_id = ? AND id = ?")

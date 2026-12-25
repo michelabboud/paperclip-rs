@@ -45,6 +45,8 @@ pub mod mcp_skills;
 pub mod model_http;
 pub(crate) mod model_prices;
 pub(crate) mod org_picture;
+pub(crate) mod program_scopes;
+pub(crate) mod programs;
 pub mod project_checkout;
 pub mod public_mcp_oauth;
 pub mod repository_catalog;

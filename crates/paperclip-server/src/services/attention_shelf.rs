@@ -4,9 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use paperclip_db::Store;
 use paperclip_db::decision_queues::ShelfNotice;
 use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::{Store, StoreError};
 use paperclip_domain::{AgentStatus, CompanyStatus, now};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
@@ -192,7 +192,7 @@ async fn tell(store: &Store, company: Uuid) -> Result<(), ApiError> {
             )
             .await;
         match woken {
-            Ok(_) => store.shelf_told(&notices).await?,
+            Ok(_) | Err(StoreError::NotStartedByOthers) => store.shelf_told(&notices).await?,
             Err(err) => tracing::warn!(%agent, %err, "could not tell an agent what was laid aside"),
         }
     }
