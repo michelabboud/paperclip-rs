@@ -34,4 +34,5 @@ and read once more. An empty file takes its name before it does, so that it neve
 
 **Not here.** Copies before the server sleeps (`idle`), as it does not sleep. A command to go back to one.
 
-**Checks.** Tests in `services/database_backups.rs` and `config.rs`.
+**Checks.** Tests in `services/database_backups.rs` and `config.rs`. Reviewed three times: the first found that a wrong clock filled the disk and that one
+start with a wrong database could remove all copies, the second that two databases could have the same id.
