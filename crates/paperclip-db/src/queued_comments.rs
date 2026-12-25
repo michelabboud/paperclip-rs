@@ -1029,6 +1029,9 @@ impl Store {
                 .bind(issue_id.to_string())
                 .execute(&mut *tx)
                 .await?;
+                let (company, comment) = (cid.to_string(), comment_id.to_string());
+                super::decision_training::forget_comment_on(&mut tx, &company, &comment, &stamp)
+                    .await?;
                 sqlx::query(
                     "DELETE FROM queued_comments \
                      WHERE company_id = ? AND queue_id = ? AND comment_id = ?",

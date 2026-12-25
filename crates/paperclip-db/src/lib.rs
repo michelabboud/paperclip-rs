@@ -22,6 +22,7 @@ pub mod attention;
 pub mod built_in_agents;
 pub mod decision_history;
 pub mod decision_queues;
+pub mod decision_training;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
@@ -652,6 +653,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0139_decision_queues",
         include_str!("../migrations/0139_decision_queues.sql"),
+    ),
+    (
+        "0140_decision_training",
+        include_str!("../migrations/0140_decision_training.sql"),
     ),
 ];
 
@@ -16951,9 +16956,11 @@ impl Store {
         .bind(deleted_by_user_id)
         .bind(fmt_time(now()))
         .bind(id.to_string())
-        .bind(company)
+        .bind(company.clone())
         .execute(&mut *tx)
         .await?;
+        let (comment, when) = (id.to_string(), fmt_time(now()));
+        decision_training::forget_comment_on(&mut tx, &company, &comment, &when).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -31194,6 +31201,7 @@ impl Store {
         .bind(run_id)
         .execute(&self.pool)
         .await?;
+        changed |= self.forget_run_in_training(company_id, run_id).await?;
         // Sessions resumable leg (run-session-reset.ts): same-agent
         // runs referencing any of this run's session ids get the
         // matching columns nulled and result session keys stripped.
