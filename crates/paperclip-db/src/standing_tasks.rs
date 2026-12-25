@@ -567,7 +567,7 @@ impl Store {
     }
 
     /// End what people were asked, where one did something about the task since
-    /// or the task went another way. How many those were.
+    /// or the task went another way or has a newer run. How many those were.
     pub async fn settle_standing(&self) -> StoreResult<usize> {
         let sql = format!(
             "SELECT m.id, m.company_id, m.source_issue_id FROM issue_recovery_actions m \
@@ -577,7 +577,10 @@ impl Store {
                AND (i.status NOT IN ('todo', 'in_progress') OR i.hidden_at IS NOT NULL \
                  OR i.assignee_user_id IS NOT NULL \
                  OR COALESCE(i.assignee_agent_id, '') <> COALESCE(m.return_owner_agent_id, '') \
-                 OR COALESCE({}, '') > m.created_at)",
+                 OR COALESCE({}, '') > m.created_at \
+                 OR EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.company_id = i.company_id \
+                   AND r.issue_id = i.id AND r.created_at > m.created_at \
+                   AND NOT {TOOK_ITS_PLACE}))",
             person_did()
         );
         let over = sqlx::query(sqlx::AssertSqlSafe(sql))

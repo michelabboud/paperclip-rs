@@ -30,6 +30,9 @@ pub struct WantedRetry<'a> {
     pub seen: Option<Uuid>,
     /// Only what still waits to be done is wanted, not the same work again.
     pub moves_on: bool,
+    /// It answers what all people were asked about the task, so it is the same
+    /// press whoever sends it, and the task still has to be one to work on.
+    pub answers: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +157,9 @@ impl Store {
         .await?;
         if let Some(before) = before {
             let is_same = opt_text(&before, "task")? == Some(wanted.task.to_string())
-                && opt_text(&before, "requested_by_actor_id")?.as_deref() == Some(wanted.person);
+                && (wanted.answers
+                    || opt_text(&before, "requested_by_actor_id")?.as_deref()
+                        == Some(wanted.person));
             if !is_same {
                 return Err(StoreError::Conflict(
                     "This retry request belongs to a different task or user.".to_owned(),
@@ -184,10 +189,10 @@ impl Store {
             return Ok(Retried::TooLate(None));
         };
         let mut last = parse_uuid("id", &last)?;
-        let Some(agent) = task
-            .assignee_agent_id
-            .filter(|_| !task.status.is_terminal())
-        else {
+        let Some(agent) = task.assignee_agent_id.filter(|_| match wanted.answers {
+            true => matches!(task.status, IssueStatus::Todo | IssueStatus::InProgress),
+            false => !task.status.is_terminal(),
+        }) else {
             return Ok(Retried::TooLate(Some(last)));
         };
         let live: Vec<(String, String, Option<String>)> = sqlx::query_as(

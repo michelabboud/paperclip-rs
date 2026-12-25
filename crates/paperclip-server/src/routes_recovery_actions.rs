@@ -258,8 +258,9 @@ async fn answer(
         })));
     };
     let id = id_of(&active).ok_or_else(gone)?;
+    let mut request = None;
     if body.source_issue_status == IssueStatus::Todo {
-        hand_back(state, actor, task, (id, &active)).await?;
+        request = hand_back(state, actor, task, (id, &active)).await?;
     } else {
         if body.outcome == Outcome::Blocked && !store.waits_for_tasks(company, task.id).await? {
             return Err(ApiError::validation(
@@ -289,21 +290,23 @@ async fn answer(
         resolution_note: body.resolution_note.clone(),
         source_terminal: false,
     };
-    let settled = match store.resolve_active_recovery_action(&end).await? {
-        Some(settled) => {
-            let details = json!({
-                "identifier": task.identifier,
-                "recoveryActionId": id,
-                "recoveryActionStatus": status,
-                "outcome": outcome,
-                "sourceIssueStatus": body.source_issue_status,
-                "resolutionNote": body.resolution_note,
-            });
-            let (action, entity) = ("issue.recovery_action_resolved", ("issue", task.id));
-            note_change(state, actor, company, action, entity, &details).await;
-            Some(settled)
-        }
-        // The server saw first that the task went on.
+    let settled = store.resolve_active_recovery_action(&end).await?;
+    // What this person says is kept, though somebody else or the server saw
+    // first that the task went on.
+    let details = json!({
+        "identifier": task.identifier,
+        "recoveryActionId": id,
+        "recoveryActionStatus": status,
+        "outcome": outcome,
+        "sourceIssueStatus": body.source_issue_status,
+        "resolutionNote": body.resolution_note,
+        "requestId": request,
+        "alreadySettled": settled.is_none(),
+    });
+    let (action, entity) = ("issue.recovery_action_resolved", ("issue", task.id));
+    note_change(state, actor, company, action, entity, &details).await;
+    let settled = match settled {
+        Some(settled) => Some(settled),
         None => store.settled_recovery_action(company, task.id, id).await?,
     };
     let now = store.get_issue(task.id).await?;
@@ -313,13 +316,14 @@ async fn answer(
     })))
 }
 
-/// Have the agent go on, once for each time that a person was asked.
+/// Have the agent go on, once for each time that a person was asked. What was
+/// asked of it.
 async fn hand_back(
     state: &AppState,
     actor: &Actor,
     task: &Issue,
     (id, action): (Uuid, &Value),
-) -> Result<(), ApiError> {
+) -> Result<Option<Uuid>, ApiError> {
     let changed = || {
         ApiError::conflict(
             "This recovery notice no longer matches the task. Refresh the task before choosing \
@@ -342,9 +346,11 @@ async fn hand_back(
         key: id,
         seen: seen.and_then(|run| run.parse().ok()),
         moves_on: false,
+        answers: true,
     };
     match state.store.retry_task(&wanted).await? {
-        Retried::Asked { .. } | Retried::MovedOn(_) => Ok(()),
+        Retried::Asked { request, .. } => Ok(Some(request)),
+        Retried::MovedOn(_) => Ok(None),
         Retried::Waits => Err(ApiError::conflict(
             "Resolve the task’s blockers before retrying.",
         )),
@@ -769,6 +775,49 @@ mod tests {
         let mut body = body;
         body.as_object_mut().unwrap().remove("actionId");
         assert_eq!(status_of(w.settles(&w.ann, task, body).await), 404);
+    }
+
+    #[tokio::test]
+    async fn anybody_can_finish_an_answer_that_was_cut_off() {
+        let w = World::new().await;
+        let task = w.asks_a_person().await;
+        let go_on = json!({ "outcome": "restored", "sourceIssueStatus": "todo" });
+        w.settles(&w.ann, task, go_on.clone()).await.unwrap();
+        // The server ended between the two halves.
+        let open = "UPDATE issue_recovery_actions SET status = 'active', outcome = NULL";
+        w.run(open, &[]).await;
+        w.settles(&w.ben, task, go_on).await.unwrap();
+        assert_eq!(w.awaits(task).await, ["task_retry"]);
+        assert_eq!(w.asked_about(task).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_task_that_was_set_aside_does_not_go_on() {
+        for status in ["backlog", "in_review", "blocked"] {
+            let w = World::new().await;
+            let task = w.asks_a_person().await;
+            let id = task.to_string();
+            let aside = "UPDATE issues SET status = ? WHERE id = ?";
+            w.run(aside, &[status, &id]).await;
+            let go_on = json!({ "outcome": "restored", "sourceIssueStatus": "todo" });
+            let told = w.settles(&w.ann, task, go_on).await;
+            assert_eq!(status_of(told), 409, "{status}");
+            assert!(w.awaits(task).await.is_empty(), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_run_answers_what_was_asked() {
+        let w = World::new().await;
+        let task = w.asks_a_person().await;
+        let store = &w.state.store;
+        assert_eq!(store.settle_standing().await.unwrap(), 0);
+        let run = w.failed_run(w.writer, Some(task)).await;
+        let later = "UPDATE heartbeat_runs SET created_at = '2999-01-01T00:00:00.000Z' \
+                     WHERE id = ?";
+        w.run(later, &[&run]).await;
+        assert_eq!(store.settle_standing().await.unwrap(), 1);
+        assert_eq!(w.asked_about(task).await, None);
     }
 
     #[tokio::test]

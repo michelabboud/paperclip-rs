@@ -218,6 +218,7 @@ async fn try_again(
         key: body.idempotency_key,
         seen: body.observed_run_id,
         moves_on: body.retry_action == Some(RetryAction::MoveForward),
+        answers: false,
     };
     let not_done = |last: Option<Uuid>, is_stale: bool| {
         json!({

@@ -2909,6 +2909,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "List recovery actions for an issue",
     ),
     (
+        "/api/issues/{id}/recovery-actions/resolve",
+        &["post"],
+        "Say what becomes of a task that stands still",
+    ),
+    (
         "/api/companies/{cid}/primary-agent/me",
         &["get", "put"],
         "Read or set the personal primary agent",
