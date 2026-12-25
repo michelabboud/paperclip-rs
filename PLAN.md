@@ -73,6 +73,7 @@
 | [docs/plans/parity/p92-budgets-that-hold.md](docs/plans/parity/p92-budgets-that-hold.md) | Budgets of a company, an agent and a project hold for all runs, warn, stop, and let go on after a raise | running (written 2026-12-25) |
 | [docs/plans/parity/p93-budgets-stop-work.md](docs/plans/parity/p93-budgets-stop-work.md) | A used-up budget stops what already works, and a raise lets those tasks go on | running (written 2026-12-25) |
 | [docs/plans/parity/p94-handing-cases-over.md](docs/plans/parity/p94-handing-cases-over.md) | Cases begin with a task and go with it from agent to agent until both are done | running (written 2026-12-26) |
+| [docs/plans/parity/p95-agent-commentary.md](docs/plans/parity/p95-agent-commentary.md) | Agents say what hinders them and what could be better, and people read it | running (written 2026-12-26) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

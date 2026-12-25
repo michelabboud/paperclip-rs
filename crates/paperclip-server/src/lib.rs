@@ -22,6 +22,7 @@ pub mod routes_accounting_health;
 pub mod routes_action_audit;
 pub mod routes_adapters;
 pub mod routes_agent_avatars;
+mod routes_agent_commentary;
 pub mod routes_agent_file_candidates;
 pub mod routes_agent_file_edits;
 pub mod routes_agent_instructions;
@@ -495,6 +496,7 @@ pub fn app(state: AppState) -> Router {
             state.config.attachment_max_bytes,
         ))
         .merge(routes_action_audit::routes())
+        .merge(routes_agent_commentary::routes())
         .merge(routes_agent_sessions::routes())
         .merge(routes_agent_skills::routes())
         .merge(routes_task_documents::routes())
@@ -1476,6 +1478,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agents/{id}/permissions",
         &["patch"],
         "Update what an agent is allowed",
+    ),
+    (
+        "/api/companies/{cid}/agent-commentary",
+        &["get", "post"],
+        "Browse agent suggestions and complaints, or submit one",
+    ),
+    (
+        "/api/companies/{cid}/agent-commentary/{id}",
+        &["get"],
+        "Read one agent suggestion or complaint",
     ),
     (
         "/api/agents/{id}/permission-grants",

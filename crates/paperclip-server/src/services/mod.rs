@@ -82,6 +82,7 @@ pub mod run_costs;
 pub mod run_folder;
 pub(crate) mod run_instructions;
 pub mod run_retries;
+pub(crate) mod run_secrets;
 pub mod run_services;
 pub(crate) mod run_skills;
 pub mod run_token;

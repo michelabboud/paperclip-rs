@@ -16,6 +16,7 @@
 
 pub mod action_audit;
 pub mod agent_avatars;
+pub mod agent_commentary;
 pub mod agent_file_copies;
 pub mod agent_file_history;
 pub mod agent_settings;
@@ -889,6 +890,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0181_case_handoffs",
         include_str!("../migrations/0181_case_handoffs.sql"),
+    ),
+    (
+        "0182_agent_commentary",
+        include_str!("../migrations/0182_agent_commentary.sql"),
     ),
 ];
 

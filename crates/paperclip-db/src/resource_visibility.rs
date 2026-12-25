@@ -408,6 +408,26 @@ pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> Read
     }
 }
 
+/// Who may read what an agent said about its work (P95): whoever may read its
+/// task, and of a run without one whoever may read that. Nobody, when the task
+/// is gone. `alias` is an `agent_commentary` row.
+pub(crate) fn commentary_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    let run = run_read_condition("hr", scope);
+    let issue = issue_read_condition("i", scope);
+    let mut binds = run.binds;
+    binds.extend(issue.binds);
+    ReadCondition {
+        sql: format!(
+            "(({alias}.issue_id IS NULL AND EXISTS (SELECT 1 FROM heartbeat_runs hr \
+             WHERE hr.id = {alias}.run_id AND hr.company_id = {alias}.company_id AND {})) \
+             OR EXISTS (SELECT 1 FROM issues i WHERE i.id = {alias}.issue_id \
+               AND i.company_id = {alias}.company_id AND {}))",
+            run.sql, issue.sql
+        ),
+        binds,
+    }
+}
+
 /// Who may read what a tool did: whoever may read the task and the run
 /// it was called for (D80). A call without either is the company's own.
 /// `alias` is a `tool_invocations` or `tool_call_events` row.
@@ -712,6 +732,12 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
             "heartbeat_runs hr",
             "hr",
             run_read_condition("hr", scope),
+        ),
+        (
+            "agent_commentary",
+            "agent_commentary ac",
+            "ac",
+            commentary_read_condition("ac", scope),
         ),
         (
             "execution_workspace",

@@ -49,6 +49,7 @@ use crate::services::run_costs;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
 use crate::services::run_retries;
+use crate::services::run_secrets;
 use crate::services::run_services;
 use crate::services::run_skills;
 use crate::services::run_token;
@@ -1897,6 +1898,8 @@ async fn attempt(
     shutdown: &CancellationToken,
 ) -> Attempt {
     let run_id = ctx.run_id;
+    // What it writes for others shows them no more than its output does.
+    let _kept = run_secrets::keep(run_id, ctx.secret_values());
     let (tx, mut rx) = mpsc::channel::<AdapterEvent>(EVENT_CHANNEL_CAPACITY);
     let last_usage: Arc<StdMutex<Option<Value>>> = Arc::default();
     let last_session: Arc<StdMutex<Option<String>>> = Arc::default();

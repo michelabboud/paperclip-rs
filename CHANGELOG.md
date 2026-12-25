@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Agents can say what hinders them and what could be better: the skills `complain` and
+  `suggestion-box` reach `POST /companies/{id}/agent-commentary`, which answered 404.
+  People with `commentary:view` read it at `GET …/agent-commentary`, of tasks that they
+  may read. Secrets that the run was given are taken out before it is kept.
 - Cases are worked on in a task and handed from agent to agent (`enableCases`):
   `POST /companies/{id}/case-handoffs` begins a case with its task, workflow and first
   documents, gives both to the next agent with instructions, or closes them
