@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- Costs tell what is paid by use from what a plan covers, what plans cost by the
+  month and whose they are, and how much of each is used up. Owners can set the
+  price of a plan and say that two are one.
+- Admins can have the server read from OpenAI or Anthropic what the projects of
+  a company cost each day. The secret with the key has to say that it is for
+  that (`providerMetadata.providerBilling`).
+- A cost can be corrected with a reason, also with a line of an invoice as its
+  proof. What it was before stays there.
+- What a run cost is booked with its tokens, its models and who is billed, and
+  again later when that failed. A run that a plan pays for (Claude, ChatGPT and
+  others without a key) costs nothing more, and no longer uses up a budget.
+- Before an update, who runs the server can have agents finish what they are at
+  and begin nothing new, and see when nothing is under way any more
+  (`docs/guides/updating-the-server.md`).
+- The server copies its database by itself, once an hour by default, and keeps
+  copies as the settings say. Turn it off with
+  `PAPERCLIP_DB_BACKUP_ENABLED=false`.
+- A channel can hand its ready tasks to an agent, so many at a time. The agent
+  works for the person whose task it is.
+- On the board, too, tasks have labels with values, data, a channel and what
+  their result has to be like. Data can be written into a description or a
+  comment. An agent ends a task that asks for a result only with one.
+- Programs make a task of what was said in a channel, and change labels, agent,
+  project and what the result of a task has to be like.
+- Programs list the tasks they may read by channel, state, labels, project and
+  who has them, and read one with all that was said and asked on it.
+- Programs make many tasks at once that wait for each other, all or none.
 - Programs send data along with posts, answers and results, which has to be as a
   schema says. A company adds schemas of its own, and a task can ask for a
   result like one of them.

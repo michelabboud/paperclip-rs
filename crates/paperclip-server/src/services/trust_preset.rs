@@ -335,6 +335,47 @@ fn authorization_policy_reason(value: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether whoever has this `authorizationPolicy` gets work as everybody else
+/// does (TS `evaluateAuthorizationPolicyForAssignment`). Not where something
+/// is said that is not known here.
+pub(crate) fn takes_any_work(policy: &Value) -> bool {
+    const TRUST: [&str; 3] = ["trustPreset", "trustBoundary", "reviewPreset"];
+    const WHO: [&str; 3] = ["agentVisibility", "assignmentPolicy", "protectedAgent"];
+    let Some(map) = policy.as_object() else {
+        return false;
+    };
+    if map.is_empty() {
+        return true;
+    }
+    let is_known = |key: &String| {
+        let key = key.as_str();
+        TRUST.contains(&key) || WHO.contains(&key) || key == "managedBy"
+    };
+    let says_something = TRUST.iter().chain(&WHO).any(|key| map.contains_key(*key));
+    let is_read = TRUST.iter().all(|key| map.get(*key) != Some(&Value::Null))
+        && WHO
+            .iter()
+            .all(|key| map.get(*key).is_none_or(Value::is_object));
+    if !map.keys().all(is_known)
+        || !says_something
+        || !is_read
+        || authorization_policy_reason(policy).is_err()
+    {
+        return false;
+    }
+    let is_on = |path: &str| policy.pointer(path) == Some(&Value::Bool(true));
+    let is_seen = match policy.pointer("/agentVisibility/mode") {
+        None | Some(Value::Null) => true,
+        Some(mode) => mode == "discoverable",
+    };
+    is_seen
+        && !is_on("/agentVisibility/hiddenFromDefaultDirectory")
+        && policy.pointer("/assignmentPolicy/mode") != Some(&Value::from("protected"))
+        && !is_on("/assignmentPolicy/protectedAgentRequiresApproval")
+        && !is_on("/protectedAgent/blockAssignment")
+        && !is_on("/protectedAgent/requiresApproval")
+}
+
 fn parse_authorization_policy_value(
     value: Option<&Value>,
     source: &'static str,
@@ -703,6 +744,15 @@ pub fn sanitize_quarantined_comment(value: &Value) -> Value {
         );
         map.insert("presentation".to_owned(), Value::Null);
         map.insert("metadata".to_owned(), Value::Null);
+        // What was said with it is the same in other words.
+        for (name, nothing) in [
+            ("kvLabels", serde_json::json!({})),
+            ("schemaBlocks", serde_json::json!([])),
+        ] {
+            if let Some(value) = map.get_mut(name) {
+                *value = nothing;
+            }
+        }
     }
     out
 }

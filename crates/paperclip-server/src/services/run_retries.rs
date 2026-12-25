@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use super::task_drain::TaskDrain;
+
 use jiff::tz::TimeZone;
 use paperclip_db::Store;
 use paperclip_db::run_retries::Ended;
@@ -234,7 +236,7 @@ fn clock_of(word: &str, then: Option<&str>) -> Option<(i8, i8)> {
     ((0..24).contains(&hour) && (0..60).contains(&minute)).then_some((hour, minute))
 }
 
-pub async fn watch(store: Store, shutdown: CancellationToken) {
+pub async fn watch(store: Store, drain: TaskDrain, shutdown: CancellationToken) {
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -242,6 +244,9 @@ pub async fn watch(store: Store, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
+        let Some(_under_way) = drain.wake() else {
+            continue;
+        };
         match store.begin_due_retries(now()).await {
             Ok(0) => {}
             Ok(count) => tracing::info!(count, "runs are tried again"),

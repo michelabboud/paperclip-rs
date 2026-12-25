@@ -11,6 +11,7 @@ use paperclip_db::status_cards::{
     CardUpdate, CardWork, CardWriter, NewCardTask, NewCardText, StatusCard, WatchedTask,
 };
 use paperclip_db::summary_slots::{HiddenTask, NewText};
+use paperclip_db::task_claims::Expected;
 use paperclip_domain::redaction::redact_text;
 use paperclip_domain::{AgentStatus, now};
 use serde_json::{Value, json};
@@ -230,7 +231,7 @@ async fn drop_task(state: &AppState, company: Uuid, task: Option<Uuid>) {
     }
     let agent = issue.assignee_agent_id;
     match store
-        .cancel_issue_from_patch(company, task, agent, None)
+        .cancel_issue_from_patch(company, task, agent, &Expected::default())
         .await
     {
         Ok(Some(run)) => {
@@ -886,6 +887,9 @@ pub async fn watch(state: AppState, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
+        let Some(_under_way) = state.drain.planned() else {
+            continue;
+        };
         if let Err(err) = write_due(&state).await {
             tracing::error!(?err, "the status cards could not be looked through");
         }

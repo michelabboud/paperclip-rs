@@ -126,6 +126,69 @@ pub struct NewDemand {
     pub only_if_none: bool,
 }
 
+/// How a task has to be still when a change of it is saved.
+#[derive(Debug, Clone, Default)]
+pub struct Expected {
+    /// Nobody took it since its claims counted so many.
+    pub claims: Option<i64>,
+    pub status: Option<IssueStatus>,
+    /// What its result has to be like when it ends, as `name@version`.
+    pub demand: Option<Option<String>>,
+}
+
+impl From<Option<i64>> for Expected {
+    fn from(claims: Option<i64>) -> Self {
+        Self {
+            claims,
+            ..Self::default()
+        }
+    }
+}
+
+/// Refuse a change of a task that is another by now. What is asked of its
+/// result is only looked at when it ends, as that can change along with it.
+pub(crate) async fn refuse_other_on(
+    conn: &mut AnyConnection,
+    task: Uuid,
+    expected: &Expected,
+    ends: bool,
+) -> StoreResult<()> {
+    refuse_new_claim_on(conn, task, expected.claims).await?;
+    let (status, demand): (String, Option<String>) =
+        sqlx::query_as("SELECT status, result_schema_ref FROM issues WHERE id = ?")
+            .bind(task.to_string())
+            .fetch_one(conn)
+            .await?;
+    let is_other = expected.status.is_some_and(|then| then.as_str() != status);
+    let asks_other = expected.demand.as_ref().is_some_and(|then| *then != demand);
+    if is_other || (ends && asks_other) {
+        return Err(StoreError::Conflict(
+            "Somebody changed this task meanwhile".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// False is that something else is asked for already.
+pub(crate) async fn save_demand_on(
+    conn: &mut AnyConnection,
+    task: Uuid,
+    demand: &NewDemand,
+) -> StoreResult<bool> {
+    let done = sqlx::query(
+        "UPDATE issues SET result_schema_ref = ? WHERE id = ? \
+         AND (? = 0 OR COALESCE(result_schema_ref, ?) = ?)",
+    )
+    .bind(demand.schema.clone())
+    .bind(task.to_string())
+    .bind(i64::from(demand.only_if_none))
+    .bind(demand.schema.clone().unwrap_or_default())
+    .bind(demand.schema.clone().unwrap_or_default())
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Where a task goes from here.
 #[derive(Debug, Clone)]
 pub struct Moving {
@@ -215,7 +278,7 @@ fn status_list(statuses: &[IssueStatus]) -> String {
 
 /// SQL that says why nobody can take a task `i` now, `''` when it is free. It
 /// binds an agent and a person.
-fn why_not(statuses: &[IssueStatus]) -> String {
+pub(crate) fn why_not(statuses: &[IssueStatus]) -> String {
     let statuses = status_list(statuses);
     format!(
         "CASE \
@@ -361,7 +424,7 @@ pub(crate) async fn tell_on(
 }
 
 /// Whether nobody has a task and it can be begun.
-async fn is_ready_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<bool> {
+pub(crate) async fn is_ready_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<bool> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM issues i WHERE i.id = ? AND i.status = 'todo' \
          AND i.assignee_agent_id IS NULL AND i.assignee_user_id IS NULL AND i.hidden_at IS NULL \
@@ -390,7 +453,7 @@ pub(crate) async fn tell_ready_on(
 
 /// Put a task into another channel. `None` in the end is that it may not leave
 /// where it is.
-async fn move_on(
+pub(crate) async fn move_on(
     conn: &mut AnyConnection,
     (company, task): (Uuid, Uuid),
     (who, path): &(ChannelUser, String),
@@ -727,21 +790,10 @@ impl Store {
                         .execute(&mut *tx)
                         .await?;
                 }
-                if let Some(demand) = &moving.result_schema {
-                    let done = sqlx::query(
-                        "UPDATE issues SET result_schema_ref = ? WHERE id = ? \
-                         AND (? = 0 OR COALESCE(result_schema_ref, ?) = ?)",
-                    )
-                    .bind(demand.schema.clone())
-                    .bind(task.to_string())
-                    .bind(i64::from(demand.only_if_none))
-                    .bind(demand.schema.clone().unwrap_or_default())
-                    .bind(demand.schema.clone().unwrap_or_default())
-                    .execute(&mut *tx)
-                    .await?;
-                    if done.rows_affected() == 0 {
-                        return Ok(ClaimEnded::OtherDemand);
-                    }
+                if let Some(demand) = &moving.result_schema
+                    && !save_demand_on(&mut tx, task, demand).await?
+                {
+                    return Ok(ClaimEnded::OtherDemand);
                 }
                 if let Some(channel) = &moving.channel
                     && let Err(why) = move_on(&mut tx, on, channel).await?

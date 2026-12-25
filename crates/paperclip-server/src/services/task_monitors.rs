@@ -736,6 +736,9 @@ pub async fn watch(state: AppState, every: Duration, shutdown: CancellationToken
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
+        let Some(_under_way) = state.drain.wake() else {
+            continue;
+        };
         match check_due(&state, now()).await {
             Ok(0) => {}
             Ok(count) => tracing::info!(count, "agents look at what their tasks wait for"),

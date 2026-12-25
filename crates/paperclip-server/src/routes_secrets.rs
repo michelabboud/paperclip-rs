@@ -258,6 +258,7 @@ fn metadata(secret: &SecretRow) -> Value {
         "ownerAgentId": secret.owner_agent_id,
         "ownerProjectId": secret.owner_project_id,
         "ownerPluginId": secret.owner_plugin_id,
+        "providerMetadata": secret.provider_metadata,
         "createdByUserId": secret.created_by_user_id,
         "lastResolvedAt": secret.last_resolved_at.map(fmt_time),
         "lastRotatedAt": secret.last_rotated_at.map(fmt_time),
@@ -285,6 +286,44 @@ fn require_user_scope_visible(secret: &SecretRow, actor: &Actor) -> Result<(), A
         return Err(ApiError::not_found("secret not found"));
     }
     Ok(())
+}
+
+/// The longest note of what a secret is for.
+const LONGEST_PURPOSE: usize = 4096;
+
+/// What a secret is for, as a key for reading the bills of a provider.
+fn purpose(body: &Value) -> Result<Option<&Value>, ApiError> {
+    match body.get("providerMetadata") {
+        None | Some(Value::Null) => Ok(None),
+        Some(said) if said.is_object() && said.to_string().len() <= LONGEST_PURPOSE => {
+            Ok(Some(said))
+        }
+        Some(_) => Err(ApiError::validation(format!(
+            "field providerMetadata must be an object of at most {LONGEST_PURPOSE} characters"
+        ))),
+    }
+}
+
+/// The value of a secret for something that the server does itself. That it was
+/// read, by whom and for what is kept.
+pub(crate) async fn open_for(
+    state: &AppState,
+    actor: &Actor,
+    secret: &SecretRow,
+    consumer: &str,
+) -> Result<String, ApiError> {
+    let (kind, id, responsible) = event_actor(actor);
+    let mut event = access_event(secret, kind, id, responsible, "system", consumer);
+    let company = secret.company_id.to_string();
+    let value = provider(state)?.decrypt(&company, &secret.ciphertext);
+    if value.is_err() {
+        event_failure(&mut event, "provider_error");
+    }
+    record_secret_access_event(&state.store, event).await;
+    let value = value.map_err(|err| ApiError::internal(err.to_string()))?;
+    // As when somebody resolves it: that this fails takes nothing away.
+    let _ = state.store.touch_secret_resolved(secret.id).await;
+    Ok(value)
 }
 
 fn reject_unknown_keys(body: &Value, allowed: &[&str]) -> Result<(), ApiError> {
@@ -549,6 +588,7 @@ async fn create_secret(
             "externalRef",
             "providerConfigId",
             "provider",
+            "providerMetadata",
         ],
     )?;
     let name = required_str(&body, "name")?;
@@ -563,6 +603,7 @@ async fn create_secret(
         }
         None => None,
     };
+    let purpose = purpose(&body)?;
     let provider_name = opt_str(&body, "provider")?.unwrap_or("local_encrypted");
     if provider_name != "local_encrypted" {
         return Err(ApiError::validation(format!(
@@ -589,25 +630,28 @@ async fn create_secret(
     // plaintext.
     let secret = state
         .store
-        .create_secret_wide(NewSecret {
-            company_id: cid,
-            name: name.to_owned(),
-            key,
-            scope: scope.clone(),
-            ciphertext: ciphertext.clone(),
-            created_by_user_id: Some(created_by.clone()),
-            provider: Some(provider_name.to_owned()),
-            description: opt_str(&body, "description")?.map(str::to_owned),
-            external_ref: opt_str(&body, "externalRef")?.map(str::to_owned),
-            provider_config_id,
-            owner_user_id: (scope == "user").then(|| created_by.clone()),
-            user_secret_definition_id: None,
-            owner_agent_id: None,
-            owner_project_id: None,
-            owner_plugin_id: None,
-            value_sha256: sha256_hex(value),
-            fingerprint_sha256: sha256_hex(&ciphertext),
-        })
+        .create_secret_for(
+            NewSecret {
+                company_id: cid,
+                name: name.to_owned(),
+                key,
+                scope: scope.clone(),
+                ciphertext: ciphertext.clone(),
+                created_by_user_id: Some(created_by.clone()),
+                provider: Some(provider_name.to_owned()),
+                description: opt_str(&body, "description")?.map(str::to_owned),
+                external_ref: opt_str(&body, "externalRef")?.map(str::to_owned),
+                provider_config_id,
+                owner_user_id: (scope == "user").then(|| created_by.clone()),
+                user_secret_definition_id: None,
+                owner_agent_id: None,
+                owner_project_id: None,
+                owner_plugin_id: None,
+                value_sha256: sha256_hex(value),
+                fingerprint_sha256: sha256_hex(&ciphertext),
+            },
+            purpose,
+        )
         .await
         .map_err(store_validation)?;
     let id = secret.id;
@@ -732,6 +776,7 @@ pub(crate) async fn patch_secret(
             "externalRef",
             "provider",
             "managedMode",
+            "providerMetadata",
         ],
     )?;
     if let Some(name) = opt_str(&body, "name")? {
@@ -740,6 +785,7 @@ pub(crate) async fn patch_secret(
     if let Some(key) = opt_str(&body, "key")? {
         validate_name(key)?;
     }
+    purpose(&body)?;
     let provider_name = opt_str(&body, "provider")?;
     if let Some(provider_name) = provider_name
         && provider_name != "local_encrypted"
@@ -2771,7 +2817,7 @@ async fn remote_import(
 /// no DB user). Company-scoped board keys for another company
 /// keep the house 404; every other denial is the upstream
 /// 403 `Company admin access required`.
-async fn require_definition_admin(
+pub(crate) async fn require_definition_admin(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,

@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use super::task_drain::TaskDrain;
+
 use jiff::tz::TimeZoneDatabase;
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::routine_dispatch::{
@@ -706,7 +708,11 @@ pub async fn tick_once(store: &Store) -> Result<usize, RoutineError> {
 
 /// Spawn the schedule ticker: `tick_once` every `interval` (minimum
 /// 1ms), logging failures instead of stopping.
-pub fn spawn_ticker(store: Store, interval: Duration) -> tokio::task::JoinHandle<()> {
+pub fn spawn_ticker(
+    store: Store,
+    drain: TaskDrain,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
     let interval = interval.max(Duration::from_millis(1));
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
@@ -728,6 +734,9 @@ pub fn spawn_ticker(store: Store, interval: Duration) -> tokio::task::JoinHandle
                     tracing::error!(error = %e, "routine runs could not be brought in line");
                 }
             }
+            let Some(_under_way) = drain.planned() else {
+                continue;
+            };
             if let Err(e) = tick_once(&store).await {
                 tracing::error!(error = %e, "routine ticker pass failed");
             }

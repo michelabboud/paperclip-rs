@@ -14,7 +14,10 @@ use uuid::Uuid;
 use super::board_events::{EventActor, NewEvent, append_on, told};
 use super::channels::{Channel, ChannelRefused, ChannelUser, channel_for_post_on};
 use super::issue_privacy::{private_by_channel_on, subject_scope};
-use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
+use super::resource_visibility::{
+    ID_CHUNK, ReadScope, issue_read_condition, readable_issue_ids_on,
+};
+use super::task_claims::is_ready_on;
 use super::{
     IssueCreator, NewIssue, Store, StoreError, StoreResult, fmt_time, int, json_text, opt_text,
     parse_uuid, text,
@@ -23,11 +26,15 @@ use super::{
 /// A label that is made by using it.
 const LABEL_COLOR: &str = "#64748b";
 
+/// So many answers are looked at for the result of a task.
+const MOST_WITH_DATA: usize = 50;
+
 /// Where a new task is filed, and with what.
 #[derive(Debug, Clone)]
 pub struct NewPost {
-    /// The name of the channel, which is made when it is not there.
-    pub channel: String,
+    /// The name of the channel, which is made when it is not there. Without one
+    /// it is a task like others, with all else that is said here.
+    pub channel: Option<String>,
     pub scope: ReadScope,
     /// The person who files it, when it is not an agent.
     pub user: Option<String>,
@@ -42,6 +49,8 @@ pub struct NewPost {
     pub on_board: bool,
     /// To file it once: a key, and a digest of what is filed with it.
     pub once: Option<(String, String)>,
+    /// How whoever made it calls it among those made with it.
+    pub key: Option<String>,
     pub actor: EventActor,
 }
 
@@ -61,7 +70,7 @@ fn refused(why: ChannelRefused) -> StoreError {
     }
 }
 
-/// File a task that was just made in a channel, and tell of it.
+/// File a task that was just made, in a channel if it says one, and tell of it.
 pub(crate) async fn file_on(
     conn: &mut AnyConnection,
     company: Uuid,
@@ -84,8 +93,13 @@ pub(crate) async fn file_on(
         is_manager: false,
         may_change: false,
     };
-    let channel = channel_for_post_on(conn, company, &who, &post.channel).await?;
-    let channel = channel.map_err(refused)?;
+    let channel = match &post.channel {
+        Some(path) => {
+            let channel = channel_for_post_on(conn, company, &who, path).await?;
+            Some(channel.map_err(refused)?)
+        }
+        None => None,
+    };
     let stamp = fmt_time(now());
     let (key, digest) = post.once.clone().unzip();
     sqlx::query(
@@ -103,12 +117,14 @@ pub(crate) async fn file_on(
     .bind(id.to_string())
     .execute(&mut *conn)
     .await?;
-    let agent = new.assignee_agent_id;
-    put_in_channel_on(conn, (company, id), &channel, agent, creator).await?;
+    if let Some(channel) = &channel {
+        let agent = new.assignee_agent_id;
+        put_in_channel_on(conn, (company, id), channel, agent, creator).await?;
+    }
     let tags = tag_on(conn, company, id, &post.tags, &stamp).await?;
 
-    let is_task = status == IssueStatus::Todo;
-    let is_ready = is_task && new.assignee_agent_id.is_none() && new.assignee_user_id.is_none();
+    let is_task = status != IssueStatus::Backlog;
+    let is_ready = status == IssueStatus::Todo && is_ready_on(&mut *conn, id).await?;
     let labels = redact_value(&json!(post.labels));
     let tags: BTreeSet<String> = tags.iter().map(|tag| redact_text(tag)).collect();
     let mut payload = json!({
@@ -124,12 +140,17 @@ pub(crate) async fn file_on(
     if is_ready {
         payload["ready"] = json!(true);
     }
+    if let Some(key) = &post.key {
+        payload["key"] = json!(redact_text(key));
+    }
     let kind = if is_task {
         "task.created"
     } else {
         "thread.posted"
     };
-    let (channel, task) = (Some((channel.id, channel.path.as_str())), (id, identifier));
+    let channel = channel.as_ref();
+    let channel = channel.map(|channel| (channel.id, channel.path.as_str()));
+    let task = (id, identifier);
     let event = NewEvent {
         kind,
         channel,
@@ -138,11 +159,15 @@ pub(crate) async fn file_on(
     };
     append_on(conn, company, &post.actor, event).await?;
     if is_ready {
+        let mut payload = json!({ "kvLabels": labels, "tagLabels": tags });
+        if let Some(key) = &post.key {
+            payload["key"] = json!(redact_text(key));
+        }
         let event = NewEvent {
             kind: "task.ready",
             channel,
             task,
-            payload: json!({ "kvLabels": labels, "tagLabels": tags }),
+            payload,
         };
         append_on(conn, company, &post.actor, event).await?;
     }
@@ -247,10 +272,20 @@ pub enum ThreadsAfter {
 
 #[derive(Debug, Clone, Default)]
 pub struct ThreadQuery {
-    pub channels: Vec<Uuid>,
+    /// Only in these, else everywhere.
+    pub channels: Option<Vec<Uuid>>,
     pub statuses: Vec<IssueStatus>,
     pub labels: Vec<LabelFilter>,
     pub after: Option<ThreadsAfter>,
+    pub project: Option<Uuid>,
+    /// Those of this agent.
+    pub agent: Option<Uuid>,
+    /// Those that a program made by this name, in small letters.
+    pub profile: Option<String>,
+    /// Those that can be begun and that nobody has.
+    pub is_ready: bool,
+    /// Not what was only said in a channel.
+    pub only_tasks: bool,
     pub limit: i64,
 }
 
@@ -482,23 +517,53 @@ impl Store {
         Ok(Posted::New(task))
     }
 
-    /// The tasks filed in these channels that one may read, the newest first.
-    pub async fn channel_threads(
+    /// The tasks that one may read, the newest first.
+    pub async fn tasks_for_programs(
         &self,
         company: Uuid,
         scope: &ReadScope,
         query: &ThreadQuery,
     ) -> StoreResult<Vec<ProgramTask>> {
-        if query.channels.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut binds = vec![company.to_string()];
         let marks = |count: usize| vec!["?"; count].join(", ");
-        let mut sql = format!(
-            "{TASK} WHERE i.company_id = ? AND i.hidden_at IS NULL AND i.channel_id IN ({})",
-            marks(query.channels.len())
-        );
-        binds.extend(query.channels.iter().map(Uuid::to_string));
+        let mut sql = format!("{TASK} WHERE i.company_id = ? AND i.hidden_at IS NULL");
+        if let Some(channels) = &query.channels {
+            if channels.is_empty() {
+                return Ok(Vec::new());
+            }
+            sql.push_str(&format!(" AND i.channel_id IN ({})", marks(channels.len())));
+            binds.extend(channels.iter().map(Uuid::to_string));
+        }
+        for (column, wanted) in [
+            ("project_id", query.project),
+            ("assignee_agent_id", query.agent),
+        ] {
+            if let Some(id) = wanted {
+                sql.push_str(&format!(" AND i.{column} = ?"));
+                binds.push(id.to_string());
+            }
+        }
+        if let Some(profile) = &query.profile {
+            sql.push_str(" AND LOWER(i.created_by_profile) = ?");
+            binds.push(profile.clone());
+        }
+        if query.is_ready {
+            sql.push_str(
+                " AND i.status = 'todo' AND i.assignee_agent_id IS NULL \
+                 AND i.assignee_user_id IS NULL AND i.conversation_agent_id IS NULL \
+                 AND i.claim_token_hash IS NULL AND i.claim_lease_expires_at IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM issue_relations r \
+                   JOIN issues b ON b.id = r.issue_id \
+                   WHERE r.company_id = i.company_id AND r.type = 'blocks' \
+                     AND r.related_issue_id = i.id AND b.status <> 'done')",
+            );
+        }
+        if query.only_tasks {
+            sql.push_str(
+                " AND NOT (i.scope = 'channel' AND i.status = 'backlog' \
+                 AND i.assignee_agent_id IS NULL AND i.assignee_user_id IS NULL)",
+            );
+        }
         if !query.statuses.is_empty() {
             sql.push_str(&format!(
                 " AND i.status IN ({})",
@@ -547,6 +612,129 @@ impl Store {
         let mut all = self.program_tasks(sql, binds).await?;
         all.pop()
             .ok_or_else(|| StoreError::NotFound(format!("issue {task}")))
+    }
+
+    /// What was said on a task that can have data in it, first what names this
+    /// schema, and of that the last. What an agent without trust said is only
+    /// for that agent.
+    pub async fn replies_with_data(
+        &self,
+        task: Uuid,
+        schema: &str,
+        reader: Option<Uuid>,
+    ) -> StoreResult<Vec<Reply>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{REPLY} WHERE m.issue_id = ? AND m.deleted_at IS NULL \
+             AND (m.schema_blocks <> '[]' OR LOWER(m.body) LIKE '%schema=%') \
+             AND (COALESCE(JSON_EXTRACT(m.source_trust, '$.disposition'), '') <> 'quarantined' \
+               OR m.author_agent_id = ?) \
+             ORDER BY CASE WHEN m.schema_blocks LIKE ? THEN 0 \
+               WHEN LOWER(m.body) LIKE ? THEN 1 ELSE 2 END, \
+               m.created_at DESC, m.id DESC LIMIT {MOST_WITH_DATA}"
+        )))
+        .bind(task.to_string())
+        .bind(reader.map(|id| id.to_string()))
+        .bind(format!("%\"schema\":\"{schema}\"%"))
+        .bind(format!("%schema={schema}%"))
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(reply).collect()
+    }
+
+    /// Where these tasks are filed, and the labels and the data that they have,
+    /// by their ids.
+    pub async fn data_of_tasks(&self, tasks: &[Uuid]) -> StoreResult<BTreeMap<Uuid, Value>> {
+        let tasks: Vec<String> = tasks.iter().map(Uuid::to_string).collect();
+        let mut all = BTreeMap::new();
+        for some in tasks.chunks(ID_CHUNK) {
+            let sql = format!(
+                "SELECT i.id, i.scope, i.channel_id, c.path, i.kv_labels, i.schema_blocks, \
+                   i.result_schema_ref \
+                 FROM issues i LEFT JOIN channels c ON c.id = i.channel_id WHERE i.id IN ({})",
+                vec!["?"; some.len()].join(", ")
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for id in some {
+                query = query.bind(id.clone());
+            }
+            for row in query.fetch_all(self.pool()).await? {
+                let data = json!({
+                    "scope": text(&row, "scope")?,
+                    "channelId": opt_text(&row, "channel_id")?,
+                    "channelPath": opt_text(&row, "path")?,
+                    "kvLabels": redact_value(&json_text(&row, "kv_labels")?),
+                    "schemaBlocks": redact_value(&json_text(&row, "schema_blocks")?),
+                    "resultSchemaRef": opt_text(&row, "result_schema_ref")?,
+                });
+                all.insert(parse_uuid("id", &text(&row, "id")?)?, data);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Which tasks are in one of these channels, or anywhere, and have these
+    /// labels. Who may read them is asked elsewhere.
+    pub async fn tasks_with(
+        &self,
+        company: Uuid,
+        channels: Option<&[Uuid]>,
+        labels: &[LabelFilter],
+    ) -> StoreResult<BTreeSet<Uuid>> {
+        let mut sql = "SELECT i.id FROM issues i WHERE i.company_id = ?".to_owned();
+        let mut binds = vec![company.to_string()];
+        if let Some(channels) = channels {
+            if channels.is_empty() {
+                return Ok(BTreeSet::new());
+            }
+            let marks = vec!["?"; channels.len()].join(", ");
+            sql.push_str(&format!(" AND i.channel_id IN ({marks})"));
+            binds.extend(channels.iter().map(Uuid::to_string));
+        }
+        label_conditions(labels, &mut sql, &mut binds);
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
+        for bind in binds {
+            query = query.bind(bind);
+        }
+        let ids = query.fetch_all(self.pool()).await?;
+        ids.iter().map(|id| parse_uuid("id", id)).collect()
+    }
+
+    /// The paths of the channels in which these tasks are. One that is in none
+    /// is not there.
+    pub async fn channels_of_tasks(
+        &self,
+        company: Uuid,
+        tasks: &BTreeSet<Uuid>,
+    ) -> StoreResult<BTreeMap<Uuid, String>> {
+        let tasks: Vec<String> = tasks.iter().map(Uuid::to_string).collect();
+        let mut all = BTreeMap::new();
+        for some in tasks.chunks(ID_CHUNK) {
+            let sql = format!(
+                "SELECT i.id, c.path FROM issues i JOIN channels c ON c.id = i.channel_id \
+                 WHERE i.company_id = ? AND i.id IN ({})",
+                vec!["?"; some.len()].join(", ")
+            );
+            let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql))
+                .bind(company.to_string());
+            for id in some {
+                query = query.bind(id.clone());
+            }
+            for (id, path) in query.fetch_all(self.pool()).await? {
+                all.insert(parse_uuid("id", &id)?, path);
+            }
+        }
+        Ok(all)
+    }
+
+    /// All that was said on a task, the oldest first.
+    pub async fn task_replies(&self, task: Uuid) -> StoreResult<Vec<Reply>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{REPLY} WHERE m.issue_id = ? AND m.deleted_at IS NULL ORDER BY m.created_at, m.id"
+        )))
+        .bind(task.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(reply).collect()
     }
 
     /// One answer on a task, as programs see it.

@@ -26,6 +26,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::plugin_worker::PluginManager;
+use crate::services::task_drain::TaskDrain;
 
 // -- time helpers -----------------------------------------------------------
 
@@ -721,6 +722,7 @@ impl PluginJobScheduler {
 pub fn spawn_ticker(
     scheduler: Arc<PluginJobScheduler>,
     plugins: Arc<PluginManager>,
+    drain: TaskDrain,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     let interval = interval.max(Duration::from_millis(1));
@@ -728,6 +730,9 @@ pub fn spawn_ticker(
         let mut ticker = tokio::time::interval(interval);
         loop {
             ticker.tick().await;
+            let Some(_under_way) = drain.planned() else {
+                continue;
+            };
             scheduler.tick(&plugins, now_utc()).await;
         }
     })

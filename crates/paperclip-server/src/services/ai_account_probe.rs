@@ -868,29 +868,48 @@ async fn read(
         .map(Value::Object)
 }
 
+/// What the provider answers about the limits of a plan, as it says it.
+pub(crate) async fn raw_usage(
+    reader: &Arc<dyn AiAccountReader>,
+    provider: &str,
+    credential: &str,
+) -> Result<Value, ProbeFailure> {
+    if provider == "openai" {
+        let auth = parse_auth(credential)?;
+        let tokens = &auth["tokens"];
+        let token = either(&tokens["access_token"], &auth["accessToken"]);
+        let mut headers = vec![bearer(token.as_str().unwrap_or_default())?];
+        if let Some(id) = string(either(&tokens["account_id"], &auth["accountId"])) {
+            headers.push(("chatgpt-account-id", id.to_owned()));
+        }
+        return read(reader, CODEX_USAGE_URL, headers).await;
+    }
+    read(reader, CLAUDE_USAGE_URL, claude_headers(credential)?).await
+}
+
+fn claude_headers(credential: &str) -> Result<Vec<(&'static str, String)>, ProbeFailure> {
+    Ok(vec![
+        bearer(credential)?,
+        ("anthropic-beta", ANTHROPIC_OAUTH_BETA.to_owned()),
+    ])
+}
+
+/// Whose sign-in to Claude it is, as Anthropic says it.
+pub(crate) async fn claude_profile(
+    reader: &Arc<dyn AiAccountReader>,
+    credential: &str,
+) -> Result<Value, ProbeFailure> {
+    read(reader, CLAUDE_PROFILE_URL, claude_headers(credential)?).await
+}
+
 async fn observe(
     reader: &Arc<dyn AiAccountReader>,
     provider: &str,
     credential: &str,
 ) -> Result<Observation, ProbeFailure> {
     let observation = match provider {
-        "openai" => {
-            let auth = parse_auth(credential)?;
-            let tokens = &auth["tokens"];
-            let token = either(&tokens["access_token"], &auth["accessToken"]);
-            let mut headers = vec![bearer(token.as_str().unwrap_or_default())?];
-            if let Some(id) = string(either(&tokens["account_id"], &auth["accountId"])) {
-                headers.push(("chatgpt-account-id", id.to_owned()));
-            }
-            codex_usage(&read(reader, CODEX_USAGE_URL, headers).await?)
-        }
-        "anthropic" => {
-            let headers = vec![
-                bearer(credential)?,
-                ("anthropic-beta", ANTHROPIC_OAUTH_BETA.to_owned()),
-            ];
-            claude_usage(&read(reader, CLAUDE_USAGE_URL, headers).await?)
-        }
+        "openai" => codex_usage(&raw_usage(reader, provider, credential).await?),
+        "anthropic" => claude_usage(&raw_usage(reader, provider, credential).await?),
         "xai" => {
             let auth = parse_auth(credential)?;
             let headers = vec![

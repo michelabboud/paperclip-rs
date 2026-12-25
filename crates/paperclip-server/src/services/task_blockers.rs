@@ -115,6 +115,13 @@ async fn readable(
 }
 
 impl Blockers {
+    /// Wait for these too, which are made together with it.
+    pub(crate) fn wait_for(&mut self, tasks: &[Uuid]) {
+        self.named.extend(tasks);
+        self.added.extend(tasks);
+        self.is_waiting |= !tasks.is_empty();
+    }
+
     /// What it waits for besides, and what no longer.
     pub(crate) fn change(&self) -> (Vec<Uuid>, Vec<Uuid>) {
         (self.added.clone(), self.removed.clone())

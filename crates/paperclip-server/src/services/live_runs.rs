@@ -90,6 +90,11 @@ fn phase_of(run: &ShownRun, now: OffsetDateTime) -> Phase {
                 "Another run works in the same workspace. \
                  This turn starts automatically when that one finishes.",
             ),
+            Some(WaitsFor::Maintenance) => waits(
+                "Waiting for maintenance",
+                "task_drain",
+                "This turn will start automatically when maintenance finishes.",
+            ),
         },
         _ => phase("failed", "Failed"),
     }
@@ -320,6 +325,7 @@ mod tests {
     use paperclip_db::live_runs::{LastOutput, Recovery};
 
     use super::*;
+    use crate::services::task_drain::{Drain, TaskDrain};
 
     const NOW: OffsetDateTime = time::macros::datetime!(2026-12-25 12:00 UTC);
 
@@ -360,6 +366,20 @@ mod tests {
     }
 
     #[test]
+    fn only_what_waits_says_that_work_is_held_back() {
+        let mut runs = [run("queued"), run("queued"), run("running")];
+        runs[0].started_at = None;
+        runs[0].waits_for = Some(WaitsFor::Workspace);
+        let drain = TaskDrain::default();
+        drain.tell(&mut runs);
+        assert_eq!(runs[0].waits_for, Some(WaitsFor::Workspace));
+        drain.set(Some(Drain::new(None, false)));
+        drain.tell(&mut runs);
+        let told = runs.map(|run| run.waits_for);
+        assert_eq!(told, [Some(WaitsFor::Maintenance), None, None]);
+    }
+
+    #[test]
     fn a_run_says_how_it_stands() {
         let at = |run: &ShownRun| {
             let shown = execution(run, NOW);
@@ -378,6 +398,8 @@ mod tests {
         );
         one.waits_for = Some(WaitsFor::Workspace);
         assert_eq!(at(&one), "queued|Waiting for workspace|workspace_busy");
+        one.waits_for = Some(WaitsFor::Maintenance);
+        assert_eq!(at(&one), "queued|Waiting for maintenance|task_drain");
         let mut one = run("running");
         one.is_confirmed = true;
         assert_eq!(at(&one), "working|Working|-");

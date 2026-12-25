@@ -215,7 +215,7 @@ async fn require_agent_authority(
 pub(crate) struct AiPrincipal {
     pub(crate) person: String,
     pub(crate) manager: bool,
-    viewer: bool,
+    pub(crate) viewer: bool,
 }
 
 /// TS managementGuard subset for purpose='ai' (plan D53).
@@ -1360,6 +1360,58 @@ impl ReadableAccount {
     }
 }
 
+/// A plan that somebody signed in to.
+pub(crate) struct PlanAccount {
+    pub(crate) row: AiConnectionRow,
+    pub(crate) provider: String,
+    pub(crate) is_connected: bool,
+    /// Which secret it is, and its version. None when there is no good one.
+    pub(crate) secret: Option<(Uuid, i64)>,
+}
+
+/// The plans that `person` may work with (TS `subscriptionAccounts`).
+pub(crate) async fn plan_accounts(
+    store: &Store,
+    company_id: Uuid,
+    person: &str,
+) -> Result<Vec<PlanAccount>, ApiError> {
+    let audiences = grant_audiences(store, company_id).await?;
+    let mut accounts = Vec::new();
+    for row in store.list_ai_connection_rows(company_id).await? {
+        let audience = audiences.get(&row.grant_id).map_or(&[][..], Vec::as_slice);
+        let subject = row.subject_user_id.as_deref();
+        if !can_use(&row.grant_kind, subject, person, audience) {
+            continue;
+        }
+        let Some((provider, method, routing)) = ai_metadata(&row.config_json) else {
+            continue;
+        };
+        if method != "subscription" || !["openai", "anthropic", "xai"].contains(&provider.as_str())
+        {
+            continue;
+        }
+        let account = ReadableAccount {
+            row,
+            provider,
+            method,
+            routing,
+        };
+        let secret = account_secret(store, company_id, &account.row).await.ok();
+        accounts.push(PlanAccount {
+            is_connected: account.connected(),
+            secret: secret.map(|secret| (secret.id, secret.version)),
+            row: account.row,
+            provider: account.provider,
+        });
+    }
+    let id = |account: &PlanAccount| {
+        let row = &account.row;
+        (row.connection_id.clone(), row.grant_id.clone())
+    };
+    accounts.sort_by_key(id);
+    Ok(accounts)
+}
+
 /// TS readableAccount: same visibility as the list.
 async fn readable_account(
     store: &Store,
@@ -2442,8 +2494,8 @@ pub(crate) mod tests {
 
     /// Records every (provider, key) it is asked about.
     pub(crate) struct FakeVerifier {
-        outcome: Result<(), AiKeyFailure>,
-        seen: Mutex<Vec<(String, String)>>,
+        pub(crate) outcome: Result<(), AiKeyFailure>,
+        pub(crate) seen: Mutex<Vec<(String, String)>>,
     }
 
     impl AiKeyVerifier for FakeVerifier {

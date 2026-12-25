@@ -59,7 +59,9 @@ pub mod routes_company_overview;
 pub mod routes_company_search;
 pub mod routes_connection_intents;
 pub mod routes_core;
+pub mod routes_cost_corrections;
 pub mod routes_dashboard_talks;
+pub mod routes_database_backups;
 pub mod routes_decision_model;
 pub mod routes_decision_queues;
 pub mod routes_decision_training;
@@ -106,10 +108,12 @@ pub mod routes_program_events;
 pub mod routes_program_identity;
 pub mod routes_program_labels;
 pub mod routes_program_posts;
+pub mod routes_program_tasks;
 pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
 pub mod routes_project_workspaces;
 pub mod routes_prompt_injection_prevention;
+pub mod routes_provider_costs;
 pub mod routes_public_mcp;
 pub mod routes_queued_comments;
 pub mod routes_recent_tasks;
@@ -125,6 +129,7 @@ pub mod routes_responsibility_work;
 pub mod routes_routine_annotations;
 pub mod routes_routine_offers;
 pub mod routes_routines;
+pub mod routes_run_costs;
 pub mod routes_runner;
 pub mod routes_scheduler_heartbeats;
 pub mod routes_schedules;
@@ -142,9 +147,12 @@ pub mod routes_skill_test_runs;
 pub mod routes_skills;
 pub mod routes_status_cards;
 pub mod routes_status_reports;
+pub mod routes_subscriptions;
 pub mod routes_summary_slots;
+pub mod routes_task_batches;
 pub mod routes_task_claims;
 pub mod routes_task_documents;
+pub mod routes_task_drain;
 pub mod routes_task_handling;
 pub mod routes_task_moves;
 pub mod routes_task_questions;
@@ -233,6 +241,12 @@ pub struct AppState {
     /// ssrf-guarded client; tests assign a fake after
     /// `AppState::new` (skill_scan injection precedent).
     pub arcade_http: std::sync::Arc<dyn routes_tool_arcade::ArcadeHttp>,
+    /// Who has the plans behind connections looked up now.
+    pub plan_looks: services::subscriptions::PlanLooks,
+    /// How much of plans was used not long ago.
+    pub plan_limits: std::sync::Arc<services::plan_limits::KeptLimits>,
+    /// Who asks a provider what its projects cost (fake in tests).
+    pub cost_reports: std::sync::Arc<dyn services::provider_costs::CostReports>,
     /// W5-20 AI account usage/identity reads (fake in tests).
     pub ai_account_reader: std::sync::Arc<dyn services::ai_account_probe::AiAccountReader>,
     /// W5-20 AI key check against the provider (fake in tests).
@@ -261,6 +275,12 @@ pub struct AppState {
     /// chain: PAPERCLIP_AGENT_JWT_SECRET → BETTER_AUTH_SECRET →
     /// config signing secret); None disables mint/verify.
     pub runtime_tools_secret: Option<String>,
+    /// Whether new work of agents is held back.
+    pub drain: services::task_drain::TaskDrain,
+    /// Held while the database is copied.
+    pub(crate) copying: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// How it was with the copies when it was last looked.
+    pub(crate) copies_seen: std::sync::Arc<services::database_backups::Seen>,
     /// Rung when something was added to the log of what happens in channels.
     pub(crate) log_bell: std::sync::Arc<services::program_followers::LogBell>,
     /// Cancelled when the server stops.
@@ -345,6 +365,9 @@ impl AppState {
             arcade_http: std::sync::Arc::new(routes_tool_arcade::SsrfArcadeHttp::new(
                 arcade_allow_private,
             )),
+            plan_looks: Default::default(),
+            plan_limits: Default::default(),
+            cost_reports: std::sync::Arc::new(services::provider_costs::HttpCostReports),
             ai_account_reader: std::sync::Arc::new(services::ai_account_probe::HttpAiAccountReader),
             ai_key_verifier: std::sync::Arc::new(services::ai_api_key::HttpAiKeyVerifier::default()),
             announcements,
@@ -364,6 +387,9 @@ impl AppState {
                 })
                 .unwrap_or_else(|| "local-host".to_owned()),
             trusted_runtime_host,
+            drain: Default::default(),
+            copying: std::sync::Arc::default(),
+            copies_seen: std::sync::Arc::default(),
             log_bell: std::sync::Arc::default(),
             shutdown: Default::default(),
             workspace_jobs: Default::default(),
@@ -435,6 +461,10 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_issues::routes())
         .merge(routes_attention_run_history::routes())
         .merge(routes_accounting_health::routes())
+        .merge(routes_run_costs::routes())
+        .merge(routes_cost_corrections::routes())
+        .merge(routes_provider_costs::routes())
+        .merge(routes_subscriptions::routes())
         .merge(routes_billing_invoices::routes())
         .merge(routes_feedback_reads::routes())
         .merge(routes_queued_comments::routes())
@@ -470,9 +500,12 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_program_events::routes())
         .merge(routes_program_labels::routes())
         .merge(routes_task_claims::routes())
+        .merge(routes_task_batches::routes())
         .merge(routes_task_handling::routes())
         .merge(routes_task_questions::routes())
         .merge(routes_schedules::routes())
+        .merge(routes_database_backups::routes())
+        .merge(routes_task_drain::routes())
         .merge(routes_schemas::routes())
         .merge(routes_program_posts::routes())
         .merge(routes_sign_in::routes())
@@ -1138,11 +1171,18 @@ async fn ready(axum::extract::State(state): axum::extract::State<AppState>) -> R
 }
 
 async fn health(axum::extract::State(state): axum::extract::State<AppState>) -> Json<Value> {
-    Json(json!({
+    let mut told = json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "database": if state.store.sqlite { "sqlite" } else { "postgres" },
-    }))
+    });
+    if let Some(backup) = services::database_backups::health(&state).await {
+        if backup["status"] != "ok" {
+            told["warnings"] = backup["warnings"].clone();
+        }
+        told["databaseBackup"] = backup;
+    }
+    Json(told)
 }
 
 /// Static route catalog for the OpenAPI document: `(path, methods,
@@ -1788,6 +1828,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Change the labels of a task that have values",
     ),
     (
+        "/api/companies/{companyId}/issues/batch",
+        &["post"],
+        "Make many tasks at once that wait for each other",
+    ),
+    (
         "/api/companies/{companyId}/tasks/claim",
         &["post"],
         "Take a task that is free for a while",
@@ -2401,6 +2446,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/instance/settings/experimental",
         &["get", "patch"],
         "Get or update experimental instance settings",
+    ),
+    (
+        "/api/instance/database-backups",
+        &["post"],
+        "Copy the database now",
+    ),
+    (
+        "/api/instance/task-drain",
+        &["get", "post", "delete"],
+        "See, begin and end that new work of agents is held back",
+    ),
+    (
+        "/api/instance/task-drain/status",
+        &["post"],
+        "The same for the cloud, which signs what it asks",
     ),
     (
         "/api/instance/lifecycle",
@@ -3111,6 +3171,51 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/accounting/inspect",
         &["get"],
         "Accounting inspection (board-only)",
+    ),
+    (
+        "/api/companies/{cid}/accounting/events/{event}/adjustments",
+        &["get", "post"],
+        "See how a cost was corrected, and correct it",
+    ),
+    (
+        "/api/companies/{cid}/costs/subscriptions",
+        &["get"],
+        "What plans cost by the month, and what was used of them",
+    ),
+    (
+        "/api/companies/{cid}/costs/subscriptions/refresh",
+        &["post"],
+        "Look up which plans are behind the connections",
+    ),
+    (
+        "/api/companies/{cid}/costs/subscriptions/{plan}",
+        &["patch"],
+        "Set what a plan costs",
+    ),
+    (
+        "/api/companies/{cid}/costs/subscriptions/{plan}/link",
+        &["post"],
+        "Say that two plans are one",
+    ),
+    (
+        "/api/companies/{cid}/costs/quota-windows",
+        &["get"],
+        "How much of the plans is used up",
+    ),
+    (
+        "/api/companies/{cid}/accounting/provider-costs/import",
+        &["post"],
+        "Book what OpenAI or Anthropic says that projects cost",
+    ),
+    (
+        "/api/companies/{cid}/accounting/retry",
+        &["post"],
+        "Book again what a run cost",
+    ),
+    (
+        "/api/companies/{cid}/costs/retry-accounting",
+        &["post"],
+        "Book again what a run cost",
     ),
     (
         "/api/companies/{cid}/accounting/repair",

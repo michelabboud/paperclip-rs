@@ -32,6 +32,9 @@ pub async fn watch(state: AppState, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
+        let Some(_under_way) = state.drain.planned() else {
+            continue;
+        };
         let companies = match state.store.list_companies().await {
             Ok(companies) => companies,
             Err(err) => {

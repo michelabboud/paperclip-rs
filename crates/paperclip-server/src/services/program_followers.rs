@@ -80,6 +80,11 @@ impl LogBell {
         let _ = self.0.send(company);
     }
 
+    /// The rings for all companies.
+    pub(crate) fn listen_to_all(&self) -> broadcast::Receiver<Uuid> {
+        self.0.subscribe()
+    }
+
     pub(crate) fn listen(&self, company: Uuid) -> Rings {
         Rings {
             company,

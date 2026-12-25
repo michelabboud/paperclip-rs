@@ -1286,8 +1286,17 @@ async fn run_once_stops_on_lease_loss_and_records_reported_cost_without_settling
     .fetch_all(f.store.pool())
     .await
     .unwrap();
-    assert_eq!(costs, vec![(250_000_000, format!("run:{run}"))]);
+    assert_eq!(costs, vec![], "it is not over");
     assert_eq!(f.store.reap_stuck_runs(3660).await.unwrap(), 1);
+    assert!(f.store.book_run(run).await.unwrap());
+    let costs: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT amount_sub_cents, idempotency_key FROM cost_events WHERE heartbeat_run_id = ?",
+    )
+    .bind(run.to_string())
+    .fetch_all(f.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(costs, [(250_000_000, format!("heartbeat:{run}:final"))]);
     assert!(!f.store.get_issue(issue).await.unwrap().is_locked());
 }
 
@@ -3014,13 +3023,16 @@ printf '%s\n' '{"type":"result","is_error":true,"api_error_status":401,"result":
             .unwrap()
             .contains("Unauthorized")
     );
-    let cost: i64 =
-        sqlx::query_scalar("SELECT amount_sub_cents FROM cost_events WHERE heartbeat_run_id = ?")
-            .bind(result.run.id.to_string())
-            .fetch_one(f.store.pool())
-            .await
-            .unwrap();
-    assert_eq!(cost, 250_000_000);
+    let cost: (i64, i64, String) = sqlx::query_as(
+        "SELECT amount_sub_cents, input_tokens, billing_type FROM cost_events \
+         WHERE heartbeat_run_id = ?",
+    )
+    .bind(result.run.id.to_string())
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    // There is no key, so that a plan pays for it.
+    assert_eq!(cost, (0, 3, "subscription_included".to_owned()));
 }
 
 #[cfg(target_os = "linux")]

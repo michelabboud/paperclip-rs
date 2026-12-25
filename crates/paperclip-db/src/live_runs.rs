@@ -30,6 +30,8 @@ pub enum WaitsFor {
     Predecessor,
     /// Another run works in its folder.
     Workspace,
+    /// The server holds back all new work. Only the server knows of it.
+    Maintenance,
 }
 
 /// The last that a run said.

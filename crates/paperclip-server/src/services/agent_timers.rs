@@ -7,6 +7,8 @@ use time::OffsetDateTime;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
+use super::task_drain::TaskDrain;
+
 const INTERVAL: Duration = Duration::from_secs(30);
 const SHORTEST_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -43,7 +45,7 @@ pub(crate) async fn wake_due(store: &Store, at: OffsetDateTime) -> Result<usize,
     Ok(woken)
 }
 
-pub async fn watch(store: Store, every: Duration, shutdown: CancellationToken) {
+pub async fn watch(store: Store, drain: TaskDrain, every: Duration, shutdown: CancellationToken) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -51,6 +53,9 @@ pub async fn watch(store: Store, every: Duration, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
+        let Some(_under_way) = drain.wake() else {
+            continue;
+        };
         match wake_due(&store, paperclip_domain::now()).await {
             Ok(0) => {}
             Ok(count) => tracing::info!(count, "agents woken by their timers"),
@@ -65,6 +70,7 @@ mod tests {
     use crate::routes_issues::upsert_budget_policy;
     use crate::routes_summary_slots::tests::World;
     use crate::services::heartbeat::run_once;
+    use crate::services::task_drain::Drain;
     use axum::Json;
     use axum::extract::{Path, State};
     use axum::response::IntoResponse;
@@ -120,6 +126,32 @@ mod tests {
         assert_eq!(from(Some("false"), Some("60000")), None);
         let copy = |key: &str| (key == "PAPERCLIP_IN_WORKTREE").then(|| "true".to_owned());
         assert_eq!(interval_from(copy), None);
+    }
+
+    #[tokio::test]
+    async fn nobody_is_woken_while_work_is_held_back() {
+        let w = World::new().await;
+        w.set_timer(TEN_MINUTES).await;
+        let (store, drain) = (w.state.store.clone(), w.state.drain.clone());
+        drain.set(Some(Drain::new(None, false)));
+        let every = Duration::from_millis(10);
+        let stop = CancellationToken::new();
+        let watching = tokio::spawn(watch(store.clone(), drain.clone(), every, stop.clone()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(store.agents_with_queued_runs().await.unwrap().is_empty());
+        drain.set(None);
+        let woken = async {
+            while store.agents_with_queued_runs().await.unwrap().is_empty() {
+                tokio::time::sleep(every).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), woken)
+            .await
+            .unwrap();
+        stop.cancel();
+        watching.await.unwrap();
+        let woken = store.agents_with_queued_runs().await.unwrap();
+        assert_eq!(woken, [(w.writer, true)]);
     }
 
     #[tokio::test]

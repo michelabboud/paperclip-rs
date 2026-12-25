@@ -14,8 +14,12 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use paperclip_db::channel_posts::{NewPost, Posted};
+use paperclip_db::channels::ChannelRef;
+use paperclip_db::program_changes::ProgramChange;
 use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::task_batches::{BatchMade, BatchOnce, BatchTasks};
 use paperclip_db::task_blockers::TaskStop;
+use paperclip_db::task_claims::Expected;
 use paperclip_db::task_workspace::TaskWorkspaceChange;
 use paperclip_db::tree_control::TreeControlActor;
 use paperclip_db::{IssueCreator, IssueUpdate, NewComment, NewIssue, StoreError};
@@ -29,11 +33,13 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
-use crate::routes_agent_instructions::said;
+use crate::routes_agent_instructions::{parsed, said};
 use crate::routes_attachments::{files_in, forget_files};
 use crate::routes_inbox_agent_policy::inbox_target;
 use crate::routes_privacy::note_change;
-use crate::routes_program_posts::{answer_view, event_actor};
+use crate::routes_program_posts::{answer_view, asked, event_actor};
+use crate::routes_program_tasks;
+use crate::routes_task_handling;
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{
     blank_hidden_references, blank_hidden_runs, issue_readable, read_scope,
@@ -44,6 +50,7 @@ use crate::services::post_schemas::{checked_blocks, in_words, said_blocks};
 use crate::services::program_labels;
 use crate::services::programs::{Caller, Program, scope_denied};
 use crate::services::task_blockers::{self, Blockers};
+use crate::services::task_data::{self, ChangedData, NewData};
 use crate::services::task_giving::Given;
 use crate::services::task_watchdogs::WatchdogBody;
 use crate::services::trust_preset::{
@@ -206,6 +213,13 @@ async fn issue_response(
     ))
 }
 
+/// Show where a task is filed and what data it has.
+fn show_data(value: &mut Value, data: Option<&Value>) {
+    for (name, one) in data.and_then(Value::as_object).into_iter().flatten() {
+        value[name] = one.clone();
+    }
+}
+
 pub(crate) async fn issue_value(
     state: &AppState,
     actor: &Actor,
@@ -215,6 +229,8 @@ pub(crate) async fn issue_value(
         .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
     let workspace = state.store.task_workspace(issue.id).await?;
     workspace_policy::show_on(&mut value, &workspace);
+    let data = state.store.data_of_tasks(&[issue.id]).await?;
+    show_data(&mut value, data.get(&issue.id));
     let monitor = state.store.task_monitor(issue.id).await?;
     if monitor.as_ref().is_some_and(|monitor| monitor.is_scheduled) {
         // Whoever sends back what they see is to lose nothing of it.
@@ -360,6 +376,8 @@ pub(crate) struct CreateIssueBody {
     #[serde(default)]
     block_parent_until_done: bool,
     watchdog: Option<WatchdogBody>,
+    #[serde(flatten)]
+    data: NewData,
 }
 
 /// A description with what has to be fulfilled (TS
@@ -430,9 +448,14 @@ struct PatchIssueBody {
     execution_workspace_id: Option<Value>,
     workspace_selection: Option<Value>,
     inherit_execution_workspace_from_issue_id: Option<Value>,
-    /// Only if nobody took the task since its claims counted so many.
+    #[serde(flatten)]
+    data: ChangedData,
+    /// Only if the task is still so.
     #[serde(skip)]
-    claims: Option<i64>,
+    expected: Expected,
+    /// What only programs change.
+    #[serde(skip)]
+    program: Option<ProgramChange>,
 }
 
 /// Present-null → `Some(None)`; present value → `Some(Some(v))`;
@@ -504,6 +527,11 @@ pub(crate) struct CommentBody {
     /// Stop what its agent does now, so that it hears this at once.
     #[serde(default)]
     interrupt: bool,
+    /// Data that comes with it.
+    schema_blocks: Option<Vec<Value>>,
+    /// Labels, where a comment comes with a change.
+    #[serde(skip)]
+    labels: Option<BTreeMap<String, String>>,
     #[serde(flatten)]
     more: ProgramWords,
     /// Of `more`, once it is known who says it.
@@ -584,9 +612,15 @@ impl PatchIssueBody {
     fn take_comment(&mut self) -> Result<Option<CommentBody>, ApiError> {
         let (files, asked) = (self.attachment_ids.take(), self.on_behalf_of_user_id.take());
         let id = self.comment_client_request_id.take();
+        let labels = self.data.comment_kv_labels.take();
+        let schema_blocks = self.data.comment_schema_blocks.take();
         let Some(text) = self.comment.take().filter(|text| !text.trim().is_empty()) else {
             for (is_there, why) in [
                 (files.is_some(), "Attachment ids require a comment"),
+                (
+                    labels.is_some() || schema_blocks.is_some(),
+                    "commentKvLabels and commentSchemaBlocks require a comment",
+                ),
                 (self.resume, "Follow-up intent requires a comment"),
                 (
                     self.interrupt,
@@ -608,6 +642,8 @@ impl PatchIssueBody {
             reopen: self.reopen,
             resume: self.resume,
             interrupt: self.interrupt,
+            labels,
+            schema_blocks,
             ..CommentBody::default()
         }))
     }
@@ -623,6 +659,8 @@ impl PatchIssueBody {
             && self.visibility.is_none()
             && self.blocked_by_issue_ids.is_none()
             && self.execution_policy.is_none()
+            && self.program.is_none()
+            && self.data.is_empty()
             && !self.changes_workspace()
     }
 
@@ -676,12 +714,19 @@ struct ActivityBody {
 
 async fn list_issues(
     State(state): State<AppState>,
-    actor: Actor,
+    caller: Caller,
     Path(cid): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
-    actor.require_company(cid)?;
+    if routes_program_tasks::is_for_a_program(&caller, &query) {
+        let told = routes_program_tasks::list(&state, &caller, cid, query).await?;
+        return Ok(json_response(StatusCode::OK, told));
+    }
+    caller.actor.require_company(cid)?;
+    let chosen = task_data::chosen(&state, &caller, cid, &asked(query.clone())).await?;
+    let actor = caller.actor;
+    let query: HashMap<String, String> = query.into_iter().collect();
     let status = match query.get("status") {
         Some(raw) => Some(
             IssueStatus::from_str(raw.trim())
@@ -698,17 +743,22 @@ async fn list_issues(
     };
     let scope =
         read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
-    let issues = state
+    let mut issues = state
         .store
-        .list_readable_issues(cid, &scope, status, assignee, None)
+        .list_readable_issues(cid, &scope, status, assignee, (None, chosen.is_some()))
         .await
         .map_err(ApiError::from)?;
+    if let Some(chosen) = chosen {
+        issues.retain(|issue| chosen.contains(&issue.id));
+    }
+    let ids: Vec<Uuid> = issues.iter().map(|issue| issue.id).collect();
+    let data = state.store.data_of_tasks(&ids).await?;
     let mut values = Vec::with_capacity(issues.len());
     for issue in &issues {
-        values.push(
-            serde_json::to_value(issue)
-                .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?,
-        );
+        let mut value = serde_json::to_value(issue)
+            .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
+        show_data(&mut value, data.get(&issue.id));
+        values.push(value);
     }
     redact_issue_references(&state.store, &actor, cid, &mut values).await?;
     Ok(json_response(StatusCode::OK, Value::Array(values)))
@@ -728,24 +778,30 @@ async fn sync_issue_references(
     source_record_id: &str,
     text: &str,
 ) -> Result<(), ApiError> {
-    let issues = state
-        .store
-        .list_issues(company_id, None, None)
-        .await
-        .map_err(ApiError::from)?;
-    let company_issues: Vec<(Uuid, String)> = issues
-        .iter()
-        .filter_map(|issue| {
-            issue
-                .identifier
-                .as_ref()
-                .filter(|identifier| !identifier.is_empty())
-                .map(|identifier| (issue.id, identifier.clone()))
-        })
-        .collect();
+    let known = named_tasks(state, company_id).await?;
+    let source = (source_kind, source_record_id);
+    sync_references_to(state, &known, (company_id, source_issue_id), source, text).await
+}
+
+/// All tasks of a company by which they can be named in a text.
+async fn named_tasks(state: &AppState, company: Uuid) -> Result<Vec<(Uuid, String)>, ApiError> {
+    let issues = state.store.list_issues(company, None, None).await?;
+    Ok(issues
+        .into_iter()
+        .filter_map(|issue| Some((issue.id, issue.identifier.filter(|name| !name.is_empty())?)))
+        .collect())
+}
+
+async fn sync_references_to(
+    state: &AppState,
+    known: &[(Uuid, String)],
+    (company_id, source_issue_id): (Uuid, Uuid),
+    (source_kind, source_record_id): (&str, &str),
+    text: &str,
+) -> Result<(), ApiError> {
     let targets = crate::routes_mcp4::issue_references::extract_reference_targets(
         text,
-        &company_issues,
+        known,
         source_issue_id,
     );
     state
@@ -786,25 +842,25 @@ pub(crate) async fn sync_issue_title_description(
     state: &AppState,
     issue: &Issue,
 ) -> Result<(), ApiError> {
-    let record_id = issue.id.to_string();
-    sync_issue_references(
-        state,
-        issue.company_id,
-        issue.id,
-        "title",
-        &record_id,
-        &issue.title,
-    )
-    .await?;
-    sync_issue_references(
-        state,
-        issue.company_id,
-        issue.id,
-        "description",
-        &record_id,
-        issue.description.as_deref().unwrap_or_default(),
-    )
-    .await
+    let known = named_tasks(state, issue.company_id).await?;
+    sync_words_of(state, issue, &known).await
+}
+
+async fn sync_words_of(
+    state: &AppState,
+    issue: &Issue,
+    known: &[(Uuid, String)],
+) -> Result<(), ApiError> {
+    let record = issue.id.to_string();
+    let on = (issue.company_id, issue.id);
+    let description = issue.description.as_deref().unwrap_or_default();
+    for (kind, text) in [
+        ("title", issue.title.as_str()),
+        ("description", description),
+    ] {
+        sync_references_to(state, known, on, (kind, record.as_str()), text).await?;
+    }
+    Ok(())
 }
 
 /// What a task waits for steers other work.
@@ -834,8 +890,52 @@ async fn create_issue_inner(
     parent_override: Option<Uuid>,
     body: CreateIssueBody,
 ) -> Result<Issue, ApiError> {
-    let ready = ready_issue(state, actor, company_id, parent_override, body).await?;
-    save_issue(state, actor, ready).await
+    let ready = ready_with_data(state, actor, company_id, parent_override, body).await?;
+    let Some(post) = &ready.creator.post else {
+        return save_issue(state, actor, ready).await;
+    };
+    let is_there = match &post.channel {
+        Some(path) => {
+            let at = ChannelRef::Path(path.clone());
+            let there = state.store.channel(company_id, &at, &post.scope);
+            there.await?.is_some()
+        }
+        None => true,
+    };
+    let issue = save_issue(state, actor, ready).await?;
+    if !is_there {
+        tell_of_channel(state, actor, &issue).await?;
+    }
+    Ok(issue)
+}
+
+/// A new task that may be made, with its labels, its data and its channel.
+pub(crate) async fn ready_with_data(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    parent: Option<Uuid>,
+    mut body: CreateIssueBody,
+) -> Result<ReadyIssue, ApiError> {
+    let data = std::mem::take(&mut body.data);
+    let words = body.description.clone();
+    let ready = ready_issue(state, actor, company, parent, body).await?;
+    let post = task_data::of_new(state, actor, company, data, words.as_deref()).await?;
+    Ok(match post {
+        Some(post) => ready.posted(post),
+        None => ready,
+    })
+}
+
+/// Tell that the channel of a task was just made for it.
+async fn tell_of_channel(state: &AppState, actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
+    let company = issue.company_id;
+    let task = state.store.program_task(company, issue.id).await?;
+    if let Some((id, path)) = task.channel {
+        let (on, details) = (("channel", id), json!({ "path": path }));
+        note_change(state, actor, company, "channel.created", on, &details).await;
+    }
+    Ok(())
 }
 
 /// A new task that may be made.
@@ -874,6 +974,27 @@ impl ReadyIssue {
     pub(crate) fn posted(mut self, post: NewPost) -> Self {
         self.creator.post = Some(post);
         self
+    }
+
+    /// The same, which waits for these that are made together with it.
+    pub(crate) fn after(mut self, tasks: &[Uuid]) -> Result<Self, ApiError> {
+        if tasks.is_empty() {
+            return Ok(self);
+        }
+        if self.creator.trust.is_some() {
+            return Err(refuse_to_block());
+        }
+        self.blockers.wait_for(tasks);
+        self.new.blocked_by_issue_ids.extend(tasks);
+        Ok(self)
+    }
+
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub(crate) fn agent(&self) -> Option<Uuid> {
+        self.new.assignee_agent_id
     }
 }
 
@@ -1088,33 +1209,80 @@ pub(crate) async fn save_new_issue(
     actor: &Actor,
     ready: ReadyIssue,
 ) -> Result<(Issue, bool), ApiError> {
-    let ReadyIssue {
-        id,
-        company: company_id,
-        new,
-        creator,
-        blockers,
-        is_child,
-    } = ready;
+    let (company, id) = (ready.company, ready.id);
+    let (new, creator) = (&ready.new, &ready.creator);
     let trust = creator.trust.as_ref();
     let store = &state.store;
     let issue = match &creator.post {
         None => {
-            let saved = store.create_issue_stamped(company_id, id, trust, &new, &creator);
+            let saved = store.create_issue_stamped(company, id, trust, new, creator);
             saved.await?
         }
         Some(_) => {
-            let saved = store.create_post(company_id, id, &new, &creator);
+            let saved = store.create_post(company, id, new, creator);
             match posted(saved.await?)? {
                 (issue, true) => {
-                    state.log_bell.ring(company_id);
+                    state.log_bell.ring(company);
                     issue
                 }
                 before => return Ok(before),
             }
         }
     };
-    let is_mere_post = creator.post.is_some() && issue.status == IssueStatus::Backlog;
+    tell_of_new(state, actor, &issue, &ready).await;
+    sync_issue_title_description(state, &issue).await?;
+    Ok((issue, true))
+}
+
+/// Make all of these or none, where each waits only for those before it.
+/// `names` is kept for who asks again with the same key.
+pub(crate) async fn save_new_issues(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    all: &[ReadyIssue],
+    (once, names): (Option<&BatchOnce>, &BatchTasks),
+) -> Result<BatchMade, ApiError> {
+    let new: Vec<_> = all
+        .iter()
+        .map(|ready| (ready.id, &ready.new, &ready.creator))
+        .collect();
+    let made = state.store.create_batch(company, &new, once, names).await?;
+    if let BatchMade::New(issues) = &made {
+        state.log_bell.ring(company);
+        for (issue, ready) in issues.iter().zip(all) {
+            tell_of_new(state, actor, issue, ready).await;
+        }
+        // They are there, and who asked would else make them again.
+        let synced = async {
+            let known = named_tasks(state, company).await?;
+            for issue in issues {
+                if let Err(err) = sync_words_of(state, issue, &known).await {
+                    tracing::error!(%err, issue = %issue.id, "which tasks it names is not known");
+                }
+            }
+            Ok::<_, ApiError>(())
+        };
+        if let Err(err) = synced.await {
+            tracing::error!(%err, "which tasks new ones name is not known");
+        }
+    }
+    Ok(made)
+}
+
+/// Tell of a task that was just made.
+async fn tell_of_new(state: &AppState, actor: &Actor, issue: &Issue, ready: &ReadyIssue) {
+    let ReadyIssue {
+        company: company_id,
+        new,
+        creator,
+        blockers,
+        is_child,
+        ..
+    } = ready;
+    let company_id = *company_id;
+    let is_in_channel = (creator.post.as_ref()).is_some_and(|post| post.channel.is_some());
+    let is_mere_post = is_in_channel && issue.status == IssueStatus::Backlog;
     let action = match is_child {
         true => "issue.child_created",
         false if is_mere_post => "channel.post_created",
@@ -1135,19 +1303,15 @@ pub(crate) async fn save_new_issue(
     let entity = ("issue", issue.id);
     note_change(state, actor, company_id, action, entity, &details).await;
     if !blockers.named.is_empty() {
-        task_blockers::file(state, actor, &issue, &blockers).await;
+        task_blockers::file(state, actor, issue, blockers).await;
     }
     if let Some(parent) = new.parent_id.filter(|_| creator.blocks_parent) {
         task_blockers::file_one_more(state, actor, (company_id, parent), issue.id).await;
     }
-    // RS1: sync title + description references for the new issue.
-    let synced = sync_issue_title_description(state, &issue).await;
-    task_wakes::created(state, actor, &issue).await;
+    task_wakes::created(state, actor, issue).await;
     if creator.watchdog.is_some() {
-        task_watchdogs::note_new(state, actor, &issue).await;
+        task_watchdogs::note_new(state, actor, issue).await;
     }
-    synced?;
-    Ok((issue, true))
 }
 
 /// What of a task is different, for the feed: from what to what, and only
@@ -1213,21 +1377,32 @@ pub(crate) async fn create_issue(
 
 async fn get_issue(
     State(state): State<AppState>,
-    actor: Actor,
+    caller: Caller,
     Path(reference): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> HandlerResult {
-    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
-    issue_response(&state, &actor, StatusCode::OK, &issue).await
+    if caller.is_limited() || query.get("view").is_some_and(|view| view == "thread") {
+        let told = routes_program_tasks::thread(&state, &caller, &reference).await?;
+        return Ok(json_response(StatusCode::OK, told));
+    }
+    let actor = &caller.actor;
+    let issue = load_issue_by_ref(&state, actor, &reference).await?;
+    issue_response(&state, actor, StatusCode::OK, &issue).await
 }
 
 async fn patch_issue(
     State(state): State<AppState>,
-    actor: Actor,
+    caller: Caller,
     Path(id): Path<String>,
-    Json(body): Json<PatchIssueBody>,
+    Json(body): Json<Value>,
 ) -> HandlerResult {
+    if routes_task_handling::is_for_a_program(&caller, &body) {
+        let told = routes_task_handling::change(state, caller, &id, body).await?;
+        return Ok(json_response(StatusCode::OK, told));
+    }
+    let body: PatchIssueBody = parsed(body)?;
     // Else a task could be changed and nobody told of it.
-    to_the_end(change_issue(state, actor, id, body)).await
+    to_the_end(change_issue(state, caller.actor, id, body)).await
 }
 
 /// The same for others that change a task, who say it as people do.
@@ -1236,11 +1411,13 @@ pub(crate) async fn change_task(
     actor: &Actor,
     id: Uuid,
     change: Value,
-    claims: Option<i64>,
+    expected: impl Into<Expected>,
+    program: Option<ProgramChange>,
 ) -> Result<(), ApiError> {
     let change = serde_json::from_value::<PatchIssueBody>(change);
     let mut change = change.map_err(|err| ApiError::internal(err.to_string()))?;
-    change.claims = claims;
+    change.expected = expected.into();
+    change.program = program;
     change_issue(state.clone(), actor.clone(), id.to_string(), change)
         .await
         .map(|_| ())
@@ -1259,6 +1436,7 @@ async fn change_issue(
         && let Some(comment) = comment
     {
         // That is allowed on more tasks than changing them.
+        let comment = with_data(&state, &actor, issue.company_id, comment).await?;
         let said = speak(&state, &actor, &issue, comment).await?;
         let now = state.store.get_issue(id).await?;
         let mut value = issue_value(&state, &actor, &now).await?;
@@ -1315,6 +1493,17 @@ async fn change_issue(
         return Err(validation("issue can only have one assignee"));
     }
     task_giving::may_change(&state, &actor, &issue).await?;
+    let data = std::mem::take(&mut body.data);
+    let words = body.description.as_ref();
+    let data = task_data::of_change(&state, &actor, &issue, data, words).await?;
+    body.program = match (body.program.take(), data) {
+        // Programs say all else in their own way.
+        (Some(program), Some(data)) => Some(ProgramChange {
+            blocks: data.blocks,
+            ..program
+        }),
+        (program, data) => program.or(data),
+    };
     let private = parse_private(body.visibility.as_deref())?;
     // The agent on a task may close it to others, never open it.
     let is_own = require_assignee_actor(&actor, &issue).is_ok();
@@ -1436,6 +1625,7 @@ async fn change_issue(
     }
     let said = match comment {
         Some(comment) => {
+            let comment = with_data(&state, &actor, issue.company_id, comment).await?;
             let ready = ready_comment(&state, &actor, &issue, comment).await?;
             // An agent is asked about the task it has, not the one it hands on.
             let of = match actor {
@@ -1456,12 +1646,39 @@ async fn change_issue(
         }
         None => None,
     };
+    let ends = status == Some(IssueStatus::Done) && issue.status != IssueStatus::Done;
+    if ends && matches!(actor, Actor::Agent { .. }) {
+        let changed = body.program.as_ref();
+        let asked = match changed.and_then(|change| change.demand.as_ref()) {
+            Some(demand) => demand.schema.clone(),
+            None => {
+                let task = state.store.program_task(issue.company_id, id).await?;
+                task.result_schema
+            }
+        };
+        if let Some(asked) = &asked {
+            let mut given = Vec::new();
+            if let Some(blocks) = changed.and_then(|change| change.blocks.as_ref()) {
+                given.extend_from_slice(blocks.brought());
+            }
+            if let Some(words) = said.as_ref().and_then(|(ready, _)| ready.program.as_ref()) {
+                given.extend_from_slice(&words.blocks);
+            }
+            task_data::require_result(&state, &actor, &issue, asked, &given).await?;
+        }
+        // Nobody asks for something else until it is saved.
+        body.expected.demand = Some(asked);
+    } else if status == Some(IssueStatus::Done) && matches!(actor, Actor::Agent { .. }) {
+        // It was done already. Whoever takes it up again meanwhile is heard.
+        body.expected.status.get_or_insert(IssueStatus::Done);
+    }
     let has_other_fields = body.title.is_some()
         || body.description.is_some()
         || priority.is_some()
         || assignee_agent_id.is_some()
         || assignee_user_id.is_some()
-        || private.is_some();
+        || private.is_some()
+        || body.program.is_some();
     if has_other_fields {
         // Of whom nothing can be said, the words show no drafts.
         let context = IssueTrustContext {
@@ -1483,7 +1700,8 @@ async fn change_issue(
                     assignee_user_id,
                     private,
                     assign_only_open: reassigned && private.is_none() && issue.visibility == "open",
-                    claims: body.claims,
+                    expected: body.expected.clone(),
+                    program: body.program.clone(),
                     by: IssueCreator {
                         wrote: trust.is_some(),
                         trust: trust.flatten(),
@@ -1516,13 +1734,12 @@ async fn change_issue(
         if let Some(blockers) = &blockers {
             task_blockers::save(&state, &actor, &issue, blockers).await?;
         }
-        // To take it from somebody ends their claim, which counts too.
-        let claims = body.claims.filter(|_| !has_other_fields);
+        let expected = &body.expected;
         if status == Some(IssueStatus::Cancelled) {
             // The outgoing assignee can still be running after releasing checkout.
             if let Some(run_id) = state
                 .store
-                .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id, claims)
+                .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id, expected)
                 .await?
             {
                 heartbeat::signal_cancel(&run_id);
@@ -1534,15 +1751,9 @@ async fn change_issue(
                 None
             };
             let store = &state.store;
-            match claims {
-                Some(claims) => {
-                    let set = store.set_unclaimed_status(id, new_status, stamp, claims);
-                    set.await?;
-                }
-                None => {
-                    store.set_issue_status(id, new_status, stamp).await?;
-                }
-            }
+            store
+                .set_expected_status(id, new_status, stamp, expected)
+                .await?;
         }
         if workspace != TaskWorkspaceChange::default() {
             let store = &state.store;
@@ -1621,6 +1832,9 @@ async fn change_issue(
     let changed = workspace.changed(&saved);
     if !changed.is_empty() {
         details["changedWorkspace"] = json!(changed);
+    }
+    if let Some(program) = &body.program {
+        details["changedFields"] = json!(program.fields());
     }
     let entity = ("issue", id);
     let company_id = issue.company_id;
@@ -1986,7 +2200,7 @@ async fn release_issue(
 /// Reader-relative comment exposure (Phase 11 S1.4): denied
 /// readers answer 403; standard readers redact quarantined
 /// bodies (`sourceTrust` projection per S1.6.5 / migration 0029).
-async fn comment_exposure(
+pub(crate) async fn comment_exposure(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -2308,15 +2522,33 @@ async fn create_comment(
     to_the_end(say(state, caller, id, body)).await
 }
 
-async fn say(state: AppState, caller: Caller, id: String, body: CommentBody) -> HandlerResult {
+async fn say(state: AppState, caller: Caller, id: String, mut body: CommentBody) -> HandlerResult {
+    // The board has these labels too.
+    let labels = body.more.kv_labels.take();
     if body.more.is_there() || caller.is_program() {
+        body.more.kv_labels = labels;
         return answer(state, caller, id, body).await;
     }
+    body.labels = labels;
     let actor = caller.actor;
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
+    let body = with_data(&state, &actor, issue.company_id, body).await?;
     let said = speak(&state, &actor, &issue, body).await?;
     Ok(json_response(StatusCode::CREATED, said))
+}
+
+/// A comment of the board with the data that is in it.
+async fn with_data(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    mut body: CommentBody,
+) -> Result<CommentBody, ApiError> {
+    let said = (body.labels.take(), body.schema_blocks.take());
+    let text = body.body.as_deref().unwrap_or_default();
+    body.program = task_data::of_comment(state, actor, company, said, text).await?;
+    Ok(body)
 }
 
 /// A program answers on a task, and is told so in its own way.
@@ -2333,7 +2565,8 @@ async fn answer(
         return Err(scope_denied("Scoped credentials can only say something"));
     }
     let more = std::mem::take(&mut body.more);
-    let blocks = said_blocks(more.blocks, more.schema)?;
+    let blocks = more.blocks.or(body.schema_blocks.take());
+    let blocks = said_blocks(blocks, more.schema)?;
     let blocks = checked_blocks(&state, issue.company_id, &blocks).await?;
     let mut labels = more.labels.unwrap_or_default();
     labels.extend(more.kv_labels.unwrap_or_default());
@@ -2420,17 +2653,14 @@ pub(crate) async fn program_task(
 ) -> Result<(Issue, Program), ApiError> {
     let issue = load_issue_by_ref(state, &caller.actor, named.trim()).await?;
     let company = issue.company_id;
-    let program = caller.known(state, company, Some(action)).await?;
+    let program = caller.known(state, company, None).await?;
     let task = state.store.program_task(company, issue.id).await?;
-    match &task.channel {
-        Some((_, channel)) => program.require_channel(channel)?,
-        None if !program.is_everywhere() => {
-            return Err(scope_denied(
-                "Caller scopes do not allow tasks that are in no channel",
-            ));
-        }
-        None => {}
+    let channel = task.channel.as_ref().map(|(_, path)| path.as_str());
+    if !program.reaches(channel) {
+        // Where it is instead is not for this key.
+        return Err(scope_denied("Caller scopes do not allow this task"));
     }
+    program.require(action)?;
     Ok((issue, program))
 }
 
@@ -3030,6 +3260,12 @@ async fn create_cost_event(
         Actor::Board { .. } => body_agent_id,
         Actor::None => return Err(ApiError::unauthorized("authentication required")),
     };
+    let key = body.idempotency_key.as_deref().unwrap_or_default();
+    if paperclip_db::run_costs::is_of_run(key) {
+        return Err(validation(
+            "The heartbeat idempotency namespace is reserved for run receipts",
+        ));
+    }
     // M9: caps. amountCents <= 10_000_000 ($100k); amountSubCents <= 1e14.
     const MAX_AMOUNT_CENTS: f64 = 10_000_000.0;
     const MAX_AMOUNT_SUB_CENTS: i64 = 100_000_000_000_000;
@@ -3097,6 +3333,10 @@ async fn create_cost_event(
     let output_tokens = body.output_tokens.unwrap_or(0);
     if input_tokens < 0 || cached_input_tokens < 0 || output_tokens < 0 {
         return Err(validation("token counts must not be negative"));
+    }
+    let most = paperclip_db::run_costs::MOST_TOKENS;
+    if input_tokens > most || cached_input_tokens > most || output_tokens > most {
+        return Err(validation("token counts exceed the maximum allowed"));
     }
     let event = CostEvent {
         id: new_id(),
@@ -6056,12 +6296,8 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn tries(&self, by: &Actor, task: Uuid, body: Value) -> HandlerResult {
-            let (task, body) = (
-                Path(task.to_string()),
-                serde_json::from_value(body).unwrap(),
-            );
-            let state = State(self.state.clone());
-            patch_issue(state, by.clone(), task, Json(body)).await
+            let (state, task) = (State(self.state.clone()), Path(task.to_string()));
+            patch_issue(state, plain(by), task, Json(body)).await
         }
 
         /// What was said on a task, the oldest first.

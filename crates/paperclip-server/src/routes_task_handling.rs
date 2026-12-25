@@ -3,15 +3,16 @@
 //! give them to agents, cancel and reopen them, and have them wait for others.
 //! Handing off is with the claims, as it ends one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use paperclip_db::board_events::{EventActor, LabelChange, ProgramComment, event_cursor};
-use paperclip_db::task_claims::{ClaimEnd, Moving, WorkOn};
-use paperclip_domain::{Issue, IssueStatus};
+use paperclip_db::program_changes::ProgramChange;
+use paperclip_db::task_claims::{ClaimEnd, Expected, Moving, NewDemand, WorkOn};
+use paperclip_domain::{Issue, IssuePriority, IssueStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -24,13 +25,15 @@ use crate::routes_issues::{
     CommentBody, ReadyComment, change_task, file_comment, load_issue_by_ref, program_task,
     ready_comment, refuse_to_block, require_trust_of,
 };
-use crate::routes_program_channels::agent_meant;
+use crate::routes_program_channels::{agent_meant, project_meant};
 use crate::routes_program_posts::{event_actor, filed_view, wrong};
 use crate::routes_task_claims::{
-    Ending, claim_refused, filled, lost, may_work_on, proof, task_paused,
+    Ending, claim_refused, filled, label_change, lost, may_move, may_work_on, other_demand, proof,
+    task_paused,
 };
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{issue_creator, require_read_scope};
+use crate::services::post_schemas::known_schema;
 use crate::services::program_labels::MOST_LABELS;
 use crate::services::programs::{Caller, Program};
 use crate::services::{task_blockers, task_wakes};
@@ -202,7 +205,15 @@ async fn assign(
     }
     let claims = (!body.force).then_some(work.epoch);
     to_the_end(async move {
-        change_task(&doing.state, doing.actor(), doing.issue.id, change, claims).await?;
+        change_task(
+            &doing.state,
+            doing.actor(),
+            doing.issue.id,
+            change,
+            claims,
+            None,
+        )
+        .await?;
         let after = doing.state.store.get_issue(doing.issue.id).await?;
         let payload = json!({ "assigneeAgentId": agent, "status": after.status });
         doing.tell("task.assigned", payload, says).await;
@@ -267,7 +278,15 @@ async fn cancel(
     let claims = (!body.force).then_some(work.epoch);
     to_the_end(async move {
         let change = json!({ "status": IssueStatus::Cancelled });
-        change_task(&doing.state, doing.actor(), doing.issue.id, change, claims).await?;
+        change_task(
+            &doing.state,
+            doing.actor(),
+            doing.issue.id,
+            change,
+            claims,
+            None,
+        )
+        .await?;
         doing.tell("task.cancelled", json!({}), says).await;
         doing.view().await
     })
@@ -339,7 +358,15 @@ async fn reopen(
         if before != status {
             let change = json!({ "status": status });
             let claims = Some(work.epoch);
-            change_task(&doing.state, doing.actor(), doing.issue.id, change, claims).await?;
+            change_task(
+                &doing.state,
+                doing.actor(),
+                doing.issue.id,
+                change,
+                claims,
+                None,
+            )
+            .await?;
         }
         let payload = json!({ "previousStatus": before, "status": status });
         doing.tell("task.reopened", payload, says).await;
@@ -357,10 +384,8 @@ async fn shown(doing: &Doing, ids: Vec<Uuid>) -> Result<Vec<Value>, ApiError> {
     let mut views = Vec::new();
     for id in ids.into_iter().filter(|id| readable.contains(id)) {
         let task = store.program_task(company, id).await?;
-        if is_in_reach(
-            &doing.program,
-            task.channel.as_ref().map(|(_, path)| path.as_str()),
-        ) {
+        let channel = task.channel.as_ref().map(|(_, path)| path.as_str());
+        if doing.program.reaches(channel) {
             views.push(json!({
                 "id": task.id,
                 "identifier": task.identifier.unwrap_or_else(|| task.id.to_string()),
@@ -370,14 +395,6 @@ async fn shown(doing: &Doing, ids: Vec<Uuid>) -> Result<Vec<Value>, ApiError> {
         }
     }
     Ok(views)
-}
-
-/// Whether the key of a program is for tasks in this channel, or in none.
-fn is_in_reach(program: &Program, channel: Option<&str>) -> bool {
-    match channel {
-        Some(channel) => program.may_use(channel),
-        None => program.is_everywhere(),
-    }
 }
 
 async fn dependencies_view(doing: &Doing) -> Result<Json<Value>, ApiError> {
@@ -439,10 +456,8 @@ async fn meant(doing: &Doing, names: &[String]) -> Result<BTreeSet<Uuid>, ApiErr
         }
         let store = &doing.state.store;
         let place = store.program_task(task.company_id, task.id).await?.channel;
-        if !is_in_reach(
-            &doing.program,
-            place.as_ref().map(|(_, path)| path.as_str()),
-        ) {
+        let place = place.as_ref().map(|(_, path)| path.as_str());
+        if !doing.program.reaches(place) {
             return Err(missing());
         }
         ids.insert(task.id);
@@ -545,6 +560,205 @@ async fn change_dependencies(
     .await
 }
 
+/// Whether a task is changed here as programs do, and not as on the board. A
+/// key that may do everything keeps the answer of the board.
+pub(crate) fn is_for_a_program(caller: &Caller, change: &Value) -> bool {
+    caller.is_limited()
+        || caller.profile.is_some()
+        || ["labels", "for", "resultSchema"]
+            .iter()
+            .any(|name| change.get(name).is_some())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChangeBody {
+    status: Option<IssueStatus>,
+    priority: Option<IssuePriority>,
+    /// These are added, and the others stay.
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    kv_labels: BTreeMap<String, String>,
+    #[serde(rename = "for")]
+    to: Option<String>,
+    #[serde(default, deserialize_with = "said")]
+    assignee_agent_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "said")]
+    result_schema: Option<Option<String>>,
+    #[serde(default, deserialize_with = "said")]
+    project_id: Option<Option<String>>,
+    scope: Option<String>,
+    title: Option<String>,
+    #[serde(default, deserialize_with = "said")]
+    description: Option<Option<String>>,
+}
+
+/// Whether a task is shown among all of the company from now on.
+pub(crate) fn scope_change(
+    is_agent: bool,
+    now: &str,
+    said: Option<&str>,
+) -> Result<Option<bool>, ApiError> {
+    let on_board = match said {
+        None => return Ok(None),
+        Some("board") => true,
+        Some("channel") => false,
+        Some(_) => return Err(ApiError::validation("scope must be board or channel")),
+    };
+    if on_board == (now == "board") {
+        return Ok(None);
+    }
+    if is_agent {
+        return Err(ApiError::forbidden("Agents cannot change issue scope"));
+    }
+    Ok(Some(on_board))
+}
+
+/// Change a task, or make one of what was only said in a channel (P65; TS
+/// `PATCH /issues/:id` in `routes/headless-channels-schemas.ts`).
+pub(crate) async fn change(
+    state: AppState,
+    caller: Caller,
+    named: &str,
+    mut change: Value,
+) -> Result<Value, ApiError> {
+    // Whoever has it ends that where claims end.
+    if let Some(change) = change.as_object_mut() {
+        change.remove("claimToken");
+    }
+    let body: ChangeBody = parsed(change)?;
+    let before = load_issue_by_ref(&state, &caller.actor, named).await?;
+    let is_taken_up =
+        before.status == IssueStatus::Backlog && body.status == Some(IssueStatus::Todo);
+    // To change a task takes more than to make one.
+    let action = if is_taken_up { "tasks.create" } else { "write" };
+    let doing = Doing::begin(state, caller, named, action).await?;
+    let (issue, store) = (&doing.issue, &doing.state.store);
+    let company = issue.company_id;
+    if issue.status != before.status {
+        return Err(ApiError::conflict("Somebody changed this task meanwhile"));
+    }
+    let next = body.status.filter(|status| *status != issue.status);
+    if let Some(IssueStatus::InProgress | IssueStatus::Done) = next {
+        let paused = store.active_issue_tree_pause(company, issue.id);
+        if paused.await?.is_some() {
+            return Err(task_paused());
+        }
+    }
+    let is_agent = matches!(doing.actor(), Actor::Agent { .. });
+    let agent = match (body.assignee_agent_id, body.to) {
+        (Some(None), _) => Some(None),
+        (Some(Some(name)), _) | (None, Some(name)) => {
+            Some(Some(agent_meant(&doing.state, company, name.trim()).await?))
+        }
+        (None, None) => None,
+    };
+    let work = doing.work().await?;
+    let is_moved = body.status.is_some_and(|status| status != issue.status)
+        || agent.is_some_and(|agent| agent != issue.assignee_agent_id);
+    if is_agent && is_moved && work.is_claimed {
+        let why = "Somebody has this task for now. Complete it, give it back or hand it off \
+                   with what shows that it is yours.";
+        return Err(is_at_work(work, why));
+    }
+    may_work_on(&doing.state, doing.actor(), issue, false).await?;
+    let now = store.program_task(company, issue.id).await?;
+    let asked = now.result_schema;
+    let demand = match body.result_schema {
+        Some(Some(name)) => Some(Some(known_schema(&doing.state, company, &name).await?)),
+        said => said,
+    };
+    let demand = demand.filter(|next| *next != asked);
+    if is_agent && demand.is_some() && asked.is_some() {
+        return Err(other_demand());
+    }
+    let asks_for = demand.clone().unwrap_or(asked);
+    if let (Some(IssueStatus::Done), Some(schema)) = (body.status, &asks_for)
+        && is_moved
+    {
+        return Err(ApiError::detailed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("The task asks for a result like '{schema}'. Complete it with that"),
+            "result_schema_validation_failed",
+            json!({ "schema": schema }),
+        ));
+    }
+    let project = match &body.project_id {
+        Some(Some(name)) => Some(Some(
+            project_meant(&doing.state, doing.actor(), company, name).await?,
+        )),
+        Some(None) => Some(None),
+        None => None,
+    };
+    let project = project.filter(|project| *project != issue.project_id);
+    if project.is_some() {
+        // What a project says of trust would no longer hold for the task.
+        may_move(&doing.state, doing.actor(), issue).await?;
+    }
+    let mut labels = body.labels;
+    labels.extend(body.kv_labels);
+    let labels = match labels.is_empty() {
+        true => None,
+        false => Some(label_change(labels, Vec::new(), BTreeMap::new())?),
+    };
+    let program = ProgramChange {
+        by: doing.by(),
+        labels,
+        demand: demand.map(|schema| NewDemand {
+            schema,
+            only_if_none: is_agent,
+        }),
+        on_board: scope_change(is_agent, &now.scope, body.scope.as_deref())?,
+        project,
+        ..ProgramChange::default()
+    };
+    let mut change = json!({});
+    if let Some(status) = body.status {
+        change["status"] = json!(status);
+    }
+    if let Some(priority) = body.priority {
+        change["priority"] = json!(priority);
+    }
+    if let Some(title) = filled(body.title) {
+        change["title"] = json!(title.trim());
+    }
+    if let Some(description) = body.description {
+        change["description"] = json!(description);
+    }
+    if let Some(agent) = agent {
+        change["assigneeAgentId"] = json!(agent);
+        change["assigneeUserId"] = Value::Null;
+    }
+    // A person can take it from who has it, and nobody from who takes it now.
+    let is_exact = is_agent || is_taken_up;
+    let expected = Expected {
+        claims: is_exact.then_some(work.epoch),
+        status: is_exact.then_some(issue.status),
+        demand: Some(asks_for),
+    };
+    to_the_end(async move {
+        let program = Some(program).filter(|program| !program.fields().is_empty());
+        change_task(
+            &doing.state,
+            doing.actor(),
+            doing.issue.id,
+            change,
+            expected,
+            program,
+        )
+        .await?;
+        if is_taken_up {
+            let payload = json!({ "promotedFromBacklog": true });
+            doing.tell("task.created", payload, None).await;
+        } else {
+            doing.state.log_bell.ring(company);
+        }
+        doing.view().await.map(|Json(view)| view)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +802,16 @@ mod tests {
         async fn does(&self, key: &str, task: Uuid, what: &str, body: Value) -> (u16, Value) {
             let at = format!("/api/issues/{task}/{what}");
             asks(&self.w, Some(key), ("POST", &at), body).await
+        }
+
+        async fn changes(&self, key: &str, task: Uuid, change: Value) -> (u16, Value) {
+            asks(
+                &self.w,
+                Some(key),
+                ("PATCH", &format!("/api/issues/{task}")),
+                change,
+            )
+            .await
         }
 
         async fn claims(&self, key: &str) -> (u16, Value) {
@@ -641,6 +865,187 @@ mod tests {
         assert_eq!(taken.1["claimHolderAgentId"], Value::Null);
         let done = json!({ "claimToken": mine["claimToken"] });
         assert_eq!(d.does(&d.tool, task, "claim/complete", done).await.0, 409);
+    }
+
+    #[tokio::test]
+    async fn what_was_said_becomes_a_task() {
+        let d = Desk::new().await;
+        let post = d.files("Broken", "backlog").await;
+        let scopes = json!({ "actions": ["tasks.create"], "channels": ["team/*"] });
+        let key = d.w.limited_key(Some(scopes), None).await;
+        let change = json!({
+            "status": "todo", "priority": "high", "labels": { "a": "1" }, "scope": "board",
+            "resultSchema": "finding@1",
+        });
+        let made = d.changes(&key, post, change).await;
+        assert_eq!(made.0, 200, "{}", made.1);
+        let told = |name: &str| made.1[name].clone();
+        assert_eq!(told("status"), "todo");
+        assert_eq!(told("priority"), "high");
+        assert_eq!(told("scope"), "board");
+        assert_eq!(told("kvLabels"), json!({ "a": "1" }));
+        assert_eq!(told("resultSchemaRef"), "finding@1");
+        let sql = "SELECT event_type FROM board_events WHERE issue_id = ? ORDER BY seq";
+        let kinds: Vec<String> = sqlx::query_scalar(sql)
+            .bind(post.to_string())
+            .fetch_all(d.w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            kinds,
+            [
+                "thread.posted",
+                "labels.changed",
+                "task.created",
+                "task.ready"
+            ]
+        );
+        // It is a task by now, which that key does not change.
+        let again = json!({ "priority": "low" });
+        assert_eq!(d.changes(&key, post, again).await.0, 403);
+        let done = json!({ "status": "done", "labels": { "b": "2" } });
+        assert_eq!(d.changes(&d.ann, post, done).await.0, 422);
+        let more = json!({ "labels": { "b": "2" }, "resultSchema": null, "title": "New" });
+        let more = d.changes(&d.ann, post, more).await;
+        assert_eq!(more.0, 200, "{}", more.1);
+        assert_eq!(more.1["kvLabels"], json!({ "a": "1", "b": "2" }));
+        assert_eq!(more.1["resultSchemaRef"], Value::Null);
+        assert_eq!(more.1["title"], "New");
+    }
+
+    #[tokio::test]
+    async fn an_agent_changes_no_more_than_it_may() {
+        let d = Desk::new().await;
+        let asks_for = json!({ "resultSchema": "finding@1", "for": "Tool" });
+        let given = d.changes(&d.ann, d.task, asks_for).await;
+        assert_eq!(given.0, 200, "{}", given.1);
+        assert_eq!(given.1["assigneeAgentId"], json!(d.agent));
+        for (change, status) in [
+            (json!({ "resultSchema": null }), 403),
+            (json!({ "resultSchema": "test-report@1" }), 403),
+            (json!({ "labels": {}, "scope": "board" }), 403),
+            (json!({ "labels": {}, "scope": "chat" }), 422),
+            (json!({ "labels": {}, "status": "done" }), 422),
+            (json!({ "labels": {}, "other": 1 }), 422),
+            (json!({ "labels": {}, "projectId": "none" }), 404),
+            (json!({ "labels": { "a": "1" } }), 200),
+        ] {
+            let done = d.changes(&d.tool, d.task, change.clone()).await;
+            assert_eq!(done.0, status, "{change}: {}", done.1);
+        }
+        // Who has a task for now ends that with what shows it.
+        let at = format!("/api/companies/{}/tasks/claim", d.w.company);
+        let mine = json!({ "assignee": "me" });
+        let taken = asks(&d.w, Some(&d.tool), ("POST", &at), mine).await;
+        assert_eq!(taken.0, 200, "{}", taken.1);
+        let back = json!({ "labels": {}, "status": "todo" });
+        let back = d.changes(&d.tool, d.task, back).await;
+        assert_eq!((back.0, &back.1["code"]), (409, &json!("task_claimed")));
+    }
+
+    #[tokio::test]
+    async fn a_task_moves_only_between_open_projects() {
+        let d = Desk::new().await;
+        let store = &d.w.state.store;
+        let mut ids = Vec::new();
+        for name in ["Open", "Closed"] {
+            let made = store.create_project(d.w.company, None, name, None).await;
+            ids.push(made.unwrap().id);
+        }
+        let to = |at: usize| json!({ "labels": {}, "projectId": ids[at] });
+        let moved = d.changes(&d.ann, d.task, to(0)).await;
+        assert_eq!(moved.0, 200, "{}", moved.1);
+        assert_eq!(moved.1["projectId"], json!(ids[0]));
+        d.w.run(
+            "UPDATE projects SET visibility = 'private' WHERE id = ?",
+            &[&ids[1].to_string()],
+        )
+        .await;
+        assert!([404, 409].contains(&d.changes(&d.ann, d.task, to(1)).await.0));
+        let gone = "UPDATE projects SET visibility = 'open', archived_at = ? WHERE id = ?";
+        d.w.run(gone, &["2026-01-01T00:00:00.000Z", &ids[1].to_string()])
+            .await;
+        assert_eq!(d.changes(&d.ann, d.task, to(1)).await.0, 409);
+        assert_eq!(d.claims(&d.tool).await.0, 200);
+        let taken = d.changes(&d.ann, d.task, json!({ "labels": {}, "projectId": null }));
+        assert_eq!(taken.await.0, 409);
+        let free = "UPDATE issues SET status = 'blocked' WHERE id = ?";
+        d.w.run(free, &[&d.task.to_string()]).await;
+        let out = json!({ "labels": {}, "projectId": null });
+        let out = d.changes(&d.ann, d.task, out).await;
+        assert_eq!((out.0, &out.1["projectId"]), (200, &Value::Null));
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_trust_moves_its_task_nowhere() {
+        let d = Desk::new().await;
+        let store = &d.w.state.store;
+        let mut ids = Vec::new();
+        for name in ["Strict", "Open"] {
+            let made = store.create_project(d.w.company, None, name, None).await;
+            ids.push(made.unwrap().id);
+        }
+        let bound = json!({
+            "trustPreset": "low_trust_review",
+            "authorizationPolicy": { "trustBoundary": {
+                "mode": "low_trust_review",
+                "companyId": d.w.company,
+                "issueIds": [d.task],
+            } },
+        });
+        let bound = bound.to_string();
+        let given = "UPDATE issues SET assignee_agent_id = ?, project_id = ? WHERE id = ?";
+        let (agent, task) = (d.agent.to_string(), d.task.to_string());
+        d.w.run(given, &[&agent, &ids[0].to_string(), &task]).await;
+        let policy = "UPDATE projects SET execution_workspace_policy = ? WHERE id = ?";
+        d.w.run(policy, &[&bound, &ids[0].to_string()]).await;
+        let tries = async || {
+            for to in [Value::Null, json!(ids[1])] {
+                let out = json!({ "labels": { "a": "b" }, "projectId": to });
+                let out = d.changes(&d.tool, d.task, out).await;
+                assert_eq!(out.0, 403, "{}", out.1);
+            }
+        };
+        // Neither where the project says so,
+        tries().await;
+        d.w.run(policy, &["{}", &ids[0].to_string()]).await;
+        let may = "UPDATE agents SET permissions = ? WHERE id = ?";
+        d.w.run(may, &[&bound, &agent]).await;
+        // nor where the agent itself is not trusted.
+        tries().await;
+        d.w.run(may, &["{}", &agent]).await;
+        let out = json!({ "labels": {}, "projectId": ids[1] });
+        let out = d.changes(&d.tool, d.task, out).await;
+        assert_eq!(out.0, 200, "{}", out.1);
+    }
+
+    #[tokio::test]
+    async fn a_change_is_only_for_the_task_that_was_meant() {
+        let d = Desk::new().await;
+        let store = &d.w.state.store;
+        let issue = store.get_issue(d.task).await.unwrap();
+        let set = async |expected: Expected, status| {
+            store
+                .set_expected_status(d.task, status, None, &expected)
+                .await
+        };
+        let demand = |name: &str| Expected {
+            demand: Some(Some(name.to_owned())),
+            ..Expected::default()
+        };
+        assert!(set(demand("finding@1"), IssueStatus::Done).await.is_err());
+        assert!(set(Some(7).into(), IssueStatus::Blocked).await.is_err());
+        let other = Expected {
+            status: Some(IssueStatus::Backlog),
+            ..Expected::default()
+        };
+        assert!(set(other, IssueStatus::Blocked).await.is_err());
+        let now = store.get_issue(d.task).await.unwrap();
+        assert_eq!(now.status, issue.status);
+        // Labels come first, and the state is still only for who saw it so.
+        let both = json!({ "labels": { "a": "b" }, "status": "blocked" });
+        let both = d.changes(&d.ann, d.task, both).await;
+        assert_eq!((both.0, &both.1["status"]), (200, &json!("blocked")));
     }
 
     #[tokio::test]
@@ -769,7 +1174,7 @@ mod tests {
             json!({ "assigneeAgentId": d.w.writer }),
         ] {
             let ann = &d.w.ann;
-            let done = change_task(&d.w.state, ann, d.task, change, Some(before.epoch)).await;
+            let done = change_task(&d.w.state, ann, d.task, change, Some(before.epoch), None).await;
             assert_eq!(done.unwrap_err().status(), StatusCode::CONFLICT);
             let now = store.get_issue(d.task).await.unwrap();
             assert_eq!(now.status, IssueStatus::InProgress);
@@ -811,6 +1216,21 @@ mod tests {
         let writer = json!({ "assigneeAgentId": d.w.writer });
         d.w.alters(&d.w.ann, d.task, writer).await;
         assert_eq!(reads().await, 200);
+    }
+
+    #[tokio::test]
+    async fn a_key_that_may_do_everything_changes_as_the_board_does() {
+        let d = Desk::new().await;
+        // The company lets nobody work under a name that is not an agent's.
+        let named = d.w.limited_key(None, Some("tool-x")).await;
+        let all = json!({ "actions": ["*"] });
+        let all = d.w.limited_key(Some(all), None).await;
+        for key in [named, all] {
+            let (status, told) = d.changes(&key, d.task, json!({ "priority": "high" })).await;
+            assert_eq!(status, 200, "{told}");
+            // Only programs are told this.
+            assert!(told.get("claimEpoch").is_none(), "{told}");
+        }
     }
 
     #[tokio::test]

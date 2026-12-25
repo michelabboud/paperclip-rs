@@ -20,7 +20,7 @@ use crate::routes_issues::board_user_id;
 
 /// The addresses for programs, which are the only ones that a limited key gets
 /// to. Each of them asks for a [`Caller`] and says what it does.
-const FOR_PROGRAMS: [(Method, &str); 38] = [
+const FOR_PROGRAMS: [(Method, &str); 42] = [
     (Method::GET, "/api/whoami"),
     (Method::GET, "/api/companies/resolve-default"),
     (Method::POST, "/api/companies/{}/agents/connect"),
@@ -36,8 +36,12 @@ const FOR_PROGRAMS: [(Method, &str); 38] = [
     (Method::GET, "/api/companies/{}/channels/threads"),
     (Method::GET, "/api/companies/{}/events/wait"),
     (Method::GET, "/api/companies/{}/events/stream"),
+    (Method::GET, "/api/companies/{}/issues"),
+    (Method::GET, "/api/issues/{}"),
+    (Method::PATCH, "/api/issues/{}"),
     (Method::POST, "/api/issues/{}/comments"),
     (Method::PATCH, "/api/issues/{}/kv-labels"),
+    (Method::POST, "/api/companies/{}/issues/batch"),
     (Method::POST, "/api/companies/{}/tasks/claim"),
     (Method::POST, "/api/issues/{}/claim/renew"),
     (Method::POST, "/api/issues/{}/claim/release"),
@@ -191,6 +195,18 @@ impl Program {
         self.scopes.as_ref().is_none_or(|all| all.allows(action))
     }
 
+    /// The same, or why not.
+    pub(crate) fn require(&self, action: &str) -> Result<(), ApiError> {
+        if self.may(action) {
+            return Ok(());
+        }
+        Err(refuse(
+            format!("Caller scopes do not allow action '{action}'"),
+            "scope_denied",
+            json!({ "action": action }),
+        ))
+    }
+
     /// Whether it is not limited to some channels.
     pub(crate) fn is_everywhere(&self) -> bool {
         self.scopes
@@ -202,7 +218,12 @@ impl Program {
         (self.scopes.as_ref()).is_none_or(|all| all.allows_channel(channel))
     }
 
-    /// The same, or why not.
+    /// Whether its key is for tasks in this channel, or in none.
+    pub(crate) fn reaches(&self, channel: Option<&str>) -> bool {
+        channel.map_or_else(|| self.is_everywhere(), |channel| self.may_use(channel))
+    }
+
+    /// The same as `may_use`, or why not.
     pub(crate) fn require_channel(&self, channel: &str) -> Result<(), ApiError> {
         if self.may_use(channel) {
             return Ok(());
@@ -263,6 +284,24 @@ pub(crate) async fn agent_named(
 }
 
 impl Caller {
+    /// Somebody who comes without anything that only programs say.
+    pub(crate) fn of(actor: Actor) -> Self {
+        Self {
+            actor,
+            limits: KeyLimits::default(),
+            profile: None,
+            asks: None,
+            base: String::new(),
+        }
+    }
+
+    /// Whether it may do only some of what programs do. Then only the
+    /// addresses that know these limits may answer it.
+    pub(crate) fn is_limited(&self) -> bool {
+        let all = [&self.asks, &self.limits.scopes];
+        all.into_iter().flatten().any(Scopes::is_narrow)
+    }
+
     /// Whether it says or is limited to something that only programs are.
     pub(crate) fn is_program(&self) -> bool {
         let limits = &self.limits;
@@ -336,14 +375,8 @@ impl Caller {
                 }
             }
         };
-        if let (Some(action), Some(scopes)) = (action, &program.scopes)
-            && !scopes.allows(action)
-        {
-            return Err(refuse(
-                format!("Caller scopes do not allow action '{action}'"),
-                "scope_denied",
-                json!({ "action": action }),
-            ));
+        if let Some(action) = action {
+            program.require(action)?;
         }
         Ok(program)
     }

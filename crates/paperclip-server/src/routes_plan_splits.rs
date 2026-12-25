@@ -17,7 +17,7 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_core::path_uuid;
 use crate::routes_issues::{
-    CreateIssueBody, MOST_CHILDREN, ReadyIssue, check_ready_issues, load_issue, ready_issue,
+    CreateIssueBody, MOST_CHILDREN, ReadyIssue, check_ready_issues, load_issue, ready_with_data,
     save_issue,
 };
 use crate::routes_privacy::note_change;
@@ -116,6 +116,18 @@ fn cannot_make(at: usize, why: ApiError) -> ApiError {
         ApiError::Conflict(why) => ApiError::conflict(format!("children[{at}]: {why}")),
         ApiError::NotFound(why) => ApiError::not_found(format!("children[{at}]: {why}")),
         ApiError::Forbidden(why) => ApiError::forbidden(format!("children[{at}]: {why}")),
+        ApiError::BadRequest(why) => ApiError::bad_request(format!("children[{at}]: {why}")),
+        ApiError::Detailed {
+            status,
+            message,
+            code,
+            details,
+        } => ApiError::Detailed {
+            status,
+            message: format!("children[{at}]: {message}"),
+            code,
+            details,
+        },
         why => why,
     }
 }
@@ -228,7 +240,7 @@ async fn make(
                 let body = CreateIssueBody::deserialize(child).map_err(|err| {
                     ApiError::validation(format!("children[{}]: {err}", made + at))
                 })?;
-                let one = ready_issue(state, actor, task.company_id, Some(task.id), body).await;
+                let one = ready_with_data(state, actor, task.company_id, Some(task.id), body).await;
                 ready.push(one.map_err(|err| cannot_make(made + at, err))?);
             }
             let could = check_ready_issues(state, task.company_id, &ready).await?;
@@ -359,7 +371,10 @@ mod tests {
                 "title": "Build", "description": "Do it.", "assigneeAgentId": w.writer,
                 "acceptanceCriteria": ["It works", " Fast "],
             },
-            { "title": "Tell", "blockParentUntilDone": true },
+            {
+                "title": "Tell", "blockParentUntilDone": true,
+                "kvLabels": { "kind": "note" },
+            },
         ]);
         let refused = w.splits(&agent, task, plan, &children).await;
         assert_eq!(status_of(refused), 422);
@@ -373,6 +388,7 @@ mod tests {
             json!([{ "title": "Good" }, { "title": " " }]),
             json!([{ "title": "Good" }, { "title": 5 }]),
             json!([{ "title": "Good", "acceptanceCriteria": [""] }]),
+            json!([{ "title": "Good", "resultSchemaRef": "nothing@1" }]),
         ] {
             let refused = w.splits(&agent, task, plan, &wrong).await;
             assert_eq!(status_of(refused), 422, "{wrong}");
@@ -394,6 +410,8 @@ mod tests {
         assert_eq!(w.awaits(made[0]).await, ["issue_assigned"]);
         let waits_for = store.blockers_of(w.company, task).await.unwrap();
         assert_eq!(waits_for, [made[1]]);
+        let second = store.program_task(w.company, made[1]).await.unwrap();
+        assert_eq!(json!(second.labels), json!({ "kind": "note" }));
 
         // Again, it makes nothing more, and only what is missing.
         let again = w.splits(&w.ann, task, plan, &children).await.unwrap();
@@ -504,7 +522,7 @@ mod tests {
         store.begin_plan_split(&second, &by).await.unwrap().unwrap();
         for (of, status) in [(&first, 409), (&second, 200)] {
             let body = CreateIssueBody::deserialize(&of.children[0]).unwrap();
-            let ready = ready_issue(&w.state, &w.ann, w.company, Some(task), body);
+            let ready = ready_with_data(&w.state, &w.ann, w.company, Some(task), body);
             let part = PlanPart {
                 split: begun.id,
                 fingerprint: of.fingerprint(),

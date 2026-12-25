@@ -147,6 +147,7 @@ async fn main() -> Result<()> {
         .with_github(GitHubAccess::of(&state))
         .trusting_all(state.config.is_local_trusted());
     let files_host = dispatch_host.clone();
+    let drain = state.drain.clone();
     let dispatcher = tokio::spawn(async move {
         let registry = std::sync::Arc::new(paperclip_adapters::Registry::new());
         let mut runs = tokio::task::JoinSet::new();
@@ -158,6 +159,9 @@ async fn main() -> Result<()> {
                 _ = tick.tick() => {}
             }
             while runs.try_join_next().is_some() {}
+            if drain.is_on() {
+                continue;
+            }
             let agents = tokio::select! {
                 _ = dispatch_shutdown.cancelled() => break,
                 agents = dispatch_store.agents_with_queued_runs() => agents,
@@ -179,6 +183,10 @@ async fn main() -> Result<()> {
                                 _ = runs.join_next() => {}
                             }
                         }
+                        // It can have begun while this waited.
+                        let Some(under_way) = drain.run() else {
+                            continue 'dispatch;
+                        };
                         let task_store = dispatch_store.clone();
                         let task_registry = registry.clone();
                         let task_run_auth = run_auth_ctx.clone();
@@ -186,7 +194,7 @@ async fn main() -> Result<()> {
                         let task_host = dispatch_host.clone();
                         let task_shutdown = dispatch_shutdown.clone();
                         runs.spawn(async move {
-                            let _slot = slot;
+                            let _held = (slot, under_way);
                             if let Err(err) =
                                 paperclip_server::services::heartbeat::run_once_with_shutdown(
                                     &task_store,
@@ -213,6 +221,7 @@ async fn main() -> Result<()> {
 
     let ticker = paperclip_server::services::routines::spawn_ticker(
         store.clone(),
+        state.drain.clone(),
         std::time::Duration::from_secs(30),
     );
 
@@ -247,6 +256,7 @@ async fn main() -> Result<()> {
     if let Some(every) = paperclip_server::services::agent_timers::interval_from(get) {
         workspace_jobs.spawn(paperclip_server::services::agent_timers::watch(
             state.store.clone(),
+            state.drain.clone(),
             every,
             shutdown.clone(),
         ));
@@ -263,8 +273,19 @@ async fn main() -> Result<()> {
     }
     workspace_jobs.spawn(paperclip_server::routes_task_claims::watch(state.clone()));
     workspace_jobs.spawn(paperclip_server::routes_schedules::watch(state.clone()));
+    workspace_jobs.spawn(paperclip_server::services::database_backups::watch(
+        state.clone(),
+    ));
+    workspace_jobs.spawn(paperclip_server::services::channel_pools::watch(
+        state.clone(),
+    ));
+    workspace_jobs.spawn(paperclip_server::services::run_costs::watch(
+        state.store.clone(),
+        shutdown.clone(),
+    ));
     workspace_jobs.spawn(paperclip_server::services::run_retries::watch(
         state.store.clone(),
+        state.drain.clone(),
         shutdown.clone(),
     ));
     workspace_jobs.spawn(paperclip_server::services::decision_model::watch(
@@ -314,6 +335,7 @@ async fn main() -> Result<()> {
     let plugin_job_ticker = paperclip_server::plugin_jobs::spawn_ticker(
         std::sync::Arc::clone(&state.plugin_jobs),
         std::sync::Arc::clone(&state.plugins),
+        state.drain.clone(),
         std::time::Duration::from_secs(30),
     );
 

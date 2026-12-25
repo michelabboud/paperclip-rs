@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::routing::get;
 use axum::{Json, Router};
 use paperclip_db::StoreError;
+use paperclip_db::channel_pools::NewPool;
 use paperclip_db::channels::{
     Channel, ChannelChange, ChannelCounts, ChannelDone, ChannelMember, ChannelRef, ChannelRefused,
     ChannelUser, ChannelWords,
@@ -17,7 +19,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::Actor;
+use crate::auth::{Actor, CameWith};
 use crate::error::ApiError;
 use crate::routes_access::resolve_actor_role;
 use crate::routes_agent_instructions::{parsed, said};
@@ -27,6 +29,7 @@ use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{issue_creator, require_read_scope};
+use crate::services::channel_pools;
 use crate::services::programs::{Caller, Program, agent_named};
 
 const LONGEST_DESCRIPTION: usize = 1000;
@@ -119,6 +122,10 @@ fn refused(why: ChannelRefused) -> ApiError {
         ChannelRefused::KeyIsLimited => (
             "Caller scopes do not allow action 'channels.manage'",
             "scope_denied",
+        ),
+        ChannelRefused::PoolNotIn => (
+            "Managed pool agent must be a member of this private channel",
+            "managed_pool_denied",
         ),
     };
     ApiError::detailed(StatusCode::FORBIDDEN, why, code, json!({}))
@@ -270,14 +277,39 @@ struct QueueBody {
     ordering: Option<String>,
     allowed_roles: Option<Vec<String>>,
     allowed_agent_ids: Option<Vec<Uuid>>,
-    managed_pool: Option<Value>,
+    /// To have none is said beside these settings.
+    #[serde(default, deserialize_with = "not_null")]
+    managed_pool: Option<PoolBody>,
+}
+
+fn not_null<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<PoolBody>, D::Error> {
+    PoolBody::deserialize(from).map(Some)
+}
+
+/// Which agent the server hands the tasks of a channel to, and how many at a
+/// time.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PoolBody {
+    agent_id: Uuid,
+    max_concurrency: u32,
+}
+
+/// The same, with the agent as people write it.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NamedPool {
+    agent: String,
+    #[serde(default = "one")]
+    max_concurrency: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 impl QueueBody {
     fn checked(self) -> Result<Map<String, Value>, ApiError> {
-        if self.managed_pool.is_some() {
-            return Err(no_pools());
-        }
         let mut all = Map::new();
         let numbers = [
             ("defaultLeaseSec", self.default_lease_sec, 30, 3600),
@@ -316,9 +348,43 @@ impl QueueBody {
     }
 }
 
-/// Nothing here would work on such a setting, so it is not taken.
-fn no_pools() -> ApiError {
-    ApiError::validation("This server has no managed pools for channels yet")
+/// Who wants a pool, with what they came.
+struct Wanting<'a> {
+    state: &'a AppState,
+    caller: &'a Caller,
+    program: &'a Program,
+    parts: &'a Parts,
+}
+
+impl Wanting<'_> {
+    async fn pool(&self, agent: Uuid, most: u32) -> Result<NewPool, ApiError> {
+        // To have an agent work on what others file takes more than to file.
+        self.program.require(MANAGE)?;
+        if !(1..=channel_pools::MOST_AT_ONCE).contains(&most) {
+            return Err(ApiError::validation(format!(
+                "managedPool.maxConcurrency must be from 1 to {}",
+                channel_pools::MOST_AT_ONCE
+            )));
+        }
+        let (company, actor) = (self.program.company.id, &self.caller.actor);
+        channel_pools::may_have_it(self.state, actor, company, agent).await?;
+        let came_with = serde_json::to_string(&CameWith::of(self.parts, actor)?);
+        let internal = |_| ApiError::internal("Who asks for this cannot be kept");
+        Ok(NewPool {
+            agent,
+            most,
+            came_with: came_with.map_err(internal)?,
+        })
+    }
+
+    async fn pool_in(&self, queue: &mut QueueBody) -> Result<Option<NewPool>, ApiError> {
+        let Some(said) = queue.managed_pool.take() else {
+            return Ok(None);
+        };
+        let company = self.program.company.id;
+        let agent = agent_meant(self.state, company, &said.agent_id.to_string()).await?;
+        self.pool(agent, said.max_concurrency).await.map(Some)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -386,13 +452,14 @@ async fn checked_project(
 
 async fn put(
     State(state): State<AppState>,
+    parts: Parts,
     caller: Caller,
     Path(company): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let company = path_uuid(&company)?;
     let program = caller.known(&state, company, Some("post")).await?;
-    let body: PutBody = parsed(body)?;
+    let mut body: PutBody = parsed(body)?;
     let path = one_channel(&body.path)?;
     program.require_channel(&path)?;
     if body.visibility == Some(Visibility::Private) {
@@ -401,7 +468,18 @@ async fn put(
     }
     let actor = &caller.actor;
     let project = checked_project(&state, actor, company, body.default_project_id).await?;
+    let wants = Wanting {
+        state: &state,
+        caller: &caller,
+        program: &program,
+        parts: &parts,
+    };
+    let pool = match &mut body.queue_config {
+        Some(queue) => wants.pool_in(queue).await?,
+        None => None,
+    };
     let words = ChannelWords {
+        pool,
         description: checked_description(body.description)?,
         private: body.visibility.map(|one| one == Visibility::Private),
         default_project: project,
@@ -420,9 +498,13 @@ async fn put(
             let details = json!({
                 "path": channel.path,
                 "visibility": if channel.is_private { "private" } else { "open" },
+                "hasManagedPool": channel.has_pool(),
             });
             let on = ("channel", channel.id);
             note_change(&state, &caller.actor, company, action, on, &details).await;
+        }
+        if channel.has_pool() {
+            state.log_bell.ring(company);
         }
         let told = view_of(&state, &caller, company, channel).await?;
         Ok((StatusCode::CREATED, Json(told)))
@@ -441,17 +523,19 @@ struct ChangeBody {
     archived: Option<bool>,
     #[serde(default, deserialize_with = "or_null")]
     queue_config: Option<Option<QueueBody>>,
-    managed_pool: Option<Value>,
+    #[serde(default, deserialize_with = "or_null")]
+    managed_pool: Option<Option<NamedPool>>,
 }
 
-fn or_null<'de, D: serde::Deserializer<'de>>(
+fn or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     from: D,
-) -> Result<Option<Option<QueueBody>>, D::Error> {
-    Option::<QueueBody>::deserialize(from).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(from).map(Some)
 }
 
 async fn change(
     State(state): State<AppState>,
+    parts: Parts,
     caller: Caller,
     Path(company): Path<String>,
     Query(query): Query<Which>,
@@ -462,17 +546,33 @@ async fn change(
     let body: ChangeBody = parsed(body)?;
     let which = channel_ref(body.channel.as_deref().or(query.channel.as_deref()))?;
     known_channel(&state, &caller, &program, &which).await?;
-    // None is to have no pool, which is so.
-    if body.managed_pool.is_some() {
-        return Err(no_pools());
-    }
+    let wants = Wanting {
+        state: &state,
+        caller: &caller,
+        program: &program,
+        parts: &parts,
+    };
+    let mut pool = None;
     let queue = match body.queue_config {
         None => None,
         Some(None) => Some(None),
-        Some(Some(queue)) => Some(Some(queue.checked()?)),
+        Some(Some(mut queue)) => {
+            pool = wants.pool_in(&mut queue).await?.map(Some);
+            Some(Some(queue.checked()?))
+        }
     };
+    if let Some(said) = body.managed_pool {
+        pool = Some(match said {
+            Some(said) => {
+                let agent = agent_meant(&state, company, said.agent.trim()).await?;
+                Some(wants.pool(agent, said.max_concurrency).await?)
+            }
+            None => None,
+        });
+    }
     let actor = &caller.actor;
     let change = ChannelChange {
+        pool,
         description: checked_description(body.description)?,
         default_project: checked_project(&state, actor, company, body.default_project_id).await?,
         queue,
@@ -485,10 +585,14 @@ async fn change(
         let details = json!({
             "path": channel.path,
             "archived": channel.archived_at.is_some(),
+            "hasManagedPool": channel.has_pool(),
         });
         let on = ("channel", channel.id);
         let action = "channel.updated";
         note_change(&state, &caller.actor, company, action, on, &details).await;
+        if channel.has_pool() {
+            state.log_bell.ring(company);
+        }
         Ok(Json(view_of(&state, &caller, company, channel).await?))
     })
     .await
@@ -1019,6 +1123,7 @@ mod tests {
             (json!({ "queueConfig": { "defaultLeaseSec": 1 } }), 422),
             (json!({ "queueConfig": { "more": 1 } }), 422),
             (json!({ "queueConfig": { "managedPool": {} } }), 422),
+            (json!({ "queueConfig": { "managedPool": null } }), 422),
             (json!({ "description": "x".repeat(1001) }), 422),
             (json!({ "defaultProjectId": "nothing" }), 404),
             (json!({ "path": "jobs" }), 422),

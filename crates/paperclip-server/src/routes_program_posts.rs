@@ -8,9 +8,11 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use paperclip_db::board_events::{EventActor, event_cursor, event_seq};
-use paperclip_db::channel_posts::{NewPost, ProgramTask, Reply, ThreadQuery, ThreadsAfter};
-use paperclip_db::channels::ChannelRef;
-use paperclip_domain::redaction::redact_value;
+use paperclip_db::channel_posts::{
+    LabelFilter, NewPost, ProgramTask, Reply, ThreadQuery, ThreadsAfter,
+};
+use paperclip_db::channels::{Channel, ChannelRef};
+use paperclip_domain::redaction::{redact_text, redact_value};
 use paperclip_domain::{Issue, IssuePriority, IssueStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -42,11 +44,11 @@ const LONGEST_TITLE: usize = 240;
 const LONGEST_MADE_TITLE: usize = 120;
 const LONGEST_TAG: usize = 64;
 const MOST_TAGS: usize = 64;
-const LONGEST_KEY: usize = 255;
+pub(crate) const LONGEST_KEY: usize = 255;
 /// The channel that is meant when none is named.
 const USUAL_CHANNEL: &str = "general";
-const USUAL_THREADS: i64 = 50;
-const MOST_THREADS: i64 = 200;
+pub(crate) const USUAL_THREADS: i64 = 50;
+pub(crate) const MOST_THREADS: i64 = 200;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -118,22 +120,34 @@ pub(crate) fn wrong(why: &str) -> ApiError {
     ApiError::detailed(StatusCode::BAD_REQUEST, why, code, json!({}))
 }
 
-impl PostBody {
-    fn words(&self, blocks: &[Value]) -> Result<(String, Option<String>), ApiError> {
-        let filled = |text: &Option<String>| text.clone().filter(|text| !text.trim().is_empty());
-        let title = self.title.as_deref().map(str::trim);
+/// How a new task is said: with a title, or only with a text.
+pub(crate) struct Words<'a> {
+    pub(crate) title: Option<&'a str>,
+    pub(crate) text: Option<&'a str>,
+    pub(crate) description: Option<&'a str>,
+}
+
+impl Words<'_> {
+    /// Its title and what else is said, where blocks are told in words if
+    /// nothing is.
+    pub(crate) fn read(&self, blocks: &[Value]) -> Result<(String, Option<String>), ApiError> {
+        let filled = |text: Option<&str>| {
+            let text = text.filter(|text| !text.trim().is_empty());
+            text.map(str::to_owned)
+        };
+        let title = self.title.map(str::trim);
         if let Some(title) = title.filter(|title| !title.is_empty()) {
             if title.chars().count() > LONGEST_TITLE {
                 return Err(wrong(&format!(
                     "title must have at most {LONGEST_TITLE} characters"
                 )));
             }
-            let more = filled(&self.description).or_else(|| filled(&self.text));
+            let more = filled(self.description).or_else(|| filled(self.text));
             let more = more.or_else(|| in_words(blocks));
             return Ok((title.to_owned(), more));
         }
-        filled(&self.text)
-            .or_else(|| filled(&self.description))
+        filled(self.text)
+            .or_else(|| filled(self.description))
             .and_then(|text| title_of(&text))
             .or_else(|| {
                 let first = blocks.first()?;
@@ -142,16 +156,45 @@ impl PostBody {
             })
             .ok_or_else(|| wrong("Post requires title, text, description or blocks"))
     }
+}
 
-    fn checked(&self) -> Result<BTreeMap<String, String>, ApiError> {
-        if self.tag_labels.len() > MOST_TAGS
-            || (self.tag_labels.iter())
-                .any(|tag| tag.trim().is_empty() || tag.chars().count() > LONGEST_TAG)
-        {
-            return Err(wrong(&format!(
-                "tagLabels can hold at most {MOST_TAGS} names of 1 to {LONGEST_TAG} characters"
-            )));
+pub(crate) fn checked_tags(tags: &[String]) -> Result<(), ApiError> {
+    let is_wrong = |tag: &String| tag.trim().is_empty() || tag.chars().count() > LONGEST_TAG;
+    if tags.len() > MOST_TAGS || tags.iter().any(is_wrong) {
+        return Err(wrong(&format!(
+            "tagLabels can hold at most {MOST_TAGS} names of 1 to {LONGEST_TAG} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// The project of a new task: as it is said, else that of its channel.
+pub(crate) async fn project_for(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    said: Option<&Option<String>>,
+    of_channel: Option<Uuid>,
+) -> Result<Option<Uuid>, ApiError> {
+    match (said, of_channel) {
+        (Some(None), _) | (None, None) => Ok(None),
+        (Some(Some(name)), _) => Ok(Some(project_meant(state, actor, company, name).await?)),
+        (None, Some(id)) => {
+            let scope = require_read_scope(actor)?;
+            if state.store.project_readable(company, &scope, id).await? {
+                return Ok(Some(id));
+            }
+            Err(ApiError::validation(
+                "You may not use the project of this channel. Say in projectId which one, or null \
+                 for none",
+            ))
         }
+    }
+}
+
+impl PostBody {
+    fn checked(&self) -> Result<BTreeMap<String, String>, ApiError> {
+        checked_tags(&self.tag_labels)?;
         if (self.idempotency_key.as_ref())
             .is_some_and(|key| !(1..=LONGEST_KEY).contains(&key.chars().count()))
         {
@@ -244,7 +287,12 @@ pub(crate) async fn file_post(
         Some(said) => Some(known_schema(&state, company, said).await?),
         None => None,
     };
-    let (title, description) = body.words(&blocks)?;
+    let words = Words {
+        title: body.title.as_deref(),
+        text: body.text.as_deref(),
+        description: body.description.as_deref(),
+    };
+    let (title, description) = words.read(&blocks)?;
     let actor = &caller.actor;
     let scope = require_read_scope(actor)?;
     let to = body.assignee_agent_id.as_deref().or(body.to.as_deref());
@@ -286,20 +334,9 @@ pub(crate) async fn file_post(
     // One that they may not read is refused when it comes to filing it.
     let at = ChannelRef::Path(path.clone());
     let before = state.store.channel(company, &at, &scope).await?;
-    let project = match &body.project_id {
-        Some(None) => None,
-        Some(Some(name)) => Some(project_meant(&state, actor, company, name).await?),
-        None => match before.as_ref().and_then(|channel| channel.default_project) {
-            Some(id) if state.store.project_readable(company, &scope, id).await? => Some(id),
-            Some(_) => {
-                return Err(ApiError::validation(
-                    "You may not use the project of this channel. Say in projectId which one, or \
-                     null for none",
-                ));
-            }
-            None => None,
-        },
-    };
+    let usual = before.as_ref().and_then(|channel| channel.default_project);
+    let said = body.project_id.as_ref();
+    let project = project_for(&state, actor, company, said, usual).await?;
     let new = parsed(json!({
         "title": title,
         "description": description,
@@ -310,7 +347,7 @@ pub(crate) async fn file_post(
     }))?;
     let is_person = matches!(actor, Actor::Board { .. });
     let post = NewPost {
-        channel: path,
+        channel: Some(path),
         scope,
         user: is_person.then(|| board_user_id(actor)),
         labels,
@@ -319,6 +356,7 @@ pub(crate) async fn file_post(
         result_schema,
         on_board: body.board,
         once,
+        key: None,
         actor: event_actor(&caller, &program),
     };
     let ready = ready_issue(&state, actor, company, None, new).await?;
@@ -367,7 +405,12 @@ pub(crate) async fn views(
     let store = &state.store;
     let blockers = tasks.iter().flat_map(|task| task.blockers.iter().copied());
     let blockers: BTreeSet<Uuid> = blockers.collect();
-    let shown = store.readable_issue_ids(company, &scope, &blockers).await?;
+    let mut shown = store.readable_issue_ids(company, &scope, &blockers).await?;
+    if caller.is_limited() && !shown.is_empty() {
+        let program = caller.known(state, company, None).await?;
+        let channels = store.channels_of_tasks(company, &shown).await?;
+        shown.retain(|id| program.reaches(channels.get(id).map(String::as_str)));
+    }
     let projects: BTreeSet<Uuid> = tasks.iter().filter_map(|task| task.project).collect();
     let projects = store
         .readable_project_ids(company, &scope, &projects)
@@ -403,8 +446,8 @@ fn view(company: Uuid, task: &ProgramTask, last: i64) -> Value {
         "assigneeAgentId": task.assignee_agent,
         "assigneeUserId": task.assignee_user,
         "actorProfile": task.profile,
-        "kvLabels": task.labels,
-        "tagLabels": task.tags,
+        "kvLabels": redact_value(&json!(task.labels)),
+        "tagLabels": task.tags.iter().map(|tag| redact_text(tag)).collect::<Vec<_>>(),
         "blocks": redact_value(&task.blocks),
         "claimEpoch": task.claim.epoch,
         "claimAttemptCount": task.claim.attempts,
@@ -420,7 +463,11 @@ fn view(company: Uuid, task: &ProgramTask, last: i64) -> Value {
     })
 }
 
-fn reply_view(task: &ProgramTask, reply: &Reply, (last, is_shown): (i64, bool)) -> Value {
+pub(crate) fn reply_view(
+    task: &ProgramTask,
+    reply: &Reply,
+    (last, is_shown): (i64, bool),
+) -> Value {
     let kind = match (reply.author_agent, reply.author_type.as_deref()) {
         (Some(_), _) | (None, Some("agent")) => "agent",
         (None, Some("system")) => "system",
@@ -430,12 +477,16 @@ fn reply_view(task: &ProgramTask, reply: &Reply, (last, is_shown): (i64, bool)) 
         "id": reply.id,
         "issueId": task.id,
         "identifier": task.identifier.clone().unwrap_or_else(|| task.id.to_string()),
-        "body": if is_shown { &reply.body } else { LOW_TRUST_QUARANTINED_BODY },
+        "body": if is_shown {
+            redact_text(&reply.body)
+        } else {
+            LOW_TRUST_QUARANTINED_BODY.to_owned()
+        },
         "authorType": kind,
         "authorUserId": reply.author_user,
         "authorAgentId": reply.author_agent,
         "actorProfile": reply.profile,
-        "kvLabels": if is_shown { reply.labels.clone() } else { json!({}) },
+        "kvLabels": if is_shown { redact_value(&reply.labels) } else { json!({}) },
         "blocks": if is_shown { redact_value(&reply.blocks) } else { json!([]) },
         "internal": reply.is_internal,
         "cursor": event_cursor(task.seq.unwrap_or(last)),
@@ -476,6 +527,43 @@ pub(crate) fn listed(all: &BTreeMap<String, Vec<String>>, name: &str) -> Vec<Str
         .collect()
 }
 
+pub(crate) fn statuses_in(said: &[String]) -> Result<Vec<IssueStatus>, ApiError> {
+    said.iter()
+        .map(|status| status.parse().map_err(|_| wrong("status is not known")))
+        .collect()
+}
+
+pub(crate) fn labels_in(said: &[String]) -> Result<Vec<LabelFilter>, ApiError> {
+    said.iter()
+        .map(|label| program_labels::filter(label))
+        .collect()
+}
+
+/// The channels at a path, or also below it. One that is not there and one that
+/// they may not read are the same: none.
+pub(crate) async fn channels_meant(
+    state: &AppState,
+    caller: &Caller,
+    program: &Program,
+    company: Uuid,
+    (path, with_below): &(String, bool),
+) -> Result<Vec<Channel>, ApiError> {
+    program.require_channel(path)?;
+    if *with_below {
+        let scope = require_read_scope(&caller.actor)?;
+        let mut all = state.store.channels(company, &scope, Some(path)).await?;
+        all.retain(|channel| program.may_use(&channel.path));
+        return Ok(all);
+    }
+    let at = ChannelRef::Path(path.clone());
+    match known_channel(state, caller, program, &at).await {
+        Ok(channel) if channel.archived_at.is_none() => Ok(vec![channel]),
+        Ok(_) => Ok(Vec::new()),
+        Err(err) if err.status() == StatusCode::NOT_FOUND => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
 async fn threads(
     State(state): State<AppState>,
     caller: Caller,
@@ -489,32 +577,11 @@ async fn threads(
         let said = query.get(name).and_then(|all| all.first());
         said.map(|text| text.trim()).filter(|text| !text.is_empty())
     };
-    let (path, with_below) = channel_path(one("channel").unwrap_or(USUAL_CHANNEL))?;
-    program.require_channel(&path)?;
+    let at = channel_path(one("channel").unwrap_or(USUAL_CHANNEL))?;
+    let channels = channels_meant(&state, &caller, &program, company, &at).await?;
+    let (path, with_below) = at;
     let scope = require_read_scope(&caller.actor)?;
     let store = &state.store;
-    // One that is not there and one that they may not read are the same: empty.
-    let channels = if with_below {
-        let mut all = store.channels(company, &scope, Some(&path)).await?;
-        all.retain(|channel| program.may_use(&channel.path));
-        all
-    } else {
-        let at = ChannelRef::Path(path.clone());
-        match known_channel(&state, &caller, &program, &at).await {
-            Ok(channel) if channel.archived_at.is_none() => vec![channel],
-            Ok(_) => Vec::new(),
-            Err(err) if err.status() == StatusCode::NOT_FOUND => Vec::new(),
-            Err(err) => return Err(err),
-        }
-    };
-    let statuses = listed(&query, "status")
-        .iter()
-        .map(|status| status.parse().map_err(|_| wrong("status is not known")))
-        .collect::<Result<Vec<IssueStatus>, _>>()?;
-    let labels = listed(&query, "label")
-        .iter()
-        .map(|label| program_labels::filter(label))
-        .collect::<Result<Vec<_>, _>>()?;
     let after = match one("after") {
         None => None,
         Some(after) => Some(after_what(&state, &caller, company, after).await?),
@@ -523,13 +590,18 @@ async fn threads(
     // Before the list, so that nothing that comes meanwhile is missed.
     let last = store.last_event(company).await?;
     let wanted = ThreadQuery {
-        channels: channels.iter().map(|channel| channel.id).collect(),
-        statuses,
-        labels,
+        channels: Some(channels.iter().map(|channel| channel.id).collect()),
+        statuses: statuses_in(&listed(&query, "status"))?,
+        labels: labels_in(&listed(&query, "label"))?,
         after,
+        project: None,
+        agent: None,
+        profile: None,
+        is_ready: false,
+        only_tasks: false,
         limit: limit.unwrap_or(USUAL_THREADS).clamp(1, MOST_THREADS),
     };
-    let tasks = store.channel_threads(company, &scope, &wanted).await?;
+    let tasks = store.tasks_for_programs(company, &scope, &wanted).await?;
     let mut items = views(&state, &caller, company, &tasks, last).await?;
     for (item, task) in items.iter_mut().zip(&tasks) {
         item["replyCount"] = json!(task.replies);
@@ -551,7 +623,7 @@ async fn threads(
 }
 
 /// A place in the log, a task, or a time.
-async fn after_what(
+pub(crate) async fn after_what(
     state: &AppState,
     caller: &Caller,
     company: Uuid,
@@ -622,7 +694,7 @@ mod tests {
         }
 
         /// A key of Ben, who is in the same company.
-        async fn key_of_ben(&self) -> String {
+        pub(crate) async fn key_of_ben(&self) -> String {
             let key = self.limited_key(None, None).await;
             let sql = "UPDATE board_api_keys SET user_id = ? WHERE key_hash = ?";
             let hash = sha256_hex(&key);

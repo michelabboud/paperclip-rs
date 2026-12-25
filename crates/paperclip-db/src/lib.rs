@@ -31,9 +31,12 @@ pub mod bar_talks;
 pub mod board_events;
 pub mod built_in_agents;
 pub mod case_attachments;
+pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
+mod cost_corrections;
 pub mod dashboard_talks;
+pub mod database_copies;
 pub mod decision_history;
 pub mod decision_model;
 pub mod decision_queues;
@@ -45,6 +48,7 @@ pub mod fast_responses;
 pub mod feedback_votes;
 pub mod grant_renewal;
 pub mod inbox_agents;
+mod instance_log;
 pub mod issue_privacy;
 pub mod link_previews;
 pub mod live_runs;
@@ -53,9 +57,11 @@ pub mod model_calls;
 pub mod outside_agents;
 pub mod plan_splits;
 pub mod post_schemas;
+pub mod program_changes;
 pub mod project_git_authorization;
 pub mod project_repositories;
 pub mod project_workspaces;
+pub mod provider_costs;
 pub mod queued_comments;
 pub mod resource_visibility;
 pub mod responsibility_metrics;
@@ -69,6 +75,7 @@ pub mod routine_gates;
 pub mod routine_offers;
 pub mod routine_revisions;
 pub mod routine_variables;
+pub mod run_costs;
 pub mod run_logs;
 pub mod run_retries;
 pub mod scheduled_posts;
@@ -77,8 +84,10 @@ pub mod sidebar_counts;
 pub mod standing_checks;
 pub mod status_cards;
 pub mod status_reports;
+pub mod subscriptions;
 pub mod summary_calls;
 pub mod summary_slots;
+pub mod task_batches;
 pub mod task_blockers;
 pub mod task_claims;
 pub mod task_documents;
@@ -825,6 +834,30 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0170_post_schemas",
         include_str!("../migrations/0170_post_schemas.sql"),
+    ),
+    (
+        "0171_task_batches",
+        include_str!("../migrations/0171_task_batches.sql"),
+    ),
+    (
+        "0172_channel_pools",
+        include_str!("../migrations/0172_channel_pools.sql"),
+    ),
+    (
+        "0173_database_id",
+        include_str!("../migrations/0173_database_id.sql"),
+    ),
+    (
+        "0174_cost_adjustments",
+        include_str!("../migrations/0174_cost_adjustments.sql"),
+    ),
+    (
+        "0175_provider_costs",
+        include_str!("../migrations/0175_provider_costs.sql"),
+    ),
+    (
+        "0176_subscriptions",
+        include_str!("../migrations/0176_subscriptions.sql"),
     ),
 ];
 
@@ -2203,19 +2236,6 @@ impl Store {
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("company {company_id}")))?;
         int(&row, "issue_counter")
-    }
-
-    /// Add spend to the company rollup counters (exact integer sub-cents).
-    pub async fn add_company_spend(&self, company_id: Uuid, sub_cents: i64) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE companies SET spent_sub_cents = spent_sub_cents + ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(sub_cents)
-        .bind(fmt_time(now()))
-        .bind(company_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     // -- agents ----------------------------------------------------------
@@ -4404,18 +4424,6 @@ impl Store {
         Ok(())
     }
 
-    pub async fn add_agent_spend(&self, agent_id: Uuid, sub_cents: i64) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE agents SET spent_sub_cents = spent_sub_cents + ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(sub_cents)
-        .bind(fmt_time(now()))
-        .bind(agent_id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     // -- goals & projects --------------------------------------------------
 
     pub async fn create_goal(
@@ -4675,7 +4683,8 @@ impl Store {
                 blockers.push(*blocker);
             }
         }
-        task_blockers::refuse_circle_on(conn, company_id, id, &blockers).await?;
+        // Nothing can wait for it yet, so it closes no larger circle.
+        task_blockers::refuse_itself(id, &blockers)?;
         for blocker in &blockers {
             Self::validate_same_company_ref_tx(
                 conn,
@@ -5124,21 +5133,22 @@ impl Store {
 
     /// [`Self::list_issues`] for one reader: private tasks they may not
     /// open are left out before anything is counted or cut. What is filed in
-    /// channels only is there for whoever asks for one agent's tasks.
+    /// channels only is there for whoever asks for one agent's tasks, or for
+    /// those too.
     pub async fn list_readable_issues(
         &self,
         company_id: Uuid,
         scope: &resource_visibility::ReadScope,
         status: Option<IssueStatus>,
         assignee_agent_id: Option<Uuid>,
-        limit: Option<i64>,
+        (limit, with_channels): (Option<i64>, bool),
     ) -> StoreResult<Vec<Issue>> {
         let condition = resource_visibility::issue_read_condition("issues", scope);
         let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE company_id = ? \
              AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) \
              AND (CAST(? AS TEXT) IS NULL OR assignee_agent_id = CAST(? AS TEXT)) \
-             AND (CAST(? AS TEXT) IS NOT NULL OR scope <> 'channel') \
+             AND (CAST(? AS INTEGER) = 1 OR scope <> 'channel') \
              AND hidden_at IS NULL AND {} ORDER BY created_at, id LIMIT ?",
             condition.sql
         )))
@@ -5147,7 +5157,7 @@ impl Store {
         .bind(status.map(|s| s.as_str().to_owned()))
         .bind(assignee_agent_id.map(|u| u.to_string()))
         .bind(assignee_agent_id.map(|u| u.to_string()))
-        .bind(assignee_agent_id.map(|u| u.to_string()));
+        .bind(i64::from(with_channels || assignee_agent_id.is_some()));
         for value in condition.binds {
             query = query.bind(value);
         }
@@ -5376,17 +5386,17 @@ impl Store {
         self.get_issue(issue_id).await
     }
 
-    /// The same, unless somebody took the task since its claims counted so
-    /// many.
-    pub async fn set_unclaimed_status(
+    /// The same, if the task is still as expected.
+    pub async fn set_expected_status(
         &self,
         issue_id: Uuid,
         status: IssueStatus,
         stamp_field: Option<OffsetDateTime>,
-        claims: i64,
+        expected: &task_claims::Expected,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
-        task_claims::refuse_new_claim_on(&mut tx, issue_id, Some(claims)).await?;
+        let ends = status == IssueStatus::Done;
+        task_claims::refuse_other_on(&mut tx, issue_id, expected, ends).await?;
         let stamp = fmt_time(now());
         Self::write_issue_status(&mut *tx, issue_id, status, stamp_field, &stamp).await?;
         tx.commit().await?;
@@ -5395,16 +5405,16 @@ impl Store {
 
     /// An issue PATCH to cancelled stops the target's active run. The caller
     /// signals the executor after the status and run stop commit together.
-    /// With `claims`, not if somebody took the task since these were so many.
+    /// Not if the task is another than `expected` by now.
     pub async fn cancel_issue_from_patch(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
         previous_assignee: Option<Uuid>,
-        claims: Option<i64>,
+        expected: &task_claims::Expected,
     ) -> StoreResult<Option<Uuid>> {
         let mut tx = self.begin_tree_write(company_id).await?;
-        task_claims::refuse_new_claim_on(&mut tx, issue_id, claims).await?;
+        task_claims::refuse_other_on(&mut tx, issue_id, expected, false).await?;
         let issue = Self::get_issue_on(&mut *tx, issue_id).await?;
         if issue.company_id != company_id {
             return Err(StoreError::NotFound(format!("issue {issue_id}")));
@@ -5624,7 +5634,7 @@ impl Store {
                     author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, \
                     origin, fast_response_request_id, \
                     (SELECT f.source_comment_id FROM fast_response_requests f \
-                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, created_at \
+                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, created_at \
              FROM issue_comments WHERE issue_id = ? AND deleted_at IS NULL ORDER BY created_at, id",
         )
         .bind(issue_id.to_string())
@@ -5651,7 +5661,7 @@ impl Store {
                     author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, \
                     origin, fast_response_request_id, \
                     (SELECT f.source_comment_id FROM fast_response_requests f \
-                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, created_at \
+                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, created_at \
              FROM issue_comments WHERE id = ? AND deleted_at IS NULL \
              AND EXISTS (SELECT 1 FROM issues \
                          WHERE issues.id = issue_comments.issue_id \
@@ -13183,6 +13193,7 @@ impl Store {
              stdout_excerpt = COALESCE(?, stdout_excerpt), stderr_excerpt = COALESCE(?, stderr_excerpt), \
              session_id_after = COALESCE(?, session_id_after), \
              error_code = COALESCE(?, error_code), run_token_hash = NULL, run_token_expires_at = NULL, \
+             cost_accounting_pending = CASE WHEN ? = 1 THEN 1 ELSE cost_accounting_pending END, \
              finished_at = ?, updated_at = ? \
              WHERE id = ? AND company_id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
         )
@@ -13196,6 +13207,8 @@ impl Store {
         .bind(result.stderr_excerpt)
         .bind(result.session_after)
         .bind(result.ended.map(run_retries::Ended::code))
+        // It is booked right after, or later when that fails.
+        .bind(i64::from(result.usage.is_some()))
         .bind(&stamp)
         .bind(&stamp)
         .bind(run_id.to_string())
@@ -16778,8 +16791,10 @@ pub struct IssueUpdate {
     /// Refuse a new assignee if the task has become private meanwhile:
     /// nobody checked whether the caller manages its access.
     pub assign_only_open: bool,
-    /// Refuse it if somebody took the task since its claims counted so many.
-    pub claims: Option<i64>,
+    /// Refuse it if the task is another by now.
+    pub expected: task_claims::Expected,
+    /// What a program changes besides.
+    pub program: Option<program_changes::ProgramChange>,
     /// Who changes it.
     pub by: IssueCreator,
 }
@@ -17246,7 +17261,7 @@ impl Store {
         let company_id = self.get_issue(id).await?.company_id;
         let mut tx = self.begin_tree_write(company_id).await?;
         let cur = Self::get_issue_on(&mut *tx, id).await?;
-        task_claims::refuse_new_claim_on(&mut tx, id, upd.claims).await?;
+        task_claims::refuse_other_on(&mut tx, id, &upd.expected, false).await?;
         let assignee = upd.assignee_agent_id.flatten();
         Self::validate_same_company_ref_tx(
             &mut tx,
@@ -17297,6 +17312,9 @@ impl Store {
         }
         if reassigned {
             issue_privacy::share_with_assignee_on(&mut tx, id, &upd.by).await?;
+        }
+        if let Some(change) = &upd.program {
+            program_changes::save_program_change_on(&mut tx, (company_id, id), change).await?;
         }
         tx.commit().await?;
         self.get_issue(id).await
@@ -17450,6 +17468,8 @@ pub struct SecretRow {
     pub owner_agent_id: Option<String>,
     pub owner_project_id: Option<String>,
     pub owner_plugin_id: Option<String>,
+    /// What it is for, as whoever keeps it says (migration 0175).
+    pub provider_metadata: Option<Value>,
     pub last_resolved_at: Option<OffsetDateTime>,
     pub last_rotated_at: Option<OffsetDateTime>,
     pub deleted_at: Option<OffsetDateTime>,
@@ -17649,6 +17669,7 @@ fn secret_from(row: &sqlx::any::AnyRow) -> StoreResult<SecretRow> {
         owner_agent_id: opt_text(row, "owner_agent_id")?,
         owner_project_id: opt_text(row, "owner_project_id")?,
         owner_plugin_id: opt_text(row, "owner_plugin_id")?,
+        provider_metadata: opt_json(row, "provider_metadata")?,
         last_resolved_at: opt_time(row, "last_resolved_at")?,
         last_rotated_at: opt_time(row, "last_rotated_at")?,
         deleted_at: opt_time(row, "deleted_at")?,
@@ -21657,6 +21678,8 @@ fn comment_value_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "onBehalfOfUserId": opt_text(row, "on_behalf_of_user_id")?,
         "origin": text(row, "origin")?,
         "fastResponseRequestId": acknowledgement,
+        "kvLabels": opt_json_or_null(row, "kv_labels")?,
+        "schemaBlocks": opt_json_or_null(row, "schema_blocks")?,
         "createdAt": text(row, "created_at")?,
     });
     if is_one {
@@ -23387,7 +23410,7 @@ impl Store {
     }
 
     pub async fn get_secret(&self, id: Uuid) -> StoreResult<Option<SecretRow>> {
-        let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
@@ -23406,7 +23429,7 @@ impl Store {
         id: Uuid,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at \
              FROM company_secrets WHERE company_id = ? AND id = ? AND scope = 'company' \
              AND status = 'active' AND deleted_at IS NULL",
         )
@@ -23424,7 +23447,7 @@ impl Store {
         scope: &str,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE company_id = ? AND name = ? AND scope = ? AND deleted_at IS NULL",
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE company_id = ? AND name = ? AND scope = ? AND deleted_at IS NULL",
         )
         .bind(company_id.to_string())
         .bind(name)
@@ -23443,7 +23466,7 @@ impl Store {
     /// are excluded.
     pub async fn list_secrets(&self, company_id: Uuid) -> StoreResult<Vec<SecretRow>> {
         let rows = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE company_id = ? AND deleted_at IS NULL ORDER BY name, scope, id",
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE company_id = ? AND deleted_at IS NULL ORDER BY name, scope, id",
         )
         .bind(company_id.to_string())
         .fetch_all(&self.pool)
@@ -23486,7 +23509,7 @@ impl Store {
         scope: &str,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
              WHERE company_id = ? AND key = ? AND scope = ? AND deleted_at IS NULL",
         )
         .bind(company_id.to_string())
@@ -23542,6 +23565,15 @@ impl Store {
     /// `local_encrypted` are refused (`InvalidData`); `key`
     /// defaults to `name`.
     pub async fn create_secret_wide(&self, new: NewSecret) -> StoreResult<SecretRow> {
+        self.create_secret_for(new, None).await
+    }
+
+    /// The same, with what it is for.
+    pub async fn create_secret_for(
+        &self,
+        new: NewSecret,
+        purpose: Option<&Value>,
+    ) -> StoreResult<SecretRow> {
         let provider = new.provider.as_deref().unwrap_or("local_encrypted");
         if provider != "local_encrypted" {
             return Err(StoreError::InvalidData(
@@ -23600,6 +23632,13 @@ impl Store {
         }
         let mut tx = self.begin_write().await?;
         let id = Self::insert_secret_on(&mut tx, &new).await?;
+        if let Some(purpose) = purpose {
+            sqlx::query("UPDATE company_secrets SET provider_metadata = ? WHERE id = ?")
+                .bind(purpose.to_string())
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         self.get_secret(id)
             .await?
@@ -23748,7 +23787,7 @@ impl Store {
         created_by_user_id: Option<&str>,
         created_by_agent_id: Option<&str>,
     ) -> StoreResult<()> {
-        let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *conn)
             .await?
@@ -23876,6 +23915,11 @@ impl Store {
             None => current.owner_plugin_id.clone(),
             Some(cleared) => cleared,
         };
+        let purpose = match patch.get("providerMetadata") {
+            None => current.provider_metadata.clone(),
+            Some(Value::Null) => None,
+            Some(purpose) => Some(purpose.clone()),
+        };
         let shape_bad = StoreError::InvalidData(
             "scope".to_owned(),
             "patched owners violate the secret scope shape".to_owned(),
@@ -23906,7 +23950,8 @@ impl Store {
             "UPDATE company_secrets SET name = ?, key = ?, provider = ?, status = ?, \
              managed_mode = ?, description = ?, external_ref = ?, provider_config_id = ?, \
              owner_user_id = ?, user_secret_definition_id = ?, owner_agent_id = ?, \
-             owner_project_id = ?, owner_plugin_id = ?, updated_at = ? WHERE id = ?",
+             owner_project_id = ?, owner_plugin_id = ?, provider_metadata = ?, \
+             updated_at = ? WHERE id = ?",
         )
         .bind(&name)
         .bind(&key)
@@ -23921,6 +23966,7 @@ impl Store {
         .bind(&owner_agent_id)
         .bind(&owner_project_id)
         .bind(&owner_plugin_id)
+        .bind(purpose.map(|purpose| purpose.to_string()))
         .bind(fmt_time(now()))
         .bind(id.to_string())
         .execute(&self.pool)
@@ -24582,7 +24628,7 @@ impl Store {
         definition_id: Uuid,
     ) -> StoreResult<Option<SecretRow>> {
         let row = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
              WHERE company_id = ? AND scope = 'user' AND owner_user_id = ? \
              AND user_secret_definition_id = ? AND deleted_at IS NULL",
         )
@@ -24605,7 +24651,7 @@ impl Store {
         owner_user_id: &str,
     ) -> StoreResult<Vec<SecretRow>> {
         let rows = sqlx::query(
-            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
+            "SELECT id,company_id,name,scope,ciphertext,version,created_by_user_id,created_at,updated_at,key,provider,status,managed_mode,external_ref,provider_config_id,description,owner_user_id,user_secret_definition_id,owner_agent_id,owner_project_id,owner_plugin_id,provider_metadata,last_resolved_at,last_rotated_at,deleted_at FROM company_secrets \
              WHERE company_id = ? AND scope = 'user' AND owner_user_id = ? \
              AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
         )
@@ -33308,7 +33354,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        created_at \
+                        kv_labels, schema_blocks, created_at \
                  FROM issue_comments \
                  WHERE id = ? AND company_id = ? AND issue_id = ? AND deleted_at IS NULL",
             )
@@ -33808,7 +33854,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        created_at \
+                        kv_labels, schema_blocks, created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
                    AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \
@@ -33828,7 +33874,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        created_at \
+                        kv_labels, schema_blocks, created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
                    AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \
@@ -46784,14 +46830,6 @@ impl Store {
                 return Err(p10_invalid("metadataJson", "must be an object"));
             }
         };
-        if let Some(meta) = &metadata_json
-            && meta.get("source").and_then(Value::as_str) == Some("provider_cost_report")
-        {
-            return Err(p10_invalid(
-                "metadataJson.source",
-                "provider_cost_report source is server-forced",
-            ));
-        }
         let occurred_raw = p10_req_str(input, "occurredAt")?;
         let occurred_at = fmt_time(parse_time("occurredAt", &occurred_raw)?);
         let receipt_values = serde_json::json!({
@@ -46980,6 +47018,20 @@ impl Store {
         company_id: Uuid,
         input: &Value,
     ) -> StoreResult<Value> {
+        // Only `apply_provider_costs` makes these.
+        if input["metadataJson"]["source"] == provider_costs::SOURCE {
+            return Err(p10_invalid(
+                "metadataJson.source",
+                "provider_cost_report source is server-forced",
+            ));
+        }
+        let key = input["idempotencyKey"].as_str().unwrap_or_default();
+        if key.trim().starts_with(provider_costs::KEYS) {
+            return Err(p10_invalid(
+                "idempotencyKey",
+                "is reserved for provider cost reports",
+            ));
+        }
         let mut tx = self.begin_write().await?;
         self.lock_invoice_company_on(&mut tx, company_id).await?;
         let value = self
@@ -47057,6 +47109,16 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        let read = Self::reconcile_invoice_on(&mut tx, company_id, invoice_id).await?;
+        tx.commit().await?;
+        Ok(read)
+    }
+
+    async fn reconcile_invoice_on(
+        conn: &mut sqlx::AnyConnection,
+        company_id: Uuid,
+        invoice_id: Uuid,
+    ) -> StoreResult<Option<Value>> {
         let header_row = sqlx::query(
             "SELECT id, company_id, biller, external_id, currency, receipt_hash, \
              imported_by, created_at FROM billing_invoices \
@@ -47064,7 +47126,7 @@ impl Store {
         )
         .bind(invoice_id.to_string())
         .bind(company_id.to_string())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
         let Some(header_row) = header_row else {
             return Ok(None);
@@ -47080,7 +47142,7 @@ impl Store {
         )
         .bind(company_id.to_string())
         .bind(invoice_id.to_string())
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *conn)
         .await?;
 
         let mut candidates: Vec<Vec<(Uuid, i64, String)>> = Vec::with_capacity(line_rows.len());
@@ -47093,7 +47155,7 @@ impl Store {
                     "model": opt_text(row, "model")?,
                 });
                 candidates.push(
-                    invoice_cost_candidates_on(&mut tx, company_id, &biller, &matching).await?,
+                    invoice_cost_candidates_on(&mut *conn, company_id, &biller, &matching).await?,
                 );
             } else {
                 candidates.push(Vec::new());
@@ -47148,7 +47210,6 @@ impl Store {
             }
             lines.push(line);
         }
-        tx.commit().await?;
         Ok(Some(serde_json::json!({
             "invoice": header,
             "lines": lines,

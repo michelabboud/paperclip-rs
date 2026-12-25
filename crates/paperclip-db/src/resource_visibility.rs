@@ -16,7 +16,7 @@ use super::decision_queues::{SourceReader, source_read_condition};
 use super::{NewIssue, Store, StoreResult, fmt_time, new_id, now, parse_uuid};
 
 /// SQLite's bind limit is far above this, with room for the rule's own.
-const ID_CHUNK: usize = 500;
+pub(crate) const ID_CHUNK: usize = 500;
 
 /// Who is reading, resolved from verified credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -25,7 +25,7 @@ use crate::routes_privacy::note_change;
 
 /// How many runs a task can have by what agents do, until a person does
 /// something about it. Else two that hand it to each other go on for ever.
-const MOST_AMONG_AGENTS: i64 = 30;
+pub(crate) const MOST_AMONG_AGENTS: i64 = 30;
 
 /// Why an agent is woken for a task.
 struct Call {
