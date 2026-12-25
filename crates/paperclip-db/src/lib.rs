@@ -19,6 +19,7 @@ pub mod agent_file_history;
 pub mod agent_settings;
 pub mod ai_connections;
 pub mod attention;
+pub mod bar_talks;
 pub mod built_in_agents;
 pub mod dashboard_talks;
 pub mod decision_history;

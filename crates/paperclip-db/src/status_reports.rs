@@ -285,6 +285,26 @@ impl Store {
         agent.map(|(id, _)| parse_uuid("id", &id)).transpose()
     }
 
+    /// The agents that a new conversation about a responsibility may be with,
+    /// the best one first: who runs it, then the one that a conversation about
+    /// a dashboard is with, then the others by their age. All take work.
+    pub async fn bar_talk_agents(
+        &self,
+        company: Uuid,
+        runs_it: Option<Uuid>,
+    ) -> StoreResult<Vec<Uuid>> {
+        let mut workers = self.workers(company).await?;
+        let runs_it = runs_it.map(|id| id.to_string());
+        let usual = reporter(&[], &workers).map(|(id, _)| id);
+        // The order of those that are alike stays.
+        workers.sort_by_key(|worker| {
+            let is = |id: &Option<String>| id.as_ref() == Some(&worker.id);
+            (!is(&runs_it), !is(&usual))
+        });
+        let ids = workers.iter().map(|worker| parse_uuid("id", &worker.id));
+        ids.collect()
+    }
+
     /// How responsibilities of a person stand, in their order.
     pub async fn standings(
         &self,

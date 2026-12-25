@@ -1248,7 +1248,7 @@ async fn read_external_states(
         let pending_sql = format!(
             "SELECT issue_id FROM issue_thread_interactions \
              WHERE company_id = ? AND issue_id IN ({placeholders}) AND status = 'pending' \
-               AND kind <> 'propose_dashboard_changes'"
+               AND kind NOT IN ('propose_responsibility_bar', 'propose_dashboard_changes')"
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(pending_sql)).bind(&cid_text);
         for id in chunk {

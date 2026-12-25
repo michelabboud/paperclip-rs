@@ -32,6 +32,7 @@ pub mod routes_attention;
 pub mod routes_attention_actions;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
+pub mod routes_bar_talks;
 pub mod routes_billing_invoices;
 pub mod routes_built_in_agents;
 pub mod routes_case_annotations;
@@ -437,6 +438,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
         .merge(routes_responsibility_metrics::routes())
+        .merge(routes_bar_talks::routes())
         .merge(routes_dashboard_talks::routes())
         .merge(routes_responsibility_versions::routes())
         .merge(routes_responsibility_work::routes())
@@ -2835,6 +2837,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/responsibility-dashboard-versions/{id}/restore",
         &["post"],
         "Put a person's dashboard back to a saved version",
+    ),
+    (
+        "/api/responsibilities/{id}/bar-conversation",
+        &["get", "post"],
+        "The conversation about how a responsibility is measured",
+    ),
+    (
+        "/api/issues/{id}/bar-proposals",
+        &["post"],
+        "Propose how a responsibility is measured (the agent of the conversation)",
+    ),
+    (
+        "/api/issues/{id}/bar-proposals/{interactionId}/accept",
+        &["post"],
+        "Accept a proposed bar, with the metrics that are kept",
+    ),
+    (
+        "/api/issues/{id}/bar-proposals/{interactionId}/decline",
+        &["post"],
+        "Say that a proposed bar is not right",
     ),
     (
         "/api/responsibilities/{id}/file",

@@ -8,6 +8,7 @@
 //! measure something else, that one is archived and the next reading starts a
 //! new one.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
@@ -133,18 +134,61 @@ impl Metric {
     }
 }
 
-/// A metric that a person sets beside the bar's own.
-#[derive(Debug, Clone)]
+/// A reading from before a metric was set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PastReading {
+    pub value: f64,
+    pub recorded_at: String,
+}
+
+/// A metric to set beside the bar's own, as a card that proposes it holds it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NewMetric {
     pub title: String,
     pub description: String,
-    pub display: &'static str,
+    pub display: String,
     pub unit: Option<String>,
     pub target: Option<f64>,
-    pub direction: Option<&'static str>,
-    pub readings: Vec<(f64, OffsetDateTime)>,
+    pub direction: Option<String>,
+    pub readings: Vec<PastReading>,
     /// How those were counted.
+    #[serde(rename = "readingsEvidence")]
     pub evidence: Option<String>,
+}
+
+/// Who chose a metric: the agent that proposed it, or a person.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Chooser<'a> {
+    Agent(Uuid),
+    User(&'a str),
+}
+
+impl Chooser<'_> {
+    fn agent(self) -> Option<Uuid> {
+        match self {
+            Self::Agent(id) => Some(id),
+            Self::User(_) => None,
+        }
+    }
+
+    fn user(self) -> Option<String> {
+        match self {
+            Self::Agent(_) => None,
+            Self::User(id) => Some(id.to_owned()),
+        }
+    }
+
+    /// A reading that comes with what they chose.
+    pub(super) fn reads(self, note: Option<String>) -> ReadBy {
+        ReadBy {
+            agent: self.agent(),
+            user: self.user(),
+            at: None,
+            note,
+        }
+    }
 }
 
 /// Who read a value, when, and what they say about it.
@@ -329,40 +373,10 @@ impl Store {
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         locked(&mut tx, company, responsibility, bar).await?;
-        let (id, stamp) = (responsibility.to_string(), fmt_time(now()));
-        sqlx::query(
-            "UPDATE responsibility_metrics SET status = 'archived', updated_at = ? \
-             WHERE responsibility_id = ? AND status = 'active' AND position <> 0",
-        )
-        .bind(stamp.clone())
-        .bind(id.clone())
-        .execute(&mut *tx)
-        .await?;
-        for (new, position) in metrics.iter().take(MOST_SUPPORTING).zip(1_i64..) {
-            let metric = Metric {
-                id: new_id().to_string(),
-                position,
-                title: new.title.clone(),
-                description: Some(new.description.clone()),
-                display: new.display.to_owned(),
-                unit: new.unit.clone(),
-                target: new.target,
-                direction: new.direction.map(str::to_owned),
-                by_agent: None,
-                by_user: Some(user.to_owned()),
-            };
-            insert_metric(&mut tx, company, &id, &metric).await?;
-            for (value, at) in &new.readings {
-                let by = ReadBy {
-                    user: metric.by_user.clone(),
-                    note: new.evidence.clone(),
-                    ..ReadBy::default()
-                };
-                add_reading(&mut tx, company, &metric.id, *value, &fmt_time(*at), &by).await?;
-            }
-        }
+        let (id, chooser) = (responsibility.to_string(), Chooser::User(user));
+        replace_supporting(&mut tx, company, &id, metrics, chooser).await?;
         if let Some(bar) = bar {
-            carrier(&mut tx, company, &id, bar, display, Some(user)).await?;
+            carrier(&mut tx, company, &id, bar, display, Some(chooser)).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -385,7 +399,7 @@ impl Store {
         let there = there.into_iter().find(|metric| bar.is_measured_by(metric));
         let chooser = match &there {
             Some(metric) if metric.is_chosen() => None,
-            _ => Some(user),
+            _ => Some(Chooser::User(user)),
         };
         carrier(&mut tx, company, &id, bar, Some(display), chooser).await?;
         tx.commit().await?;
@@ -659,15 +673,54 @@ pub(crate) async fn end_history(conn: &mut AnyConnection, responsibility: &str) 
     Ok(())
 }
 
+/// Set the metrics beside the bar's own, in place of those there.
+pub(super) async fn replace_supporting(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    responsibility: &str,
+    metrics: &[NewMetric],
+    chooser: Chooser<'_>,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE responsibility_metrics SET status = 'archived', updated_at = ? \
+         WHERE responsibility_id = ? AND status = 'active' AND position <> 0",
+    )
+    .bind(fmt_time(now()))
+    .bind(responsibility.to_owned())
+    .execute(&mut *conn)
+    .await?;
+    for (new, position) in metrics.iter().take(MOST_SUPPORTING).zip(1_i64..) {
+        let metric = Metric {
+            id: new_id().to_string(),
+            position,
+            title: new.title.clone(),
+            description: Some(new.description.clone()),
+            display: new.display.clone(),
+            unit: new.unit.clone(),
+            target: new.target,
+            direction: new.direction.clone(),
+            by_agent: chooser.agent().map(|id| id.to_string()),
+            by_user: chooser.user(),
+        };
+        insert_metric(conn, company, responsibility, &metric).await?;
+        let by = chooser.reads(new.evidence.clone());
+        for past in &new.readings {
+            let at = &past.recorded_at;
+            add_reading(conn, company, &metric.id, past.value, at, &by).await?;
+        }
+    }
+    Ok(())
+}
+
 /// The metric that carries the history of `bar`, made when there is none.
 /// `display` and `chooser` change it when they are given.
-async fn carrier(
+pub(super) async fn carrier(
     conn: &mut AnyConnection,
     company: Uuid,
     responsibility: &str,
     bar: &Bar,
     display: Option<&str>,
-    chooser: Option<&str>,
+    chooser: Option<Chooser<'_>>,
 ) -> StoreResult<String> {
     let there = metrics_on(conn, responsibility).await?;
     let there = there.into_iter().find(|metric| metric.position == 0);
@@ -675,20 +728,26 @@ async fn carrier(
         if bar.is_measured_by(&metric) {
             sqlx::query(
                 "UPDATE responsibility_metrics SET target = ?, direction = ?, \
-                 display = COALESCE(?, display), \
-                 created_by_agent_id = CASE WHEN ? IS NULL THEN created_by_agent_id END, \
-                 created_by_user_id = COALESCE(?, created_by_user_id), updated_at = ? \
-                 WHERE id = ?",
+                 display = COALESCE(?, display), updated_at = ? WHERE id = ?",
             )
             .bind(bar.target)
             .bind(bar.direction.clone())
             .bind(display.map(str::to_owned))
-            .bind(chooser.map(str::to_owned))
-            .bind(chooser.map(str::to_owned))
             .bind(fmt_time(now()))
             .bind(metric.id.clone())
             .execute(&mut *conn)
             .await?;
+            if let Some(chooser) = chooser {
+                sqlx::query(
+                    "UPDATE responsibility_metrics SET created_by_agent_id = ?, \
+                     created_by_user_id = ? WHERE id = ?",
+                )
+                .bind(chooser.agent().map(|id| id.to_string()))
+                .bind(chooser.user())
+                .bind(metric.id.clone())
+                .execute(&mut *conn)
+                .await?;
+            }
             return Ok(metric.id);
         }
         end_history(conn, responsibility).await?;
@@ -702,8 +761,8 @@ async fn carrier(
         unit: bar.unit.clone(),
         target: bar.target,
         direction: bar.direction.clone(),
-        by_agent: None,
-        by_user: chooser.map(str::to_owned),
+        by_agent: chooser.and_then(Chooser::agent).map(|id| id.to_string()),
+        by_user: chooser.and_then(Chooser::user),
     };
     insert_metric(conn, company, responsibility, &metric).await?;
     Ok(metric.id)

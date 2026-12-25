@@ -3936,7 +3936,10 @@ async fn read_interactions_for(
         let row = interaction_from_row(row)?;
         // A proposal waits on when its conversation is done.
         let stays = issue.status == paperclip_domain::IssueStatus::Done
-            && row.kind == paperclip_db::dashboard_talks::PROPOSAL;
+            && matches!(
+                row.kind.as_str(),
+                paperclip_db::dashboard_talks::PROPOSAL | paperclip_db::bar_talks::PROPOSAL
+            );
         out.push(row.to_value(terminal_presentation && !stays));
     }
     Ok(out)
@@ -4831,7 +4834,7 @@ async fn log_resolution(
     .await;
 }
 
-async fn accept_interaction(
+pub(crate) async fn accept_interaction(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, interaction_id)): Path<(String, String)>,

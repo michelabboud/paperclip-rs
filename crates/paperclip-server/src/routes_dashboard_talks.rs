@@ -55,7 +55,7 @@ fn company_of(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("company not found"))
 }
 
-fn is_board(actor: &Actor) -> Result<(), ApiError> {
+pub(crate) fn is_board(actor: &Actor) -> Result<(), ApiError> {
     match actor {
         Actor::Board { .. } => Ok(()),
         Actor::Agent { .. } => Err(ApiError::forbidden("board access required")),
@@ -63,7 +63,7 @@ fn is_board(actor: &Actor) -> Result<(), ApiError> {
     }
 }
 
-fn wrong(what: &str, code: &str) -> ApiError {
+pub(crate) fn wrong(what: &str, code: &str) -> ApiError {
     ApiError::detailed(StatusCode::UNPROCESSABLE_ENTITY, what, code, json!({}))
 }
 
@@ -174,7 +174,12 @@ async fn begin(
         let shown = state_of(&state, company, &owner).await?;
         return Ok((StatusCode::OK, Json(shown)));
     }
-    assert_talks(&state, company, agent).await?;
+    if !can_talk(&state, company, agent).await? {
+        return Err(wrong(
+            "That agent is not taking work right now; choose another or edit the dashboard by hand",
+            "responsibility_dashboard_agent_unavailable",
+        ));
+    }
     let prefix = store.get_company(company).await?.issue_prefix;
     let (title, wish) = match body.mode {
         Mode::Create => (
@@ -224,20 +229,22 @@ async fn open_talk(state: &AppState, company: Uuid, owner: &str) -> Result<bool,
     Ok(latest.is_some_and(|(_, status)| status == "pending"))
 }
 
-async fn assert_talks(state: &AppState, company: Uuid, agent: Uuid) -> Result<(), ApiError> {
+/// Whether an agent of this company can hold a conversation now.
+pub(crate) async fn can_talk(
+    state: &AppState,
+    company: Uuid,
+    agent: Uuid,
+) -> Result<bool, ApiError> {
     let missing = || ApiError::not_found("Agent not found");
     let agent = match state.store.get_agent(agent).await {
         Ok(agent) if agent.company_id == company => agent,
         Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => return Err(missing()),
         Err(err) => return Err(err.into()),
     };
-    match agent.status {
-        AgentStatus::Paused | AgentStatus::PendingApproval | AgentStatus::Terminated => Err(wrong(
-            "That agent is not taking work right now; choose another or edit the dashboard by hand",
-            "responsibility_dashboard_agent_unavailable",
-        )),
-        _ => Ok(()),
-    }
+    Ok(!matches!(
+        agent.status,
+        AgentStatus::Paused | AgentStatus::PendingApproval | AgentStatus::Terminated
+    ))
 }
 
 /// The conversation is there: log it, and wake the agent when it does not wait

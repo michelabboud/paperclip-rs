@@ -750,7 +750,7 @@ mod tests {
             feed["receipts"].as_array().unwrap().clone()
         }
 
-        async fn entries(&self, action: &str) -> Vec<Value> {
+        pub(crate) async fn entries(&self, action: &str) -> Vec<Value> {
             let rows: Vec<String> =
                 sqlx::query_scalar("SELECT details FROM activity_log WHERE action = ? ORDER BY id")
                     .bind(action.to_owned())

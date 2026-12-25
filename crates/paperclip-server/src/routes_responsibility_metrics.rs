@@ -9,8 +9,8 @@ use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use paperclip_db::fmt_time;
 use paperclip_db::responsibility_metrics::{
-    Bar, HISTORY, MOST_SUPPORTING, Metric, NewMetric, ReadBy, Recorded, WEEKS, WorkCounts,
-    usual_display,
+    Bar, HISTORY, MOST_SUPPORTING, Metric, NewMetric, PastReading, ReadBy, Recorded, WEEKS,
+    WorkCounts, usual_display,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -58,7 +58,7 @@ pub fn routes() -> axum::Router<AppState> {
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Display {
+pub(crate) enum Display {
     Number,
     Percent,
     Line,
@@ -66,7 +66,7 @@ enum Display {
 }
 
 impl Display {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Number => "number",
             Self::Percent => "percent",
@@ -78,9 +78,18 @@ impl Display {
 
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
-enum Direction {
+pub(crate) enum Direction {
     AtLeast,
     AtMost,
+}
+
+impl Direction {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::AtLeast => "at_least",
+            Self::AtMost => "at_most",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -92,7 +101,7 @@ struct Past {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Definition {
+pub(crate) struct Definition {
     title: String,
     description: String,
     display: Display,
@@ -119,9 +128,18 @@ struct DrawBody {
 
 #[derive(Deserialize, Clone, Copy)]
 #[serde(untagged)]
-enum Sent {
+pub(crate) enum Sent {
     YesNo(bool),
     Number(f64),
+}
+
+impl Sent {
+    pub(crate) fn reading(self, key: &str) -> Result<Reading, ApiError> {
+        Ok(match self {
+            Self::YesNo(is_so) => Reading::Bool(is_so),
+            Self::Number(value) => Reading::Number(number(key, value)?),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -138,7 +156,7 @@ fn invalid(message: impl Into<String>) -> ApiError {
 }
 
 /// Text of 1 to `most` characters without the spaces around it.
-fn words(key: &str, text: &str, most: usize) -> Result<String, ApiError> {
+pub(crate) fn words(key: &str, text: &str, most: usize) -> Result<String, ApiError> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > most {
         return Err(invalid(format!("{key} must have 1 to {most} characters")));
@@ -146,7 +164,7 @@ fn words(key: &str, text: &str, most: usize) -> Result<String, ApiError> {
     Ok(text.to_owned())
 }
 
-fn number(key: &str, value: f64) -> Result<f64, ApiError> {
+pub(crate) fn number(key: &str, value: f64) -> Result<f64, ApiError> {
     if value.is_finite() && value.abs() <= MOST_VALUE {
         return Ok(value);
     }
@@ -201,8 +219,12 @@ impl Definition {
             if is_percent && !is_share(value) {
                 return Err(invalid(PERCENT));
             }
-            readings.push((value, when(&past.recorded_at, now)?));
+            readings.push(PastReading {
+                value,
+                recorded_at: fmt_time(when(&past.recorded_at, now)?),
+            });
         }
+        readings.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
         let evidence = match &self.readings_evidence {
             Some(text) => Some(words("readingsEvidence", text, 500)?),
             None => None,
@@ -210,16 +232,16 @@ impl Definition {
         Ok(NewMetric {
             title: words("title", &self.title, 120)?,
             description: words("description", &self.description, 300)?,
-            display: self.display.as_str(),
+            display: self.display.as_str().to_owned(),
             unit: if is_percent {
                 Some("%".to_owned())
             } else {
                 unit
             },
             target,
-            direction: target.map(|_| match self.direction {
-                Some(Direction::AtMost) => "at_most",
-                Some(Direction::AtLeast) | None => "at_least",
+            direction: target.map(|_| {
+                let direction = self.direction.unwrap_or(Direction::AtLeast);
+                direction.as_str().to_owned()
             }),
             readings,
             evidence,
@@ -227,8 +249,35 @@ impl Definition {
     }
 }
 
+/// The metrics to set beside that of a bar. Each measures something else.
+pub(crate) fn beside(
+    bar: Option<&str>,
+    definitions: Vec<Definition>,
+) -> Result<Vec<NewMetric>, ApiError> {
+    if definitions.len() > MOST_SUPPORTING {
+        return Err(invalid(format!(
+            "metrics must be at most {MOST_SUPPORTING}"
+        )));
+    }
+    let now = paperclip_domain::now();
+    let mut titles: Vec<String> = bar.iter().map(|title| title.to_lowercase()).collect();
+    let mut metrics = Vec::with_capacity(definitions.len());
+    for definition in definitions {
+        let metric = definition.checked(now)?;
+        let title = metric.title.to_lowercase();
+        if titles.contains(&title) {
+            return Err(invalid(
+                "Each metric measures something different: a title repeats the bar's metric or another metric",
+            ));
+        }
+        titles.push(title);
+        metrics.push(metric);
+    }
+    Ok(metrics)
+}
+
 /// The ways the bar's own metric can be drawn.
-fn bar_displays(kind: &str) -> &'static [&'static str] {
+pub(crate) fn bar_displays(kind: &str) -> &'static [&'static str] {
     match kind {
         "percentage" => &["percent", "line", "bar", "number"],
         "yes_no" => &["number"],
@@ -264,30 +313,12 @@ async fn set(
 ) -> Answer {
     let (id, user, loaded) = owned(&state, &actor, &id).await?;
     let body: SetBody = sent(body)?;
-    if body.metrics.len() > MOST_SUPPORTING {
-        return Err(invalid(format!(
-            "metrics must be at most {MOST_SUPPORTING}"
-        )));
-    }
     let bar = Bar::of(&loaded.row);
     let display = body.primary_display.map(Display::as_str);
     if let (Some(display), Some(bar)) = (display, &bar) {
         assert_drawn("This bar's metric", display, bar_displays(bar.kind))?;
     }
-    let now = paperclip_domain::now();
-    let mut titles: Vec<String> = bar.iter().map(|bar| bar.title.to_lowercase()).collect();
-    let mut metrics = Vec::with_capacity(body.metrics.len());
-    for definition in body.metrics {
-        let metric = definition.checked(now)?;
-        let title = metric.title.to_lowercase();
-        if titles.contains(&title) {
-            return Err(invalid(
-                "Each metric measures something different: a title repeats the bar's metric or another metric",
-            ));
-        }
-        titles.push(title);
-        metrics.push(metric);
-    }
+    let metrics = beside(bar.as_ref().map(|bar| bar.title.as_str()), body.metrics)?;
     let company = loaded.company_id;
     state
         .store
@@ -318,7 +349,7 @@ async fn set(
     read(&state, &actor, id, &loaded).await
 }
 
-fn assert_drawn(what: &str, display: &str, ways: &[&str]) -> Result<(), ApiError> {
+pub(crate) fn assert_drawn(what: &str, display: &str, ways: &[&str]) -> Result<(), ApiError> {
     if ways.contains(&display) {
         return Ok(());
     }
@@ -493,10 +524,7 @@ async fn record_bar(
 ) -> Result<Read, ApiError> {
     let bar = Bar::of(&loaded.row)
         .ok_or_else(|| invalid("This responsibility's bar has no metric to read yet"))?;
-    let reading = match body.value {
-        Sent::YesNo(is_so) => Reading::Bool(is_so),
-        Sent::Number(value) => Reading::Number(number("value", value)?),
-    };
+    let reading = body.value.reading("value")?;
     if let Some(issue) = bars::reading_issue(bar.kind, Some(reading)) {
         return Err(invalid(issue));
     }

@@ -121,14 +121,7 @@ pub(crate) async fn for_run(
     if settings["experimental"]["enableResponsibilities"] != true {
         return Ok(None);
     }
-    let name = match Uuid::parse_str(&talk.owner) {
-        Ok(person) if !person.is_nil() => match store.get_user(person).await {
-            Ok(user) => Some(user.name.trim().to_owned()).filter(|name| !name.is_empty()),
-            Err(StoreError::NotFound(_)) => None,
-            Err(err) => return Err(err),
-        },
-        _ => None,
-    };
+    let name = person_name(store, &talk.owner).await?;
     let dashboard = store.dashboard_now(talk.company, &talk.owner).await?;
     let proposals = store.dashboard_proposals(&talk, PROPOSALS).await?;
     let told = proposals
@@ -136,16 +129,37 @@ pub(crate) async fn for_run(
         .map(|(changes, status, result)| (*changes, state_of(status, result)));
     let told: Vec<_> = told.collect();
     let mut text = guidance(&talk, name.as_deref(), &dashboard, &told);
-    let answered = store.answered_questions(talk.id, ANSWERS).await?;
+    text.push_str(&told_answers(store, talk.id).await?);
+    Ok(Some(text))
+}
+
+/// The name of a person, if they have one.
+pub(crate) async fn person_name(store: &Store, id: &str) -> Result<Option<String>, StoreError> {
+    let Some(person) = Uuid::parse_str(id).ok().filter(|id| !id.is_nil()) else {
+        return Ok(None);
+    };
+    match store.get_user(person).await {
+        Ok(user) => Ok(Some(user.name.trim().to_owned()).filter(|name| !name.is_empty())),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// What the person answered on the cards of a conversation, to add to what
+/// its agent is told.
+pub(crate) async fn told_answers(store: &Store, issue: Uuid) -> Result<String, StoreError> {
+    let answered = store.answered_questions(issue, ANSWERS).await?;
     let answers: Vec<String> = answered
         .iter()
         .flat_map(|(asked, got)| answers_of(asked, got))
         .collect();
-    if !answers.is_empty() {
-        text.push_str("\n\nWhat they answered so far, the newest first:\n");
-        text.push_str(&answers.join("\n"));
+    if answers.is_empty() {
+        return Ok(String::new());
     }
-    Ok(Some(text))
+    let answers = answers.join("\n");
+    Ok(format!(
+        "\n\nWhat they answered so far, the newest first:\n{answers}"
+    ))
 }
 
 fn shortened(text: &str) -> String {
