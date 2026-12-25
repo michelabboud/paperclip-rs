@@ -1105,9 +1105,9 @@ mod tests {
             let (state, ann) = (State(w.state.clone()), w.ann.clone());
             Box::pin(approve_approval(state, ann, Path(approval.clone())))
         };
-        approve().await.unwrap();
+        assert!(approve().await.is_ok());
         w.run("DELETE FROM routines", &[]).await.unwrap();
-        approve().await.unwrap();
+        assert!(approve().await.is_ok());
         let shown = w.status("summarizer").await;
         assert_eq!(stock_of(&shown)[2], "missing");
 
@@ -1122,7 +1122,7 @@ mod tests {
         .await
         .unwrap();
         let second = w.done("summarizer", "provision", json!({})).await;
-        approve().await.unwrap();
+        assert!(approve().await.is_ok());
         let whose: Vec<String> = sqlx::query_scalar("SELECT assignee_agent_id FROM routines")
             .fetch_all(w.state.store.pool())
             .await

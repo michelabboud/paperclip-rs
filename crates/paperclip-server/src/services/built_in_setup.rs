@@ -491,6 +491,11 @@ pub(crate) async fn deliver(
     };
     let agent = fetch_agent(&state.store, agent).await?;
     let has = belongings(state, definition, bundle, &agent).await?;
+    // What is missing was removed from the agent before this one, if any.
+    let how = match how {
+        How::Update if has.is_new => How::Complete,
+        how => how,
+    };
     let work = Work {
         state,
         actor,
