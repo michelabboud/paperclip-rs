@@ -85,6 +85,9 @@ pub type ConfigResult<T> = Result<T, ConfigError>;
 const ONE_DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 /// So that no date is out of range.
 const MOST_DAYS: f64 = 36_500.0;
+/// The largest file somebody may upload, unless it is said.
+const MOST_ATTACHMENT: u64 = 10 * 1024 * 1024;
+const ATTACHMENT_MAX: &str = "PAPERCLIP_ATTACHMENT_MAX_BYTES";
 const REAPER_COOLDOWN: &str = "PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS";
 
 #[derive(Clone)]
@@ -133,6 +136,15 @@ pub struct Config {
     /// the worktree of a finished task stays before it is closed by
     /// itself. What is no number of days counts as not set (TS).
     pub workspace_reaper_cooldown: std::time::Duration,
+    /// `PAPERCLIP_STORAGE_LOCAL_DIR`, default `data/storage` of the instance:
+    /// where uploaded files are kept. None when they were to be kept in S3,
+    /// which this server cannot do yet.
+    pub storage_dir: Option<PathBuf>,
+    /// `PAPERCLIP_ATTACHMENT_MAX_BYTES`, default 10 MB.
+    pub attachment_max_bytes: u64,
+    /// `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES`: types, and beginnings of types
+    /// as `image/*`, instead of the usual ones.
+    pub attachment_types: Vec<String>,
     /// `PAPERCLIP_SERVER_METRICS` (W2-52), default off: enables
     /// the instance server-metrics snapshot route.
     pub server_metrics_enabled: bool,
@@ -376,6 +388,8 @@ impl Config {
                 value.to_owned()
             }
         };
+        let instance = paperclip_home.join("instances").join(&instance_id);
+        let storage_dir = storage_dir(get, file, instance.join("data").join("storage"));
         let secrets_master_key = get("PAPERCLIP_SECRETS_MASTER_KEY");
         if let Some(value) = &secrets_master_key {
             let trimmed = value.trim();
@@ -487,6 +501,17 @@ impl Config {
             secrets_strict_mode,
             cloud_managed: get("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN").is_some()
                 || get("PAPERCLIP_MANAGED_CONFIG").is_some(),
+            storage_dir,
+            attachment_max_bytes: get(ATTACHMENT_MAX).map_or(MOST_ATTACHMENT, |most| {
+                let most = most.trim().parse().ok().filter(|most| *most > 0);
+                most.unwrap_or_else(|| {
+                    tracing::warn!("{ATTACHMENT_MAX} is no number of bytes, so it is 10 MB");
+                    MOST_ATTACHMENT
+                })
+            }),
+            attachment_types: crate::services::file_types::allowed_types(
+                get("PAPERCLIP_ALLOWED_ATTACHMENT_TYPES").as_deref(),
+            ),
             workspace_reaper_cooldown: get(REAPER_COOLDOWN).map_or(ONE_DAY, |days| {
                 let days = days.trim();
                 match days.parse::<f64>() {
@@ -593,6 +618,31 @@ fn validate_file_config(file: &serde_json::Value) -> ConfigResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Where uploaded files are kept. The environment comes before the file.
+fn storage_dir(
+    get: impl Fn(&str) -> Option<String>,
+    file: Option<&serde_json::Value>,
+    usual: PathBuf,
+) -> Option<PathBuf> {
+    let storage = file.map(|file| &file["storage"]);
+    let said = |path: &str| {
+        let said = storage.and_then(|storage| storage.pointer(path))?.as_str();
+        said.map(str::to_owned)
+    };
+    let known = |name: &String| ["local_disk", "s3"].contains(&name.as_str());
+    let provider = get("PAPERCLIP_STORAGE_PROVIDER").filter(known);
+    if provider.or_else(|| said("/provider")).as_deref() == Some("s3") {
+        tracing::warn!("this server cannot keep files in S3 yet, so none can be uploaded or read");
+        return None;
+    }
+    let dir = get("PAPERCLIP_STORAGE_LOCAL_DIR").or_else(|| said("/localDisk/baseDir"));
+    let Some(dir) = dir.map(|dir| dir.trim().to_owned()) else {
+        return Some(usual);
+    };
+    let home = dir.strip_prefix("~/").zip(dirs::home_dir());
+    Some(home.map_or_else(|| PathBuf::from(&dir), |(rest, home)| home.join(rest)))
 }
 
 /// File-side host derivation: explicit `server.host` wins; otherwise
@@ -782,6 +832,28 @@ mod tests {
         assert!(!local.auth_disable_sign_up);
         let authenticated = config_from(&[AUTHENTICATED, LONG_SECRET]).expect("authenticated");
         assert!(authenticated.auth_disable_sign_up);
+    }
+
+    #[test]
+    fn files_are_kept_where_it_is_said() {
+        let home = ("PAPERCLIP_HOME", "/home");
+        let config = config_from(&[home]).expect("config");
+        let usual = PathBuf::from("/home/instances/default/data/storage");
+        assert_eq!(config.storage_dir, Some(usual));
+        assert_eq!(config.attachment_max_bytes, MOST_ATTACHMENT);
+        let own = [
+            home,
+            ("PAPERCLIP_STORAGE_LOCAL_DIR", "/files"),
+            ("PAPERCLIP_STORAGE_PROVIDER", "else"),
+            (ATTACHMENT_MAX, "5"),
+        ];
+        let config = config_from(&own).expect("config");
+        assert_eq!(config.storage_dir, Some(PathBuf::from("/files")));
+        assert_eq!(config.attachment_max_bytes, 5);
+        let config = config_from(&[("PAPERCLIP_STORAGE_PROVIDER", "s3"), (ATTACHMENT_MAX, "x")]);
+        let config = config.expect("config");
+        assert_eq!(config.storage_dir, None);
+        assert_eq!(config.attachment_max_bytes, MOST_ATTACHMENT);
     }
 
     #[test]

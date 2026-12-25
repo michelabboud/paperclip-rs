@@ -21,13 +21,14 @@ use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::error::ApiError;
 
 /// What is edited as text, and what a run is told, is no larger.
 pub(crate) const MAX_TEXT_BYTES: u64 = 1024 * 1024;
-const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 /// Folders in folders. Each one is a file held open while it is read.
@@ -161,6 +162,38 @@ pub(crate) struct Listed {
     pub size: u64,
 }
 
+/// What a name in a folder stands for: a file or a folder, and no link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct About {
+    pub is_folder: bool,
+    pub size: u64,
+    /// None for a time that cannot be written.
+    pub modified: Option<OffsetDateTime>,
+    /// How many names the file has.
+    pub names: u64,
+}
+
+impl About {
+    fn of(about: &nix::sys::stat::FileStat) -> Option<Self> {
+        let kind = SFlag::from_bits_truncate(about.st_mode) & SFlag::S_IFMT;
+        let is_folder = kind == SFlag::S_IFDIR;
+        (is_folder || kind == SFlag::S_IFREG).then(|| Self {
+            is_folder,
+            size: u64::try_from(about.st_size).unwrap_or_default(),
+            modified: time_at(about.st_mtime, about.st_mtime_nsec),
+            // Its type is another one on other systems.
+            #[allow(clippy::unnecessary_cast)]
+            names: about.st_nlink as u64,
+        })
+    }
+}
+
+fn time_at(seconds: i64, nanos: i64) -> Option<OffsetDateTime> {
+    let at = OffsetDateTime::from_unix_timestamp(seconds).ok()?;
+    let at = at.replace_nanosecond(u32::try_from(nanos).ok()?).ok()?;
+    (at.year() >= 0).then_some(at)
+}
+
 /// Which files a list leaves out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Leaving {
@@ -280,6 +313,35 @@ impl Folder {
             return Err(too_large(path));
         }
         Ok(Some(file))
+    }
+
+    /// What is directly in the folder under this name, if it is no link.
+    pub(crate) fn about(&self, name: &str) -> FileResult<Option<About>> {
+        let nofollow = nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW;
+        match nix::sys::stat::fstatat(&self.top, name, nofollow) {
+            Ok(about) => Ok(About::of(&about)),
+            Err(Errno::ENOENT) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// What is directly in it, of the first `most` names. None for what is
+    /// neither a file nor a folder, as a link.
+    pub(crate) fn entries(&self, most: usize) -> FileResult<Vec<(String, Option<About>)>> {
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+        let mut all = Dir::openat(self.top.as_fd(), ".", flags, Mode::empty())?;
+        let mut found = Vec::new();
+        for entry in all.iter().take(most) {
+            let entry = entry?;
+            // A name that is no text cannot be asked for either.
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if !matches!(name, "." | "..") {
+                found.push((name.to_owned(), self.about(name)?));
+            }
+        }
+        Ok(found)
     }
 
     /// Read a file, and keep its content when it has `keep` bytes or less.
@@ -596,6 +658,14 @@ mod tests {
         let place = std::env::temp_dir().join(format!("paperclip-p16-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&place).unwrap();
         place.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn a_time_that_cannot_be_written_is_none() {
+        assert_eq!(time_at(0, 5).unwrap().nanosecond(), 5);
+        for seconds in [i64::MAX, i64::MIN, 400_000_000_000, -100_000_000_000] {
+            assert_eq!(time_at(seconds, 0), None, "{seconds}");
+        }
     }
 
     #[test]

@@ -6,19 +6,30 @@ use std::collections::{BTreeSet, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::routing::get;
+use axum::routing::{get, post};
+use paperclip_db::live_runs::SilenceDecision;
 use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_issues::load_issue_by_ref;
-use crate::services::authorization::require_read_scope;
+use crate::routes_core::path_uuid;
+use crate::routes_issues::{board_user_id, load_issue_by_ref};
+use crate::services::authorization::{require_read_scope, require_readable_run};
 use crate::services::live_runs::{active, execution, listed, locked, on_task};
 use crate::services::trust_preset::agent_has_standard_trust;
 
 const MOST_RUNS: i64 = 50;
+/// Of the reason somebody gives.
+const MOST_REASON: usize = 4000;
+/// A run that may go on is not told of again for so long.
+const CONTINUE_FOR: Duration = Duration::minutes(30);
+
+/// Of `2026-12-25`.
+const DAY_LENGTH: usize = 10;
 
 type Answer = Result<Json<Value>, ApiError>;
 
@@ -28,6 +39,14 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/issues/{ref}/live-runs", get(of_task))
         .route("/api/issues/{ref}/active-run", get(active_of_task))
         .route("/api/issues/{ref}/execution", get(standing))
+        .route(
+            "/api/heartbeat-runs/{run_id}/watchdog-decisions",
+            post(decide_silence),
+        )
+        .route(
+            "/api/heartbeat-runs/{run_id}/runtime-requests/{request}/resolve",
+            post(resolve_request),
+        )
 }
 
 /// A number of runs as the app writes it. What is none or not above zero
@@ -137,10 +156,71 @@ async fn standing(State(state): State<AppState>, actor: Actor, Path(task): Path<
     })))
 }
 
+/// Put off or dismiss that a run is silent, or let it go on.
+async fn decide_silence(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(run_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Answer {
+    let run = require_readable_run(&state.store, &actor, path_uuid(&run_id)?).await?;
+    let decision = body["decision"].as_str().and_then(SilenceDecision::parse);
+    let decision =
+        decision.ok_or_else(|| ApiError::bad_request("Unsupported watchdog decision"))?;
+    let now = paperclip_domain::now();
+    // A day alone is meant as its begin, in UTC.
+    let until = body["snoozedUntil"].as_str().map(|text| match text.len() {
+        DAY_LENGTH => format!("{text}T00:00:00Z"),
+        _ => text.to_owned(),
+    });
+    let until = until.and_then(|text| OffsetDateTime::parse(&text, &Rfc3339).ok());
+    let until = until.and_then(|at| at.checked_to_offset(UtcOffset::UTC));
+    let until = until.filter(|until| *until > now && until.year() <= 9999);
+    let until =
+        match decision {
+            SilenceDecision::Snooze => Some(until.ok_or_else(|| {
+                ApiError::bad_request("snoozedUntil must be a future ISO datetime")
+            })?),
+            SilenceDecision::Continue => Some(now + CONTINUE_FOR),
+            SilenceDecision::Dismiss => None,
+        };
+    if body["evaluationIssueId"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty())
+    {
+        // This server begins no tasks to look into silent runs.
+        return Err(ApiError::not_found("Evaluation issue not found"));
+    }
+    if !matches!(actor, Actor::Board { .. }) {
+        return Err(ApiError::forbidden(
+            "Agent watchdog decisions require the target evaluation issue",
+        ));
+    }
+    let reason = body["reason"].as_str();
+    let reason = reason.map(|text| text.chars().take(MOST_REASON).collect::<String>());
+    let by = board_user_id(&actor);
+    let store = &state.store;
+    let noted = store.decide_silence(&run, &by, decision, until, reason.as_deref());
+    Ok(Json(noted.await?))
+}
+
+/// Runs here ask nothing while they work: they ask on their task, and it is
+/// answered there. So there is never a request that is open.
+async fn resolve_request(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((run_id, _)): Path<(String, String)>,
+) -> Answer {
+    actor.require_board()?;
+    require_readable_run(&state.store, &actor, path_uuid(&run_id)?).await?;
+    Err(ApiError::conflict(
+        "This runner session is no longer accepting runtime responses.",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, status_of};
 
     impl World {
@@ -174,6 +254,94 @@ mod tests {
                 &[status, at, at, run],
             )
             .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn that_a_run_is_silent_can_be_put_off() {
+        let w = World::new().await;
+        let task = w.task("Work", "in_progress", &w.ann, true).await;
+        let run = w.failed_run(w.writer, Some(task)).await;
+        w.turn(&run, "running", "2026-01-01T09:00:00.000Z").await;
+        let decide = async |by: &Actor, body: Value| {
+            let (state, at) = (State(w.state.clone()), Path(run.clone()));
+            decide_silence(state, by.clone(), at, Json(body)).await
+        };
+        let level = async || {
+            let (rows, _) = w.on_page(&w.ann, task).await;
+            let silence = &rows[0]["outputSilence"];
+            let is_put_off = silence["snoozedUntil"].is_string();
+            (silence["level"].as_str().unwrap().to_owned(), is_put_off)
+        };
+        assert_eq!(level().await, ("critical".to_owned(), false));
+        for body in [
+            json!({}),
+            json!({ "decision": "stop" }),
+            json!({ "decision": "snooze" }),
+            json!({ "decision": "snooze", "snoozedUntil": "2026-01-01T00:00:00Z" }),
+        ] {
+            assert_eq!(status_of(decide(&w.ann, body).await), 400);
+        }
+        let go_on = json!({ "decision": "continue", "reason": "It builds." });
+        let noted = decide(&w.ann, go_on.clone()).await.unwrap().0;
+        assert_eq!(noted["reason"], "It builds.");
+        assert_eq!(level().await, ("snoozed".to_owned(), true));
+        w.run(
+            "UPDATE heartbeat_run_watchdog_decisions SET snoozed_until = \
+             '2026-01-02T00:00:00.000Z'",
+            &[],
+        )
+        .await;
+        assert_eq!(level().await, ("critical".to_owned(), false));
+        let later = json!({ "decision": "snooze", "snoozedUntil": "2099-01-01T00:00:00+02:00" });
+        let noted = decide(&w.ann, later).await.unwrap().0;
+        assert_eq!(noted["snoozedUntil"], "2098-12-31T22:00:00.000Z");
+        assert_eq!(level().await.0, "snoozed");
+        let day = json!({ "decision": "snooze", "snoozedUntil": "2099-01-01" });
+        let noted = decide(&w.ann, day).await.unwrap().0;
+        assert_eq!(noted["snoozedUntil"], "2099-01-01T00:00:00.000Z");
+        let fine = json!({ "decision": "dismissed_false_positive", "evaluationIssueId": "" });
+        assert!(decide(&w.ann, fine).await.is_ok());
+        assert_eq!(level().await.0, "not_applicable");
+
+        let evaluated = json!({ "decision": "continue", "evaluationIssueId": "x" });
+        assert_eq!(status_of(decide(&w.ann, evaluated).await), 404);
+        let resolve = async |by: &Actor| {
+            let at = Path((run.clone(), "x".to_owned()));
+            status_of(resolve_request(State(w.state.clone()), by.clone(), at).await)
+        };
+        assert_eq!(resolve(&w.ben).await, 404);
+        assert_eq!(status_of(decide(&w.ben, go_on.clone()).await), 404);
+        assert_eq!(status_of(decide(&Actor::None, go_on.clone()).await), 401);
+        let agent = Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: board_user_id(&w.ann),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let open = w.task("Open", "in_progress", &w.ann, false).await;
+        w.run(
+            "UPDATE heartbeat_runs SET issue_id = ? WHERE id = ?",
+            &[&open.to_string(), &run],
+        )
+        .await;
+        assert_eq!(status_of(decide(&agent, go_on.clone()).await), 403);
+        assert_eq!(status_of(decide(&w.viewer(), go_on).await), 403);
+        assert_eq!(resolve(&agent).await, 403);
+        assert_eq!(resolve(&w.ann).await, 409);
+        // Those four that were taken, and none that was refused.
+        for table in [
+            "SELECT COUNT(*) FROM heartbeat_run_watchdog_decisions WHERE run_id = ?",
+            "SELECT COUNT(*) FROM activity_log WHERE entity_type = 'heartbeat_run' \
+             AND action LIKE '%watchdog%' AND entity_id = ?",
+        ] {
+            let noted: i64 = sqlx::query_scalar(table)
+                .bind(run.clone())
+                .fetch_one(w.state.store.pool())
+                .await
+                .unwrap();
+            assert_eq!(noted, 4, "{table}");
         }
     }
 
@@ -319,6 +487,15 @@ mod tests {
             let shown = w.standing_of(&w.ann, task).await;
             let told = &shown["execution"]["cause"];
             assert_eq!(*told == "lost", cause == "lost", "{told}");
+            // Nor in the list of runs, where both tasks are read at once.
+            if cause == "elsewhere" {
+                let queued = w.failed_run(w.writer, Some(other)).await;
+                w.turn(&queued, "queued", "2026-12-25T09:30:00.000Z").await;
+                let seen = w.runs_live(&w.ann, &[]).await.unwrap().0;
+                let mut rows = seen.as_array().unwrap().iter();
+                let row = rows.find(|row| row["id"] == json!(run)).unwrap();
+                assert_eq!(row["execution"]["phase"], "working");
+            }
             assert_ne!(*told, "elsewhere");
         }
 

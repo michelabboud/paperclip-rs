@@ -21,10 +21,11 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use paperclip_adapters::{
-    AGENT_HOME_ENV, API_URL_ENV, Adapter, AdapterError, AdapterEvent, ExecCtx, LocalChild,
-    LocalChildSpawn, LocalSpawnGuard, Registry, terminate_group,
+    AGENT_HOME_ENV, API_URL_ENV, Adapter, AdapterError, AdapterEvent, ExecCtx, ExecResult,
+    LocalChild, LocalChildSpawn, LocalSpawnGuard, Registry, terminate_group,
 };
 use paperclip_db::agent_timers::Spent;
+use paperclip_db::run_logs::MOST_CHARS;
 use paperclip_db::tree_control::{EXECUTION_LEASE_DURATION, VerifiedComment};
 use paperclip_db::{NewSecretAccessEvent, RunSettlement, Store, StoreError};
 use paperclip_domain::{
@@ -52,6 +53,7 @@ use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
 use crate::services::standing_checks;
 use crate::services::status_guidance;
+use crate::services::task_sessions::{self, SESSION, SessionEnd, SessionPlan, Terms};
 
 /// Signing context for minting per-run JWTs in [`run_once`].
 ///
@@ -1372,6 +1374,7 @@ struct PreparedHeartbeatExecution {
     snapshot: Option<Value>,
     admitted: HeartbeatRun,
     interaction_comment: Option<VerifiedComment>,
+    session: Option<SessionPlan>,
     /// What the prompt begins with.
     instructions: String,
     admitted_at: Instant,
@@ -1702,6 +1705,29 @@ async fn prepare_heartbeat_execution(
         folder.cwd.clone(),
     );
     ctx.env = config_env(&agent.adapter_config);
+    let reads_open_only = store.rules_of_run(run.id).await?.reads_open_only;
+    let terms = Terms {
+        settings: &agent.adapter_config,
+        cwd: &folder.cwd,
+        instructions: &told.text,
+        home: told.home.as_deref(),
+        policy: retain_outcome.execution_policy.as_ref(),
+        reads_open_only,
+    };
+    let task = issue.as_ref();
+    let session = task_sessions::plan(store, &agent, run, task, &terms, snapshot.as_ref()).await?;
+    if let Some(plan) = &session {
+        if let Some(resumed) = &plan.resumed
+            && let Some(config) = ctx.config.as_object_mut()
+        {
+            // Not in the settings the adapter was made from, so that it can be
+            // left out when the program no longer knows it.
+            config.insert(SESSION.to_owned(), json!(resumed));
+        }
+        if let Some(word) = &plan.word {
+            note(store, run.id, "info", word).await;
+        }
+    }
     // Phase 23 E2 declarations guard: resolve `user_secret_ref`
     // env entries now (after the string fold, before run-token
     // insertion). A required-ref failure settles the claimed run
@@ -1776,7 +1802,7 @@ async fn prepare_heartbeat_execution(
     }
     // A key of the agent would get past what its task lets it read, also where
     // runs get no token.
-    if store.rules_of_run(run.id).await?.reads_open_only {
+    if reads_open_only {
         ctx.env.remove("PAPERCLIP_API_KEY");
     }
     if let Some(token) = &minted_token {
@@ -1815,9 +1841,174 @@ async fn prepare_heartbeat_execution(
         snapshot,
         admitted,
         interaction_comment,
+        session,
         instructions: told.text,
         admitted_at,
     }))
+}
+
+/// A word of the server in the log of a run.
+async fn note(store: &Store, run_id: Uuid, level: &str, word: &str) {
+    let filed =
+        store.append_run_event(run_id, "log", Some("system"), Some(level), Some(word), None);
+    if let Err(err) = filed.await {
+        tracing::error!(%run_id, ?err, word, "a word on a run was not filed");
+    }
+}
+
+/// A chunk of output without secrets, in parts that an event has room for.
+fn pieces(chunk: &str) -> Vec<String> {
+    let chunk = paperclip_domain::redaction::redact_text(chunk);
+    let mut pieces = Vec::new();
+    let mut rest = chunk.as_str();
+    while let Some((end, _)) = rest.char_indices().nth(MOST_CHARS) {
+        pieces.push(rest[..end].to_owned());
+        rest = &rest[end..];
+    }
+    pieces.push(rest.to_owned());
+    pieces
+}
+
+/// How one start of the program of an agent ended.
+struct Attempt {
+    ended: Result<ExecResult, AdapterError>,
+    /// What the adapter said when it panicked.
+    panicked: Option<String>,
+    /// Whether it was to stop, and whether the server does, when it ended.
+    is_cancelled: bool,
+    is_shutdown: bool,
+    /// The last it told of what it used, and of its session.
+    usage: Option<Value>,
+    session: Option<String>,
+}
+
+impl Attempt {
+    /// It could not go on with the session it was given, and did nothing.
+    fn has_lost(&self, plan: &SessionPlan) -> bool {
+        let ended = self.ended.as_ref();
+        !self.is_cancelled && ended.is_ok_and(|end| plan.is_lost(end, self.usage.as_ref()))
+    }
+}
+
+/// Start the program of an agent once, and file what it says as it comes.
+async fn attempt(
+    store: &Store,
+    adapter: &dyn Adapter,
+    ctx: &ExecCtx,
+    may_start: bool,
+    abandoned_children: &mut mpsc::UnboundedReceiver<LocalChild>,
+    lease_lost: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Attempt {
+    let run_id = ctx.run_id;
+    let (tx, mut rx) = mpsc::channel::<AdapterEvent>(EVENT_CHANNEL_CAPACITY);
+    let last_usage: Arc<StdMutex<Option<Value>>> = Arc::default();
+    let last_session: Arc<StdMutex<Option<String>>> = Arc::default();
+    let (pump_usage, pump_session) = (Arc::clone(&last_usage), Arc::clone(&last_session));
+    let pump_store = store.clone();
+    let drain_events = async move {
+        while let Some(event) = rx.recv().await {
+            let (event_type, payload) = match event {
+                AdapterEvent::Log { stream, chunk } => {
+                    for piece in pieces(&chunk) {
+                        let filed = pump_store.append_run_event(
+                            run_id,
+                            "log",
+                            Some(stream),
+                            Some("info"),
+                            Some(&piece),
+                            None,
+                        );
+                        if let Err(error) = filed.await {
+                            tracing::warn!(%run_id, %error, "failed to append output of a run");
+                        }
+                    }
+                    continue;
+                }
+                AdapterEvent::Spawn { pid } => ("spawn", Some(json!({ "pid": pid }))),
+                AdapterEvent::Dispatched => ("dispatched", None),
+                AdapterEvent::Meta(value) => {
+                    if let Some(session) = value[SESSION].as_str()
+                        && let Ok(mut slot) = pump_session.lock()
+                    {
+                        *slot = Some(session.to_owned());
+                    }
+                    ("meta", Some(value))
+                }
+                AdapterEvent::Usage(value) => {
+                    if let Ok(mut slot) = pump_usage.lock() {
+                        *slot = Some(value.clone());
+                    }
+                    ("usage", Some(value))
+                }
+            };
+            if let Err(e) = pump_store
+                .append_run_event(
+                    run_id,
+                    event_type,
+                    None,
+                    Some("info"),
+                    None,
+                    payload.as_ref(),
+                )
+                .await
+            {
+                tracing::warn!(run_id = %run_id, event_type, error = %e, "failed to append run event");
+            }
+        }
+    };
+    let pump_lease_lost = lease_lost.clone();
+    let pump = tokio::spawn(async move {
+        // Dropping the receiver unblocks adapter event sends on lease loss.
+        tokio::select! {
+            biased;
+            _ = pump_lease_lost.cancelled() => {}
+            _ = drain_events => {}
+        }
+    });
+
+    // A panicking adapter must not unwind the dispatcher: catch it, and the
+    // run is settled Failed.
+    let mut panicked: Option<String> = None;
+    let ended = {
+        let outcome = if !may_start || ctx.cancellation.is_cancelled() {
+            // No adapter will take the sender on this path.
+            drop(tx);
+            Ok(Err(AdapterError::Cancelled))
+        } else {
+            futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(adapter.execute(ctx, tx)))
+                .await
+        };
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => {
+                panicked = Some(panic_text(&payload));
+                Err(AdapterError::Cancelled)
+            }
+        }
+    };
+    let is_cancelled = ctx.cancellation.is_cancelled();
+    let is_shutdown = shutdown.is_cancelled();
+    // Before the pump, as what reads the output of a child holds a sender for
+    // as long as the child lives.
+    while let Ok(mut child) = abandoned_children.try_recv() {
+        if let Err(error) = terminate_group(&mut child, LAUNCH_RECORD_FAILURE_GRACE).await {
+            tracing::warn!(%run_id, %error, "could not reap local child after adapter panic");
+        }
+    }
+    // All senders are dropped once execute returns; drain the pump so
+    // events (and the captured usage) land before settle.
+    let _ = pump.await;
+    let usage = last_usage.lock().ok().and_then(|slot| slot.clone());
+    let session = last_session.lock().ok().and_then(|slot| slot.clone());
+    Attempt {
+        ended,
+        panicked,
+        is_cancelled,
+        is_shutdown,
+        usage,
+        session,
+    }
 }
 
 async fn execute_heartbeat_run(
@@ -1834,6 +2025,7 @@ async fn execute_heartbeat_run(
         snapshot,
         admitted,
         interaction_comment,
+        mut session,
         instructions,
         admitted_at,
     } = prepared;
@@ -1936,6 +2128,10 @@ async fn execute_heartbeat_run(
             }
         }
     }
+    if let Some(handoff) = session.as_ref().and_then(|plan| plan.handoff.as_ref()) {
+        ctx.prompt.push_str("\n\n");
+        ctx.prompt.push_str(handoff);
+    }
     ctx.prompt.insert_str(0, &instructions);
     let launched = Arc::new(Notify::new());
     let (panic_children, mut abandoned_children) = mpsc::unbounded_channel();
@@ -1971,83 +2167,49 @@ async fn execute_heartbeat_run(
         result = verified => result.is_ok(),
     };
 
-    // Event pump: stream adapter events into heartbeat_run_events and
-    // capture the last Usage payload for settle.
-    let (tx, mut rx) = mpsc::channel::<AdapterEvent>(EVENT_CHANNEL_CAPACITY);
-    let last_usage: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
-    let pump_usage = Arc::clone(&last_usage);
-    let pump_store = store.clone();
-    let drain_events = async move {
-        while let Some(event) = rx.recv().await {
-            let (event_type, stream, message, payload) = match event {
-                AdapterEvent::Log { stream, chunk } => ("log", Some(stream), Some(chunk), None),
-                AdapterEvent::Spawn { pid } => ("spawn", None, None, Some(json!({ "pid": pid }))),
-                AdapterEvent::Dispatched => ("dispatched", None, None, None),
-                AdapterEvent::Meta(value) => ("meta", None, None, Some(value)),
-                AdapterEvent::Usage(value) => {
-                    if let Ok(mut slot) = pump_usage.lock() {
-                        *slot = Some(value.clone());
-                    }
-                    ("usage", None, None, Some(value))
-                }
-            };
-            if let Err(e) = pump_store
-                .append_run_event(
-                    run_id,
-                    event_type,
-                    stream,
-                    Some("info"),
-                    message.as_deref(),
-                    payload.as_ref(),
-                )
-                .await
-            {
-                tracing::warn!(run_id = %run_id, event_type, error = %e, "failed to append run event");
-            }
+    // Boxed, as it holds all that an adapter does.
+    let mut done_with = Box::pin(attempt(
+        store,
+        &*adapter,
+        &ctx,
+        can_poll_adapter,
+        &mut abandoned_children,
+        &lease_lost,
+        shutdown,
+    ))
+    .await;
+    if let Some(plan) = &mut session
+        && done_with.has_lost(plan)
+    {
+        if let Err(err) = plan.begin_anew(store, run).await {
+            tracing::error!(%run_id, %err, "a lost session was not forgotten");
         }
-    };
-    let pump_lease_lost = lease_lost.clone();
-    let pump = tokio::spawn(async move {
-        // Dropping the receiver unblocks adapter event sends on lease loss.
-        tokio::select! {
-            biased;
-            _ = pump_lease_lost.cancelled() => {}
-            _ = drain_events => {}
+        let word =
+            "The program no longer knows the session of the last run, so it begins a new one.";
+        note(store, run_id, "warn", word).await;
+        if let Some(config) = ctx.config.as_object_mut() {
+            config.remove(SESSION);
         }
-    });
-
-    // A panicking adapter must not unwind the dispatcher: catch it and
-    // settle the run Failed below.
-    let mut panic_message: Option<String> = None;
-    let executed = {
-        let outcome = if !can_poll_adapter || cancellation.is_cancelled() {
-            // No adapter will take the sender on this path.
-            drop(tx);
-            Ok(Err(AdapterError::Cancelled))
-        } else {
-            futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                adapter.execute(&ctx, tx),
-            ))
-            .await
-        };
-        match outcome {
-            Ok(result) => result,
-            Err(payload) => {
-                panic_message = Some(panic_text(&payload));
-                Err(AdapterError::Cancelled)
-            }
-        }
-    };
-    drop(stop_watching);
-    while let Ok(mut child) = abandoned_children.try_recv() {
-        if let Err(error) = terminate_group(&mut child, LAUNCH_RECORD_FAILURE_GRACE).await {
-            tracing::warn!(%run_id, %error, "could not reap local child after adapter panic");
-        }
+        done_with = Box::pin(attempt(
+            store,
+            &*adapter,
+            &ctx,
+            can_poll_adapter,
+            &mut abandoned_children,
+            &lease_lost,
+            shutdown,
+        ))
+        .await;
     }
-    let interrupted_by_shutdown = shutdown.is_cancelled();
-    // All senders are dropped once execute returns; drain the pump so
-    // events (and the captured usage) land before settle.
-    let _ = pump.await;
+    drop(stop_watching);
+    let Attempt {
+        ended: executed,
+        panicked: panic_message,
+        is_cancelled: was_cancelled,
+        is_shutdown: interrupted_by_shutdown,
+        usage,
+        session: own_session,
+    } = done_with;
     // Before the run is over, as the next one of the agent begins with it.
     if let Some(files) = Box::pin(agent_file_copies::collect(store, host, run_id)).await {
         let level = if files.is_fine { "info" } else { "warn" };
@@ -2058,7 +2220,6 @@ async fn execute_heartbeat_run(
             tracing::error!(%run_id, ?err, files.message, "a word on the files of a run was not filed");
         }
     }
-    let usage = last_usage.lock().ok().and_then(|slot| slot.clone());
     let (stdout_excerpt, stderr_excerpt) = match &executed {
         Ok(result) => (
             Some(result.stdout_tail.clone()),
@@ -2080,7 +2241,7 @@ async fn execute_heartbeat_run(
                     HeartbeatRunStatus::Succeeded
                 } else if result.timed_out {
                     HeartbeatRunStatus::TimedOut
-                } else if cancellation.is_cancelled() {
+                } else if was_cancelled {
                     HeartbeatRunStatus::Cancelled
                 } else {
                     HeartbeatRunStatus::Failed
@@ -2101,6 +2262,21 @@ async fn execute_heartbeat_run(
     } else {
         error
     };
+    // Before the run is over, as the next one on the task goes on with it.
+    if let Some(plan) = &session
+        && !lease_lost.is_cancelled()
+    {
+        let end = SessionEnd {
+            session: own_session.as_deref(),
+            succeeded: status == HeartbeatRunStatus::Succeeded,
+            is_cancelled: status == HeartbeatRunStatus::Cancelled,
+            usage: usage.as_ref(),
+            error: error.as_deref(),
+        };
+        if let Err(err) = plan.keep(store, run, &end).await {
+            tracing::error!(%run_id, %err, "the session of a run was not kept");
+        }
+    }
     let settled = settle_execution(
         store,
         run,
@@ -2908,6 +3084,128 @@ mod tests {
             "auth file not visible under server HOME: {captured:?}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// It writes down which session it goes on with, and has a new one after
+    /// each run. With a file `lost` it knows none, and with `worked` it says so
+    /// after it did something.
+    #[cfg(unix)]
+    const FORGETFUL: &str = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 9
+session=new
+for word in "$@"; do
+  case "$word" in --resume=*) session="${word#--resume=}" ;; esac
+done
+echo "$session" >> sessions
+if [ -f worked ]; then
+  echo '{"type":"text","data":"Done"}'
+  echo "Session $session not found" >&2
+  exit 1
+fi
+if [ -f lost ] && [ "$session" != new ]; then
+  echo "Session $session not found" >&2
+  exit 1
+fi
+count=$(($(wc -l < sessions)))
+printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$count"
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runs_on_a_task_go_on_with_its_session() {
+        let base = grok_test_base("sessions");
+        let command = base.join("forgetful");
+        std::fs::write(&command, FORGETFUL).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&command, mode).unwrap();
+        let config = json!({
+            "command": command.to_string_lossy(),
+            "cwd": base.to_string_lossy(),
+        });
+        let (store, company, agent) = seeded_typed("grok_local", config).await;
+        let task = store.create_issue(company, issue_for(agent)).await.unwrap();
+        for person in ["ann", "ben"] {
+            let joins = store.ensure_membership(company, "user", person, Some("operator"));
+            joins.await.unwrap();
+        }
+        let start = async |payload: Value, task: Option<Uuid>, person: Option<&str>| {
+            let woken = wake(
+                &store, company, agent, task, "test", &payload, None, None, None,
+            );
+            let run = woken.await.unwrap();
+            if person.is_some() {
+                let (id, about) = (run.id.to_string(), "dispatch");
+                let whose = store.insert_run_identity_context(
+                    company, &id, person, None, None, about, about, "accepted", None,
+                );
+                whose.await.unwrap();
+            }
+            let types = Registry::new();
+            let done = run_once(&store, &types, agent, None, None);
+            let done = done.await.unwrap().unwrap().run;
+            let had = "SELECT COALESCE(session_id_before, '-') || ' ' || \
+                       COALESCE(session_id_after, '-') FROM heartbeat_runs WHERE id = ?";
+            let had: String = sqlx::query_scalar(had)
+                .bind(done.id.to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            (done, had)
+        };
+        let work = async |payload: Value, task: Option<Uuid>, person: Option<&str>| {
+            let (done, had) = start(payload, task, person).await;
+            assert_eq!(done.status, HeartbeatRunStatus::Succeeded, "{done:?}");
+            had
+        };
+        let (none, on) = (json!({}), Some(task.id));
+        assert_eq!(work(none.clone(), on, None).await, "- s-1");
+        assert_eq!(work(none.clone(), on, None).await, "s-1 s-2");
+        // Work without a task has nothing to go on with.
+        assert_eq!(work(none.clone(), None, None).await, "- -");
+        // One that the program lost is begun anew in the same run.
+        std::fs::write(base.join("lost"), "").unwrap();
+        assert_eq!(work(none.clone(), on, None).await, "- s-5");
+        std::fs::remove_file(base.join("lost")).unwrap();
+        let assigned = json!({ "wakeReason": "issue_assigned" });
+        assert_eq!(work(assigned, on, None).await, "- s-6");
+        // What was read for one person is not for another.
+        assert_eq!(work(none.clone(), on, Some("ann")).await, "- s-7");
+        assert_eq!(work(none.clone(), on, Some("ann")).await, "s-7 s-8");
+        assert_eq!(work(none.clone(), on, Some("ben")).await, "- s-9");
+        let settings = "UPDATE agents SET adapter_config = \
+                        json_set(adapter_config, '$.model', 'other')";
+        sqlx::query(settings).execute(store.pool()).await.unwrap();
+        assert_eq!(work(none.clone(), on, Some("ben")).await, "- s-10");
+        let scope = paperclip_db::resource_visibility::ReadScope::System;
+        let reset = store.reset_sessions(company, agent, None, &scope, "ann");
+        assert_eq!(reset.await.unwrap(), 1);
+        assert_eq!(work(none.clone(), on, Some("ben")).await, "- s-11");
+        // What was done is not done again, whatever the program says then.
+        std::fs::write(base.join("worked"), "").unwrap();
+        let (done, had) = start(none, on, Some("ben")).await;
+        assert_eq!(done.status, HeartbeatRunStatus::Failed);
+        assert_eq!(had, "s-11 s-11");
+        let seen = std::fs::read_to_string(base.join("sessions")).unwrap();
+        let seen: Vec<_> = seen.lines().collect();
+        assert_eq!(
+            seen,
+            [
+                "new", "s-1", "new", "s-2", "new", "new", "new", "s-7", "new", "new", "new", "s-11"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn long_output_is_kept_in_parts() {
+        let long = "é".repeat(MOST_CHARS + 1);
+        let parts = pieces(&long);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts.concat(), long);
+        assert_eq!(pieces("a"), ["a"]);
+        // A secret does not come through where the parts meet.
+        let secret = format!("{} Bearer abcdefghijklmnop", "x".repeat(MOST_CHARS - 12));
+        assert!(!pieces(&secret).concat().contains("abcdefghij"));
     }
 
     #[cfg(unix)]

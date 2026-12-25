@@ -20,11 +20,14 @@ pub mod agent_file_history;
 pub mod agent_settings;
 pub mod agent_timers;
 pub mod ai_connections;
+pub mod assets;
+pub mod attachments;
 pub mod attention;
 pub mod automation;
 pub mod automation_talks;
 pub mod bar_talks;
 pub mod built_in_agents;
+pub mod case_attachments;
 pub mod dashboard_talks;
 pub mod decision_history;
 pub mod decision_model;
@@ -56,6 +59,7 @@ pub mod routine_gates;
 pub mod routine_offers;
 pub mod routine_revisions;
 pub mod routine_variables;
+pub mod run_logs;
 pub mod secret_removal;
 pub mod sidebar_counts;
 pub mod standing_checks;
@@ -64,11 +68,13 @@ pub mod status_reports;
 pub mod summary_calls;
 pub mod summary_slots;
 pub mod task_documents;
+pub mod task_sessions;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
 pub mod workflows;
 pub mod workspace_choice;
+pub mod workspace_files;
 mod workspace_leases;
 pub mod workspace_operations;
 pub mod workspace_repositories;
@@ -713,6 +719,26 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0149_responsibility_summary_invocations",
         include_str!("../migrations/0149_responsibility_summary_invocations.sql"),
+    ),
+    (
+        "0150_run_logs_and_sessions",
+        include_str!("../migrations/0150_run_logs_and_sessions.sql"),
+    ),
+    (
+        "0151_silent_run_decisions",
+        include_str!("../migrations/0151_silent_run_decisions.sql"),
+    ),
+    (
+        "0152_company_logos",
+        include_str!("../migrations/0152_company_logos.sql"),
+    ),
+    (
+        "0153_attachment_trust",
+        include_str!("../migrations/0153_attachment_trust.sql"),
+    ),
+    (
+        "0154_case_attachments",
+        include_str!("../migrations/0154_case_attachments.sql"),
     ),
 ];
 
@@ -1572,6 +1598,23 @@ fn constraint_conflict(e: sqlx::Error, message: String) -> StoreError {
     }
 }
 
+/// A comment to be made.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NewComment<'a> {
+    pub company: Uuid,
+    pub issue: Uuid,
+    pub agent: Option<Uuid>,
+    pub user: Option<&'a str>,
+    pub run: Option<Uuid>,
+    pub body: &'a str,
+    pub client_request_id: Option<&'a str>,
+    pub source_trust: Option<&'a Value>,
+    /// The person an agent speaks for.
+    pub on_behalf_of: Option<&'a str>,
+    /// Attachments of the task that belong to the comment.
+    pub files: &'a [Uuid],
+}
+
 /// Who makes a task, from verified credentials (W2-17). People act for
 /// themselves; an agent may act for a person and inside a run. Stored
 /// as the task's creator and responsible person, which decide who may
@@ -1584,6 +1627,10 @@ pub struct IssueCreator {
     pub agent_id: Option<Uuid>,
     pub run_id: Option<Uuid>,
     pub responsible_user_id: Option<String>,
+    /// They wrote the description themselves, and do not only save it.
+    pub wrote: bool,
+    /// How far to trust that, if a run without trust did.
+    pub trust: Option<Value>,
     /// They asked for it to be private. What it is placed under can make
     /// it private without that.
     pub private: bool,
@@ -4650,6 +4697,8 @@ impl Store {
         if private {
             issue_privacy::share_new_issue_on(conn, id, inherited, creator).await?;
         }
+        let words = (None, new.description.as_deref());
+        attachments::take_drafts_on(conn, company_id, id, words, creator).await?;
         let mut workspace = creator.workspace.clone();
         if workspace == Default::default() {
             let (parent, project) = (new.parent_id, new.project_id);
@@ -5248,6 +5297,55 @@ impl Store {
 
     // -- comments ----------------------------------------------------------
 
+    /// Create a comment that takes files of its task with it.
+    pub async fn create_comment_with_files(&self, new: &NewComment<'_>) -> StoreResult<Uuid> {
+        let author_type = match (new.agent, new.user) {
+            (Some(_), _) => "agent",
+            (None, Some(_)) => "user",
+            (None, None) => "system",
+        };
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
+             author_type, created_by_run_id, client_request_id, body, source_trust, \
+             on_behalf_of_user_id, conversation_session_generation, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company.to_string())
+        .bind(new.issue.to_string())
+        .bind(new.agent.map(|u| u.to_string()))
+        .bind(new.user)
+        .bind(author_type)
+        .bind(new.run.map(|u| u.to_string()))
+        .bind(new.client_request_id)
+        .bind(new.body)
+        .bind(new.source_trust.map(p10_encode).transpose()?)
+        .bind(new.on_behalf_of)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
+                "duplicate client_request_id for this issue/author".to_owned(),
+            ),
+            other => StoreError::Database(other),
+        })?;
+        let by = assets::Doer {
+            kind: author_type,
+            id: String::new(),
+            agent: new.agent,
+            run: new.run,
+        };
+        let place = (new.company, new.issue, id);
+        attachments::give_to_comment_on(&mut tx, place, new.files, &by).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
     /// Create a comment. Delegates to `create_comment_attributed`
     /// with `on_behalf_of_user_id = None` (Phase 18 Z1 pin 2 —
     /// signature and behavior preserved for every existing
@@ -5308,43 +5406,19 @@ impl Store {
         source_trust: Option<&Value>,
         on_behalf_of_user_id: Option<&str>,
     ) -> StoreResult<uuid::Uuid> {
-        let author_type = if author_agent_id.is_some() {
-            "agent"
-        } else if author_user_id.is_some() {
-            "user"
-        } else {
-            "system"
-        };
-        let id = new_id();
-        let stamp = fmt_time(now());
-        sqlx::query(
-            "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
-             author_type, created_by_run_id, client_request_id, body, source_trust, \
-             on_behalf_of_user_id, conversation_session_generation, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(issue_id.to_string())
-        .bind(author_agent_id.map(|u| u.to_string()))
-        .bind(author_user_id)
-        .bind(author_type)
-        .bind(created_by_run_id.map(|u| u.to_string()))
-        .bind(client_request_id)
-        .bind(body)
-        .bind(source_trust.map(p10_encode).transpose()?)
-        .bind(on_behalf_of_user_id)
-        .bind(&stamp)
-        .bind(&stamp)
-        .execute(&self.pool)
+        self.create_comment_with_files(&NewComment {
+            company: company_id,
+            issue: issue_id,
+            agent: author_agent_id,
+            user: author_user_id,
+            run: created_by_run_id,
+            body,
+            client_request_id,
+            source_trust,
+            on_behalf_of: on_behalf_of_user_id,
+            files: &[],
+        })
         .await
-        .map_err(|e| match e {
-            sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
-                "duplicate client_request_id for this issue/author".to_owned(),
-            ),
-            other => StoreError::Database(other),
-        })?;
-        Ok(id)
     }
 
     pub async fn list_comments(&self, issue_id: Uuid) -> StoreResult<Vec<Value>> {
@@ -12923,10 +12997,30 @@ impl Store {
         payload: Option<&Value>,
     ) -> StoreResult<i64> {
         let run = self.get_run(run_id).await?;
+        let message = message.map(|m| {
+            paperclip_domain::redaction::redact_text(m)
+                .chars()
+                .take(run_logs::MOST_CHARS)
+                .collect::<String>()
+        });
+        let stamp = fmt_time(now());
+        let logged = match &message {
+            Some(message) if event_type == "log" => {
+                run_logs::line(&stamp, stream, message, 0).len() as i64
+            }
+            _ => 0,
+        };
+        // Of a run that began before logs were counted the length stays unknown.
         let seq_row = sqlx::query(
-            "UPDATE heartbeat_runs SET next_event_seq = next_event_seq + 1, updated_at = ? WHERE id = ? RETURNING next_event_seq",
+            "UPDATE heartbeat_runs SET next_event_seq = next_event_seq + 1, updated_at = ?, \
+               log_bytes = CASE WHEN next_event_seq > ? THEN log_bytes \
+                 WHEN next_event_seq <= 1 THEN ? ELSE log_bytes + ? END \
+             WHERE id = ? RETURNING next_event_seq, log_bytes",
         )
-        .bind(fmt_time(now()))
+        .bind(&stamp)
+        .bind(live_runs::MOST_EVENTS)
+        .bind(logged)
+        .bind(logged)
         .bind(run_id.to_string())
         .fetch_optional(&self.pool)
         .await?
@@ -12936,12 +13030,7 @@ impl Store {
             // Past the per-run event cap: drop the row, return the seq.
             return Ok(seq);
         }
-        let message = message.map(|m| {
-            paperclip_domain::redaction::redact_text(m)
-                .chars()
-                .take(8192)
-                .collect::<String>()
-        });
+        let log_end = opt_int(&seq_row, "log_bytes")?.filter(|_| logged > 0);
         let payload = payload.map(|v| {
             paperclip_domain::redaction::redact_value(v)
                 .to_string()
@@ -12950,8 +13039,8 @@ impl Store {
                 .collect::<String>()
         });
         sqlx::query(
-            "INSERT INTO heartbeat_run_events (id, company_id, run_id, agent_id, seq, event_type, stream, level, message, payload, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO heartbeat_run_events (id, company_id, run_id, agent_id, seq, event_type, stream, level, message, payload, created_at, log_end) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(new_id().to_string())
         .bind(run.company_id.to_string())
@@ -12963,7 +13052,8 @@ impl Store {
         .bind(level)
         .bind(message)
         .bind(payload)
-        .bind(fmt_time(now()))
+        .bind(stamp)
+        .bind(log_end)
         .execute(&self.pool)
         .await?;
         Ok(seq)
@@ -16912,7 +17002,11 @@ impl Store {
              assignee_user_id = ?, updated_at = ? WHERE id = ?",
         )
         .bind(upd.title.unwrap_or(cur.title))
-        .bind(upd.description.unwrap_or(cur.description))
+        .bind(
+            upd.description
+                .clone()
+                .unwrap_or_else(|| cur.description.clone()),
+        )
         .bind(upd.priority.unwrap_or(cur.priority).as_str())
         .bind(assignee_agent.map(|u| u.to_string()))
         .bind(assignee_user)
@@ -16920,6 +17014,9 @@ impl Store {
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
+        let words = upd.description.flatten();
+        let words = (cur.description.as_deref(), words.as_deref());
+        attachments::take_drafts_on(&mut tx, company_id, id, words, &upd.by).await?;
         if let Some(private) = upd.private {
             issue_privacy::set_issue_privacy_on(&mut tx, company_id, id, private, &upd.by).await?;
         }
@@ -16930,12 +17027,14 @@ impl Store {
         self.get_issue(id).await
     }
 
-    pub async fn delete_issue(&self, id: Uuid) -> StoreResult<()> {
+    /// Returns the files it had, which are to be removed too.
+    pub async fn delete_issue(&self, id: Uuid) -> StoreResult<Vec<attachments::Attachment>> {
         let mut tx = self.begin_write().await?;
         if let Some(why) = workspace_services::busy_with_task_on(&mut tx, id).await? {
             return Err(StoreError::Conflict(why.to_owned()));
         }
         workspace_choice::leave_on(&mut tx, id).await?;
+        let files = attachments::drop_files_on(&mut tx, id).await?;
         let res = sqlx::query("DELETE FROM issues WHERE id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
@@ -16943,7 +17042,8 @@ impl Store {
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound(format!("issue {id}")));
         }
-        Ok(tx.commit().await?)
+        tx.commit().await?;
+        Ok(files)
     }
 
     pub async fn soft_delete_comment(
@@ -31150,20 +31250,22 @@ impl Store {
         run_id: &str,
         now_iso: &str,
     ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT agent_id, issue_id, created_at, error, session_id_before, \
-                    session_id_after, stdout_excerpt, stderr_excerpt, result_json \
+                    session_id_after, session_root, stdout_excerpt, stderr_excerpt, result_json \
              FROM heartbeat_runs WHERE company_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
         .bind(run_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else { return Ok(false) };
         let agent_id = text(&row, "agent_id")?;
         let result_raw = opt_text(&row, "result_json")?;
         let session_before = opt_text(&row, "session_id_before")?;
         let session_after = opt_text(&row, "session_id_after")?;
+        let session_root = opt_text(&row, "session_root")?;
         let mut session_ids: Vec<String> = Vec::new();
         let mut push_session = |candidate: &str| {
             if !candidate.is_empty() && !session_ids.contains(&candidate.to_string()) {
@@ -31212,7 +31314,6 @@ impl Store {
             "answerCopiesDeletedAt".into(),
             Value::String(now_iso.to_string()),
         );
-        let mut tx = self.begin_write().await?;
         sqlx::query(
             "UPDATE heartbeat_runs SET stdout_excerpt = NULL, stderr_excerpt = NULL, \
                  error = NULL, result_json = ? \
@@ -31224,85 +31325,12 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         changed |= decision_training::forget_run_on(&mut tx, company_id, run_id).await?;
+        // Sessions resumable leg (run-session-reset.ts).
+        let root = session_root.as_deref();
+        changed |=
+            task_sessions::forget_sessions_on(&mut tx, company_id, &agent_id, session_ids, root)
+                .await?;
         tx.commit().await?;
-        // Sessions resumable leg (run-session-reset.ts): same-agent
-        // runs referencing any of this run's session ids get the
-        // matching columns nulled and result session keys stripped.
-        if !session_ids.is_empty() {
-            let placeholders = session_ids
-                .iter()
-                .map(|_| "?")
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT id, session_id_before, session_id_after, result_json \
-                 FROM heartbeat_runs \
-                 WHERE company_id = ? AND agent_id = ? AND (\
-                   session_id_before IN ({placeholders}) \
-                   OR session_id_after IN ({placeholders}) \
-                   OR json_extract(result_json, '$.sessionId') IN ({placeholders}) \
-                   OR json_extract(result_json, '$.session_id') IN ({placeholders}))"
-            );
-            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(company_id.to_string())
-                .bind(&agent_id);
-            for _ in 0..4 {
-                for sid in &session_ids {
-                    q = q.bind(sid);
-                }
-            }
-            let candidates = q.fetch_all(&self.pool).await?;
-            for cand in &candidates {
-                let cid = text(cand, "id")?;
-                let before = opt_text(cand, "session_id_before")?;
-                let after = opt_text(cand, "session_id_after")?;
-                let cand_result_raw = opt_text(cand, "result_json")?;
-                let mut cand_result: Value = cand_result_raw
-                    .as_deref()
-                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
-                    .unwrap_or(Value::Null);
-                let mut touched = false;
-                let new_before = match &before {
-                    Some(v) if session_ids.contains(v) => {
-                        touched = true;
-                        None
-                    }
-                    other => other.clone(),
-                };
-                let new_after = match &after {
-                    Some(v) if session_ids.contains(v) => {
-                        touched = true;
-                        None
-                    }
-                    other => other.clone(),
-                };
-                if let Some(obj) = cand_result.as_object_mut() {
-                    for key in ["sessionId", "session_id"] {
-                        if let Some(v) = obj.get(key).and_then(Value::as_str)
-                            && session_ids.iter().any(|s| s == v)
-                        {
-                            obj.remove(key);
-                            touched = true;
-                        }
-                    }
-                }
-                if touched {
-                    changed = true;
-                    sqlx::query(
-                        "UPDATE heartbeat_runs SET session_id_before = ?, \
-                             session_id_after = ?, result_json = ? \
-                         WHERE company_id = ? AND id = ?",
-                    )
-                    .bind(new_before)
-                    .bind(new_after)
-                    .bind(cand_result.to_string())
-                    .bind(company_id.to_string())
-                    .bind(&cid)
-                    .execute(&self.pool)
-                    .await?;
-                }
-            }
-        }
         // Documents leg (forgetRunCopies): revisions created by this
         // run under continuation-summary; clear latestBody when the
         // cleared revision is the latest.
@@ -41691,6 +41719,7 @@ impl Store {
         q_like: Option<&str>,
         allowed_issues: &std::collections::BTreeSet<Uuid>,
         fetch_limit: usize,
+        hide_marked: bool,
     ) -> StoreResult<Vec<ArtifactDocumentRow>> {
         let mut sql = String::from(
             "SELECT d.id AS document_id, i.id AS issue_id, \
@@ -41708,6 +41737,13 @@ impl Store {
                AND m.company_id = ? AND m.user_id = ? AND m.starred_at IS NOT NULL \
              WHERE id_doc.company_id = ? AND i.company_id = ?",
         );
+        // Of runs without trust.
+        if hide_marked {
+            sql.push_str(
+                " AND (d.source_trust IS NULL \
+                 OR d.source_trust NOT LIKE '%\"quarantined\"%')",
+            );
+        }
         if project_id.is_some() {
             sql.push_str(" AND i.project_id = ?");
         }
@@ -41790,6 +41826,7 @@ impl Store {
         group_issue_id: Option<Uuid>,
         q_like: Option<&str>,
         allowed_issues: &std::collections::BTreeSet<Uuid>,
+        hide_marked: bool,
     ) -> StoreResult<Vec<ArtifactWorkProductRow>> {
         let mut sql = String::from(
             "SELECT wp.id AS work_product_id, wp.issue_id, \
@@ -41807,6 +41844,13 @@ impl Store {
              WHERE wp.company_id = ? AND wp.type = 'artifact' \
                AND wp.provider = 'paperclip'",
         );
+        // Of runs without trust.
+        if hide_marked {
+            sql.push_str(
+                " AND (wp.source_trust IS NULL \
+                 OR wp.source_trust NOT LIKE '%\"quarantined\"%')",
+            );
+        }
         if project_id.is_some() {
             sql.push_str(" AND wp.project_id = ?");
         }
@@ -41866,6 +41910,7 @@ impl Store {
         group_issue_id: Option<Uuid>,
         q_like: Option<&str>,
         allowed_issues: &std::collections::BTreeSet<Uuid>,
+        hide_marked: bool,
     ) -> StoreResult<Vec<ArtifactAttachmentRow>> {
         let mut sql = String::from(
             "SELECT ia.id AS attachment_id, ia.issue_id, \
@@ -41883,6 +41928,13 @@ impl Store {
              WHERE ia.company_id = ? AND ia.issue_comment_id IS NULL \
                AND a.created_by_agent_id IS NOT NULL",
         );
+        // Of runs without trust.
+        if hide_marked {
+            sql.push_str(
+                " AND (ia.source_trust IS NULL \
+                 OR ia.source_trust NOT LIKE '%\"quarantined\"%')",
+            );
+        }
         if project_id.is_some() {
             sql.push_str(" AND i.project_id = ?");
         }

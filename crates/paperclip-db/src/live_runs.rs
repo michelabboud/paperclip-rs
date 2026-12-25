@@ -4,14 +4,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::Value;
+use paperclip_domain::{HeartbeatRun, new_id, now};
+use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::any::AnyRow;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::automation::ask;
 use super::workspace_choice::held_by_others;
-use super::{Store, StoreResult, opt_text, text};
+use super::{Store, StoreResult, fmt_time, opt_text, text};
 
 /// So many ids go into one statement.
 const CHUNK: usize = 200;
@@ -35,6 +37,32 @@ pub struct LastOutput {
     pub at: String,
     pub seq: i64,
     pub stream: Option<String>,
+}
+
+/// What a person can decide about a run that says nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilenceDecision {
+    /// Not to hear of it until some time.
+    Snooze,
+    /// To let it go on, and hear of it later.
+    Continue,
+    /// That it is fine for this run.
+    Dismiss,
+}
+
+impl SilenceDecision {
+    pub fn parse(text: &str) -> Option<Self> {
+        let all = [Self::Snooze, Self::Continue, Self::Dismiss];
+        all.into_iter().find(|one| one.as_str() == text)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Snooze => "snooze",
+            Self::Continue => "continue",
+            Self::Dismiss => "dismissed_false_positive",
+        }
+    }
 }
 
 /// What somebody has to do before the task can go on after this run.
@@ -72,6 +100,12 @@ pub struct ShownRun {
     pub is_confirmed: bool,
     pub waits_for: Option<WaitsFor>,
     pub last_output: Option<LastOutput>,
+    /// How long its log is.
+    pub log_bytes: Option<i64>,
+    /// Until when nobody wants to hear that it is silent, and whether that is
+    /// known to be fine.
+    pub quiet_until: Option<String>,
+    pub is_dismissed: bool,
     pub recovery: Option<Recovery>,
     /// The kinds of the questions that are open on its task, once it is done.
     pub questions: Vec<String>,
@@ -135,6 +169,9 @@ fn shown_from(row: &AnyRow) -> StoreResult<ShownRun> {
         is_confirmed: is("is_confirmed")?,
         waits_for,
         last_output,
+        log_bytes: row.try_get("log_bytes")?,
+        quiet_until: None,
+        is_dismissed: false,
         recovery: None,
         questions: Vec::new(),
     })
@@ -248,7 +285,7 @@ impl Store {
                    r.wakeup_request_id, r.started_at, r.finished_at, r.created_at, r.updated_at, \
                    r.error_code, r.retry_of_run_id, r.scheduled_retry_at, \
                    CAST(r.scheduled_retry_attempt AS BIGINT) AS retries, r.context_snapshot, \
-                   r.usage_json, r.result_json, r.next_event_seq, \
+                   r.usage_json, r.result_json, r.next_event_seq, r.log_bytes, \
                    CAST(CASE WHEN r.tree_executor_lease_until > {clock} THEN 1 ELSE 0 END \
                      AS BIGINT) AS is_confirmed, \
                    CAST(CASE WHEN r.status = 'queued' AND {FENCED} THEN 1 ELSE 0 END \
@@ -275,6 +312,7 @@ impl Store {
         let mut runs: Vec<ShownRun> = ids.iter().filter_map(|id| found.remove(id)).collect();
         self.add_recoveries(&company, &mut runs).await?;
         self.add_questions(&company, &mut runs).await?;
+        self.add_decisions(&mut runs).await?;
         Ok(runs)
     }
 
@@ -310,6 +348,103 @@ impl Store {
             run.recovery = by_run.remove(&(task, run.id.clone()));
         }
         Ok(())
+    }
+
+    /// What was decided about those at work, should they be silent.
+    async fn add_decisions(&self, runs: &mut [ShownRun]) -> StoreResult<()> {
+        let live = runs.iter().filter(|run| run.status == "running");
+        let ids: Vec<String> = live.map(|run| run.id.clone()).collect();
+        let mut by_run = HashMap::new();
+        for ids in ids.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT run_id, MAX(snoozed_until) AS until, \
+                   CAST(SUM(CASE WHEN decision = 'dismissed_false_positive' THEN 1 ELSE 0 END) \
+                     AS BIGINT) AS dismissed \
+                 FROM heartbeat_run_watchdog_decisions WHERE run_id IN ({}) GROUP BY run_id",
+                vec!["?"; ids.len()].join(", ")
+            );
+            for row in ask!(sql, ids.iter().cloned())
+                .fetch_all(self.pool())
+                .await?
+            {
+                let decided = (
+                    opt_text(&row, "until")?,
+                    row.try_get::<i64, _>("dismissed")? > 0,
+                );
+                by_run.insert(text(&row, "run_id")?, decided);
+            }
+        }
+        for run in runs {
+            if let Some((until, is_dismissed)) = by_run.remove(&run.id) {
+                run.quiet_until = until;
+                run.is_dismissed = is_dismissed;
+            }
+        }
+        Ok(())
+    }
+
+    /// Note what a person decided about a run that is silent.
+    pub async fn decide_silence(
+        &self,
+        run: &HeartbeatRun,
+        by: &str,
+        decision: SilenceDecision,
+        until: Option<OffsetDateTime>,
+        reason: Option<&str>,
+    ) -> StoreResult<Value> {
+        let (id, stamp) = (new_id().to_string(), fmt_time(now()));
+        let until = until.map(fmt_time);
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO heartbeat_run_watchdog_decisions (id, company_id, run_id, decision, \
+               snoozed_until, reason, created_by_user_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.clone())
+        .bind(run.company_id.to_string())
+        .bind(run.id.to_string())
+        .bind(decision.as_str())
+        .bind(until.clone())
+        .bind(reason.map(str::to_owned))
+        .bind(by.to_owned())
+        .bind(stamp.clone())
+        .execute(&mut *tx)
+        .await?;
+        let action = match decision {
+            SilenceDecision::Snooze => "heartbeat.watchdog_snoozed",
+            _ => "heartbeat.watchdog_decision_recorded",
+        };
+        let about = run.id.to_string();
+        let details = json!({
+            "decision": decision.as_str(), "snoozedUntil": until, "reason": reason,
+        });
+        self.log_activity_on(
+            &mut tx,
+            run.company_id,
+            "user",
+            by,
+            action,
+            "heartbeat_run",
+            &about,
+            None,
+            Some(run.id),
+            &details,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(json!({
+            "id": id,
+            "companyId": run.company_id,
+            "runId": run.id,
+            "evaluationIssueId": null,
+            "decision": decision.as_str(),
+            "snoozedUntil": until,
+            "reason": reason,
+            "createdByAgentId": null,
+            "createdByUserId": by,
+            "createdByRunId": null,
+            "createdAt": stamp,
+        }))
     }
 
     async fn add_questions(&self, company: &str, runs: &mut [ShownRun]) -> StoreResult<()> {

@@ -49,7 +49,7 @@ pub struct RunFolder {
 
 /// Which session of its program an agent goes on with. It belongs to the
 /// folder it began in.
-const SESSION_SETTINGS: [&str; 4] = [
+pub(super) const SESSION_SETTINGS: [&str; 4] = [
     "sessionId",
     "newSessionId",
     "continueSession",

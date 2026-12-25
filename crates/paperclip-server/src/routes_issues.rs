@@ -16,7 +16,7 @@ use axum::routing::{get, patch, post, put};
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_workspace::TaskWorkspaceChange;
 use paperclip_db::tree_control::TreeControlActor;
-use paperclip_db::{IssueCreator, IssueUpdate, NewIssue};
+use paperclip_db::{IssueCreator, IssueUpdate, NewComment, NewIssue, StoreError};
 use paperclip_domain::{CostEvent, CostStatus, Issue, IssuePriority, IssueStatus, new_id, now};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,13 +25,16 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::routes_attachments::{files_in, forget_files};
 use crate::routes_inbox_agent_policy::inbox_target;
 use crate::routes_privacy::note_change;
+use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{
     blank_hidden_references, blank_hidden_runs, issue_readable, read_scope,
     redact_issue_references, require_read_scope, require_readable_issue, require_readable_run,
     retain_readable_issues,
 };
+use crate::services::trust_preset::{IssueTrustContext, resolve_document_write_source_trust};
 use crate::services::workspace_policy::{self, SentWorkspace, task_workspace_change};
 
 type HandlerResult = Result<Response, ApiError>;
@@ -378,6 +381,7 @@ struct ReleaseBody {
 #[serde(rename_all = "camelCase")]
 struct CommentBody {
     body: Option<String>,
+    attachment_ids: Option<Vec<String>>,
     client_request_id: Option<String>,
     run_id: Option<String>,
     on_behalf_of_user_id: Option<String>,
@@ -698,6 +702,8 @@ async fn create_issue_inner(
             &IssueCreator {
                 private,
                 workspace,
+                wrote: true,
+                trust: source_trust.clone(),
                 ..crate::services::authorization::issue_creator(actor)
             },
         )
@@ -918,6 +924,14 @@ async fn patch_issue(
         || assignee_user_id.is_some()
         || private.is_some();
     if has_other_fields {
+        // Of whom nothing can be said, the words show no drafts.
+        let context = IssueTrustContext {
+            issue_id: id,
+            company_id: issue.company_id,
+            project_id: issue.project_id,
+        };
+        let trust = resolve_document_write_source_trust(&state.store, &context, &actor).await;
+        let trust = trust.ok().map(|write| write.source_trust);
         state
             .store
             .update_issue(
@@ -930,7 +944,11 @@ async fn patch_issue(
                     assignee_user_id,
                     private,
                     assign_only_open: by_person && private.is_none() && issue.visibility == "open",
-                    by: crate::services::authorization::issue_creator(&actor),
+                    by: IssueCreator {
+                        wrote: trust.is_some(),
+                        trust: trust.flatten(),
+                        ..crate::services::authorization::issue_creator(&actor)
+                    },
                 },
             )
             .await
@@ -1131,11 +1149,13 @@ async fn delete_issue(
     // its company — never an existence oracle across tenants.
     let issue = load_issue(&state, &actor, id).await?;
     actor.require_board()?;
-    state
-        .store
-        .delete_issue(issue.id)
-        .await
-        .map_err(ApiError::from)?;
+    let at = state.clone();
+    to_the_end(async move {
+        let files = at.store.delete_issue(id).await?;
+        forget_files(&at, &files).await;
+        Ok(())
+    })
+    .await?;
     let details = json!({ "parentId": issue.parent_id, "projectId": issue.project_id });
     let entity = ("issue", issue.id);
     let company_id = issue.company_id;
@@ -1509,6 +1529,7 @@ async fn create_comment(
     if text.trim().is_empty() {
         return Err(validation("body is required"));
     }
+    let files = files_in(body.attachment_ids.as_ref())?;
     // sourceTrust stamping (Phase 11 S1.3): the stored run is
     // the validated actor run; body `runId` is parsed for shape
     // compatibility but ignored for storage and trust.
@@ -1632,19 +1653,23 @@ async fn create_comment(
     };
     let comment_id = state
         .store
-        .create_comment_attributed(
-            issue.company_id,
-            issue.id,
-            author_agent_id,
-            author_user_ref,
-            created_by_run_id,
-            &text,
-            body.client_request_id.as_deref(),
-            write_trust.source_trust.as_ref(),
-            on_behalf_of_user_id,
-        )
+        .create_comment_with_files(&NewComment {
+            company: issue.company_id,
+            issue: issue.id,
+            agent: author_agent_id,
+            user: author_user_ref,
+            run: created_by_run_id,
+            body: &text,
+            client_request_id: body.client_request_id.as_deref(),
+            source_trust: write_trust.source_trust.as_ref(),
+            on_behalf_of: on_behalf_of_user_id,
+            files: &files,
+        })
         .await
-        .map_err(ApiError::from)?;
+        .map_err(|err| match err {
+            StoreError::InvalidData(field, why) if field == "attachment" => validation(why),
+            err => err.into(),
+        })?;
     let details = json!({ "commentId": comment_id, "identifier": issue.identifier });
     let entity = ("issue", issue.id);
     let (company_id, action) = (issue.company_id, "issue.comment_added");

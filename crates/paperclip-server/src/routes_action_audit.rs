@@ -187,14 +187,22 @@ async fn require_right(state: &AppState, actor: &Actor, company: Uuid) -> Result
 /// The ids and the numbers of tasks and cases in a text, as they are stored.
 fn names_in(text: &str, found: &mut BTreeSet<String>) {
     for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
-        if let Ok(id) = Uuid::parse_str(word) {
-            found.insert(id.to_string());
-        } else if let Some((key, number)) = word.rsplit_once('-')
-            && !key.is_empty()
-            && !number.is_empty()
-            && number.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            found.insert(word.to_uppercase());
+        // They also stand in longer words, as `PAP-7-fix-it`.
+        let parts: Vec<&str> = word.split('-').collect();
+        for id in parts.windows(5) {
+            if let Ok(id) = Uuid::parse_str(&id.join("-")) {
+                found.insert(id.to_string());
+            }
+        }
+        // An id may also be written without its dashes.
+        let whole = parts.iter().filter(|part| part.len() == 32);
+        found.extend(whole.filter_map(|id| Uuid::parse_str(id).ok().map(|id| id.to_string())));
+        for pair in parts.windows(2) {
+            let is_number =
+                !pair[1].is_empty() && pair[1].bytes().all(|byte| byte.is_ascii_digit());
+            if is_number && !pair[0].is_empty() {
+                found.insert(pair.join("-").to_uppercase());
+            }
         }
     }
 }
@@ -441,6 +449,16 @@ mod tests {
     use super::*;
     use crate::routes_summary_slots::tests::{World, status_of};
 
+    #[test]
+    fn ids_are_found_however_they_are_written() {
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        for text in [format!("at {id}."), format!("x-{}", id.replace('-', ""))] {
+            let mut found = BTreeSet::new();
+            names_in(&text, &mut found);
+            assert!(found.contains(id), "{text}");
+        }
+    }
+
     impl World {
         async fn noted(&self, action: &str, about: (&str, &str), run: Option<Uuid>, more: Value) {
             let store = &self.state.store;
@@ -579,14 +597,15 @@ mod tests {
             ("tree.list", json!({ "cancelledIssueIds": [open, own] })),
             ("tree.deep", json!({ "a": [{ "b": own }] })),
             ("tree.key", json!({ (own.as_str()): 1 })),
-            ("tree.text", json!({ "note": "See acm-77." })),
+            ("tree.text", json!({ "note": "On acm-77-fix-it." })),
+            ("tree.word", json!({ "branch": format!("run-{own}") })),
             ("tree.run", json!({ "runId": run })),
             ("tree.open", json!({ "ids": [open], "note": "ACM-78" })),
         ] {
             w.noted(action, ("issue", &open), None, details).await;
         }
         let seen = w.audited(&w.ben, &[]).await.unwrap();
-        assert_eq!(actions(&seen).len(), 6);
+        assert_eq!(actions(&seen).len(), 7);
         for item in seen["items"].as_array().unwrap() {
             let is_open = item["action"] == "tree.open";
             assert_eq!(item["details"].is_object(), is_open, "{item}");

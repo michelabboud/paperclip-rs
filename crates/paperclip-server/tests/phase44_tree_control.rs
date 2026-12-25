@@ -3100,8 +3100,10 @@ fn running_fixture_pid(pid: u32) -> bool {
         == Some(false)
 }
 
+#[cfg(target_os = "linux")]
 struct FixtureLaunch(Mutex<Option<paperclip_adapters::LocalChildSpawn>>);
 
+#[cfg(target_os = "linux")]
 #[async_trait::async_trait]
 impl Adapter for FixtureLaunch {
     fn type_id(&self) -> &str {
@@ -3113,10 +3115,18 @@ impl Adapter for FixtureLaunch {
     async fn execute(
         &self,
         ctx: &ExecCtx,
-        _: mpsc::Sender<AdapterEvent>,
+        events: mpsc::Sender<AdapterEvent>,
     ) -> Result<ExecResult, AdapterError> {
         let spawn = self.0.lock().unwrap().take().unwrap();
-        let _child = ctx.local_spawn_guard.as_ref().unwrap().spawn(spawn).await?;
+        let child = ctx.local_spawn_guard.as_ref().unwrap().spawn(spawn).await?;
+        let pid = child.id().unwrap();
+        // As what reads the output of a child does.
+        tokio::spawn(async move {
+            while running_fixture_pid(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(events);
+        });
         panic!("fixture panic after recorded launch")
     }
 }
@@ -3300,6 +3310,7 @@ async fn cancel_after_leader_exit_releases_checkout_without_killing_background_w
     assert!(f.store.claim_next_run(f.agent).await.unwrap().is_none());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_stalled_spawn_does_not_block_another_company_write() {
     let (_scratch, url, f) = remote_cancel_fixture().await;

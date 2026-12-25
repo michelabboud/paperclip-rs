@@ -27,9 +27,12 @@ pub mod routes_agent_instructions;
 pub mod routes_agent_interactions;
 pub mod routes_agent_permission_grants;
 pub mod routes_agent_project_access;
+pub mod routes_agent_sessions;
 pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
 pub mod routes_ai_connections;
+mod routes_assets;
+mod routes_attachments;
 pub mod routes_attention;
 pub mod routes_attention_actions;
 pub mod routes_attention_run_history;
@@ -40,6 +43,7 @@ pub mod routes_bar_talks;
 pub mod routes_billing_invoices;
 pub mod routes_built_in_agents;
 pub mod routes_case_annotations;
+mod routes_case_attachments;
 pub mod routes_case_documents;
 pub mod routes_cases;
 pub mod routes_catalog;
@@ -151,6 +155,7 @@ pub mod routes_user_profiles;
 pub mod routes_work_products;
 pub mod routes_workflows;
 pub mod routes_workspace_commands;
+pub mod routes_workspace_files;
 pub mod routes_workspace_operations;
 pub mod routes_workspace_preferences;
 pub mod runner_proto;
@@ -413,7 +418,12 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tree_control::routes())
         .merge(routes_live::routes())
         .merge(routes_live_runs::routes())
+        .merge(routes_assets::routes(state.config.attachment_max_bytes))
+        .merge(routes_attachments::routes(
+            state.config.attachment_max_bytes,
+        ))
         .merge(routes_action_audit::routes())
+        .merge(routes_agent_sessions::routes())
         .merge(routes_task_documents::routes())
         .merge(routes_sidebar_counts::routes())
         .merge(routes_runner::routes())
@@ -452,6 +462,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_execution_workspace_close::routes())
         .merge(routes_workspace_operations::routes())
         .merge(routes_workspace_commands::routes())
+        .merge(routes_workspace_files::routes())
         .merge(routes_task_workspace::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_plugins::routes())
@@ -471,6 +482,9 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_responsibility_work::routes())
         .merge(routes_decisions::routes())
         .merge(routes_cases::routes())
+        .merge(routes_case_attachments::routes(
+            state.config.attachment_max_bytes,
+        ))
         .merge(routes_case_documents::routes())
         .merge(routes_case_annotations::routes())
         .merge(routes_portability::routes())
@@ -700,6 +714,9 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
                 if let Some(token) = rest.strip_suffix("/onboarding.txt") {
                     return !token.is_empty() && !token.contains('/');
                 }
+                if let Some(token) = rest.strip_suffix("/logo") {
+                    return !token.is_empty() && !token.contains('/');
+                }
                 if let Some(token) = rest.strip_suffix("/onboarding") {
                     return !token.is_empty() && !token.contains('/');
                 }
@@ -868,6 +885,7 @@ fn redact_secret_path_segment(path: &str) -> String {
         return match rest.split_once('/') {
             None => "/api/invites".to_owned(),
             Some((seg, "accept")) if !seg.is_empty() => "/api/invites/accept".to_owned(),
+            Some((seg, "logo")) if !seg.is_empty() => "/api/invites/logo".to_owned(),
             Some((seg, "onboarding")) if !seg.is_empty() => "/api/invites/onboarding".to_owned(),
             Some((seg, "onboarding.txt")) if !seg.is_empty() => {
                 "/api/invites/onboarding.txt".to_owned()
@@ -2164,6 +2182,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/issues/pull-request-work-products",
         &["get"],
         "List pull-request work products by issue",
+    ),
+    (
+        "/api/issues/{id}/file-resources/list",
+        &["get"],
+        "List files of the workspaces of an issue",
+    ),
+    (
+        "/api/issues/{id}/file-resources/resolve",
+        &["get"],
+        "Describe a workspace file or folder",
+    ),
+    (
+        "/api/issues/{id}/file-resources/content",
+        &["get"],
+        "Read or download a workspace file",
+    ),
+    (
+        "/api/issues/{id}/file-resources/availability",
+        &["post"],
+        "Say which of many workspace files can be opened",
     ),
     (
         "/api/issues/{id}/work-products",
@@ -4221,6 +4259,56 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Submit interaction item verdicts",
     ),
     (
+        "/api/invites/{token}/logo",
+        &["get"],
+        "Get the logo of the inviting company (public token)",
+    ),
+    (
+        "/api/companies/{cid}/assets/images",
+        &["post"],
+        "Upload a file",
+    ),
+    (
+        "/api/companies/{cid}/logo",
+        &["post"],
+        "Upload a company logo",
+    ),
+    (
+        "/api/companies/{cid}/branding",
+        &["patch"],
+        "Change the name, description or logo of a company",
+    ),
+    (
+        "/api/companies/{cid}/issues/{issueId}/attachments",
+        &["post"],
+        "Upload a file for a task",
+    ),
+    (
+        "/api/issues/{id}/attachments",
+        &["get"],
+        "List the files of a task",
+    ),
+    (
+        "/api/attachments/{id}",
+        &["delete"],
+        "Delete a file of a task",
+    ),
+    (
+        "/api/attachments/{id}/content",
+        &["get"],
+        "Read a file of a task",
+    ),
+    (
+        "/api/cases/{id}/attachments",
+        &["post"],
+        "Attach a file to a case",
+    ),
+    (
+        "/api/assets/{id}/content",
+        &["get"],
+        "Read an uploaded file",
+    ),
+    (
         "/api/invites/{token}/onboarding",
         &["get"],
         "Get the invite onboarding manifest (public token)",
@@ -4361,6 +4449,7 @@ mod tests {
             &Method::GET,
             "/api/invites/some-token/onboarding.txt"
         ));
+        assert!(is_auth_exempt(&Method::GET, "/api/invites/some-token/logo"));
         assert!(is_auth_exempt(&Method::POST, "/api/cli-auth/challenges"));
         assert!(is_auth_exempt(
             &Method::GET,
@@ -4383,6 +4472,11 @@ mod tests {
         assert!(!is_auth_exempt(&Method::GET, "/api/cli-auth/challenges"));
         assert!(!is_auth_exempt(&Method::GET, "/api/invites/a/b/onboarding"));
         assert!(!is_auth_exempt(&Method::GET, "/api/invites//onboarding"));
+        assert!(!is_auth_exempt(&Method::GET, "/api/invites//logo"));
+        assert!(!is_auth_exempt(
+            &Method::POST,
+            "/api/invites/some-token/logo"
+        ));
         assert!(!is_auth_exempt(
             &Method::GET,
             "/api/invites/some-token/onboarding/extra"
@@ -4565,6 +4659,7 @@ mod tests {
                 "/api/invites/SECRETTOKEN/accept?token=SECRET",
                 "/api/invites/accept",
             ),
+            ("/api/invites/SECRETTOKEN/logo", "/api/invites/logo"),
             (
                 "/api/invites/SECRETTOKEN/onboarding",
                 "/api/invites/onboarding",

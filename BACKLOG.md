@@ -152,4 +152,13 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Responsibilities · The page of one responsibility does not list its skills (those that its agents hold, `skillsFor`) and its artifacts (`artifactsFor`) as TS does. Source: W4-32. Status: open.
 - 2026-12-25 · Costs · The costs by person file the calls for a responsibility's summary under nobody, though each has a person (as in TS). Source: review of W4-32. Status: open.
 - 2026-12-25 · Runs · `GET /api/companies/{id}/assigned-work-invariant` (how many open tasks of agents have nothing running and nobody to move them) comes with the sweep it reports on, `services/recovery/assigned-work-sweep.ts`. Source: P06. Status: open.
-- 2026-12-25 · Runs · A run at work that says nothing for hours is marked, but nobody can put that off or dismiss it yet (TS `modules/active-run-watchdog`). Source: P06. Status: open.
+- 2026-12-25 · Runs · A run at work that says nothing for hours is marked, and people can put that off (P19). No task is begun for an agent to look into it, as TS does (`scanSilentActiveRuns`). Source: P06, P19. Status: open.
+- 2026-12-25 · Runs · A run of `cursor_cloud` does not go on with the agent of the last one on its task. That takes a check of its repositories and settings, as in TS `packages/adapters/cursor-cloud`. Source: P17. Status: open.
+- 2026-12-25 · Runs · A run that goes on with a session gets the whole prompt again. TS sends only what is new, which costs fewer tokens. Source: P17. Status: open.
+- 2026-12-25 · Runs · `POST /api/agents/{id}/skills/sync`, `GET /api/agents/{id}/skills`, `/identity`, `/qualify-runner` and `/lifecycle/retry` are the rest of P17. Source: P17. Status: open.
+- 2026-12-25 · Runs · Deleting the content of a run looks through the results of all runs of its agent for ids of sessions, while it holds the write lock. An own column for them would make that quick. Source: review of P17. Status: open.
+- 2026-12-25 · Files · Uploaded files are kept on the disk only. TS can also keep them in S3 (`storage/s3-provider.ts`). Source: W2-06. Status: open.
+- 2026-12-25 · Files · A comment that is sent together with a change of its task (`PATCH /issues/:id` with `comment`) cannot take files (`attachmentIds`). Source: W2-07. Status: open.
+- 2026-12-25 · Activity log · The rule who may read it uses `INSTR`, which PostgreSQL does not have (`resource_visibility.rs`). Source: review of W2-07. Status: open.
+- 2026-12-25 · Workspace files · Read the files of workspaces on other hosts and of saved ones (TS `createRemoteWorkspaceFiles`); they are only described now. Source: review of W2-10. Status: open.
+- 2026-12-25 · Workspace files · `availability` looks the workspaces of the task up again for each path. Source: review of W2-10. Status: open.

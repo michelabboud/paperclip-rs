@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_attachments::shown_files;
 use crate::routes_issues::{
     read_issue_comment_input_facts, read_issue_recent_activity, read_issue_recent_comments,
 };
@@ -542,7 +543,10 @@ async fn read_chat_bootstrap_item(
     item.insert("recentActivity".to_owned(), Value::Array(recent_activity));
     item.insert("recentRuns".to_owned(), Value::Array(recent_runs));
     item.insert("interactions".to_owned(), Value::Array(interactions));
-    item.insert("attachments".to_owned(), Value::Array(Vec::new()));
+    item.insert(
+        "attachments".to_owned(),
+        shown_files(state, issue, exposure).await?,
+    );
     item.insert("liveRuns".to_owned(), Value::Array(live_runs));
     item.insert("activeRun".to_owned(), active_run.unwrap_or(Value::Null));
     Ok(Value::Object(item))
@@ -1693,7 +1697,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_emits_empty_attachments_before_w2_07() {
+    async fn a_bootstrap_has_only_files_that_are_there() {
         let state = memory_state().await;
         let cid = seed_company(&state, "AC").await;
         let (_user_a, actor_a) = seeded_board_actor(&state, cid).await;

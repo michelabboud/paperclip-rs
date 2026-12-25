@@ -127,8 +127,10 @@ fn silence(run: &ShownRun, now: OffsetDateTime) -> Value {
     let since = since.unwrap_or(&run.created_at);
     let age = moment(Some(since)).filter(|_| run.status == "running");
     let age = age.map(|at| (now - at).whole_milliseconds().max(0) as i64);
+    let until = moment(run.quiet_until.as_deref()).filter(|until| *until > now);
     let level = match age {
-        _ if run.status != "running" => "not_applicable",
+        _ if run.status != "running" || run.is_dismissed => "not_applicable",
+        _ if until.is_some() => "snoozed",
         Some(CRITICAL_AFTER_MS..) => "critical",
         Some(SUSPICIOUS_AFTER_MS..) => "suspicious",
         _ => "ok",
@@ -142,7 +144,7 @@ fn silence(run: &ShownRun, now: OffsetDateTime) -> Value {
         "level": level,
         "suspicionThresholdMs": SUSPICIOUS_AFTER_MS,
         "criticalThresholdMs": CRITICAL_AFTER_MS,
-        "snoozedUntil": Value::Null,
+        "snoozedUntil": until.and(run.quiet_until.as_ref()),
         "evaluationIssueId": Value::Null,
         "evaluationIssueIdentifier": Value::Null,
         "evaluationIssueAssigneeAgentId": Value::Null,
@@ -217,19 +219,19 @@ fn shown(run: &ShownRun, now: OffsetDateTime) -> Value {
         "lastOutputStream": last.and_then(|last| last.stream.as_ref()),
         "execution": execution(run, now),
         "outputSilence": silence(run, now),
+        "logBytes": run.log_bytes,
+        "lastOutputBytes": run.log_bytes,
         "startupSessionResumed": false,
     });
     for key in [
         "runtimeMode",
         "agentAppearance",
         "avatarUrl",
-        "logBytes",
         "livenessState",
         "livenessReason",
         "continuationAttempt",
         "lastUsefulActionAt",
         "nextAction",
-        "lastOutputBytes",
         "processStartedAt",
         "currentStatusMessage",
         "currentStatusUpdatedAt",
@@ -348,6 +350,9 @@ mod tests {
             is_confirmed: false,
             waits_for: None,
             last_output: None,
+            log_bytes: None,
+            quiet_until: None,
+            is_dismissed: false,
             recovery: None,
             questions: Vec::new(),
         }
