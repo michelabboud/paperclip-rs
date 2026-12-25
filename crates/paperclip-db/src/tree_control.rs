@@ -813,6 +813,8 @@ pub(super) async fn is_told_of_task(
                 | "issue_status_changed"
                 | "issue_blockers_resolved"
                 | "issue_children_completed"
+                | "issue_monitor_due"
+                | "issue_monitor_recovery"
         )
     ))
 }
@@ -1914,10 +1916,33 @@ pub(super) async fn interrupt_decision_tree(
     Ok(interrupted)
 }
 
+/// Why the run of a task is stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStop {
+    Cancelled,
+    /// Somebody else has the task now.
+    Reassigned,
+    /// A person has said something it is to hear at once.
+    Interrupted,
+}
+
+impl TaskStop {
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Cancelled => (ISSUE_CANCEL_REASON, "issue_cancelled"),
+            Self::Reassigned => ("Cancelled before issue reassignment", "issue_reassigned"),
+            Self::Interrupted => ("Interrupted by board comment", "operator_interrupted"),
+        }
+    }
+}
+
+/// `previous_assignee` is who worked on it, and `except` a run that is to go
+/// on, as it is the one that asks for this.
 pub(super) async fn interrupt_running_issue(
     conn: &mut AnyConnection,
     issue: &Issue,
-    previous_assignee: Option<Uuid>,
+    (previous_assignee, except): (Option<Uuid>, Option<Uuid>),
+    why: TaskStop,
     stamp: &str,
 ) -> StoreResult<Option<Uuid>> {
     let runs = active_runs(conn, issue.company_id, &HashSet::from([issue.id])).await?;
@@ -1932,14 +1957,15 @@ pub(super) async fn interrupt_running_issue(
                 .rev()
                 .find(|run| Some(run.agent_id) == previous_assignee)
         });
-    if let Some(run) = run
+    let (reason, code) = why.words();
+    if let Some(run) = run.filter(|run| Some(run.id) != except)
         && interrupt_run(
             conn,
             issue.company_id,
             run.id,
             None,
-            ISSUE_CANCEL_REASON,
-            Some("issue_cancelled"),
+            reason,
+            Some(code),
             stamp,
         )
         .await?

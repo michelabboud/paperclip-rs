@@ -24,10 +24,13 @@
 | [docs/plans/parity/p17c-built-in-skills.md](docs/plans/parity/p17c-built-in-skills.md) | Part of the parity program: the skills that come with Paperclip in each company | running (written 2026-12-25) |
 | [docs/plans/parity/p37-task-wakes.md](docs/plans/parity/p37-task-wakes.md) | Part of the parity program: what happens to a task wakes its agent | running (written 2026-12-25) |
 | [docs/plans/parity/p38-run-prompt.md](docs/plans/parity/p38-run-prompt.md) | Part of the parity program: a run is told why it runs, what was said and what for | running (written 2026-12-25) |
-| [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | running (written 2026-12-25) |
-| [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | running (written 2026-12-25) |
-| [docs/plans/parity/p30-link-previews.md](docs/plans/parity/p30-link-previews.md) | Previews of linked pull requests | running (written 2026-12-25) |
-| [docs/plans/parity/p28-announcements.md](docs/plans/parity/p28-announcements.md) | News on the board | running (written 2026-12-25) |
+| [docs/plans/parity/p39-task-changes.md](docs/plans/parity/p39-task-changes.md) | Part of the parity program: changing a task and commenting in one call, interrupting a run, and tasks that wait for others | running (written 2026-12-25) |
+| [docs/plans/parity/p40-agents-give-work.md](docs/plans/parity/p40-agents-give-work.md) | Part of the parity program: agents make tasks for other agents and change what they handed out | running (written 2026-12-25) |
+| [docs/plans/parity/p41-task-monitors.md](docs/plans/parity/p41-task-monitors.md) | Part of the parity program: agents that look again later at what a task waits for | running (written 2026-12-25) |
+| [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p30-link-previews.md](docs/plans/parity/p30-link-previews.md) | Previews of linked pull requests | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p28-announcements.md](docs/plans/parity/p28-announcements.md) | News on the board | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-20-decision-training.md](docs/plans/parity/w4-20-decision-training.md) | Part of the parity program: decisions kept as examples to learn from | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-17-attention.md](docs/plans/parity/w4-17-attention.md) | Part of the parity program: one list of what waits for a person, and what can be done with it | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-36-templates-inbox-profiles.md](docs/plans/parity/w4-36-templates-inbox-profiles.md) | Part of the parity program: templates for work on cases, inbox rules for agents, managed agent profiles | landed 2026-12-25 (written 2026-12-25) |

@@ -70,7 +70,10 @@ pub mod status_cards;
 pub mod status_reports;
 pub mod summary_calls;
 pub mod summary_slots;
+pub mod task_blockers;
 pub mod task_documents;
+pub mod task_giving;
+pub mod task_monitors;
 pub mod task_sessions;
 pub mod task_wakes;
 pub mod task_workspace;
@@ -760,6 +763,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0158_run_told_at",
         include_str!("../migrations/0158_run_told_at.sql"),
+    ),
+    (
+        "0159_activity_by_run",
+        include_str!("../migrations/0159_activity_by_run.sql"),
+    ),
+    (
+        "0160_task_monitors",
+        include_str!("../migrations/0160_task_monitors.sql"),
     ),
 ];
 
@@ -4595,11 +4606,6 @@ impl Store {
                 blockers.push(*blocker);
             }
         }
-        if blockers.contains(&id) {
-            return Err(StoreError::Conflict(
-                "an issue cannot block itself".to_owned(),
-            ));
-        }
         for blocker in &blockers {
             Self::validate_same_company_ref_tx(
                 conn,
@@ -4610,34 +4616,7 @@ impl Store {
             )
             .await?;
         }
-        // Cycle walk mirroring upstream `syncBlockedByIssueIds`:
-        // from each blocker, follow incoming `blocks` edges
-        // transitively; reaching the new id would close a cycle.
-        // Unreachable for a freshly allocated id (no edges point at
-        // it yet); pinned for parity/reuse.
-        let mut visited: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
-        let mut stack: Vec<Uuid> = blockers.clone();
-        while let Some(current) = stack.pop() {
-            if current == id {
-                return Err(StoreError::Conflict(
-                    "blocked-by relations would create a cycle".to_owned(),
-                ));
-            }
-            if !visited.insert(current) {
-                continue;
-            }
-            let rows = sqlx::query(
-                "SELECT issue_id FROM issue_relations \
-                 WHERE company_id = ? AND related_issue_id = ? AND type = 'blocks'",
-            )
-            .bind(company_id.to_string())
-            .bind(current.to_string())
-            .fetch_all(&mut *conn)
-            .await?;
-            for row in &rows {
-                stack.push(parse_uuid("issue_id", &text(row, "issue_id")?)?);
-            }
-        }
+        task_blockers::refuse_circle_on(conn, company_id, id, &blockers).await?;
         let stamp = fmt_time(now());
         // Allocate the number in-tx (tx variant of
         // `allocate_issue_number`); the identifier unique is the
@@ -4730,21 +4709,10 @@ impl Store {
             }
             other => StoreError::Database(other),
         })?;
+        let by = (creator.agent_id, creator.user_id.as_deref());
         for blocker in &blockers {
-            sqlx::query(
-                "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, \
-                 type, created_by_agent_id, created_by_user_id, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, 'blocks', NULL, ?, ?, ?)",
-            )
-            .bind(new_id().to_string())
-            .bind(company_id.to_string())
-            .bind(blocker.to_string())
-            .bind(id.to_string())
-            .bind(creator.user_id.as_deref())
-            .bind(&stamp)
-            .bind(&stamp)
-            .execute(&mut *conn)
-            .await?;
+            let pair = (*blocker, id);
+            task_blockers::add_blocker_on(conn, company_id, pair, by, &stamp).await?;
         }
         if private {
             issue_privacy::share_new_issue_on(conn, id, inherited, creator).await?;
@@ -5308,8 +5276,9 @@ impl Store {
         let interrupted = if issue.status == IssueStatus::Cancelled {
             None
         } else {
-            tree_control::interrupt_running_issue(&mut tx, &issue, previous_assignee, &stamp)
-                .await?
+            let who = (previous_assignee, None);
+            let why = tree_control::TaskStop::Cancelled;
+            tree_control::interrupt_running_issue(&mut tx, &issue, who, why, &stamp).await?
         };
         Self::write_issue_status(
             &mut *tx,
@@ -5352,6 +5321,25 @@ impl Store {
 
     /// Create a comment that takes files of its task with it.
     pub async fn create_comment_with_files(&self, new: &NewComment<'_>) -> StoreResult<Uuid> {
+        let mut tx = self.begin_write().await?;
+        let id = Self::create_comment_on(&mut tx, new).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Whether it could be created now, without doing so: that its files are
+    /// there for it, and that it is not there already.
+    pub async fn check_comment(&self, new: &NewComment<'_>) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        let could = Self::create_comment_on(&mut tx, new).await;
+        tx.rollback().await?;
+        could.map(|_| ())
+    }
+
+    async fn create_comment_on(
+        conn: &mut sqlx::AnyConnection,
+        new: &NewComment<'_>,
+    ) -> StoreResult<Uuid> {
         let author_type = match (new.agent, new.user) {
             (Some(_), _) => "agent",
             (None, Some(_)) => "user",
@@ -5359,7 +5347,6 @@ impl Store {
         };
         let id = new_id();
         let stamp = fmt_time(now());
-        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
              author_type, created_by_run_id, client_request_id, body, source_trust, \
@@ -5379,7 +5366,7 @@ impl Store {
         .bind(new.on_behalf_of)
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(|e| match e {
             sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
@@ -5394,8 +5381,7 @@ impl Store {
             run: new.run,
         };
         let place = (new.company, new.issue, id);
-        attachments::give_to_comment_on(&mut tx, place, new.files, &by).await?;
-        tx.commit().await?;
+        attachments::give_to_comment_on(conn, place, new.files, &by).await?;
         Ok(id)
     }
 

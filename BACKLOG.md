@@ -167,11 +167,13 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Link previews · A GitHub sign-in that GitHub ended before its time is not renewed when a link preview is refused, as the list of repositories does (`github_renewal::Refused`). Source: review of P30. Status: open.
 - 2026-12-25 · Skills · The skills that come with Paperclip (`skills/` in TS: how to use the server, hiring, planning and others) are not put in the library of a company, so agents do not have them. Source: P17 b. Status: next.
 - 2026-12-25 · Skills · Runs do not have the approved skills of connected apps (`applyMcpConnectionSkills`), those that a task or comment names, nor those of connectors. Source: P17 b. Status: open.
-- 2026-12-25 · Tasks · `PATCH /issues/:id` takes no `comment`, `reopen`, `resume`, `interrupt` or `blockedByIssueIds`, and `POST` no `blockedByIssueIds` or `labelIds`; they are left out without a word. Source: P37. Status: open.
-- 2026-12-25 · Tasks · An agent can give tasks only to itself, so that a manager cannot hand work on. TS allows it with `tasks:assign`. Source: P37. Status: open.
+- 2026-12-25 · Tasks · Tasks have no labels (`labelIds`), and `blocked` is taken without a word on what the task waits for (TS `unblockDescriptor`). Source: P39. Status: open.
+- 2026-12-25 · Tasks · Nobody can say who may give work to an agent or in a project (TS `authorizationPolicy.assignmentPolicy`, `protectedAgent`). Source: P40. Status: open.
 - 2026-12-25 · Tasks · A task stays `todo` while a run works on it. TS moves it to `in_progress` when it is checked out, and back when it is released. Source: P37. Status: open.
 - 2026-12-25 · Tasks · A mention of an agent in a comment does not wake it (`issue_comment_mentioned`), and the task above is not told when a part is stopped. Source: P37. Status: open.
 - 2026-12-25 · Heartbeats · No pause between runs on one task that change nothing (TS `issue-rewake-throttle.ts`). Source: P37. Status: open.
 - 2026-12-25 · Tasks · A decision that creates a task or sets its status, and the handover when a member leaves, wake nobody. Source: review of P37. Status: open.
-- 2026-12-25 · Skills · The skills that come with Paperclip name addresses that are not here: `cases/:id/handoffs`, `case-handoffs`, `schemas/:kind`, `kv-labels` of a task, `resolve-from-comment` of a card, `monitor/check-now`. Agents get 404 there. Source: P17 c. Status: open.
+- 2026-12-25 · Skills · The skills that come with Paperclip name addresses that are not here: `cases/:id/handoffs`, `case-handoffs`, `schemas/:kind`, `kv-labels` of a task, `resolve-from-comment` of a card. Agents get 404 there. Source: P17 c. Status: open.
 - 2026-12-25 · Skills · `slack` and `agentmail` are not among the skills of a company until their connectors are there. Source: P17 c. Status: open.
+- 2026-12-25 · Tasks · A decision can give a task to an agent that is gone or waits for its approval; it checks only that the agent exists. Source: review of P40. Status: open.
+- 2026-12-25 · Tasks · A task cannot be made with a monitor, and `monitor/check-now` does not start a run that waits to be tried again. Source: P41. Status: open.
