@@ -17,6 +17,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
 use paperclip_db::agent_settings::SettingsChange;
+use paperclip_db::assets::Branding;
 use paperclip_db::built_in_agents::NewBuiltIn;
 use paperclip_db::fast_responses::FastTurn;
 use paperclip_db::{
@@ -36,6 +37,7 @@ use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_agent_instructions::{owner_of, reads_instructions, require_host_right};
 use crate::routes_agent_settings::{fingerprint, settings_as_read};
+use crate::routes_assets::{change_branding, company_with_logo, logo_id, with_logo};
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
 use crate::services::agent_config::{masked, unmasked};
@@ -366,7 +368,10 @@ async fn list_companies(
             actor.can_access_company(company.id)
         }
     });
-    ok(to_json(&companies)?)
+    let logos = state.store.company_logos().await?;
+    let shown = companies.iter();
+    let shown = shown.map(|company| with_logo(company, logos.get(&company.id).copied()));
+    ok(Value::Array(shown.collect::<Result<_, _>>()?))
 }
 
 async fn create_company(
@@ -384,7 +389,7 @@ async fn create_company(
         .store
         .create_company_with_owner(&name, &prefix, &owner, &grants)
         .await?;
-    created(to_json(&company)?)
+    created(with_logo(&company, None)?)
 }
 
 async fn get_company(
@@ -395,7 +400,7 @@ async fn get_company(
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let company = fetch_company(&state.store, cid).await?;
-    ok(to_json(&company)?)
+    ok(company_with_logo(&state, &company).await?)
 }
 
 async fn patch_company(
@@ -443,6 +448,16 @@ async fn patch_company(
         ));
     }
     let require_board = opt_bool(&body, "requireBoardApprovalForNewAgents")?;
+    let logo = body.get("logoAssetId").map(logo_id).transpose()?;
+    // First, as it can fail.
+    if let Some(logo) = logo {
+        let change = Branding {
+            logo: Some(logo),
+            ..Branding::default()
+        };
+        let details = json!({ "logoAssetId": logo });
+        change_branding(&state, &actor, cid, &change, &details).await?;
+    }
     let updated = state
         .store
         .update_company(
@@ -454,7 +469,7 @@ async fn patch_company(
             require_board,
         )
         .await?;
-    ok(to_json(&updated)?)
+    ok(company_with_logo(&state, &updated).await?)
 }
 
 async fn delete_company(

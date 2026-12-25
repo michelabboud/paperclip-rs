@@ -31,6 +31,7 @@ pub mod routes_agent_sessions;
 pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
 pub mod routes_ai_connections;
+mod routes_assets;
 pub mod routes_attention;
 pub mod routes_attention_actions;
 pub mod routes_attention_run_history;
@@ -414,6 +415,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tree_control::routes())
         .merge(routes_live::routes())
         .merge(routes_live_runs::routes())
+        .merge(routes_assets::routes(state.config.attachment_max_bytes))
         .merge(routes_action_audit::routes())
         .merge(routes_agent_sessions::routes())
         .merge(routes_task_documents::routes())
@@ -702,6 +704,9 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
                 if let Some(token) = rest.strip_suffix("/onboarding.txt") {
                     return !token.is_empty() && !token.contains('/');
                 }
+                if let Some(token) = rest.strip_suffix("/logo") {
+                    return !token.is_empty() && !token.contains('/');
+                }
                 if let Some(token) = rest.strip_suffix("/onboarding") {
                     return !token.is_empty() && !token.contains('/');
                 }
@@ -870,6 +875,7 @@ fn redact_secret_path_segment(path: &str) -> String {
         return match rest.split_once('/') {
             None => "/api/invites".to_owned(),
             Some((seg, "accept")) if !seg.is_empty() => "/api/invites/accept".to_owned(),
+            Some((seg, "logo")) if !seg.is_empty() => "/api/invites/logo".to_owned(),
             Some((seg, "onboarding")) if !seg.is_empty() => "/api/invites/onboarding".to_owned(),
             Some((seg, "onboarding.txt")) if !seg.is_empty() => {
                 "/api/invites/onboarding.txt".to_owned()
@@ -4223,6 +4229,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Submit interaction item verdicts",
     ),
     (
+        "/api/invites/{token}/logo",
+        &["get"],
+        "Get the logo of the inviting company (public token)",
+    ),
+    (
+        "/api/companies/{cid}/assets/images",
+        &["post"],
+        "Upload a file",
+    ),
+    (
+        "/api/companies/{cid}/logo",
+        &["post"],
+        "Upload a company logo",
+    ),
+    (
+        "/api/companies/{cid}/branding",
+        &["patch"],
+        "Change the name, description or logo of a company",
+    ),
+    (
+        "/api/assets/{id}/content",
+        &["get"],
+        "Read an uploaded file",
+    ),
+    (
         "/api/invites/{token}/onboarding",
         &["get"],
         "Get the invite onboarding manifest (public token)",
@@ -4363,6 +4394,7 @@ mod tests {
             &Method::GET,
             "/api/invites/some-token/onboarding.txt"
         ));
+        assert!(is_auth_exempt(&Method::GET, "/api/invites/some-token/logo"));
         assert!(is_auth_exempt(&Method::POST, "/api/cli-auth/challenges"));
         assert!(is_auth_exempt(
             &Method::GET,
@@ -4385,6 +4417,11 @@ mod tests {
         assert!(!is_auth_exempt(&Method::GET, "/api/cli-auth/challenges"));
         assert!(!is_auth_exempt(&Method::GET, "/api/invites/a/b/onboarding"));
         assert!(!is_auth_exempt(&Method::GET, "/api/invites//onboarding"));
+        assert!(!is_auth_exempt(&Method::GET, "/api/invites//logo"));
+        assert!(!is_auth_exempt(
+            &Method::POST,
+            "/api/invites/some-token/logo"
+        ));
         assert!(!is_auth_exempt(
             &Method::GET,
             "/api/invites/some-token/onboarding/extra"

@@ -122,6 +122,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/invites/{inviteId}/revoke", post(revoke_invite))
         .route("/api/invites/{token}", get(get_invite_by_token))
         .route("/api/invites/{token}/accept", post(accept_invite))
+        .route("/api/invites/{token}/logo", get(get_invite_logo))
         .route(
             "/api/companies/{cid}/openclaw/invite-prompt",
             post(create_openclaw_invite_prompt),
@@ -1683,6 +1684,44 @@ async fn revoke_invite(
     Ok(Json(invite_json(&revoked)))
 }
 
+/// The invite of a token that can still be used.
+async fn live_invite(state: &AppState, token: &str) -> Result<Value, ApiError> {
+    let missing = || ApiError::not_found("Invite not found");
+    if token.is_empty() {
+        return Err(missing());
+    }
+    let invite = state
+        .store
+        .get_invite_by_token_hash(&hash_token(token))
+        .await?
+        .ok_or_else(missing)?;
+    if invite.get("revokedAt").is_some_and(Value::is_string)
+        || invite.get("acceptedAt").is_some_and(Value::is_string)
+        || invite_expired(&invite)
+    {
+        return Err(missing());
+    }
+    Ok(invite)
+}
+
+fn invite_company(invite: &Value) -> Option<Uuid> {
+    let company = invite.get("companyId").and_then(Value::as_str)?;
+    Uuid::parse_str(company).ok()
+}
+
+/// The logo of the company, for who has the token of an invite to it.
+async fn get_invite_logo(
+    State(state): State<AppState>,
+    peer: ClientIp,
+    Path(token): Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    rate_limit_token_route(&peer)?;
+    let invite = live_invite(&state, token.trim()).await?;
+    let company = invite_company(&invite);
+    let company = company.ok_or_else(|| ApiError::not_found("Invite logo not found"))?;
+    crate::routes_assets::logo_for_invite(&state, company).await
+}
+
 /// Public token lookup (no actor required; INT exempts the
 /// path). Expired/revoked/consumed tokens answer 404.
 async fn get_invite_by_token(
@@ -1692,22 +1731,11 @@ async fn get_invite_by_token(
 ) -> Result<Json<Value>, ApiError> {
     rate_limit_token_route(&peer)?;
     let token = token.trim();
-    if token.is_empty() {
-        return Err(ApiError::not_found("Invite not found"));
-    }
-    let invite = state
-        .store
-        .get_invite_by_token_hash(&hash_token(token))
-        .await?;
-    let Some(invite) = invite else {
-        return Err(ApiError::not_found("Invite not found"));
+    let invite = live_invite(&state, token).await?;
+    let logo = match invite_company(&invite) {
+        Some(company) => state.store.company_logo(company).await?,
+        None => None,
     };
-    if invite.get("revokedAt").is_some_and(Value::is_string)
-        || invite.get("acceptedAt").is_some_and(Value::is_string)
-        || invite_expired(&invite)
-    {
-        return Err(ApiError::not_found("Invite not found"));
-    }
     let company_name = match invite
         .get("companyId")
         .and_then(Value::as_str)
@@ -1733,7 +1761,7 @@ async fn get_invite_by_token(
         "id": invite.get("id").cloned().unwrap_or(Value::Null),
         "companyId": invite.get("companyId").cloned().unwrap_or(Value::Null),
         "companyName": company_name,
-        "companyLogoUrl": Value::Null,
+        "companyLogoUrl": logo.map(|_| format!("/api/invites/{token}/logo")),
         "inviteType": invite.get("inviteType").cloned().unwrap_or(Value::Null),
         "allowedJoinTypes": invite.get("allowedJoinTypes").cloned().unwrap_or(Value::Null),
         "humanRole": invite_human_role(&invite),

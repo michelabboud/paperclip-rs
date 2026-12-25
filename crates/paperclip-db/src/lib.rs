@@ -20,6 +20,7 @@ pub mod agent_file_history;
 pub mod agent_settings;
 pub mod agent_timers;
 pub mod ai_connections;
+pub mod assets;
 pub mod attention;
 pub mod automation;
 pub mod automation_talks;
@@ -723,6 +724,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0151_silent_run_decisions",
         include_str!("../migrations/0151_silent_run_decisions.sql"),
+    ),
+    (
+        "0152_company_logos",
+        include_str!("../migrations/0152_company_logos.sql"),
     ),
 ];
 
