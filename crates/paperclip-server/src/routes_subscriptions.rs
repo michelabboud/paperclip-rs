@@ -546,6 +546,10 @@ mod tests {
     async fn ran_out() -> Plans {
         let p = Plans::new().await;
         p.connects(&p.ann, "hers", "personal", "openai").await;
+        // Only one that has a folder of its own is used.
+        let isolated = "UPDATE tool_connections SET config = \
+             json_set(config, '$.aiIsolatedSubscription', json('true'))";
+        p.w.run(isolated, &[]).await;
         let auth = json!({ "tokens": {
             "access_token": "old", "refresh_token": "once", "account_id": "space",
         } });
