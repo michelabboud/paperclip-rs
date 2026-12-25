@@ -21,6 +21,7 @@ pub mod agent_file_history;
 pub mod agent_settings;
 pub mod agent_timers;
 pub mod ai_connections;
+pub mod announcements;
 pub mod assets;
 pub mod attachments;
 pub mod attention;
@@ -750,6 +751,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0156_link_previews",
         include_str!("../migrations/0156_link_previews.sql"),
+    ),
+    (
+        "0157_announcements",
+        include_str!("../migrations/0157_announcements.sql"),
     ),
 ];
 

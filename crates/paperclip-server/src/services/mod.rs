@@ -10,6 +10,7 @@ pub(crate) mod agent_pictures;
 pub mod agent_timers;
 pub mod ai_account_probe;
 pub mod ai_api_key;
+pub(crate) mod announcement_feed;
 pub(crate) mod attention;
 pub(crate) mod attention_feed;
 pub(crate) mod attention_receipts;

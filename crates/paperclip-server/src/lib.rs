@@ -32,6 +32,7 @@ pub mod routes_agent_sessions;
 pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
 pub mod routes_ai_connections;
+pub mod routes_announcements;
 mod routes_assets;
 mod routes_attachments;
 pub mod routes_attention;
@@ -220,6 +221,8 @@ pub struct AppState {
     pub ai_account_reader: std::sync::Arc<dyn services::ai_account_probe::AiAccountReader>,
     /// W5-20 AI key check against the provider (fake in tests).
     pub ai_key_verifier: std::sync::Arc<dyn services::ai_api_key::AiKeyVerifier>,
+    /// News of the maker of the program (P28).
+    pub(crate) announcements: std::sync::Arc<services::announcement_feed::Feed>,
     /// Calls that the server itself makes to models (fake in tests).
     pub model_http: std::sync::Arc<dyn services::model_http::ModelHttp>,
     /// What a model wrote about responsibilities.
@@ -323,6 +326,7 @@ impl AppState {
             )),
             ai_account_reader: std::sync::Arc::new(services::ai_account_probe::HttpAiAccountReader),
             ai_key_verifier: std::sync::Arc::new(services::ai_api_key::HttpAiKeyVerifier::default()),
+            announcements: std::sync::Arc::new(services::announcement_feed::Feed::of(&config)),
             model_http: std::sync::Arc::new(services::model_http::HttpModels::default()),
             summaries: std::sync::Arc::default(),
             composio_http,
@@ -468,6 +472,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_task_workspace::routes())
         .merge(routes_org_chart::routes())
         .merge(routes_link_previews::routes())
+        .merge(routes_announcements::routes())
         .merge(routes_plugins::routes())
         .merge(routes_plugin_registry::routes())
         .merge(routes_plugin_tools::routes())
@@ -1138,6 +1143,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/org",
         &["get"],
         "Company org chart as a tree of agents",
+    ),
+    (
+        "/api/announcements/current",
+        &["get"],
+        "The card with news that is shown now",
+    ),
+    (
+        "/api/announcements/{id}/image",
+        &["get"],
+        "The picture of that card",
+    ),
+    (
+        "/api/announcements/{id}/animation",
+        &["get"],
+        "The animation of that card",
+    ),
+    (
+        "/api/announcements/{id}/dismiss",
+        &["post"],
+        "Show that card to me no more",
     ),
     (
         "/api/companies/{cid}/link-preview",

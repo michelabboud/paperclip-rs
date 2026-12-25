@@ -158,6 +158,11 @@ pub struct Config {
     /// Secret: never formatted or logged (the `signing_secret`
     /// precedent).
     pub github_token: Option<String>,
+    /// `PAPERCLIP_ANNOUNCEMENTS_ENABLED`: whether the board shows news of
+    /// the maker of the program. On unless it is `false`.
+    pub announcements_enabled: bool,
+    /// `PAPERCLIP_ANNOUNCEMENTS_FEED_URL`: where those are read.
+    pub announcements_feed_url: String,
     /// `PAPERCLIP_GITHUB_WEB_BASE_URL` (W3-01), default
     /// `https://github.com`: web host for operator-App OAuth
     /// (authorize/token/revoke). `..._set` records whether the
@@ -426,6 +431,11 @@ impl Config {
             .map(|raw| raw.trim().to_owned())
             .unwrap_or_else(|| "https://api.github.com".to_owned());
         let github_token = get("PAPERCLIP_GITHUB_TOKEN").map(|raw| raw.trim().to_owned());
+        let announcements_enabled = get("PAPERCLIP_ANNOUNCEMENTS_ENABLED")
+            .is_none_or(|raw| !raw.trim().eq_ignore_ascii_case("false"));
+        let announcements_feed_url = get("PAPERCLIP_ANNOUNCEMENTS_FEED_URL")
+            .map(|raw| raw.trim().to_owned())
+            .unwrap_or_else(|| crate::services::announcement_feed::USUAL_FEED.to_owned());
         // W3-01: `get` treats present-but-blank as unset, so the
         // returned Option is exactly the operator-set signal.
         let github_web_raw = get("PAPERCLIP_GITHUB_WEB_BASE_URL").map(|raw| raw.trim().to_owned());
@@ -539,6 +549,8 @@ impl Config {
             },
             github_api_base_url,
             github_token,
+            announcements_enabled,
+            announcements_feed_url,
             github_web_base_url,
             github_web_base_url_set,
             general_hidden_fields,
