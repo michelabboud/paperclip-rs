@@ -64,7 +64,7 @@ pub fn routes() -> axum::Router<AppState> {
 }
 
 /// The queues that fill themselves.
-fn seeds() -> Value {
+pub(crate) fn seeds() -> Value {
     json!([
         {
             "key": "prs",
@@ -688,7 +688,7 @@ mod tests {
     #[tokio::test]
     async fn a_queue_shows_what_its_reader_may_read() {
         let w = World::new().await;
-        w.queue(&w.ann, "all").await.unwrap();
+        let _ = w.queue(&w.ann, "all").await.unwrap();
         let open = w.task("Open", "in_review", &w.ann, false).await.to_string();
         let own = w.task("Own", "in_review", &w.ann, true).await.to_string();
         let (status, item) = w.put_in(&w.ann, "all", "review", &open).await.unwrap();
@@ -696,9 +696,9 @@ mod tests {
         assert_eq!(item["responsibleUserId"], item["addedByUserId"]);
         let (status, again) = w.put_in(&w.ben, "all", "review", &open).await.unwrap();
         assert_eq!((status, &again["id"]), (StatusCode::OK, &item["id"]));
-        w.put_in(&w.ann, "all", "review", &own).await.unwrap();
-        assert_eq!(w.within(&w.ann, "all").await, [own.clone(), open.clone()]);
-        assert_eq!(w.within(&w.ben, "all").await, [open.clone()]);
+        let _ = w.put_in(&w.ann, "all", "review", &own).await.unwrap();
+        assert_eq!(w.within(&w.ann, "all").await, [own.as_str(), open.as_str()]);
+        assert_eq!(w.within(&w.ben, "all").await, [open.as_str()]);
         let (state, cid) = w.here();
         let all = list_queues(state, w.ben.clone(), Path(cid)).await.unwrap();
         assert_eq!(all[0]["itemCount"], 1);
@@ -745,7 +745,7 @@ mod tests {
     async fn an_agent_sees_its_own_runs_and_nothing_for_people() {
         let w = World::new().await;
         let agent = w.helper(w.company);
-        w.queue(&agent, "mine").await.unwrap();
+        let _ = w.queue(&agent, "mine").await.unwrap();
         let kind = "claude_local".parse().unwrap();
         let role = paperclip_domain::AgentRole::General;
         let store = &w.state.store;

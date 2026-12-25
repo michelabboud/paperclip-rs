@@ -861,6 +861,94 @@ impl Store {
         Ok(saved)
     }
 
+    /// Put these into a queue that fills itself, which is made when it is not
+    /// there. False when somebody turned that off, or all were there.
+    pub async fn seed_decision_queue(
+        &self,
+        company: Uuid,
+        seed: &Value,
+        sources: &[Source],
+    ) -> StoreResult<bool> {
+        let key = seed["key"].as_str().unwrap_or_default();
+        let by = SourceWriter::default();
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let added = sqlx::query(
+            "INSERT INTO decision_queues (id, company_id, key, title, description, \
+             created_by_type, seed_rules, seed_rules_enabled, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'system', ?, 1, ?, ?) \
+             ON CONFLICT (company_id, key) DO NOTHING",
+        )
+        .bind(new_id().to_string())
+        .bind(company.to_string())
+        .bind(key.to_owned())
+        .bind(seed["title"].as_str().unwrap_or(key).to_owned())
+        .bind(seed["description"].as_str().map(str::to_owned))
+        .bind(seed["rules"].to_string())
+        .bind(stamp.clone())
+        .bind(stamp.clone())
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "SELECT id, seed_rules_enabled FROM decision_queues WHERE company_id = ? AND key = ?",
+        )
+        .bind(company.to_string())
+        .bind(key.to_owned())
+        .fetch_one(&mut *tx)
+        .await?;
+        let queue = text(&row, "id")?;
+        if int(&row, "seed_rules_enabled")? == 0 {
+            return Ok(false);
+        }
+        let on = ("decision_queue", queue.as_str());
+        if added.rows_affected() == 1 {
+            let details = json!({ "key": key });
+            let event = Event {
+                action: "queue.seeded",
+                queue: Some(&queue),
+                source: None,
+                details: details.clone(),
+            };
+            note_on(&mut tx, company, &by, &event).await?;
+            self.log_source_on(&mut tx, company, &by, "decision_queue.seeded", on, &details)
+                .await?;
+        }
+        let mut is_new = false;
+        for source in sources {
+            let kind = source.kind.as_str();
+            let added = sqlx::query(
+                "INSERT INTO decision_queue_items (id, company_id, queue_id, source_kind, \
+                 source_id, added_by_type, created_at) VALUES (?, ?, ?, ?, ?, 'system', ?) \
+                 ON CONFLICT (queue_id, source_kind, source_id) DO NOTHING",
+            )
+            .bind(new_id().to_string())
+            .bind(company.to_string())
+            .bind(queue.clone())
+            .bind(kind)
+            .bind(source.id.clone())
+            .bind(stamp.clone())
+            .execute(&mut *tx)
+            .await?;
+            if added.rows_affected() == 0 {
+                continue;
+            }
+            is_new = true;
+            let event = Event {
+                action: "queue_item.seeded",
+                queue: Some(&queue),
+                source: Some(source),
+                details: json!({ "seedKey": key }),
+            };
+            note_on(&mut tx, company, &by, &event).await?;
+            let details = json!({ "sourceKind": kind, "sourceId": source.id, "seedKey": key });
+            let action = "decision_queue_item.seeded";
+            self.log_source_on(&mut tx, company, &by, action, on, &details)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(is_new)
+    }
+
     /// Keep something in sight, lay it aside or take it back. None when it is
     /// gone, or never waited for anybody.
     pub async fn shelve_source(

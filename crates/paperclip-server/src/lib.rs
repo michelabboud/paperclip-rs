@@ -28,6 +28,7 @@ pub mod routes_agent_project_access;
 pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
 pub mod routes_ai_connections;
+pub mod routes_attention;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
 pub mod routes_billing_invoices;
@@ -460,6 +461,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_inbox_agent_policy::routes())
         .merge(routes_managed_agent_profiles::routes())
         .merge(routes_decision_queues::routes())
+        .merge(routes_attention::routes())
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())
         .merge(routes_tool_cloud_connector::routes())
@@ -2369,6 +2371,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/decision-retention/{sourceKind}/{sourceId}/revive",
         &["post"],
         "Take back what was laid aside",
+    ),
+    (
+        "/api/companies/{cid}/attention",
+        &["get"],
+        "Everything that waits for a person",
+    ),
+    (
+        "/api/companies/{cid}/attention/summary",
+        &["get"],
+        "How much waits for a person",
+    ),
+    (
+        "/api/companies/{cid}/attention/tasks",
+        &["get"],
+        "The tasks that wait for a person",
     ),
     (
         "/api/companies/{cid}/users/me/inbox-agent-policy",
