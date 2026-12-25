@@ -65,12 +65,17 @@ fn in_line(value: &Value, depth: usize) -> Option<String> {
         _ => true,
     };
     // With an exponent it would be read as a text.
-    let number = value.as_f64().filter(|_| value.is_number());
-    let said = value.to_string();
-    match number {
-        Some(number) if said.contains(['e', 'E']) => Some(number.to_string()),
-        _ => fits.then_some(said),
-    }
+    fits.then(|| match value.as_f64() {
+        Some(number) if value.is_f64() => {
+            let said = value.to_string();
+            if said.contains(['e', 'E']) {
+                number.to_string()
+            } else {
+                said
+            }
+        }
+        _ => value.to_string(),
+    })
 }
 
 fn write(value: &Value, depth: usize, out: &mut String) {

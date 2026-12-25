@@ -87,6 +87,8 @@ const USUAL_NAME: &str = "Imported Company";
 const TRIES: usize = 10_000;
 /// How much new agents of one import begin with, all together.
 const MOST_FIRST_BYTES: usize = 256 * 1024 * 1024;
+/// How many files that are. Each is written by itself.
+const MOST_FIRST_FILES: usize = 100_000;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -916,11 +918,16 @@ async fn post_export(
     let company =
         require_board_or_company_ceo(&state, &actor, company_id, "company exports").await?;
     let request = parse_export_request(&body)?;
-    let _room = state.imports.room_to_export()?;
-    let shown = state.imports.room_to_show()?;
-    let told = company_export::export(&state, &actor, &company, &request, false).await?;
-    let text = blocking(move || whole(&told, company_export::LARGEST_ANSWER)).await?;
-    Ok(answered(text, shown))
+    let (room, sent) = state.imports.room_to_export()?;
+    // The room stays taken for as long as something is done, also when whoever
+    // asked has gone.
+    let makes = async move {
+        let _room = room;
+        let told = company_export::export(&state, &actor, &company, &request, false).await?;
+        let text = blocking(move || whole(&told, company_export::LARGEST_ANSWER)).await?;
+        Ok(answered(text, sent))
+    };
+    to_the_end(makes).await
 }
 
 fn classify_portable_file(path: &str) -> &'static str {
@@ -953,9 +960,18 @@ async fn post_export_preview(
     let company =
         require_board_or_company_ceo(&state, &actor, company_id, "company exports").await?;
     let request = parse_export_request(&body)?;
-    let _room = state.imports.room_to_export()?;
-    let shown = state.imports.room_to_show()?;
-    let mut result = company_export::export(&state, &actor, &company, &request, true).await?;
+    let (room, sent) = state.imports.room_to_export()?;
+    let makes = async move {
+        let _room = room;
+        let told = company_export::export(&state, &actor, &company, &request, true).await?;
+        let text = blocking(move || written(with_counts(told))).await?;
+        Ok(answered(text, sent))
+    };
+    to_the_end(makes).await
+}
+
+/// A preview also lists the files, and says how many there are of each kind.
+fn with_counts(mut result: Value) -> Value {
     let mut inventory: Vec<Value> = Vec::new();
     let mut counts = json!({
         "files": 0,
@@ -980,7 +996,7 @@ async fn post_export_preview(
         object.insert("fileInventory".to_owned(), Value::Array(inventory));
         object.insert("counts".to_owned(), counts);
     }
-    Ok(answered(blocking(move || written(result)).await?, shown))
+    result
 }
 
 // -- import preview (agent-safe, dry) ----------------------------------------
@@ -1174,13 +1190,19 @@ fn first_files_of(
     const ENTRY: &str = "AGENTS.md";
     let slug = agent["slug"].as_str().unwrap_or_default();
     let folder = format!("agents/{slug}/");
-    let own = texts.get(slug).into_iter().flatten();
     let path = clean_path(agent["path"].as_str().unwrap_or_default());
     let main = files.get(&format!("{folder}{ENTRY}"));
     let main = main.filter(|main| main.is_string());
     let main = main.or_else(|| files.get(&path)).and_then(Value::as_str);
-    let own = own.filter_map(|(name, content)| Some(((*name).to_owned(), bytes_of(content)?)));
-    let mut own: BTreeMap<String, Vec<u8>> = own.collect();
+    let (mut own, mut left) = (BTreeMap::new(), Vec::new());
+    for (name, content) in texts.get(slug).into_iter().flatten() {
+        match bytes_of(content) {
+            Some(bytes) => {
+                own.insert((*name).to_owned(), bytes);
+            }
+            None => left.push((*name).to_owned()),
+        }
+    }
     if let Some(main) = main {
         let text = company_package::text_below(main).into_bytes();
         if let Some(name) = path.strip_prefix(folder.as_str()) {
@@ -1188,7 +1210,7 @@ fn first_files_of(
         }
         own.insert(ENTRY.to_owned(), text);
     }
-    (!own.is_empty()).then(|| FirstFiles::brought(own))
+    (!own.is_empty()).then(|| FirstFiles::brought(own, left))
 }
 
 /// See what new agents begin with. Gives back the files, and what of them stays
@@ -1199,13 +1221,19 @@ fn check_first_files(
 ) -> Result<(Map<String, Value>, Vec<String>), ApiError> {
     let texts = agent_texts(&files);
     let mut left = Vec::new();
-    let mut bytes = 0;
+    let (mut bytes, mut count) = (0, 0);
     for agent in new_agents {
         // Many agents can name one file. It counts for each of them, also when
         // it is only settings, or nothing that an agent may have.
         let slug = agent["slug"].as_str().unwrap_or_default();
         let own = texts.get(slug).into_iter().flatten();
         let own = own.map(|(_, content)| *content);
+        count += texts.get(slug).map_or(0, Vec::len);
+        if count > MOST_FIRST_FILES {
+            return Err(ApiError::validation(format!(
+                "Agents begin with more than {MOST_FIRST_FILES} files"
+            )));
+        }
         let main = clean_path(agent["path"].as_str().unwrap_or_default());
         let is_own = main.starts_with(&format!("agents/{slug}/"));
         let all = own.chain(files.get(&main).filter(|_| !is_own));

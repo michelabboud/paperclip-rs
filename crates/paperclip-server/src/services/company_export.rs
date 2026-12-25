@@ -54,6 +54,9 @@ const MOST_PICTURES: usize = 5000;
 /// Of a name that becomes a folder.
 const LONGEST_NAME: usize = 100;
 const LONGEST_FOLDER: usize = 500;
+/// Of what stands at the head of a file.
+const LONGEST_TITLE: usize = 1000;
+const LONGEST_DESCRIPTION: usize = 100_000;
 /// Files that begin something else when they are in a package.
 const BEGINNINGS: [&str; 7] = [
     COMPANY,
@@ -174,6 +177,12 @@ impl Export {
         }
         self.put(path, entry)
     }
+}
+
+/// A text that is not longer than it may, as the whole package could not be read
+/// otherwise.
+fn cut(text: &str, most: usize) -> &str {
+    &text[..text.floor_char_boundary(most)]
 }
 
 fn plural(count: usize) -> &'static str {
@@ -370,11 +379,17 @@ impl Export {
                 "Agent {slug} has an uploaded avatar, which is not exported; its character is."
             ));
         }
+        let title = agent.title.as_deref().unwrap_or_default();
+        if agent.name.len().max(title.len()) > LONGEST_TITLE {
+            warnings.push(format!(
+                "The name or title of agent {slug} is too long and was cut."
+            ));
+        }
         let skills = agent_skills::choices(&agent.adapter_config);
         let skills: Vec<_> = skills.into_iter().map(|one| one.key).collect();
         let head = json!({
-            "name": agent.name,
-            "title": agent.title,
+            "name": cut(&agent.name, LONGEST_TITLE),
+            "title": agent.title.as_deref().map(|title| cut(title, LONGEST_TITLE)),
             "reportsTo": manager,
             "skills": if skills.is_empty() { Value::Null } else { json!(skills) },
         });
@@ -436,9 +451,17 @@ impl Export {
             }
             _ => Value::Null,
         };
+        let name = skill["name"].as_str().unwrap_or_default();
+        let description = skill["description"].as_str();
+        if name.len() > LONGEST_TITLE || description.unwrap_or_default().len() > LONGEST_DESCRIPTION
+        {
+            self.warn(format!(
+                "The name or description of skill {slug} is too long and was cut."
+            ));
+        }
         let mut head = json!({
-            "key": skill["key"], "slug": slug, "name": skill["name"],
-            "description": skill["description"],
+            "key": skill["key"], "slug": slug, "name": cut(name, LONGEST_TITLE),
+            "description": description.map(|text| cut(text, LONGEST_DESCRIPTION)),
         });
         if kind == "local_path" && files.is_empty() {
             self.warn(format!(
@@ -636,7 +659,8 @@ async fn bytes_of(
     export: &Export,
 ) -> Option<Vec<u8>> {
     let size = u64::try_from(asset.byte_size).ok()?;
-    if size > LARGEST.saturating_sub(export.size) as u64 {
+    // As text it is a third longer.
+    if size / 3 * 4 > LARGEST.saturating_sub(export.size) as u64 {
         return None;
     }
     let storage = Storage::of(&state.config).ok()?;
@@ -869,7 +893,8 @@ pub(crate) async fn export(
     let slugs: HashMap<Uuid, &String> = agents.iter().map(|(one, slug)| (one.id, slug)).collect();
     let root = url_key(&company.name).unwrap_or_else(|| "company-package".to_owned());
     let head = json!({
-        "name": company.name, "description": company.description,
+        "name": cut(&company.name, LONGEST_TITLE),
+        "description": company.description.as_deref().map(|text| cut(text, LONGEST_DESCRIPTION)),
         "schema": "agentcompanies/v1", "slug": root,
     });
     out.put(COMPANY.to_owned(), Value::String(markdown(&head, "")))?;
@@ -882,6 +907,11 @@ pub(crate) async fn export(
     let (mut inputs, mut said) = (Vec::new(), Map::new());
     for one in &agents {
         let (agent, slug) = one;
+        let folder = format!("agents/{slug}/");
+        let mut chosen = out.chosen.iter().flatten();
+        if out.chosen.is_some() && !chosen.any(|path| path.starts_with(&folder)) {
+            continue;
+        }
         let owner = owner_of(state, agent);
         require_host_right(actor, &owner, &agent.adapter_config)?;
         let (config, name) = (agent.adapter_config.clone(), slug.clone());
@@ -1196,6 +1226,31 @@ mod tests {
         assert_eq!(std::fs::read(other.join("wing.bin")).unwrap(), [0, 255]);
         let long = std::fs::metadata(other.join("long.md")).unwrap();
         assert_eq!(long.len(), 1024 * 1024 + 1);
+    }
+
+    #[tokio::test]
+    async fn an_export_takes_room_also_when_nobody_waits_for_it() {
+        let server = Server::new(&[]).await;
+        let company = imported(&server, &package()).await;
+        let imports = &server.state.imports;
+        let _other = imports.room_to_export().unwrap();
+        let mut asks = Box::pin(exported(&server, &company, "export", json!({})));
+        while imports.room_to_export().is_ok() {
+            tokio::select! {
+                biased;
+                _ = &mut asks => panic!("it was never seen at work"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        drop(asks);
+        assert!(imports.room_to_export().is_err());
+        for _ in 0..500 {
+            if imports.room_to_export().is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the room does not come back");
     }
 
     #[tokio::test]

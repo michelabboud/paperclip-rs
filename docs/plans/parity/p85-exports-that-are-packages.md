@@ -20,7 +20,8 @@ their instructions, and its skills. TS: `exportBundle` in `services/company-port
 - An agent whose instructions are files of the host lets somebody read these. Only administrators can export such an agent.
 - A text names a file that its reader may not see, and the export brings it. Each one is asked for with the rights of whoever exports, and has to be of this company.
 - Skills that only some projects may use become known to all. They are left out, and a warning says how many.
-- Exports fill the memory. All files of one are at most 256 MB, and only two are made at once; whoever comes then is asked to try again.
+- Exports fill the memory. All files of one are at most 256 MB, only two are made and three sent at once, and
+  whoever comes then is asked to try again. That also counts when somebody breaks off, and no answer may take longer than 15 minutes.
 
 **Parts.** `services/company_export.rs`, `services/package_yaml.rs`, `routes_portability.rs`.
 

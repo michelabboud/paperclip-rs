@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::agent_file_edits::{own_path, require_text};
-use super::agent_files::FileError;
+use super::agent_files::{FileError, MAX_DEPTH};
 use super::agent_instructions::{DEFAULT_ENTRY, Mode, Owner, placed, without_prompt};
 use crate::error::ApiError;
 
@@ -125,9 +125,13 @@ impl FirstFiles {
     }
 
     /// The files that an agent of a package has, of which the entry file is one.
-    /// What cannot be kept here stays behind, and the second part says so.
-    pub(crate) fn brought(files: BTreeMap<String, Vec<u8>>) -> (Self, Option<String>) {
-        let (mut kept, mut left) = (BTreeMap::new(), Vec::new());
+    /// What cannot be kept here stays behind, and the second part says so, also of
+    /// what is `left` already.
+    pub(crate) fn brought(
+        files: BTreeMap<String, Vec<u8>>,
+        mut left: Vec<String>,
+    ) -> (Self, Option<String>) {
+        let mut kept = BTreeMap::new();
         // In small letters, as some hosts do not tell `A` from `a`.
         let mut taken: HashSet<String> = HashSet::new();
         let mut folders: HashSet<String> = HashSet::new();
@@ -143,7 +147,8 @@ impl FirstFiles {
             let is_free = !taken.contains(&small)
                 && !folders.contains(&small)
                 && !above.iter().any(|above| taken.contains(*above));
-            if !is_free || own_path(&path).is_err() || kept.len() >= MOST_BROUGHT {
+            let is_deep = above.len() >= MAX_DEPTH;
+            if !is_free || is_deep || own_path(&path).is_err() || kept.len() >= MOST_BROUGHT {
                 left.push(path);
                 continue;
             }
@@ -157,8 +162,8 @@ impl FirstFiles {
                 .map(|path| path.chars().take(200).collect::<String>())
                 .collect();
             format!(
-                "{} of its files stay behind, as their names cannot be used here or there are more \
-                 than {MOST_BROUGHT}: {}{}",
+                "{} of its files stay behind, as their names or contents cannot be used here or there \
+                 are more than {MOST_BROUGHT}: {}{}",
                 left.len(),
                 named.join(", "),
                 if left.len() > MOST_NAMED { ", …" } else { "" },
@@ -182,9 +187,16 @@ impl FirstFiles {
             let size = self.files.values().map(|bytes| bytes.len() as u64).sum();
             let entries = self.files.keys().map(|path| path.split('/').count());
             folder.require_room(size, entries.sum())?;
+            // They are on the disk before the agent is there, all at once where a
+            // host can do that.
             for (path, content) in &self.files {
-                folder.write(path, content)?;
+                match cfg!(target_os = "linux") {
+                    true => folder.write_new(path, content, false)?,
+                    false => folder.write(path, content)?,
+                }
             }
+            #[cfg(target_os = "linux")]
+            folder.settle()?;
             Ok(())
         };
         if let Err(err) = put_all() {
@@ -285,14 +297,16 @@ mod tests {
             "/x",
             ".paperclip-runtime/y",
             "z.bin",
+            &"d/".repeat(MAX_DEPTH),
         ];
         let files = files.map(|path| (path.to_owned(), vec![0xff]));
-        let (first, why) = FirstFiles::brought(files.into_iter().collect());
+        let (first, why) =
+            FirstFiles::brought(files.into_iter().collect(), vec!["broken".to_owned()]);
         let kept: Vec<_> = first.files.keys().map(String::as_str).collect();
         assert_eq!(kept, ["AGENTS.md", "C/d", "a", "z.bin"]);
-        assert!(why.unwrap().starts_with("6 of its files"));
+        assert!(why.unwrap().starts_with("8 of its files"));
         let many = (0..=MOST_BROUGHT).map(|at| (format!("{at}"), Vec::new()));
-        let (first, why) = FirstFiles::brought(many.collect());
+        let (first, why) = FirstFiles::brought(many.collect(), Vec::new());
         // The entry file is there too.
         assert_eq!(first.files.len(), MOST_BROUGHT + 1);
         assert!(why.unwrap().starts_with("1 of its files"));

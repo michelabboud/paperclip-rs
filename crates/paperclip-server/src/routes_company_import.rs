@@ -357,8 +357,7 @@ pub(crate) fn answered(text: Vec<u8>, shown: OwnedSemaphorePermit) -> Response {
     let length = text.len();
     // Somebody who does not read it must not keep it in memory.
     let (sends, comes) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(async move {
-        let _shown = shown;
+    let sends_all = async move {
         for part in text.chunks(AT_A_TIME) {
             // A copy, as a connection may hold a part for long after this, and
             // a piece of the whole would keep all of it.
@@ -367,6 +366,11 @@ pub(crate) fn answered(text: Vec<u8>, shown: OwnedSemaphorePermit) -> Response {
                 return;
             }
         }
+    };
+    tokio::spawn(async move {
+        let _shown = shown;
+        // Also not by reading it as slowly as they can.
+        let _ = tokio::time::timeout(LONGEST_UPLOAD, sends_all).await;
     });
     let parts = futures::stream::unfold(comes, |mut comes| async move {
         let part = comes.recv().await?;
