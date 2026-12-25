@@ -633,7 +633,7 @@ mod tests {
             memberships.clear();
         }
         let open = body(item("task", task));
-        assert_ne!(status_of(w.put_under(&stranger, duty, open).await), 200);
+        assert_eq!(status_of(w.put_under(&stranger, duty, open).await), 404);
         let his = w.duty(&w.ben, "His", "active").await;
         let from = json!({ "items": [item("task", task)], "moveFrom": his });
         assert_eq!(status_of(w.put_under(&w.ann, duty, from).await), 404);
@@ -665,7 +665,6 @@ mod tests {
         assert_eq!(issue["title"], "Answer");
         assert_eq!(issue["status"], "todo");
         assert_eq!(issue["assigneeAgentId"], json!(w.writer));
-        assert_eq!(issue["responsibleUserId"], json!(board_user_id(&w.ann)));
         let told = issue["description"].as_str().unwrap();
         assert!(told.starts_with("**How to work:** Own this from now on"));
         // An agent may not file it, so it is not told to.
@@ -677,6 +676,13 @@ mod tests {
         assert_eq!(row["runByAgentId"], json!(w.writer));
         let run = store.claim_next_run(w.writer).await.unwrap().unwrap();
         assert_eq!(json!(run.issue_id), issue["id"]);
+        let works_for: Option<String> =
+            sqlx::query_scalar("SELECT responsible_user_id FROM issues WHERE id = ?")
+                .bind(run.issue_id.unwrap().to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(works_for, Some(board_user_id(&w.ann)));
 
         // What stopped meanwhile gets no task.
         let past = w.duty(&w.ann, "Past", "let_go").await;
@@ -813,6 +819,7 @@ mod tests {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
+        assert!(there.contains(&ran[0]) && there.contains(&ran[3]));
         assert!(!there.contains(&ran[2]));
 
         // The agent sees it when she directed the run, not when Ben did.
@@ -865,18 +872,25 @@ mod tests {
             }
             assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 403);
         }
-        // Nor does it see it in a run on a task that Ann made, or a routine.
+        // Nor does it see it in a run on a task that Ann made, or on one that
+        // names nobody, as those from a package and a routine do.
         let other = w.task("Other", "todo", &w.ann, false).await;
-        let made = w.task("Made", "todo", &local, false).await;
-        w.run(
-            "UPDATE issues SET origin_kind = 'routine_execution' WHERE id = ?",
-            &[&made.to_string()],
-        )
-        .await;
-        for task in [other, made] {
+        let came = w.task("Came", "todo", &Actor::None, false).await;
+        for task in [other, came] {
             let agent = w.at_work(task, &local).await;
             assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 403);
         }
+        // Where people sign in there is no local operator.
+        let agent = w.at_work(task, &local).await;
+        assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 200);
+        let config = crate::config::Config::from_getter(|key| {
+            (key == "PAPERCLIP_DEPLOYMENT_MODE").then(|| "authenticated".to_owned())
+        });
+        let mut state = w.state.clone();
+        state.config = config.unwrap();
+        let path = Path(duty.to_string());
+        let ran = runs(State(state), agent, path, Query(HashMap::new())).await;
+        assert_eq!(status_of(ran), 403);
     }
 
     #[tokio::test]

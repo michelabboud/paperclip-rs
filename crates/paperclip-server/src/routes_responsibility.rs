@@ -171,7 +171,8 @@ pub(crate) async fn dashboard_owner(
             match (person, run_id) {
                 // The local operator has no account that a run could name.
                 (None, Some(run))
-                    if responsible_user_id != EVERYBODY
+                    if state.config.is_local_trusted()
+                        && responsible_user_id != EVERYBODY
                         && store
                             .run_directed_by(company, *agent_id, *run, LOCAL_BOARD)
                             .await? =>

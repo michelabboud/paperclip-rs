@@ -552,11 +552,11 @@ impl Store {
         run_id: Uuid,
         person: &str,
     ) -> StoreResult<bool> {
-        // A task that the local operator makes names nobody.
+        // A task that the local operator makes names nobody. So does one from
+        // a package or an outside message, which is not theirs.
         let made = match person {
             LOCAL_BOARD => {
-                "COALESCE(i.created_by_user_id, ?) = 'local-board' \
-                 AND i.created_by_agent_id IS NULL AND i.origin_kind = 'manual'"
+                "COALESCE(i.created_by_user_id, ?) = 'local-board' AND i.made_by_operator = 1"
             }
             _ => "i.created_by_user_id = ?",
         };
