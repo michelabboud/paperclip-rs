@@ -407,11 +407,12 @@ async fn find_folder(
         };
         for of_project in &folders {
             let workspace_id = &of_project.workspace_id;
-            let (cwd, login) = match (&of_project.cwd, host.address_of(of_project)) {
-                (Some(cwd), _) => (PathBuf::from(cwd), None),
+            let (cwd, login, warning) = match (&of_project.cwd, host.address_of(of_project)) {
+                (Some(cwd), _) => (PathBuf::from(cwd), None, None),
                 (None, Some(address)) => {
                     let apart = matches!(kind, FolderKind::Worktree(_));
-                    checkouts.have(of_project, &address, apart).await?
+                    let made = checkouts.have(of_project, &address, apart).await?;
+                    (made.folder, made.login, made.warning)
                 }
                 // The others are left out above.
                 (None, None) => return Err(RunFolderError::NoFolder),
@@ -425,6 +426,7 @@ async fn find_folder(
                     source: "project_primary",
                     repo_url: of_project.repo_url.clone(),
                     repo_ref: of_project.repo_ref.clone(),
+                    warnings: warning.into_iter().collect(),
                     ..RunFolder::default()
                 };
                 if let FolderKind::Worktree(wanted) = &kind {

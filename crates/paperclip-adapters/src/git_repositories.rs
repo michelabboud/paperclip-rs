@@ -345,8 +345,8 @@ pub(crate) async fn have(
     }
 }
 
-/// Beside a checkout that not everybody could fetch.
-const WITH_LOGIN: &str = "fetched-with-a-login";
+/// Beside a checkout: how it was fetched.
+const FETCHED: &str = "fetched.json";
 /// What a server that ended left is not older than this while it is written.
 const GIVEN_UP: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -355,13 +355,29 @@ pub fn checkout_in(place: &Path) -> PathBuf {
     place.join("repository")
 }
 
-/// Whether it is there, and whether it took a login to fetch it.
-pub async fn is_checked_out(place: &Path) -> std::io::Result<Option<bool>> {
+/// How a checkout that is there was fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedOut {
+    /// Not everybody could. Also when that is not known.
+    pub took_login: bool,
+    /// See [`RepositoryPlan::reference`]. `None` when it is not known.
+    pub reference: Option<Option<String>>,
+}
+
+/// `None` when it is not there.
+pub async fn is_checked_out(place: &Path) -> std::io::Result<Option<CheckedOut>> {
     let own = checkout_in(place).join(".git");
     if !kind_of(&own).await?.is_some_and(|found| found.is_dir()) {
         return Ok(None);
     }
-    Ok(Some(kind_of(&place.join(WITH_LOGIN)).await?.is_some()))
+    let note = tokio::fs::read(place.join(FETCHED)).await;
+    let note: Value = serde_json::from_slice(&note.unwrap_or_default()).unwrap_or_default();
+    Ok(Some(CheckedOut {
+        took_login: note["login"] != false,
+        reference: note
+            .is_object()
+            .then(|| note["ref"].as_str().map(str::to_owned)),
+    }))
 }
 
 /// Have the checkout of a project there. What is in it already stays.
@@ -388,9 +404,8 @@ async fn check_out(plan: &CheckoutPlan, protocol: &str) -> Result<PathBuf, Repos
     let staging = Staging(staging);
     let (reference, login) = (plan.reference.as_deref(), plan.login.as_ref());
     let fresh = fetch_whole(&staging.0, &plan.address, reference, protocol, login).await?;
-    if login.is_some() {
-        tokio::fs::write(place.join(WITH_LOGIN), "").await?;
-    }
+    let note = json!({ "login": login.is_some(), "ref": reference });
+    tokio::fs::write(place.join(FETCHED), note.to_string()).await?;
     match tokio::fs::rename(&fresh.folder, &folder).await {
         Ok(()) => Ok(folder),
         Err(_) if is_checked_out(&place).await?.is_some() => Ok(folder),
@@ -414,7 +429,8 @@ async fn clear_given_up(place: &Path) -> std::io::Result<()> {
 
 /// Bring a branch of `origin` up to date with a login. That is done in a
 /// repository of its own, as the settings of this one can be of whoever works
-/// in it, and could send the login elsewhere.
+/// in it, and could send the login elsewhere. `repository` is a checkout, and
+/// that other one is beside it for as long as this takes.
 pub(crate) async fn fetch_with_login(
     repository: &Path,
     login: &Login,
@@ -422,7 +438,9 @@ pub(crate) async fn fetch_with_login(
     protocol: &str,
 ) -> Result<(), GitError> {
     let store = store_of(repository).await?;
-    let staging = std::env::temp_dir().join(format!("paperclip-fetch-{}", uuid::Uuid::new_v4()));
+    let place = repository.parent().unwrap_or(repository);
+    clear_given_up(place).await?;
+    let staging = place.join(format!("{NEW}{}", uuid::Uuid::new_v4()));
     let mut builder = tokio::fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
@@ -439,6 +457,10 @@ pub(crate) async fn fetch_with_login(
     tokio::fs::write(info.join("alternates"), known).await?;
     let fetch = async |protocol: &str, login: Option<&Login>, from: &str, refs: &str| {
         let args = [
+            // Else git asks the repository it borrows from for its refs, with
+            // the settings of that one.
+            "-c",
+            "core.alternateRefsCommand=true",
             "fetch",
             "--quiet",
             "--no-tags",
@@ -709,7 +731,12 @@ mod tests {
         let folder = one.unwrap();
         assert_eq!(folder, two.unwrap());
         assert_eq!(home.git("place/repository", &["rev-parse", "HEAD"]), side);
-        assert_eq!(is_checked_out(&place).await.unwrap(), Some(false));
+        let mut fetched = CheckedOut {
+            took_login: false,
+            reference: Some(plan.reference.clone()),
+        };
+        let found = is_checked_out(&place).await.unwrap();
+        assert_eq!(found.as_ref(), Some(&fetched));
         // What somebody did there stays.
         std::fs::write(folder.join("file"), "mine").unwrap();
         check_out(&plan, "file").await.unwrap();
@@ -717,7 +744,25 @@ mod tests {
             std::fs::read_to_string(folder.join("file")).unwrap(),
             "mine"
         );
-        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 2);
+        // One that took a login is known by that, and what a server that
+        // ended left beside it goes after a while.
+        let other = home.0.join("other");
+        let [old, new] = ["old", "new"].map(|name| other.join(format!("{NEW}{name}")));
+        for left in [&old, &new] {
+            std::fs::create_dir_all(left.join("objects")).unwrap();
+        }
+        let before = std::time::SystemTime::now() - 2 * GIVEN_UP;
+        let handle = std::fs::File::open(&old).unwrap();
+        handle.set_modified(before).unwrap();
+        plan.place = other.clone();
+        plan.login = Some(Login::new(&plan.address, "word"));
+        check_out(&plan, "file").await.unwrap();
+        assert!(!old.exists() && new.exists());
+        fetched.took_login = true;
+        assert_eq!(is_checked_out(&other).await.unwrap(), Some(fetched));
+        let all = std::fs::read_to_string(other.join(FETCHED)).unwrap();
+        assert!(!all.contains("word"), "{all}");
     }
 
     #[tokio::test]

@@ -101,6 +101,15 @@ impl RunHost {
     }
 }
 
+/// Where work on a project without a folder begins.
+pub(crate) struct Checkout {
+    pub folder: PathBuf,
+    /// What a worktree of it needs to begin at the newest base.
+    pub login: Option<Login>,
+    /// For whoever reads of the run.
+    pub warning: Option<String>,
+}
+
 /// A run that needs a checkout.
 pub(crate) struct Checkouts<'a> {
     pub store: &'a Store,
@@ -118,33 +127,43 @@ fn refused(why: String) -> RunFolderError {
 
 impl Checkouts<'_> {
     /// Have the checkout of this workspace there. What is in it already
-    /// stays. With the login that a worktree of it needs to begin at the
-    /// newest base, when that is wanted.
+    /// stays.
     pub async fn have(
         &self,
         workspace: &TaskFolder,
         address: &str,
         for_worktree: bool,
-    ) -> Result<(PathBuf, Option<Login>), RunFolderError> {
+    ) -> Result<Checkout, RunFolderError> {
         let home = self.host.home().ok_or(RunFolderError::NoFolder)?;
         let all = std::path::absolute(home.join(CHECKOUTS))?;
         let hash = sha256_hex(&address.to_ascii_lowercase());
         let place = all.join(workspace.workspace_id.to_string());
         let place = place.join(&hash[..ADDRESS_LETTERS]);
         let folder = checkout_in(&place);
-        if let Some(took_login) = is_checked_out(&place).await? {
-            if !took_login || !for_worktree {
-                return Ok((folder, None));
-            }
-            // Without one, work goes on from what is there, and says so.
-            return match self.wait(self.login(workspace, address)).await? {
-                Ok(login) => Ok((folder, Some(login))),
-                Err(RunFolderError::Refused(why)) => {
-                    tracing::warn!(run_id = %self.run.id, why, "no login for a checkout");
-                    Ok((folder, None))
-                }
-                Err(err) => Err(err),
+        if let Some(fetched) = is_checked_out(&place).await? {
+            let mut there = Checkout {
+                folder,
+                login: None,
+                warning: None,
             };
+            if !for_worktree {
+                let other = fetched.reference.filter(|was| *was != workspace.repo_ref);
+                there.warning = other.map(|_| {
+                    "The ref of the project's workspace was changed after its repository was \
+                     fetched. The checkout stays as it is, and may be on another one."
+                        .to_owned()
+                });
+            } else if fetched.took_login {
+                // Without one, work goes on from what is there, and says so.
+                match self.wait(self.login(workspace, address)).await? {
+                    Ok(login) => there.login = Some(login),
+                    Err(RunFolderError::Refused(why)) => {
+                        tracing::warn!(run_id = %self.run.id, why, "no login for a checkout");
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok(there);
         }
         if !self.is_trusted().await? {
             return Err(refused(format!(
@@ -176,7 +195,11 @@ impl Checkouts<'_> {
                 "The repository {address} of this task's project could not be fetched: {why}"
             ))
         })?;
-        Ok((folder, plan.login.filter(|_| for_worktree)))
+        Ok(Checkout {
+            folder,
+            login: plan.login.filter(|_| for_worktree),
+            warning: None,
+        })
     }
 
     async fn wait<T>(&self, work: impl Future<Output = T>) -> Result<T, RunFolderError> {
@@ -207,6 +230,14 @@ impl Checkouts<'_> {
         if !self.is_trusted().await? {
             return Err(private(
                 "A sign-in is used only for tasks whose work is trusted.",
+            ));
+        }
+        // Anybody who may change the project can write an address, agents too.
+        // Who gave the sign-in did not mean those.
+        if workspace.repository_id.is_none() {
+            return Err(private(
+                "A sign-in is used only for repositories chosen from the list of the project. \
+                 Choose it there, then try again.",
             ));
         }
         let (store, company_id) = (self.store, self.run.company_id);
@@ -283,13 +314,36 @@ impl Checkouts<'_> {
 }
 
 /// Whether GitHub speaks of the repository of this name, and of the one that
-/// was chosen, when it was chosen from a list.
+/// was chosen.
 fn is_meant(found: &Value, name: &str, workspace: &TaskFolder) -> bool {
     let named = found["full_name"].as_str().unwrap_or_default();
     let id = found["id"].as_u64().map(|id| id.to_string());
-    let same_id = match &workspace.repository_id {
-        Some(chosen) => id.as_ref() == Some(chosen),
-        None => id.is_some(),
-    };
+    let same_id = id.is_some() && id == workspace.repository_id;
     same_id && named.eq_ignore_ascii_case(name.trim_start_matches('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sign_ins_are_for_the_github_they_are_from() {
+        for (web, api, used) in [
+            (WEB, API, true),
+            ("https://github.com/", "https://api.github.com/", true),
+            ("https://git.example.test", API, false),
+            (WEB, "https://git.example.test/api/v3", false),
+        ] {
+            let home = std::env::temp_dir().join(format!("paperclip-p36-{}", uuid::Uuid::new_v4()));
+            let config = crate::config::Config::from_getter(move |key| match key {
+                "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+                _ => None,
+            });
+            let store = Store::connect_memory().await.unwrap();
+            let mut state = AppState::new(store, config.unwrap());
+            state.skill_scan_shared.web_base = Some(web.to_owned());
+            state.config.github_api_base_url = api.to_owned();
+            assert_eq!(GitHubAccess::of(&state).is_some(), used, "{web} {api}");
+        }
+    }
 }

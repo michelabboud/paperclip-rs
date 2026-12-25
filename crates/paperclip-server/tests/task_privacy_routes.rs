@@ -6356,6 +6356,24 @@ async fn a_run_works_in_the_folder_of_its_project() {
     std::fs::create_dir_all(checkout.join(".git")).unwrap();
     let expected = found(&checkout, "project_primary", &bare);
     assert_eq!(work(Some(task)).await, expected);
+    // Also when no task names it, before others that have a folder.
+    std::fs::create_dir(&first).unwrap();
+    w.exec(
+        "UPDATE issues SET project_workspace_id = NULL WHERE id = ?",
+        &[&task.to_string()],
+    )
+    .await;
+    let main = "UPDATE project_workspaces SET is_primary = CASE WHEN id = ? THEN 1 ELSE 0 END";
+    w.exec(main, &[&bare]).await;
+    assert_eq!(work(Some(task)).await, expected);
+    // One that cannot be fetched ends the run, and no other takes its place.
+    std::fs::remove_dir_all(home.join("project-repositories")).unwrap();
+    let odd = "UPDATE project_workspaces SET repo_ref = 'a b' WHERE id = ?";
+    w.exec(odd, &[&bare]).await;
+    let why = work(Some(task)).await.unwrap_err();
+    assert!(why.contains("is not a name for git"), "{why}");
+    w.exec(main, &[&primary]).await;
+    std::fs::remove_dir(&first).unwrap();
 
     let loose = w.task("No project", None).await;
     assign(loose).await;

@@ -61,7 +61,12 @@
 - Somebody can let a project use their own GitHub sign-in, and take it back.
   A workspace that names a repository of GitHub and no folder is fetched by
   the server for the first run that needs it, a private one with that
-  sign-in.
+  sign-in when it was chosen from the list.
+- To know before upgrading: such workspaces were passed over until now. Their
+  runs worked in the folder of another workspace of the project, or in the
+  one set for the agent. Now they work in the new checkout, and begin a new
+  session there; a private repository nobody lets the project use ends the
+  run with the reason. To keep a folder, set it for the workspace.
 
 ## 0.1.54 — 2026-12-17
 

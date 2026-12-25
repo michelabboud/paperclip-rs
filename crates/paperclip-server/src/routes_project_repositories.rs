@@ -714,8 +714,11 @@ mod tests {
         secret.repository_id = Some("99".to_owned());
         let why = refused(&secret, address).await;
         assert!(why.contains("another repository"), "{why}");
+        // An address somebody wrote, as an agent can, is not one chosen.
         secret.repository_id = None;
-        assert!(checkouts.login(&secret, address).await.is_ok());
+        let why = refused(&secret, address).await;
+        assert!(why.contains("chosen from the list"), "{why}");
+        secret.repository_id = Some("11".to_owned());
         let why = refused(&secret, "https://github.com/acme/other").await;
         assert!(why.contains("does not reach it"), "{why}");
         // Nothing of it is used once any of this is over.
@@ -742,6 +745,20 @@ mod tests {
             run(&world.state, back, &[]).await;
             assert!(checkouts.login(&secret, address).await.is_ok(), "{back}");
         }
+        // Nor for a project its giver cannot see any more.
+        let hide = "UPDATE projects SET visibility = 'private'";
+        run(&world.state, hide, &[]).await;
+        assert!(refused(&secret, address).await.contains(none));
+        run(&world.state, "UPDATE projects SET visibility = 'open'", &[]).await;
+        assert!(checkouts.login(&secret, address).await.is_ok());
+        // Nor for work that is not trusted, which gets no checkout either.
+        let low = json!({ "authorizationPolicy": { "trustPreset": "low_trust_review" } });
+        let trust = "UPDATE agents SET permissions = ?";
+        run(&world.state, trust, &[&low.to_string()]).await;
+        let why = refused(&secret, address).await;
+        assert!(why.contains("work is trusted"), "{why}");
+        let why = checkouts.have(&secret, address, false).await.err().unwrap();
+        assert!(why.to_string().contains("work is trusted"), "{why}");
     }
 
     #[tokio::test]
