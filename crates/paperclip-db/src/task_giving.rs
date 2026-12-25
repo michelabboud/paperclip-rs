@@ -69,6 +69,8 @@ impl Store {
     }
 
     /// As the feed has it, where each of these is filed.
+    /// Which tasks are its own is not taken from there, as agents can file
+    /// entries themselves.
     pub async fn reach_of_run(&self, company: Uuid, run: Uuid) -> StoreResult<Reach> {
         const FILED: &str = "FROM activity_log a WHERE a.company_id = ? AND a.run_id = ? \
              AND a.entity_type = 'issue' AND a.action IN";
@@ -78,9 +80,9 @@ impl Store {
                'issue.blockers_updated') \
              AND a.entity_id <> COALESCE((SELECT r.issue_id FROM heartbeat_runs r \
                WHERE r.id = a.run_id), '') \
-             AND NOT EXISTS (SELECT 1 FROM activity_log made WHERE made.company_id = a.company_id \
-               AND made.entity_type = 'issue' AND made.entity_id = a.entity_id \
-               AND made.run_id = a.run_id AND made.action IN {MADE})"
+             AND NOT EXISTS (SELECT 1 FROM issues made JOIN heartbeat_runs r ON r.id = a.run_id \
+               WHERE made.id = a.entity_id AND made.created_by_agent_id = r.agent_id \
+               AND made.created_at >= COALESCE(r.started_at, r.created_at))"
         );
         let mut counts = [0i64; 2];
         let created = format!("SELECT COUNT(*) {FILED} {MADE}");

@@ -36,12 +36,19 @@ fn person_of(actor: &Actor) -> Option<&str> {
     (!is_nobody).then_some(person)
 }
 
-/// Runs that are not trusted keep to the task they are for.
-async fn require_trust(
+fn refuse_to_reach() -> ApiError {
+    ApiError::forbidden(
+        "A run that is not trusted can change only its own task and give work to nobody else",
+    )
+}
+
+/// Refuse what a run without trust may not do to a task.
+pub(crate) async fn require_trust(
     state: &AppState,
     actor: &Actor,
     company: Uuid,
     (task, project): (Uuid, Option<Uuid>),
+    refused: fn() -> ApiError,
 ) -> Result<(), ApiError> {
     let context = IssueTrustContext {
         issue_id: task,
@@ -50,12 +57,10 @@ async fn require_trust(
     };
     let trust = resolve_document_write_source_trust(&state.store, &context, actor).await;
     let trust = trust.map_err(|deny| ApiError::forbidden(deny.detail))?;
-    if trust.source_trust.is_some() {
-        return Err(ApiError::forbidden(
-            "A run that is not trusted can change only its own task and give work to nobody else",
-        ));
+    match trust.source_trust {
+        Some(_) => Err(refused()),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Whether an agent may change this task, which it may read. People may.
@@ -81,7 +86,8 @@ pub(crate) async fn may_change(
              Say on the task what should be done instead.",
         ));
     }
-    require_trust(state, actor, company, (task.id, task.project_id)).await?;
+    let place = (task.id, task.project_id);
+    require_trust(state, actor, company, place, refuse_to_reach).await?;
     // Whoever works on it would not learn of it, and lose what they do.
     let mut is_at_work = task.status == IssueStatus::InProgress && task.assignee_agent_id.is_some();
     for run in [task.checkout_run_id, task.execution_run_id] {
@@ -179,7 +185,7 @@ pub(crate) async fn may_give(
         }
     }
     let id = task.map_or_else(Uuid::nil, |task| task.id);
-    require_trust(state, actor, company, (id, project)).await?;
+    require_trust(state, actor, company, (id, project), refuse_to_reach).await?;
     // Whoever has it may read it from then on.
     if task.is_some_and(|task| task.visibility != "open") {
         return Err(ApiError::forbidden(

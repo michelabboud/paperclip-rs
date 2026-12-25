@@ -86,30 +86,51 @@ impl Store {
         blockers_on(&mut conn, company, task).await
     }
 
-    /// Have a task wait for these and no others, each of them of the same
-    /// company. Those it waited for already stay as they are.
-    pub async fn set_blockers(
+    /// Whether any of these tasks is not done yet.
+    pub async fn is_any_open(&self, company: Uuid, tasks: &[Uuid]) -> StoreResult<bool> {
+        for task in tasks {
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM issues WHERE company_id = ? AND id = ?")
+                    .bind(company.to_string())
+                    .bind(task.to_string())
+                    .fetch_optional(self.pool())
+                    .await?;
+            if status.is_some_and(|status| status != "done") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a task can wait for these, before anything is saved.
+    pub async fn check_blockers(
         &self,
         company: Uuid,
         task: Uuid,
-        blockers: &[Uuid],
+        added: &[Uuid],
+    ) -> StoreResult<()> {
+        let mut conn = self.pool().acquire().await?;
+        refuse_circle_on(&mut conn, company, task, added).await
+    }
+
+    /// Have a task wait for some more tasks of its company and no longer for
+    /// some others. What is there or gone already stays so.
+    pub async fn change_blockers(
+        &self,
+        company: Uuid,
+        task: Uuid,
+        (added, removed): (&[Uuid], &[Uuid]),
         by: (Option<Uuid>, Option<&str>),
     ) -> StoreResult<()> {
         let mut tx = self.begin_tree_write(company).await?;
-        for one in blockers.iter().chain([&task]) {
-            Self::validate_same_company_ref_tx(
-                &mut tx,
-                "issues",
-                "blocked-by issue",
-                Some(*one),
-                company,
-            )
-            .await?;
+        for one in added.iter().chain([&task]) {
+            let label = "blocked-by issue";
+            Self::validate_same_company_ref_tx(&mut tx, "issues", label, Some(*one), company)
+                .await?;
         }
-        refuse_circle_on(&mut tx, company, task, blockers).await?;
+        refuse_circle_on(&mut tx, company, task, added).await?;
         let stamp = fmt_time(now());
-        let before = blockers_on(&mut tx, company, task).await?;
-        for gone in before.iter().filter(|id| !blockers.contains(id)) {
+        for gone in removed {
             sqlx::query(
                 "DELETE FROM issue_relations WHERE company_id = ? AND issue_id = ? \
                  AND related_issue_id = ? AND type = 'blocks'",
@@ -120,7 +141,8 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
-        for new in blockers.iter().filter(|id| !before.contains(id)) {
+        let there = blockers_on(&mut tx, company, task).await?;
+        for new in added.iter().filter(|id| !there.contains(id)) {
             add_blocker_on(&mut tx, company, (*new, task), by, &stamp).await?;
         }
         sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ? AND company_id = ?")

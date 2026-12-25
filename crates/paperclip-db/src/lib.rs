@@ -5316,6 +5316,25 @@ impl Store {
 
     /// Create a comment that takes files of its task with it.
     pub async fn create_comment_with_files(&self, new: &NewComment<'_>) -> StoreResult<Uuid> {
+        let mut tx = self.begin_write().await?;
+        let id = Self::create_comment_on(&mut tx, new).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Whether it could be created now, without doing so: that its files are
+    /// there for it, and that it is not there already.
+    pub async fn check_comment(&self, new: &NewComment<'_>) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        let could = Self::create_comment_on(&mut tx, new).await;
+        tx.rollback().await?;
+        could.map(|_| ())
+    }
+
+    async fn create_comment_on(
+        conn: &mut sqlx::AnyConnection,
+        new: &NewComment<'_>,
+    ) -> StoreResult<Uuid> {
         let author_type = match (new.agent, new.user) {
             (Some(_), _) => "agent",
             (None, Some(_)) => "user",
@@ -5323,7 +5342,6 @@ impl Store {
         };
         let id = new_id();
         let stamp = fmt_time(now());
-        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
              author_type, created_by_run_id, client_request_id, body, source_trust, \
@@ -5343,7 +5361,7 @@ impl Store {
         .bind(new.on_behalf_of)
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(|e| match e {
             sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
@@ -5358,8 +5376,7 @@ impl Store {
             run: new.run,
         };
         let place = (new.company, new.issue, id);
-        attachments::give_to_comment_on(&mut tx, place, new.files, &by).await?;
-        tx.commit().await?;
+        attachments::give_to_comment_on(conn, place, new.files, &by).await?;
         Ok(id)
     }
 

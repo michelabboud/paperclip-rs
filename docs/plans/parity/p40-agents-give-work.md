@@ -20,8 +20,9 @@ that nobody has, and changes what it handed out.
 - **AG-a** In TS an agent may change every task it sees ("default-open visible-issue write"). Here only those of its person, for the first
   reason above.
 - **AG-b** TS lets a run without trust give work to agents within its boundary. Here to none, until that is asked for.
-- **AG-c** What a run did to others is counted from the feed (migration 0159 has the index), without entries of its own. Requests at the same
-  moment can go over the limit by as many as they are.
+- **AG-c** What a run did to others is counted from the feed (migration 0159 has the index), without entries of its own. Which
+  tasks it made itself comes from the tasks, as agents can file entries. Requests at the same moment can go over the limit by as many as
+  they are.
 - **AG-d** Agents that wait for approval or are gone get no work, whoever gives it.
 
 **Not yet.** Policies of agents and projects that say who may give them work (`assignmentPolicy`, `protectedAgent`), which cannot be set here

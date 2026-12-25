@@ -92,6 +92,17 @@ pub(crate) async fn changed(state: &AppState, actor: &Actor, before: &Issue, aft
     .await;
 }
 
+/// Somebody took away what a task had to wait for.
+pub(crate) async fn let_go(state: &AppState, actor: &Actor, task: &Issue) {
+    let Some(agent) = worker(task) else { return };
+    let why = json!({
+        "wakeReason": "issue_blockers_resolved",
+        "source": "issue.blockers_updated",
+        "mutation": "update",
+    });
+    ask(state, actor, task, of_task(task, agent, "automation", why)).await;
+}
+
 /// Something that was said on a task, which is `task` since then. It was
 /// closed or blocked before if that took it up again. `resume` when that was
 /// asked for as a new turn.
