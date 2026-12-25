@@ -84,9 +84,47 @@ struct Asked {
     meta: Option<String>,
 }
 
+/// How much memory a JSON text may take. Small things take far more there than
+/// in the text.
+const MOST_MEMORY: usize = 512 * 1024 * 1024;
+/// What an object takes at least, and what one more thing in it or in a list.
+const PER_OBJECT: usize = 640;
+const PER_VALUE: usize = 64;
+
+/// About what a JSON text takes in memory.
+fn memory_of(json: &[u8]) -> usize {
+    let (mut all, mut in_text, mut is_escaped) = (0, false, false);
+    for sign in json {
+        match sign {
+            _ if is_escaped => is_escaped = false,
+            b'\\' if in_text => is_escaped = true,
+            b'"' => in_text = !in_text,
+            b'{' if !in_text => all += PER_OBJECT,
+            b'[' | b',' if !in_text => all += PER_VALUE,
+            _ => {}
+        }
+    }
+    all
+}
+
+/// Read what was sent as JSON. It takes a while when it is much.
+pub(crate) fn read_json(sent: &[u8]) -> Result<Value, ApiError> {
+    if memory_of(sent) > MOST_MEMORY {
+        return Err(ApiError::PayloadTooLarge(
+            "The import has too many parts to be read".to_owned(),
+        ));
+    }
+    let read = serde_json::from_slice(sent);
+    read.map_err(|_| ApiError::bad_request("The request is not valid JSON"))
+}
+
 /// Read a package. The caller was let in before, so that nobody else can have
 /// the server read much.
-async fn receive(state: &AppState, meta: Option<String>, request: Request) -> Result<Sent, ApiError> {
+async fn receive(
+    state: &AppState,
+    meta: Option<String>,
+    request: Request,
+) -> Result<Sent, ApiError> {
     let room = state.imports.room()?;
     let kind = request.headers().get(CONTENT_TYPE);
     let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
@@ -121,8 +159,7 @@ async fn receive(state: &AppState, meta: Option<String>, request: Request) -> Re
         let mut signature = Sha256::new();
         signature.update(&bytes);
         let body = match meta {
-            None => serde_json::from_slice(&bytes)
-                .map_err(|_| ApiError::bad_request("The request is not valid JSON"))?,
+            None => read_json(&bytes)?,
             Some(meta) => {
                 let meta = meta.unwrap_or_default();
                 signature.update([0]);
@@ -142,12 +179,13 @@ async fn receive(state: &AppState, meta: Option<String>, request: Request) -> Re
 
 fn too_large(most: usize) -> ApiError {
     let most = most / (1024 * 1024);
-    ApiError::validation(format!(
-        "Import package exceeds the {most} MB upload limit"
-    ))
+    ApiError::validation(format!("Import package exceeds the {most} MB upload limit"))
 }
 
-async fn read_form(mut form: Multipart, most: usize) -> Result<(Vec<u8>, Option<String>), ApiError> {
+async fn read_form(
+    mut form: Multipart,
+    most: usize,
+) -> Result<(Vec<u8>, Option<String>), ApiError> {
     let cut = |_: MultipartError| ApiError::bad_request("The upload is not a complete form");
     let (mut zip, mut meta) = (None, None);
     while let Some(field) = form.next_field().await.map_err(cut)? {
@@ -185,8 +223,7 @@ fn said_beside(meta: &str) -> Result<Value, ApiError> {
     if meta.trim().is_empty() {
         return Ok(json!({}));
     }
-    let meta: Value = serde_json::from_str(meta)
-        .map_err(|_| ApiError::bad_request("Import package metadata was not valid JSON."))?;
+    let meta = read_json(meta.as_bytes())?;
     if !meta.is_object() {
         return Err(ApiError::bad_request(
             "Import package metadata must be a JSON object.",
@@ -227,7 +264,7 @@ async fn preview(
     actor.require_board()?;
     let mut sent = receive(&state, asked.meta, request).await?;
     let target = target_of(&state, &actor, &mut sent.body, false).await?;
-    let told = preview_of(&state, &actor, &target, &sent.body).await?;
+    let told = preview_of(&state, &actor, &target, &mut sent.body).await?;
     Ok(Json(told))
 }
 
@@ -249,9 +286,7 @@ async fn import(
                 |told| Ok(Json(told).into_response()),
             );
     }
-    let begun = state
-        .imports
-        .begin(&board_user_id(&actor), &sent.signature);
+    let begun = state.imports.begin(&board_user_id(&actor), &sent.signature);
     let (id, told) = match begun {
         Ok(begun) => begun,
         Err(told) => return Ok((StatusCode::CONFLICT, Json(told)).into_response()),
@@ -276,9 +311,11 @@ async fn bring_in_all(
     sent: Sent,
 ) -> Result<Result<Value, Vec<String>>, ApiError> {
     let Sent {
-        body, room: _room, ..
+        mut body,
+        room: _room,
+        ..
     } = sent;
-    bring_in(&state, &actor, target, &body).await
+    bring_in(&state, &actor, target, &mut body).await
 }
 
 async fn job(
@@ -291,4 +328,270 @@ async fn job(
     let told = state.imports.told(&id, &board_user_id(&actor));
     told.map(Json)
         .ok_or_else(|| ApiError::not_found("Import job not found"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::auth::BoardSource;
+    use crate::services::package_zip::tests::zip;
+
+    const SETTINGS: &str = "schemaVersion: 7\nagents:\n  ada:\n    adapter:\n      \
+                            type: claude_local\n  bob:\n    adapter:\n      type: claude_local\n\
+                            company:\n  requireBoardApprovalForNewAgents: true\n";
+
+    struct Server {
+        home: std::path::PathBuf,
+        state: AppState,
+    }
+
+    impl Server {
+        async fn new(set: &[(&str, &str)]) -> Self {
+            let store = paperclip_db::Store::connect_memory().await.unwrap();
+            let home = std::env::temp_dir().canonicalize().unwrap();
+            let home = home.join(format!("paperclip-p80-{}", Uuid::new_v4()));
+            std::fs::create_dir(&home).unwrap();
+            let of = home.to_string_lossy().into_owned();
+            let own = [("PAPERCLIP_HOME", of.as_str())];
+            let set: Vec<(&str, &str)> = set.iter().copied().chain(own).collect();
+            let config = Config::from_getter(|key| {
+                let one = set.iter().find(|(name, _)| *name == key);
+                one.map(|(_, value)| (*value).to_owned())
+            });
+            let state = AppState::new(store, config.unwrap());
+            Self { home, state }
+        }
+
+        async fn sends(&self, path: &str, kind: &str, body: impl Into<Body>) -> (u16, Value) {
+            let method = if kind.is_empty() { "GET" } else { "POST" };
+            let request = Request::builder()
+                .method(method)
+                .header("host", "localhost");
+            let request = request.uri(format!("/api/companies/import{path}"));
+            let request = request.header(CONTENT_TYPE, kind).body(body.into());
+            let mut request = request.unwrap();
+            let peer = SocketAddr::from(([127, 0, 0, 1], 49152));
+            request.extensions_mut().insert(ConnectInfo(peer));
+            let router = routes().with_state(self.state.clone());
+            let answer = router.oneshot(request).await.unwrap();
+            let status = answer.status().as_u16();
+            let told = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice(&told).unwrap_or_default())
+        }
+
+        async fn sends_json(&self, path: &str, body: &Value) -> (u16, Value) {
+            self.sends(path, "application/json", body.to_string()).await
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    fn files() -> Value {
+        json!({
+            "COMPANY.md": "---\nname: Moon\ndescription: Up\n---\n",
+            ".paperclip.yaml": SETTINGS,
+            "agents/ada/AGENTS.md": "---\nname: Ada\n---\nBe kind.",
+            "agents/bob/AGENTS.md": "---\nname: Bob\nreportsTo: ada\n---\nHelp.",
+        })
+    }
+
+    fn zipped() -> Vec<u8> {
+        let files = files();
+        let files = files.as_object().unwrap();
+        let named: Vec<_> = files
+            .iter()
+            .map(|(path, text)| (format!("moon/{path}"), text.as_str().unwrap()))
+            .collect();
+        let named = named
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_bytes()));
+        zip(&named.collect::<Vec<_>>())
+    }
+
+    fn form(parts: &[(&str, &[u8])]) -> (String, Vec<u8>) {
+        let mut all = Vec::new();
+        for (name, content) in parts {
+            let head = format!("--sep\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n");
+            all.extend_from_slice(head.as_bytes());
+            all.extend_from_slice(content);
+            all.extend_from_slice(b"\r\n");
+        }
+        all.extend_from_slice(b"--sep--\r\n");
+        ("multipart/form-data; boundary=sep".to_owned(), all)
+    }
+
+    #[tokio::test]
+    async fn a_zip_file_becomes_a_company() {
+        let server = Server::new(&[]).await;
+        let meta = br#"{"target":{"mode":"new_company"},"pauseAutomations":true}"#;
+        let zip = zipped();
+        let (kind, body) = form(&[("package", &zip), ("meta", meta)]);
+        let (status, told) = server.sends("/preview", &kind, body.clone()).await;
+        assert_eq!(status, 200, "{told}");
+        assert_eq!(told["errors"], json!([]));
+        assert_eq!(told["plan"]["companyAction"], "create");
+        assert_eq!(
+            (&told["targetCompanyId"], &told["targetCompanyName"]),
+            (&json!(null), &json!("Moon"))
+        );
+        let store = &server.state.store;
+        assert!(store.list_companies().await.unwrap().is_empty());
+
+        let (status, told) = server.sends("", &kind, body.clone()).await;
+        assert_eq!(status, 200, "{told}");
+        let made = &told["company"];
+        assert_eq!(
+            (&made["name"], &made["action"]),
+            (&json!("Moon"), &json!("created"))
+        );
+        assert_eq!(told["agents"][0]["slug"], "ada");
+        let company = Uuid::parse_str(made["id"].as_str().unwrap()).unwrap();
+        let found = store.get_company(company).await.unwrap();
+        assert_eq!(found.description.as_deref(), Some("Up"));
+        assert!(found.require_board_approval_for_new_agents);
+        let agents = store.list_agents(company).await.unwrap();
+        assert_eq!(agents.len(), 2);
+        for agent in &agents {
+            // Whoever makes the company lets them in, but they do nothing yet.
+            assert_eq!(agent.pause_reason.as_deref(), Some("import"));
+            let entry = agent.adapter_config["instructionsFilePath"]
+                .as_str()
+                .unwrap();
+            assert!(std::path::Path::new(entry).starts_with(&server.home));
+            assert!(std::path::Path::new(entry).is_file());
+        }
+
+        // Another one gets a number, and a request does not have to wait.
+        let query = "?async=1&meta=%7B%22target%22%3A%7B%22mode%22%3A%22new_company%22%7D%7D";
+        let (status, told) = server.sends(query, "application/zip", zip).await;
+        assert_eq!(status, 202, "{told}");
+        let job = told["job"]["id"].as_str().unwrap().to_owned();
+        let path = format!("/jobs/{job}");
+        let mut told = Value::Null;
+        for _ in 0..500 {
+            told = server.sends(&path, "", "").await.1;
+            if told["job"]["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(told["job"]["status"], "succeeded", "{told}");
+        assert_eq!(told["job"]["importResult"]["company"]["name"], "Moon (2)");
+        assert_eq!(server.sends("/jobs/other", "", "").await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn only_what_was_chosen_comes_into_a_company() {
+        let server = Server::new(&[]).await;
+        let store = &server.state.store;
+        let company = store.create_company("Acme", "ACM").await.unwrap();
+        let mut body = json!({
+            "source": { "type": "inline", "files": files() },
+            "target": { "mode": "existing_company", "companyId": company.id },
+            "selectedFiles": [".paperclip.yaml", "agents/ada/AGENTS.md"],
+        });
+        let (status, told) = server.sends_json("", &body).await;
+        assert_eq!(status, 200, "{told}");
+        assert_eq!(told["company"]["action"], "unchanged");
+        let agents = store.list_agents(company.id).await.unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(store.get_company(company.id).await.unwrap().name, "Acme");
+        body["collisionStrategy"] = json!("replace");
+        assert_eq!(server.sends_json("", &body).await.0, 422);
+        body["target"] = json!({ "mode": "new_company", "newCompanyName": "Acme" });
+        let (status, told) = server.sends_json("", &body).await;
+        assert_eq!(
+            (status, &told["company"]["name"]),
+            (200, &json!("Acme")),
+            "{told}"
+        );
+        // An import that is wrong leaves no company.
+        body["adapterOverrides"] = json!({ "ada": { "adapterType": "process" } });
+        let (status, told) = server.sends_json("", &body).await;
+        assert_eq!(status, 422);
+        assert_eq!(told["errors"].as_array().unwrap().len(), 1, "{told}");
+        assert_eq!(store.list_companies().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn not_everybody_may_do_it() {
+        let server = Server::new(&[]).await;
+        let company = server
+            .state
+            .store
+            .create_company("Acme", "ACM")
+            .await
+            .unwrap();
+        let someone = Actor::Board {
+            user_id: Uuid::new_v4(),
+            source: BoardSource::Session,
+            company_scope: None,
+            instance_admin: false,
+            memberships: vec![],
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: false,
+        };
+        for target in [
+            json!({ "mode": "new_company" }),
+            json!({ "mode": "existing_company", "companyId": company.id }),
+        ] {
+            let mut body = json!({ "target": target });
+            for applies in [false, true] {
+                let asked = target_of(&server.state, &someone, &mut body, applies).await;
+                assert!(matches!(asked.err().unwrap().status().as_u16(), 403 | 404));
+            }
+        }
+        let closed = Server::new(&[("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "x")]).await;
+        let (status, told) = closed.sends_json("/preview", &json!({})).await;
+        assert_eq!((status, &told["code"]), (403, &json!("cloud_managed")));
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_read_is_refused() {
+        let server = Server::new(&[("PAPERCLIP_IMPORT_ZIP_MAX_BYTES", "2000")]).await;
+        for kind in ["application/json", "application/zip"] {
+            assert_eq!(server.sends("", kind, "").await.0, 400);
+            assert_eq!(server.sends("", kind, "{").await.0, 400);
+        }
+        let large = vec![b'x'; 3000];
+        assert_eq!(
+            server.sends("", "application/zip", large.clone()).await.0,
+            422
+        );
+        let zip = zipped();
+        let wrong: [&[(&str, &[u8])]; 5] = [
+            &[("package", &large)],
+            &[("meta", b"{}")],
+            &[("package", &zip), ("package", &zip)],
+            &[("package", &zip), ("other", b"")],
+            &[("package", &zip), ("meta", b"[]")],
+        ];
+        for parts in wrong {
+            let (kind, body) = form(parts);
+            let (status, told) = server.sends("", &kind, body).await;
+            assert!([400, 422].contains(&status), "{told}");
+        }
+        // Little in a text may be much in memory.
+        let many = format!("[{}0]", r#"{"a":1},"#.repeat(MOST_MEMORY / PER_OBJECT));
+        assert_eq!(server.sends("", "application/json", many).await.0, 413);
+        assert_eq!(
+            memory_of(br#"{"a":"{[,\",{","b":[1,2]}"#),
+            PER_OBJECT + 3 * PER_VALUE
+        );
+        // All that was read made room again.
+        assert_eq!(server.sends("", "application/json", "{}").await.0, 422);
+    }
 }

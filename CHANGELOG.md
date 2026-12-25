@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- An administrator can make a new company from a package, and members can bring
+  one into theirs. It may be a zip file (`PAPERCLIP_IMPORT_ZIP_MAX_BYTES`, 256 MB
+  by default), and the work can go on after the request was answered. Only some
+  files of it can be chosen, and its agents can be left paused.
 - Agents, projects and tasks can be brought in from a package of files as the
   original writes it (`COMPANY.md` and what belongs to it). Agents that are
   brought in begin with their instructions, and with their heartbeat off.

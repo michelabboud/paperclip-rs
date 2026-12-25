@@ -37,9 +37,15 @@ const MOST_PROJECTS: usize = 1000;
 const MOST_TASKS: usize = 20_000;
 /// Comments, documents, workspaces and all else that settings have many of.
 /// Little of it becomes a lot, as what is not said is written down too.
-const MOST_PARTS: usize = 100_000;
-/// Of one file.
-const LARGEST_SETTINGS: usize = 16 * 1024 * 1024;
+const MOST_PARTS: usize = 250_000;
+/// Those, and each single thing that settings say.
+const MOST_VALUES: usize = 2_000_000;
+/// Of all files together. Most of it is what comments say.
+const LARGEST_SETTINGS: usize = 64 * 1024 * 1024;
+/// Of what stands above the text of one Markdown file.
+const LARGEST_HEAD: usize = 256 * 1024;
+/// Of a list or an object that is written as JSON. It is read at once.
+const LARGEST_INLINE: usize = 1024 * 1024;
 const MOST_INPUTS: usize = 10_000;
 /// All files of all skills. One is of each skill that it is below.
 const MOST_SKILL_FILES: usize = 100_000;
@@ -200,99 +206,176 @@ fn name_of(path: &str) -> &str {
 
 // -- settings ----------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct Line<'t> {
     indent: usize,
     content: &'t str,
 }
 
+/// What the settings of one package may still have. It is counted while they are
+/// read, as they take much more room in memory than in a file.
+#[derive(Debug)]
+struct Room {
+    bytes: usize,
+    parts: usize,
+    values: usize,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self {
+            bytes: LARGEST_SETTINGS,
+            parts: MOST_PARTS,
+            values: MOST_VALUES,
+        }
+    }
+}
+
+fn take(room: &mut usize, count: usize, most: usize, what: &str) -> Result<(), ApiError> {
+    let left = room.checked_sub(count);
+    *room = left.ok_or_else(|| {
+        invalid(format!(
+            "The settings of the package have more than {most} {what}"
+        ))
+    })?;
+    Ok(())
+}
+
+impl Room {
+    fn take_bytes(&mut self, count: usize) -> Result<(), ApiError> {
+        take(&mut self.bytes, count, LARGEST_SETTINGS, "bytes")
+    }
+
+    fn take_parts(&mut self, count: usize) -> Result<(), ApiError> {
+        take(&mut self.parts, count, MOST_PARTS, "parts")
+    }
+
+    fn take_values(&mut self, count: usize) -> Result<(), ApiError> {
+        take(&mut self.values, count, MOST_VALUES, "values")
+    }
+}
+
 /// The part of YAML that packages are written in (TS `parseYamlFile`). It is
 /// not all of YAML on purpose, as another reader would find other values.
-fn settings(raw: &str) -> Result<Value, ApiError> {
-    if raw.len() > LARGEST_SETTINGS {
-        return Err(invalid(format!(
-            "The settings in one file of the package have more than {LARGEST_SETTINGS} bytes"
-        )));
-    }
+struct Reader<'t, 'r> {
+    lines: Vec<Line<'t>>,
+    at: usize,
+    room: &'r mut Room,
+}
+
+fn settings(raw: &str, room: &mut Room) -> Result<Value, ApiError> {
+    room.take_bytes(raw.len())?;
     let lines = raw.split('\n').map(|line| Line {
         indent: line.len() - line.trim_start_matches(' ').len(),
         content: line.trim(),
     });
-    let lines: Vec<_> = lines
-        .filter(|line| !line.content.is_empty() && !line.content.starts_with('#'))
-        .collect();
-    let Some(first) = lines.first() else {
+    let lines = lines.filter(|line| !line.content.is_empty() && !line.content.starts_with('#'));
+    // Each line says something. One more tells that there are too many.
+    let lines: Vec<_> = lines.take(room.values + 1).collect();
+    room.take_values(lines.len())?;
+    let Some(indent) = lines.first().map(|line| line.indent) else {
         return Ok(json!({}));
     };
-    let value = block(&lines, &mut 0, first.indent, 0)?;
+    let mut reader = Reader { lines, at: 0, room };
+    let value = reader.block(indent, 0)?;
     Ok(if value.is_object() { value } else { json!({}) })
 }
 
-fn block(
-    lines: &[Line<'_>],
-    at: &mut usize,
-    indent: usize,
-    depth: usize,
-) -> Result<Value, ApiError> {
-    if depth > DEEPEST {
-        return Err(invalid(format!(
-            "The settings of the package go deeper than {DEEPEST} levels"
-        )));
+impl<'t> Reader<'t, '_> {
+    /// The next line, when it fits.
+    fn next(&self, fits: impl Fn(&Line<'t>) -> bool) -> Option<Line<'t>> {
+        self.lines.get(self.at).copied().filter(fits)
     }
-    let Some(first) = lines.get(*at).filter(|line| line.indent >= indent) else {
-        return Ok(json!({}));
-    };
-    if first.indent == indent && first.content.starts_with('-') {
-        return list(lines, at, indent, depth);
-    }
-    let mut all = Map::new();
-    while let Some(line) = lines.get(*at).filter(|line| line.indent >= indent) {
-        *at += 1;
-        // Another indent belongs to nothing.
-        let parts = line.content.split_once(':');
-        let Some((key, rest)) = parts.filter(|(key, _)| line.indent == indent && !key.is_empty())
-        else {
-            continue;
+
+    fn block(&mut self, indent: usize, depth: usize) -> Result<Value, ApiError> {
+        if depth > DEEPEST {
+            return Err(invalid(format!(
+                "The settings of the package go deeper than {DEEPEST} levels"
+            )));
+        }
+        let Some(first) = self.next(|line| line.indent >= indent) else {
+            return Ok(json!({}));
         };
-        let value = match rest.trim() {
-            "" => block(lines, at, indent + 2, depth + 1)?,
-            rest => scalar(rest),
-        };
-        all.insert(key.trim().to_owned(), value);
+        if first.indent == indent && first.content.starts_with('-') {
+            return self.list(indent, depth);
+        }
+        let mut all = Map::new();
+        while let Some(line) = self.next(|line| line.indent >= indent) {
+            self.at += 1;
+            // Another indent belongs to nothing.
+            let parts = line.content.split_once(':');
+            let Some((key, rest)) =
+                parts.filter(|(key, _)| line.indent == indent && !key.is_empty())
+            else {
+                continue;
+            };
+            let value = match rest.trim() {
+                "" => self.block(indent + 2, depth + 1)?,
+                rest => self.scalar(rest)?,
+            };
+            if value.is_object() {
+                self.room.take_parts(1)?;
+            }
+            all.insert(key.trim().to_owned(), value);
+        }
+        Ok(Value::Object(all))
     }
-    Ok(Value::Object(all))
+
+    fn list(&mut self, indent: usize, depth: usize) -> Result<Value, ApiError> {
+        let mut all = Vec::new();
+        while let Some(line) = self.next(|line| line.indent == indent) {
+            let Some(rest) = line.content.strip_prefix('-').map(str::trim) else {
+                break;
+            };
+            self.at += 1;
+            self.room.take_parts(1)?;
+            if rest.is_empty() {
+                all.push(self.block(indent + 2, depth + 1)?);
+                continue;
+            }
+            let parts = rest.split_once(':');
+            let parts =
+                parts.filter(|(key, _)| !key.is_empty() && !rest.starts_with(['"', '{', '[']));
+            let Some((key, value)) = parts else {
+                all.push(self.scalar(rest)?);
+                continue;
+            };
+            let value = self.scalar(value.trim())?;
+            let mut one = Map::from_iter([(key.trim().to_owned(), value)]);
+            if self.next(|next| next.indent > indent).is_some()
+                && let Value::Object(more) = self.block(indent + 2, depth + 1)?
+            {
+                one.extend(more);
+            }
+            all.push(Value::Object(one));
+        }
+        Ok(Value::Array(all))
+    }
+
+    /// What stands on one line. Lists and objects may do so too, as JSON.
+    fn scalar(&mut self, raw: &str) -> Result<Value, ApiError> {
+        let is_many = raw.starts_with(['[', '{']);
+        if is_many && raw.len() > LARGEST_INLINE {
+            return Err(invalid(format!(
+                "A line in the settings of the package has more than {LARGEST_INLINE} bytes of JSON"
+            )));
+        }
+        let value = scalar(raw);
+        if is_many {
+            self.room.take_values(values(&value))?;
+            self.room.take_parts(parts(&value))?;
+        }
+        Ok(value)
+    }
 }
 
-fn list(
-    lines: &[Line<'_>],
-    at: &mut usize,
-    indent: usize,
-    depth: usize,
-) -> Result<Value, ApiError> {
-    let mut all = Vec::new();
-    while let Some(line) = lines.get(*at).filter(|line| line.indent == indent) {
-        let Some(rest) = line.content.strip_prefix('-').map(str::trim) else {
-            break;
-        };
-        *at += 1;
-        if rest.is_empty() {
-            all.push(block(lines, at, indent + 2, depth + 1)?);
-            continue;
-        }
-        let parts = rest.split_once(':');
-        let parts = parts.filter(|(key, _)| !key.is_empty() && !rest.starts_with(['"', '{', '[']));
-        let Some((key, value)) = parts else {
-            all.push(scalar(rest));
-            continue;
-        };
-        let mut one = Map::from_iter([(key.trim().to_owned(), scalar(value.trim()))]);
-        if lines.get(*at).is_some_and(|next| next.indent > indent)
-            && let Value::Object(more) = block(lines, at, indent + 2, depth + 1)?
-        {
-            one.extend(more);
-        }
-        all.push(Value::Object(one));
+/// How many things something says.
+fn values(value: &Value) -> usize {
+    match value {
+        Value::Array(all) => all.len() + all.iter().map(values).sum::<usize>(),
+        Value::Object(all) => all.len() + all.values().map(values).sum::<usize>(),
+        _ => 0,
     }
-    Ok(Value::Array(all))
 }
 
 fn scalar(raw: &str) -> Value {
@@ -337,11 +420,16 @@ fn halves(raw: &str) -> (Option<&str>, &str) {
 }
 
 /// The settings at the head of a Markdown file, and its text.
-fn document(raw: &str) -> Result<(Value, String), ApiError> {
+fn document(raw: &str, room: &mut Room) -> Result<(Value, String), ApiError> {
     let raw = raw.replace("\r\n", "\n");
     let (head, body) = halves(&raw);
-    let head = head.map_or_else(|| Ok(json!({})), settings)?;
-    Ok((head, body.to_owned()))
+    let head = head.unwrap_or_default();
+    if head.len() > LARGEST_HEAD {
+        return Err(invalid(format!(
+            "The settings above a text have more than {LARGEST_HEAD} bytes"
+        )));
+    }
+    Ok((settings(head, room)?, body.to_owned()))
 }
 
 /// Only the text of a Markdown file. Its settings are not read again.
@@ -1214,6 +1302,11 @@ fn require_few(counts: &[(&str, usize)]) -> Result<(), ApiError> {
 pub(crate) fn require_small(manifest: &Value) -> Result<(), ApiError> {
     let count = |kind| (kind, manifest[kind].as_array().map_or(0, Vec::len));
     require_few(&["agents", "projects", "goals", "issues"].map(count))?;
+    if manifest["envInputs"].as_array().map_or(0, Vec::len) > MOST_INPUTS {
+        return Err(invalid(format!(
+            "One import asks for at most {MOST_INPUTS} variables"
+        )));
+    }
     // What is read here says more than what it was read from.
     let most = 2 * MOST_PARTS;
     if parts(&manifest["issues"]) > most {
@@ -1251,11 +1344,13 @@ pub(crate) fn read(
     let missing = || invalid("Company package is missing COMPANY.md");
     let company_path = company_file(files).ok_or_else(missing)?;
     let said = |path: &str| files.get(path).and_then(Value::as_str);
-    let (head, _) = document(said(company_path).ok_or_else(|| {
+    let unreadable = || {
         invalid(format!(
             "Company package file is not readable as text: {company_path}"
         ))
-    })?)?;
+    };
+    let mut room = Room::default();
+    let (head, _) = document(said(company_path).ok_or_else(unreadable)?, &mut room)?;
     let paths: BTreeSet<&str> = files.keys().map(String::as_str).collect();
     if paths.iter().any(|path| path.len() > LONGEST_PATH) {
         return Err(invalid(format!(
@@ -1268,7 +1363,7 @@ pub(crate) fn read(
         let mut all = paths.iter().copied();
         all.find(|path| names.iter().any(|name| is_named(path, name)))
     });
-    let more = settings(more.and_then(said).unwrap_or_default())?;
+    let more = settings(more.and_then(said).unwrap_or_default(), &mut room)?;
     let version = whole(&more["schemaVersion"]).filter(|version| *version > 0);
     let version = version.unwrap_or(VERSION_UNSAID);
     if version > VERSION {
@@ -1278,11 +1373,6 @@ pub(crate) fn read(
         )));
     }
 
-    if parts(&more) > MOST_PARTS {
-        return Err(invalid(format!(
-            "The settings of the package have more than {MOST_PARTS} parts"
-        )));
-    }
     if items(&head["includes"]).count() > MOST_INCLUDES {
         return Err(invalid(format!(
             "The company names more than {MOST_INCLUDES} files"
@@ -1308,14 +1398,14 @@ pub(crate) fn read(
             "Referenced company logo file is missing from package: {logo}"
         ));
     }
-    let open = |path: &str, kind: &str, warnings: &mut Warnings| {
+    let mut open = |path: &str, kind: &str, warnings: &mut Warnings| {
         let Some(raw) = said(path) else {
             warnings.push(format!(
                 "Referenced {kind} file is missing from package: {path}"
             ));
             return Ok(None);
         };
-        document(raw).map(Some)
+        document(raw, &mut room).map(Some)
     };
     let check_kind = |head: &Value, path: &str, kind: &str, warnings: &mut Warnings| {
         if text(&head["kind"]).is_some_and(|said| said != kind) {
@@ -1443,6 +1533,14 @@ pub(crate) fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settings(raw: &str) -> Result<Value, ApiError> {
+        super::settings(raw, &mut Room::default())
+    }
+
+    fn document(raw: &str) -> Result<(Value, String), ApiError> {
+        super::document(raw, &mut Room::default())
+    }
 
     fn files(all: &[(&str, &str)]) -> Map<String, Value> {
         let all = all.iter();
@@ -1892,10 +1990,22 @@ routines:
         assert!(told.contains("parts"), "{told}");
         let one = settings("a:\n  b:\n    - x\n    - {\"c\": {\"d\": 1}}\n").unwrap();
         assert_eq!(parts(&one), 4);
-        refused(&[
-            company,
-            (".paperclip.yaml", &"#".repeat(LARGEST_SETTINGS + 1)),
-        ]);
+        let head = format!("---\na: {}\n---\n", "x".repeat(LARGEST_HEAD));
+        refused(&[company, ("a/TASK.md", &head)]);
+        let inline = format!("a: [{}0]", "0,".repeat(LARGEST_INLINE));
+        refused(&[company, (".paperclip.yaml", &inline)]);
+        // It is counted over all files, and also what is written as JSON.
+        let mut room = Room {
+            bytes: 100,
+            parts: 3,
+            values: 10,
+        };
+        let mut reads = |raw: &str| super::settings(raw, &mut room).is_ok();
+        assert!(reads("a: [1, 2]"));
+        assert!(!reads("a: [1, 2]"));
+        assert!(reads("a: 1\nb: 1\nc: 1"));
+        assert!(!reads("a: 1\nb: 1\nc: 1"));
+        assert!(!reads(&"#".repeat(100)));
         let sent = |kind: &str, count: usize| {
             let all = vec![json!({}); count];
             require_small(&json!({ kind: all })).is_ok()

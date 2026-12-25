@@ -52,6 +52,7 @@ mod instance_log;
 pub mod issue_privacy;
 pub mod link_previews;
 pub mod live_runs;
+pub mod loops;
 pub mod managed_agent_profiles;
 pub mod model_calls;
 pub mod new_companies;
@@ -4105,8 +4106,7 @@ impl Store {
             // would close a cycle through already-accepted
             // edges, a self-parent, or an unknown slug stays
             // NULL silently here (route already warned).
-            let mut accepted_parents: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
+            let mut above = loops::Above::default();
             for (_slug, issue_uuid, index, _created_by) in &created_issues {
                 let input = &issue_inputs[*index];
                 let Some(parent_slug) = input.get("parent_slug").and_then(Value::as_str) else {
@@ -4119,52 +4119,24 @@ impl Store {
                 if *parent_id == issue_id {
                     continue;
                 }
-                let mut cursor = parent_id.clone();
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let mut would_cycle = false;
-                loop {
-                    if cursor == issue_id {
-                        would_cycle = true;
-                        break;
-                    }
-                    if !seen.insert(cursor.clone()) {
-                        break;
-                    }
-                    match accepted_parents.get(&cursor) {
-                        Some(next) => cursor = next.clone(),
-                        None => break,
-                    }
-                }
-                if would_cycle {
-                    continue;
-                }
-                accepted_parents.insert(issue_id, parent_id.clone());
+                above.put(parent_id, &issue_id);
             }
-            for (child_id, parent_id) in &accepted_parents {
+            let top_down = above.from_top();
+            for (child_id, parent_id) in &top_down {
                 sqlx::query(
                     "UPDATE issues SET parent_id = ?, privacy_parent_issue_id = ? \
                      WHERE id = ? AND company_id = ?",
                 )
-                .bind(parent_id)
-                .bind(parent_id)
-                .bind(child_id)
+                .bind((*parent_id).to_owned())
+                .bind((*parent_id).to_owned())
+                .bind((*child_id).to_owned())
                 .bind(company_id.to_string())
                 .execute(&mut *tx)
                 .await?;
             }
             // Nothing opens up under private work: once every link
             // is set, take each child under its parent, top down.
-            let mut top_down: Vec<(usize, &String, &String)> = accepted_parents
-                .iter()
-                .map(|(child_id, parent_id)| {
-                    let above = std::iter::successors(Some(parent_id), |id| {
-                        accepted_parents.get(id.as_str())
-                    });
-                    (above.count(), child_id, parent_id)
-                })
-                .collect();
-            top_down.sort();
-            for (_, child_id, parent_id) in top_down {
+            for (child_id, parent_id) in top_down {
                 resource_visibility::inherit_privacy_on(
                     &mut tx,
                     company_id,
@@ -4179,8 +4151,7 @@ impl Store {
             // (blocker -> blocked) is `blocks` direction,
             // mirroring `create_issue_in_tx`. Self, missing,
             // duplicate, and cycle-closing edges skip silently.
-            let mut blocks_forward: std::collections::HashMap<String, Vec<String>> =
-                std::collections::HashMap::new();
+            let mut before = loops::Before::default();
             let mut seen_edges: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
             let mut accepted_edges: Vec<(String, String, Option<String>)> = Vec::new();
@@ -4204,31 +4175,9 @@ impl Store {
                     if !seen_edges.insert(pair.clone()) {
                         continue;
                     }
-                    // Cycle iff blocked reaches blocker through
-                    // already-accepted forward edges.
-                    let mut stack: Vec<String> = vec![blocked_id.clone()];
-                    let mut seen: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
-                    let mut would_cycle = false;
-                    while let Some(node) = stack.pop() {
-                        if node == *blocker_id {
-                            would_cycle = true;
-                            break;
-                        }
-                        if !seen.insert(node.clone()) {
-                            continue;
-                        }
-                        if let Some(next) = blocks_forward.get(&node) {
-                            stack.extend(next.iter().cloned());
-                        }
-                    }
-                    if would_cycle {
+                    if !before.put(blocker_id, &blocked_id)? {
                         continue;
                     }
-                    blocks_forward
-                        .entry(blocker_id.clone())
-                        .or_default()
-                        .push(blocked_id.clone());
                     accepted_edges.push((
                         blocker_id.clone(),
                         blocked_id.clone(),

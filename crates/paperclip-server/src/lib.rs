@@ -55,6 +55,7 @@ pub mod routes_chat_bootstrap;
 pub mod routes_chat_reads;
 pub mod routes_cimd;
 pub mod routes_company_artifacts_feedback;
+pub mod routes_company_import;
 pub mod routes_company_overview;
 pub mod routes_company_search;
 pub mod routes_connection_intents;
@@ -575,6 +576,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_case_documents::routes())
         .merge(routes_case_annotations::routes())
         .merge(routes_portability::routes())
+        .merge(routes_company_import::routes())
         .merge(routes_skills::routes())
         .merge(routes_skill_policy::routes())
         .merge(routes_skill_sources::routes())

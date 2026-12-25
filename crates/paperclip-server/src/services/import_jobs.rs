@@ -120,7 +120,9 @@ impl ImportJobs {
             ended.is_none_or(|(at, _)| now - *at < KEPT_FOR)
         });
         while jobs.len() > MOST_KEPT {
-            let ended = jobs.iter().filter_map(|(id, job)| Some((id, job.ended.as_ref()?.0)));
+            let ended = jobs
+                .iter()
+                .filter_map(|(id, job)| Some((id, job.ended.as_ref()?.0)));
             let Some(oldest) = ended.min_by_key(|(_, at)| *at).map(|(id, _)| id.clone()) else {
                 break;
             };
@@ -179,7 +181,10 @@ mod tests {
     fn a_job_is_only_known_to_whoever_began_it() {
         let jobs = ImportJobs::default();
         let (id, told) = jobs.begin("ann", "one").unwrap();
-        assert_eq!(told["statusUrl"], format!("/api/companies/import/jobs/{id}"));
+        assert_eq!(
+            told["statusUrl"],
+            format!("/api/companies/import/jobs/{id}")
+        );
         assert_eq!(jobs.told(&id, "ben"), None);
         let same = jobs.begin("ann", "one").unwrap_err();
         assert_eq!(same["job"]["id"], id.as_str());
@@ -199,7 +204,10 @@ mod tests {
         assert_eq!(seen["job"]["importResult"], result);
         jobs.end(&other, Err("no".to_owned()));
         let seen = jobs.told(&other, "ben").unwrap();
-        assert_eq!((&seen["error"], &seen["job"]["status"]), (&json!("no"), &json!("failed")));
+        assert_eq!(
+            (&seen["error"], &seen["job"]["status"]),
+            (&json!("no"), &json!("failed"))
+        );
         // It is over, so that the same may be done again.
         jobs.begin("ann", "one").unwrap();
     }

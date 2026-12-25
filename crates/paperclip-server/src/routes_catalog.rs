@@ -1989,7 +1989,6 @@ async fn install_team_catalog_inner(
         let dropped = drop_top_level_adapter_keys(&override_config, slug, &mut warnings);
         let scrubbed = scrub_value(
             &dropped,
-            "",
             &format!("Agent {slug} adapterConfig"),
             &mut warnings,
         );
