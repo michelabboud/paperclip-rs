@@ -259,8 +259,8 @@ fn bound<'q>(
 }
 
 impl Store {
-    /// The agents of a company that take work.
-    pub(super) async fn working_agents(&self, company: Uuid) -> StoreResult<HashSet<Uuid>> {
+    /// The agents of a company that take work, the oldest first.
+    pub async fn working_agents(&self, company: Uuid) -> StoreResult<Vec<Uuid>> {
         let workers = self.workers(company).await?;
         let ids = workers.iter().map(|worker| parse_uuid("id", &worker.id));
         ids.collect()

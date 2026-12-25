@@ -2,7 +2,7 @@
 //! `services/heartbeat/scheduling.ts` and `timer-policy.ts`). Plan:
 //! `docs/plans/parity/w4-21-agent-timers.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use paperclip_domain::{HeartbeatRun, SUB_CENTS_PER_CENT};
 use serde_json::{Value, json};
@@ -154,13 +154,25 @@ impl Store {
     /// The agents that wake up by themselves and take work, whether or not it
     /// is time.
     pub async fn agent_timers(&self) -> StoreResult<Vec<AgentTimer>> {
+        self.timers_in(None).await
+    }
+
+    /// The agents of a company that wake up by themselves.
+    pub async fn waking_agents(&self, company: Uuid) -> StoreResult<HashSet<Uuid>> {
+        let timers = self.timers_in(Some(company)).await?;
+        Ok(timers.iter().map(|timer| timer.agent).collect())
+    }
+
+    async fn timers_in(&self, only: Option<Uuid>) -> StoreResult<Vec<AgentTimer>> {
         // Most agents have no timer, so the others are not looked at.
         let rows = sqlx::query(
             "SELECT a.id, a.company_id, a.adapter_type, a.runtime_config FROM agents a \
              JOIN companies c ON c.id = a.company_id \
              WHERE c.status = 'active' AND a.lifecycle_state = 'ready' \
-             AND a.runtime_config LIKE '%intervalSec%' ORDER BY a.company_id, a.created_at, a.id",
+             AND a.runtime_config LIKE '%intervalSec%' AND a.company_id = COALESCE(?, a.company_id) \
+             ORDER BY a.company_id, a.created_at, a.id",
         )
+        .bind(only.map(|id| id.to_string()))
         .fetch_all(self.pool())
         .await?;
         let mut by_company: BTreeMap<Uuid, Vec<AgentTimer>> = BTreeMap::new();

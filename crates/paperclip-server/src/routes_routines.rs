@@ -52,6 +52,7 @@ use paperclip_db::routine_revisions::{
     NewRoutineTrigger, RoutineRestore, RoutineTrigger, RoutineTriggerUpdate, SealedSecret,
     TriggerSecret,
 };
+use paperclip_db::standing_checks::STANDING_CHECK;
 use paperclip_db::{IssueCreator, NewSecretAccessEvent, SecretRow, routine_variables};
 
 use crate::services::authorization::issue_creator;
@@ -933,7 +934,7 @@ pub(crate) async fn run_routine(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CreateTriggerBody {
+pub(crate) struct CreateTriggerBody {
     kind: String,
     label: Option<String>,
     enabled: Option<bool>,
@@ -956,7 +957,7 @@ struct CreateTriggerBody {
     signing_mode: Option<String>,
 }
 
-async fn create_trigger(
+pub(crate) async fn create_trigger(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -1092,8 +1093,42 @@ async fn create_trigger(
             }
             Ok((StatusCode::CREATED, Json(response)))
         }
+        // It never fires. The agent does it each time it wakes up by itself.
+        STANDING_CHECK => {
+            let settings = state.store.get_instance_settings().await?;
+            if settings["experimental"]["enableResponsibilities"] != true {
+                return Err(ApiError::detailed(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Standing checks are not enabled",
+                    "standing_checks_not_enabled",
+                    json!({}),
+                ));
+            }
+            let new = NewRoutineTrigger {
+                kind: STANDING_CHECK,
+                label,
+                disabled,
+                ..Default::default()
+            };
+            let (trigger, revision) = state
+                .store
+                .add_routine_trigger(company_id, id, &new, &issue_creator(&actor))
+                .await?;
+            log_trigger(&state, &actor, &trigger, "routine.trigger_created").await?;
+            log_revision(&state, &actor, &routine, Some(&revision)).await?;
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "trigger": trigger.shown,
+                    "secretMaterial": null,
+                    "revision": shown_revision(&state, &actor, company_id, revision).await?,
+                    "id": trigger.id.to_string(),
+                    "kind": STANDING_CHECK,
+                })),
+            ))
+        }
         other => Err(ApiError::validation(format!(
-            "unknown trigger kind {other:?}; expected schedule or webhook"
+            "unknown trigger kind {other:?}; expected schedule, webhook or heartbeat"
         ))),
     }
 }
@@ -1249,7 +1284,7 @@ async fn shown_revision(
 }
 
 /// Where callers send to. Only the path when no public address is set.
-fn webhook_url(state: &AppState, public_id: &str) -> String {
+pub(crate) fn webhook_url(state: &AppState, public_id: &str) -> String {
     let origin = state.config.public_mcp_origin.as_deref().unwrap_or("");
     let origin = origin.trim().trim_end_matches('/');
     format!("{origin}/api/routine-triggers/public/{public_id}/fire")

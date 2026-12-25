@@ -25,7 +25,7 @@ use super::{IssueCreator, Store, StoreResult, int, opt_text, parse_uuid, text};
 pub const OFFER: &str = "suggest_routine";
 
 /// Where such a routine comes from. Its origin is the task.
-const ORIGIN: &str = "repeated_task";
+pub(super) const ORIGIN: &str = "repeated_task";
 
 /// What an offer says.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

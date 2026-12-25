@@ -51,18 +51,18 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/issues/{id}/repeat-as-routine", post(repeat))
 }
 
-#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Frequency {
+pub(crate) enum Frequency {
     Daily,
     Weekdays,
     Weekly,
     Monthly,
 }
 
-#[derive(Deserialize, Serialize, Clone, Copy)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Weekday {
+pub(crate) enum Weekday {
     Sunday,
     Monday,
     Tuesday,
@@ -90,21 +90,21 @@ impl Weekday {
 /// How often, and when on the clock of the person.
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Cadence {
-    frequency: Frequency,
+pub(crate) struct Cadence {
+    pub(crate) frequency: Frequency,
     #[serde(skip_serializing_if = "Option::is_none")]
-    day_of_week: Option<Weekday>,
+    pub(crate) day_of_week: Option<Weekday>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    day_of_month: Option<u8>,
+    pub(crate) day_of_month: Option<u8>,
     /// `HH:MM`, from 00:00 to 23:59.
-    time: String,
+    pub(crate) time: String,
 }
 
 /// A cadence as it is kept, with the schedule and the words for it.
-struct Rhythm {
-    cadence: Value,
-    cron: String,
-    label: String,
+pub(crate) struct Rhythm {
+    pub(crate) cadence: Value,
+    pub(crate) cron: String,
+    pub(crate) label: String,
 }
 
 fn clock_of(time: &str) -> Option<(u8, u8)> {
@@ -129,7 +129,7 @@ fn ordinal(day: u8) -> String {
 }
 
 impl Cadence {
-    fn checked(mut self) -> Result<Rhythm, ApiError> {
+    pub(crate) fn checked(mut self) -> Result<Rhythm, ApiError> {
         let invalid = |what: &str| ApiError::validation(what.to_owned());
         let (hour, minute) = clock_of(&self.time)
             .ok_or_else(|| invalid("time must be 24-hour HH:MM, for example 09:00"))?;

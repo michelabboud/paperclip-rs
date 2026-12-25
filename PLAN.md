@@ -15,6 +15,7 @@
 | [docs/plans/parity/w4-16-status-cards.md](docs/plans/parity/w4-16-status-cards.md) | Part of the parity program: cards that follow what somebody described in plain words | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-30-responsibility-work.md](docs/plans/parity/w4-30-responsibility-work.md) | Part of the parity program: work filed under a responsibility, handed to an agent, and what ran for it | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-35-responsibility-metrics.md](docs/plans/parity/w4-35-responsibility-metrics.md) | Part of the parity program: what a responsibility is measured by, and its readings | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/w4-21-automation.md](docs/plans/parity/w4-21-automation.md) | Part of the parity program: how much of the work runs by itself, and checks at each wake-up | running (written 2026-12-25) |
 | [docs/plans/parity/w4-21-agent-timers.md](docs/plans/parity/w4-21-agent-timers.md) | Part of the parity program: agents that wake up at their own interval | running (written 2026-12-25) |
 | [docs/plans/parity/w4-29-routine-offers.md](docs/plans/parity/w4-29-routine-offers.md) | Part of the parity program: making a routine of a finished task | running (written 2026-12-25) |
 | [docs/plans/parity/w4-26-bar-conversations.md](docs/plans/parity/w4-26-bar-conversations.md) | Part of the parity program: agreeing with an agent how a responsibility is measured | running (written 2026-12-25) |

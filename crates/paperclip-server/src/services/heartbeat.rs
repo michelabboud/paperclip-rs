@@ -46,6 +46,7 @@ use crate::services::run_instructions;
 use crate::services::run_services;
 use crate::services::run_token;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
+use crate::services::standing_checks;
 use crate::services::status_guidance;
 
 /// Signing context for minting per-run JWTs in [`run_once`].
@@ -1852,6 +1853,16 @@ async fn execute_heartbeat_run(
         if issue.is_none() && run.invocation_source == "timer" {
             ctx.prompt.push_str("\n\n");
             ctx.prompt.push_str(TIMER_PROMPT);
+            match standing_checks::for_run(store, run).await {
+                Ok(Some(checks)) => {
+                    ctx.prompt.push_str("\n\n");
+                    ctx.prompt.push_str(&checks);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::error!(run_id = %run.id, %err, "a run without its standing checks");
+                }
+            }
         }
         // Written anew for each run, as the dashboard changes in between.
         if let Some(issue) = &issue {

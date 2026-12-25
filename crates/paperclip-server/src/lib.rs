@@ -5,6 +5,7 @@
 //! auth extractor, health/liveness/ready routes, and `GET /api/auth/me`.
 
 pub mod auth;
+mod automation_rules;
 pub mod cloud_crypto;
 mod composio_catalog_data;
 pub mod config;
@@ -32,6 +33,7 @@ pub mod routes_attention;
 pub mod routes_attention_actions;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
+pub mod routes_automation;
 pub mod routes_bar_talks;
 pub mod routes_billing_invoices;
 pub mod routes_built_in_agents;
@@ -440,6 +442,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
         .merge(routes_responsibility_metrics::routes())
+        .merge(routes_automation::routes())
         .merge(routes_bar_talks::routes())
         .merge(routes_dashboard_talks::routes())
         .merge(routes_responsibility_versions::routes())
@@ -2789,6 +2792,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/responsibilities/{id}/links/{link_id}",
         &["delete"],
         "Unlink a responsibility link",
+    ),
+    (
+        "/api/companies/{cid}/responsibilities/automation",
+        &["get"],
+        "How much of the work under each responsibility runs by itself",
+    ),
+    (
+        "/api/routines/{id}/standing-check-results",
+        &["post"],
+        "Say what a standing check found (its agent)",
     ),
     (
         "/api/companies/{cid}/responsibilities/status-reports",
