@@ -3,7 +3,7 @@
 //! `services/responsibilities.ts`, `services/responsibility-runs.ts`). Plan:
 //! `docs/plans/parity/w4-30-responsibility-work.md`.
 
-use paperclip_domain::{Issue, IssuePriority, NewIssue};
+use paperclip_domain::{Issue, IssuePriority};
 use serde_json::{Value, json};
 use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
@@ -13,7 +13,7 @@ use super::resource_visibility::{
     ReadCondition, ReadScope, issue_read_condition, project_read_condition,
 };
 use super::{
-    IssueCreator, Store, StoreError, StoreResult, fmt_time, new_id, now, opt_text,
+    IssueCreator, NewIssue, Store, StoreError, StoreResult, fmt_time, new_id, now, opt_text,
     responsibility_link_from, text,
 };
 
