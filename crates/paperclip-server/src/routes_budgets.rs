@@ -606,7 +606,7 @@ mod tests {
         assert!(matches!(w.admits(&run).await, Admission::Over(_)));
         let all = w.all_budgets().await;
         assert_eq!(all["policies"][0]["amount"], 5);
-        assert_eq!(all["policies"][0]["unpricedUsagePolicy"], "allow");
+        assert_eq!(all["policies"][0]["unpricedUsagePolicy"], "block");
     }
 
     #[tokio::test]
@@ -633,6 +633,8 @@ mod tests {
         assert_eq!(status_of(done), 403);
         let other = w.state.store.create_company("Other", "OTH").await.unwrap();
         let done = set(state(), w.ann.clone(), Path(other.id), body(json!({}))).await;
+        assert_eq!(status_of(done), 404);
+        let done = set(state(), w.viewer(), Path(w.company), body(json!({}))).await;
         assert_eq!(status_of(done), 403);
         for (more, status) in [
             (json!({ "scopeId": Uuid::now_v7() }), 404),
@@ -671,9 +673,77 @@ mod tests {
                 let of: Vec<_> = all.iter().filter(|one| one["scopeType"] == scope).collect();
                 assert_eq!(of.len(), 1);
                 assert_eq!(of[0]["amount"], cents);
+                assert_eq!(of[0]["unpricedUsagePolicy"], "block");
             }
             let got = asks(&w, Some(&key), ("PATCH", &path), json!({})).await;
             assert_eq!(got.0, 422);
         }
+    }
+
+    #[tokio::test]
+    async fn whoever_pauses_an_agent_that_a_budget_paused_means_it() {
+        let w = World::new().await;
+        w.budget(("agent", w.writer), 10, json!({})).await;
+        w.spends(10, false).await;
+        w.judged().await;
+        assert_eq!(w.status_of_agent().await, AgentStatus::Paused);
+        let key = w.limited_key(None, None).await;
+        let at = format!("/api/agents/{}/pause", w.writer);
+        let got = asks(&w, Some(&key), ("POST", &at), json!({})).await;
+        assert_eq!(got.0, 200, "{}", got.1);
+        w.budget(("agent", w.writer), 20, json!({})).await;
+        assert_eq!(w.status_of_agent().await, AgentStatus::Paused);
+    }
+
+    #[tokio::test]
+    async fn the_budget_of_a_private_project_is_for_those_who_see_it() {
+        let w = World::new().await;
+        w.budget(("project", w.project), 10, json!({})).await;
+        w.spends(10, true).await;
+        w.judged().await;
+        let all = w.all_budgets().await;
+        let open = all["activeIncidents"][0].clone();
+        assert_eq!(all["policies"][0]["scopeName"], "Rocket");
+        w.run("UPDATE projects SET visibility = 'private'", &[])
+            .await;
+        let all = w.all_budgets().await;
+        assert_eq!(all["policies"][0]["scopeName"], HIDDEN);
+        assert_eq!(all["activeIncidents"][0]["scopeName"], HIDDEN);
+        let body = json!({ "scopeType": "project", "scopeId": w.project, "amount": 99 });
+        let state = State(w.state.clone());
+        let done = set(state, w.ann.clone(), Path(w.company), Json(body)).await;
+        assert_eq!(status_of(done), 404);
+        let keep = json!({ "action": "keep_paused" });
+        let done = w.answers(id_in(&open["id"]), keep).await;
+        assert_eq!(status_of(done), 404);
+        // Nor by way of the question about it.
+        let key = w.limited_key(None, None).await;
+        let approval = open["approvalId"].as_str().unwrap();
+        let at = format!("/api/approvals/{approval}/reject");
+        let got = asks(&w, Some(&key), ("POST", &at), json!({})).await;
+        assert_eq!(got.0, 404, "{}", got.1);
+        let still = w.state.store.list_open_budget_incidents(w.company).await;
+        assert_eq!(still.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn who_waits_for_money_looks_again_when_some_is_free() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        w.budget(("agent", w.writer), 5, json!({ "reservationCents": 5 }))
+            .await;
+        let (one, other) = (w.working(None).await, w.working(None).await);
+        assert_eq!(w.admits(&one).await, Admission::Yes);
+        assert_eq!(w.admits(&other).await, Admission::Later);
+        store.wait_for_money(other.id).await.unwrap();
+        assert_eq!(store.begin_due_retries(now()).await.unwrap(), 0);
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'failed' WHERE id = ?",
+            &[&one.id.to_string()],
+        )
+        .await;
+        let usage = json!({ "costUsd": 0.01, "billingType": "metered_api" });
+        run_costs::keep_and_book(store, one.id, &usage).await;
+        assert_eq!(store.begin_due_retries(now()).await.unwrap(), 1);
     }
 }

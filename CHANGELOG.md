@@ -8,8 +8,9 @@
   before the end, then a stop with a question to the board, and after a raise or in the
   next month work goes on. An answer to a used-up budget says `raise_budget_and_resume`
   with an amount, or `keep_paused`.
-- Until now the limit of an agent counted only for the runs of its timer. It counts for
-  all of them after this update, so look at the limits of your agents first.
+- Until now the limit of an agent, and one of the company set with
+  `budget policy-upsert`, counted only for the runs of a timer. They count for all runs
+  after this update, so look at them first.
 - Agents that work over ACP (`engine: "acp"`) use the model and effort of their
   settings, which were passed over before. What they cost is booked, also when they
   are stopped. A Codex session that is named in the settings can go on.

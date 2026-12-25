@@ -22,6 +22,11 @@ use super::{
 /// What a run is told that waits for what others hold of a budget.
 pub(super) const RESERVED: &str = "budget_reserved";
 
+/// Why the run after it waits.
+pub(super) const WAITS_FOR_MONEY: &str = "budget_wait";
+/// How long it waits, in minutes, each time that there is none yet.
+const MONEY_WAITS: [i64; 4] = [1, 2, 5, 10];
+
 /// Why a run ended that can be tried again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
@@ -32,7 +37,7 @@ pub enum Ended {
     /// It never began, as its account is used up until then.
     Held(OffsetDateTime),
     /// It never began, as others hold what is left of a budget.
-    ForMoney(OffsetDateTime),
+    ForMoney,
     /// It took as many turns as one run may.
     OutOfTurns,
     /// The server ended, under this name.
@@ -45,7 +50,7 @@ impl Ended {
             Self::Busy(code) | Self::Restarted(code) => code,
             Self::UsedUp(_) => USED_UP,
             Self::Held(_) => WAITS,
-            Self::ForMoney(_) => RESERVED,
+            Self::ForMoney => RESERVED,
             Self::OutOfTurns => "max_turns_exhausted",
         }
     }
@@ -54,7 +59,7 @@ impl Ended {
         match self {
             Self::Busy(_) | Self::UsedUp(_) => Lane::Failure,
             Self::Held(_) => Lane::Wait,
-            Self::ForMoney(_) => Lane::Money,
+            Self::ForMoney => Lane::Money,
             Self::OutOfTurns => Lane::Turns,
             Self::Restarted(_) => Lane::Restart,
         }
@@ -82,7 +87,7 @@ impl Lane {
         match self {
             Self::Failure => "transient_failure",
             Self::Wait => "ai_connection_pool_wait",
-            Self::Money => "budget_wait",
+            Self::Money => WAITS_FOR_MONEY,
             Self::Turns => "max_turns_continuation",
             Self::Restart => "server_restart",
         }
@@ -126,6 +131,7 @@ struct Counts {
     restarts: i64,
     restarts_since: Option<OffsetDateTime>,
     all_restarts: i64,
+    for_money: i64,
 }
 
 impl Counts {
@@ -138,6 +144,7 @@ impl Counts {
             restarts: count("restarts"),
             restarts_since: since.and_then(|at| parse_time("restartsSince", at).ok()),
             all_restarts: count("allRestarts"),
+            for_money: count("forMoney"),
         }
     }
 
@@ -148,6 +155,7 @@ impl Counts {
             "restarts": self.restarts,
             "restartsSince": self.restarts_since.map(fmt_time),
             "allRestarts": self.all_restarts,
+            "forMoney": self.for_money,
         })
     }
 }
@@ -188,7 +196,13 @@ fn next(
             (counts.failures, MOST_FAILURES, at)
         }
         // Nothing was tried, so that nothing is counted.
-        Ended::Held(until) | Ended::ForMoney(until) => (1, 1, until.max(now)),
+        Ended::Held(until) => (1, 1, until.max(now)),
+        Ended::ForMoney => {
+            let last = MONEY_WAITS.len() - 1;
+            let which = usize::try_from(counts.for_money).map_or(last, |which| which.min(last));
+            counts.for_money += 1;
+            (1, 1, now + Duration::minutes(MONEY_WAITS[which]))
+        }
         Ended::OutOfTurns => {
             let asked = &settings["heartbeat"]["maxTurnContinuation"];
             if asked["enabled"] == json!(false) {
@@ -801,5 +815,17 @@ mod tests {
             at += Duration::minutes(15);
         }
         assert_eq!(times, MOST_RESTARTS_IN_ALL);
+    }
+
+    #[test]
+    fn who_waits_for_money_looks_less_and_less_often() {
+        let mut counts = Counts::default();
+        let mut waits = Vec::new();
+        for _ in 0..5 {
+            let next = next(Ended::ForMoney, &json!({}), &mut counts, NOW, 0.5);
+            waits.push((next.unwrap().at - NOW).whole_minutes());
+            counts = Counts::read(&counts.shown());
+        }
+        assert_eq!(waits, [1, 2, 5, 10, 10]);
     }
 }
