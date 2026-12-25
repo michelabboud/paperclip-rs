@@ -896,8 +896,10 @@ pub(crate) mod tests {
         // Where people sign in there is no local operator.
         let agent = w.at_work(task, &local).await;
         assert_eq!(status_of(w.ran_for(&agent, duty, "").await), 200);
-        let config = crate::config::Config::from_getter(|key| {
-            (key == "PAPERCLIP_DEPLOYMENT_MODE").then(|| "authenticated".to_owned())
+        let config = crate::config::Config::from_getter(|key| match key {
+            "PAPERCLIP_DEPLOYMENT_MODE" => Some("authenticated".to_owned()),
+            "PAPERCLIP_SIGNING_SECRET" => Some("w430-test-signing-secret".to_owned()),
+            _ => None,
         });
         let mut state = w.state.clone();
         state.config = config.unwrap();
