@@ -35,11 +35,12 @@ use crate::services::authorization::{
     redact_issue_references, require_read_scope, require_readable_issue, require_readable_run,
     retain_readable_issues,
 };
+use crate::services::task_blockers::{self, Blockers};
 use crate::services::trust_preset::{
     IssueTrustContext, WriteTrust, resolve_document_write_source_trust,
 };
 use crate::services::workspace_policy::{self, SentWorkspace, task_workspace_change};
-use crate::services::{heartbeat, task_blockers, task_wakes};
+use crate::services::{heartbeat, task_wakes};
 
 type HandlerResult = Result<Response, ApiError>;
 
@@ -658,6 +659,30 @@ fn refuse_to_block() -> ApiError {
     ApiError::forbidden("A run that is not trusted cannot decide what a task waits for")
 }
 
+fn refuse_to_resume() -> ApiError {
+    ApiError::forbidden("A run that is not trusted cannot reopen or resume tasks")
+}
+
+/// Refuse what a run without trust may not do to a task.
+async fn require_trust_of(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    refused: fn() -> ApiError,
+) -> Result<(), ApiError> {
+    let context = IssueTrustContext {
+        issue_id: issue.id,
+        company_id: issue.company_id,
+        project_id: issue.project_id,
+    };
+    let trust = resolve_document_write_source_trust(&state.store, &context, actor).await;
+    let trust = trust.map_err(|deny| ApiError::forbidden(deny.detail))?;
+    match trust.source_trust {
+        Some(_) => Err(refused()),
+        None => Ok(()),
+    }
+}
+
 async fn create_issue_inner(
     state: &AppState,
     actor: &Actor,
@@ -740,13 +765,12 @@ async fn create_issue_inner(
         }
     }
     let blockers = match &body.blocked_by_issue_ids {
-        Some(names) => task_blockers::named(state, actor, company_id, names).await?,
-        None => vec![],
+        Some(names) => task_blockers::wanted(state, actor, company_id, None, names).await?,
+        None => Blockers::default(),
     };
     if status == Some(IssueStatus::InProgress) {
         let has_assignee = assignee_agent_id.is_some() || assignee_user_id.is_some();
-        let named = Some(blockers.as_slice());
-        task_blockers::may_begin(state, company_id, None, named, has_assignee).await?;
+        task_blockers::may_begin(blockers.is_waiting, has_assignee)?;
     }
     // H5 (route-level, defense in depth with the store): a board actor
     // assigning an issue must name a same-company agent.
@@ -792,7 +816,7 @@ async fn create_issue_inner(
         }
         _ => None,
     };
-    if source_trust.is_some() && !blockers.is_empty() {
+    if source_trust.is_some() && !blockers.named.is_empty() {
         return Err(refuse_to_block());
     }
     let issue = state
@@ -810,7 +834,7 @@ async fn create_issue_inner(
                 priority,
                 assignee_agent_id,
                 assignee_user_id,
-                blocked_by_issue_ids: blockers.clone(),
+                blocked_by_issue_ids: blockers.named.clone(),
             },
             &IssueCreator {
                 private,
@@ -838,9 +862,8 @@ async fn create_issue_inner(
     });
     let entity = ("issue", issue.id);
     note_change(state, actor, company_id, action, entity, &details).await;
-    if !blockers.is_empty() {
-        let added: Vec<_> = blockers.iter().collect();
-        task_blockers::file(state, actor, &issue, &blockers, [&added, &[]]).await;
+    if !blockers.named.is_empty() {
+        task_blockers::file(state, actor, &issue, &blockers).await;
     }
     // RS1: sync title + description references for the new issue.
     let synced = sync_issue_title_description(state, &issue).await;
@@ -942,9 +965,7 @@ async fn change_issue(
         && let Some(comment) = comment
     {
         // That is allowed on more tasks than changing them.
-        let ready = ready_comment(&state, &actor, &issue, comment).await?;
-        let takes_up = ready.takes_up(&state, &actor, &issue).await?;
-        let said = file_comment(&state, &actor, &issue, ready, takes_up).await?;
+        let said = speak(&state, &actor, &issue, comment).await?;
         let now = state.store.get_issue(id).await?;
         let mut value = issue_value(&state, &actor, &now).await?;
         value["comment"] = said;
@@ -1008,20 +1029,14 @@ async fn change_issue(
     let status = parse_status(body.status.as_deref())?;
     let blockers = match &body.blocked_by_issue_ids {
         Some(names) => {
-            let context = IssueTrustContext {
-                issue_id: id,
-                company_id: issue.company_id,
-                project_id: issue.project_id,
-            };
-            let trust = resolve_document_write_source_trust(&state.store, &context, &actor).await;
-            let trust = trust.map_err(|deny| ApiError::forbidden(deny.detail))?;
-            if trust.source_trust.is_some() {
-                return Err(refuse_to_block());
-            }
-            Some(task_blockers::named(&state, &actor, issue.company_id, names).await?)
+            require_trust_of(&state, &actor, &issue, refuse_to_block).await?;
+            let wanted = task_blockers::wanted(&state, &actor, issue.company_id, Some(id), names);
+            Some(wanted.await?)
         }
         None => None,
     };
+    let was_waiting = state.store.waits_for_tasks(issue.company_id, id).await?;
+    let is_waiting = blockers.as_ref().map_or(was_waiting, |b| b.is_waiting);
     // Setting one assignee kind clears the other (single-assignee rule),
     // unless the body explicitly sets the other field itself.
     let mut assignee_agent_id = if user_present {
@@ -1084,17 +1099,14 @@ async fn change_issue(
     if let Some(next) = status.filter(|next| *next != issue.status) {
         if next == IssueStatus::InProgress {
             let has_assignee = aim.assignee_agent_id.is_some() || aim.assignee_user_id.is_some();
-            let (company, named) = (issue.company_id, blockers.as_deref());
-            task_blockers::may_begin(&state, company, Some(id), named, has_assignee).await?;
+            task_blockers::may_begin(is_waiting, has_assignee)?;
         }
         // What takes a task up again by a comment is refused here as well.
         let is_blocked = issue.status == IssueStatus::Blocked;
         let is_reopened = issue.status.is_terminal() && !next.is_terminal();
         if matches!(actor, Actor::Agent { .. }) && (is_blocked || is_reopened) {
-            let (store, company) = (&state.store, issue.company_id);
-            let waits =
-                is_blocked && blockers.is_none() && store.waits_for_tasks(company, id).await?;
-            may_resume(&state, &issue, waits, false).await?;
+            require_trust_of(&state, &actor, &issue, refuse_to_resume).await?;
+            may_resume(&state, &issue, is_blocked && is_waiting, false).await?;
         }
     }
     let said = match comment {
@@ -1105,15 +1117,26 @@ async fn change_issue(
                 Actor::Agent { .. } => &issue,
                 _ => &aim,
             };
-            let waits_now = blockers.as_ref().is_some_and(|named| !named.is_empty());
             let mut takes_up = false;
-            if ready.asks_for_more() || (status.is_none() && !waits_now) {
-                takes_up = ready.takes_up(&state, &actor, of).await? && status.is_none();
+            if ready.asks_for_more() || status.is_none() {
+                let takes = ready.takes_up(&state, &actor, of, is_waiting);
+                takes_up = takes.await? && status.is_none();
             }
+            state
+                .store
+                .check_comment(&ready.of(&issue))
+                .await
+                .map_err(comment_refused)?;
             Some((ready, takes_up))
         }
         None => None,
     };
+    // Nothing is refused from here on that could have been before.
+    if let Some((ready, _)) = &said
+        && ready.interrupt
+    {
+        interrupt(&state, &actor, &issue).await?;
+    }
     let has_other_fields = body.title.is_some()
         || body.description.is_some()
         || priority.is_some()
@@ -1161,10 +1184,11 @@ async fn change_issue(
                 Actor::Agent { run_id, .. } => *run_id,
                 _ => None,
             };
-            stop_run(&state, &actor, &issue, agent, except, TaskStop::Reassigned).await?;
+            let why = TaskStop::Reassigned;
+            stop_run(&state, &actor, &issue, Some(agent), except, why).await?;
         }
-        if let Some(named) = &blockers {
-            task_blockers::set(&state, &actor, &issue, named).await?;
+        if let Some(blockers) = &blockers {
+            task_blockers::save(&state, &actor, &issue, blockers).await?;
         }
         if status == Some(IssueStatus::Cancelled) {
             // The outgoing assignee can still be running after releasing checkout.
@@ -1275,13 +1299,17 @@ async fn change_issue(
     // RS1: re-sync title + description references after update.
     let synced = sync_issue_title_description(&state, &updated).await;
     task_wakes::changed(&state, &actor, &issue, &updated).await;
-    synced?;
+    if was_waiting && !is_waiting {
+        task_wakes::let_go(&state, &actor, &updated).await;
+    }
     let said = match said {
         Some((ready, takes_up)) => {
             Some(file_comment(&state, &actor, &updated, ready, takes_up).await?)
         }
         None => None,
     };
+    // Said by now, whatever became of the references.
+    synced?;
     let updated = match &said {
         Some(_) => state.store.get_issue(id).await?,
         None => updated,
@@ -1297,17 +1325,24 @@ async fn change_issue(
     Ok(json_response(StatusCode::OK, value))
 }
 
+/// Stop the run that is at work on a task, so that what is said now is heard at
+/// once.
+async fn interrupt(state: &AppState, actor: &Actor, issue: &Issue) -> Result<(), ApiError> {
+    let (agent, why) = (issue.assignee_agent_id, TaskStop::Interrupted);
+    stop_run(state, actor, issue, agent, None, why).await
+}
+
 /// Stop what an agent does on a task, and file that.
 async fn stop_run(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
-    agent: Uuid,
+    agent: Option<Uuid>,
     except: Option<Uuid>,
     why: TaskStop,
 ) -> Result<(), ApiError> {
     let (store, company) = (&state.store, issue.company_id);
-    let stopped = store.stop_run_of_task(company, issue.id, Some(agent), except, why);
+    let stopped = store.stop_run_of_task(company, issue.id, agent, except, why);
     let Some(run) = stopped.await? else {
         return Ok(());
     };
@@ -1764,15 +1799,12 @@ async fn takes_up_again(
     issue: &Issue,
     (reopen, resume): (bool, bool),
     is_trusted: bool,
+    is_waiting: bool,
 ) -> Result<bool, ApiError> {
     let is_blocked = issue.status == IssueStatus::Blocked;
     let rests = is_blocked || issue.status.is_terminal();
     let is_chat = issue.conversation_agent_id.is_some();
-    let waits = is_blocked
-        && state
-            .store
-            .waits_for_tasks(issue.company_id, issue.id)
-            .await?;
+    let waits = is_blocked && is_waiting;
     let is_asked = (reopen || resume) && !is_chat;
     let Actor::Agent { agent_id, .. } = actor else {
         if resume && !is_chat {
@@ -1791,9 +1823,7 @@ async fn takes_up_again(
         return Ok(false);
     }
     if !is_trusted {
-        return Err(ApiError::forbidden(
-            "A run that is not trusted cannot reopen or resume tasks",
-        ));
+        return Err(refuse_to_resume());
     }
     may_resume(state, issue, waits, resume).await?;
     if issue.assignee_agent_id.is_none() {
@@ -1880,14 +1910,43 @@ async fn create_comment(
 async fn say(state: AppState, actor: Actor, id: String, body: CommentBody) -> HandlerResult {
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
-    let ready = ready_comment(&state, &actor, &issue, body).await?;
-    let takes_up = ready.takes_up(&state, &actor, &issue).await?;
-    let said = file_comment(&state, &actor, &issue, ready, takes_up).await?;
+    let said = speak(&state, &actor, &issue, body).await?;
     Ok(json_response(StatusCode::CREATED, said))
+}
+
+/// Say something on a task and change nothing else.
+async fn speak(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    body: CommentBody,
+) -> Result<Value, ApiError> {
+    let ready = ready_comment(state, actor, issue, body).await?;
+    let store = &state.store;
+    let is_waiting = store.waits_for_tasks(issue.company_id, issue.id).await?;
+    let takes_up = ready.takes_up(state, actor, issue, is_waiting).await?;
+    if ready.interrupt {
+        // A run is stopped only for what can be said.
+        let could = store.check_comment(&ready.of(issue)).await;
+        could.map_err(comment_refused)?;
+        interrupt(state, actor, issue).await?;
+    }
+    file_comment(state, actor, issue, ready, takes_up).await
+}
+
+fn comment_refused(err: StoreError) -> ApiError {
+    match err {
+        StoreError::InvalidData(field, why) if field == "attachment" => validation(why),
+        err => err.into(),
+    }
 }
 
 /// A comment that may be made, with who makes it.
 struct ReadyComment {
+    agent: Option<Uuid>,
+    user: Option<String>,
+    /// The person an agent speaks for.
+    on_behalf_of: Option<String>,
     text: String,
     files: Vec<Uuid>,
     client_request_id: Option<String>,
@@ -1909,10 +1968,26 @@ impl ReadyComment {
         state: &AppState,
         actor: &Actor,
         issue: &Issue,
+        is_waiting: bool,
     ) -> Result<bool, ApiError> {
         let asked = (self.reopen, self.resume);
         let is_trusted = self.trust.source_trust.is_none();
-        takes_up_again(state, actor, issue, asked, is_trusted).await
+        takes_up_again(state, actor, issue, asked, is_trusted, is_waiting).await
+    }
+
+    fn of<'a>(&'a self, issue: &Issue) -> NewComment<'a> {
+        NewComment {
+            company: issue.company_id,
+            issue: issue.id,
+            agent: self.agent,
+            user: self.user.as_deref(),
+            run: self.trust.created_by_run_id,
+            body: &self.text,
+            client_request_id: self.client_request_id.as_deref(),
+            source_trust: self.trust.source_trust.as_ref(),
+            on_behalf_of: self.on_behalf_of.as_deref(),
+            files: &self.files,
+        }
     }
 }
 
@@ -1930,6 +2005,15 @@ async fn ready_comment(
     if body.interrupt && !matches!(actor, Actor::Board { .. }) {
         return Err(ApiError::forbidden(
             "Only board users can interrupt active runs from issue comments",
+        ));
+    }
+    // Else its run would be stopped, and none begin that hears this.
+    if body.interrupt
+        && let Some(agent) = issue.assignee_agent_id
+        && !task_wakes::may_speak_for(state, actor, issue, agent).await
+    {
+        return Err(ApiError::forbidden(
+            "Only who takes part in a private task can interrupt its run",
         ));
     }
     let files = files_in(body.attachment_ids.as_ref())?;
@@ -2023,7 +2107,25 @@ async fn ready_comment(
         project_id: issue.project_id,
     };
     let trust = resolve_document_write_source_trust(&state.store, &context, actor).await;
+    let (agent, user, on_behalf_of) = match actor {
+        Actor::Agent {
+            agent_id,
+            responsible_user_id,
+            ..
+        } => {
+            // Run-identity step 1 (D1): `"unknown"` is not a person.
+            let person = responsible_user_id.trim();
+            let is_nobody = ["", "unknown", crate::auth::EVERYBODY].contains(&person);
+            let person = (!is_nobody).then(|| person.to_owned());
+            (Some(*agent_id), None, person)
+        }
+        Actor::Board { .. } => (None, Some(board_user_id(actor)), None),
+        Actor::None => return Err(ApiError::unauthorized("authentication required")),
+    };
     Ok(ReadyComment {
+        agent,
+        user,
+        on_behalf_of,
         text,
         files,
         client_request_id: body.client_request_id,
@@ -2043,63 +2145,15 @@ async fn file_comment(
     ready: ReadyComment,
     takes_up: bool,
 ) -> Result<Value, ApiError> {
-    let (author_agent_id, author_user_id) = match actor {
-        Actor::Agent { agent_id, .. } => (Some(*agent_id), None),
-        Actor::Board { .. } => (None, Some(board_user_id(actor))),
-        Actor::None => return Err(ApiError::unauthorized("authentication required")),
-    };
-    let author_user_ref = author_user_id.as_deref();
-    // Z1 on-behalf attribution (contract pin 3d): agent actors
-    // stamp their responsible user (trimmed-nonempty else
-    // None); board stamps None. `author_type` is store-derived
-    // inside the attributed INSERT — the route passes nothing.
-    let on_behalf_of_user_id: Option<&str> = match actor {
-        Actor::Agent {
-            responsible_user_id,
-            ..
-        } => {
-            let trimmed = responsible_user_id.trim();
-            // Run-identity step 1 (D1): `"unknown"` is not a person.
-            if ["", "unknown", crate::auth::EVERYBODY].contains(&trimmed) {
-                None
-            } else {
-                Some(trimmed)
-            }
-        }
-        _ => None,
-    };
-    let comment_id = state
+    let made = state
         .store
-        .create_comment_with_files(&NewComment {
-            company: issue.company_id,
-            issue: issue.id,
-            agent: author_agent_id,
-            user: author_user_ref,
-            run: ready.trust.created_by_run_id,
-            body: &ready.text,
-            client_request_id: ready.client_request_id.as_deref(),
-            source_trust: ready.trust.source_trust.as_ref(),
-            on_behalf_of: on_behalf_of_user_id,
-            files: &ready.files,
-        })
-        .await
-        .map_err(|err| match err {
-            StoreError::InvalidData(field, why) if field == "attachment" => validation(why),
-            err => err.into(),
-        })?;
+        .create_comment_with_files(&ready.of(issue))
+        .await;
+    let comment_id = made.map_err(comment_refused)?;
     let details = json!({ "commentId": comment_id, "identifier": issue.identifier });
     let entity = ("issue", issue.id);
     let (company_id, action) = (issue.company_id, "issue.comment_added");
     note_change(state, actor, company_id, action, entity, &details).await;
-    if ready.interrupt
-        && let Some(agent) = issue.assignee_agent_id
-    {
-        // It is said by now, and has to reach somebody also when this fails.
-        let stopped = stop_run(state, actor, issue, agent, None, TaskStop::Interrupted);
-        if let Err(err) = stopped.await {
-            tracing::error!(?err, issue = %issue.id, "a run was not interrupted for a comment");
-        }
-    }
     let taken_up_from = match takes_up {
         true => take_up_again(state, actor, issue).await,
         false => None,
@@ -3517,7 +3571,10 @@ pub(crate) async fn redact_entry_places(
         .iter_mut()
         .map(|row| row.get_mut("details").map(Value::take).unwrap_or_default())
         .collect();
-    let redacted = redact_issue_references(&state.store, actor, company_id, &mut details).await;
+    let mut redacted = redact_issue_references(&state.store, actor, company_id, &mut details).await;
+    if redacted.is_ok() {
+        redacted = task_blockers::drop_hidden(state, actor, company_id, &mut details).await;
+    }
     for (row, details) in rows.iter_mut().zip(details) {
         row["details"] = details;
     }
@@ -5586,8 +5643,12 @@ pub(crate) mod tests {
         assert_eq!(w.words(task).await.len(), 3);
 
         // Nothing is saved when a part of it is refused.
-        let far = json!({ "title": "New", "comment": "x", "attachmentIds": ["y"] });
+        let far = json!({ "title": "New", "comment": "x", "attachmentIds": [Uuid::now_v7()] });
         assert!(w.tries(&w.ann, task, far).await.is_err());
+        let once = json!({ "comment": "Once.", "commentClientRequestId": "a" });
+        w.alters(&w.ann, task, once).await;
+        let twice = json!({ "title": "New", "comment": "Once.", "commentClientRequestId": "a" });
+        assert_eq!(status_of(w.tries(&w.ann, task, twice).await), 409);
         for alone in [
             json!({ "title": "New", "attachmentIds": [] }),
             json!({ "title": "New", "resume": true }),
@@ -5597,7 +5658,7 @@ pub(crate) mod tests {
         }
         let now = w.state.store.get_issue(task).await.unwrap();
         assert_eq!(now.title, "Fix it");
-        assert_eq!(w.words(task).await.len(), 3);
+        assert_eq!(w.words(task).await.len(), 4);
 
         // An agent may talk on more tasks than it may change.
         let other = w.files_task(&w.ann, json!({ "title": "Other" })).await;
@@ -5671,9 +5732,11 @@ pub(crate) mod tests {
         assert_eq!(status_of(w.tries(&w.ann, then, begin.clone()).await), 422);
         assert_eq!(status_of(w.tries(&w.ann, first, begin).await), 422);
         for wrong in [json!([then]), json!([first]), json!([Uuid::nil()])] {
-            let wrong = json!({ "blockedByIssueIds": wrong, "title": "New" });
+            let wrong = json!({ "blockedByIssueIds": wrong, "title": "New", "comment": "x" });
             assert_eq!(status_of(w.tries(&w.ann, first, wrong).await), 422);
         }
+        assert_eq!(store.get_issue(first).await.unwrap().title, "First");
+        assert!(w.words(first).await.is_empty());
 
         // One that Ann may not see stays when she says what it waits for.
         let secret = json!({ "title": "Secret", "visibility": "private" });
@@ -5684,10 +5747,64 @@ pub(crate) mod tests {
         w.alters(&w.ann, then, json!({ "blockedByIssueIds": [] }))
             .await;
         assert_eq!(store.blockers_of(w.company, then).await.unwrap(), [secret]);
+        let begin = json!({ "status": "in_progress", "blockedByIssueIds": [] });
+        assert_eq!(status_of(w.tries(&w.ann, then, begin).await), 422);
         w.alters(&w.ben, then, json!({ "blockedByIssueIds": [first] }))
             .await;
+        // The feed names it only to those who see it.
+        let task = store.get_issue(then).await.unwrap();
+        for (who, sees) in [(&w.ann, false), (&w.ben, true)] {
+            let feed = read_issue_recent_activity(&w.state, who, &task, 50);
+            let feed = json!(feed.await.unwrap()).to_string();
+            assert!(feed.contains("issue.blockers_updated"));
+            assert_eq!(feed.contains(&secret.to_string()), sees, "{feed}");
+        }
         w.alters(&w.ann, first, json!({ "status": "done" })).await;
         assert_eq!(w.awaits(then).await, ["issue_blockers_resolved"]);
+
+        // One that nobody has to wait for any more goes on as well.
+        let gone = w.files_task(&w.ann, json!({ "title": "Gone" })).await;
+        let last = json!({
+            "title": "Last", "assigneeAgentId": w.writer, "blockedByIssueIds": [gone],
+        });
+        let last = w.files_task(&w.ann, last).await;
+        w.alters(&w.ann, gone, json!({ "status": "cancelled" }))
+            .await;
+        assert!(w.awaits(last).await.is_empty());
+        w.alters(&w.ann, last, json!({ "blockedByIssueIds": [] }))
+            .await;
+        assert_eq!(w.awaits(last).await, ["issue_blockers_resolved"]);
+    }
+
+    #[tokio::test]
+    async fn an_agent_does_not_take_up_what_it_may_not() {
+        let w = World::new().await;
+        let first = w.files_task(&w.ann, json!({ "title": "First" })).await;
+        let given = json!({ "title": "Then", "assigneeAgentId": w.writer });
+        let then = w.files_task(&w.ann, given).await;
+        let agent = w.works_for_ann(then).await;
+        let waits = json!({ "status": "blocked", "blockedByIssueIds": [first] });
+        w.alters(&agent, then, waits).await;
+        for go_on in [
+            json!({ "status": "todo" }),
+            json!({ "status": "todo", "blockedByIssueIds": [first] }),
+        ] {
+            assert_eq!(status_of(w.tries(&agent, then, go_on).await), 409);
+        }
+        let free = json!({ "status": "todo", "blockedByIssueIds": [] });
+        w.alters(&agent, then, free).await;
+        assert_eq!(w.status_now(then).await, IssueStatus::Todo);
+
+        w.alters(&agent, then, json!({ "status": "done" })).await;
+        let bounded = json!({ "authorizationPolicy": {
+            "trustPreset": "low_trust_review",
+            "trustBoundary": { "companyId": w.company, "issueIds": [then] },
+        } });
+        w.run("UPDATE agents SET permissions = ?", &[&bounded.to_string()])
+            .await;
+        let open = json!({ "status": "todo" });
+        assert_eq!(status_of(w.tries(&agent, then, open).await), 403);
+        assert_eq!(w.status_now(then).await, IssueStatus::Done);
     }
 
     #[tokio::test]
