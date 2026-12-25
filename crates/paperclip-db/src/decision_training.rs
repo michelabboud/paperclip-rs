@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use paperclip_domain::redaction::{redact_text, redact_value};
 use serde_json::{Map, Value, json};
 use sqlx::any::AnyRow;
 use sqlx::{AnyConnection, Row};
@@ -60,6 +61,8 @@ pub struct TrainingSource {
     pub kind: TrainingKind,
     pub id: Uuid,
     pub issue: Uuid,
+    /// The address of a repository without what may be a login.
+    pub shown_address: fn(&str) -> String,
 }
 
 /// What was known then.
@@ -68,6 +71,8 @@ pub struct Captured {
     pub cutoff_at: String,
     pub outcome: Option<String>,
     pub snapshot: Value,
+    /// The execution workspace that something about the code is from.
+    pub workspace: Option<Uuid>,
 }
 
 /// Which examples are wanted.
@@ -89,6 +94,8 @@ pub struct TrainingExample {
     pub notes: String,
     /// As it is told.
     pub example: Value,
+    /// See [`Captured::workspace`].
+    pub workspace: Option<Uuid>,
     pub issue_title: String,
     pub issue_identifier: Option<String>,
 }
@@ -152,10 +159,9 @@ async fn google_runs_on(
         "WITH google (id) AS ({}) SELECT r.id FROM heartbeat_runs r \
          WHERE r.company_id = ? AND r.issue_id = ? AND EXISTS (SELECT 1 FROM google) \
            AND ({} OR EXISTS (SELECT 1 FROM heartbeat_runs s \
-             WHERE s.company_id = r.company_id AND s.agent_id = r.agent_id \
-               AND (s.session_id_before IN (r.session_id_before, r.session_id_after) \
+             WHERE (s.session_id_before IN (r.session_id_before, r.session_id_after) \
                  OR s.session_id_after IN (r.session_id_before, r.session_id_after)) \
-               AND {}))",
+               AND +s.company_id = r.company_id AND +s.agent_id = r.agent_id AND {}))",
         google_connections(),
         used("r"),
         used("s")
@@ -223,17 +229,6 @@ fn leave_out_google(snapshot: &mut Value, runs: &BTreeSet<String>, is_question: 
             }
         }
     }
-}
-
-/// A repository without a name or a key that somebody wrote into its address.
-fn plain_address(address: &str) -> String {
-    let Some((scheme, rest)) = address.split_once("://") else {
-        return address.to_owned();
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (host, path) = rest.split_at(end);
-    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-    format!("{scheme}://{host}{path}")
 }
 
 /// The first commit that is named somewhere in here.
@@ -365,7 +360,8 @@ async fn comments_on(
 ) -> StoreResult<Vec<Value>> {
     let rows = sqlx::query(
         "SELECT id, author_type, author_agent_id, author_user_id, created_by_run_id, body, \
-         presentation, metadata, deleted_at, created_at, updated_at FROM issue_comments \
+         presentation, metadata, source_trust, deleted_at, created_at, updated_at \
+         FROM issue_comments \
          WHERE company_id = ? AND issue_id = ? AND created_at <= ? ORDER BY created_at, id",
     )
     .bind(source.company.to_string())
@@ -394,8 +390,12 @@ async fn comments_on(
                 ],
             )?;
             comment.insert("issueId".to_owned(), json!(source.issue));
-            for key in ["presentation", "metadata"] {
-                comment.insert(key.to_owned(), json_in(row, key)?);
+            for (column, key) in [
+                ("presentation", "presentation"),
+                ("metadata", "metadata"),
+                ("source_trust", "sourceTrust"),
+            ] {
+                comment.insert(key.to_owned(), json_in(row, column)?);
             }
             Ok(Value::Object(comment))
         })
@@ -423,7 +423,7 @@ async fn runs_on(
     let rows = sqlx::query(
         "SELECT id, agent_id, invocation_source, trigger_detail, status, started_at, finished_at, \
          error, error_code, CAST(exit_code AS TEXT) AS exit_code, responsible_user_id, \
-         usage_json, result_json, stdout_excerpt, stderr_excerpt, context_snapshot, created_at, \
+         usage_json, result_json, context_snapshot, created_at, \
          updated_at FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? \
            AND started_at IS NOT NULL AND started_at <= ? AND updated_at <= ? \
          ORDER BY started_at, id",
@@ -446,17 +446,17 @@ async fn runs_on(
                     ("status", "status"),
                     ("started_at", "startedAt"),
                     ("finished_at", "finishedAt"),
-                    ("error", "error"),
                     ("error_code", "errorCode"),
                     ("responsible_user_id", "responsibleUserId"),
-                    ("stdout_excerpt", "stdoutExcerpt"),
-                    ("stderr_excerpt", "stderrExcerpt"),
                     ("created_at", "createdAt"),
                     ("updated_at", "updatedAt"),
                 ],
             )?;
             let code = opt_text(row, "exit_code")?.and_then(|code| code.parse::<i64>().ok());
             run.insert("exitCode".to_owned(), json!(code));
+            // It leaves the house, so what looks like a key is left out.
+            let error = opt_text(row, "error")?;
+            run.insert("error".to_owned(), json!(error.as_deref().map(redact_text)));
             run.insert("usageJson".to_owned(), json_in(row, "usage_json")?);
             let mut result = json_in(row, "result_json")?;
             if let Some(result) = result.as_object_mut() {
@@ -464,22 +464,31 @@ async fn runs_on(
                 result.remove("sessionId");
                 result.remove("session_id");
             }
-            run.insert("resultJson".to_owned(), result);
+            run.insert("resultJson".to_owned(), redact_value(&result));
             let commit = commit_in(&json_in(row, "context_snapshot")?);
             Ok((Value::Object(run), commit))
         })
         .collect()
 }
 
-/// The code that was worked on: address, branch and a commit somebody named.
+/// The code that was worked on.
+#[derive(Default)]
+struct Code {
+    address: Option<String>,
+    branch: Option<String>,
+    /// One that somebody named.
+    commit: Option<String>,
+    workspace: Option<Uuid>,
+}
+
 async fn code_on(
     conn: &mut AnyConnection,
     source: TrainingSource,
     project: Option<Uuid>,
     until: &str,
-) -> StoreResult<(Option<String>, Option<String>, Option<String>)> {
+) -> StoreResult<Code> {
     let own = sqlx::query(
-        "SELECT repo_url, COALESCE(branch_name, base_ref) AS ref, metadata_json AS metadata \
+        "SELECT id, repo_url, COALESCE(branch_name, base_ref) AS ref, metadata_json AS metadata \
          FROM execution_workspaces WHERE company_id = ? AND source_issue_id = ? \
            AND opened_at <= ? AND last_used_at <= ? AND updated_at <= ? \
          ORDER BY last_used_at DESC, id DESC LIMIT 1",
@@ -508,17 +517,17 @@ async fn code_on(
         }
         None => None,
     };
-    let (mut address, mut branch, mut commit) = (None, None, None);
-    for row in [own, shared].iter().flatten() {
-        address = address.or(opt_text(row, "repo_url")?);
-        branch = branch.or(opt_text(row, "ref")?);
-        commit = commit.or(commit_in(&json_in(row, "metadata")?));
+    let mut code = Code::default();
+    if let Some(own) = &own {
+        code.workspace = Some(super::parse_uuid("id", &text(own, "id")?)?);
     }
-    Ok((
-        address.map(|address| plain_address(&address)),
-        branch,
-        commit,
-    ))
+    for row in [own, shared].iter().flatten() {
+        code.address = code.address.or(opt_text(row, "repo_url")?);
+        code.branch = code.branch.or(opt_text(row, "ref")?);
+        code.commit = code.commit.or(commit_in(&json_in(row, "metadata")?));
+    }
+    code.address = code.address.map(|address| (source.shown_address)(&address));
+    Ok(code)
 }
 
 async fn capture_on(conn: &mut AnyConnection, source: TrainingSource) -> StoreResult<Captured> {
@@ -531,15 +540,14 @@ async fn capture_on(conn: &mut AnyConnection, source: TrainingSource) -> StoreRe
     let until = decided.cutoff_at;
     let comments = comments_on(conn, source, &until).await?;
     let runs = runs_on(conn, source, &until).await?;
-    let (address, branch, workspace_commit) =
-        code_on(conn, source, issue.project_id, &until).await?;
+    let code = code_on(conn, source, issue.project_id, &until).await?;
 
     let exact = decided.run.and_then(|id| {
         let run = runs.iter().find(|(run, _)| run["id"] == json!(id));
         run?.1.clone()
     });
     let nearest = runs.iter().rev().find_map(|(_, commit)| commit.clone());
-    let (commit, how) = match (exact, nearest, workspace_commit) {
+    let (commit, how) = match (exact, nearest, code.commit) {
         (Some(commit), _, _) => (Some(commit), "exact"),
         (_, Some(commit), _) => (Some(commit), "nearest_run"),
         (_, _, Some(commit)) => (Some(commit), "workspace"),
@@ -568,7 +576,12 @@ async fn capture_on(conn: &mut AnyConnection, source: TrainingSource) -> StoreRe
             "actor": decided.actor,
             "outcome": decided.outcome,
         },
-        "code": { "repoUrl": address, "ref": branch, "commitSha": commit, "resolution": how },
+        "code": {
+            "repoUrl": code.address,
+            "ref": code.branch,
+            "commitSha": commit,
+            "resolution": how,
+        },
     });
     let google = google_runs_on(conn, source.company, &source.issue.to_string()).await?;
     let is_question = source.kind == TrainingKind::Interaction
@@ -578,6 +591,7 @@ async fn capture_on(conn: &mut AnyConnection, source: TrainingSource) -> StoreRe
         cutoff_at: until,
         outcome: decided.outcome,
         snapshot,
+        workspace: code.workspace,
     })
 }
 
@@ -627,18 +641,14 @@ async fn replace_on(
         return Ok(false);
     };
     *entry = new.clone();
-    sqlx::query("UPDATE decision_training_examples SET snapshot = ?, updated_at = ? WHERE id = ?")
-        .bind(snapshot.to_string())
-        .bind(fmt_time(now()))
-        .bind(text(row, "id")?)
-        .execute(&mut *conn)
-        .await?;
+    save_snapshot_on(conn, row, &snapshot).await?;
     Ok(true)
 }
 
 const EXAMPLE: &str = "SELECT t.id, t.company_id, t.source_kind, t.source_id, t.issue_id, \
     t.cutoff_at, t.notes, t.notes_history, t.decision_outcome, t.retention_policy, t.snapshot, \
-    t.created_by_user_id, t.created_at, t.updated_at, i.title AS issue_title, \
+    t.created_by_user_id, t.created_at, t.updated_at, t.execution_workspace_id, \
+    i.title AS issue_title, \
     i.identifier AS issue_identifier FROM decision_training_examples t \
     JOIN issues i ON i.id = t.issue_id AND i.company_id = t.company_id";
 
@@ -672,6 +682,9 @@ fn example_from(row: &AnyRow) -> StoreResult<TrainingExample> {
         author: text(row, "created_by_user_id")?,
         notes: text(row, "notes")?,
         example: Value::Object(example),
+        workspace: opt_text(row, "execution_workspace_id")?
+            .map(|id| super::parse_uuid("execution_workspace_id", &id))
+            .transpose()?,
         issue_title: text(row, "issue_title")?,
         issue_identifier: opt_text(row, "issue_identifier")?,
     })
@@ -698,8 +711,8 @@ impl Store {
         let made = sqlx::query(
             "INSERT INTO decision_training_examples (id, company_id, source_kind, source_id, \
              issue_id, cutoff_at, notes, decision_outcome, retention_policy, snapshot, \
-             created_by_user_id, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             created_by_user_id, created_at, updated_at, execution_workspace_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (source_kind, source_id, created_by_user_id) DO NOTHING",
         )
         .bind(id.to_string())
@@ -715,6 +728,7 @@ impl Store {
         .bind(person.to_owned())
         .bind(stamp.clone())
         .bind(stamp)
+        .bind(captured.workspace.map(|id| id.to_string()))
         .execute(&mut *tx)
         .await?;
         if made.rows_affected() == 0 {
@@ -797,17 +811,19 @@ impl Store {
         Ok(found)
     }
 
-    /// Of which company an example is, and who made it.
-    pub async fn training_author(&self, id: Uuid) -> StoreResult<Option<(Uuid, String)>> {
+    /// Of which company and task an example is, and who made it.
+    pub async fn training_author(&self, id: Uuid) -> StoreResult<Option<(Uuid, Uuid, String)>> {
         let row = sqlx::query(
-            "SELECT company_id, created_by_user_id FROM decision_training_examples WHERE id = ?",
+            "SELECT company_id, issue_id, created_by_user_id FROM decision_training_examples \
+             WHERE id = ?",
         )
         .bind(id.to_string())
         .fetch_optional(&self.pool)
         .await?;
         row.map(|row| {
             let company = super::parse_uuid("company_id", &text(&row, "company_id")?)?;
-            Ok((company, text(&row, "created_by_user_id")?))
+            let issue = super::parse_uuid("issue_id", &text(&row, "issue_id")?)?;
+            Ok((company, issue, text(&row, "created_by_user_id")?))
         })
         .transpose()
     }
@@ -882,42 +898,107 @@ impl Store {
             .map(|row| Ok((row.try_get("source_id")?, row.try_get("id")?)))
             .collect()
     }
+}
 
-    /// Take what a run did out of the examples. Says whether it was in one.
-    pub(crate) async fn forget_run_in_training(
-        &self,
-        company: Uuid,
-        run: &str,
-    ) -> StoreResult<bool> {
-        let mut tx = self.begin_write().await?;
-        let rows = sqlx::query(
-            "SELECT t.id, t.snapshot, r.agent_id, r.status, r.started_at, r.finished_at \
-             FROM decision_training_examples t \
-             JOIN heartbeat_runs r ON r.issue_id = t.issue_id AND r.company_id = t.company_id \
-             WHERE t.company_id = ? AND r.id = ?",
-        )
+/// Take what a run did out of the examples, in the same transaction that takes
+/// it out of the run. Says whether it was in one.
+pub(crate) async fn forget_run_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    run: &str,
+) -> StoreResult<bool> {
+    let rows = sqlx::query(
+        "SELECT t.id, t.snapshot, r.agent_id, r.status, r.started_at, r.finished_at \
+         FROM decision_training_examples t \
+         JOIN heartbeat_runs r ON r.issue_id = t.issue_id AND r.company_id = t.company_id \
+         WHERE t.company_id = ? AND r.id = ?",
+    )
+    .bind(company.to_string())
+    .bind(run.to_owned())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut is_changed = false;
+    for row in &rows {
+        let mut known = texts(
+            row,
+            &[
+                ("agent_id", "agentId"),
+                ("status", "status"),
+                ("started_at", "startedAt"),
+                ("finished_at", "finishedAt"),
+            ],
+        )?;
+        known.insert("id".to_owned(), json!(run));
+        let gone = run_without(&Value::Object(known), DELETED);
+        is_changed |= replace_on(conn, row, "runs", run, DELETED, &gone).await?;
+    }
+    Ok(is_changed)
+}
+
+/// Whether an example still has what a run did.
+pub(crate) async fn run_remains_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    run: &str,
+) -> StoreResult<bool> {
+    let sql = format!(
+        "SELECT t.id FROM heartbeat_runs r JOIN decision_training_examples t \
+           ON t.issue_id = r.issue_id AND t.company_id = r.company_id \
+         WHERE r.company_id = ? AND r.id = ? AND EXISTS (SELECT 1 \
+           FROM json_each(t.snapshot, '$.runs') c WHERE json_extract(c.value, '$.id') = r.id \
+             AND json_extract(c.value, '$.{DELETED}') IS NULL) LIMIT 1"
+    );
+    let found: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(company.to_string())
         .bind(run.to_owned())
-        .fetch_all(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
-        let mut is_changed = false;
-        for row in &rows {
-            let mut known = texts(
-                row,
-                &[
-                    ("agent_id", "agentId"),
-                    ("status", "status"),
-                    ("started_at", "startedAt"),
-                    ("finished_at", "finishedAt"),
-                ],
-            )?;
-            known.insert("id".to_owned(), json!(run));
-            let gone = run_without(&Value::Object(known), DELETED);
-            is_changed |= replace_on(&mut tx, row, "runs", run, DELETED, &gone).await?;
+    Ok(found.is_some())
+}
+
+/// Take what a tool was asked for and what it answered out of the examples of
+/// a question. `clean` does it to its payload and its result, and says whether
+/// there was something.
+pub(crate) async fn forget_question_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    question: &str,
+    clean: fn(&mut Value, &mut Value) -> bool,
+) -> StoreResult<()> {
+    let rows = sqlx::query(
+        "SELECT id, snapshot FROM decision_training_examples \
+         WHERE source_kind = 'interaction' AND source_id = ? AND company_id = ?",
+    )
+    .bind(question.to_owned())
+    .bind(company.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    for row in &rows {
+        let mut snapshot = json_in(row, "snapshot")?;
+        let decided = &mut snapshot["decision"]["payload"];
+        let (mut payload, mut result) = (decided["payload"].take(), decided["result"].take());
+        let is_changed = clean(&mut payload, &mut result);
+        decided["payload"] = payload;
+        decided["result"] = result;
+        if is_changed {
+            save_snapshot_on(conn, row, &snapshot).await?;
         }
-        tx.commit().await?;
-        Ok(is_changed)
     }
+    Ok(())
+}
+
+async fn save_snapshot_on(
+    conn: &mut AnyConnection,
+    row: &AnyRow,
+    snapshot: &Value,
+) -> StoreResult<()> {
+    sqlx::query("UPDATE decision_training_examples SET snapshot = ?, updated_at = ? WHERE id = ?")
+        .bind(snapshot.to_string())
+        .bind(fmt_time(now()))
+        .bind(text(row, "id")?)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -929,17 +1010,5 @@ mod tests {
         let named = json!({ "a": [{ "commit": "main" }, { "git": { "headSha": "abc1234" } }] });
         assert_eq!(commit_in(&named).as_deref(), Some("abc1234"));
         assert_eq!(commit_in(&json!({ "commit": "zzzzzzz" })), None);
-    }
-
-    #[test]
-    fn an_address_is_kept_without_its_key() {
-        for (address, plain) in [
-            ("https://me:key@host.test/a@b", "https://host.test/a@b"),
-            ("https://key@host.test", "https://host.test"),
-            ("https://host.test/a", "https://host.test/a"),
-            ("git@host.test:a/b", "git@host.test:a/b"),
-        ] {
-            assert_eq!(plain_address(address), plain);
-        }
     }
 }
