@@ -28,13 +28,21 @@ const CURRENCIES: [&str; 6] = ["USD", "EUR", "GBP", "CAD", "AUD", "CHF"];
 const LONGEST_NAME: usize = 100;
 
 pub fn routes() -> Router<AppState> {
-    let base = "/api/companies/{cid}/costs";
     Router::new()
-        .route(&format!("{base}/subscriptions"), get(report))
-        .route(&format!("{base}/subscriptions/refresh"), post(refresh))
-        .route(&format!("{base}/subscriptions/{{plan}}"), patch(set_price))
-        .route(&format!("{base}/subscriptions/{{plan}}/link"), post(link))
-        .route(&format!("{base}/quota-windows"), get(limits))
+        .route("/api/companies/{cid}/costs/subscriptions", get(report))
+        .route(
+            "/api/companies/{cid}/costs/subscriptions/refresh",
+            post(refresh),
+        )
+        .route(
+            "/api/companies/{cid}/costs/subscriptions/{plan}",
+            patch(set_price),
+        )
+        .route(
+            "/api/companies/{cid}/costs/subscriptions/{plan}/link",
+            post(link),
+        )
+        .route("/api/companies/{cid}/costs/quota-windows", get(limits))
 }
 
 /// Who asks, and whether they belong to the company. Who runs the server can
