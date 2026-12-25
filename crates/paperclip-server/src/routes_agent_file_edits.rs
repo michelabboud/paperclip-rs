@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_access::{assert_company_permission, effective_grant_keys, person_may};
+use crate::routes_access::{assert_company_permission, effective_grant_keys};
 use crate::routes_agent_instructions::{
     owner_of, parsed, readable, require_host_right, said, save_place,
 };

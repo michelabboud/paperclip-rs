@@ -94,9 +94,9 @@ pub trait LocalSpawnGuard: std::fmt::Debug + Send + Sync {
     async fn finish_probe(&self, pid: u32) -> Result<(), AdapterError>;
 }
 
-/// Where a run works: the folder, how it was chosen, the workspace, the
-/// services that run there, and the agent's own files. A run speaks of its files all the time, so these are not hidden.
-pub const WORKSPACE_ENV: [&str; 11] = [
+/// Where a run works: the folder, how it was chosen, the workspace, and the
+/// services that run there. A run speaks of its files all the time, so these are not hidden.
+pub const WORKSPACE_ENV: [&str; 10] = [
     "PAPERCLIP_WORKSPACE_CWD",
     "PAPERCLIP_WORKSPACE_SOURCE",
     "PAPERCLIP_WORKSPACE_ID",
@@ -107,10 +107,9 @@ pub const WORKSPACE_ENV: [&str; 11] = [
     "PAPERCLIP_WORKSPACE_WORKTREE_PATH",
     "PAPERCLIP_RUNTIME_SERVICES_JSON",
     "PAPERCLIP_RUNTIME_PRIMARY_URL",
-    AGENT_HOME_ENV,
 ];
 
-/// The folder of an agent's own files.
+/// The folder of an agent's own files. Not hidden either.
 pub const AGENT_HOME_ENV: &str = "AGENT_HOME";
 
 /// Everything an adapter needs for one execution.
@@ -185,7 +184,10 @@ impl ExecCtx {
         let mut secrets: Vec<String> = self
             .env
             .iter()
-            .filter(|(key, v)| v.len() >= 4 && !WORKSPACE_ENV.contains(&key.as_str()))
+            .filter(|(key, v)| {
+                let key = key.as_str();
+                v.len() >= 4 && key != AGENT_HOME_ENV && !WORKSPACE_ENV.contains(&key)
+            })
             .map(|(_, v)| v.clone())
             .collect();
         collect_config_secrets(&self.config, &mut secrets);

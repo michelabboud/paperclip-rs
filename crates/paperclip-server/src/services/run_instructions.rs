@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use paperclip_db::Store;
 use paperclip_domain::Agent;
 use paperclip_domain::HeartbeatRun;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::agent_file_copies::{self, guidance, may_save_own};
 use super::agent_files::{MAX_TEXT_BYTES, blocking};
@@ -187,6 +187,7 @@ fn filled(template: &str, agent: &Agent, run: &HeartbeatRun) -> String {
 #[cfg(test)]
 mod tests {
     use paperclip_domain::{AdapterType, AgentRole};
+    use serde_json::Value;
     use uuid::Uuid;
 
     use super::*;
