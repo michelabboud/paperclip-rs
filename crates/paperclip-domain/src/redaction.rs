@@ -296,16 +296,17 @@ fn redact_bearer_tokens(text: &str) -> String {
             while token_start < bytes.len() && is_inline_space(bytes[token_start]) {
                 token_start += 1;
             }
-            if token_start > i + 6 && token_start < bytes.len() {
-                if let Some((start, token_end)) = token_at(bytes, token_start) {
-                    out.push_str(&text[last..i]);
-                    out.push_str("Bearer ");
-                    out.push_str(&text[token_start..start]);
-                    out.push_str(REDACTED);
-                    last = token_end;
-                    i = token_end;
-                    continue;
-                }
+            if token_start > i + 6
+                && token_start < bytes.len()
+                && let Some((start, token_end)) = token_at(bytes, token_start)
+            {
+                out.push_str(&text[last..i]);
+                out.push_str("Bearer ");
+                out.push_str(&text[token_start..start]);
+                out.push_str(REDACTED);
+                last = token_end;
+                i = token_end;
+                continue;
             }
         }
         i += 1;
@@ -330,18 +331,18 @@ fn redact_basic_tokens(text: &str) -> String {
             while token_start < bytes.len() && is_inline_space(bytes[token_start]) {
                 token_start += 1;
             }
-            if token_start > i + 5 && token_start < bytes.len() {
-                if let Some((start, token_end)) = token_at(bytes, token_start)
-                    && text[start..token_end].chars().count() >= 8
-                {
-                    out.push_str(&text[last..i]);
-                    out.push_str("Basic ");
-                    out.push_str(&text[token_start..start]);
-                    out.push_str(REDACTED);
-                    last = token_end;
-                    i = token_end;
-                    continue;
-                }
+            if token_start > i + 5
+                && token_start < bytes.len()
+                && let Some((start, token_end)) = token_at(bytes, token_start)
+                && text[start..token_end].chars().count() >= 8
+            {
+                out.push_str(&text[last..i]);
+                out.push_str("Basic ");
+                out.push_str(&text[token_start..start]);
+                out.push_str(REDACTED);
+                last = token_end;
+                i = token_end;
+                continue;
             }
         }
         i += 1;
