@@ -129,6 +129,28 @@ impl Store {
         waits_on(&mut conn, company, task).await
     }
 
+    /// Whether a run is at work on a task, also one that let go of it and is
+    /// about to end. `except` is the one that asks.
+    pub async fn is_worked_on(
+        &self,
+        company: Uuid,
+        task: Uuid,
+        except: Option<Uuid>,
+    ) -> StoreResult<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM issues i JOIN heartbeat_runs r ON r.company_id = i.company_id \
+               AND r.id IN (i.checkout_run_id, i.execution_run_id, \
+                            i.tree_released_execution_run_id) \
+             WHERE i.company_id = ? AND i.id = ? AND r.status = 'running' AND r.id <> ?",
+        )
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .bind(except.map(|run| run.to_string()).unwrap_or_default())
+        .fetch_one(self.pool())
+        .await?;
+        Ok(count > 0)
+    }
+
     /// The tasks that waited for this one and now for no other.
     pub async fn tasks_freed_by(&self, company: Uuid, done: Uuid) -> StoreResult<Vec<FreedTask>> {
         let sql = format!(

@@ -784,8 +784,10 @@ pub(super) async fn is_tree_continuation(
 pub(super) enum TaskNews {
     /// An answer to a card, or a decision that the agent asked for.
     Answer,
-    /// Something else that happened to its task. That and an answer have to
-    /// reach the agent also while the task is in review.
+    /// The task was given to the agent.
+    Given,
+    /// Something else that happened to its task. All of these have to reach the
+    /// agent also while the task is in review.
     Other,
     Nothing,
 }
@@ -801,23 +803,32 @@ pub(super) async fn news_of_task(
             .await?
             .flatten();
     let context = context.and_then(|context| serde_json::from_str::<Value>(&context).ok());
-    let is_answer = |context: &Value| {
+    if let Some(context) = &context {
         let of = |name: &str| context.get(name).is_some_and(Value::is_string);
-        of("interactionId") || of("decisionId")
-    };
-    if context.as_ref().is_some_and(is_answer) {
-        return Ok(TaskNews::Answer);
+        if of("interactionId") {
+            return Ok(TaskNews::Answer);
+        }
+        if of("decisionId") {
+            // One that ended without anybody deciding is news, but no answer.
+            let is_decided = context.get("outcome").is_none_or(|how| how == "decided");
+            return Ok(match is_decided {
+                true => TaskNews::Answer,
+                false => TaskNews::Other,
+            });
+        }
     }
     let reason = context.as_ref().and_then(|context| {
         let reason = context.get("wakeReason").or_else(|| context.get("reason"));
         reason.and_then(Value::as_str)
     });
+    if reason == Some("issue_assigned") {
+        return Ok(TaskNews::Given);
+    }
     let is_news = matches!(
         reason,
         Some(
             "issue_commented"
                 | "issue_reopened_via_comment"
-                | "issue_assigned"
                 | "issue_status_changed"
                 | "issue_blockers_resolved"
                 | "issue_children_completed"

@@ -6,8 +6,7 @@
 //! belongs to the person it works for; on everything else it can talk.
 
 use axum::http::StatusCode;
-use paperclip_db::StoreError;
-use paperclip_domain::{HeartbeatRunStatus, Issue, IssueStatus};
+use paperclip_domain::Issue;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -128,17 +127,8 @@ pub(crate) async fn may_change(
     let place = (task.id, task.project_id);
     require_trust(state, actor, company, place, refuse_to_reach).await?;
     // Whoever works on it would not learn of it, and lose what they do.
-    let mut is_at_work = task.status == IssueStatus::InProgress && task.assignee_agent_id.is_some();
-    for run in [task.checkout_run_id, task.execution_run_id] {
-        if let Some(run) = run.filter(|run| Some(*run) != *run_id) {
-            is_at_work |= match store.get_run(run).await {
-                Ok(run) => run.status == HeartbeatRunStatus::Running,
-                Err(StoreError::NotFound(_)) => false,
-                Err(err) => return Err(err.into()),
-            };
-        }
-    }
-    if is_at_work {
+    // A task says that it is in progress also when no run is there any more.
+    if store.is_worked_on(company, task.id, *run_id).await? {
         return Err(ApiError::conflict(
             "Another agent works on this task now. Say on the task what should be done instead.",
         ));
