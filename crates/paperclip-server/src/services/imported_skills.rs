@@ -27,6 +27,8 @@ const OURS: &str = "paperclipai/";
 /// Runs have a folder of this name.
 const LONGEST_SLUG: usize = 200;
 const LONGEST_KEY: usize = 1000;
+/// As long as the rules of a company may say it.
+const LONGEST_LOCATOR: usize = 2048;
 /// A skill has all that is below it, also other skills. So much more than there
 /// is may come of it.
 const SPARE: u64 = 64 * 1024 * 1024;
@@ -129,26 +131,30 @@ fn may_come(
     (policy, who): &(Value, SkillPolicyPrincipal),
     one: &Value,
     kind: &str,
-    key: &str,
+    keys: [&str; 2],
 ) -> bool {
-    let mut asked = vec![
-        json!({ "sourceType": "workspace" }),
-        json!({ "sourceType": "workspace", "skillKey": key }),
-    ];
     // Whoever says so itself is taken at its word when that is forbidden.
     let told = normalize_source_type(one["sourceType"].as_str());
-    asked.push(json!({ "sourceType": told, "skillKey": key }));
+    let mut from = vec![("workspace", None), (told, None)];
     if kind != "managed" {
         let of = |key: &str| text(&one["metadata"][key]);
         let host = of("hostname").unwrap_or_else(|| "github.com".to_owned());
         let repository = of("owner").zip(of("repo"));
         let repository = repository.map(|(owner, repo)| format!("https://{host}/{owner}/{repo}"));
+        let locator = text(&one["sourceLocator"]);
+        // `https://host/owner/repo` of a longer one.
+        let parts = locator.iter().flat_map(|at| at.split('/').take(5));
+        let short = parts.collect::<Vec<_>>().join("/");
         let kind = if kind == "url" { "unknown" } else { "git" };
-        for at in [repository, text(&one["sourceLocator"])] {
-            for kind in [kind, told] {
-                asked.push(json!({ "sourceType": kind, "sourceLocator": at, "skillKey": key }));
-            }
+        for at in [repository, Some(short), locator].into_iter().flatten() {
+            from.extend([(kind, Some(at.clone())), (told, Some(at))]);
         }
+    }
+    let mut asked = vec![json!({ "sourceType": "workspace" })];
+    for (kind, at) in from {
+        asked.extend(
+            keys.map(|key| json!({ "sourceType": kind, "sourceLocator": at, "skillKey": key })),
+        );
     }
     asked
         .iter()
@@ -352,10 +358,15 @@ impl ImportedSkills {
                 }
                 continue;
             }
+            let locator = one["sourceLocator"].as_str().unwrap_or_default();
+            if locator.len() > LONGEST_LOCATOR || locator.contains('\0') {
+                left_out("what it says of where it is from cannot be kept");
+                continue;
+            }
             let kind = kind_of(one);
             if library
                 .rules
-                .is_some_and(|rules| !may_come(rules, one, kind, &said))
+                .is_some_and(|rules| !may_come(rules, one, kind, [&said, &key]))
             {
                 left_out("the rules of the company do not let you bring it in");
                 continue;
@@ -570,7 +581,9 @@ mod tests {
                 deny("a", json!({
                     "sourceLocators": ["https://bad.example", "https://github.com/bad/repo"],
                 })),
-                deny("b", json!({ "skillKeys": ["bad/key"] })),
+                deny("b", json!({
+                    "skillKeys": ["bad/key", format!("company/{}/kept", Uuid::nil())],
+                })),
             ],
         });
         plan_by(&policy, skills, files, has, skips)
@@ -690,7 +703,7 @@ mod tests {
 
     #[test]
     fn the_rules_of_the_company_hold_whatever_a_package_says() {
-        let files = files(&["a", "b", "c", "d"]);
+        let files = files(&["a", "b", "c", "d", "e", "kept"]);
         let from = |mut one: Value, owner: &str| {
             one["metadata"] = json!({ "owner": owner, "repo": "Repo" });
             one["sourceLocator"] = json!(format!("https://github.com/{owner}/Repo/tree/x/a"));
@@ -698,7 +711,11 @@ mod tests {
         };
         let mut link = skill("url/x/c", "c", "url");
         link["sourceLocator"] = json!("https://bad.example");
+        let mut only_link = skill("o/r/e", "e", "github");
+        only_link["sourceLocator"] = json!("https://github.com/bad/repo/tree/x/e");
         let all = [
+            only_link,
+            skill("kept", "kept", "catalog"),
             from(skill("o/r/a", "a", "github"), "Bad"),
             skill("Bad/Key", "b", "catalog"),
             link,
@@ -706,7 +723,7 @@ mod tests {
         ];
         let plan_of = plan(&all, &files, &[], false);
         assert_eq!(done(&plan_of), [("created", "o/r/d")]);
-        assert_eq!(plan_of.warnings.all.len(), 3);
+        assert_eq!(plan_of.warnings.all.len(), 5);
 
         // That something is from an allowed place is no proof.
         let policy = json!({
@@ -769,6 +786,10 @@ mod tests {
         let path = format!("{}/SKILL.md", "x".repeat(LONGEST_PATH));
         files.insert(path.clone(), json!("Do it."));
         deep["path"] = json!(path);
+        let mut nowhere = below("x");
+        nowhere["sourceLocator"] = json!("https://a.example/\0");
+        let mut far = below("x");
+        far["sourceLocator"] = json!("x".repeat(LONGEST_LOCATOR + 1));
         let mut many = below("x");
         many["fileInventory"] = json!(vec![json!({ "path": "x" }); MOST_SKILL_FILES + 1]);
         for wrong in [
@@ -780,6 +801,8 @@ mod tests {
             skill("x/nul", "nul", "catalog"),
             deep,
             many,
+            nowhere,
+            far,
         ] {
             let plan = plan(&[wrong], &files, &[], false);
             assert_eq!((plan.new.len(), plan.warnings.all.len()), (0, 1));
