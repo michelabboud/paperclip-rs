@@ -381,22 +381,27 @@ mod tests {
 
     #[test]
     fn a_package_names_no_command() {
+        let ids = HashMap::from([("main".to_owned(), "its id".to_owned())]);
         let mut policy = json!({
-            "enabled": true,
+            "enabled": true, "defaultProjectWorkspaceKey": "main",
             "workspaceRuntime": { "services": [{ "command": "x" }] },
             "workspaceStrategy": {
                 "type": "git_worktree", "baseRef": "main", "worktreeParentDir": "/x",
                 "provisionCommand": "x", "runtimeProvisionCommand": "x", "teardownCommand": "x",
             },
         });
-        settle_imported_policy(&mut policy);
+        settle_imported_policy(&mut policy, &ids);
         let left = json!({
-            "enabled": true,
+            "enabled": true, "defaultProjectWorkspaceId": "its id",
             "workspaceStrategy": { "type": "git_worktree", "baseRef": "main" },
         });
         assert_eq!(policy, left);
+        // The ids of another company say nothing here.
+        let mut other = json!({ "defaultProjectWorkspaceId": "x", "enabled": true });
+        settle_imported_policy(&mut other, &ids);
+        assert_eq!(other, json!({ "enabled": true }));
         let mut odd = json!("x");
-        settle_imported_policy(&mut odd);
+        settle_imported_policy(&mut odd, &ids);
         assert_eq!(odd, json!("x"));
     }
 }
