@@ -270,6 +270,12 @@ impl Named {
         }
     }
 
+    pub(crate) fn provider(&self) -> &str {
+        match self {
+            Self::OfPerson { provider } | Self::One { provider, .. } => provider,
+        }
+    }
+
     fn mode(&self) -> &'static str {
         match self {
             Self::OfPerson { .. } => "responsible_user",
@@ -333,6 +339,17 @@ fn fits(
     };
     let has_many = ["opencode_local", "pi_local"].contains(&adapter);
     can.contains(&adapter) && (!has_many || is_of_provider())
+}
+
+/// The kind of account that an agent without one would work with, once somebody
+/// has it (TS `aiBindingForAuthRecovery`).
+pub(crate) fn usual(adapter: &str, model: Option<&str>) -> Option<Value> {
+    let mut all = PROVIDERS.iter().flat_map(|provider| {
+        let of = METHODS.iter().map(move |method| (*provider, *method));
+        of.filter(move |of| fits(*of, None, adapter, model))
+    });
+    let (provider, method) = all.next()?;
+    Some(json!({ "provider": provider, "method": method, "mode": "responsible_user" }))
 }
 
 /// Whose accounts somebody may use: their own, or those of whom an agent works
@@ -597,6 +614,11 @@ impl Chosen {
         about
     }
 
+    /// The connection and its grant.
+    pub(crate) fn ids(&self) -> (&str, &str) {
+        (&self.row.connection_id, &self.row.grant_id)
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.row.name
     }
@@ -645,7 +667,8 @@ pub(crate) struct Ready {
     env: Env,
     model: Option<String>,
     credential: String,
-    secret: Option<Uuid>,
+    /// Which secret it is of, and the version that was lent.
+    secret: Option<(Uuid, i64)>,
 }
 
 /// Where the parts of an account go.
@@ -1061,6 +1084,11 @@ impl Ready {
         }
     }
 
+    /// The secret with its sign-in, and the version that was lent.
+    pub(crate) fn secret(&self) -> Option<(Uuid, i64)> {
+        self.secret
+    }
+
     /// The variables of it that can be in the output of the program.
     pub(crate) fn plain(&self) -> Vec<String> {
         let names = PLAIN.iter().filter(|name| self.env.contains_key(**name));
@@ -1095,7 +1123,7 @@ impl Ready {
         provider: Option<&Arc<dyn SecretProvider>>,
         company: Uuid,
     ) -> Result<bool, ApiError> {
-        let (true, Some(secret)) = (self.chosen.has_file(), self.secret) else {
+        let (true, Some((secret, _))) = (self.chosen.has_file(), self.secret) else {
             return Ok(false);
         };
         let cannot = |err: &dyn std::fmt::Display| {

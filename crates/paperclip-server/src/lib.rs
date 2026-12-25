@@ -3834,6 +3834,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Complete a connection intent",
     ),
     (
+        "/api/agents/{id}/connection-intents/{interactionId}/adopt",
+        &["post"],
+        "Have an agent work with an AI account",
+    ),
+    (
         "/api/connection-intents/{interactionId}/decline",
         &["post"],
         "Decline a connection intent",

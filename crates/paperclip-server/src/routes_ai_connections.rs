@@ -957,7 +957,10 @@ fn parse_create(body: &Value) -> Result<CreateInput, ApiError> {
 
 /// (catalog slug, application name) for a new connection: TS
 /// aiConnectionCatalogSlug + the catalog definition names.
-fn catalog_entry(provider: &str, routing: Option<&Value>) -> (&'static str, &'static str) {
+pub(crate) fn catalog_entry(
+    provider: &str,
+    routing: Option<&Value>,
+) -> (&'static str, &'static str) {
     if let Some(routing) = routing {
         return match (routing["kind"].as_str(), routing["protocol"].as_str()) {
             (Some("gateway"), Some("messages")) => ("messages-api", "Messages API"),
@@ -1651,7 +1654,7 @@ pub(crate) async fn open_credential(
     Ok(opened.await?.0)
 }
 
-/// The same for a run. Tells also which secret it is.
+/// The same for a run. Tells also which secret it is, and its version.
 pub(crate) async fn open_for(
     store: &Store,
     provider: SecretResult<Arc<dyn SecretProvider>>,
@@ -1659,9 +1662,9 @@ pub(crate) async fn open_for(
     company_id: Uuid,
     person: &str,
     row: &AiConnectionRow,
-) -> Result<(String, Uuid), ApiError> {
+) -> Result<(String, (Uuid, i64)), ApiError> {
     let secret = account_secret(store, company_id, row).await?;
-    let secret_id = secret.id;
+    let which = (secret.id, secret.version);
     let personal = secret.scope == "user";
     let refusal = credential_refusal(store, company_id, &secret, &row.connection_id).await?;
     let opened = match refusal {
@@ -1694,9 +1697,7 @@ pub(crate) async fn open_for(
         error_code: opened.as_ref().err().map(|(code, _)| (*code).to_owned()),
     };
     record_secret_access_event(store, event).await;
-    opened
-        .map(|value| (value, secret_id))
-        .map_err(|(_, err)| err)
+    opened.map(|value| (value, which)).map_err(|(_, err)| err)
 }
 
 /// Shared front half of both checks: guard, ids, account.

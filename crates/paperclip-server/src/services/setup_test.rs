@@ -16,6 +16,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::account_requests;
 use super::agent_accounts::{Asking, Chosen, Named, Places, Ready, choose, get_ready, in_the_way};
 use super::agent_files::blocking;
 use super::heartbeat::{
@@ -23,6 +24,7 @@ use super::heartbeat::{
 };
 use super::routine_env::{SecretUser, add_agent_secrets};
 use super::secrets::{SecretProvider, global_provider};
+use super::signed_out;
 use crate::AppState;
 use crate::error::ApiError;
 use crate::routes_ai_connections::Opener;
@@ -167,6 +169,8 @@ pub(crate) struct Account {
     /// Who may use it.
     pub(crate) person: String,
     pub(crate) who: Opener,
+    /// It is theirs, and the agent may not use it yet.
+    pub(crate) is_trial: bool,
 }
 
 /// A folder of its own for a test, which goes with it.
@@ -356,12 +360,18 @@ pub(crate) async fn run(state: &AppState, mut trial: Trial, stop: CancellationTo
 
 /// The account it is to work with, which takes the place of its other keys.
 async fn account_of(state: &AppState, trial: &mut Trial) -> Result<Option<Chosen>, ApiError> {
-    let Some(Account { named, person, .. }) = &trial.account else {
+    let Some(Account {
+        named,
+        person,
+        is_trial,
+        ..
+    }) = &trial.account
+    else {
         return Ok(None);
     };
     let asking = Asking {
         company: trial.company,
-        agent: trial.agent,
+        agent: trial.agent.filter(|_| !is_trial),
         person: Some(person),
         is_local: state.config.is_local_trusted(),
         adapter: trial.kind,
@@ -549,6 +559,14 @@ async fn look(
         let kept = ready.keep_renewed(&state.store, provider.as_ref(), trial.company);
         if let Err(err) = kept.await {
             tracing::error!(company = %trial.company, %err, "a renewed sign-in is lost");
+        }
+        if let Ok(done) = &ended
+            && !done.timed_out
+            && let Some(error) = &done.error
+            && signed_out::code(trial.kind, error, &done.stderr_tail).is_some()
+            && let Err(err) = account_requests::mark(&state.store, ready, trial.company, None).await
+        {
+            tracing::error!(company = %trial.company, %err, "an account is not marked");
         }
     }
     tell(known, ended, report);

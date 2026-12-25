@@ -202,6 +202,93 @@ impl Store {
         Ok(true)
     }
 
+    /// Mark an account whose sign-in the provider does not take any more, so
+    /// that nothing works with it until somebody signs in again. False when it
+    /// has another sign-in than the one that was `seen`, or does not work
+    /// already (TS `markAuthenticationFailed`).
+    pub async fn refuse_ai_sign_in(
+        &self,
+        company: Uuid,
+        (connection, grant): (&str, &str),
+        (secret, version): (Uuid, i64),
+        by: &AiActor<'_>,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT g.credential_secret_refs, c.config, s.version FROM connection_grants g \
+             JOIN tool_connections c ON c.company_id = g.company_id AND c.id = g.connection_id \
+             JOIN company_secrets s ON s.company_id = g.company_id AND s.id = ? \
+             WHERE g.company_id = ? AND g.id = ? AND c.id = ? AND g.status = 'active' \
+               AND c.connection_purpose = 'ai' AND s.deleted_at IS NULL",
+        )
+        .bind(secret.to_string())
+        .bind(company.to_string())
+        .bind(grant.to_owned())
+        .bind(connection.to_owned())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else { return Ok(false) };
+        let refs = stored_json(
+            "credential_secret_refs",
+            &text(&row, "credential_secret_refs")?,
+        )?;
+        let is_its = refs.as_array().into_iter().flatten().any(|one| {
+            one["configPath"] == CREDENTIAL_PATH && one["secretId"] == secret.to_string()
+        });
+        if !is_its || row.try_get::<i64, _>("version")? != version {
+            return Ok(false);
+        }
+        let config = stored_json("config", &text(&row, "config")?)?;
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE connection_grants SET status = 'needs_reauthorization', updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(&stamp)
+        .bind(company.to_string())
+        .bind(grant.to_owned())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE tool_connections SET health_status = 'error', health_message = ?, \
+             updated_at = ? WHERE company_id = ? AND id = ?",
+        )
+        .bind("Sign in again to restore this AI connection.")
+        .bind(&stamp)
+        .bind(company.to_string())
+        .bind(connection.to_owned())
+        .execute(&mut *tx)
+        .await?;
+        self.log_activity_on(
+            &mut tx,
+            company,
+            by.kind,
+            by.id,
+            "ai_connection.authentication_failed",
+            "tool_connection",
+            connection,
+            by.agent_id,
+            by.run_id,
+            &json!({ "provider": config["ai"]["provider"], "grantId": grant }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// The run that was made last for a task.
+    pub async fn latest_run_of_task(&self, company: Uuid, task: Uuid) -> StoreResult<Option<Uuid>> {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        id.map(|id| parse_uuid("id", &id)).transpose()
+    }
+
     /// Keep with a run which account it works with.
     pub async fn note_run_account(&self, run: Uuid, about: &Value) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;

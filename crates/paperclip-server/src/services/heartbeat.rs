@@ -39,7 +39,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
+use crate::error::ApiError;
 use crate::routes_routine_offers;
+use crate::services::account_requests;
 use crate::services::agent_accounts::Ready;
 use crate::services::agent_file_copies;
 use crate::services::automation_guidance;
@@ -58,6 +60,7 @@ use crate::services::run_skills;
 use crate::services::run_token;
 use crate::services::run_wake;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
+use crate::services::signed_out;
 use crate::services::standing_checks;
 use crate::services::status_guidance;
 use crate::services::task_sessions::{self, SESSION, SessionEnd, SessionPlan, Terms};
@@ -1315,6 +1318,21 @@ async fn not_prepared(
     }))
 }
 
+/// The same when it got no account to work with.
+async fn not_lent(
+    store: &Store,
+    run: &HeartbeatRun,
+    host: Option<&RunHost>,
+    why: &ApiError,
+) -> Result<ControlFlow<RunOutcome, PreparedHeartbeatExecution>, ServiceError> {
+    let is_local = host.is_some_and(RunHost::is_local_trusted);
+    let settled = Box::pin(account_requests::not_lent(store, run, is_local, why)).await;
+    Ok(ControlFlow::Break(RunOutcome {
+        run: settled?,
+        budget_blocked: false,
+    }))
+}
+
 struct PreparedHeartbeatExecution {
     adapter: Arc<dyn Adapter>,
     ctx: ExecCtx,
@@ -1667,7 +1685,7 @@ async fn prepare_heartbeat_execution(
     let person = responsible_raw.as_deref();
     let chosen = match run_accounts::chosen(store, &agent, person, host).await {
         Ok(chosen) => chosen,
-        Err(err) => return not_prepared(store, run, &err.to_string()).await,
+        Err(err) => return not_lent(store, run, host, &err).await,
     };
     let snapshot = context_snapshot_json(store, run.id).await;
     let mut ctx = ExecCtx::new(
@@ -1801,7 +1819,7 @@ async fn prepare_heartbeat_execution(
         );
         match Box::pin(lent).await {
             Ok(ready) => account = Some(ready),
-            Err(err) => return not_prepared(store, run, &err.to_string()).await,
+            Err(err) => return not_lent(store, run, host, &err).await,
         }
     }
     let task = issue.as_ref().map(|issue| issue.id);
@@ -2273,6 +2291,21 @@ async fn execute_heartbeat_run(
         }
         _ => None,
     };
+    let refused = match status {
+        HeartbeatRunStatus::Failed if ended.is_none() => signed_out::code(
+            adapter.type_id(),
+            error.as_deref().unwrap_or_default(),
+            rest,
+        ),
+        _ => None,
+    };
+    // Before the run is over, as the next one would only be told the same.
+    if refused.is_some()
+        && let Some(account) = &account
+        && let Err(err) = account_requests::mark(store, account, run.company_id, Some(run)).await
+    {
+        tracing::error!(%run_id, %err, "an account that does not work was not marked");
+    }
     // Not when no model heard it, as for a login that has expired: the next run
     // is told the same again, rather than nobody.
     let has_heard =
@@ -2309,6 +2342,7 @@ async fn execute_heartbeat_run(
             stdout_excerpt: stdout_excerpt.as_deref(),
             stderr_excerpt: stderr_excerpt.as_deref(),
             ended,
+            code: refused,
             ..Default::default()
         },
         &lease_lost,
@@ -2319,6 +2353,10 @@ async fn execute_heartbeat_run(
         run_costs::keep_and_book(store, run_id, usage).await;
     }
     unregister_cancellation(run_id);
+    if refused.is_some() && settled.is_ok() {
+        let is_local = host.is_some_and(RunHost::is_local_trusted);
+        Box::pin(account_requests::ask(store, run, is_local)).await;
+    }
     Ok(RunOutcome {
         run: settled?,
         budget_blocked: false,

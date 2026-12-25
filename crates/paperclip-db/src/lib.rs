@@ -1327,6 +1327,8 @@ pub struct RunSettlement<'a> {
     pub session_after: Option<&'a str>,
     /// Why it can be tried again, if it can.
     pub ended: Option<run_retries::Ended>,
+    /// Why it ended otherwise.
+    pub code: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -13152,6 +13154,26 @@ impl Store {
         stderr_excerpt: Option<&str>,
         session_after: Option<&str>,
     ) -> StoreResult<HeartbeatRun> {
+        let end = RunSettlement {
+            exit_code,
+            signal,
+            error,
+            usage,
+            result,
+            stdout_excerpt,
+            stderr_excerpt,
+            session_after,
+            ..RunSettlement::default()
+        };
+        self.settle_run_with(run_id, status, &end).await
+    }
+
+    pub async fn settle_run_with(
+        &self,
+        run_id: Uuid,
+        status: HeartbeatRunStatus,
+        end: &RunSettlement<'_>,
+    ) -> StoreResult<HeartbeatRun> {
         let company_id: String =
             sqlx::query_scalar("SELECT company_id FROM heartbeat_runs WHERE id = ?")
                 .bind(run_id.to_string())
@@ -13160,25 +13182,8 @@ impl Store {
                 .ok_or_else(|| StoreError::NotFound(format!("heartbeat run {run_id}")))?;
         let company_id = parse_uuid("company_id", &company_id)?;
         let mut tx = self.begin_tree_write(company_id).await?;
-        let settled = Self::settle_run_on(
-            &mut tx,
-            run_id,
-            company_id,
-            status,
-            &RunSettlement {
-                exit_code,
-                signal,
-                error,
-                usage,
-                result,
-                stdout_excerpt,
-                stderr_excerpt,
-                session_after,
-                ended: None,
-            },
-            false,
-        )
-        .await?;
+        let settled = Self::settle_run_on(&mut tx, run_id, company_id, status, end, false);
+        let settled = settled.await?;
         tx.commit().await?;
         Ok(settled)
     }
@@ -13211,7 +13216,7 @@ impl Store {
         .bind(result.stdout_excerpt)
         .bind(result.stderr_excerpt)
         .bind(result.session_after)
-        .bind(result.ended.map(run_retries::Ended::code))
+        .bind(result.ended.map(run_retries::Ended::code).or(result.code))
         // It is booked right after, or later when that fails.
         .bind(i64::from(result.usage.is_some()))
         .bind(&stamp)
@@ -39726,7 +39731,7 @@ impl Store {
     ) -> StoreResult<Option<RunContextRow>> {
         let row = sqlx::query(
             "SELECT company_id, agent_id, status, responsible_user_id, \
-             issue_id, context_snapshot FROM heartbeat_runs \
+             issue_id, context_snapshot, error_code FROM heartbeat_runs \
              WHERE id = ? AND company_id = ? LIMIT 1",
         )
         .bind(run_id.to_string())
@@ -39742,6 +39747,7 @@ impl Store {
                     .filter(|id| !id.trim().is_empty()),
                 issue_id: opt_uuid(&row, "issue_id")?,
                 context_snapshot: opt_text(&row, "context_snapshot")?,
+                error_code: opt_text(&row, "error_code")?,
             })),
             None => Ok(None),
         }
@@ -59361,6 +59367,7 @@ pub struct RunContextRow {
     pub responsible_user_id: Option<String>,
     pub issue_id: Option<Uuid>,
     pub context_snapshot: Option<String>,
+    pub error_code: Option<String>,
 }
 
 const INTERACTION_SELECT_COLUMNS: &str = "id,company_id,issue_id,kind,status,\
