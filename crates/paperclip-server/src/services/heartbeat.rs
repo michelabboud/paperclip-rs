@@ -1535,6 +1535,16 @@ async fn prepare_heartbeat_execution(
                 }));
             }
             Err(StoreError::Conflict(_)) => {
+                // Two runs can be claimed for one task before either has it.
+                if store
+                    .wait_for_task(run.company_id, issue_id, run.id)
+                    .await?
+                {
+                    return Ok(ControlFlow::Break(RunOutcome {
+                        run: store.get_run(run.id).await?,
+                        budget_blocked: false,
+                    }));
+                }
                 let settled = settle_cancelled(store, run.id, "checkout_conflict").await?;
                 return Ok(ControlFlow::Break(RunOutcome {
                     run: settled,
