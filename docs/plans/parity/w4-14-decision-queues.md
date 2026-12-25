@@ -1,6 +1,6 @@
 # W4-14, W4-15 Decision queues, urgency and the shelf
 
-Status: running, 2026-12-25. Twelve operations below `/companies/:companyId`: `GET decision-queue-seed-rules`,
+Status: landed 2026-12-25 (f2d36cf), reviewed. Twelve operations below `/companies/:companyId`: `GET decision-queue-seed-rules`,
 `GET|POST decision-queues`, `PATCH decision-queues/:key`, `GET|POST decision-queues/:key/items`,
 `DELETE decision-queues/:key/items/:sourceKind/:sourceId`, `GET|PUT decision-triage/:sourceKind/:sourceId`,
 `PATCH decision-retention/:sourceKind/:sourceId`, `POST .../archive`, `POST .../revive`. TS: `routes/decision-queues.ts`,

@@ -1,6 +1,6 @@
 # W4-20 Examples of decisions to learn from
 
-Status: running, written 2026-12-25. Seven operations: `GET` and `POST /companies/:companyId/decision-training`,
+Status: landed 2026-12-25 (90eb0ef), reviewed. Seven operations: `GET` and `POST /companies/:companyId/decision-training`,
 `POST preview`, `GET export.jsonl`, and `GET`, `PATCH`, `DELETE /decision-training/:id`. TS:
 `routes/decision-training.ts`, `services/decision-training.ts`. Follows W4-17, whose cards say `trainingExampleId`.
 

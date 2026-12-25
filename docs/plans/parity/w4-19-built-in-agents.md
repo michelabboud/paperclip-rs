@@ -1,6 +1,6 @@
 # W4-19 Built-in agents
 
-Status: running, 2026-12-25. Eight operations below `/companies/:companyId/built-in-agents`: `GET` list,
+Status: done 2026-12-25 (3f0477a), reviewed; CI green but for the seven stale 0074 pins. Eight operations below `/companies/:companyId/built-in-agents`: `GET` list,
 `GET :key/status`, `POST :key/{provision,reconcile,reset}`, `POST :key/routines/:routineKey/{enable,disable,run}`. TS:
 `routes/built-in-agents.ts`, `services/built-in-agents.ts`. Follows P16. W4-16 (status cards) and W4-28 (summaries)
 need it.

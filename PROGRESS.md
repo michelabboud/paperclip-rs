@@ -714,3 +714,29 @@
 - 2026-12-25 — agents have instruction files with a history, runs are
   told them and keep files of their own between tasks (P16). Three
   rounds of review; all tests but the seven stale pins pass.
+- 2026-12-25 — a company can set up the agents that Paperclip brings
+  along (W4-19). Reviewed; all tests but the seven stale pins pass.
+- 2026-12-25 — short texts on how projects and workspaces stand (W4-28),
+  and status cards that follow what somebody described (W4-16). Reviewed;
+  all tests but the seven stale pins pass.
+- 2026-12-25 — templates for work on cases, inbox rules for agents and
+  managed agent profiles (W4-36, W4-37, W4-31). Reviewed; all tests but the
+  seven stale pins pass.
+- 2026-12-25 — one list of what waits for a person (W4-17, W4-13), and queues,
+  urgency and a shelf for it (W4-14, W4-15). Reviewed; all tests but the
+  seven stale pins pass.
+- 2026-12-25 — claim, close and transfer what waits for a person (W4-18), and
+  what was decided before. Reviewed; all tests but the seven stale pins pass.
+- 2026-12-25 — decisions kept as training examples (W4-20). Reviewed twice;
+  all tests but the seven stale pins pass.
+- 2026-12-25 — W4-30, W4-08 and W4-35 landed (710a4c3; migrations 0141,
+  0142): work under a responsibility, what ran for it, and its metrics with
+  their readings. Three deep reviews of W4-30 and one of W4-35, all findings
+  fixed or in BACKLOG.md. The rule of the activity feed names 40 % fewer tables,
+  which repairs the feed for agents of a named person.
+- 2026-12-25 — first part of W4-22 landed (43065e8; migration 0143): versions of
+  a dashboard, and changes that agents make for a person. Reviewed; the two
+  findings that could file work wrongly or delete twice are fixed with tests.
+- 2026-12-25 — second part of W4-22 landed (9252c94; migration 0144): changing a
+  dashboard by talking to an agent. Reviewed twice; an answer now wakes the
+  agent of every task, and a proposal that is out of date does nothing.

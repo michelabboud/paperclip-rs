@@ -1,6 +1,6 @@
 # W4-28 Summaries of projects and workspaces
 
-Status: built on `lane/w4-28-summaries`, waiting for tests and review, written 2026-12-25. Four operations below `/companies/:companyId/summary-slots/:scopeKind/:slotKey`:
+Status: landed 2026-12-25 (736e476), reviewed. Four operations below `/companies/:companyId/summary-slots/:scopeKind/:slotKey`:
 `GET`, `GET revisions` (both W4-10, whose brief stays the contract for what they answer), `POST generate`, `PUT`. TS:
 `routes/summary-slots.ts`, `services/summary-slots.ts`. Follows W4-19.
 

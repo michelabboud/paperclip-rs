@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- A person can make or change their dashboard by talking to an agent. It asks
+  what it needs, then proposes changes. The person accepts all or some of them
+  at once, and can go back.
+- An agent goes on with a task when a person answers its questions there.
+- An agent changes the dashboard of the person who asked it to. Each such
+  change is saved, and the person can go back to any of the last 30 versions.
+  It deletes something for good only when the person has confirmed that.
+- Projects, tasks, routines and skills can be filed under a responsibility,
+  and taken out again. An agent can be given a task there, or the whole
+  responsibility, and one can see what ran for it.
+- A responsibility has a history of its readings, and up to two more metrics
+  beside its own. An agent that works under it can record a reading.
+- The activity feed failed for agents that work for a named person. It works
+  again.
+- One list shows all that waits for a person: approvals, questions, decisions,
+  reviews, blocked work, failed runs, budgets and more. Each entry says why it
+  is there and what can be done.
+- A decision can be kept as an example to learn from, with what was known
+  when it was made and why it was good. All examples can be exported.
+- What waits can be taken on, closed or given to somebody else, and what was
+  decided before can be looked up.
+- What waits can be sorted into queues, given a time by which to decide, put
+  off, kept in sight or laid aside.
+- Templates for work on cases, each with a name and a text.
+- A person says which agents may tidy their inbox.
+- A company can keep profiles of the Claude agents that it set up at
+  Anthropic, each with the secret that has its API key.
+- A project, a workspace and the overview of all workspaces can show a short
+  text on how things stand and what to do next. The Summarizer writes it when
+  a person asks, and earlier texts are kept. An administrator turns this on
+  (`enableSummaries`).
+- Status cards: somebody describes what they want to follow, and an agent
+  turns that into saved searches and keeps a short text up to date. An
+  administrator turns this on (`enableStatusCards`).
+- Paperclip brings four agents along: Briefs, Learning, Reflection Coach and
+  Summarizer. A company can set them up, see whether they are still as
+  delivered, take a newer delivery or go back to it. An administrator turns
+  this on (`enableBuiltInAgents`).
 - Each agent has a folder of files with its instructions. They can be read,
   saved, renamed, removed, compared and gone back to, and nobody overwrites
   what they have not seen. Administrators can use a folder of the host.

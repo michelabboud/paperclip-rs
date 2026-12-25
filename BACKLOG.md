@@ -130,3 +130,14 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · W4-17 · open · A blocked task cannot name who has to unblock it (`unblockDescriptor`, `blockedTransitionAt` of TS), and a review has no stages (`executionState`). The attention feed leaves out what depends on them.
 - 2026-12-25 · W4-17 · open · Reading the attention feed asks once for each task whether a chat elsewhere goes on (`read_summary_signals`). One query for all would cost less.
 - 2026-12-25 · W4-18 · The note that a person writes when approving or rejecting an approval (`decisionNote`) is not read by our routes; only taking one back from the attention feed keeps its reason. Source: building W4-18. Status: open.
+- 2026-12-25 · W4-20 · open · The activity feed hides what happened to a training example once it is deleted, from its readers too. Source: review of W4-20.
+- 2026-12-25 · W4-20 · open · The list of training examples asks up to three times for each example, and reading somebody else's loads it twice. Source: review of W4-20.
+- 2026-12-25 · W4-30 · open · Skill test runs, tasks that a decision creates, routines started by hand and the onboarding chat do not count as made by the local operator, so runs on them get no access to their dashboard. The same by somebody who is signed in does count. Source: review of W4-30.
+- 2026-12-25 · W4-35 · open · A run that names its person as `unknown` counts as working for nobody when it records a reading. No test covers a reading through a routine, or the entry in the history when a bar is made. Source: review of W4-35.
+- 2026-12-25 · W4-22 · open · When a card can be accepted by an answer in a chat, that path has to set `resolved_at`, else such a confirmation of a deletion is refused (`deletion_confirmed_by`). Source: review of W4-22.
+- 2026-12-25 · W4-22 · open · A cancelled conversation about a dashboard that is opened again gets its card back, which then can be accepted. Source: review of W4-22.
+- 2026-12-25 · W4-22 · open · An agent may take back its card on a closed task; in TS only a person may. Source: review of W4-22.
+- 2026-12-25 · W4-22 · open · A reply that a person types does not close a question card that waits (`supersedeOnUserComment`), and wakes the agent only by the separate call.
+- 2026-12-25 · W4-22 · open · A proposal can hold changes that never can all be accepted together, such as a responsibility reworded and removed. Source: review of W4-22.
+- 2026-12-25 · W4-27 · open · An agent without standard trust can be the one that reports on a responsibility. It cannot write a status, so a request to it is never answered. Source: review of W4-27.
+- 2026-12-25 · W4-27 · open · The reminder to write a status asks the store three times for each responsibility over a task. Source: review of W4-27.

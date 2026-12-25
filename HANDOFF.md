@@ -35,15 +35,33 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
 - P16 instruction files of agents, plan
   docs/plans/parity/p16-agent-instructions.md: landed 2026-12-25. Runs are
   told their instructions and work in a copy of the agent's files.
-- W4-19 built-in agents: planned on lane/w4-19-built-in-agents.
-- The latest migration here is 0132.
+- W4-19 built-in agents: landed 2026-12-25 (3f0477a).
+- W4-28 summaries and W4-16 status cards, with the reads W4-10, W4-11 and
+  W4-12: landed 2026-12-25 (3c8c95e).
+- W4-36/37/31 workflow templates, inbox rules for agents and managed agent
+  profiles, with the reads W4-02, W4-03 and W4-07: landed 2026-12-25
+  (e29c44b).
+- W4-14/15 decision queues with the attention feed W4-17/13: landed
+  2026-12-25 (f2d36cf).
+- W4-18 claim, close and transfer, with the history of W4-17: landed
+  2026-12-25 (de4f4ac).
+- W4-20 training examples: landed 2026-12-25 (90eb0ef).
+- W4-30 and W4-08 work under a responsibility and its runs, and W4-35
+  its metrics: landed 2026-12-25 (710a4c3). The activity feed works again
+  for agents of a named person.
+- W4-22 versions of a dashboard, and changing it by talking to an agent:
+  landed 2026-12-25 (43065e8, 9252c94).
+- Waiting to land, each on the one before: W4-27 and W4-09 status reports
+  (lane/w4-27-status-reports, accepted, in test); W4-26 agreeing on a bar
+  (lane/w4-26-bar-conversations, being built).
+- The latest migration here is 0144; the waiting lanes go up to 0145.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
 ## Next frontier
 
 Sources: docs/plans/parity/wave-{2,4,5}-split.md and the residuals in
-each plan's build record. Running: W4-19 (built-in agents), then the W4 cluster (w4-02/w4-03 plans exist;
+each plan's build record. Running: the W4 cluster (w4-02/w4-03 plans exist;
 w4-30/35/36/37 need plans), deferred b/c slices, remaining wave 5
 (W5-01..19, W5-21, W5-22; W5-01, W5-07 and W5-19 have no
 prerequisites). FINAL PHASE (user-mandated): about 10 scenarios,
