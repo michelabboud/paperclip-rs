@@ -32,6 +32,19 @@ async fn list(
     Ok(Json(state.store.cost_corrections(company, event).await?))
 }
 
+/// Whether this is a part of the request, and not of what is stored.
+fn is_asked(what: &str) -> bool {
+    let parts = [
+        "idempotencyKey",
+        "expectedCents",
+        "correctedCents",
+        "invoiceLineId",
+        "reason",
+        "pricing",
+    ];
+    parts.contains(&what) || what.starts_with("lines.pricing.")
+}
+
 async fn correct(
     State(state): State<AppState>,
     actor: Actor,
@@ -43,8 +56,9 @@ async fn correct(
     let by = board_user_id(&actor);
     let made = state.store.correct_cost((company, event), &body, &by).await;
     let made = made.map_err(|err| match err {
-        StoreError::InvalidData(what, _) => {
-            ApiError::validation(format!("Invalid correction: {what}"))
+        StoreError::InvalidData(what, why) if is_asked(&what) => {
+            let what = what.trim_start_matches("lines.");
+            ApiError::validation(format!("Invalid correction: {what} {why}"))
         }
         StoreError::NotFound(what) => ApiError::not_found(what),
         other => ApiError::from(other),
@@ -177,7 +191,13 @@ mod tests {
         let line = b.invoice("a", "20").await;
         // It says another amount.
         let wrong = json!({ "invoiceLineId": line, "correctedCents": "30" });
-        assert_eq!(b.corrects(wrong).await.0, 422);
+        let told = b.corrects(wrong).await;
+        assert_eq!(told.0, 422);
+        assert!(
+            told.1.to_string().contains("does not support"),
+            "{}",
+            told.1
+        );
         assert_eq!(
             b.corrects(json!({ "invoiceLineId": Uuid::new_v4() }))
                 .await
@@ -190,6 +210,40 @@ mod tests {
             "invoiceLineId": line, "idempotencyKey": "two", "expectedCents": "20",
         });
         assert_eq!(b.corrects(again).await.0, 409);
+    }
+
+    #[tokio::test]
+    async fn only_who_may_write_corrects_and_keys_are_masked() {
+        let b = Books::new().await;
+        let agent = Actor::Agent {
+            agent_id: b.w.writer,
+            company_id: b.w.company,
+            responsible_user_id: "unknown".to_owned(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        for actor in [b.w.viewer(), agent] {
+            let state = State(b.w.state.clone());
+            let at = Path((b.w.company, b.event));
+            let refused = correct(state, actor, at, Json(json!({}))).await;
+            assert_eq!(refused.unwrap_err().status(), 403);
+        }
+        let key = format!("sk-ant-api03-{}", "a1B2".repeat(12));
+        let made = b.corrects(json!({ "reason": format!("see {key}") })).await;
+        assert_eq!(made.0, 201, "{}", made.1);
+        assert!(!made.1.to_string().contains(&key), "{}", made.1);
+        let agents = "SELECT spent_sub_cents FROM agents WHERE spent_sub_cents > 0";
+        assert_eq!(b.number(agents).await, 200_000_000);
+    }
+
+    #[tokio::test]
+    async fn a_cost_that_no_run_had_is_not_counted_as_spent() {
+        let b = Books::new().await;
+        b.w.run("UPDATE cost_events SET idempotency_key = 'mine'", &[])
+            .await;
+        assert_eq!(b.corrects(json!({})).await.0, 201);
+        assert_eq!(b.number(COST).await, 200_000_000);
+        assert_eq!(b.number(SPENT).await, 500_000_000);
     }
 
     #[tokio::test]

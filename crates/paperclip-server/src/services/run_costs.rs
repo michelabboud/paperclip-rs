@@ -16,7 +16,8 @@ use uuid::Uuid;
 /// How often it is looked for runs that could not be booked, or were left so by
 /// a server that stopped.
 const EVERY: Duration = Duration::from_secs(60);
-/// How often it is tried to keep what a run used: for about half a minute.
+/// How often it is tried to keep what a run used. The waits between make about
+/// half a minute; a try can wait for the database itself.
 const TRIES: u32 = 20;
 const FIRST_WAIT: Duration = Duration::from_millis(50);
 const LONGEST_WAIT: Duration = Duration::from_secs(2);

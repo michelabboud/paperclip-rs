@@ -3334,6 +3334,10 @@ async fn create_cost_event(
     if input_tokens < 0 || cached_input_tokens < 0 || output_tokens < 0 {
         return Err(validation("token counts must not be negative"));
     }
+    let most = paperclip_db::run_costs::MOST_TOKENS;
+    if input_tokens > most || cached_input_tokens > most || output_tokens > most {
+        return Err(validation("token counts exceed the maximum allowed"));
+    }
     let event = CostEvent {
         id: new_id(),
         company_id: cid,

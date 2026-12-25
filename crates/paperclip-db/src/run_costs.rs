@@ -24,10 +24,10 @@ const AGAIN_AFTER: Duration = Duration::minutes(1);
 /// The longest word that an adapter reports, as the name of a model.
 const LONGEST_WORD: usize = 250;
 /// More tokens than this are booked as so many. It is what the column holds.
-const MOST_TOKENS: i64 = i32::MAX as i64;
-/// A run does not cost more than 100,000 dollars. Sums of more could not be
+pub const MOST_TOKENS: i64 = i32::MAX as i64;
+/// No cost is more than 100,000 dollars. Sums of more could not be
 /// added up any more.
-const MOST_SUB_CENTS: i64 = 100_000_000_000_000;
+pub(super) const MOST_SUB_CENTS: i64 = 100_000_000_000_000;
 /// Paid with the plan: it costs nothing more, whatever a program says.
 pub const INCLUDED: &str = "subscription_included";
 

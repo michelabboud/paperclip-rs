@@ -14,9 +14,10 @@ not any more what the person saw. A line of an invoice can prove a correction on
 
 **Decisions.**
 - **CC-a** Who may write in a company may correct its costs, as in TS. Those who only read may not.
-- **CC-b** At most a hundred million dollars, as a sum that is too large makes every report fail. TS takes more.
+- **CC-b** At most 100,000 dollars, as for each other cost, since a sum that is too large makes every report fail. TS takes more.
 - **CC-c** Reasons and proofs are masked like other texts, as somebody can paste a key.
 - **CC-d** A budget counts the corrected cost from the next look on. An agent that was stopped for its budget is not woken by that.
 - **CC-e** Bad requests are 422, as everywhere in this server. (TS: 400.)
+- **CC-f** Money that TS holds back for looking at what people paste (`prompt_injection`) is not let go, as nothing holds it back here yet.
 
 **Checks.** Tests in `routes_cost_corrections.rs`.

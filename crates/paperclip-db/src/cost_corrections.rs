@@ -14,8 +14,6 @@ use super::{
 
 const CHANGED: &str = "Charge changed since review; review it again";
 const NO_EVENT: &str = "Cost event not found";
-/// A hundred million dollars. The sum of many costs still has to fit.
-const MOST_SUB_CENTS: i64 = 100_000_000_000_000_000;
 
 /// What somebody wants a cost to be.
 #[derive(Debug)]
@@ -44,12 +42,13 @@ impl Correction {
         let money = |key: &'static str| {
             let value = input.get(key).unwrap_or(&Value::Null);
             let sum = p10_parse_sub_cents(value).ok();
-            let sum = sum.filter(|sum| *sum <= MOST_SUB_CENTS);
+            let sum = sum.filter(|sum| *sum <= run_costs::MOST_SUB_CENTS);
             sum.ok_or_else(|| invoice_invalid(key, "is no amount, or too much"))
         };
         let pricing = input.get("pricing").filter(|pricing| pricing.is_object());
         let pricing = pricing.ok_or_else(|| invoice_invalid("pricing", "is required"))?;
         let (_, pricing) = normalize_invoice_pricing(pricing)?;
+        let pricing = paperclip_domain::redaction::redact_value(&pricing);
         let reason = said(input, "reason", 1000)?;
         Ok(Self {
             key: said(input, "idempotencyKey", 200)?,
@@ -250,10 +249,11 @@ impl Store {
         .bind(fmt_time(now()))
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
+        let status = text(&cost, "cost_status")?;
+        let changed = sqlx::query(
             "UPDATE cost_events SET amount_sub_cents = ?, cost_status = ?, pricing_json = ?, \
                reported_amount_sub_cents = COALESCE(reported_amount_sub_cents, amount_sub_cents) \
-             WHERE id = ? AND company_id = ?",
+             WHERE id = ? AND company_id = ? AND amount_sub_cents = ? AND cost_status = ?",
         )
         .bind(asked.corrected)
         .bind(if asked.is_estimated {
@@ -264,8 +264,14 @@ impl Store {
         .bind(pricing)
         .bind(event.to_string())
         .bind(company.to_string())
+        .bind(was)
+        .bind(status)
         .execute(&mut *tx)
         .await?;
+        // A receipt that came late can have changed it since it was read.
+        if changed.rows_affected() == 0 {
+            return Err(StoreError::Conflict(CHANGED.to_owned()));
+        }
         let_go_on(&mut tx, event, &text(&cost, "usage_kind")?).await?;
         // Only what runs cost is counted there.
         let key = text(&cost, "idempotency_key")?;

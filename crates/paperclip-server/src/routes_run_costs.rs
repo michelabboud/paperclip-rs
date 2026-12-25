@@ -204,6 +204,8 @@ mod tests {
             let cost = json!({ "amountCents": 1, "idempotencyKey": key });
             assert_eq!(asks(&w, Some(&ann), ("POST", &at), cost).await.0, 422);
         }
+        let many = json!({ "amountCents": 1, "inputTokens": i64::MAX });
+        assert_eq!(asks(&w, Some(&ann), ("POST", &at), many).await.0, 422);
         assert!(w.books(run).await);
         assert_eq!(w.costs(run).await.len(), 1);
     }
