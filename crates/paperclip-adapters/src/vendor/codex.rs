@@ -448,6 +448,11 @@ impl Adapter for CodexAdapter {
             // they do on the CLI lane.
             let mut acp_ctx = ctx.clone();
             acp_ctx.config = merged;
+            // By its full name, and only where it can be fast.
+            if let Some(config) = acp_ctx.config.as_object_mut() {
+                config.insert("model".to_owned(), json!(cfg.model));
+                config.insert("fastMode".to_owned(), json!(cfg.fast_mode_applied()));
+            }
             return super::acp_engine::execute(&acp_ctx, &spec, events).await;
         }
         let (cfg, command, cwd) = self.resolved(ctx)?;

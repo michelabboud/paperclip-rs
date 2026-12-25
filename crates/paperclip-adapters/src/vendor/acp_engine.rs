@@ -35,9 +35,8 @@ use crate::{
     terminate_group,
 };
 
-use super::cli_common::{
-    UsageFields, get_trimmed_string, token_count, usage_value, validate_session_id,
-};
+use super::acp_choices::{Choices, Tokens, cost_of, cost_since};
+use super::cli_common::{get_trimmed_string, validate_session_id};
 
 /// ACP wire protocol version this client speaks (contract 5.2).
 const ACP_PROTOCOL_VERSION: u64 = 1;
@@ -412,8 +411,12 @@ struct Session {
     inbound: mpsc::UnboundedReceiver<String>,
     events: mpsc::Sender<AdapterEvent>,
     secrets: Vec<String>,
-    vendor: String,
+    choices: Choices,
+    /// The model it works with, as far as that is known.
+    model: Option<String>,
     last_usage: Option<Value>,
+    /// What the session had cost before this turn.
+    cost_before: Option<f64>,
     pending_tools: HashMap<String, Value>,
     next_id: u64,
 }
@@ -456,16 +459,13 @@ impl Session {
             .await;
     }
 
-    fn usage_event(&self, complete: bool) -> Value {
-        let last = self.last_usage.clone().unwrap_or_else(|| json!({}));
-        json!({
-            "provider": self.vendor,
-            "used": last.get("used").cloned().unwrap_or(Value::Null),
-            "size": last.get("size").cloned().unwrap_or(Value::Null),
-            "cost": last.get("cost").cloned().unwrap_or(Value::Null),
-            "breakdown": last.get("breakdown").cloned().unwrap_or(Value::Null),
-            "complete": complete,
-        })
+    /// What this turn used so far. The answer to the prompt knows its tokens best.
+    fn usage_event(&self, answered: Option<Tokens>, complete: bool) -> Value {
+        let last = self.last_usage.as_ref().unwrap_or(&Value::Null);
+        let tokens = answered.or_else(|| Tokens::read(&last["breakdown"]));
+        let cost = cost_of(last).map(|cost| cost_since(self.cost_before, cost));
+        let model = self.model.as_deref();
+        self.choices.usage(model, (tokens, cost), last, complete)
     }
 
     async fn emit_log(&mut self, stream: &'static str, chunk: String) {
@@ -537,7 +537,7 @@ impl Session {
                     "used": update.get("used").cloned().unwrap_or(Value::Null),
                     "size": update.get("size").cloned().unwrap_or(Value::Null),
                     "cost": update.get("cost").cloned().unwrap_or(Value::Null),
-                    "breakdown": update.get("breakdown").cloned().unwrap_or(Value::Null),
+                    "breakdown": update.get("breakdown").unwrap_or(&update["_meta"]["usage"]),
                 });
                 let mut log_line = json!({ "type": "acp.usage_update" });
                 if let Some(obj) = log_line.as_object_mut()
@@ -548,7 +548,7 @@ impl Session {
                     }
                 }
                 self.last_usage = Some(checkpoint);
-                let usage = self.usage_event(false);
+                let usage = self.usage_event(None, false);
                 self.emit_log("stdout", log_line.to_string()).await;
                 let _ = self.events.send(AdapterEvent::Usage(usage)).await;
             }
@@ -771,6 +771,16 @@ pub(crate) async fn execute_with_options(
     for (k, v) in &ctx.env {
         cmd.env(k, v);
     }
+    let choices = Choices::of(&spec.vendor, &obj);
+    let (told, wrong) = choices.env(&ctx.env);
+    if let Some((key, value)) = told {
+        cmd.env(key, value);
+    }
+    if let Some(wrong) = wrong {
+        let chunk = format!("{wrong}\n");
+        let stream = "stderr";
+        let _ = events.send(AdapterEvent::Log { stream, chunk }).await;
+    }
     cmd.env("PAPERCLIP_RUN_ID", ctx.run_id.to_string())
         .env("PAPERCLIP_AGENT_ID", ctx.agent_id.to_string())
         .env("PAPERCLIP_COMPANY_ID", ctx.company_id.to_string());
@@ -819,8 +829,10 @@ pub(crate) async fn execute_with_options(
         inbound: line_rx,
         events,
         secrets: secrets.clone(),
-        vendor: spec.vendor.clone(),
+        model: choices.model.clone(),
+        choices,
         last_usage: None,
+        cost_before: None,
         pending_tools: HashMap::new(),
         next_id: 0,
     };
@@ -897,7 +909,7 @@ pub(crate) async fn execute_with_options(
 
         // 2. session/load when a validated sessionId is configured
         // (one retry with session/new on RPC error), else session/new.
-        let loaded = if let Some(wanted) = configured_session {
+        let loaded = if let Some(wanted) = &configured_session {
             Some(
                 session
                     .exchange(
@@ -915,10 +927,12 @@ pub(crate) async fn execute_with_options(
         } else {
             None
         };
-        let response = match loaded {
-            Some(response) if !matches!(response, AwaitOutcome::RpcError(_)) => response,
+        let (response, known) = match loaded {
+            Some(response) if !matches!(response, AwaitOutcome::RpcError(_)) => {
+                (response, configured_session)
+            }
             _ => {
-                session
+                let new = session
                     .exchange(
                         ctx,
                         &mut child,
@@ -926,12 +940,16 @@ pub(crate) async fn execute_with_options(
                         None,
                         overall_deadline,
                     )
-                    .await
+                    .await;
+                (new, None)
             }
         };
         let session_id = match response {
             AwaitOutcome::Result(result) => {
-                let Some(id) = result.get("sessionId").and_then(Value::as_str) else {
+                session.model = session.choices.model_of(&result);
+                // One that is loaded keeps its id, and need not say it again.
+                let id = result.get("sessionId").and_then(Value::as_str);
+                let Some(id) = id.or(known.as_deref()) else {
                     break 'run (
                         1,
                         false,
@@ -971,6 +989,35 @@ pub(crate) async fn execute_with_options(
                 "acpSessionId": session_id,
             })))
             .await;
+        for (key, value) in session.choices.options() {
+            let params = json!({"sessionId": session_id, "configId": key, "value": value});
+            let request = ("session/set_config_option", params);
+            let told = session.exchange(ctx, &mut child, request, None, overall_deadline);
+            match told.await {
+                AwaitOutcome::Result(_) => {}
+                AwaitOutcome::RpcError(why) if key == "effort" => {
+                    let word = format!("The program did not take the effort {value}: {why}");
+                    session.emit_log("stderr", word).await;
+                }
+                AwaitOutcome::RpcError(why) => {
+                    let why = format!("The program did not take the {key} {value}: {why}");
+                    break 'run (1, false, Some(why));
+                }
+                AwaitOutcome::Cancelled => {
+                    break 'run (1, false, Some("cancelled".to_owned()));
+                }
+                AwaitOutcome::OverallTimeout | AwaitOutcome::HandshakeTimeout => {
+                    break 'run (1, true, Some("timed out".to_owned()));
+                }
+                AwaitOutcome::Closed => {
+                    let usual = "acp child exited before it was configured";
+                    let why = stderr_excerpt(&stderr_tail, &secrets, usual).await;
+                    break 'run (1, false, Some(why));
+                }
+            }
+        }
+        // What was told of earlier turns is not of this one.
+        session.cost_before = session.last_usage.take().as_ref().and_then(cost_of);
         let _ = session.events.send(AdapterEvent::Dispatched).await;
 
         // 3. session/prompt, prompt verbatim, streamed to events.
@@ -992,20 +1039,9 @@ pub(crate) async fn execute_with_options(
         {
             AwaitOutcome::Result(result) => {
                 session.flush_pending_tools().await;
-                let response_usage = result
-                    .get("usage")
-                    .filter(|u| u.get("inputTokens").is_some() || u.get("outputTokens").is_some());
-                if let Some(usage) = response_usage {
-                    let value = usage_value(&UsageFields {
-                        provider: spec.vendor.clone(),
-                        input_tokens: usage.get("inputTokens").and_then(token_count),
-                        output_tokens: usage.get("outputTokens").and_then(token_count),
-                        complete: true,
-                        ..Default::default()
-                    });
-                    let _ = session.events.send(AdapterEvent::Usage(value)).await;
-                } else if session.last_usage.is_some() {
-                    let value = session.usage_event(true);
+                let tokens = Tokens::read(&result["usage"]);
+                if tokens.is_some() || session.last_usage.is_some() {
+                    let value = session.usage_event(tokens, true);
                     let _ = session.events.send(AdapterEvent::Usage(value)).await;
                 }
                 match result.get("stopReason").and_then(Value::as_str) {
@@ -1447,11 +1483,18 @@ while True:
         if mode == "loadfail":
             error(mid, -32000, "session not found")
         else:
-            result(mid, {"sessionId": params.get("sessionId", "sess-1")})
+            notif({"sessionUpdate": "usage_update", "used": 1, "size": 100,
+                   "cost": {"amount": 0.25, "currency": "USD"}})
+            result(mid, {"models": {"currentModelId": "claude-opus-5-5"}})
     elif method == "session/new":
         result(mid, {"sessionId": "sess-new" if mode == "loadfail" else "sess-1"})
         if mode == "stalled_input":
             time.sleep(8)
+    elif method == "session/set_config_option":
+        if params.get("value") == "max":
+            error(mid, -32603, "Unknown config option")
+        else:
+            result(mid, {"configOptions": []})
     elif method == "session/prompt":
         if mode == "happy":
             send_raw("this is not json")
@@ -1466,7 +1509,9 @@ while True:
             notif({"sessionUpdate": "tool_call_update", "toolCallId": "t1",
                    "title": "run tests", "status": "completed"})
             notif({"sessionUpdate": "usage_update", "used": 42, "size": 100,
-                   "cost": 0.5, "breakdown": {"inputTokens": 10}})
+                   "cost": {"amount": 0.5, "currency": "USD"},
+                   "_meta": {"usage": {"input_tokens": 10, "output_tokens": 2,
+                                       "cache_creation_input_tokens": 5}}})
             send({"jsonrpc": "2.0", "id": 9001,
                   "method": "session/request_permission",
                   "params": {"sessionId": "sess-1",
@@ -1693,9 +1738,12 @@ while True:
         assert_eq!(usage.len(), 2, "provisional + terminal usage: {usage:?}");
         assert_eq!(usage[0]["complete"], json!(false));
         assert_eq!(usage[0]["used"], json!(42));
-        assert_eq!(usage[0]["provider"], json!("claude_local"));
+        assert_eq!(usage[0]["provider"], json!("anthropic"));
         assert_eq!(usage[1]["complete"], json!(true));
         assert_eq!(usage[1]["used"], json!(42));
+        assert_eq!(usage[1]["costUsd"], json!(0.5));
+        assert_eq!(usage[1]["inputTokens"], json!(15));
+        assert_eq!(usage[1]["cacheCreationInputTokens"], json!(5));
 
         let meta = events.iter().find_map(|e| match e {
             AdapterEvent::Meta(v) => Some(v.clone()),
@@ -1703,6 +1751,38 @@ while True:
         });
         assert_eq!(meta.expect("meta")["acpSessionId"], json!("sess-1"));
         assert!(events.iter().any(|e| matches!(e, AdapterEvent::Dispatched)));
+    }
+
+    #[tokio::test]
+    async fn a_session_goes_on_with_its_settings_and_only_its_own_cost() {
+        let config = json!({ "sessionId": "sess-old", "effort": "high" });
+        let (result, events, capture) = run_case("happy", config, AcpOptions::default()).await;
+        assert_eq!(result.exit_code, Some(0), "error: {:?}", result.error);
+        assert_eq!(
+            capture_methods(&capture)[..4],
+            [
+                "initialize",
+                "session/load",
+                "session/set_config_option",
+                "session/prompt"
+            ]
+        );
+        assert_eq!(
+            capture[2]["params"],
+            json!({ "sessionId": "sess-old", "configId": "effort", "value": "high" })
+        );
+        let usage = usage_values(&events);
+        let last = usage.last().expect("usage");
+        // The rest was of earlier turns.
+        assert_eq!(last["costUsd"], json!(0.25), "{last}");
+        assert_eq!(last["model"], json!("claude-opus-5-5"), "{last}");
+
+        // Not every model thinks as hard as it is told.
+        let config = json!({ "effort": "max" });
+        let (result, events, _) = run_case("happy", config, AcpOptions::default()).await;
+        assert_eq!(result.exit_code, Some(0), "error: {:?}", result.error);
+        let told = log_chunks(&events, "stderr");
+        assert!(told.iter().any(|word| word.contains("max")), "{told:?}");
     }
 
     #[tokio::test]
@@ -1743,7 +1823,7 @@ while True:
         assert_eq!(usage[0]["inputTokens"], json!(7));
         assert_eq!(usage[0]["outputTokens"], json!(8));
         assert_eq!(usage[0]["complete"], json!(true));
-        assert_eq!(usage[0]["provider"], json!("claude_local"));
+        assert_eq!(usage[0]["provider"], json!("anthropic"));
     }
 
     #[tokio::test]
@@ -1839,7 +1919,7 @@ while True:
     // kind + `content.text` + tool title/status +
     // `used/size/cost/breakdown`; prompt `stopReason` +
     // `usage.inputTokens/outputTokens`; permission reply
-    // `outcome.outcome`. `_meta.usage` is NOT consumed.
+    // `outcome.outcome`. `_meta.usage` only counts when nothing better is said.
 
     async fn grok_harness(mode: &str) -> (PathBuf, SpawnSpec, PathBuf) {
         let dir = temp_dir("grok-spike");
@@ -1969,11 +2049,14 @@ while True:
 
         let usage = usage_values(&events);
         assert_eq!(usage.len(), 2, "checkpoint + terminal: {usage:?}");
-        assert_eq!(usage[0]["provider"], json!("grok_local"));
+        assert_eq!(usage[0]["provider"], json!("grok"));
         assert_eq!(usage[0]["used"], json!(42));
         assert_eq!(usage[0]["complete"], json!(false));
         assert_eq!(usage[1]["complete"], json!(true));
         assert_eq!(usage[1]["used"], json!(42));
+        assert_eq!(usage[1]["costUsd"], json!(0.5));
+        assert_eq!(usage[1]["inputTokens"], json!(15));
+        assert_eq!(usage[1]["cacheCreationInputTokens"], json!(5));
 
         let meta = events.iter().find_map(|e| match e {
             AdapterEvent::Meta(v) => Some(v.clone()),
@@ -2045,7 +2128,7 @@ while True:
         assert_eq!(usage[0]["inputTokens"], json!(7));
         assert_eq!(usage[0]["outputTokens"], json!(8));
         assert_eq!(usage[0]["complete"], json!(true));
-        assert_eq!(usage[0]["provider"], json!("grok_local"));
+        assert_eq!(usage[0]["provider"], json!("grok"));
 
         let (result, events, _capture) =
             run_grok_case("nostop", json!({}), AcpOptions::default()).await;
