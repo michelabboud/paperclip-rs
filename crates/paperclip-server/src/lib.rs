@@ -48,6 +48,7 @@ pub mod routes_company_search;
 pub mod routes_connection_intents;
 pub mod routes_core;
 pub mod routes_decision_queues;
+pub mod routes_decision_training;
 pub mod routes_decisions;
 pub mod routes_environments;
 pub mod routes_execution_workspace_branch;
@@ -463,6 +464,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_managed_agent_profiles::routes())
         .merge(routes_decision_queues::routes())
         .merge(routes_attention::routes())
+        .merge(routes_decision_training::routes())
         .merge(routes_attention_actions::routes())
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())

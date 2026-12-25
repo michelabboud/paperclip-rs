@@ -404,7 +404,6 @@ impl<'a> Feed<'a> {
             "workspace": null,
             "originAgentName": null,
             "requester": null,
-            // Comes with the training of decisions.
             "trainingExampleId": null,
         });
         if let Value::Object(more) = more {
@@ -426,6 +425,14 @@ impl<'a> Feed<'a> {
             .await?;
         let agents = store.attention_agents(company).await?;
         let given = store.questions_given(company, &ids).await?;
+        let trainable = [SourceKind::Interaction, SourceKind::Approval];
+        let sources: Vec<_> = cards
+            .iter()
+            .filter(|card| trainable.contains(&card.source.kind))
+            .map(|card| card.source.id.clone())
+            .collect();
+        let trained = store.trained_by(company, &self.viewer.user, &sources);
+        let trained = trained.await?;
         let mut givers = HashMap::new();
         for row in &given {
             let text = row["details"].as_str().unwrap_or_default();
@@ -437,6 +444,7 @@ impl<'a> Feed<'a> {
             );
         }
         for (card, shown) in cards.iter().zip(page) {
+            shown["trainingExampleId"] = json!(trained.get(&card.source.id));
             if let Audience::Person(person, "addressee") = &card.audience
                 && let Some((to, by)) = givers.get(&Some(card.source.id.clone()))
                 && to.as_ref() == Some(person)

@@ -22,6 +22,7 @@ pub mod attention;
 pub mod built_in_agents;
 pub mod decision_history;
 pub mod decision_queues;
+pub mod decision_training;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
@@ -652,6 +653,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0139_decision_queues",
         include_str!("../migrations/0139_decision_queues.sql"),
+    ),
+    (
+        "0140_decision_training",
+        include_str!("../migrations/0140_decision_training.sql"),
     ),
 ];
 
@@ -16951,9 +16956,11 @@ impl Store {
         .bind(deleted_by_user_id)
         .bind(fmt_time(now()))
         .bind(id.to_string())
-        .bind(company)
+        .bind(company.clone())
         .execute(&mut *tx)
         .await?;
+        let (comment, when) = (id.to_string(), fmt_time(now()));
+        decision_training::forget_comment_on(&mut tx, &company, &comment, &when).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -30277,7 +30284,11 @@ impl Store {
             let has_content_event =
                 sqlx::Row::try_get::<i64, _>(row, "has_content_event").unwrap_or(0) == 1;
             let documents_remain = self.run_has_continuation_document(company_id, &id).await?;
-            if has_content || documents_remain || has_content_event {
+            let mut conn = self.pool.acquire().await?;
+            let examples_remain =
+                decision_training::run_remains_on(&mut conn, company_id, &id).await?;
+            drop(conn);
+            if has_content || documents_remain || examples_remain || has_content_event {
                 out.push(LinkedRun {
                     id,
                     settled: run_is_settled(&status, finished_at.is_some(), cost_pending),
@@ -30525,7 +30536,6 @@ impl Store {
                 q = q.bind(id);
             }
             let requests = q.fetch_all(&self.pool).await?;
-            let mut interaction_ids: Vec<String> = Vec::new();
             for row in &requests {
                 let status = text(row, "status")?;
                 if matches!(status.as_str(), "pending" | "approved" | "executing") {
@@ -30540,6 +30550,11 @@ impl Store {
                 if has_marker && !has_preview && !has_signed {
                     continue;
                 }
+                // First, as nobody looks at it again once the request is
+                // cleared.
+                if let Some(question) = opt_text(row, "interaction_id")? {
+                    self.scrub_interaction(company_id, &question).await?;
+                }
                 let res = sqlx::query(
                     "UPDATE tool_action_requests SET canonical_arguments_summary = ?, \
                          preview_markdown = NULL, signed_arguments = NULL \
@@ -30551,12 +30566,6 @@ impl Store {
                 .execute(&self.pool)
                 .await?;
                 approvals += res.rows_affected() as i64;
-                if let Some(iid) = opt_text(row, "interaction_id")? {
-                    interaction_ids.push(iid);
-                }
-            }
-            for iid in &interaction_ids {
-                self.scrub_interaction(company_id, iid).await?;
             }
         }
         let last = page.last().expect("non-empty page");
@@ -30572,61 +30581,39 @@ impl Store {
 
     /// Interaction payload/result scrub (TS invocationsStep tail).
     async fn scrub_interaction(&self, company_id: Uuid, interaction_id: &str) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT payload, result FROM issue_thread_interactions \
              WHERE company_id = ? AND id = ?",
         )
         .bind(company_id.to_string())
         .bind(interaction_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else { return Ok(()) };
-        let payload_raw = text(&row, "payload")?;
         let result_raw = opt_text(&row, "result")?;
-        let mut payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+        let mut payload: Value =
+            serde_json::from_str(&text(&row, "payload")?).unwrap_or(Value::Null);
         let mut result: Value = result_raw
             .as_deref()
             .and_then(|t| serde_json::from_str::<Value>(t).ok())
             .unwrap_or(Value::Null);
-        let guard = payload.get("detailsMarkdown").is_some()
-            || payload
-                .pointer("/toolAction/previewMarkdown")
-                .is_some_and(|v| !v.is_null())
-            || payload
-                .pointer("/toolAction/argumentsSummaryJson")
-                .is_some_and(|v| !v.is_null())
-            || result
-                .pointer("/toolAction/resultSummary")
-                .is_some_and(|v| !v.is_null())
-            || result
-                .pointer("/toolAction/errorMessage")
-                .is_some_and(|v| !v.is_null());
-        if !guard {
-            return Ok(());
+        if clean_tool_question(&mut payload, &mut result) {
+            sqlx::query(
+                "UPDATE issue_thread_interactions SET payload = ?, result = ? \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(payload.to_string())
+            .bind(result_raw.is_some().then(|| result.to_string()))
+            .bind(company_id.to_string())
+            .bind(interaction_id)
+            .execute(&mut *tx)
+            .await?;
         }
-        if let Some(obj) = payload.as_object_mut() {
-            obj.remove("detailsMarkdown");
-            if let Some(ta) = obj.get_mut("toolAction").and_then(Value::as_object_mut) {
-                ta.insert("previewMarkdown".into(), Value::Null);
-                ta.insert("argumentsSummaryJson".into(), Value::Null);
-            }
-        }
-        if let Some(obj) = result.as_object_mut()
-            && let Some(ta) = obj.get_mut("toolAction").and_then(Value::as_object_mut)
-        {
-            ta.insert("resultSummary".into(), Value::Null);
-            ta.insert("errorMessage".into(), Value::Null);
-        }
-        sqlx::query(
-            "UPDATE issue_thread_interactions SET payload = ?, result = ? \
-             WHERE company_id = ? AND id = ?",
-        )
-        .bind(payload.to_string())
-        .bind(result_raw.is_some().then(|| result.to_string()))
-        .bind(company_id.to_string())
-        .bind(interaction_id)
-        .execute(&self.pool)
-        .await?;
+        // Copies can have it when the question itself has not any more.
+        let clean = clean_tool_question;
+        decision_training::forget_question_on(&mut tx, company_id, interaction_id, clean).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -31184,6 +31171,7 @@ impl Store {
             "answerCopiesDeletedAt".into(),
             Value::String(now_iso.to_string()),
         );
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "UPDATE heartbeat_runs SET stdout_excerpt = NULL, stderr_excerpt = NULL, \
                  error = NULL, result_json = ? \
@@ -31192,8 +31180,10 @@ impl Store {
         .bind(Value::Object(result_obj).to_string())
         .bind(company_id.to_string())
         .bind(run_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        changed |= decision_training::forget_run_on(&mut tx, company_id, run_id).await?;
+        tx.commit().await?;
         // Sessions resumable leg (run-session-reset.ts): same-agent
         // runs referencing any of this run's session ids get the
         // matching columns nulled and result session keys stripped.
@@ -45174,6 +45164,29 @@ fn finance_event_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "occurredAt": text(row, "occurred_at")?,
         "createdAt": text(row, "created_at")?,
     }))
+}
+
+/// Take out of a question what a tool was asked for, and out of its answer
+/// what came of it. Says whether there was something.
+fn clean_tool_question(payload: &mut Value, result: &mut Value) -> bool {
+    let mut is_changed = false;
+    if let Some(payload) = payload.as_object_mut() {
+        is_changed |= payload.remove("detailsMarkdown").is_some();
+    }
+    let parts = [
+        (payload, ["previewMarkdown", "argumentsSummaryJson"]),
+        (result, ["resultSummary", "errorMessage"]),
+    ];
+    for (part, keys) in parts {
+        let Some(action) = part.get_mut("toolAction").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for key in keys {
+            let before = action.insert(key.to_owned(), Value::Null);
+            is_changed |= before.is_some_and(|before| !before.is_null());
+        }
+    }
+    is_changed
 }
 
 fn responsibility_area_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {

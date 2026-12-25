@@ -96,8 +96,8 @@ impl SourceKind {
             }
             Self::BlockerAttention => {
                 // It stands for the task where the work hangs, which is often
-                // not blocked itself.
-                "SELECT t.updated_at AS at, CASE WHEN t.status NOT IN ('done', 'cancelled') \
+                // not blocked itself, and can be cancelled.
+                "SELECT t.updated_at AS at, CASE WHEN t.status <> 'done' \
                    AND EXISTS (WITH RECURSIVE up (id) AS (\
                      SELECT t.id \
                      UNION SELECT r.related_issue_id FROM up CROSS JOIN issue_relations r \

@@ -696,9 +696,11 @@ pub(crate) mod tests {
         let alone = w.task("Alone", "todo", &w.ann, false).await;
         w.block(end, middle).await;
         w.block(middle, stuck).await;
+        let dropped = w.task("Dropped", "cancelled", &w.ann, false).await;
+        w.block(dropped, stuck).await;
         let kind = "blocker_attention";
         for what in [Shelf::Keep(true), Shelf::Archive, Shelf::Revive] {
-            for id in [end, stuck] {
+            for id in [end, stuck, dropped] {
                 let done = w.shelf(&w.ann, kind, &id.to_string(), what).await;
                 assert!(done.is_ok(), "{:?}", done.err());
             }
