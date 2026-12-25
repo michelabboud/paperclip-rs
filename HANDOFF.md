@@ -97,9 +97,12 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
 - P75 people sign in to plans of Claude, ChatGPT and Grok, and P76 accounts
   that do not work any more are marked and asked for: landed 2026-12-25
   (eee758e). Migration 0177.
-- Waiting, each on top of the one before: lane/p77-used-up-accounts,
-  p78-accounts-of-new-agents and p79-company-packages, accepted in review, their
-  tests run; p80-new-companies-from-packages, in review.
+- P77 work waits while an AI account is used up, and P78 new agents may use the
+  account they are made with: landed 2026-12-25 (8e1e1f2).
+- Waiting, each on top of the one before: lane/p79-company-packages and
+  p80-new-companies-from-packages, accepted in review, their tests run;
+  p81-uploads-in-parts (migration 0178), in review. Next: P82, what an import
+  does not bring in yet (labels, documents, work products, repeating tasks).
 - The latest migration here is 0177.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.

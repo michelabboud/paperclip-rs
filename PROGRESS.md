@@ -796,3 +796,7 @@
   plan of Claude, ChatGPT or Grok in the browser and agents work with it, and an
   account that the provider does not take any more is marked until somebody signs
   in again. Accepted in review. All tests pass but the 7 old ledger pins.
+- 2026-12-25 — P77 and P78 landed (8e1e1f2): work waits while an AI account is
+  used up and goes on when it is free again, a new agent may use the account it
+  is made with, and a renewed sign-in survives a crash. Accepted in review. All
+  tests pass but the 7 old ledger pins.
