@@ -49,6 +49,7 @@ use crate::services::authorization::{
 };
 use crate::services::built_in_setup;
 use crate::services::fast_responses::acknowledge;
+use crate::services::live_runs::spent;
 use crate::services::workspace_policy::{self, new_project_policy};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -2826,33 +2827,7 @@ async fn list_heartbeat_runs(
 /// (TS `redactHeartbeatRunListRow`): who ran, when, how it ended and
 /// what it cost, but not which task or what was said.
 fn locked_run_row(run: &HeartbeatRun) -> Result<Value, ApiError> {
-    let number = |source: &Option<Value>, keys: &[&str]| {
-        let source = source.as_ref()?;
-        keys.iter().find_map(|key| {
-            let value = source.get(key)?;
-            value
-                .as_f64()
-                .or_else(|| value.as_str()?.trim().parse().ok())
-                .filter(|number: &f64| number.is_finite())
-                .and_then(serde_json::Number::from_f64)
-        })
-    };
-    let count = |keys: &[&str]| {
-        let number = number(&run.usage_json, keys)?;
-        // Token counts are whole numbers; keep them so in JSON.
-        Some(number.as_f64()?.round() as i64)
-    };
-    let usage = json!({
-        "inputTokens": count(&["inputTokens", "input_tokens"]),
-        "cachedInputTokens": count(&["cachedInputTokens", "cached_input_tokens"]),
-        "outputTokens": count(&["outputTokens", "output_tokens"]),
-        "totalTokens": count(&["totalTokens", "total_tokens"]),
-    });
-    let counted = usage
-        .as_object()
-        .is_some_and(|usage| usage.values().any(|value| !value.is_null()));
-    let costs = ["costUsd", "cost_usd", "total_cost_usd"];
-    let cost = number(&run.result_json, &costs).or_else(|| number(&run.usage_json, &costs));
+    let (cost, usage) = spent(run.usage_json.as_ref(), run.result_json.as_ref());
     let duration = run.started_at.map(|started| {
         let ended = run.finished_at.unwrap_or_else(paperclip_domain::now);
         (ended - started).whole_milliseconds().max(0) as i64
@@ -2874,7 +2849,6 @@ fn locked_run_row(run: &HeartbeatRun) -> Result<Value, ApiError> {
         });
         row.insert("durationMs".to_owned(), json!(duration));
         row.insert("costUsd".to_owned(), json!(cost));
-        let usage = if counted { usage } else { Value::Null };
         row.insert("usageJson".to_owned(), usage);
         row.insert("redacted".to_owned(), json!(true));
     }

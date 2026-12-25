@@ -109,25 +109,30 @@ pub(super) const WORKED_IN: &str = "EXISTS (SELECT 1 FROM heartbeat_runs h \
      WHERE h.id = w.working_run_id \
        AND (h.status = 'running' OR h.tree_executor_boot_id IS NOT NULL))";
 
+/// How many workspaces that the run of this task would work in hold another
+/// run. Both are SQL of ours.
+pub(super) fn held_by_others(run: &str, task: &str) -> String {
+    format!(
+        "SELECT COUNT(*) FROM execution_workspaces w JOIN heartbeat_runs h \
+           ON h.id = w.working_run_id AND h.id <> {run} AND {BUSY} \
+         WHERE w.closed_at IS NULL AND w.id IN ( \
+           SELECT CASE WHEN workspace_pending_selection IS NULL THEN execution_workspace_id END \
+             FROM issues WHERE id = {task} \
+           UNION SELECT id FROM execution_workspaces WHERE source_issue_id = {task} \
+           UNION SELECT CASE WHEN json_valid(workspace_pending_selection) THEN json_extract( \
+             workspace_pending_selection, '$.intent.selection.workspaceId') END \
+             FROM issues WHERE id = {task})"
+    )
+}
+
 /// Whether another run works where this one would, so that it stays queued.
 pub(super) async fn held_on(
     conn: &mut AnyConnection,
     issue_id: Uuid,
     run_id: Uuid,
 ) -> StoreResult<bool> {
-    let sql = format!(
-        "SELECT COUNT(*) FROM execution_workspaces w JOIN heartbeat_runs h \
-           ON h.id = w.working_run_id AND h.id <> ? AND {BUSY} \
-         WHERE w.closed_at IS NULL AND w.id IN ( \
-           SELECT CASE WHEN workspace_pending_selection IS NULL THEN execution_workspace_id END \
-             FROM issues WHERE id = ? \
-           UNION SELECT id FROM execution_workspaces WHERE source_issue_id = ? \
-           UNION SELECT CASE WHEN json_valid(workspace_pending_selection) THEN json_extract( \
-             workspace_pending_selection, '$.intent.selection.workspaceId') END \
-             FROM issues WHERE id = ?)"
-    );
     let issue = issue_id.to_string();
-    let held: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let held: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(held_by_others("?", "?")))
         .bind(run_id.to_string())
         .bind(&issue)
         .bind(&issue)
