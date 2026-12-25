@@ -35,6 +35,7 @@ that is not.
 - **LP-d** What was seen is kept in the database alone, not in memory too.
 - **LP-e** When 32 are being asked for, a further one is answered with what was known before.
 
-- **LP-f** When GitHub refuses, what was seen before is forgotten. TS goes on showing it.
+- **LP-f** When GitHub refuses, or no sign-in could be used, what was seen before is forgotten until the next lookup that
+  works. TS goes on showing it.
 
 Tests: `routes_link_previews.rs`, `services/link_previews.rs`, `link_previews.rs` in the database crate.

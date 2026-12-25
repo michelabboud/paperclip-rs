@@ -287,9 +287,10 @@ async fn asked(
         let id = one.connection.id;
         one.grants.iter().map(move |grant| (id, grant.as_deref()))
     });
+    let grants: Vec<_> = grants.take(MOST_SIGN_INS).collect();
     let mut answer = Answer::Nothing(FRESH_MS);
     // Until one sees it.
-    for (id, grant) in grants.take(MOST_SIGN_INS) {
+    for (id, grant) in grants {
         let place = sign_ins.admit().map_err(scan_api_error)?;
         let reader = match place.run(sign_ins.reader_for(&person, id, grant)).await {
             Ok(reader) => reader,
