@@ -16,7 +16,6 @@ use axum::routing::{get, post, put};
 use paperclip_db::channel_posts::{NewPost, Posted};
 use paperclip_db::channels::ChannelRef;
 use paperclip_db::program_changes::ProgramChange;
-use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_batches::{BatchMade, BatchOnce, BatchTasks};
 use paperclip_db::task_blockers::TaskStop;
 use paperclip_db::task_claims::Expected;
