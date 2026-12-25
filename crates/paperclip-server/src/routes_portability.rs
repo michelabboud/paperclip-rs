@@ -3779,7 +3779,7 @@ pub(crate) async fn bring_in(
         Target::Existing(company) => company.name.clone(),
         Target::New { name, .. } => new_name(state, name.as_deref(), &validation.manifest).await?,
     };
-    own.warn_of_more(&mut prepared.warnings);
+    let more_files = own.more();
     let logo = own.logo;
     let written = write_first_files(state, company_id, &validation, &mut prepared).await?;
     let kept = match own.keep(state, actor, company_id, &validation.files).await {
@@ -3826,8 +3826,8 @@ pub(crate) async fn bring_in(
         }
     };
     take_unused_back(state, written).await;
-    if applied.is_err() {
-        take_back(state, company_id, &kept).await;
+    if let Err(err) = &applied {
+        take_back(state, company_id, &kept, err).await;
     }
     let applied = applied?;
     let is_new = matches!(target, Target::New { .. });
@@ -3835,9 +3835,10 @@ pub(crate) async fn bring_in(
         built_in_skills::company_made();
     }
     let results = |kind: &str| applied[kind].as_array().map_or(&[][..], Vec::as_slice);
-    // Those of the database are few and are about all tasks, so they come first.
+    // These are few and are about all of it, so they come first.
     let said = results("warnings").iter().filter_map(Value::as_str);
     let mut warnings: Vec<String> = said.map(str::to_owned).collect();
+    warnings.extend(more_files);
     warnings.extend(validation.warnings);
     warnings.append(&mut prepared.warnings);
     few(&mut warnings);

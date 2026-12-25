@@ -5,10 +5,11 @@
 //! away again when it is not.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use paperclip_db::StoreError;
 use paperclip_db::assets::Asset;
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
@@ -21,6 +22,7 @@ use crate::config::Config;
 use crate::error::ApiError;
 use crate::routes_assets::{LOGO_TYPES, LOGOS, Upload, file_name, stored};
 use crate::routes_company_import::hex;
+use crate::services::agent_files::blocking;
 use crate::services::company_package::{clean_path, embedded_assets, text};
 use crate::services::storage::Storage;
 use crate::services::{file_types, svg};
@@ -116,7 +118,7 @@ struct Wanted {
     id: Uuid,
     path: String,
     /// Instead of what the file has, when that cannot be shown as it is.
-    clean: Option<Vec<u8>>,
+    clean: Option<Arc<Vec<u8>>>,
     name: Option<String>,
     kind: String,
     space: String,
@@ -137,6 +139,9 @@ pub(crate) struct ImportedFiles {
     types: Vec<String>,
     room: u64,
     left_out: usize,
+    /// SVG files that were cleaned, by their paths, as that takes a while. None
+    /// for those that cannot be.
+    cleaned: HashMap<String, Option<Arc<Vec<u8>>>>,
     wanted: Vec<Wanted>,
     pictures: HashMap<String, Uuid>,
     pub logo: Option<Uuid>,
@@ -151,6 +156,7 @@ impl ImportedFiles {
             types: config.attachment_types.clone(),
             room: there.saturating_mul(TIMES).saturating_add(SPARE),
             left_out: 0,
+            cleaned: HashMap::new(),
             wanted: Vec::new(),
             pictures: HashMap::new(),
             logo: None,
@@ -162,7 +168,7 @@ impl ImportedFiles {
     fn want(
         &mut self,
         (path, entry): (&str, &Value),
-        clean: Option<Vec<u8>>,
+        clean: Option<Arc<Vec<u8>>>,
         what: Use<'_>,
     ) -> Result<(Uuid, u64), Option<String>> {
         let why = |why: String| Err(Some(why));
@@ -199,14 +205,21 @@ impl ImportedFiles {
 
     /// The same for one that is shown as a picture of the company.
     fn want_picture(&mut self, of: (&str, &Value), what: Use<'_>) -> Result<Uuid, Option<String>> {
+        if self.wanted.len() >= MOST_FILES {
+            self.left_out += 1;
+            return Err(None);
+        }
         let mut clean = None;
         if what.kind == file_types::SVG {
-            clean = bytes_of(of.1).and_then(|raw| svg::clean(&raw));
+            let made = self.cleaned.entry(of.0.to_owned()).or_insert_with(|| {
+                let made = svg::clean(&bytes_of(of.1)?)?;
+                Some(Arc::new(made.into_bytes()))
+            });
+            clean = made.clone();
             if clean.is_none() {
                 return Err(Some("its SVG cannot be shown safely".to_owned()));
             }
         }
-        let clean = clean.map(String::into_bytes);
         self.want(of, clean, what).map(|(id, _)| id)
     }
 
@@ -251,12 +264,15 @@ impl ImportedFiles {
         manifest: &Value,
         warnings: &mut Vec<String>,
     ) {
-        for one in embedded_assets(&manifest["embeddedAssets"]) {
+        let all = embedded_assets(&manifest["embeddedAssets"]);
+        self.left_out += all.len().saturating_sub(MOST_FILES);
+        for one in all.into_iter().take(MOST_FILES) {
             let (Some(id), Some(sha256)) = (one["assetId"].as_str(), one["sha256"].as_str()) else {
                 continue;
             };
             let kind = file_types::essence(one["contentType"].as_str().unwrap_or_default());
-            let is_known = kind == file_types::SVG || file_types::is_among(&kind, &self.types);
+            let is_known = !kind.is_empty()
+                && (kind == file_types::SVG || file_types::is_among(&kind, &self.types));
             let path = blob(sha256);
             let name = one["originalFilename"].as_str();
             let taken = match files.get(&path) {
@@ -333,13 +349,13 @@ impl ImportedFiles {
     }
 
     /// Say when not all could be kept.
-    pub(crate) fn warn_of_more(&self, warnings: &mut Vec<String>) {
-        if self.left_out > 0 {
-            warnings.push(format!(
+    pub(crate) fn more(&self) -> Option<String> {
+        (self.left_out > 0).then(|| {
+            format!(
                 "{} files were left out, as the package needs too many or too much of them.",
                 self.left_out
-            ));
-        }
+            )
+        })
     }
 
     /// Keep all of them on the disk. Nothing knows of them yet.
@@ -352,7 +368,14 @@ impl ImportedFiles {
     ) -> Result<Vec<Asset>, ApiError> {
         let mut kept = Vec::with_capacity(self.wanted.len());
         for one in self.wanted {
-            let bytes = one.clean.or_else(|| bytes_of(files.get(&one.path)?));
+            let bytes = match (one.clean, files.get(&one.path)) {
+                (Some(clean), _) => Some(Arc::unwrap_or_clone(clean)),
+                (None, Some(entry)) => {
+                    let entry = entry.clone();
+                    blocking(move || Ok(bytes_of(&entry))).await.ok().flatten()
+                }
+                (None, None) => None,
+            };
             let file = bytes.map(|bytes| Upload {
                 name: one.name,
                 kind: one.kind,
@@ -387,12 +410,19 @@ async fn forget(state: &AppState, company: Uuid, kept: &[Asset]) {
     }
 }
 
-/// Take files away again of an import that failed. They are noted all together or
-/// not at all.
-pub(crate) async fn take_back(state: &AppState, company: Uuid, kept: &[Asset]) {
+/// Take files away again of an import that failed with this. They are noted all
+/// together or not at all.
+pub(crate) async fn take_back(state: &AppState, company: Uuid, kept: &[Asset], why: &StoreError) {
     let Some(first) = kept.first() else {
         return;
     };
+    // When the database did not answer it may still write all of it.
+    if let StoreError::Database(err) = why
+        && !matches!(err, sqlx::Error::Database(_))
+    {
+        tracing::warn!(%company, %err, "files are left that an import may need");
+        return;
+    }
     match state.store.asset(first.id).await {
         Ok(None) => forget(state, company, kept).await,
         Ok(Some(_)) => {}
@@ -470,9 +500,41 @@ mod tests {
         own.room = 1500;
         assert!(own.attach(&files, "a", of_text("s")).is_ok());
         assert_eq!(own.attach(&files, "a", of_text("s")), Err(None));
-        let mut warnings = Vec::new();
-        own.warn_of_more(&mut warnings);
-        assert_eq!(warnings.len(), 1);
+        assert!(own.more().unwrap().starts_with("1 files"));
+    }
+
+    #[test]
+    fn a_picture_that_is_named_often_is_cleaned_once() {
+        let good = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+        let (good_hash, bad_hash) = ("a".repeat(64), "b".repeat(64));
+        let mut files = Map::new();
+        files.insert(blob(&good_hash), json!(good));
+        files.insert(blob(&bad_hash), json!("<svg><!ENTITY"));
+        let picture = |at: usize| {
+            let sha256 = if at % 2 == 0 { &good_hash } else { &bad_hash };
+            json!({
+                "assetId": format!("0190a000-0000-7000-8000-{at:012}"),
+                "sha256": sha256, "contentType": "image/svg+xml",
+            })
+        };
+        let all: Vec<_> = (0..MOST_FILES + 5).map(picture).collect();
+        let manifest = json!({ "embeddedAssets": all });
+        let (mut own, mut warnings) = (ImportedFiles::of(&files, &config()), Vec::new());
+        own.take_pictures(&files, &manifest, &mut warnings);
+        assert_eq!((own.cleaned.len(), own.left_out), (2, 5));
+        assert_eq!(
+            (own.wanted.len(), warnings.len()),
+            (MOST_FILES / 2, MOST_FILES / 2)
+        );
+        own.wanted.extend((0..MOST_FILES).map(|_| Wanted {
+            id: Uuid::nil(),
+            path: String::new(),
+            clean: None,
+            name: None,
+            kind: String::new(),
+            space: String::new(),
+        }));
+        assert_eq!(own.attach(&files, &good_hash, of_text("s")), Err(None));
     }
 
     #[test]
@@ -509,7 +571,7 @@ mod tests {
         assert_eq!(manifest["issues"][0]["comments"][0]["body"], new);
         let logo = own.wanted.iter().find(|one| Some(one.id) == own.logo);
         let logo = logo.unwrap().clean.clone().unwrap();
-        assert!(!String::from_utf8(logo).unwrap().contains("script"));
+        assert!(!String::from_utf8(logo.to_vec()).unwrap().contains("script"));
     }
 
     #[tokio::test]
@@ -537,11 +599,28 @@ mod tests {
         for name in ["a", "b"] {
             own.attach(&files, name, of_text("issues/x")).unwrap();
         }
-        let company = Uuid::new_v4();
+        let company = state.store.create_company("Moon", "MOO").await.unwrap().id;
         let kept = own.keep(&state, &actor, company, &files).await.unwrap();
         assert_eq!((kept.len(), files_in(&home)), (2, 2));
-        take_back(&state, company, &kept).await;
+        let refused = StoreError::Conflict("no".to_owned());
+        // It may have been written when nobody answers.
+        let unsure = StoreError::Database(sqlx::Error::WorkerCrashed);
+        take_back(&state, company, &kept, &unsure).await;
+        assert_eq!(files_in(&home), 2);
+        take_back(&state, company, &kept, &refused).await;
         assert_eq!(files_in(&home), 0);
+
+        let mut own = ImportedFiles::of(&files, &state.config);
+        own.attach(&files, "a", of_text("issues/x")).unwrap();
+        let kept = own.keep(&state, &actor, company, &files).await.unwrap();
+        let by = crate::routes_assets::doer(&actor);
+        state
+            .store
+            .create_asset(&kept[0], &by, &json!({}))
+            .await
+            .unwrap();
+        take_back(&state, company, &kept, &refused).await;
+        assert_eq!(files_in(&home), 1);
         std::fs::remove_dir_all(&home).unwrap();
     }
 }
