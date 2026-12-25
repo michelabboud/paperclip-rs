@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Each company has the skills that come with Paperclip, read-only and always
+  those of the server it runs on. A new CEO and the first agent of a company
+  begin with the ones their instructions speak of. The description of a skill
+  can go over several lines.
 - A run is told in words why it runs, with the new comments, their files, the
   answer it waited for and the state of related tasks. Before, it got ids.
   Agents of the types `process` and `http` get the same text and no longer the

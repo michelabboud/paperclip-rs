@@ -99,6 +99,24 @@ fn with_choices(config: &Value, all: &[Choice]) -> Value {
     config
 }
 
+/// The settings with these skills as well, where they do not name them yet.
+pub(crate) fn with_more(config: &Value, keys: &[&str]) -> Value {
+    let mut all = choices(config);
+    let had = all.len();
+    for key in keys {
+        if !all.iter().any(|one| one.key == *key) {
+            all.push(Choice {
+                key: (*key).to_owned(),
+                version: None,
+            });
+        }
+    }
+    match all.len() > had {
+        true => with_choices(config, &all),
+        false => config.clone(),
+    }
+}
+
 /// What a request asks for: keys, or keys with a version.
 pub(crate) fn asked(said: &Value) -> Result<Vec<Choice>, ApiError> {
     let wrong = || {

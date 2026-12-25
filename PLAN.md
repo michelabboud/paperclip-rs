@@ -21,6 +21,7 @@
 | [docs/plans/parity/w2-10-workspace-files.md](docs/plans/parity/w2-10-workspace-files.md) | Looking at the files of a workspace | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p17-p18-run-log-and-sessions.md](docs/plans/parity/p17-p18-run-log-and-sessions.md) | Part of the parity program: the log of a run, and sessions that agents go on with from run to run | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p17b-agent-skills.md](docs/plans/parity/p17b-agent-skills.md) | The skills of an agent, and giving them to its runs | running (written 2026-12-25) |
+| [docs/plans/parity/p17c-built-in-skills.md](docs/plans/parity/p17c-built-in-skills.md) | Part of the parity program: the skills that come with Paperclip in each company | running (written 2026-12-25) |
 | [docs/plans/parity/p37-task-wakes.md](docs/plans/parity/p37-task-wakes.md) | Part of the parity program: what happens to a task wakes its agent | running (written 2026-12-25) |
 | [docs/plans/parity/p38-run-prompt.md](docs/plans/parity/p38-run-prompt.md) | Part of the parity program: a run is told why it runs, what was said and what for | running (written 2026-12-25) |
 | [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | running (written 2026-12-25) |

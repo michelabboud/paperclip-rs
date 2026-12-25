@@ -52,6 +52,7 @@ use crate::services::authorization::{
     require_readable_project, require_readable_run,
 };
 use crate::services::built_in_setup;
+use crate::services::built_in_skills;
 use crate::services::fast_responses::acknowledge;
 use crate::services::live_runs::spent;
 use crate::services::workspace_policy::{self, new_project_policy};
@@ -398,6 +399,7 @@ async fn create_company(
         .store
         .create_company_with_owner(&name, &prefix, &owner, &grants)
         .await?;
+    built_in_skills::company_made();
     created(with_logo(&company, None)?)
 }
 
@@ -1329,12 +1331,22 @@ pub(crate) async fn hire(
             chosen.await?.0
         }
     };
+    let role = role.unwrap_or(AgentRole::General);
+    // Only a person sets up a company.
+    let is_first = opt_bool(&body, "onboardingFirstAgent")? == Some(true)
+        && matches!(actor, Actor::Board { .. });
+    let adapter_config = match agent_skills::has_skills(adapter_type.as_str()) {
+        true => {
+            let more = built_in_skills::of_role(&role, is_first);
+            agent_skills::with_more(&adapter_config, &more)
+        }
+        false => adapter_config,
+    };
     // Nobody knows its folder yet, so that each one named is the host's.
     let id = Uuid::new_v4();
     let owner = Owner::new(&state.config.paperclip_home, cid, id);
     let adapter_config = synced(&owner, &json!({}), &adapter_config)?;
     require_host_right(actor, &owner, &adapter_config)?;
-    let role = role.unwrap_or(AgentRole::General);
     let first_files = first_files(actor, &body, company, &role, &adapter_type)?;
     // W1 (Phase 24 §12-W): collect + resolve every
     // `user_secret_ref` BEFORE any agent write, so an unknown

@@ -1286,6 +1286,12 @@ mod tests {
         let first = new(json!({ "onboardingFirstAgent": true }));
         let first = hired(&w, first).await.unwrap().0;
         assert!(written(&first).starts_with("You are Bob, chief of staff for Company."));
+        // And the skills that these speak of.
+        let skills = |agent: &Value| {
+            let skills = &agent["adapterConfig"]["paperclipSkillSync"]["desiredSkills"];
+            skills.as_array().map_or(0, Vec::len)
+        };
+        assert_eq!([&plain, &ceo, &first].map(skills), [0, 5, 6]);
         let given = json!({ "files": { "G.md": "Go.", "b.md": "b" }, "entryFile": "G.md" });
         let given = new(json!({ "instructionsBundle": given }));
         let given = hired(&w, given).await.unwrap().0;
