@@ -82,7 +82,6 @@ pub enum CaseOf<'a> {
     New(&'a Value),
 }
 
-#[derive(Debug)]
 pub enum TaskOf<'a> {
     /// One that is there, and how often its status or assignee changed.
     There(Uuid, i64),
@@ -96,7 +95,6 @@ pub struct NewDocument {
     pub body: String,
 }
 
-#[derive(Debug)]
 pub struct NewHandoff<'a> {
     pub company: Uuid,
     pub key: &'a str,
