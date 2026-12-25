@@ -345,6 +345,10 @@ mod tests {
         let refused = d.reads(&key, other, "").await;
         assert_eq!(refused.0, 403);
         assert!(!refused.1.to_string().contains("hush"), "{}", refused.1);
+        // Nor does it list what is in a channel that was closed.
+        let sql = "UPDATE channels SET archived_at = ? WHERE path = 'team/a'";
+        d.w.run(sql, &["2026-01-01T00:00:00.000Z"]).await;
+        assert!(d.titles(&key, "").await.is_empty());
     }
 
     #[tokio::test]
@@ -450,5 +454,8 @@ mod tests {
         assert_eq!(told["interactions"][0].get("choices"), None);
         let told = d.reads(&d.ann, task, "?view=thread").await.1;
         assert_eq!(told["interactions"][0]["prompt"], "Which?");
+        // An agent without trust that has no tasks of its own reads none.
+        d.w.distrust().await;
+        assert_eq!(d.reads(&d.tool, task, "?view=thread").await.0, 403);
     }
 }

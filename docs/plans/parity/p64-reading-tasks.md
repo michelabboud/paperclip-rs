@@ -23,6 +23,8 @@ The threads of a channel use the same query. Both addresses are now in the list 
   such an agent answered to a question of others.
 - **RT-d** A list of a key that is limited to channels has only tasks of open channels that it may use. TS also has those of archived channels.
 - **RT-e** After a time, what was said since counts too, as for the threads of a channel. TS looks only at the task.
+- **RT-f** Labels are told as the event log tells them: the value of one whose name looks like that of a secret (`token`, `session`) is masked. TS
+  tells it as it is.
 
 **Not here.** Changing a task (next), managed pools.
 

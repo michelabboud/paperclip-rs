@@ -447,7 +447,7 @@ fn view(company: Uuid, task: &ProgramTask, last: i64) -> Value {
         "assigneeUserId": task.assignee_user,
         "actorProfile": task.profile,
         "kvLabels": redact_value(&json!(task.labels)),
-        "tagLabels": task.tags,
+        "tagLabels": task.tags.iter().map(|tag| redact_text(tag)).collect::<Vec<_>>(),
         "blocks": redact_value(&task.blocks),
         "claimEpoch": task.claim.epoch,
         "claimAttemptCount": task.claim.attempts,
