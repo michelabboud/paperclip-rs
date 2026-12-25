@@ -45,7 +45,7 @@ pub struct ChannelPool {
     pub came_with: String,
     pub rules: QueueRules,
     most: i64,
-    queue: String,
+    pub queue: String,
 }
 
 /// What became of a task.
@@ -176,9 +176,47 @@ impl Store {
         })
     }
 
+    /// How many times a task was handed out since a person last did something
+    /// about it.
+    pub async fn times_handed_out(&self, company: Uuid, task: Uuid) -> StoreResult<i64> {
+        let times = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_log h WHERE h.company_id = ? \
+             AND h.entity_type = 'issue' AND h.entity_id = ? AND h.action = 'issue.assigned' \
+             AND h.actor_type = 'system' AND h.actor_id = ? \
+             AND h.created_at > COALESCE((SELECT MAX(a.created_at) FROM activity_log a \
+               WHERE a.company_id = h.company_id AND a.entity_type = 'issue' \
+                 AND a.entity_id = h.entity_id AND a.actor_type = 'user'), '')",
+        )
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .bind(DISPATCHER)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(times)
+    }
+
+    /// The tasks of a channel that changed since then.
+    pub async fn tasks_changed_in(&self, pool: &ChannelPool, at: &str) -> StoreResult<Vec<Uuid>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM issues WHERE company_id = ? AND channel_id = ? AND updated_at >= ?",
+        )
+        .bind(pool.company.to_string())
+        .bind(pool.channel.to_string())
+        .bind(at.to_owned())
+        .fetch_all(self.pool())
+        .await?;
+        ids.iter().map(|id| parse_uuid("id", id)).collect()
+    }
+
     /// Give a task to the agent of a pool and start it, or neither. Whether it
-    /// may have it is asked before; whether it is still free, here.
-    pub async fn hand_out(&self, pool: &ChannelPool, task: Uuid) -> StoreResult<HandedOut> {
+    /// may have it is asked before; whether it is still free, and that its run
+    /// speaks for this person, here.
+    pub async fn hand_out(
+        &self,
+        pool: &ChannelPool,
+        task: Uuid,
+        person: Option<&str>,
+    ) -> StoreResult<HandedOut> {
         let mut tx = self.begin_tree_write(pool.company).await?;
         let is_so: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM channels WHERE id = ? AND archived_at IS NULL \
@@ -205,6 +243,10 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
         if why.as_deref() != Some("") {
+            return Ok(HandedOut::Not);
+        }
+        // It can have been made private meanwhile, and what it is given it keeps.
+        if !Self::agent_may_work_for_on(&mut tx, pool.company, pool.agent, person, task).await? {
             return Ok(HandedOut::Not);
         }
         sqlx::query("UPDATE issues SET assignee_agent_id = ?, updated_at = ? WHERE id = ?")
@@ -254,6 +296,11 @@ impl Store {
             .enqueue_wakeup_inner(&mut tx, &wake, WakeAdmission::Normal)
             .await;
         match started {
+            // Who left the company is not spoken for. The run would speak for
+            // somebody else then, who did not ask for this.
+            Ok(run) if run.responsible_user_id.as_deref() != person => {
+                return Ok(HandedOut::Not);
+            }
             // An agent that nobody starts finds the task by itself.
             Ok(_) | Err(StoreError::NotStartedByOthers) => {}
             Err(StoreError::IssuePaused(_)) => return Ok(HandedOut::Not),

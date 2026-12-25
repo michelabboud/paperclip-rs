@@ -277,7 +277,13 @@ struct QueueBody {
     ordering: Option<String>,
     allowed_roles: Option<Vec<String>>,
     allowed_agent_ids: Option<Vec<Uuid>>,
+    /// To have none is said beside these settings.
+    #[serde(default, deserialize_with = "not_null")]
     managed_pool: Option<PoolBody>,
+}
+
+fn not_null<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<PoolBody>, D::Error> {
+    PoolBody::deserialize(from).map(Some)
 }
 
 /// Which agent the server hands the tasks of a channel to, and how many at a
@@ -371,7 +377,7 @@ impl Wanting<'_> {
         })
     }
 
-    async fn from_queue(&self, queue: &mut QueueBody) -> Result<Option<NewPool>, ApiError> {
+    async fn pool_in(&self, queue: &mut QueueBody) -> Result<Option<NewPool>, ApiError> {
         let Some(said) = queue.managed_pool.take() else {
             return Ok(None);
         };
@@ -469,7 +475,7 @@ async fn put(
         parts: &parts,
     };
     let pool = match &mut body.queue_config {
-        Some(queue) => wants.from_queue(queue).await?,
+        Some(queue) => wants.pool_in(queue).await?,
         None => None,
     };
     let words = ChannelWords {
@@ -551,7 +557,7 @@ async fn change(
         None => None,
         Some(None) => Some(None),
         Some(Some(mut queue)) => {
-            pool = wants.from_queue(&mut queue).await?.map(Some);
+            pool = wants.pool_in(&mut queue).await?.map(Some);
             Some(Some(queue.checked()?))
         }
     };
@@ -1117,6 +1123,7 @@ mod tests {
             (json!({ "queueConfig": { "defaultLeaseSec": 1 } }), 422),
             (json!({ "queueConfig": { "more": 1 } }), 422),
             (json!({ "queueConfig": { "managedPool": {} } }), 422),
+            (json!({ "queueConfig": { "managedPool": null } }), 422),
             (json!({ "description": "x".repeat(1001) }), 422),
             (json!({ "defaultProjectId": "nothing" }), 404),
             (json!({ "path": "jobs" }), 422),
