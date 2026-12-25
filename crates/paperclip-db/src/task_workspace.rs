@@ -1,6 +1,8 @@
 //! Where somebody wants a task to be worked on (W2-40 E2b).
 
-use serde_json::Value;
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
 use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
@@ -46,11 +48,18 @@ pub struct TaskWorkspaceChange {
 }
 
 /// What a package brings along about a project. It names no command that runs
-/// here and no folder of this host.
-pub(super) fn settle_imported_policy(policy: &mut Value) {
+/// here and no folder of this host. A package knows its workspaces by keys, which
+/// have these ids here.
+pub(super) fn settle_imported_policy(policy: &mut Value, workspaces: &HashMap<String, String>) {
     let Some(parts) = policy.as_object_mut() else {
         return;
     };
+    parts.remove("defaultProjectWorkspaceId");
+    let usual = parts.remove("defaultProjectWorkspaceKey");
+    let usual = usual.as_ref().and_then(Value::as_str);
+    if let Some(id) = usual.and_then(|key| workspaces.get(key)) {
+        parts.insert("defaultProjectWorkspaceId".to_owned(), json!(id));
+    }
     parts.remove("workspaceRuntime");
     let strategy = parts.get_mut("workspaceStrategy");
     if let Some(strategy) = strategy.and_then(Value::as_object_mut) {
@@ -367,7 +376,6 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
 
     use super::*;
 

@@ -545,7 +545,7 @@ fn credential_below(value: &Value, path: Place<'_>) -> Option<String> {
 
 /// First `secret_ref` / `user_secret_ref` binding type found
 /// anywhere in the value (preview reject walker).
-fn find_secret_binding_type(value: &Value) -> Option<&'static str> {
+pub(crate) fn find_secret_binding_type(value: &Value) -> Option<&'static str> {
     match value {
         Value::Object(map) => {
             if let Some(kind) = map.get("type").and_then(Value::as_str) {
@@ -1912,7 +1912,17 @@ async fn validate_import(
                             json!("Existing slug matched; rename strategy."),
                         )
                     }
-                    None => ("create", name, Value::Null, Value::Null),
+                    // Nothing keeps two projects of a company from having one name.
+                    None if taken_slugs.contains(&collision_slug) => (
+                        "create",
+                        unique_project_name(&name, &mut taken_slugs),
+                        Value::Null,
+                        json!("Another project of the package has this name."),
+                    ),
+                    None => {
+                        taken_slugs.insert(collision_slug);
+                        ("create", name, Value::Null, Value::Null)
+                    }
                 };
             project_plans.push(json!({
                 "slug": slug,
@@ -5456,9 +5466,7 @@ mod tests {
         let policy: Value =
             serde_json::from_str(policy_text.as_deref().unwrap_or("{}")).expect("policy json");
         assert_eq!(policy["mode"], json!("shared_workspace"), "{policy}");
-        // Store hydration substitutes the workspace id into the
-        // key value in place (no key rename in the bounded op).
-        let default_ws = policy["defaultProjectWorkspaceKey"]
+        let default_ws = policy["defaultProjectWorkspaceId"]
             .as_str()
             .expect("hydrated default workspace id");
         let ws_rows = sqlx::query(

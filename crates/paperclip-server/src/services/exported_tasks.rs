@@ -8,19 +8,27 @@ use paperclip_db::exported_tasks::{ExportedLinks, ExportedParts};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use super::agent_config::masked;
+use super::agent_files::blocking;
 use super::authorization::require_read_scope;
 use super::company_export::{
     Asked, Export, LONGEST_DESCRIPTION, LONGEST_NAME, LONGEST_TITLE, bytes_of, cut, plural, unique,
 };
-use super::company_package::{LARGEST_SETTINGS, MOST_TASKS, comment_metadata, presentation, text};
+use super::company_package::{
+    LARGEST_HEAD, LARGEST_SETTINGS, MOST_TASKS, comment_metadata, presentation, text,
+};
 use super::imported_files::asset_ids;
-use super::imported_tasks::schedule;
-use super::package_yaml::{markdown, without_empty};
+use super::imported_tasks::{MOST_OF_ONE, MOST_SCHEDULES, Rules, schedule};
+use super::package_yaml::{file, markdown, without_empty};
 use super::skill_publish::normalize_agent_url_key as url_key;
+use super::trust_preset::{PRESET_LOW, is_low_trust_quarantined};
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_portability::{extract_env_inputs, is_absolute_command, scrub_value};
+use crate::routes_portability::{
+    extract_env_inputs, find_secret_binding_type, is_absolute_command, scrub_value,
+};
+use crate::routes_project_workspaces::shown_address;
 use crate::routes_routines::shown as shown_routines;
 
 /// Tasks whose texts are read at once.
@@ -155,7 +163,7 @@ pub(super) async fn plan(
     }
     let of_tasks = tasks.iter().chain(&routines);
     wanted.extend(of_tasks.map(|one| said(one, "projectId").to_owned()));
-    let wants_all = asked.projects && !names_projects;
+    let wants_all = asked.projects && !names_projects && !names_tasks;
     projects.retain(|one| wants_all || wanted.contains(said(one, "id")));
 
     let mut taken = HashSet::new();
@@ -188,35 +196,98 @@ pub(super) async fn plan(
     Ok(planned)
 }
 
-/// An address without who signs in there.
-fn without_login(address: &str) -> String {
-    let Some((scheme, rest)) = address.split_once("://") else {
-        return address.to_owned();
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (host, path) = rest.split_at(end);
-    let is_web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
-    match host.rsplit_once('@') {
-        // For the others a name alone is part of the address.
-        Some((login, host)) if is_web || login.contains(':') => {
-            format!("{scheme}://{host}{path}")
-        }
-        _ => address.to_owned(),
-    }
-}
-
 /// Whether a command, or anything in settings, names a place on this host.
 fn names_place(value: &Value) -> bool {
     match value {
         Value::String(text) => {
-            let mut parts =
-                text.split(|sign: char| sign.is_whitespace() || "\"'=;(".contains(sign));
-            parts.any(is_absolute_command)
+            let between = |sign: char| sign.is_whitespace() || "\"'=;(".contains(sign);
+            let mut parts = text.split(between);
+            // `PATH=$PATH:/opt/bin`, but not `https://`.
+            parts.any(|part| {
+                let mut each = part.split(':');
+                is_absolute_command(part)
+                    || each.any(|one| one.starts_with('/') && !one.starts_with("//"))
+            })
         }
         Value::Array(all) => all.iter().any(names_place),
         Value::Object(all) => all.values().any(names_place),
         _ => false,
     }
+}
+
+/// Whether something means the same elsewhere and tells no secret: nothing of it
+/// would be masked for those who may read it here.
+fn is_portable(value: &Value) -> bool {
+    !names_place(value) && masked(value) == *value && find_secret_binding_type(value).is_none()
+}
+
+/// What a project says of where its tasks are worked on, as far as it means
+/// something elsewhere. Commands and services stay here, as an import would drop
+/// them. How far its work is trusted has to come along.
+fn policy_of(
+    policy: &Value,
+    places: &HashMap<String, String>,
+    slug: &str,
+    warnings: &mut Vec<String>,
+) -> Value {
+    const KEPT: [&str; 10] = [
+        "enabled",
+        "allowIssueOverride",
+        "defaultMode",
+        "sharedWorkspaceConcurrency",
+        "trustPreset",
+        "reviewPreset",
+        "branchPolicy",
+        "pullRequestPolicy",
+        "runtimePolicy",
+        "cleanupPolicy",
+    ];
+    let Some(all) = policy.as_object() else {
+        return Value::Null;
+    };
+    let (mut kept, mut left) = (Map::new(), Vec::new());
+    for (key, value) in all.iter().filter(|(_, value)| !value.is_null()) {
+        let some = |known: &[&str]| {
+            let of = value.as_object().into_iter().flatten();
+            let of = of.filter(|(key, one)| known.contains(&key.as_str()) && is_portable(one));
+            of.map(|(key, one)| (key.clone(), one.clone()))
+                .collect::<Map<_, _>>()
+        };
+        let own = match key.as_str() {
+            "defaultProjectWorkspaceId" => {
+                match value.as_str().and_then(|id| places.get(id)) {
+                    Some(place) => {
+                        kept.insert("defaultProjectWorkspaceKey".to_owned(), json!(place));
+                    }
+                    None => left.push(key.as_str()),
+                }
+                continue;
+            }
+            "workspaceStrategy" => Value::Object(some(&["type", "baseRef", "branchTemplate"])),
+            "authorizationPolicy" => {
+                let mut own = some(&["trustPreset", "reviewPreset"]);
+                // Its limits are of this company. Without them it stays as
+                // little trusted.
+                if !value["trustBoundary"].is_null() {
+                    own.insert("trustPreset".to_owned(), json!(PRESET_LOW));
+                }
+                Value::Object(own)
+            }
+            name if KEPT.contains(&name) && is_portable(value) => value.clone(),
+            _ => Value::Null,
+        };
+        if own != *value {
+            left.push(key);
+        }
+        kept.insert(key.clone(), own);
+    }
+    if !left.is_empty() {
+        warnings.push(format!(
+            "Parts of the workspace settings of project {slug} were omitted from export, as they only mean something here or may tell a secret: {}.",
+            left.join(", ")
+        ));
+    }
+    Value::Object(kept)
 }
 
 /// Where the work of a project is, by a name for each. Also those names by the
@@ -240,13 +311,17 @@ fn places_of(
         keys.insert(said(place, "id").to_owned(), key.clone());
         let mut kept = place.clone();
         kept["id"] = Value::Null;
-        kept["repoUrl"] = json!(without_login(&address));
+        kept["repoUrl"] = json!(shown_address(&address));
         kept["isPrimary"] = json!((place["isPrimary"] == true).then_some(true));
+        // How its services run stays here.
+        if let Some(metadata) = kept["metadata"].as_object_mut() {
+            metadata.remove("runtimeConfig");
+        }
         for part in ["setupCommand", "cleanupCommand", "metadata"] {
-            if names_place(&kept[part]) {
+            if !is_portable(&kept[part]) {
                 kept[part] = Value::Null;
                 warnings.push(format!(
-                    "Project {slug} workspace {key} {part} was omitted from export because it is system-dependent."
+                    "Project {slug} workspace {key} {part} was omitted from export because it is system-dependent or may tell a secret."
                 ));
             }
         }
@@ -274,6 +349,15 @@ impl Names<'_> {
     }
 }
 
+/// A name, which may be shorter than it is here.
+fn title_of<'v>(one: &'v Value, key: &str, slug: &str, out: &mut Export) -> &'v str {
+    let title = said(one, key);
+    if title.len() > LONGEST_TITLE {
+        out.warn(format!("The name of {slug} is too long and was cut."));
+    }
+    cut(title, LONGEST_TITLE)
+}
+
 fn put_projects(
     planned: &[Named],
     names: &mut Names<'_>,
@@ -284,22 +368,7 @@ fn put_projects(
     for (project, slug) in planned {
         let own = extract_env_inputs(Some(&project["env"]), ("Project", slug), &mut out.warnings);
         let places = places_of(project, slug, &mut names.places, &mut out.warnings);
-        let mut policy = project["policy"].clone();
-        if let Some(policy) = policy.as_object_mut()
-            && let Some(usual) = policy.remove("defaultProjectWorkspaceId")
-            && let Some(id) = usual.as_str()
-        {
-            match names.places.get(id) {
-                Some(key) => {
-                    policy.insert("defaultProjectWorkspaceKey".to_owned(), json!(key));
-                }
-                None => out.warn(format!(
-                    "Project {slug} default workspace was omitted from export because that workspace is not portable."
-                )),
-            }
-        }
-        let of = format!("Project {slug} executionWorkspacePolicy");
-        let policy = scrub_value(&policy, &of, &mut out.warnings);
+        let policy = policy_of(&project["policy"], &names.places, slug, &mut out.warnings);
         let words = said(project, "description");
         if words.len() > LONGEST_DESCRIPTION {
             out.warn(format!(
@@ -308,10 +377,14 @@ fn put_projects(
         }
         let words = cut(words, LONGEST_DESCRIPTION);
         let lead = names.agent(&project["leadAgentId"]);
-        let head = json!({
-            "name": cut(said(project, "name"), LONGEST_TITLE), "slug": slug,
+        let mut head = json!({
+            "name": title_of(project, "name", slug, out), "slug": slug,
             "description": words, "owner": lead,
         });
+        // Signs that cannot be seen take more room when they are written.
+        if file(&head).len() > LARGEST_HEAD {
+            head["description"] = Value::Null;
+        }
         out.put(project_file(slug), Value::String(markdown(&head, words)))?;
         let mut more = json!({
             "leadAgentSlug": lead,
@@ -339,6 +412,9 @@ struct Lost {
     files: usize,
     settings: usize,
     places: usize,
+    projects: usize,
+    details: usize,
+    untrusted: usize,
 }
 
 impl Lost {
@@ -364,6 +440,18 @@ impl Lost {
                 self.places,
                 "workspace reference{} of tasks to places without a repository",
             ),
+            (
+                self.projects,
+                "project relation{} of tasks to projects outside this export",
+            ),
+            (
+                self.details,
+                "part{} of how comments are shown, as no import takes them",
+            ),
+            (
+                self.untrusted,
+                "comment{}, documents, results or files of agents without trust, as a package cannot say so",
+            ),
         ] {
             if count > 0 {
                 let what = what.replace("{}", plural(count));
@@ -371,6 +459,11 @@ impl Lost {
             }
         }
     }
+}
+
+/// Whether an agent without trust made this (`services::trust_preset`).
+fn is_quarantined(one: &Value) -> bool {
+    is_low_trust_quarantined(one.get("sourceTrust"))
 }
 
 struct Tasks<'a> {
@@ -390,6 +483,10 @@ impl Tasks<'_> {
     fn comments(&mut self, all: Vec<Value>) -> (Vec<Value>, HashMap<String, usize>) {
         let (mut kept, mut places) = (Vec::new(), HashMap::new());
         for one in all {
+            if is_quarantined(&one) {
+                self.lost.untrusted += 1;
+                continue;
+            }
             let words = said(&one, "body");
             // Whoever reads the package passes over one without words.
             if words.trim().is_empty() {
@@ -400,9 +497,14 @@ impl Tasks<'_> {
             let agent = &one["authorAgentId"];
             let kind = one["authorType"].as_str();
             let kind = kind.unwrap_or(if agent.is_null() { "user" } else { "agent" });
-            let is_fine = |fits: Option<Value>, raw: &Value| fits.map(|_| raw.clone());
-            let shown = is_fine(presentation(&one["presentation"]), &one["presentation"]);
-            let more = is_fine(comment_metadata(&one["metadata"]), &one["metadata"]);
+            let mut kept_if = |is_fine: bool, raw: &Value| {
+                let is_kept = is_fine && find_secret_binding_type(raw).is_none();
+                self.lost.details += usize::from(!raw.is_null() && !is_kept);
+                is_kept.then(|| raw.clone())
+            };
+            let (shown, more) = (&one["presentation"], &one["metadata"]);
+            let shown = kept_if(presentation(shown).is_some(), shown);
+            let more = kept_if(comment_metadata(more).is_some(), more);
             places.insert(said(&one, "id").to_owned(), kept.len());
             kept.push(json!({
                 "body": words, "authorType": kind, "authorAgentSlug": self.names.agent(agent),
@@ -425,6 +527,10 @@ impl Tasks<'_> {
         let task = Uuid::parse_str(id).unwrap_or_default();
         // The first one first.
         for file in self.state.store.task_files(task).await?.iter().rev() {
+            if is_low_trust_quarantined(file.source_trust.as_ref()) {
+                self.lost.untrusted += 1;
+                continue;
+            }
             let Some(bytes) = bytes_of(self.state, &file.file, out).await else {
                 self.lost.files += 1;
                 continue;
@@ -455,6 +561,10 @@ impl Tasks<'_> {
         let (comments, places) = self.comments(parts.comments.remove(id).unwrap_or_default());
         let mut documents = Vec::new();
         for one in parts.documents.remove(id).unwrap_or_default() {
+            if is_quarantined(&one) {
+                self.lost.untrusted += 1;
+                continue;
+            }
             let name = format!("documents/{}.md", said(&one, "key"));
             let path = format!("{folder}/{name}");
             out.put_below(&folder, &name, one["body"].clone())?;
@@ -467,9 +577,20 @@ impl Tasks<'_> {
         }
         let files = self.files(id, &places, out).await?;
         let mut products = parts.products.remove(id).unwrap_or_default();
+        let count = products.len();
+        products.retain(|one| !is_quarantined(one));
+        self.lost.untrusted += count - products.len();
         for one in &mut products {
             let of = format!("Task {slug} result");
             one["metadata"] = scrub_value(&one["metadata"], &of, &mut out.warnings);
+            one["sourceTrust"] = Value::Null;
+            // An import would refuse the whole package.
+            if find_secret_binding_type(&one["metadata"]).is_some() {
+                one["metadata"] = Value::Null;
+                out.warn(format!(
+                    "{of} names a secret, so its details are not exported."
+                ));
+            }
         }
         let waits = self.links.blockers.remove(id).unwrap_or_default();
         let known = waits.iter().filter_map(|id| names.tasks.get(id));
@@ -478,6 +599,8 @@ impl Tasks<'_> {
         let parent = task["parentId"].as_str();
         let above = parent.and_then(|id| names.tasks.get(id));
         self.lost.parents += usize::from(parent.is_some() && above.is_none());
+        let project = names.project(task);
+        self.lost.projects += usize::from(project.is_none() && task["projectId"].is_string());
         let place = task["workspaceId"].as_str();
         let at = place.and_then(|id| names.places.get(id));
         self.lost.places += usize::from(place.is_some() && at.is_none());
@@ -490,8 +613,8 @@ impl Tasks<'_> {
         let labels: Vec<_> = labels.iter().map(|label| &label["name"]).collect();
 
         let head = json!({
-            "name": cut(said(task, "title"), LONGEST_TITLE),
-            "project": names.project(task),
+            "name": title_of(task, "title", slug, out),
+            "project": project,
             "assignee": names.agent(&task["assigneeAgentId"]),
         });
         let words = parts.descriptions.remove(id).unwrap_or_default();
@@ -510,53 +633,126 @@ impl Tasks<'_> {
     }
 }
 
+/// The rules of a routine as an import takes them, or why none would. It blocks
+/// for a while, as it looks for when each schedule is due.
+fn rules_of(
+    mut more: Value,
+    (title, words, slug): (&str, &str, &str),
+    left: usize,
+    warnings: &mut Vec<String>,
+) -> Result<Value, String> {
+    let all = more["triggers"].take();
+    let all = all.as_array().map_or(&[][..], Vec::as_slice);
+    // The address and secret of the others only mean something here.
+    let fine = all.iter();
+    let fine = fine.filter(|one| one["kind"] == "schedule" && schedule(one).is_ok());
+    let fine = fine.map(|one| {
+        json!({
+            "kind": "schedule", "label": one["label"], "enabled": one["enabled"],
+            "cronExpression": one["cronExpression"], "timezone": one["timezone"],
+        })
+    });
+    let mut fine: Vec<_> = fine.collect();
+    let count = fine.len();
+    fine.truncate(left.min(MOST_OF_ONE));
+    for (lost, why) in [
+        (all.len() - count, "that no import takes, such as webhooks"),
+        (
+            count - fine.len(),
+            "as there are more than one import takes",
+        ),
+    ] {
+        if lost > 0 {
+            warnings.push(format!(
+                "Routine {slug} lost {lost} trigger{} {why}.",
+                plural(lost)
+            ));
+        }
+    }
+    let wrong = |fine: &[Value]| {
+        let mut more = more.clone();
+        more["triggers"] = json!(fine);
+        let entry = json!({ "routine": more, "assigneeAgentSlug": slug, "description": words });
+        let mut rules = Rules::default();
+        rules.read(&entry, slug, title);
+        rules.errors.into_iter().next()
+    };
+    if wrong(&fine).is_some() {
+        // Those that are on need a value for each variable.
+        for one in &mut fine {
+            one["enabled"] = json!(false);
+        }
+        if let Some(why) = wrong(&fine) {
+            return Err(why);
+        }
+        warnings.push(format!(
+            "The schedules of routine {slug} are off in the export, as some of its variables have no value."
+        ));
+    }
+    more["triggers"] = json!(fine);
+    Ok(more)
+}
+
+/// Write a routine, unless no import would take it. There is room for so many
+/// more schedules.
 async fn put_routine(
     state: &AppState,
     (routine, slug): &Named,
     names: &Names<'_>,
+    left: &mut usize,
     out: &mut Export,
-) -> Result<Value, ApiError> {
+) -> Result<Option<Value>, ApiError> {
+    let title = title_of(routine, "title", slug, out);
+    let words = said(routine, "description");
+    let id = Uuid::parse_str(said(routine, "id")).unwrap_or_default();
+    let more = json!({
+        "status": routine["status"], "priority": routine["priority"],
+        "concurrencyPolicy": routine["concurrencyPolicy"],
+        "catchUpPolicy": routine["catchUpPolicy"],
+        "variables": routine["variables"],
+        "triggers": state.store.list_routine_triggers(id).await?,
+    });
+    let own = (title.to_owned(), words.to_owned(), slug.clone());
+    let room = *left;
+    let reads = move || {
+        let mut warnings = Vec::new();
+        let rules = rules_of(more, (&own.0, &own.1, &own.2), room, &mut warnings);
+        Ok::<_, ApiError>((rules, warnings))
+    };
+    let (rules, warnings) = blocking(reads).await?;
+    let more = match rules {
+        Ok(more) => more,
+        Err(why) => {
+            out.warn(format!(
+                "Routine {slug} was left out, as no import would take it: {why}"
+            ));
+            return Ok(None);
+        }
+    };
+    out.warnings.extend(warnings);
+    *left -= more["triggers"].as_array().map_or(0, Vec::len);
     let head = json!({
-        "name": cut(said(routine, "title"), LONGEST_TITLE),
+        "name": title,
         "project": names.project(routine),
         "assignee": names.agent(&routine["assigneeAgentId"]),
         "recurring": true,
     });
-    let text = markdown(&head, said(routine, "description"));
-    out.put(task_file(slug), Value::String(text))?;
-    let id = Uuid::parse_str(said(routine, "id")).unwrap_or_default();
-    let (mut triggers, mut others) = (Vec::new(), 0);
-    for trigger in state.store.list_routine_triggers(id).await? {
-        // The address and secret of the others only mean something here, and no
-        // import would take the package with them.
-        if trigger["kind"] != "schedule" || schedule(&trigger).is_err() {
-            others += 1;
-            continue;
-        }
-        triggers.push(json!({
-            "kind": "schedule", "label": trigger["label"], "enabled": trigger["enabled"],
-            "cronExpression": trigger["cronExpression"], "timezone": trigger["timezone"],
-        }));
-    }
-    if others > 0 {
-        out.warn(format!(
-            "Routine {slug} lost {others} trigger{} that no import takes, such as webhooks.",
-            plural(others)
-        ));
-    }
+    out.put(task_file(slug), Value::String(markdown(&head, words)))?;
     if routine["env"]
         .as_object()
         .is_some_and(|env| !env.is_empty())
     {
         out.warn(format!("The variables of routine {slug} are not exported."));
     }
-    let more = json!({
-        "status": routine["status"], "priority": routine["priority"],
-        "concurrencyPolicy": routine["concurrencyPolicy"],
-        "catchUpPolicy": routine["catchUpPolicy"],
-        "variables": routine["variables"], "triggers": triggers,
-    });
-    Ok(without_empty(more).unwrap_or_default())
+    if routine["activityGatePolicy"]
+        .as_str()
+        .is_some_and(|gate| gate != "always")
+    {
+        out.warn(format!(
+            "Routine {slug} only runs after something happened. That is not exported."
+        ));
+    }
+    Ok(Some(without_empty(more).unwrap_or_default()))
 }
 
 /// Write all of it. Agents have the names that are given.
@@ -618,9 +814,11 @@ pub(super) async fn put(
             .collect();
         told.shown = tasks.shown;
     }
+    let mut left = MOST_SCHEDULES;
     for one in &planned.routines {
-        let more = put_routine(state, one, &names, out).await?;
-        told.routines.insert(one.1.clone(), more);
+        if let Some(more) = put_routine(state, one, &names, &mut left, out).await? {
+            told.routines.insert(one.1.clone(), more);
+        }
     }
     Ok(told)
 }
@@ -636,28 +834,13 @@ mod tests {
     use crate::services::company_export::tests::{exported, imported};
 
     #[test]
-    fn nobody_signs_in_with_an_exported_address() {
-        for (address, clean) in [
-            ("https://me:secret@github.com/a/b", "https://github.com/a/b"),
-            (
-                "https://token@github.com/a/b?x=y@z",
-                "https://github.com/a/b?x=y@z",
-            ),
-            ("https://github.com/@a/b", "https://github.com/@a/b"),
-            ("ssh://git@github.com/a/b", "ssh://git@github.com/a/b"),
-            ("ssh://git:secret@github.com/a", "ssh://github.com/a"),
-            ("git@github.com:a/b.git", "git@github.com:a/b.git"),
-        ] {
-            assert_eq!(without_login(address), clean);
-        }
-    }
-
-    #[test]
     fn places_of_this_host_are_seen() {
         for (value, is_place) in [
             (json!("npm install"), false),
             (json!("cd docs/a && make"), false),
             (json!("PATH=/opt/x make"), true),
+            (json!("PATH=$PATH:/opt/x make"), true),
+            (json!("curl https://example.com/x"), false),
             (json!({ "a": ["~/work"] }), true),
             (json!("C:\\work\\run"), true),
             (Value::Null, false),
@@ -922,5 +1105,132 @@ embeddedAssets:
     fn names_without_letters_are_not_all_the_same() {
         let one = json!({ "id": "1", "name": "月" });
         assert!(is_it(&one, "月") && !is_it(&one, "火") && is_it(&one, "1"));
+    }
+
+    #[test]
+    fn a_policy_only_says_what_means_something_elsewhere() {
+        let places = HashMap::from([("one".to_owned(), "main".to_owned())]);
+        let policy = json!({
+            "enabled": true, "defaultProjectWorkspaceId": "one",
+            "workspaceStrategy": {
+                "type": "git_worktree", "baseRef": "main", "worktreeParentDir": "/srv/trees",
+                "provisionCommand": "make",
+            },
+            "workspaceRuntime": { "services": [{ "env": { "DB": "postgres://a:hush@db/x" } }] },
+            "branchPolicy": { "of": { "type": "secret_ref", "secretId": "x" } },
+            "cleanupPolicy": { "after": 3 },
+            "authorizationPolicy": { "trustBoundary": { "mode": "root" } },
+        });
+        let mut warnings = Vec::new();
+        let kept = without_empty(policy_of(&policy, &places, "rocket", &mut warnings));
+        assert_eq!(
+            kept.unwrap(),
+            json!({
+                "enabled": true, "defaultProjectWorkspaceKey": "main",
+                "workspaceStrategy": { "type": "git_worktree", "baseRef": "main" },
+                "cleanupPolicy": { "after": 3 },
+                "authorizationPolicy": { "trustPreset": PRESET_LOW },
+            })
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("workspaceRuntime"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_routine_keeps_what_an_import_takes() {
+        let on = |cron: &str| json!({ "kind": "schedule", "enabled": true, "cronExpression": cron, "timezone": "UTC" });
+        let of = |triggers: Vec<Value>, variables: Value| json!({ "triggers": triggers, "variables": variables });
+        let own = ("Daily", "Do {{what}}", "daily");
+        let mut all = vec![on("0 9 * * *"); MOST_OF_ONE + 1];
+        all.push(json!({ "kind": "webhook" }));
+        let mut warnings = Vec::new();
+        let more = rules_of(
+            of(all, json!([])),
+            ("Daily", "Do", "daily"),
+            1000,
+            &mut warnings,
+        );
+        let count = |more: &Value| more["triggers"].as_array().unwrap().len();
+        assert_eq!(count(&more.unwrap()), MOST_OF_ONE);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        // There is no room for more in the package.
+        let more = of(vec![on("0 9 * * *"); 2], json!([]));
+        let more = rules_of(more, ("Daily", "Do", "daily"), 1, &mut warnings);
+        assert_eq!(count(&more.unwrap()), 1);
+        // Nobody would say what to do.
+        let variables = json!([{ "name": "what", "type": "text", "required": true }]);
+        let more = rules_of(
+            of(vec![on("0 9 * * *")], variables),
+            own,
+            1000,
+            &mut warnings,
+        );
+        assert_eq!(more.unwrap()["triggers"][0]["enabled"], false);
+        let long = "x".repeat(100_000);
+        let more = rules_of(
+            of(Vec::new(), json!([])),
+            (&long, "", "daily"),
+            1,
+            &mut warnings,
+        );
+        assert!(more.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_was_not_trusted_does_not_become_so() {
+        let server = Server::new(&[]).await;
+        let company = imported(&server, &package()).await;
+        let store = &server.state.store;
+        let low = format!("'{{\"preset\":\"{PRESET_LOW}\",\"disposition\":\"quarantined\"}}'");
+        for table in [
+            "issue_comments",
+            "documents",
+            "issue_work_products",
+            "issue_attachments",
+        ] {
+            let sql = format!("UPDATE {table} SET source_trust = {low}");
+            let sql = sqlx::query(sqlx::AssertSqlSafe(sql));
+            sql.execute(store.pool()).await.unwrap();
+        }
+        // Two projects of one name, one of which is trusted less.
+        let policy = json!({ "authorizationPolicy": { "trustPreset": PRESET_LOW } });
+        sqlx::query(
+            "UPDATE projects SET execution_workspace_policy = ?, target_date = '2027-01-01'",
+        )
+        .bind(policy.to_string())
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let id = Uuid::parse_str(company.as_str().unwrap()).unwrap();
+        store
+            .create_project(id, None, "Rocket!", None)
+            .await
+            .unwrap();
+        let all = || json!({ "include": { "projects": true, "issues": true } });
+        let told = exported(&server, &company, "export", all()).await;
+        let fuel = titled(&told, "Fuel");
+        for part in ["comments", "documents", "workProducts", "attachments"] {
+            assert_eq!(fuel[part], json!([]), "{part}");
+        }
+        let warnings = told["warnings"].to_string();
+        assert!(
+            warnings.contains("Skipped 5 comments, documents"),
+            "{warnings}"
+        );
+        assert!(!told.to_string().contains("It is full"));
+
+        let second = imported(&server, &told["files"]).await;
+        let again = exported(&server, &second, "export", all()).await;
+        let projects = again["manifest"]["projects"].as_array().unwrap();
+        let names: BTreeSet<_> = projects
+            .iter()
+            .map(|one| one["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let first = projects
+            .iter()
+            .find(|one| one["targetDate"] == "2027-01-01")
+            .unwrap();
+        assert_eq!(first["executionWorkspacePolicy"], policy);
     }
 }

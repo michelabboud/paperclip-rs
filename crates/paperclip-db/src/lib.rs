@@ -3202,29 +3202,6 @@ impl Store {
             std::collections::HashMap<String, String>,
         > = std::collections::HashMap::new();
         if !project_inputs.is_empty() {
-            fn hydrate_workspace_keys(
-                value: &mut Value,
-                keys: &std::collections::HashMap<String, String>,
-            ) {
-                match value {
-                    Value::String(text) => {
-                        if let Some(id) = keys.get(text.as_str()) {
-                            *text = id.clone();
-                        }
-                    }
-                    Value::Array(items) => {
-                        for item in items {
-                            hydrate_workspace_keys(item, keys);
-                        }
-                    }
-                    Value::Object(map) => {
-                        for item in map.values_mut() {
-                            hydrate_workspace_keys(item, keys);
-                        }
-                    }
-                    _ => {}
-                }
-            }
             // Only projects the caller may read can be matched by name.
             let existing_projects =
                 readable_projects_tx(&mut tx, company_id, scope, "id, name").await?;
@@ -3443,9 +3420,9 @@ impl Store {
                     .unwrap_or("open");
                 sqlx::query(
                     "INSERT INTO projects (id, company_id, goal_id, name, description, \
-                     visibility, status, lead_agent_id, color, icon, env, \
+                     visibility, status, lead_agent_id, target_date, color, icon, env, \
                      execution_workspace_policy, created_at, updated_at) \
-                     VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                     VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
                 )
                 .bind(&project_id)
                 .bind(company_id.to_string())
@@ -3454,6 +3431,7 @@ impl Store {
                 .bind(visibility)
                 .bind(status)
                 .bind(&lead_agent_id)
+                .bind(input.get("target_date").and_then(Value::as_str))
                 .bind(input.get("color").and_then(Value::as_str))
                 .bind(input.get("icon").and_then(Value::as_str))
                 .bind(&env_text)
@@ -3526,8 +3504,7 @@ impl Store {
                     .cloned()
                     .filter(|value| !value.is_null());
                 if let Some(policy_value) = policy.as_mut() {
-                    hydrate_workspace_keys(policy_value, &workspace_keys);
-                    task_workspace::settle_imported_policy(policy_value);
+                    task_workspace::settle_imported_policy(policy_value, &workspace_keys);
                 }
                 if let Some(policy_value) = &policy {
                     sqlx::query("UPDATE projects SET execution_workspace_policy = ?, workspace_refs_unconfirmed = 1 WHERE id = ?")
