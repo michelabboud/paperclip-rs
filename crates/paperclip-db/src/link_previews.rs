@@ -68,6 +68,12 @@ impl Store {
         seen: &SavedPreview,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)")
+                .bind(format!("link_previews:{company}:{viewer}"))
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query(
             "INSERT INTO link_previews (company_id, viewer_id, url, preview, checked_at, \
              expires_at) VALUES (?, ?, ?, ?, ?, ?) \
