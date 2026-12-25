@@ -24,7 +24,13 @@ use super::{
 
 /// The document of a task that says how its case is worked on.
 pub const WORKFLOW: &str = "workflow";
-pub(super) const ON_ITS_WAY: &str = "('awaiting_release', 'pending_dispatch')";
+/// Whether a task `i` is on its way to another agent. A newer decision on the
+/// task ends that at once, also before somebody looks at the handoff.
+pub(super) const ON_ITS_WAY: &str = "EXISTS (SELECT 1 FROM case_handoffs h \
+     WHERE h.issue_id = i.id AND ((h.state = 'awaiting_release' \
+         AND h.expected_issue_status_version = i.status_version) \
+       OR (h.state = 'pending_dispatch' \
+         AND h.applied_issue_status_version = i.status_version)))";
 const OPEN: &str = "('awaiting_release', 'pending_dispatch', 'awaiting_completion')";
 const OVER: &str = "('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')";
 /// So long one server looks after a handoff before another one may.
@@ -694,8 +700,7 @@ enum Who<'a> {
 /// Whether a task is on its way to another agent, so that no run may begin on
 /// it. That is over as soon as its new agent was woken.
 pub(super) async fn is_on_its_way(conn: &mut AnyConnection, task: Uuid) -> StoreResult<bool> {
-    let sql =
-        format!("SELECT COUNT(*) FROM case_handoffs WHERE issue_id = ? AND state IN {ON_ITS_WAY}");
+    let sql = format!("SELECT COUNT(*) FROM issues i WHERE i.id = ? AND {ON_ITS_WAY}");
     let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(task.to_string())
         .fetch_one(conn)

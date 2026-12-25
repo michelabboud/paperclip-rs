@@ -11,7 +11,7 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p95-agent-
 **How.** Table `agent_commentary` (0182). In one step: check that the run still works for this agent and that nobody else has its task, look for the key, write the entry and a line without its text in the activity log. A failure of the database is a 503 that tells the agent to go on with its work.
 
 **Threats.**
-- A secret of the run gets into a text that many read. What looks like a credential is taken out, and each secret value that the run was given, as in its log. The server keeps those values only in memory, and only while the run works.
+- A secret of the run gets into a text that many read. What looks like a credential is taken out, and each secret value that the run was given, fetched or proposed itself; the same goes for its log. The server keeps those values only in memory, from the start of the run until it is settled. Where it does not know them (another server started the run) nothing is stored: 503.
 - Somebody reads of a private task. An entry is shown to who may read its task. When the task is deleted nobody sees it any more.
 - An agent speaks for another, or for a run that is over. Agent, run and task come from its token.
 

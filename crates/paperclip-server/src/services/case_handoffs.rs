@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::heartbeat;
+use super::program_scopes::Scopes;
 use super::task_giving::{self, Given};
 use super::trust_preset::{CASE_TRUST_ERROR, SourceTrustActor, assert_agent_can_write_case};
 use crate::AppState;
@@ -122,7 +123,7 @@ async fn still_may(state: &AppState, handoff: &Handoff) -> Result<(), ApiError> 
         .map_err(|_| ApiError::forbidden("Who asked for this cannot be read any more"))?;
     // A name that goes with the key is no limit here, as when it was asked.
     let (actor, limits) = came_with.now(state).await?;
-    if limits.scopes.is_some() {
+    if limits.scopes.as_ref().is_some_and(Scopes::is_narrow) {
         return Err(ApiError::forbidden("The key is only for some things now"));
     }
     // It is there, so that they only may not see it any more.

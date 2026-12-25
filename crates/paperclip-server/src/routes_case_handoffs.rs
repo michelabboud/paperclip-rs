@@ -1159,6 +1159,7 @@ mod tests {
         .await;
         let begun = state.store.claim_next_run(d.w.writer).await.unwrap();
         assert!(begun.is_none());
+        assert!(!state.store.is_ready_task(task).await.unwrap());
         d.w.run("DELETE FROM heartbeat_runs WHERE id = ?", &[&more])
             .await;
         d.w.run(
