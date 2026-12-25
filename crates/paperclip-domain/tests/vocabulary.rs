@@ -23,6 +23,7 @@ fn sample_issue() -> Issue {
         parent_id: None,
         title: "Ship the Rust port".to_owned(),
         description: None,
+        visibility: "open".to_owned(),
         status: IssueStatus::Todo,
         priority: IssuePriority::High,
         assignee_agent_id: None,

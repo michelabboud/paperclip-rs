@@ -205,6 +205,8 @@ fn shown(run: &ShownRun, now: OffsetDateTime) -> Value {
         "issueId": run.task,
         "agentId": run.agent,
         "agentName": run.agent_name,
+        "agentAppearance": run.appearance,
+        "avatarUrl": run.appearance.avatar_url(),
         "adapterType": run.adapter,
         "status": run.status,
         "invocationSource": run.source,
@@ -225,8 +227,6 @@ fn shown(run: &ShownRun, now: OffsetDateTime) -> Value {
     });
     for key in [
         "runtimeMode",
-        "agentAppearance",
-        "avatarUrl",
         "livenessState",
         "livenessReason",
         "continuationAttempt",
@@ -329,6 +329,7 @@ mod tests {
             company: "company".to_owned(),
             agent: "agent".to_owned(),
             agent_name: "Ada".to_owned(),
+            appearance: paperclip_domain::appearance::Appearance::default(),
             adapter: "claude_local".to_owned(),
             status: status.to_owned(),
             scope: "issue".to_owned(),

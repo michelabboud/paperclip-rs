@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Each agent has a drawn character in colors of its own, and a picture can be
+  uploaded instead.
 - A person can make or change their dashboard by talking to an agent. It asks
   what it needs, then proposes changes. The person accepts all or some of them
   at once, and can go back.

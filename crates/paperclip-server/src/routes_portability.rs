@@ -953,6 +953,11 @@ async fn build_export(
             .reports_to
             .and_then(|manager| id_to_slug.get(&manager))
             .cloned();
+        if agent.appearance.custom_avatar_asset_id.is_some() {
+            warnings.push(format!(
+                "Agent {slug} has an uploaded avatar, which is not exported; its character is."
+            ));
+        }
         manifest_agents.push(json!({
             "slug": slug,
             "name": agent.name,
@@ -961,6 +966,7 @@ async fn build_export(
             "role": enum_string(&agent.role),
             "title": agent.title,
             "icon": null,
+            "appearance": agent.appearance.character(),
             "capabilities": agent.capabilities,
             "reportsToSlug": reports_to_slug,
             "reportsToExistingAgentId": null,
@@ -2289,6 +2295,7 @@ async fn prepare_import(
             "role": agent.get("role").and_then(Value::as_str).unwrap_or_default(),
             "title": agent.get("title").cloned().unwrap_or(Value::Null),
             "capabilities": agent.get("capabilities").cloned().unwrap_or(Value::Null),
+            "appearance": agent.get("appearance").cloned().unwrap_or(Value::Null),
             "adapter_type": adapter_type,
             "adapter_config": Value::Object(adapter_config),
             "runtime_config": agent.get("runtimeConfig").cloned().unwrap_or_else(|| json!({})),

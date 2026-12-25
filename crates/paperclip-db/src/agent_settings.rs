@@ -4,6 +4,7 @@
 //! `lib/agent-records.ts`, `services/agent-configuration.ts` and
 //! `lib/agent-permissions.ts`.
 
+use paperclip_domain::appearance::Appearance;
 use paperclip_domain::redaction::REDACTED;
 use serde_json::{Map, Value, json};
 use sqlx::AnyConnection;
@@ -26,13 +27,13 @@ pub(super) fn hide_all(_: &Value) -> Value {
 /// The newest revisions that a list shows.
 const MOST_LISTED: i64 = 100;
 
-/// What a revision compares (TS `CONFIG_REVISION_FIELDS`; pictures of
-/// agents come with P31).
-const FIELDS: [&str; 12] = [
+/// What a revision compares (TS `CONFIG_REVISION_FIELDS`).
+const FIELDS: [&str; 13] = [
     "name",
     "role",
     "title",
     "icon",
+    "appearance",
     "reportsTo",
     "capabilities",
     "adapterType",
@@ -85,12 +86,13 @@ pub struct AgentSettings {
 
 const COLUMNS: &str = "id, company_id, name, role, title, icon, status, reports_to, \
      capabilities, adapter_type, adapter_config, runtime_config, default_environment_id, \
-     budget_monthly_cents, metadata, permissions, updated_at";
+     budget_monthly_cents, metadata, permissions, updated_at, appearance";
 
 fn settings_from(row: &AnyRow) -> StoreResult<AgentSettings> {
     let role = text(row, "role")?;
+    let id = parse_uuid("id", &text(row, "id")?)?;
     Ok(AgentSettings {
-        id: parse_uuid("id", &text(row, "id")?)?,
+        id,
         company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
         status: text(row, "status")?,
         settings: json!({
@@ -98,6 +100,7 @@ fn settings_from(row: &AnyRow) -> StoreResult<AgentSettings> {
             "role": role,
             "title": opt_text(row, "title")?,
             "icon": opt_text(row, "icon")?,
+            "appearance": Appearance::of(opt_text(row, "appearance")?.as_deref(), id),
             "reportsTo": opt_text(row, "reports_to")?,
             "capabilities": opt_text(row, "capabilities")?,
             "adapterType": text(row, "adapter_type")?,

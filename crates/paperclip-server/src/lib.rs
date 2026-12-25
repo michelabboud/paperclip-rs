@@ -21,6 +21,7 @@ pub mod routes_access;
 pub mod routes_accounting_health;
 pub mod routes_action_audit;
 pub mod routes_adapters;
+pub mod routes_agent_avatars;
 pub mod routes_agent_file_candidates;
 pub mod routes_agent_file_edits;
 pub mod routes_agent_instructions;
@@ -507,6 +508,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_agent_settings::routes())
+        .merge(routes_agent_avatars::routes())
         .merge(routes_agent_instructions::routes())
         .merge(routes_built_in_agents::routes())
         .merge(routes_summary_slots::routes())
@@ -1287,6 +1289,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/status-cards/{id}/summary",
         &["put"],
         "Save a text of a status card",
+    ),
+    (
+        "/api/agent-avatars/{version}/{palette}/{file}",
+        &["get"],
+        "Picture of a drawn character",
+    ),
+    (
+        "/api/companies/{cid}/agents/{id}/avatar",
+        &["put"],
+        "Upload the picture of an agent, or take it away",
     ),
     (
         "/api/agents/{id}/config-revisions",

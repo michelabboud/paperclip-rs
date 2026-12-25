@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub mod appearance;
 pub mod redaction;
 
 /// Errors produced while parsing domain vocabulary.
@@ -533,6 +534,11 @@ pub struct Agent {
     pub reports_to: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<String>,
+    #[serde(default)]
+    pub appearance: appearance::Appearance,
+    /// Where the picture for that is.
+    #[serde(default)]
+    pub avatar_url: String,
     pub adapter_type: AdapterType,
     /// Adapter-specific JSON configuration (command, cwd, env, model...).
     #[serde(default = "default_json_object")]

@@ -37,4 +37,4 @@ Status: running, 2026-12-25. Covers `GET /agents/:id/configuration`, `GET /compa
 
 ## Not in this step
 
-- Pictures of agents in the history (P31), and the kind of adapter as something that can be changed.
+- Pictures of agents in the history (since in [P31](p31-agent-avatars.md)), and the kind of adapter as something that can be changed.

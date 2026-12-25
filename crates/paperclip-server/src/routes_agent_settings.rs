@@ -230,6 +230,10 @@ async fn roll_back(
             )
         })?;
     }
+    // History from before agents had one says nothing about it.
+    if !to["appearance"].is_null() {
+        body["appearance"] = to["appearance"].clone();
+    }
     if to["budgetMonthlyCents"] != now.settings["budgetMonthlyCents"] {
         body["budgetMonthlyCents"] = to["budgetMonthlyCents"].clone();
     }

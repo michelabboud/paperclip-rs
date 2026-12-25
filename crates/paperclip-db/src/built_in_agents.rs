@@ -133,7 +133,7 @@ impl Store {
     ) -> StoreResult<Option<BuiltInAgent>> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT id, company_id, name, role, title, icon, status, reports_to, capabilities, \
-             adapter_type, adapter_config, runtime_config, default_environment_id, \
+             appearance, adapter_type, adapter_config, runtime_config, default_environment_id, \
              budget_monthly_cents, spent_sub_cents, pause_reason, paused_at, permissions, \
              last_heartbeat_at, metadata, created_at, updated_at FROM agents \
              WHERE company_id = ? AND json_extract(metadata, '$.{MARKER}.key') = ? \

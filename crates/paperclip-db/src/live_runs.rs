@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use paperclip_domain::appearance::Appearance;
 use paperclip_domain::{HeartbeatRun, new_id, now};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -13,7 +14,7 @@ use uuid::Uuid;
 
 use super::automation::ask;
 use super::workspace_choice::held_by_others;
-use super::{Store, StoreResult, fmt_time, opt_text, text};
+use super::{Store, StoreResult, fmt_time, opt_text, parse_uuid, text};
 
 /// So many ids go into one statement.
 const CHUNK: usize = 200;
@@ -78,6 +79,7 @@ pub struct ShownRun {
     pub company: String,
     pub agent: String,
     pub agent_name: String,
+    pub appearance: Appearance,
     pub adapter: String,
     pub status: String,
     pub scope: String,
@@ -148,6 +150,10 @@ fn shown_from(row: &AnyRow) -> StoreResult<ShownRun> {
         company: text(row, "company_id")?,
         agent: text(row, "agent_id")?,
         agent_name: text(row, "agent_name")?,
+        appearance: Appearance::of(
+            opt_text(row, "appearance")?.as_deref(),
+            parse_uuid("agent_id", &text(row, "agent_id")?)?,
+        ),
         adapter: text(row, "adapter_type")?,
         status: text(row, "status")?,
         scope: text(row, "scope_kind")?,
@@ -280,7 +286,7 @@ impl Store {
         let mut found = HashMap::new();
         for ids in ids.chunks(CHUNK) {
             let sql = format!(
-                "SELECT r.id, r.company_id, r.agent_id, a.name AS agent_name, a.adapter_type, \
+                "SELECT r.id, r.company_id, r.agent_id, a.name AS agent_name, a.appearance, a.adapter_type, \
                    r.status, r.scope_kind, r.issue_id, r.invocation_source, r.trigger_detail, \
                    r.wakeup_request_id, r.started_at, r.finished_at, r.created_at, r.updated_at, \
                    r.error_code, r.retry_of_run_id, r.scheduled_retry_at, \
