@@ -279,7 +279,7 @@ fn validation(message: impl Into<String>) -> ApiError {
 /// `^[a-z0-9][a-z0-9_-]*$` (hand byte-scan; contract 5.2). Invalid
 /// answers 422 — upstream splits 400 (route) / 422 (service); the
 /// 422 keeps tranche consistency, recorded deviation.
-fn normalize_key(raw: &str) -> Result<String, ApiError> {
+pub(crate) fn normalize_key(raw: &str) -> Result<String, ApiError> {
     let normalized = raw.trim().to_lowercase();
     let mut chars = normalized.chars();
     let valid = match (chars.next(), normalized.chars().count()) {
@@ -379,7 +379,7 @@ async fn document_exposure(
     crate::services::trust_preset::reader_exposure(&state.store, actor, &trust_ctx(issue)).await
 }
 
-fn trust_forbidden(deny: TrustDeny) -> ApiError {
+pub(crate) fn trust_forbidden(deny: TrustDeny) -> ApiError {
     ApiError::forbidden(deny.detail)
 }
 
@@ -871,6 +871,38 @@ pub(crate) async fn read_issue_documents(
         ));
     }
     Ok(out)
+}
+
+/// The documents of this key on these tasks, as they are stored. Without
+/// their bodies these are empty.
+pub(crate) async fn read_documents_of(
+    state: &AppState,
+    company: Uuid,
+    tasks: &[Uuid],
+    key: &str,
+    with_body: bool,
+) -> Result<Vec<Value>, ApiError> {
+    let columns = if with_body {
+        DOCUMENT_SELECT.to_owned()
+    } else {
+        DOCUMENT_SELECT.replace("d.latest_body AS", "'' AS")
+    };
+    let mut builder = sqlx::QueryBuilder::<sqlx::Any>::new(columns);
+    builder
+        .push(" WHERE idoc.company_id = ")
+        .push_bind(company.to_string())
+        .push(" AND idoc.key = ")
+        .push_bind(key.to_owned())
+        .push(" AND idoc.issue_id IN (");
+    let mut ids = builder.separated(", ");
+    for task in tasks {
+        ids.push_bind(task.to_string());
+    }
+    builder.push(")");
+    let rows = builder.build().fetch_all(state.store.pool()).await;
+    let rows = rows.map_err(db_err)?;
+    let read = rows.iter().map(document_from_row);
+    read.map(|row| Ok(row?.to_value())).collect()
 }
 
 async fn list_documents(

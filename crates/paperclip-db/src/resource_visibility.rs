@@ -521,6 +521,11 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
         };
     }
     let issue = issue_read_condition("i", scope);
+    let project = project_read_condition("j", scope);
+    let in_project = ReadCondition {
+        sql: format!("(ro.project_id IS NULL OR {})", project.sql),
+        binds: project.binds,
+    };
     let arms = [
         (
             "issue",
@@ -530,6 +535,40 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
                 sql: format!("i.hidden_at IS NULL AND {}", issue.sql),
                 binds: issue.binds.clone(),
             },
+        ),
+        (
+            "issue_comment",
+            "issue_comments ic JOIN issues i ON i.id = ic.issue_id",
+            "ic",
+            ReadCondition {
+                sql: format!("i.hidden_at IS NULL AND {}", issue.sql),
+                binds: issue.binds.clone(),
+            },
+        ),
+        (
+            // By its own id, or by that of its text.
+            "issue_document",
+            "(SELECT id, issue_id, company_id FROM issue_documents \
+              UNION ALL SELECT document_id, issue_id, company_id FROM issue_documents) nd \
+             JOIN issues i ON i.id = nd.issue_id",
+            "nd",
+            ReadCondition {
+                sql: format!("i.hidden_at IS NULL AND {}", issue.sql),
+                binds: issue.binds.clone(),
+            },
+        ),
+        (
+            "routine",
+            "routines ro LEFT JOIN projects j ON j.id = ro.project_id",
+            "ro",
+            in_project.clone(),
+        ),
+        (
+            "routine_run",
+            "routine_runs rr JOIN routines ro ON ro.id = rr.routine_id \
+             LEFT JOIN projects j ON j.id = ro.project_id",
+            "rr",
+            in_project,
         ),
         (
             "issue_thread_interaction",
