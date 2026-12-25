@@ -26,7 +26,8 @@ what can be done.
    themselves, and laying aside after 90 days. Built.
 2. **A-2, claim, close and transfer** (`routes_attention_actions.rs`), and what others did with a card that was for me
    (`services/attention_receipts.rs`). Built.
-3. **A-3, what was decided before** (`history`).
+3. **A-3, what was decided before** (`history`; `services/decision_history.rs`, `paperclip-db/src/decision_history.rs`).
+   Built.
 
 ## Decisions
 
@@ -51,3 +52,5 @@ what can be done.
 - **A-l** Giving a card to somebody asks for membership and a role that may work, as well as for access to the task.
   "Whoever sent it for review may not decide" is not asked here, as answering does not ask it either yet.
 - **A-m** No word yet about budget cards (they have no owner yet) and about tools that were allowed.
+- **A-n** Who a settled card was for is looked up under the source, where the entry about the answer is filed, and not
+  over the whole log. Budget approvals are no part of anybody's own history yet unless they decided on them.

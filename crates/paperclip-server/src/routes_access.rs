@@ -4380,7 +4380,7 @@ fn cli_actor_signed_in(actor: &Actor) -> bool {
 }
 
 /// Minimal `encodeURIComponent` (unreserved set only).
-fn url_encode_component(value: &str) -> String {
+pub(crate) fn url_encode_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {

@@ -6,6 +6,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
+use paperclip_db::decision_history::{SettledQuery, Whose};
 use paperclip_db::decision_queues::{Source, SourceKind};
 use paperclip_domain::now;
 use serde::Deserialize;
@@ -24,6 +25,7 @@ use crate::services::attention_feed::{Feed, View, Wanted};
 use crate::services::attention_receipts;
 use crate::services::attention_rules::at;
 use crate::services::authorization::require_read_scope;
+use crate::services::decision_history;
 
 type Answer = Result<Json<Value>, ApiError>;
 
@@ -32,6 +34,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/companies/{cid}/attention", get(read_feed))
         .route("/api/companies/{cid}/attention/summary", get(read_summary))
         .route("/api/companies/{cid}/attention/tasks", get(read_tasks))
+        .route("/api/companies/{cid}/attention/history", get(read_history))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -218,6 +221,102 @@ async fn read_tasks(
     let (company, viewer) = viewer(&state, &actor, &cid).await?;
     let feed = Feed::read(&state.store, company, &viewer, now()).await?;
     Ok(Json(feed.tasks()))
+}
+
+const HISTORY_PAGE: usize = 40;
+const LONGEST_HISTORY_PAGE: usize = 100;
+const LONGEST_CURSOR: usize = 1000;
+const LONGEST_SEARCH: usize = 200;
+const LONGEST_OUTCOME: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum HistorySort {
+    Newest,
+    Oldest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum HistoryScope {
+    Mine,
+    All,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HistoryQuery {
+    cursor: Option<String>,
+    limit: Option<usize>,
+    search: Option<String>,
+    outcome: Option<String>,
+    agent_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    sort: Option<HistorySort>,
+    since: Option<String>,
+    handled_for_me: Option<bool>,
+    scope: Option<HistoryScope>,
+}
+
+fn settled_by(query: HistoryQuery, person: String) -> Result<SettledQuery, ApiError> {
+    let wrong = || ApiError::bad_request("Invalid decision history filters");
+    let is_long = |text: &Option<String>, most: usize| {
+        text.as_ref()
+            .is_some_and(|text| text.chars().count() > most)
+    };
+    let search = query.search.map(|text| text.trim().to_owned());
+    let limit = query.limit.unwrap_or(HISTORY_PAGE);
+    if is_long(&query.cursor, LONGEST_CURSOR)
+        || is_long(&search, LONGEST_SEARCH)
+        || is_long(&query.outcome, LONGEST_OUTCOME)
+        || !(1..=LONGEST_HISTORY_PAGE).contains(&limit)
+    {
+        return Err(wrong());
+    }
+    let oldest_first = query.sort == Some(HistorySort::Oldest);
+    let cursor = query.cursor.filter(|cursor| !cursor.is_empty());
+    let after = cursor
+        .map(|cursor| {
+            decision_history::read_cursor(&cursor, oldest_first)
+                .ok_or_else(|| ApiError::bad_request("Invalid decision history cursor"))
+        })
+        .transpose()?;
+    let since = query
+        .since
+        .map(|since| at(&since).ok_or_else(wrong))
+        .transpose()?;
+    let whose = match (query.handled_for_me, query.scope) {
+        (Some(true), _) => Whose::HandledForMe,
+        (_, Some(HistoryScope::Mine)) => Whose::Mine,
+        _ => Whose::Everybodys,
+    };
+    Ok(SettledQuery {
+        person,
+        whose,
+        oldest_first,
+        after,
+        limit,
+        since: since.map(|since| since.to_offset(time::UtcOffset::UTC)),
+        search: search.filter(|text| !text.is_empty()),
+        outcome: query.outcome.filter(|text| !text.is_empty()),
+        agent: query.agent_id,
+        project: query.project_id,
+    })
+}
+
+/// What was asked before, and how it ended.
+async fn read_history(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    query: Result<Query<HistoryQuery>, QueryRejection>,
+) -> Answer {
+    let (company, viewer) = viewer(&state, &actor, &cid).await?;
+    let Query(query) =
+        query.map_err(|_| ApiError::bad_request("Invalid decision history filters"))?;
+    let wanted = settled_by(query, viewer.user.clone())?;
+    let page = decision_history::page(&state.store, company, &viewer.scope, &wanted).await?;
+    Ok(Json(page))
 }
 
 #[cfg(test)]
@@ -775,5 +874,143 @@ pub(crate) mod tests {
         assert_eq!(status_of(w.feed(&agent(w.company), &[]).await), 403);
         assert_eq!(status_of(w.feed(&agent(other.id), &[]).await), 404);
         assert_eq!(status_of(w.feed(&Actor::None, &[]).await), 401);
+    }
+
+    impl World {
+        async fn history(&self, by: &Actor, query: Value) -> Answer {
+            let query = serde_json::from_value(query).unwrap();
+            let cid = Path(self.company.to_string());
+            read_history(State(self.state.clone()), by.clone(), cid, Ok(Query(query))).await
+        }
+
+        async fn past(&self, by: &Actor, query: Value) -> Vec<String> {
+            let page = self.history(by, query).await.unwrap();
+            let items = page["items"].as_array().unwrap().iter();
+            items
+                .map(|item| item["title"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        /// End a question at a time.
+        async fn settle(&self, id: &str, (status, outcome): (&str, &str), by: &Actor, at: &str) {
+            let result = json!({ "outcome": outcome, "reason": "So" }).to_string();
+            self.run(
+                "UPDATE issue_thread_interactions SET status = ?, result = ?, \
+                 resolved_by_user_id = ?, resolved_at = ? WHERE id = ?",
+                &[status, &result, &board_user_id(by), at, id],
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_settled_is_found_again() {
+        let w = World::new().await;
+        let ben = board_user_id(&w.ben);
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let own = w.task("Own", "todo", &w.ann, true).await;
+        let ask = |title: &str, person: Option<&str>| json!({ "title": title, "for": person, "payload": {} });
+        let kind = "suggest_tasks";
+        let first = w.question(task, kind, ask("First", None)).await;
+        let second = w.question(task, kind, ask("Second", Some(&ben))).await;
+        let private = w.question(own, kind, ask("Private", None)).await;
+        w.question(task, kind, ask("Not yet", None)).await;
+        w.settle(&first, ("accepted", "accepted"), &w.ann, &ago(3))
+            .await;
+        w.settle(&second, ("cancelled", "withdrawn"), &w.ben, &ago(2))
+            .await;
+        w.settle(&private, ("rejected", "rejected"), &w.ann, &ago(1))
+            .await;
+        let approval = w.approval(None).await;
+        w.run(
+            "UPDATE approvals SET status = 'approved', decided_by_user_id = ?, decided_at = ? \
+             WHERE id = ?",
+            &[&ben, &ago(4), &approval],
+        )
+        .await;
+
+        let none = json!({});
+        assert_eq!(
+            w.past(&w.ann, none.clone()).await,
+            ["Private", "Second", "First", "Pay"]
+        );
+        assert_eq!(w.past(&w.ben, none).await, ["Second", "First", "Pay"]);
+        let mine = json!({ "scope": "mine" });
+        assert_eq!(w.past(&w.ann, mine.clone()).await, ["Private", "First"]);
+        assert_eq!(w.past(&w.ben, mine).await, ["Second", "Pay"]);
+        for (query, found) in [
+            (json!({ "outcome": "accepted" }), vec!["First", "Pay"]),
+            (json!({ "outcome": "withdrawn" }), vec!["Second"]),
+            (json!({ "outcome": "answered" }), vec![]),
+            (json!({ "search": "SEC" }), vec!["Second"]),
+            (json!({ "search": "%" }), vec![]),
+            (json!({ "search": "pay" }), vec!["Pay"]),
+            (
+                json!({ "sort": "oldest" }),
+                vec!["Pay", "First", "Second", "Private"],
+            ),
+            (
+                json!({ "projectId": w.project }),
+                vec!["Private", "Second", "First"],
+            ),
+            (json!({ "agentId": w.writer }), vec![]),
+        ] {
+            assert_eq!(w.past(&w.ann, query.clone()).await, found, "{query}");
+        }
+
+        let since = fmt_time(now() - Duration::hours(36));
+        assert_eq!(w.past(&w.ann, json!({ "since": since })).await, ["Private"]);
+
+        // Page by page, over the kinds.
+        for sort in ["newest", "oldest"] {
+            let mut seen = Vec::new();
+            let mut query = json!({ "limit": 1, "sort": sort });
+            loop {
+                let page = w.history(&w.ann, query.clone()).await.unwrap().0;
+                seen.push(page["items"][0]["title"].as_str().unwrap().to_owned());
+                if page["nextCursor"].is_null() {
+                    break;
+                }
+                query["cursor"] = page["nextCursor"].clone();
+            }
+            assert_eq!(seen, w.past(&w.ann, json!({ "sort": sort })).await);
+        }
+        let page = w.history(&w.ann, json!({ "outcome": "withdrawn" })).await;
+        let item = page.unwrap()["items"][0].clone();
+        assert_eq!(item["label"], "Withdrawn by user");
+        assert_eq!(item["reason"], "So");
+        assert_eq!(item["issueTitle"], "Open");
+    }
+
+    #[tokio::test]
+    async fn history_says_whom_something_was_for() {
+        let w = World::new().await;
+        let ann = board_user_id(&w.ann);
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let ask = json!({ "title": "For ann", "payload": {} });
+        let id = w.question(task, "suggest_tasks", ask).await;
+        let path = Path((task.to_string(), id));
+        let body = Json(json!({}));
+        crate::routes_mcp4::withdraw_interaction(State(w.state.clone()), w.ben.clone(), path, body)
+            .await
+            .unwrap();
+        let for_me = json!({ "handledForMe": true });
+        let page = w.history(&w.ann, for_me.clone()).await.unwrap();
+        assert_eq!(page["items"][0]["handledForUserId"], json!(ann));
+        assert_eq!(page["items"][0]["action"]["outcome"], "withdrawn");
+        assert!(w.past(&w.ben, for_me).await.is_empty());
+        for wrong in [
+            json!({ "limit": 0 }),
+            json!({ "limit": 101 }),
+            json!({ "cursor": "x" }),
+            json!({ "since": "yesterday" }),
+            json!({ "outcome": "x".repeat(41) }),
+        ] {
+            assert_eq!(
+                status_of(w.history(&w.ann, wrong.clone()).await),
+                400,
+                "{wrong}"
+            );
+        }
     }
 }
