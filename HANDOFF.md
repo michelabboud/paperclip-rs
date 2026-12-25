@@ -1,4 +1,4 @@
-# HANDOFF: paperclip-rs migration (updated 2026-12-25)
+# HANDOFF: paperclip-rs migration (updated 2026-12-26)
 
 Goal: finish all Rust migration tasks. Branch
 lane/w2-42-recovery-actions. TS original, read-only:
@@ -104,10 +104,16 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
 - P80 to P84 a package becomes a new company, also as a zip file, in parts and
   while nobody waits, with all that its tasks have, its files, and its skills:
   landed 2026-12-25 (67570a2, 812b734, 8ee600e). Migration 0178.
-- Waiting, each on top of the one before: lane/p85-exports-that-are-packages,
-  accepted in review, its tests run; p86-tasks-in-exports and
-  p87-packages-from-github, in review.
-- The latest migration here is 0178.
+- P85 to P92 an export is a package again, with projects, tasks and routines;
+  packages come from GitHub; sign-ins to ChatGPT are renewed and shared accounts
+  work in the setup test; costs are reported as the pages read them, also of
+  agents over ACP; and budgets hold for all runs: landed 2026-12-26 (bbeb665).
+  Migration 0179.
+- Waiting, each on top of the one before: lane/p93-budgets-stop-work and
+  p94-handing-cases-over, accepted in review, their tests run;
+  p95-agent-commentary and p96-messages-at-once, in review;
+  p97-skills-of-invitations, not reviewed yet. Migrations 0180 to 0182.
+- The latest migration here is 0179.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
@@ -147,7 +153,7 @@ before the next slice builds on it.
   in the job they belong to (lint, store, server-unit, server-routes).
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
-  crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0176.
+  crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). See
+  above for the latest.
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.

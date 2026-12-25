@@ -807,3 +807,8 @@
   makes a new company from a package, also from a zip file or in parts, with
   tasks and all they have, attachments, pictures and skills. Accepted in review.
   All tests pass but the 7 old ledger pins.
+- 2026-12-26 — P85 to P92 landed (bbeb665; migration 0179): companies are exported
+  as packages with their projects, tasks and routines, packages come from GitHub,
+  sign-ins to ChatGPT are renewed, shared AI accounts work in the setup test,
+  costs are reported and priced as in the original, and monthly budgets hold for
+  all runs. Accepted in review. All tests pass but the 7 old ledger pins.

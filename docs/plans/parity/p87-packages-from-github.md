@@ -1,6 +1,6 @@
 # P87 · Packages that are on GitHub
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p87-packages-from-github`, from P86 · **Next** the rest of the AI accounts
+Status: landed 2026-12-26 (bbeb665). Written 2026-12-25. Mode: production. **Lane** `lane/p87-packages-from-github`, from P86 · **Next** the rest of the AI accounts
 
 **What it is.** An import can name an address on GitHub (`"source": { "type": "github", "url": … }`) instead of sending the files. TS: `parseGitHubSourceUrl` and `resolveSource` in
 `services/company-portability.ts`.

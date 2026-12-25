@@ -1,6 +1,6 @@
 # P86 · Projects, tasks and routines in exports
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p86-tasks-in-exports`, from P85 · **Next** packages from GitHub
+Status: landed 2026-12-26 (bbeb665). Written 2026-12-25. Mode: production. **Lane** `lane/p86-tasks-in-exports`, from P85 · **Next** packages from GitHub
 
 **What it is.** An export (P85) has the company, its agents and skills. This adds projects, tasks with all they have, and routines, as our import (P79, P82, P83) reads them. TS:
 `exportBundle` in `services/company-portability.ts`.

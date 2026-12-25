@@ -1,6 +1,6 @@
 # P91 · Models, sessions and costs of agents over ACP
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p91-costs-over-acp`, from P90 · **Next** money held back while a run works
+Status: landed 2026-12-26 (bbeb665). Written 2026-12-25. Mode: production. **Lane** `lane/p91-costs-over-acp`, from P90 · **Next** money held back while a run works
 
 **What it is.** An agent can work through the Agent Client Protocol (`engine: "acp"`) instead of the command line of its program. Three things were wrong there, as seen in the sources of
 `claude-agent-acp` 0.73 and `codex-acp` 1.6:

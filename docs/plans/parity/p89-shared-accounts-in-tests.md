@@ -1,6 +1,6 @@
 # P89 · Accounts of the company in the test of a new agent
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p89-shared-accounts-in-tests`, from P88 · **Next** P90 (reports of costs)
+Status: landed 2026-12-26 (bbeb665). Written 2026-12-25. Mode: production. **Lane** `lane/p89-shared-accounts-in-tests`, from P88 · **Next** P90 (reports of costs)
 
 **What it is.** Before an agent is made, its settings can be tested (P45), also with an AI account. An account of the company that not all agents have was refused there, though whoever tests may give it
 to the new agent (P78). Now the test and the making of an agent go by the same rule. TS: `canInstallSharedAiConnectionForNewAgent`, as `test-environment` in `routes/agents.ts` asks it.

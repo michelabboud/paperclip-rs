@@ -63,14 +63,14 @@
 | [docs/plans/parity/p82-tasks-with-all-they-have.md](docs/plans/parity/p82-tasks-with-all-they-have.md) | Tasks of a package bring labels, documents and results, and what repeats becomes a routine | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p83-files-of-packages.md](docs/plans/parity/p83-files-of-packages.md) | Attachments, pictures and the logo of a package come along | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p84-skills-of-packages.md](docs/plans/parity/p84-skills-of-packages.md) | Skills of a package come along, and its agents have them | landed 2026-12-25 (written 2026-12-25) |
-| [docs/plans/parity/p85-exports-that-are-packages.md](docs/plans/parity/p85-exports-that-are-packages.md) | An export of a company is a package that can be brought in again | running (written 2026-12-25) |
-| [docs/plans/parity/p86-tasks-in-exports.md](docs/plans/parity/p86-tasks-in-exports.md) | Projects, tasks and routines in exports | running (written 2026-12-25) |
-| [docs/plans/parity/p87-packages-from-github.md](docs/plans/parity/p87-packages-from-github.md) | Bringing in a package that is on GitHub | running (written 2026-12-25) |
-| [docs/plans/parity/p88-renewed-sign-ins.md](docs/plans/parity/p88-renewed-sign-ins.md) | Sign-ins to ChatGPT that ran out are renewed for the limits of plans | running (written 2026-12-25) |
-| [docs/plans/parity/p89-shared-accounts-in-tests.md](docs/plans/parity/p89-shared-accounts-in-tests.md) | A new agent can be tested with an account of the company | running (written 2026-12-25) |
-| [docs/plans/parity/p90-cost-reports.md](docs/plans/parity/p90-cost-reports.md) | Reports of costs say all that the pages read, and runs get list prices | running (written 2026-12-25) |
-| [docs/plans/parity/p91-costs-over-acp.md](docs/plans/parity/p91-costs-over-acp.md) | Agents over ACP work with their model, go on with sessions, and are booked with what they cost | running (written 2026-12-25) |
-| [docs/plans/parity/p92-budgets-that-hold.md](docs/plans/parity/p92-budgets-that-hold.md) | Budgets of a company, an agent and a project hold for all runs, warn, stop, and let go on after a raise | running (written 2026-12-25) |
+| [docs/plans/parity/p85-exports-that-are-packages.md](docs/plans/parity/p85-exports-that-are-packages.md) | An export of a company is a package that can be brought in again | landed 2026-12-26 (written 2026-12-25) |
+| [docs/plans/parity/p86-tasks-in-exports.md](docs/plans/parity/p86-tasks-in-exports.md) | Projects, tasks and routines in exports | landed 2026-12-26 (written 2026-12-25) |
+| [docs/plans/parity/p87-packages-from-github.md](docs/plans/parity/p87-packages-from-github.md) | Bringing in a package that is on GitHub | landed 2026-12-26 (written 2026-12-25) |
+| [docs/plans/parity/p88-renewed-sign-ins.md](docs/plans/parity/p88-renewed-sign-ins.md) | Sign-ins to ChatGPT that ran out are renewed for the limits of plans | landed 2026-12-26 (written 2026-12-25) |
+| [docs/plans/parity/p89-shared-accounts-in-tests.md](docs/plans/parity/p89-shared-accounts-in-tests.md) | A new agent can be tested with an account of the company | landed 2026-12-26 (written 2026-12-25) |
+| [docs/plans/parity/p90-cost-reports.md](docs/plans/parity/p90-cost-reports.md) | Reports of costs say all that the pages read, and runs get list prices | landed 2026-12-26 (written 2026-12-25) |
+| [docs/plans/parity/p91-costs-over-acp.md](docs/plans/parity/p91-costs-over-acp.md) | Agents over ACP work with their model, go on with sessions, and are booked with what they cost | landed 2026-12-26 (written 2026-12-25) |
+| [docs/plans/parity/p92-budgets-that-hold.md](docs/plans/parity/p92-budgets-that-hold.md) | Budgets of a company, an agent and a project hold for all runs, warn, stop, and let go on after a raise | landed 2026-12-26 (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

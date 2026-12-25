@@ -1,6 +1,6 @@
 # P88 · Sign-ins to ChatGPT that ran out
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p88-renewed-sign-ins`, from P87 · **Next** a shared account in the setup test, then the rest of the costs
+Status: landed 2026-12-26 (bbeb665). Written 2026-12-25. Mode: production. **Lane** `lane/p88-renewed-sign-ins`, from P87 · **Next** a shared account in the setup test, then the rest of the costs
 
 **What it is.** A sign-in to ChatGPT works for some days. The Codex program renews it while an agent works. When none did for a while, the page with the limits of plans (P73) only said that it cannot be
 read. Now the server renews the sign-in for it. TS: `refreshQuotaCredential` in `services/ai-connections.ts`, `services/quota-windows.ts`.
