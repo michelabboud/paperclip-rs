@@ -161,6 +161,18 @@ pub(crate) fn names() -> impl Iterator<Item = (&'static str, &'static str)> {
     ALL.iter().map(|skill| (skill.key.as_str(), skill.slug))
 }
 
+/// The short name of each one, and what it is for.
+pub(crate) fn described() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ALL.iter()
+        .map(|skill| (skill.slug, skill.description.as_str()))
+}
+
+/// The text of the one with this short name.
+pub(crate) fn text_of(slug: &str) -> Option<&'static str> {
+    let skill = ALL.iter().find(|skill| skill.slug == slug)?;
+    Some(skill.markdown)
+}
+
 pub(crate) fn is_built_in(skill: &Value) -> bool {
     skill["metadata"]["sourceKind"] == SOURCE
 }

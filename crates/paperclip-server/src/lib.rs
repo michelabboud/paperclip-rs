@@ -85,6 +85,7 @@ pub mod routes_inbox_agent_policy;
 pub mod routes_inbox_mine;
 pub mod routes_instance_lifecycle;
 pub mod routes_instance_server_metrics;
+mod routes_invite_skills;
 pub mod routes_issue_summaries;
 pub mod routes_issues;
 pub mod routes_link_previews;
@@ -497,6 +498,7 @@ pub fn app(state: AppState) -> Router {
         ))
         .merge(routes_action_audit::routes())
         .merge(routes_agent_commentary::routes())
+        .merge(routes_invite_skills::routes())
         .merge(routes_agent_sessions::routes())
         .merge(routes_agent_skills::routes())
         .merge(routes_task_documents::routes())
@@ -833,6 +835,13 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
                 if let Some(token) = rest.strip_suffix("/onboarding") {
                     return !token.is_empty() && !token.contains('/');
                 }
+                if let Some(token) = rest.strip_suffix("/test-resolution") {
+                    return !token.is_empty() && !token.contains('/');
+                }
+                if let Some((token, skill)) = rest.split_once("/skills/") {
+                    let is_one = |part: &str| !part.is_empty() && !part.contains('/');
+                    return is_one(token) && is_one(skill);
+                }
             }
             if *method == Method::GET
                 && let Some(rest) = path.strip_prefix("/api/invites/")
@@ -1000,6 +1009,12 @@ fn redact_secret_path_segment(path: &str) -> String {
             Some((seg, "accept")) if !seg.is_empty() => "/api/invites/accept".to_owned(),
             Some((seg, "logo")) if !seg.is_empty() => "/api/invites/logo".to_owned(),
             Some((seg, "onboarding")) if !seg.is_empty() => "/api/invites/onboarding".to_owned(),
+            Some((seg, below))
+                if !seg.is_empty()
+                    && (below == "test-resolution" || below.starts_with("skills/")) =>
+            {
+                format!("/api/invites/{below}")
+            }
             Some((seg, "onboarding.txt")) if !seg.is_empty() => {
                 "/api/invites/onboarding.txt".to_owned()
             }
@@ -4870,6 +4885,36 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Get the invite onboarding manifest (public token)",
     ),
     (
+        "/api/skills/available",
+        &["get"],
+        "List the skills that come with Paperclip",
+    ),
+    (
+        "/api/skills/index",
+        &["get"],
+        "List the skills for work with Paperclip",
+    ),
+    (
+        "/api/skills/{name}",
+        &["get"],
+        "Read a skill that comes with Paperclip",
+    ),
+    (
+        "/api/invites/{token}/skills/index",
+        &["get"],
+        "List the skills for an invited agent (public token)",
+    ),
+    (
+        "/api/invites/{token}/skills/{name}",
+        &["get"],
+        "Read the skill for an invited agent (public token)",
+    ),
+    (
+        "/api/invites/{token}/test-resolution",
+        &["get"],
+        "Test whether the server reaches an address on the internet (public token)",
+    ),
+    (
         "/api/invites/{token}/onboarding.txt",
         &["get"],
         "Get the invite onboarding document (public token)",
@@ -5023,6 +5068,11 @@ mod tests {
             "/api/invites/some-token/onboarding.txt"
         ));
         assert!(is_auth_exempt(&Method::GET, "/api/invites/some-token/logo"));
+        for below in ["skills/index", "skills/paperclip", "test-resolution"] {
+            let path = format!("/api/invites/some-token/{below}");
+            assert!(is_auth_exempt(&Method::GET, &path), "{path}");
+            assert!(!is_auth_exempt(&Method::POST, &path), "{path}");
+        }
         assert!(is_auth_exempt(&Method::POST, "/api/cli-auth/challenges"));
         assert!(is_auth_exempt(
             &Method::GET,
@@ -5046,6 +5096,16 @@ mod tests {
         assert!(!is_auth_exempt(&Method::GET, "/api/invites/a/b/onboarding"));
         assert!(!is_auth_exempt(&Method::GET, "/api/invites//onboarding"));
         assert!(!is_auth_exempt(&Method::GET, "/api/invites//logo"));
+        for path in [
+            "/api/invites//skills/index",
+            "/api/invites/a/skills/",
+            "/api/invites/a/skills/b/c",
+            "/api/invites/a/b/skills/c",
+            "/api/invites//test-resolution",
+            "/api/skills/index",
+        ] {
+            assert!(!is_auth_exempt(&Method::GET, path), "{path}");
+        }
         assert!(!is_auth_exempt(
             &Method::POST,
             "/api/invites/some-token/logo"
@@ -5233,6 +5293,14 @@ mod tests {
                 "/api/invites/accept",
             ),
             ("/api/invites/SECRETTOKEN/logo", "/api/invites/logo"),
+            (
+                "/api/invites/SECRETTOKEN/skills/index",
+                "/api/invites/skills/index",
+            ),
+            (
+                "/api/invites/SECRETTOKEN/test-resolution?timeoutMs=1",
+                "/api/invites/test-resolution?timeoutMs=1",
+            ),
             (
                 "/api/invites/SECRETTOKEN/onboarding",
                 "/api/invites/onboarding",

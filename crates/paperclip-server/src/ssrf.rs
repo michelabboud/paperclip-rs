@@ -114,13 +114,30 @@ pub(crate) async fn guard_remote_endpoint(
     if !matches!(url.scheme(), "http" | "https") {
         return Err(bad("Remote MCP endpoint URL must use http or https"));
     }
+    resolved(url, allow_private).await.map_err(|why| match why {
+        Barred::Private => bad(PRIVATE_MSG),
+        Barred::Unknown => bad(DNS_MSG),
+    })
+}
+
+/// Why nothing is asked at an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Barred {
+    /// It is in a network that is not for everybody.
+    Private,
+    /// Nobody knows where it is.
+    Unknown,
+}
+
+/// Where the host of an http(s) address is, unless it is barred.
+pub(crate) async fn resolved(url: Url, allow_private: bool) -> Result<GuardedEndpoint, Barred> {
     let host = url
         .host_str()
         .map(|raw| raw.trim_start_matches('[').trim_end_matches(']').to_owned())
-        .ok_or_else(|| bad("Remote MCP endpoint URL is invalid"))?;
+        .ok_or(Barred::Unknown)?;
     let host_lower = host.trim_end_matches('.').to_lowercase();
     if !allow_private && (host_lower == "localhost" || host_lower.ends_with(".localhost")) {
-        return Err(bad(PRIVATE_MSG));
+        return Err(Barred::Private);
     }
     let port = url
         .port_or_known_default()
@@ -135,15 +152,15 @@ pub(crate) async fn guard_remote_endpoint(
         .await;
         match resolved {
             Ok(Ok(iter)) => iter.map(|addr| addr.ip()).collect(),
-            _ => return Err(bad(DNS_MSG)),
+            _ => return Err(Barred::Unknown),
         }
     };
     if addresses.is_empty() {
-        return Err(bad(DNS_MSG));
+        return Err(Barred::Unknown);
     }
     for ip in &addresses {
         if is_link_local(*ip) || (!allow_private && is_private_or_reserved(*ip)) {
-            return Err(bad(PRIVATE_MSG));
+            return Err(Barred::Private);
         }
     }
     Ok(GuardedEndpoint {

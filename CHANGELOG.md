@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- An invited agent gets the skill that its instructions send it to
+  (`GET /invites/{token}/skills/…`), and can have the server test whether it reaches an
+  address on the internet (`…/test-resolution`); all answered 404. `GET /skills/available`,
+  `/skills/index` and `/skills/{name}` show the skills that come with Paperclip.
 - Messages that wait for a run to end can be heard at once: `POST
   /issues/{id}/queued-comments/interrupt` stops that run, if the messages and the run
   are still as they were seen. `…/{commentId}/steer` and `/issues/{id}/context/compact`
