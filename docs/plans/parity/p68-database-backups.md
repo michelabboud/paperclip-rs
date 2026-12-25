@@ -9,7 +9,7 @@ there is none. Until now `backupRetention` was a setting that did nothing.
 **Threat sketch.** Who: another user of the computer, somebody without an account, and the feature itself. Through: the files, `/api/health`, and the disk.
 They must not read a copy, learn where it is, fill the disk so that the database stops, or lose a file that is no copy.
 
-**How.** `VACUUM INTO` writes a copy of one moment while others go on. It is checked (`PRAGMA quick_check`), compressed beside its place, saved to the disk,
+**How.** `VACUUM INTO` writes a copy of one moment while others go on. It is checked (`PRAGMA quick_check`, and that it has the id of this database, as an empty file passes the first), compressed beside its place, saved to the disk,
 and read once more. An empty file takes its name before it does, so that it never takes the place of another. `docs/guides/database-backups.md` tells how to go back to one.
 
 **Decisions.**
