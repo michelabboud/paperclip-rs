@@ -669,7 +669,8 @@ mod tests {
     async fn an_empty_copy_does_not_count() {
         let w = World::new().await;
         let old = put(&w, now() - time::Duration::days(400)).await;
-        assert!(copy(&w.state, Trigger::Manual).await.is_err());
+        let why = copy(&w.state, Trigger::Manual).await.unwrap_err();
+        assert!(why.to_string().contains("of which database"), "{why}");
         assert_eq!(names(&w.state.config.backups.dir), [old]);
     }
 
@@ -754,7 +755,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_copy_goes_where_all_can_write() {
-        let w = World::new().await;
+        let w = World::on_disk().await;
         let old = put(&w, now() - time::Duration::days(400)).await;
         let dir = &w.state.config.backups.dir;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
