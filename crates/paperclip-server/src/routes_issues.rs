@@ -1644,7 +1644,7 @@ async fn change_issue(
         if let Some(asked) = &asked {
             let mut given = Vec::new();
             if let Some(blocks) = changed.and_then(|change| change.blocks.as_ref()) {
-                given.extend_from_slice(blocks.new());
+                given.extend_from_slice(blocks.brought());
             }
             if let Some(words) = said.as_ref().and_then(|(ready, _)| ready.program.as_ref()) {
                 given.extend_from_slice(&words.blocks);

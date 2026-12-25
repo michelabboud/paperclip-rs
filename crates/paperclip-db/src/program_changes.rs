@@ -25,7 +25,7 @@ pub enum BlocksChange {
 
 impl BlocksChange {
     /// What it brings.
-    pub fn new(&self) -> &[Value] {
+    pub fn brought(&self) -> &[Value] {
         match self {
             Self::All(new) | Self::Words { new, .. } => new,
         }
