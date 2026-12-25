@@ -47,6 +47,7 @@ pub mod routes_company_overview;
 pub mod routes_company_search;
 pub mod routes_connection_intents;
 pub mod routes_core;
+pub mod routes_dashboard_talks;
 pub mod routes_decision_queues;
 pub mod routes_decision_training;
 pub mod routes_decisions;
@@ -435,6 +436,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
         .merge(routes_responsibility_metrics::routes())
+        .merge(routes_dashboard_talks::routes())
         .merge(routes_responsibility_versions::routes())
         .merge(routes_responsibility_work::routes())
         .merge(routes_decisions::routes())
@@ -2781,6 +2783,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/responsibilities/{id}/links/{link_id}",
         &["delete"],
         "Unlink a responsibility link",
+    ),
+    (
+        "/api/companies/{cid}/responsibility-dashboard",
+        &["get"],
+        "How a person's dashboard and the conversation about it stand",
+    ),
+    (
+        "/api/companies/{cid}/responsibility-dashboard/conversation",
+        &["post"],
+        "Talk to an agent about one's own dashboard",
+    ),
+    (
+        "/api/issues/{id}/dashboard-changes",
+        &["post"],
+        "Propose changes in a conversation about a dashboard (its agent)",
+    ),
+    (
+        "/api/issues/{id}/dashboard-changes/{interactionId}/accept",
+        &["post"],
+        "Accept proposed dashboard changes, or some of them",
+    ),
+    (
+        "/api/issues/{id}/dashboard-changes/{interactionId}/decline",
+        &["post"],
+        "Say that proposed dashboard changes are not right",
     ),
     (
         "/api/companies/{cid}/responsibility-dashboard/versions",

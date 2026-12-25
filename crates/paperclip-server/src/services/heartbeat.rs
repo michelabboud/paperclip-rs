@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
 use crate::services::agent_file_copies;
+use crate::services::dashboard_guidance;
 use crate::services::project_checkout::RunHost;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
@@ -1840,6 +1841,19 @@ async fn execute_heartbeat_run(
             },
             None => base_prompt,
         };
+        // Written anew for each run, as the dashboard changes in between.
+        if let Some(issue) = &issue {
+            match dashboard_guidance::for_run(store, run.agent_id, issue.id).await {
+                Ok(Some(guidance)) => {
+                    ctx.prompt.push_str("\n\n");
+                    ctx.prompt.push_str(&guidance);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::error!(run_id = %run.id, %err, "a run without the guidance of its conversation");
+                }
+            }
+        }
     }
     ctx.prompt.insert_str(0, &instructions);
     let launched = Arc::new(Notify::new());

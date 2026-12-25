@@ -3902,6 +3902,18 @@ pub(crate) async fn read_issue_interactions_as_stored(
     read_interactions_for(state, issue, false).await
 }
 
+/// One card as the API shows it. The caller decides who may see it.
+pub(crate) async fn interaction_shown(
+    state: &AppState,
+    company: Uuid,
+    issue: Uuid,
+    card: Uuid,
+) -> Result<Value, ApiError> {
+    let found = state.store.get_interaction(company, issue, card).await?;
+    let found = found.ok_or_else(|| ApiError::not_found("Interaction not found"))?;
+    Ok(interaction_row_from_value(&found)?.to_value(false))
+}
+
 async fn read_interactions_for(
     state: &AppState,
     issue: &Issue,
@@ -3921,7 +3933,11 @@ async fn read_interactions_for(
         .map_err(db_err)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(interaction_from_row(row)?.to_value(terminal_presentation));
+        let row = interaction_from_row(row)?;
+        // A proposal waits on when its conversation is done.
+        let stays = issue.status == paperclip_domain::IssueStatus::Done
+            && row.kind == paperclip_db::dashboard_talks::PROPOSAL;
+        out.push(row.to_value(terminal_presentation && !stays));
     }
     Ok(out)
 }
@@ -4985,7 +5001,7 @@ fn parse_respond(body: &Value) -> Result<Value, ApiError> {
     Ok(json!({ "version": 1, "answers": answers, "summaryMarkdown": summary }))
 }
 
-async fn respond_interaction(
+pub(crate) async fn respond_interaction(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, interaction_id)): Path<(String, String)>,
@@ -5006,7 +5022,8 @@ async fn respond_interaction(
     let (answered_agent, answered_run, answered_user) = resolver_stamp(&actor);
     let stamp = fmt_time(now());
     // Claim + delivery row in ONE tx (contract 4.4); the delivery
-    // consumer is deferred, so the row persists unconsumed.
+    // consumer is deferred, so the row persists unconsumed. The
+    // assignee is woken as for the other cards.
     let mut tx = state.store.begin_write().await?;
     let claimed = paperclip_db::Store::claim_interaction_resolution_tx(
         &mut tx,
@@ -5047,6 +5064,14 @@ async fn respond_interaction(
         &updated,
         "issue.thread_interaction_answered",
         None,
+    )
+    .await;
+    wake_after_resolution(
+        &state,
+        &actor,
+        &issue,
+        &updated,
+        "issue.interaction.respond",
     )
     .await;
     ok(updated.to_value(false))
@@ -7659,7 +7684,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_respond_delivery_row_and_no_wake() {
+    async fn resolve_respond_delivery_row_and_wake() {
         let (router, store, seed) = setup_with_secret().await;
 
         let created = create_board_interaction(
@@ -7698,10 +7723,10 @@ mod tests {
         assert_eq!(body["status"], json!("answered"));
         assert_eq!(body["result"]["answers"][0]["questionId"], json!("q1"));
         assert_eq!(body["result"]["summaryMarkdown"], json!("picked red"));
-        // Exactly one delivery row; respond never wakes via this path
+        // Exactly one delivery row, and the assignee is woken once
         // (default continuation is wake_assignee).
         assert_eq!(delivery_count(&store, ask_id).await, 1);
-        assert_eq!(queued_run_count(&store, seed.agent_a).await, 0);
+        assert_eq!(queued_run_count(&store, seed.agent_a).await, 1);
 
         // Second respond -> 409, delivery count unchanged.
         let (status, _) = send(
@@ -7715,6 +7740,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(delivery_count(&store, ask_id).await, 1);
+        assert_eq!(queued_run_count(&store, seed.agent_a).await, 1);
 
         // Checkbox accept resolves defaults; unknown option -> 422.
         let created = create_board_interaction(
