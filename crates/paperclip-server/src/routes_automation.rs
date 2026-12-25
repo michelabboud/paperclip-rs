@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use paperclip_db::automation::{ActiveDuty, AutomationWork, Start, WorkRoutine};
 use paperclip_db::fmt_time;
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::standing_checks::{CheckRefused, CheckReport, STANDING_CHECK};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -275,6 +276,33 @@ fn total(all: &[&Under<'_>]) -> Value {
         "manualTasks": manual.len(),
         "share": share(running.len(), manual.len()),
     })
+}
+
+/// What of the work under an active responsibility runs by itself, from 0 to
+/// 1, as this reader may see it. `None` without any work.
+pub(crate) async fn automated_share(
+    state: &AppState,
+    company: Uuid,
+    (owner, duty): (&str, Uuid),
+    scope: &ReadScope,
+) -> Result<Option<f64>, ApiError> {
+    let since = fmt_time(paperclip_domain::now() - Duration::days(RECENT_DAYS));
+    let work = state.store.automation_work(company, owner, &since, scope);
+    let work = work.await?;
+    let waking = state.store.waking_agents(company).await?;
+    let facts = Facts {
+        state,
+        work: &work,
+        working: Vec::new(),
+        waking: waking.iter().map(Uuid::to_string).collect(),
+        checks: HashMap::new(),
+    };
+    let duty = duty.to_string();
+    let Some(duty) = work.duties.iter().find(|one| one.id == duty) else {
+        return Ok(None);
+    };
+    let under = under(&facts, duty);
+    Ok(share(under.running.len(), under.manual.len()))
 }
 
 async fn overview(
