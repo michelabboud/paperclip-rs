@@ -61,10 +61,10 @@ fn said<'v>(one: &'v Value, key: &str) -> &'v str {
 /// Whether somebody means this one.
 fn is_it(one: &Value, want: &str) -> bool {
     let want = want.trim();
-    let key = url_key(want);
+    let wanted = url_key(want);
     let is_named = |key: &str| {
         let name = said(one, key);
-        !name.is_empty() && (name == want || (key.is_some() && url_key(name) == key))
+        !name.is_empty() && (name == want || (wanted.is_some() && url_key(name) == wanted))
     };
     said(one, "id") == want || is_named("identifier") || is_named("name")
 }
