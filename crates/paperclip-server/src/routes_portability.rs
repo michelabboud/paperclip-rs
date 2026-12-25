@@ -38,6 +38,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use base64::Engine;
+use paperclip_domain::appearance::Appearance;
 use paperclip_domain::{Agent, AgentRole, AgentStatus, Company};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -953,6 +954,11 @@ async fn build_export(
             .reports_to
             .and_then(|manager| id_to_slug.get(&manager))
             .cloned();
+        if agent.appearance.custom_avatar_asset_id.is_some() {
+            warnings.push(format!(
+                "Agent {slug} has an uploaded avatar, which is not exported; its character is."
+            ));
+        }
         manifest_agents.push(json!({
             "slug": slug,
             "name": agent.name,
@@ -961,6 +967,7 @@ async fn build_export(
             "role": enum_string(&agent.role),
             "title": agent.title,
             "icon": null,
+            "appearance": agent.appearance.character(),
             "capabilities": agent.capabilities,
             "reportsToSlug": reports_to_slug,
             "reportsToExistingAgentId": null,
@@ -2283,12 +2290,33 @@ async fn prepare_import(
                     .unwrap_or_default()
                     .to_owned()
             });
+        let appearance = match agent.get("appearance").filter(|sent| !sent.is_null()) {
+            None => None,
+            Some(sent) => {
+                let sent = Appearance::parse(sent);
+                if sent.is_none() {
+                    warnings.push(format!(
+                        "The appearance of agent {slug} is unknown here, so it gets another character."
+                    ));
+                }
+                if sent
+                    .as_ref()
+                    .is_some_and(|sent| sent.custom_avatar_asset_id.is_some())
+                {
+                    warnings.push(format!(
+                        "The uploaded avatar of agent {slug} is not imported; its character is."
+                    ));
+                }
+                sent.map(|sent| sent.character())
+            }
+        };
         inputs.push(json!({
             "slug": slug,
             "name": planned_name,
             "role": agent.get("role").and_then(Value::as_str).unwrap_or_default(),
             "title": agent.get("title").cloned().unwrap_or(Value::Null),
             "capabilities": agent.get("capabilities").cloned().unwrap_or(Value::Null),
+            "appearance": appearance,
             "adapter_type": adapter_type,
             "adapter_config": Value::Object(adapter_config),
             "runtime_config": agent.get("runtimeConfig").cloned().unwrap_or_else(|| json!({})),
@@ -4074,6 +4102,43 @@ mod tests {
             .expect("count secrets");
         use sqlx::Row;
         row.try_get::<i64, _>("n").expect("count")
+    }
+
+    #[tokio::test]
+    async fn characters_travel_and_uploaded_pictures_do_not() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let mut manifest = apply_manifest();
+        let looks = json!({
+            "schemaVersion": 1, "characterVersion": "cap-v1", "paletteId": "cherry-pop",
+        });
+        let mut pictured = looks.clone();
+        pictured["customAvatarAssetId"] = json!(Uuid::new_v4());
+        manifest["agents"][0]["appearance"] = pictured;
+        manifest["agents"][1]["appearance"] = json!({ "schemaVersion": 9 });
+        let uri = format!("/api/companies/{}/imports/apply", company.id);
+        let body = apply_body(company.id, manifest, json!({}));
+        let sent = board_request(Method::POST, &uri, body);
+        let (status, response) = send(router.clone(), sent).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let warnings = response["warnings"].to_string();
+        for warning in ["avatar of agent boss", "appearance of agent worker"] {
+            assert!(warnings.contains(warning), "{warnings}");
+        }
+        let agents = store.list_agents(company.id).await.expect("agents");
+        let boss = agents
+            .iter()
+            .find(|agent| agent.name == "Boss")
+            .expect("boss");
+        assert_eq!(json!(boss.appearance), looks);
+
+        let uri = format!("/api/companies/{}/export", company.id);
+        let sent = board_request(Method::POST, &uri, json!({}));
+        let (status, response) = send(router, sent).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let agents = response["manifest"]["agents"].as_array().expect("agents");
+        let boss = agents.iter().find(|agent| agent["name"] == "Boss");
+        assert_eq!(boss.expect("boss")["appearance"], looks);
     }
 
     /// Phase 11 S4: clean apply materializes agents + plain/secret

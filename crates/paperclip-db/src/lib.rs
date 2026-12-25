@@ -15,11 +15,13 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod action_audit;
+pub mod agent_avatars;
 pub mod agent_file_copies;
 pub mod agent_file_history;
 pub mod agent_settings;
 pub mod agent_timers;
 pub mod ai_connections;
+pub mod announcements;
 pub mod assets;
 pub mod attachments;
 pub mod attention;
@@ -40,6 +42,7 @@ pub mod fast_responses;
 pub mod grant_renewal;
 pub mod inbox_agents;
 pub mod issue_privacy;
+pub mod link_previews;
 pub mod live_runs;
 pub mod managed_agent_profiles;
 pub mod model_calls;
@@ -84,6 +87,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use paperclip_domain::appearance::Appearance;
 use paperclip_domain::{
     AdapterType, Agent, AgentRole, AgentStatus, Approval, ApprovalStatus, ApprovalType,
     BUILT_IN_ADAPTER_TYPES, Company, CompanyStatus, CostEvent, Goal, GoalLevel, GoalStatus,
@@ -739,6 +743,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0154_case_attachments",
         include_str!("../migrations/0154_case_attachments.sql"),
+    ),
+    (
+        "0155_agent_appearance",
+        include_str!("../migrations/0155_agent_appearance.sql"),
+    ),
+    (
+        "0156_link_previews",
+        include_str!("../migrations/0156_link_previews.sql"),
+    ),
+    (
+        "0157_announcements",
+        include_str!("../migrations/0157_announcements.sql"),
     ),
 ];
 
@@ -1870,9 +1886,21 @@ fn company_from(row: &sqlx::any::AnyRow) -> StoreResult<Company> {
     })
 }
 
+/// How the agent of a cost looks, if there is one.
+fn saved_appearance(row: &sqlx::any::AnyRow) -> StoreResult<Option<Appearance>> {
+    let saved = opt_text(row, "appearance")?;
+    let agent = opt_text(row, "agent_id")?;
+    let agent = agent
+        .map(|agent| parse_uuid("agent_id", &agent))
+        .transpose()?;
+    Ok(agent.map(|agent| Appearance::of(saved.as_deref(), agent)))
+}
+
 fn agent_from(row: &sqlx::any::AnyRow) -> StoreResult<Agent> {
+    let id = parse_uuid("id", &text(row, "id")?)?;
+    let appearance = Appearance::of(opt_text(row, "appearance")?.as_deref(), id);
     Ok(Agent {
-        id: parse_uuid("id", &text(row, "id")?)?,
+        id,
         company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
         name: text(row, "name")?,
         role: status("role", &text(row, "role")?)?,
@@ -1880,6 +1908,8 @@ fn agent_from(row: &sqlx::any::AnyRow) -> StoreResult<Agent> {
         status: status("status", &text(row, "status")?)?,
         reports_to: opt_uuid(row, "reports_to")?,
         capabilities: opt_text(row, "capabilities")?,
+        avatar_url: appearance.avatar_url(),
+        appearance,
         adapter_type: AdapterType::new(text(row, "adapter_type")?)
             .map_err(|e| StoreError::InvalidData("adapter_type".into(), e.to_string()))?,
         adapter_config: json_text(row, "adapter_config")?,
@@ -2158,8 +2188,8 @@ impl Store {
             AgentStatus::Idle
         };
         sqlx::query(
-            "INSERT INTO agents (id, company_id, name, role, status, adapter_type, adapter_config, created_by_user_id, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO agents (id, company_id, name, role, status, adapter_type, adapter_config, appearance, created_by_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -2168,6 +2198,7 @@ impl Store {
         .bind(status.as_str())
         .bind(adapter_type.as_str())
         .bind(adapter_config.to_string())
+        .bind(serde_json::json!(Appearance::random()).to_string())
         .bind(created_by_user_id)
         .bind(&stamp)
         .bind(&stamp)
@@ -2964,8 +2995,11 @@ impl Store {
                 .get("budget_monthly_cents")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
+            // A picture of its own did not come along.
+            let appearance = Appearance::parse(&input["appearance"])
+                .map_or_else(Appearance::random, |sent| sent.character());
             sqlx::query(
-                "INSERT INTO agents (id, company_id, name, role, title, status, adapter_type, adapter_config, runtime_config, permissions, budget_monthly_cents, capabilities, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO agents (id, company_id, name, role, title, status, adapter_type, adapter_config, runtime_config, permissions, budget_monthly_cents, capabilities, appearance, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&agent_id)
             .bind(company_id.to_string())
@@ -2979,6 +3013,7 @@ impl Store {
             .bind(permissions.to_string())
             .bind(budget)
             .bind(input.get("capabilities").and_then(Value::as_str))
+            .bind(serde_json::json!(appearance).to_string())
             .bind(created_by)
             .bind(&stamp)
             .bind(&stamp)
@@ -4159,7 +4194,7 @@ impl Store {
     /// above delegates via an acquired connection (mirror
     /// `create_agent`).
     async fn get_agent_on(conn: &mut sqlx::AnyConnection, id: Uuid) -> StoreResult<Agent> {
-        let row = sqlx::query("SELECT id,company_id,name,role,title,icon,status,lifecycle_state,reports_to,capabilities,adapter_type,adapter_config,runtime_config,default_environment_id,budget_monthly_cents,spend_month_utc,spent_sub_cents,pause_reason,paused_at,error_reason,permissions,last_heartbeat_at,metadata,created_by_user_id,created_at,updated_at FROM agents WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,name,role,title,icon,status,lifecycle_state,reports_to,capabilities,appearance,adapter_type,adapter_config,runtime_config,default_environment_id,budget_monthly_cents,spend_month_utc,spent_sub_cents,pause_reason,paused_at,error_reason,permissions,last_heartbeat_at,metadata,created_by_user_id,created_at,updated_at FROM agents WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&mut *conn)
             .await?
@@ -4168,7 +4203,7 @@ impl Store {
     }
 
     pub async fn list_agents(&self, company_id: Uuid) -> StoreResult<Vec<Agent>> {
-        let rows = sqlx::query("SELECT id,company_id,name,role,title,icon,status,lifecycle_state,reports_to,capabilities,adapter_type,adapter_config,runtime_config,default_environment_id,budget_monthly_cents,spend_month_utc,spent_sub_cents,pause_reason,paused_at,error_reason,permissions,last_heartbeat_at,metadata,created_by_user_id,created_at,updated_at FROM agents WHERE company_id = ? ORDER BY created_at, id")
+        let rows = sqlx::query("SELECT id,company_id,name,role,title,icon,status,lifecycle_state,reports_to,capabilities,appearance,adapter_type,adapter_config,runtime_config,default_environment_id,budget_monthly_cents,spend_month_utc,spent_sub_cents,pause_reason,paused_at,error_reason,permissions,last_heartbeat_at,metadata,created_by_user_id,created_at,updated_at FROM agents WHERE company_id = ? ORDER BY created_at, id")
             .bind(company_id.to_string())
             .fetch_all(&self.pool)
             .await?;
@@ -13250,7 +13285,8 @@ impl Store {
     ) -> StoreResult<Vec<Value>> {
         let (from, to) = cost_range_bounds(from, to)?;
         let rows = sqlx::query(
-            "SELECT ce.agent_id AS agent_id, a.name AS agent_name, ce.provider AS provider, \
+            "SELECT ce.agent_id AS agent_id, a.name AS agent_name, a.appearance AS appearance, \
+             ce.provider AS provider, \
              ce.biller AS biller, ce.billing_type AS billing_type, ce.model AS model, \
              COUNT(*) AS event_count, \
              COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
@@ -13264,7 +13300,7 @@ impl Store {
              COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
              FROM cost_events ce LEFT JOIN agents a ON a.id = ce.agent_id \
              WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
-             GROUP BY ce.agent_id, a.name, ce.provider, ce.biller, ce.billing_type, ce.model \
+             GROUP BY ce.agent_id, a.name, a.appearance, ce.provider, ce.biller, ce.billing_type, ce.model \
              ORDER BY ce.provider ASC, ce.biller ASC, ce.billing_type ASC, ce.model ASC, ce.agent_id ASC",
         )
         .bind(company_id.to_string())
@@ -13277,9 +13313,12 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             let amount = int(row, "amount")?;
+            let appearance = saved_appearance(row)?;
             out.push(serde_json::json!({
                 "agentId": opt_text(row, "agent_id")?,
                 "agentName": opt_text(row, "agent_name")?,
+                "avatarUrl": appearance.as_ref().map(Appearance::avatar_url),
+                "agentAppearance": appearance,
                 "provider": text(row, "provider")?,
                 "biller": text(row, "biller")?,
                 "billingType": text(row, "billing_type")?,
@@ -14210,7 +14249,7 @@ impl Store {
         let (from, to) = cost_range_bounds(from, to)?;
         let mut tx = self.begin_cost_report_tx().await?;
         let event_rows = sqlx::query(
-            "SELECT ce.id, ce.heartbeat_run_id, ce.agent_id, a.name AS agent_name, \
+            "SELECT ce.id, ce.heartbeat_run_id, ce.agent_id, a.name AS agent_name, a.appearance, \
              ce.occurred_at, ce.provider, ce.model, ce.billing_type \
              FROM cost_events ce \
              LEFT JOIN agents a ON a.id = ce.agent_id AND a.company_id = ce.company_id \
@@ -14230,7 +14269,7 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
         let run_rows = sqlx::query(
-            "SELECT hr.id, hr.agent_id, a.name AS agent_name, \
+            "SELECT hr.id, hr.agent_id, a.name AS agent_name, a.appearance, \
              COALESCE(hr.finished_at, hr.created_at) AS occurred_at, \
              hr.cost_accounted_at, hr.usage_json, hr.result_json \
              FROM heartbeat_runs hr \
@@ -14275,7 +14314,7 @@ impl Store {
                 "runId": opt_text(row, "heartbeat_run_id")?,
                 "agentId": opt_text(row, "agent_id")?,
                 "agentName": opt_text(row, "agent_name")?,
-                "agentAppearance": Value::Null,
+                "agentAppearance": saved_appearance(row)?,
                 "occurredAt": text(row, "occurred_at")?,
                 "provider": text(row, "provider")?,
                 "model": model,
@@ -14315,7 +14354,7 @@ impl Store {
                 "runId": text(row, "id")?,
                 "agentId": opt_text(row, "agent_id")?,
                 "agentName": opt_text(row, "agent_name")?,
-                "agentAppearance": Value::Null,
+                "agentAppearance": saved_appearance(row)?,
                 "occurredAt": occurred_at,
                 "provider": json_text(&usage["provider"]),
                 "model": json_text(&usage["model"]),
@@ -16477,6 +16516,7 @@ pub struct AgentUpdate {
     pub status: Option<AgentStatus>,
     pub reports_to: Option<Option<Uuid>>,
     pub capabilities: Option<Option<String>>,
+    pub appearance: Option<Appearance>,
     pub adapter_config: Option<Value>,
     pub runtime_config: Option<Value>,
     pub budget_monthly_cents: Option<i64>,
@@ -16697,7 +16737,7 @@ impl Store {
              paused_at = CASE WHEN ? <> status THEN NULL ELSE paused_at END,
              reports_to = ?, capabilities = ?, adapter_config = ?, runtime_config = ?, budget_monthly_cents = ?, \
              adapter_type = COALESCE(?, adapter_type), icon = CASE WHEN ? = 1 THEN ? ELSE icon END, \
-             metadata = COALESCE(?, metadata), updated_at = ? WHERE id = ?",
+             metadata = COALESCE(?, metadata), appearance = COALESCE(?, appearance), updated_at = ? WHERE id = ?",
         )
         .bind(upd.name.unwrap_or(cur.name.clone()))
         .bind(upd.title.unwrap_or(cur.title.clone()))
@@ -16714,6 +16754,7 @@ impl Store {
         .bind(i64::from(upd.by_server.icon.is_some()))
         .bind(upd.by_server.icon.flatten())
         .bind(upd.by_server.metadata.map(|metadata| metadata.to_string()))
+        .bind(upd.appearance.map(|appearance| serde_json::json!(appearance).to_string()))
         .bind(fmt_time(now()))
         .bind(id.to_string())
         .execute(&mut *conn)
@@ -43601,14 +43642,17 @@ impl Store {
         }
 
         // Every agent row in the company (public-actor facts).
-        let rows = sqlx::query("SELECT id, name FROM agents WHERE company_id = ? ORDER BY id ASC")
-            .bind(&company_text)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT id, name, appearance FROM agents WHERE company_id = ? ORDER BY id ASC",
+        )
+        .bind(&company_text)
+        .fetch_all(&self.pool)
+        .await?;
         for row in &rows {
-            details
-                .company_agents
-                .push((parse_uuid("id", &text(row, "id")?)?, text(row, "name")?));
+            let id = parse_uuid("id", &text(row, "id")?)?;
+            let appearance = Appearance::of(opt_text(row, "appearance")?.as_deref(), id);
+            let agent = (id, text(row, "name")?, appearance);
+            details.company_agents.push(agent);
         }
 
         // Active company members joined to their user rows.
@@ -59980,7 +60024,7 @@ pub struct TimelineDetails {
     pub approvals: Vec<TimelineApprovalRow>,
     pub interactions: Vec<TimelineInteractionRow>,
     pub activities: Vec<TimelineActivityRow>,
-    pub company_agents: Vec<(Uuid, String)>,
+    pub company_agents: Vec<(Uuid, String, Appearance)>,
     pub active_users: Vec<TimelineUserRow>,
 }
 

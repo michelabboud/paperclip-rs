@@ -21,6 +21,7 @@ pub mod routes_access;
 pub mod routes_accounting_health;
 pub mod routes_action_audit;
 pub mod routes_adapters;
+pub mod routes_agent_avatars;
 pub mod routes_agent_file_candidates;
 pub mod routes_agent_file_edits;
 pub mod routes_agent_instructions;
@@ -31,6 +32,7 @@ pub mod routes_agent_sessions;
 pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
 pub mod routes_ai_connections;
+pub mod routes_announcements;
 mod routes_assets;
 mod routes_attachments;
 pub mod routes_attention;
@@ -76,6 +78,7 @@ pub mod routes_instance_lifecycle;
 pub mod routes_instance_server_metrics;
 pub mod routes_issue_summaries;
 pub mod routes_issues;
+pub mod routes_link_previews;
 pub mod routes_live;
 pub mod routes_live_runs;
 pub mod routes_llms;
@@ -218,6 +221,8 @@ pub struct AppState {
     pub ai_account_reader: std::sync::Arc<dyn services::ai_account_probe::AiAccountReader>,
     /// W5-20 AI key check against the provider (fake in tests).
     pub ai_key_verifier: std::sync::Arc<dyn services::ai_api_key::AiKeyVerifier>,
+    /// News of the maker of the program (P28).
+    pub(crate) announcements: std::sync::Arc<services::announcement_feed::Feed>,
     /// Calls that the server itself makes to models (fake in tests).
     pub model_http: std::sync::Arc<dyn services::model_http::ModelHttp>,
     /// What a model wrote about responsibilities.
@@ -247,6 +252,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(store: paperclip_db::Store, config: Config) -> Self {
+        let announcements = services::announcement_feed::Feed::of(&config).into();
         let store = store.with_settings_mask(services::agent_config::masked);
         let (tx, _rx) = watch::channel(true);
         let plugins =
@@ -321,6 +327,7 @@ impl AppState {
             )),
             ai_account_reader: std::sync::Arc::new(services::ai_account_probe::HttpAiAccountReader),
             ai_key_verifier: std::sync::Arc::new(services::ai_api_key::HttpAiKeyVerifier::default()),
+            announcements,
             model_http: std::sync::Arc::new(services::model_http::HttpModels::default()),
             summaries: std::sync::Arc::default(),
             composio_http,
@@ -465,6 +472,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_workspace_files::routes())
         .merge(routes_task_workspace::routes())
         .merge(routes_org_chart::routes())
+        .merge(routes_link_previews::routes())
+        .merge(routes_announcements::routes())
         .merge(routes_plugins::routes())
         .merge(routes_plugin_registry::routes())
         .merge(routes_plugin_tools::routes())
@@ -507,6 +516,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
         .merge(routes_agent_settings::routes())
+        .merge(routes_agent_avatars::routes())
         .merge(routes_agent_instructions::routes())
         .merge(routes_built_in_agents::routes())
         .merge(routes_summary_slots::routes())
@@ -652,6 +662,14 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             // handshake is exempt here and nowhere else.
             if *method == Method::GET && is_live_events_path(path) {
                 return true;
+            }
+            // The drawn characters of agents (P31), which are the same
+            // everywhere and say nothing of anybody.
+            if matches!(*method, Method::GET | Method::HEAD)
+                && let Some(rest) = path.strip_prefix("/api/agent-avatars/")
+            {
+                let parts: Vec<&str> = rest.split('/').collect();
+                return parts.len() == 3 && parts.iter().all(|part| !part.is_empty());
             }
             // CIMD document (Phase 11 S7-F1): public,
             // unauthenticated, server-to-server fetch by
@@ -1127,6 +1145,46 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["get"],
         "Company org chart as a tree of agents",
     ),
+    (
+        "/api/announcements/current",
+        &["get"],
+        "The card with news that is shown now",
+    ),
+    (
+        "/api/announcements/{id}/image",
+        &["get"],
+        "The picture of that card",
+    ),
+    (
+        "/api/announcements/{id}/animation",
+        &["get"],
+        "The animation of that card",
+    ),
+    (
+        "/api/announcements/{id}/dismiss",
+        &["post"],
+        "Show that card to me no more",
+    ),
+    (
+        "/api/companies/{cid}/link-preview",
+        &["get"],
+        "Title and state of a linked pull request",
+    ),
+    (
+        "/api/companies/{cid}/link-previews/cached",
+        &["get"],
+        "What is known already of up to 50 links",
+    ),
+    (
+        "/api/companies/{cid}/org.svg",
+        &["get"],
+        "Company org chart as an SVG picture",
+    ),
+    (
+        "/api/companies/{cid}/org.png",
+        &["get"],
+        "Company org chart as a PNG picture",
+    ),
     ("/api/agents/me", &["get"], "Current agent (by API key)"),
     (
         "/api/agents/me/inbox-lite",
@@ -1287,6 +1345,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/status-cards/{id}/summary",
         &["put"],
         "Save a text of a status card",
+    ),
+    (
+        "/api/agent-avatars/{version}/{palette}/{file}",
+        &["get"],
+        "Picture of a drawn character",
+    ),
+    (
+        "/api/companies/{cid}/agents/{id}/avatar",
+        &["put"],
+        "Upload the picture of an agent, or take it away",
     ),
     (
         "/api/agents/{id}/config-revisions",
@@ -4434,6 +4502,23 @@ async fn auth_me(actor: Actor) -> Result<Json<Value>, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawn_characters_are_for_anybody() {
+        let path = "/api/agent-avatars/cap-v1/deep-tide/rest.png";
+        assert!(is_auth_exempt(&Method::GET, path));
+        assert!(is_auth_exempt(&Method::HEAD, path));
+        assert!(!is_auth_exempt(&Method::PUT, path));
+        for other in [
+            "/api/agent-avatars/",
+            "/api/agent-avatars/cap-v1/rest.png",
+            "/api/agent-avatars/cap-v1//rest.png",
+            "/api/agent-avatars/cap-v1/deep-tide/rest.png/more",
+            "/api/companies/a/agents/b/avatar",
+        ] {
+            assert!(!is_auth_exempt(&Method::GET, other), "{other}");
+        }
+    }
 
     // Phase 13 exemption shapes (Lane A/T4 pin): onboarding token
     // GETs, CLI-auth create/poll/cancel public; approve and

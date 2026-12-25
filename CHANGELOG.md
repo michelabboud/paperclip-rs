@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The board shows a card with news of the maker of Paperclip, read from
+  `pages.paperclip.ing`. `PAPERCLIP_ANNOUNCEMENTS_ENABLED=false` turns it off.
+- A link to a pull request at GitHub can be shown with its title and state,
+  as far as the reader may see it there.
+- The org chart of a company can be had as a picture, in five styles.
+- Each agent has a drawn character in colors of its own, and a picture can be
+  uploaded instead.
 - Files can be added to tasks, comments and cases, and a company has a logo.
   Pictures, texts and PDFs are shown in place; what a browser could run is only
   offered to be saved.

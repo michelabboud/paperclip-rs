@@ -20,6 +20,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use paperclip_db::{TimelineActivityRow, TimelineIssueRow, TimelineRunRow};
+use paperclip_domain::appearance::Appearance;
 use serde_json::{Value, json};
 use time::Duration;
 use time::OffsetDateTime;
@@ -517,7 +518,10 @@ async fn get_company_timeline(
         .await?;
     let issue_by_id: HashMap<Uuid, &TimelineIssueRow> =
         sorted.iter().map(|issue| (issue.id, *issue)).collect();
-    let agent_names: HashMap<Uuid, String> = details.company_agents.iter().cloned().collect();
+    let company_agents = details.company_agents.iter();
+    let agent_names: HashMap<Uuid, (&str, &Appearance)> = company_agents
+        .map(|(id, name, appearance)| (*id, (name.as_str(), appearance)))
+        .collect();
     let agent_ids: HashSet<Uuid> = agent_names.keys().copied().collect();
     let user_rows: HashMap<&str, &paperclip_db::TimelineUserRow> = details
         .active_users
@@ -816,19 +820,16 @@ async fn get_company_timeline(
             let (actor_type, raw) = actor_id.split_once(':').unwrap_or((actor_id.as_str(), ""));
             match actor_type {
                 "agent" => {
-                    let name = Uuid::parse_str(raw)
-                        .ok()
-                        .and_then(|id| agent_names.get(&id))
-                        .map(String::as_str)
-                        .unwrap_or("Unknown agent");
+                    let agent = Uuid::parse_str(raw).ok();
+                    let agent = agent.and_then(|id| agent_names.get(&id));
+                    let picture = agent.map(|(_, appearance)| appearance.avatar_url());
                     json!({
                         "id": actor_id,
                         "type": "agent",
-                        "name": name,
-                        // P31 appearance fields stay null (P08 pin).
-                        "avatar": Value::Null,
-                        "appearance": Value::Null,
-                        "avatarUrl": Value::Null,
+                        "name": agent.map_or("Unknown agent", |(name, _)| *name),
+                        "avatar": picture,
+                        "appearance": agent.map(|(_, appearance)| *appearance),
+                        "avatarUrl": picture,
                     })
                 }
                 "user" => {
@@ -2140,7 +2141,7 @@ mod tests {
             "{body}"
         );
 
-        // Actors: public rows only, agent appearance nulled.
+        // Actors: public rows only.
         let actors = body["actors"].as_array().expect("actors");
         let actor_of = |id: String| {
             actors
@@ -2150,9 +2151,13 @@ mod tests {
         };
         let ceo_actor = actor_of(format!("agent:{ceo}"));
         assert_eq!(ceo_actor["name"], "Ceo");
-        assert_eq!(ceo_actor["avatar"], Value::Null);
-        assert_eq!(ceo_actor["appearance"], Value::Null);
-        assert_eq!(ceo_actor["avatarUrl"], Value::Null);
+        assert_eq!(ceo_actor["avatar"], ceo_actor["avatarUrl"]);
+        let palette = ceo_actor["appearance"]["paletteId"].as_str().unwrap();
+        let picture = ceo_actor["avatarUrl"].as_str().unwrap();
+        assert!(
+            picture.contains(&format!("/{palette}/rest.png")),
+            "{picture}"
+        );
         let boss_actor = actor_of(format!("user:{boss}"));
         assert_eq!(boss_actor["name"], "Boss");
         assert_eq!(boss_actor["avatar"], Value::Null);

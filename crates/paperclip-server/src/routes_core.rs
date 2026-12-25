@@ -17,12 +17,13 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
 use paperclip_db::agent_settings::SettingsChange;
-use paperclip_db::assets::Branding;
+use paperclip_db::assets::{Asset, Branding};
 use paperclip_db::built_in_agents::NewBuiltIn;
 use paperclip_db::fast_responses::FastTurn;
 use paperclip_db::{
     AgentUpdate, ByServer, IssueCreator, SecretRef, Store, UserSecretDeclarationRef, fmt_time,
 };
+use paperclip_domain::appearance::Appearance;
 use paperclip_domain::{
     AdapterType, AgentRole, AgentStatus, ApprovalStatus, ApprovalType, CompanyStatus,
     DEFAULT_ISSUE_PREFIX, GoalLevel, GoalStatus, HeartbeatRun, ProjectStatus,
@@ -239,6 +240,13 @@ fn require_agent_actor(actor: &Actor) -> Result<(Uuid, Uuid), ApiError> {
         Actor::Board { .. } => Err(ApiError::forbidden("agent access required")),
         Actor::None => Err(ApiError::unauthorized("authentication required")),
     }
+}
+
+/// How an agent is to look, if that is said.
+fn present_appearance(body: &Value) -> Result<Option<Appearance>, ApiError> {
+    let wrong = || ApiError::validation("invalid field: appearance");
+    let said = body.get("appearance").map(Appearance::parse);
+    said.map(|said| said.ok_or_else(wrong)).transpose()
 }
 
 fn object(body: &Value) -> Result<&serde_json::Map<String, Value>, ApiError> {
@@ -1339,6 +1347,15 @@ pub(crate) async fn hire(
     let reports_to = present_uuid(&body, "reportsTo")?;
     let capabilities = present_str(&body, "capabilities")?;
     let budget = opt_i64(&body, "budgetMonthlyCents")?;
+    let appearance = present_appearance(&body)?;
+    if appearance
+        .as_ref()
+        .is_some_and(|appearance| appearance.custom_avatar_asset_id.is_some())
+    {
+        return Err(ApiError::validation(
+            "Create the agent before uploading its avatar",
+        ));
+    }
     let created_by = board_user_id(actor);
     let pending = company.require_board_approval_for_new_agents;
     // Phase 29 X1 + Phase 30 H2 (contract section 12
@@ -1357,18 +1374,19 @@ pub(crate) async fn hire(
     // change). The store error surfaces unchanged through
     // `?`, exactly as the create/sync/approval errors did
     // before.
-    let org_update =
-        if title.is_some() || reports_to.is_some() || capabilities.is_some() || budget.is_some() {
-            Some(AgentUpdate {
-                title,
-                reports_to,
-                capabilities,
-                budget_monthly_cents: budget,
-                ..Default::default()
-            })
-        } else {
-            None
-        };
+    let has_more = title.is_some()
+        || reports_to.is_some()
+        || capabilities.is_some()
+        || appearance.is_some()
+        || budget.is_some();
+    let org_update = has_more.then(|| AgentUpdate {
+        title,
+        reports_to,
+        capabilities,
+        appearance,
+        budget_monthly_cents: budget,
+        ..Default::default()
+    });
     let hire_approval_requested_by_user = if pending {
         Some(created_by.as_str())
     } else {
@@ -1535,6 +1553,21 @@ pub(crate) async fn save_settings_with(
         None => None,
     };
     let budget = opt_i64(body, "budgetMonthlyCents")?;
+    let appearance = present_appearance(body)?;
+    let picture = appearance
+        .as_ref()
+        .and_then(|new| new.custom_avatar_asset_id);
+    if let Some(picture) = picture {
+        let picture = state.store.asset(picture).await?;
+        let is_its = |picture: Asset| {
+            picture.company_id == agent.company_id && picture.is_avatar_of(agent.id)
+        };
+        if !picture.is_some_and(is_its) {
+            return Err(ApiError::validation(
+                "Use the avatar upload endpoint to set this agent's image",
+            ));
+        }
+    }
     let upd = AgentUpdate {
         name: opt_str(body, "name")?,
         title: present_str(body, "title")?,
@@ -1542,6 +1575,7 @@ pub(crate) async fn save_settings_with(
         status,
         reports_to: present_uuid(body, "reportsTo")?,
         capabilities: present_str(body, "capabilities")?,
+        appearance,
         adapter_config: body.get("adapterConfig").cloned(),
         runtime_config: body.get("runtimeConfig").cloned(),
         budget_monthly_cents: budget,

@@ -2,22 +2,35 @@
 //! /api/companies/{cid}/org` answers the company's agents as
 //! a tree of who reports to whom. Read-only; viewers and
 //! same-company agents may read, as in `list_agents`.
+//! `org.svg` and `org.png` are the same as a picture (P24).
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use paperclip_domain::{Agent, AgentStatus};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_agent_avatars::{WAIT, busy};
+use crate::services::agent_files::blocking;
+use crate::services::org_picture::{Style, chart_png, chart_svg};
+
+/// PNGs that are made at once, as each takes a processor for a while.
+const AT_ONCE: usize = 2;
+static DRAWS: Semaphore = Semaphore::const_new(AT_ONCE);
 
 pub fn routes() -> axum::Router<AppState> {
-    axum::Router::new().route("/api/companies/{cid}/org", get(get_org_chart))
+    axum::Router::new()
+        .route("/api/companies/{cid}/org", get(get_org_chart))
+        .route("/api/companies/{cid}/org.svg", get(get_org_svg))
+        .route("/api/companies/{cid}/org.png", get(get_org_png))
 }
 
 type HandlerResult = Result<Response, ApiError>;
@@ -68,16 +81,73 @@ pub(crate) fn org_tree(agents: &[Agent]) -> Vec<Value> {
     build(&chart, &chart_ids, None)
 }
 
+/// The agents of a company, for who may read it.
+async fn readable_agents(
+    state: &AppState,
+    actor: &Actor,
+    cid: &str,
+) -> Result<Vec<Agent>, ApiError> {
+    let company_id = Uuid::parse_str(cid).map_err(|_| ApiError::not_found("company not found"))?;
+    actor.require_company(company_id)?;
+    state.store.get_company(company_id).await?;
+    Ok(state.store.list_agents(company_id).await?)
+}
+
 async fn get_org_chart(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
 ) -> HandlerResult {
-    let company_id = Uuid::parse_str(&cid).map_err(|_| ApiError::not_found("company not found"))?;
-    actor.require_company(company_id)?;
-    state.store.get_company(company_id).await?;
-    let agents = state.store.list_agents(company_id).await?;
+    let agents = readable_agents(&state, &actor, &cid).await?;
     json_response(StatusCode::OK, Value::Array(org_tree(&agents)))
+}
+
+#[derive(Deserialize)]
+struct Wanted {
+    style: Option<String>,
+}
+
+fn picture(kind: &'static str, bytes: Vec<u8>) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::CACHE_CONTROL, "private, no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        // Somebody may open it as a page.
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox; default-src 'none'",
+        ),
+    ];
+    (headers, bytes).into_response()
+}
+
+async fn get_org_svg(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(wanted): Query<Wanted>,
+) -> HandlerResult {
+    let agents = readable_agents(&state, &actor, &cid).await?;
+    let svg = chart_svg(&agents, Style::named(wanted.style.as_deref()));
+    Ok(picture("image/svg+xml", svg.into_bytes()))
+}
+
+async fn get_org_png(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(cid): Path<String>,
+    Query(wanted): Query<Wanted>,
+) -> HandlerResult {
+    let agents = readable_agents(&state, &actor, &cid).await?;
+    let svg = chart_svg(&agents, Style::named(wanted.style.as_deref()));
+    let Ok(Ok(turn)) = tokio::time::timeout(WAIT, DRAWS.acquire()).await else {
+        return Ok(busy("Org chart temporarily unavailable"));
+    };
+    let png = blocking(move || {
+        let _turn = turn;
+        chart_png(&svg).ok_or_else(|| ApiError::internal("the org chart was not drawn"))
+    });
+    Ok(picture("image/png", png.await?))
 }
 
 #[cfg(test)]
@@ -408,19 +478,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_chart_is_a_picture_too() {
+        let (router, state) = local_router().await;
+        let cid = create_company(&router, "PIC").await;
+        let ceo = make_agent(&router, &cid, "Ceo").await;
+        let ann = make_agent(&router, &cid, "<b>Ann").await;
+        set_manager(&state, ann, ceo).await;
+        let get = async |file: &str| {
+            let uri = format!("/api/companies/{cid}/{file}");
+            let sent = board_request(Method::GET, &uri, None);
+            let answer = router.clone().oneshot(sent).await.expect("answer");
+            assert_eq!(answer.status(), StatusCode::OK, "{file}");
+            let policy = &answer.headers()["content-security-policy"];
+            assert!(policy.to_str().expect("policy").starts_with("sandbox"));
+            let kind = answer.headers()["content-type"].clone();
+            let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+            (kind, bytes.expect("body"))
+        };
+        let (kind, usual) = get("org.svg").await;
+        assert_eq!(kind, "image/svg+xml");
+        let text = String::from_utf8(usual.to_vec()).expect("text");
+        assert!(text.contains("&lt;b&gt;Ann"), "{text}");
+        assert_eq!(get("org.svg?style=warmth").await.1, usual);
+        assert_eq!(get("org.svg?style=none").await.1, usual);
+        assert_ne!(get("org.svg?style=nebula").await.1, usual);
+        let (kind, png) = get("org.png?style=circuit").await;
+        assert_eq!(kind, "image/png");
+        assert!(png.starts_with(b"\x89PNG"));
+    }
+
+    #[tokio::test]
     async fn others_are_refused() {
         let (router, _state) = local_router().await;
         let cid = create_company(&router, "REF").await;
         let other = create_company(&router, "OTH").await;
         let other_agent = make_agent(&router, &other, "Outsider").await;
         let other_key = agent_key(&router, other_agent).await;
-        let uri = format!("/api/companies/{cid}/org");
+        for file in ["org", "org.svg", "org.png"] {
+            let uri = format!("/api/companies/{cid}/{file}");
+            let (status, _) = send(router.clone(), anonymous_request(Method::GET, &uri)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        let (status, _) = send(router.clone(), anonymous_request(Method::GET, &uri)).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-        let (status, _) = send(router.clone(), agent_request(Method::GET, &uri, &other_key)).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+            let sent = agent_request(Method::GET, &uri, &other_key);
+            let (status, _) = send(router.clone(), sent).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
 
         let unknown = Uuid::new_v4().to_string();
         let (status, _) = org(&router, &unknown).await;

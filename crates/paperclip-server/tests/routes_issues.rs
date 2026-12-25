@@ -711,6 +711,23 @@ async fn budget_breakdowns_board_only_with_exact_money() {
     assert_eq!(arr[0]["model"], "gpt-test");
     assert_eq!(arr[0]["inputTokens"], 200);
 
+    // An agent from before agents had a look has the one of its id.
+    sqlx::query("UPDATE agents SET appearance = NULL")
+        .execute(board_state.store.pool())
+        .await
+        .expect("forget the look");
+    let agent = board_state.store.get_agent(agent_id).await.expect("agent");
+    let (_, rows) = send(
+        router(board_state.clone()),
+        "GET",
+        &format!("/api/companies/{company_id}/costs/by-agent-model"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(rows[0]["agentAppearance"], json!(agent.appearance));
+    assert_eq!(rows[0]["avatarUrl"], agent.avatar_url);
+
     let (status, by_biller) = send(
         router(board_state.clone()),
         "GET",
@@ -1756,7 +1773,7 @@ async fn cost_data_quality_bounds_and_redacts_each_list() {
     assert_eq!(events[0]["provider"], "someprov");
     assert_eq!(events[0]["agentId"], agent_id.to_string());
     assert_eq!(events[0]["agentName"], "Worker");
-    assert_eq!(events[0]["agentAppearance"], Value::Null);
+    assert_eq!(events[0]["agentAppearance"]["characterVersion"], "cap-v1");
     assert!(
         events[1..].iter().all(|e| e["reason"] == "unknown_billing"),
         "remaining events unknown_billing: {events:?}"

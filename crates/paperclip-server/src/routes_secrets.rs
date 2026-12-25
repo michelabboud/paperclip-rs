@@ -3789,8 +3789,8 @@ async fn delete_my_secret(
 // mediated since Phase 21: proposer-keyed declaration
 // fallback at create, store definition-active gate at
 // approve); and
-// `proposedBy`/`target` project `{id, name}` only (Y17-6 — the
-// Rust agent row carries no icon/appearance).
+// `proposedBy`/`target` project the id, the name and the look
+// (Y17-6).
 
 const PROPOSAL_MAX_PENDING: i64 = 20;
 const PROPOSAL_MAX_PER_MINUTE: i64 = 20;
@@ -3995,11 +3995,21 @@ async fn sweep_expired_proposals(state: &AppState, company_id: Uuid) -> Result<(
     Ok(())
 }
 
+/// Of an agent only what all of the company may see.
+fn shown_agent(agent: &paperclip_domain::Agent) -> Value {
+    json!({
+        "id": agent.id.to_string(),
+        "name": agent.name,
+        "appearance": agent.appearance,
+        "avatarUrl": agent.avatar_url,
+    })
+}
+
 /// Enriched proposal view (upstream `enrich`): the store
 /// projection (ciphertext and snapshots already excluded)
 /// plus `secretName`, `secretProposalName`, `proposedBy`,
 /// `target`, and `originIssue` (`{id, key, title}`).
-/// `proposedBy`/`target` are `{id, name}` only (Y17-6). A
+/// `proposedBy`/`target` say a name and how it looks (Y17-6). A
 /// missing proposer is the upstream enrich 404; a missing
 /// target/issue reads as null.
 /// The task it came from is named only to its readers (D75).
@@ -4036,7 +4046,7 @@ async fn enrich_proposal(
     };
     let target = match row.target_id {
         Some(target_id) => match state.store.get_agent(target_id).await {
-            Ok(agent) => Some(json!({ "id": agent.id.to_string(), "name": agent.name })),
+            Ok(agent) => Some(shown_agent(&agent)),
             Err(StoreError::NotFound(_)) => None,
             Err(err) => return Err(ApiError::from(err)),
         },
@@ -4067,10 +4077,7 @@ async fn enrich_proposal(
     };
     obj.insert("secretName".to_owned(), json!(secret_name));
     obj.insert("secretProposalName".to_owned(), json!(secret_proposal_name));
-    obj.insert(
-        "proposedBy".to_owned(),
-        json!({ "id": proposer.id.to_string(), "name": proposer.name }),
-    );
+    obj.insert("proposedBy".to_owned(), shown_agent(&proposer));
     obj.insert("target".to_owned(), target.unwrap_or(Value::Null));
     if origin_issue.is_none() {
         obj.insert("originIssueId".to_owned(), Value::Null);

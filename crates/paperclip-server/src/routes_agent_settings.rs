@@ -197,7 +197,7 @@ pub(crate) async fn settings_as_read(state: &AppState, agent: &Agent) -> Result<
 /// Give an agent the settings it had after a change. A secret in them is
 /// not kept in history, so the one that is there now stays, and the answer
 /// says where: a whole command or address with a secret in it is one.
-async fn roll_back(
+pub(crate) async fn roll_back(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, revision)): Path<(String, String)>,
@@ -229,6 +229,10 @@ async fn roll_back(
                  have them any more. Change its settings by hand.",
             )
         })?;
+    }
+    // History from before agents had one says nothing about it.
+    if !to["appearance"].is_null() {
+        body["appearance"] = to["appearance"].clone();
     }
     if to["budgetMonthlyCents"] != now.settings["budgetMonthlyCents"] {
         body["budgetMonthlyCents"] = to["budgetMonthlyCents"].clone();

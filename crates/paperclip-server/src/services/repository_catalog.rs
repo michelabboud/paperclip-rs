@@ -140,7 +140,11 @@ async fn pages_of(
 }
 
 fn turn_of(caller: &SkillScanCaller) -> Arc<AsyncMutex<()>> {
-    let name = format!("{}:{}", caller.company_id, caller.caller_id);
+    turn_named(format!("{}:{}", caller.company_id, caller.caller_id))
+}
+
+/// To do one after the other what has the same name.
+pub(crate) fn turn_named(name: String) -> Arc<AsyncMutex<()>> {
     let mut all = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
     all.retain(|_, turn| turn.strong_count() > 0);
     if let Some(turn) = all.get(&name).and_then(Weak::upgrade) {
