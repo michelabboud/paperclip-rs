@@ -5,9 +5,29 @@ use std::path::Path;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 
-use super::{Store, StoreError, StoreResult};
+use super::{Store, StoreError, StoreResult, new_id};
 
 impl Store {
+    /// Which database this is. A copy says the same, and one that was made
+    /// anew does not.
+    pub async fn database_id(&self) -> StoreResult<String> {
+        const ASK: &str =
+            "SELECT database_id FROM instance_settings WHERE singleton_key = 'default'";
+        let id: Option<String> = sqlx::query_scalar(ASK).fetch_one(self.pool()).await?;
+        if let Some(id) = id {
+            return Ok(id);
+        }
+        // Another server can be doing the same.
+        sqlx::query(
+            "UPDATE instance_settings SET database_id = ? \
+             WHERE singleton_key = 'default' AND database_id IS NULL",
+        )
+        .bind(new_id().simple().to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(sqlx::query_scalar(ASK).fetch_one(self.pool()).await?)
+    }
+
     /// How large a copy can get at most, in bytes. None is a database that
     /// this server does not copy.
     pub async fn database_size(&self) -> StoreResult<Option<u64>> {

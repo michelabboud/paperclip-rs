@@ -266,6 +266,8 @@ pub struct AppState {
     pub runtime_tools_secret: Option<String>,
     /// Held while the database is copied.
     pub(crate) copying: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// How it was with the copies when it was last looked.
+    pub(crate) copies_seen: std::sync::Arc<services::database_backups::Seen>,
     /// Rung when something was added to the log of what happens in channels.
     pub(crate) log_bell: std::sync::Arc<services::program_followers::LogBell>,
     /// Cancelled when the server stops.
@@ -370,6 +372,7 @@ impl AppState {
                 .unwrap_or_else(|| "local-host".to_owned()),
             trusted_runtime_host,
             copying: std::sync::Arc::default(),
+            copies_seen: std::sync::Arc::default(),
             log_bell: std::sync::Arc::default(),
             shutdown: Default::default(),
             workspace_jobs: Default::default(),

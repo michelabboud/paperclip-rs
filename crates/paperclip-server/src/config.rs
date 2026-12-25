@@ -194,11 +194,6 @@ pub struct Config {
     pub cloud_api_origin: Option<String>,
 }
 
-/// Manual `Debug` (latent-leak guard): the three secret
-/// fields render as presence booleans only, so any future
-/// `{:?}` log of a full `Config` cannot print the signing
-/// secret, the secrets master key, or the GitHub token.
-/// Mirrors `HttpGitHubRead`'s redacted `Debug`.
 /// Copies of the database that the server makes by itself (P68).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupSettings {
@@ -211,6 +206,11 @@ pub struct BackupSettings {
     pub alert_file: Option<PathBuf>,
 }
 
+/// Manual `Debug` (latent-leak guard): the three secret
+/// fields render as presence booleans only, so any future
+/// `{:?}` log of a full `Config` cannot print the signing
+/// secret, the secrets master key, or the GitHub token.
+/// Mirrors `HttpGitHubRead`'s redacted `Debug`.
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
@@ -681,6 +681,8 @@ fn backup_settings(
     usual: PathBuf,
 ) -> BackupSettings {
     const USUAL_MINUTES: u64 = 60;
+    /// A year. Times can be reckoned with it.
+    const MOST_MINUTES: u64 = 366 * 24 * 60;
     let said = file.and_then(|file| file.pointer("/database/backup"));
     let said = |name: &str| said.and_then(|said| said.get(name));
     let number = |key: &str| {
@@ -694,7 +696,8 @@ fn backup_settings(
     let in_file = said("intervalMinutes").and_then(serde_json::Value::as_u64);
     let minutes = number("PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES")
         .or(in_file.filter(|minutes| *minutes > 0))
-        .unwrap_or(USUAL_MINUTES);
+        .unwrap_or(USUAL_MINUTES)
+        .min(MOST_MINUTES);
     let dir = get("PAPERCLIP_DB_BACKUP_DIR")
         .or_else(|| said("dir").and_then(|dir| dir.as_str().map(str::to_owned)))
         .filter(|dir| !dir.trim().is_empty());
@@ -928,6 +931,15 @@ mod tests {
         assert!(!from_file.enabled);
         assert_eq!(from_file.every, std::time::Duration::from_secs(300));
         assert_eq!(from_file.dir, PathBuf::from("/from-file"));
+        let never = [
+            home,
+            (
+                "PAPERCLIP_DB_BACKUP_INTERVAL_MINUTES",
+                "18446744073709551615",
+            ),
+        ];
+        let never = config_from(&never).expect("config").backups;
+        assert_eq!(never.every, std::time::Duration::from_secs(366 * 86_400));
     }
 
     #[test]

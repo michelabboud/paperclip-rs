@@ -23,6 +23,14 @@ and then gets its name by a hard link, which takes no other's place. `docs/guide
 - **BK-f** PostgreSQL is not copied, and is told so (501). TS uses `pg_dump`.
 - **BK-g** In a cloud where the platform makes copies, none are made here at all.
 - **BK-h** The parts that a stopped server left are removed after a day.
+- **BK-i** Each database has an id (migration 0173) that is in the names of its copies. Several servers can use one folder, and a database that is new, as the
+  disk of the old one was not there, does not have the copies of that removed. In TS all in the folder count as one's own. A database that was duplicated
+  has the same id.
+- **BK-j** When a copy was made is in its name and not the time of the file, which changes when it is moved. One that is from later than now says nothing,
+  and none is made sooner than the interval says by a clock that does not jump.
+- **BK-k** Three days with copies keep one whatever the settings say. TS has no such floor.
+- **BK-l** Weeks begin by UTC (TS: local time). `/api/health` looks at most every 10 seconds, waits 3 seconds for the disk, and also sees the alert file in
+  `health/` beside the folder when others are named.
 
 **Not here.** Copies before the server sleeps (`idle`), as it does not sleep. A command to go back to one.
 

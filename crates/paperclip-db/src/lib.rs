@@ -838,6 +838,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0172_channel_pools",
         include_str!("../migrations/0172_channel_pools.sql"),
     ),
+    (
+        "0173_database_id",
+        include_str!("../migrations/0173_database_id.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

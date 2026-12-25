@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 172);
+        assert_eq!(versions.len(), 173);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -418,6 +418,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[169], "0170_post_schemas");
         assert_eq!(versions[170], "0171_task_batches");
         assert_eq!(versions[171], "0172_channel_pools");
+        assert_eq!(versions[172], "0173_database_id");
     });
 }
 

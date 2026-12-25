@@ -16,7 +16,7 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/api/instance/database-backups", post(copy_now))
 }
 
-async fn copy_now(
+pub(crate) async fn copy_now(
     State(state): State<AppState>,
     actor: Actor,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
