@@ -631,7 +631,10 @@ impl Store {
                 .await?;
         let mut again = Vec::new();
         for (run, agent, project, begun) in stopped {
+            let run = super::parse_uuid("id", &run)?;
             if !starts_on(conn, company, super::parse_uuid("agent_id", &agent)?).await? {
+                let word = "Not tried again: only its own clock starts the agent";
+                note_on(conn, company, run, ("info", word, json!({}))).await?;
                 continue;
             }
             let of = (Some(agent.as_str()), project.as_deref());
@@ -642,7 +645,6 @@ impl Store {
             let ended = Ended::Raised {
                 has_begun: begun > 0,
             };
-            let run = super::parse_uuid("id", &run)?;
             again.extend(follow_on(conn, company, run, ended).await?);
         }
         if again.is_empty() {

@@ -32,6 +32,8 @@ const LEASE: Duration = Duration::seconds(60);
 const FIRST_WAIT: Duration = Duration::seconds(5);
 const LONGEST_WAIT: Duration = Duration::seconds(60);
 const LONGEST_ERROR: usize = 2000;
+/// What is said of one that waits for the end of a run.
+pub const STILL_RUNS: &str = "awaiting_source_release";
 
 /// Why something is refused.
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +70,8 @@ pub struct HandoffActor {
     pub kind: &'static str,
     pub id: String,
     pub by: IssueCreator,
+    /// With what they came, to be asked again when it is done later.
+    pub came_with: String,
 }
 
 #[derive(Debug)]
@@ -121,6 +125,7 @@ pub struct Handoff {
     pub actor_kind: String,
     pub actor_id: String,
     pub on_behalf_of: Option<String>,
+    pub came_with: String,
     pub actor_run: Option<Uuid>,
     /// The run that has to end before the task is given over.
     pub source_run: Option<Uuid>,
@@ -140,7 +145,7 @@ pub struct Handoff {
 
 const COLUMNS: &str = "id, company_id, case_id, issue_id, version, from_agent_id, \
      destination_kind, to_agent_id, phase, instructions, comment_id, actor_type, actor_id, \
-     on_behalf_of_user_id, actor_run_id, source_run_id, responsible_user_id, \
+     on_behalf_of_user_id, came_with, actor_run_id, source_run_id, responsible_user_id, \
      expected_issue_status_version, applied_issue_status_version, workflow_transition, \
      workflow_prompt, base_workflow_revision_id, idempotency_key, input_fingerprint, state, \
      attempt_count, next_attempt_at, lease_expires_at, last_error_code, last_error, created_at, \
@@ -202,6 +207,7 @@ impl Handoff {
             actor_kind: text(row, "actor_type")?,
             actor_id: text(row, "actor_id")?,
             on_behalf_of: opt_text(row, "on_behalf_of_user_id")?,
+            came_with: text(row, "came_with")?,
             actor_run: opt_uuid(row, "actor_run_id")?,
             source_run: opt_uuid(row, "source_run_id")?,
             comment: opt_text(row, "comment_id")?,
@@ -216,6 +222,11 @@ impl Handoff {
             prompt: opt_text(row, "workflow_prompt")?,
             base: opt_text(row, "base_workflow_revision_id")?,
         })
+    }
+
+    /// Under which its new agent is woken, once.
+    pub fn wake_key(&self) -> String {
+        format!("case-handoff:{}", self.id)
     }
 
     pub fn is_open(&self) -> bool {
@@ -289,7 +300,7 @@ struct TaskRow {
     project: Option<Uuid>,
     is_private: bool,
     is_usual: bool,
-    /// A run that works on it.
+    /// A run that works on it, or whose program is still ending.
     running: Option<Uuid>,
     waits_for_others: bool,
 }
@@ -348,8 +359,10 @@ async fn task_on(conn: &mut AnyConnection, company: Uuid, id: Uuid) -> StoreResu
              AND i.conversation_agent_id IS NULL AND i.scope <> 'channel' THEN 1 ELSE 0 END \
              AS is_usual, \
            (SELECT MIN(r.id) FROM heartbeat_runs r WHERE r.company_id = i.company_id \
-             AND r.status NOT IN {OVER} AND (r.id = i.execution_run_id OR r.id = i.checkout_run_id \
-               OR (r.issue_id = i.id AND r.status = 'running'))) AS running, \
+             AND (r.tree_executor_boot_id IS NOT NULL OR (r.status NOT IN {OVER} \
+               AND (r.status = 'running' OR r.id = i.execution_run_id OR r.id = i.checkout_run_id))) \
+             AND (r.issue_id = i.id OR r.id = i.execution_run_id OR r.id = i.checkout_run_id)) \
+             AS running, \
            CASE WHEN EXISTS (SELECT 1 FROM issue_relations r JOIN issues b ON b.id = r.issue_id \
              WHERE r.company_id = i.company_id AND r.related_issue_id = i.id \
                AND r.type = 'blocks' AND b.status <> 'done') THEN 1 ELSE 0 END AS waits \
@@ -903,19 +916,8 @@ impl Store {
                 "Task is already the primary task of another case",
             ));
         }
-        let is_open = format!("(case_id = ? OR issue_id = ?) AND state IN {OPEN}");
-        let open: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM case_handoffs WHERE {is_open}"
-        )))
-        .bind(case.id.to_string())
-        .bind(id.to_string())
-        .fetch_one(&mut *tx)
-        .await?;
-        if open > 0 {
-            return Err(Refused::Conflict(
-                "A handoff is already pending for this case",
-            ));
-        }
+        self.end_overtaken_on(&mut tx, company, (case.id, id))
+            .await?;
         // Also what the run that asks works on, as its words go along.
         retain_case_sources_on(&mut tx, company, case.id, actor.by.run_id, None, &[]).await?;
         fits_on(&mut tx, company, case.id, (id, &task)).await?;
@@ -935,13 +937,46 @@ impl Store {
         Ok((handoff, false))
     }
 
+    /// Refuse when the case or the task is being handed over, unless something
+    /// came between, which ends that.
+    async fn end_overtaken_on(
+        &self,
+        conn: &mut AnyConnection,
+        company: Uuid,
+        (case, task): (Uuid, Uuid),
+    ) -> Done<()> {
+        let open: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM case_handoffs WHERE (case_id = ? OR issue_id = ?) AND state IN {OPEN}"
+        )))
+        .bind(case.to_string())
+        .bind(task.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        for id in open {
+            let handoff = found_on(conn, super::parse_uuid("id", &id)?).await?;
+            let its_case = case_on(conn, company, handoff.case).await?;
+            let its_task = task_on(conn, company, handoff.task).await?;
+            if !handoff.is_overtaken(&its_case, &its_task) {
+                return Err(Refused::Conflict(
+                    "A handoff is already pending for this case",
+                ));
+            }
+            self.end_handoff_on(conn, &handoff, OVERTAKEN, Who::Server)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// What is to be looked at now. One that is to close a case only when its
     /// task is done, or something came between.
     pub async fn due_handoffs(&self, at: OffsetDateTime, most: i64) -> StoreResult<Vec<Uuid>> {
         let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT h.id FROM case_handoffs h JOIN issues i ON i.id = h.issue_id \
                JOIN cases c ON c.id = h.case_id \
-             WHERE h.state IN {OPEN} AND h.next_attempt_at <= ? \
+             WHERE h.state IN {OPEN} AND (h.next_attempt_at <= ? \
+                 OR (h.state = 'awaiting_release' AND h.last_error_code = '{STILL_RUNS}' \
+                   AND EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.id = h.source_run_id \
+                     AND r.status IN {OVER} AND r.tree_executor_boot_id IS NULL))) \
                AND (h.lease_expires_at IS NULL OR h.lease_expires_at <= ?) \
                AND (h.destination_kind = 'agent' OR i.status IN ('done', 'cancelled') \
                  OR c.status = 'cancelled' OR i.assignee_user_id IS NOT NULL \
@@ -978,6 +1013,21 @@ impl Store {
             return Ok(Look::Nothing);
         }
         let handoff = found_on(&mut tx, id).await?;
+        // The server can have stopped right after it woke the agent, which goes
+        // on with the task since.
+        let woken: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_wakeup_requests WHERE company_id = ? \
+               AND idempotency_key = ?",
+        )
+        .bind(company.to_string())
+        .bind(handoff.wake_key())
+        .fetch_one(&mut *tx)
+        .await?;
+        if woken > 0 {
+            self.delivered_on(&mut tx, id).await?;
+            tx.commit().await?;
+            return Ok(Look::Nothing);
+        }
         let case = case_on(&mut tx, company, handoff.case).await?;
         let task = task_on(&mut tx, company, handoff.task).await?;
         let look = if handoff.is_overtaken(&case, &task) {
@@ -1069,6 +1119,12 @@ impl Store {
     /// Its new agent was woken.
     pub async fn handoff_delivered(&self, id: Uuid) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
+        self.delivered_on(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delivered_on(&self, conn: &mut AnyConnection, id: Uuid) -> StoreResult<()> {
         let stamp = fmt_time(now());
         let done = sqlx::query(
             "UPDATE case_handoffs SET state = 'delivered', delivered_at = ?, updated_at = ?, \
@@ -1078,14 +1134,13 @@ impl Store {
         .bind(stamp.clone())
         .bind(stamp)
         .bind(id.to_string())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         if done.rows_affected() > 0 {
-            let handoff = found_on(&mut tx, id).await?;
-            self.tell_handoff_on(&mut tx, &handoff, "handoff_delivered", Who::Server)
+            let handoff = found_on(conn, id).await?;
+            self.tell_handoff_on(conn, &handoff, "handoff_delivered", Who::Server)
                 .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -1553,11 +1608,11 @@ async fn save_on(
     sqlx::query(
         "INSERT INTO case_handoffs (id, company_id, case_id, issue_id, version, from_agent_id, \
            destination_kind, to_agent_id, phase, instructions, comment_id, actor_type, actor_id, \
-           on_behalf_of_user_id, actor_run_id, source_run_id, responsible_user_id, \
+           on_behalf_of_user_id, came_with, actor_run_id, source_run_id, responsible_user_id, \
            expected_issue_status_version, workflow_transition, workflow_prompt, \
            base_workflow_revision_id, idempotency_key, input_fingerprint, state, \
            next_attempt_at, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, CAST(? AS BIGINT), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+         VALUES (?, ?, ?, ?, CAST(? AS BIGINT), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
            CAST(? AS BIGINT), ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(handoff.to_string())
@@ -1574,6 +1629,7 @@ async fn save_on(
     .bind(actor.kind)
     .bind(actor.id.clone())
     .bind(speaks_for.map(str::to_owned))
+    .bind(actor.came_with.clone())
     .bind(text_of(actor.by.run_id))
     .bind(text_of(task.running))
     .bind(task.responsible.clone())

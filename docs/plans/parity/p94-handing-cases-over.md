@@ -25,7 +25,8 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p94-handin
 - The same request twice makes two tasks. One key per actor; the same key with other content is refused.
 
 **Decisions.**
-- **CH-a** (differs from TS) When it is given over later, it is checked that the person or agent who asked still is there and has the rights, not that the very key or session they used is still valid.
+- **CH-a** What they came with (key, sign-in, run) is kept with the handoff, as for scheduled posts, and has to be good still when the task is given over later. If not, the handoff waits and says why, until it is or somebody calls it off.
+- **CH-c** (as TS) `POST /companies/:id/cases` without a key goes on updating the oldest case of that type without a key, also when more are there now.
 - **CH-b** (differs from TS) Deleting a task lets go of its case and removes its handoffs. TS refuses to delete the task.
 
 **Checks.** `routes_case_handoffs.rs`, `paperclip-db/src/case_handoffs.rs`.

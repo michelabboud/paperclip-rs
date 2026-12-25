@@ -50218,7 +50218,8 @@ impl Store {
         let mut tx = self.begin_write().await?;
         let existing = sqlx::query(
             "SELECT id,company_id,project_id,case_number,identifier,case_type,key,title,summary,status,fields_json,parent_case_id,created_by_agent_id,created_by_user_id,completed_at,created_at,updated_at FROM cases WHERE company_id = ? AND case_type = ? \
-             AND ((key = ? AND ? IS NOT NULL) OR (key IS NULL AND ? IS NULL))",
+             AND ((key = ? AND ? IS NOT NULL) OR (key IS NULL AND ? IS NULL)) \
+             ORDER BY created_at, id LIMIT 1",
         )
         .bind(company_id.to_string())
         .bind(&case_type)

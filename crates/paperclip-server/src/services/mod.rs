@@ -26,6 +26,7 @@ pub(crate) mod bar_guidance;
 pub(crate) mod built_in_agents;
 pub mod built_in_setup;
 pub mod built_in_skills;
+pub mod case_handoffs;
 pub mod channel_pools;
 pub(crate) mod company_export;
 pub(crate) mod company_package;

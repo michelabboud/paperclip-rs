@@ -313,7 +313,15 @@ async fn stopped_on(
             _ => None,
         });
     };
-    if opt_text(&row, "assignee_agent_id")?.as_deref() != Some(agent.as_str()) {
+    let given: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM case_handoffs WHERE source_run_id = ? AND issue_id = ? \
+           AND destination_kind = 'agent' AND state <> 'cancelled'",
+    )
+    .bind(run.to_string())
+    .bind(task.clone())
+    .fetch_one(&mut *conn)
+    .await?;
+    if given > 0 || opt_text(&row, "assignee_agent_id")?.as_deref() != Some(agent.as_str()) {
         return Ok(Some(("issue_reassigned", "Somebody else has the task now")));
     }
     let status = opt_text(&row, "task_status")?.unwrap_or_default();

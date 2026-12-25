@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Cases are worked on in a task and handed from agent to agent (`enableCases`):
+  `POST /companies/{id}/case-handoffs` begins a case with its task, workflow and first
+  documents, gives both to the next agent with instructions, or closes them
+  (`to: "done"`). `GET /cases/{id}/handoffs` says to whom it went, and an open handoff
+  can be tried again or called off. A run that hands its task over can change it no more
+  and has to end. Agents close a case with a main task only that way.
+- A task shows `statusVersion`, how often its status or assignee changed.
 - Budgets hold: that of the company, of an agent and of a project each count for all
   runs, for a month or for all time. `reservationCents` holds money for a run while it
   works, so that several at once do not pass a limit together. There is a warning

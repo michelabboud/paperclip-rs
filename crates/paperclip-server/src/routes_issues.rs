@@ -214,6 +214,7 @@ pub(crate) async fn issue_value(
 ) -> Result<Value, ApiError> {
     let mut value = serde_json::to_value(issue)
         .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
+    value["statusVersion"] = json!(state.store.status_version(issue.id).await?);
     let workspace = state.store.task_workspace(issue.id).await?;
     workspace_policy::show_on(&mut value, &workspace);
     let data = state.store.data_of_tasks(&[issue.id]).await?;
@@ -976,6 +977,11 @@ impl ReadyIssue {
 
     pub(crate) fn agent(&self) -> Option<Uuid> {
         self.new.assignee_agent_id
+    }
+
+    /// The task and who makes it, to be saved together with something else.
+    pub(crate) fn taken(self) -> (NewIssue, IssueCreator) {
+        (self.new, self.creator)
     }
 }
 

@@ -49,6 +49,7 @@ pub mod routes_built_in_agents;
 pub mod routes_case_annotations;
 mod routes_case_attachments;
 pub mod routes_case_documents;
+mod routes_case_handoffs;
 pub mod routes_cases;
 pub mod routes_catalog;
 pub mod routes_chat;
@@ -573,6 +574,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_responsibility_work::routes())
         .merge(routes_decisions::routes())
         .merge(routes_cases::routes())
+        .merge(routes_case_handoffs::routes())
         .merge(routes_case_attachments::routes(
             state.config.attachment_max_bytes,
         ))
@@ -3571,6 +3573,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Link a case to an issue",
     ),
     ("/api/cases/{id}/events", &["get"], "List a case's events"),
+    (
+        "/api/companies/{cid}/case-handoffs",
+        &["post"],
+        "Start a case, hand it over with its task, or close it",
+    ),
+    (
+        "/api/cases/{id}/handoffs",
+        &["get"],
+        "List to whom a case was handed over",
+    ),
+    (
+        "/api/cases/{id}/handoffs/{hid}/retry",
+        &["post"],
+        "Try at once to hand a case over",
+    ),
+    (
+        "/api/cases/{id}/handoffs/{hid}/cancel",
+        &["post"],
+        "Call the handing over of a case off",
+    ),
     (
         "/api/cases/{id}/documents/{key}",
         &["get", "put", "delete"],

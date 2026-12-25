@@ -37,6 +37,8 @@ CREATE TABLE case_handoffs (
   actor_id TEXT NOT NULL,
   -- For whom an agent did so.
   on_behalf_of_user_id TEXT,
+  -- With what they came, as they have to be able to do it also later.
+  came_with TEXT NOT NULL,
   -- The run that asked, and the one that has to end before.
   actor_run_id TEXT,
   source_run_id TEXT,

@@ -102,6 +102,25 @@ pub(crate) async fn require_trust(
     }
 }
 
+/// Refuse what a run still wants to do to a task that it gave to another agent.
+async fn has_not_given_away(
+    state: &AppState,
+    run: Option<Uuid>,
+    task: Uuid,
+) -> Result<(), ApiError> {
+    if let Some(run) = run
+        && state.store.is_given_away(run, task).await?
+    {
+        return Err(ApiError::detailed(
+            StatusCode::CONFLICT,
+            "This run handed off the task and must end its turn",
+            "case_handoff_yield_required",
+            json!({}),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether an agent may change this task, which it may read. People may.
 pub(crate) async fn may_change(
     state: &AppState,
@@ -114,6 +133,7 @@ pub(crate) async fn may_change(
     else {
         return Ok(());
     };
+    has_not_given_away(state, *run_id, task.id).await?;
     task_watchdogs::may_change(state, actor, task).await?;
     if task.assignee_agent_id == Some(*agent_id) {
         return Ok(());
@@ -167,6 +187,7 @@ pub(crate) async fn may_reach(
     };
     let store = &state.store;
     if let Some(task) = task {
+        has_not_given_away(state, *run_id, task.id).await?;
         let is_at_work_on = match run_id {
             Some(run) => store.get_run(*run).await?.issue_id == Some(task.id),
             None => task.assignee_agent_id == Some(*agent_id),

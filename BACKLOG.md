@@ -124,7 +124,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · W4-19 · open · When the server stops while it brings the routine of a built-in agent up to date, between its text and its schedule, the routine counts as changed by somebody from then on. `reset` settles it. TS has the same.
 - 2026-12-25 · W4-19 · open · `POST /agents/:id/approve` lets an agent work, but leaves its open hire approval open.
 - 2026-12-25 · W4-31 · open · No adapter runs an agent through a managed agent profile yet (`runtime-selection.ts` of TS).
-- 2026-12-25 · W4-36 · open · Cases do not name a workflow yet, and are not handed over along one (`case-handoffs.ts`, `case-workflows.ts` of TS).
+- 2026-12-25 · W4-36 · done 2026-12-26 (P94) · Cases do not name a workflow yet, and are not handed over along one (`case-handoffs.ts`, `case-workflows.ts` of TS).
 - 2026-12-25 · W4-16 · open · The searches of a reactive status card go through all tasks of the company, at most once a minute for each card while something changes. One pass for all cards of a company would cost less. So would loading no comments and documents for searches in titles, and reading what the found tasks are about in one query (`read_search_signals`).
 - 2026-12-25 · W4-31 · open · A managed agent profile cannot be deleted, and holds on to the API key it names until it names another one.
 - 2026-12-25 · W4-17 · open · Companies and projects have no decision owner and no owner of the budget yet, so cards without a person go to nobody (`defaultDecisionOwnerUserId`, `budgetOwnerUserId`, `decisionOwnerUserId` of TS).
@@ -171,7 +171,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Tasks · The task above is not told when a part is stopped. Source: P37. Status: open.
 - 2026-12-25 · Heartbeats · No pause between runs on one task that change nothing (TS `issue-rewake-throttle.ts`). Source: P37. Status: open.
 - 2026-12-25 · Tasks · A decision that creates a task or sets its status, and the handover when a member leaves, wake nobody. Source: review of P37. Status: open.
-- 2026-12-25 · Skills · The skills that come with Paperclip name addresses that are not here: `cases/:id/handoffs`, `case-handoffs`, `schemas/:kind`, `kv-labels` of a task. Agents get 404 there. Source: P17 c. Status: open.
+- 2026-12-25 · Skills · The skills that come with Paperclip name addresses that are not here: `schemas/:kind`, `kv-labels` of a task. Agents get 404 there. Source: P17 c. Status: open.
 - 2026-12-25 · Skills · `slack` and `agentmail` are not among the skills of a company until their connectors are there. Source: P17 c. Status: open.
 - 2026-12-25 · Tasks · A decision can give a task to an agent that is gone or waits for its approval; it checks only that the agent exists. Source: review of P40. Status: open.
 - 2026-12-25 · Tasks · A task cannot be made with a monitor. Source: P41. Status: open.
@@ -233,6 +233,8 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Costs · Tasks that a budget stopped do not go on when a correction of costs or a price frees it, and when a first budget is raised while a second one, used up later, still stops them, the raise of the second does not find them. Keep on each run which budget stopped it, instead of comparing times (`stopped_since` in `budgets.rs`). Source: review of P93. Status: open.
 - 2026-12-26 · Costs · What a run cost that is not booked yet counts in the present month, also when it ran in the last one. Source: review of P93. Status: open.
 - 2026-12-26 · Costs · On Postgres, booking a run and judging budgets would take their locks in opposite order. The migrations do not run there yet. Source: review of P93. Status: open.
+- 2026-12-26 · Cases · A handoff that a newer decision overtook is called off only when it is looked at next, up to a minute later, not together with that decision as in TS. Until then a case shows it as open. Source: P94. Status: open.
+- 2026-12-26 · Cases · `taskRollup` of a case is still null, and a run is not told more of its case than the comment and the workflow document (TS `case-context.ts`). Source: P94. Status: open.
 - 2026-12-26 · Costs · A run that can never be booked holds its money for ever, so that others wait without end and nobody is told. Tell the board after some tries. Source: review of P92. Status: open.
 - 2026-12-26 · Costs · Questions about budgets that an older version asked for each agent stay open when the agent goes on; they do nothing any more. Source: review of P92. Status: open.
 - 2026-12-26 · Costs · Runs that wait for money: a run cancelled before it used anything, and what is freed as a leftover, wakes nobody, so that the next one waits up to 10 minutes; only the oldest one is woken, also when it waits for another budget; and how often a run waited is not forgotten once it began. Source: second review of P92. Status: open.

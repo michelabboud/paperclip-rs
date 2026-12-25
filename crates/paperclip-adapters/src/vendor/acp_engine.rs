@@ -916,7 +916,7 @@ pub(crate) async fn execute_with_options(
     } else {
         ctx.cwd.to_string_lossy().into_owned()
     };
-    let (mut exit_code, timed_out, mut error): (i32, bool, Option<String>) = 'run: {
+    let (exit_code, timed_out, error): (i32, bool, Option<String>) = 'run: {
         // 1. initialize, bounded by the handshake timeout.
         let handshake_deadline = Instant::now().checked_add(
             options
@@ -1180,11 +1180,8 @@ pub(crate) async fn execute_with_options(
         let graceful = tokio::select! {
             biased;
             status = child.wait() => status.is_ok(),
-            _ = ctx.cancellation.cancelled() => {
-                exit_code = 1;
-                error = Some("cancelled".to_owned());
-                false
-            }
+            // What it was asked for is done by now.
+            _ = ctx.cancellation.cancelled() => false,
             _ = tokio::time::sleep(SHUTDOWN_GRACE) => false,
         };
         if !graceful {

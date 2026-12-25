@@ -170,6 +170,10 @@ fn meaning(reason: &str) -> Option<&'static str> {
         "issue_assigned" => "the task was given to you",
         "issue_status_changed" => "the task can be worked on now",
         "issue_commented" => "somebody said something on the task",
+        "case_handoff" => {
+            "the case of this task was handed to you. The comment says what to do now, and the \
+             document `workflow` of the task, if there is one, how the work goes on after that"
+        }
         "issue_reopened_via_comment" => "a comment took the task up again",
         "issue_blockers_resolved" => "this task does not have to wait for others any more",
         "issue_children_completed" => "every part of this task is closed",
