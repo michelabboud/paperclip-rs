@@ -392,30 +392,6 @@ mod tests {
             .0;
         assert_eq!(all["desiredSkills"], json!(["us/plan"]));
 
-        // A name that several have by now can still be taken away.
-        let twice = json!({ "paperclipSkillSync": { "desiredSkills": ["same", "us/plan"] } });
-        let two = w
-            .learns("claude_local", &["us/x/same", "us/y/same"])
-            .await
-            .id;
-        w.run(
-            "UPDATE company_skills SET slug = 'same' WHERE skill_key LIKE '%/same'",
-            &[],
-        )
-        .await;
-        w.run(
-            "UPDATE agents SET adapter_config = ? WHERE id = ?",
-            &[&twice.to_string(), &two.to_string()],
-        )
-        .await;
-        let refused = w.skills(&w.ann, two, "add", json!(["same"])).await;
-        assert_eq!(status_of(refused), 422);
-        let seen = w.skilled(&w.ann, two).await.unwrap().0;
-        let warned = seen["warnings"][0].as_str().unwrap();
-        assert!(warned.contains("several skills"), "{warned}");
-        let left = w.skills(&w.ann, two, "remove", json!(["same"])).await;
-        assert_eq!(left.unwrap().0["desiredSkills"], json!(["us/plan"]));
-
         let changes = w.state.store.agent_revisions(id).await.unwrap();
         assert_eq!(changes.len(), 3);
         assert_eq!(changes[0]["source"], "skill-sync");
@@ -425,7 +401,34 @@ mod tests {
         .fetch_one(w.state.store.pool())
         .await
         .unwrap();
-        assert_eq!(noted, 4);
+        assert_eq!(noted, 3);
+
+        // A name that several have by now can still be taken away.
+        let twice = json!({ "paperclipSkillSync": { "desiredSkills": ["same", "us/plan"] } });
+        for key in ["us/x/same", "us/y/same"] {
+            let made = w
+                .state
+                .store
+                .insert_company_skill(w.company, key, key, "# A");
+            made.await.unwrap();
+        }
+        w.run(
+            "UPDATE company_skills SET slug = 'same' WHERE slug LIKE '%/same'",
+            &[],
+        )
+        .await;
+        w.run(
+            "UPDATE agents SET adapter_config = ? WHERE id = ?",
+            &[&twice.to_string(), &id.to_string()],
+        )
+        .await;
+        let refused = w.skills(&w.ann, id, "add", json!(["same"])).await;
+        assert_eq!(status_of(refused), 422);
+        let seen = w.skilled(&w.ann, id).await.unwrap().0;
+        let warned = seen["warnings"][0].as_str().unwrap();
+        assert!(warned.contains("several skills"), "{warned}");
+        let left = w.skills(&w.ann, id, "remove", json!(["same"])).await;
+        assert_eq!(left.unwrap().0["desiredSkills"], json!(["us/plan"]));
     }
 
     #[tokio::test]
