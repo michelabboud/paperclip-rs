@@ -442,7 +442,7 @@ impl Store {
             // Nobody asked for it: it goes with being the CEO.
             gives = false;
         }
-        let assigns = gives || had > 0 && assigns;
+        let assigns = gives || (had > 0 && assigns);
         // Turned off, no right that was given by name keeps either going.
         for (key, taken) in [("agents:create", !hires), (ASSIGN, !assigns || gives)] {
             if taken {
