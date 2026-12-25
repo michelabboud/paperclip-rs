@@ -108,21 +108,17 @@ fn pointer(id: &str) -> Value {
 impl ImportJobs {
     /// Room for one more package. It is taken until this is dropped.
     pub(crate) fn room(&self) -> Result<OwnedSemaphorePermit, ApiError> {
-        Self::take(&self.room)
+        Self::take(&self.room, "Other packages are being brought in.")
     }
 
     /// The same for one more answer that shows a package.
     pub(crate) fn room_to_show(&self) -> Result<OwnedSemaphorePermit, ApiError> {
-        Self::take(&self.shown)
+        Self::take(&self.shown, "Others are looking at packages.")
     }
 
-    fn take(of: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    fn take(of: &Arc<Semaphore>, why: &str) -> Result<OwnedSemaphorePermit, ApiError> {
         let room = Arc::clone(of).try_acquire_owned();
-        room.map_err(|_| {
-            ApiError::TooManyRequests(
-                "Other packages are being brought in. Try again in a moment.".to_owned(),
-            )
-        })
+        room.map_err(|_| ApiError::TooManyRequests(format!("{why} Try again in a moment.")))
     }
 
     fn jobs(&self) -> MutexGuard<'_, HashMap<String, Job>> {
