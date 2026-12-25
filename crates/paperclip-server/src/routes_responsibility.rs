@@ -650,7 +650,7 @@ async fn list_areas(
 
 const AREA_CREATE_KEYS: [&str; 5] = ["title", "description", "sortOrder", "status", "source"];
 
-async fn create_area(
+pub(crate) async fn create_area(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
@@ -806,7 +806,7 @@ async fn patch_area(
     Ok(with_version(answer, saved, owner))
 }
 
-async fn delete_area(
+pub(crate) async fn delete_area(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -1544,7 +1544,7 @@ async fn list_responsibilities(
     )
 }
 
-async fn create_responsibility(
+pub(crate) async fn create_responsibility(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
@@ -2045,7 +2045,7 @@ pub(crate) async fn patch_responsibility(
     Ok(with_version(answer, saved, owner))
 }
 
-async fn delete_responsibility(
+pub(crate) async fn delete_responsibility(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -2797,8 +2797,17 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
-        // areaTitle deferred loud; unknown keys 422.
-        let (status, _) = post(router.clone(), json!({ "title": "T", "areaTitle": "Ops" })).await;
+        // An area is named or given by its id, not both; unknown keys 422.
+        let (status, first) =
+            post(router.clone(), json!({ "title": "T", "areaTitle": "Ops" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let (status, next) =
+            post(router.clone(), json!({ "title": "U", "areaTitle": "ops" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{next}");
+        assert!(first["areaId"].is_string());
+        assert_eq!(first["areaId"], next["areaId"]);
+        let both = json!({ "title": "T", "areaTitle": "Ops", "areaId": first["areaId"] });
+        let (status, _) = post(router.clone(), both).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (status, _) = post(router.clone(), json!({ "title": "T", "bogus": 1 })).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);

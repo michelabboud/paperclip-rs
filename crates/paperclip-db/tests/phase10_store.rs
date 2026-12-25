@@ -9,6 +9,7 @@
 
 use std::future::Future;
 
+use paperclip_db::responsibility_versions::NewArea;
 use paperclip_db::{NewIssue, Store, StoreError};
 use paperclip_domain::{AdapterType, Agent, AgentRole, Company, Issue, IssuePriority};
 use serde_json::{Value, json};
@@ -384,12 +385,14 @@ fn responsibilities_area_owner_and_crud() {
             .create_responsibility_area(
                 company.id,
                 owner,
-                "Ops",
-                Some("run ops"),
-                0,
-                "proposed",
-                "manual",
-                None,
+                &NewArea {
+                    title: "Ops",
+                    description: Some("run ops"),
+                    sort_order: 0,
+                    status: "proposed",
+                    source: "manual",
+                    by_agent: None,
+                },
             )
             .await
             .expect("create area");
@@ -397,7 +400,18 @@ fn responsibilities_area_owner_and_crud() {
         let area_id = Uuid::parse_str(area["id"].as_str().expect("id")).expect("uuid");
         // Duplicate live title -> existing row, created=false.
         let (again, created_again) = store
-            .create_responsibility_area(company.id, owner, "ops", None, 0, "active", "manual", None)
+            .create_responsibility_area(
+                company.id,
+                owner,
+                &NewArea {
+                    title: "ops",
+                    description: None,
+                    sort_order: 0,
+                    status: "active",
+                    source: "manual",
+                    by_agent: None,
+                },
+            )
             .await
             .expect("dup area");
         assert!(!created_again);
@@ -481,7 +495,16 @@ fn responsibilities_area_owner_and_crud() {
         // Remove area moves responsibilities, then deletes.
         let (target, _) = store
             .create_responsibility_area(
-                company.id, owner, "Platform", None, 1, "active", "manual", None,
+                company.id,
+                owner,
+                &NewArea {
+                    title: "Platform",
+                    description: None,
+                    sort_order: 1,
+                    status: "active",
+                    source: "manual",
+                    by_agent: None,
+                },
             )
             .await
             .expect("target area");

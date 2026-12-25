@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use paperclip_db::StoreError;
 use paperclip_db::responsibility_work::{Delegation, MoveFrom, WorkKind};
@@ -24,7 +25,8 @@ use crate::routes_cases::actor_values;
 use crate::routes_issues::sync_issue_title_description;
 use crate::routes_privacy::note_change;
 use crate::routes_responsibility::{
-    LoadedResponsibility, assert_enabled, assert_sees_skill, load_responsibility,
+    LoadedResponsibility, agent_of, assert_enabled, assert_sees_skill, load_responsibility,
+    log_change, with_version,
 };
 use crate::services::authorization::{issue_creator, require_read_scope};
 use crate::services::heartbeat;
@@ -124,8 +126,8 @@ pub(crate) fn named_missing(err: StoreError) -> ApiError {
     }
 }
 
-/// Load it for its owner, who alone may change it. That of somebody else is
-/// not found.
+/// Load it for its owner, or for an agent in a run that they directed. That
+/// of somebody else is not found.
 async fn owned(
     state: &AppState,
     actor: &Actor,
@@ -133,10 +135,7 @@ async fn owned(
 ) -> Result<(Uuid, LoadedResponsibility), ApiError> {
     assert_enabled(state).await?;
     let loaded = load_responsibility(state, actor, id, false).await?;
-    match actor {
-        Actor::Board { .. } => Ok((id_of(id)?, loaded)),
-        _ => Err(ApiError::forbidden("board access required")),
-    }
+    Ok((id_of(id)?, loaded))
 }
 
 pub(crate) fn id_of(id: &str) -> Result<Uuid, ApiError> {
@@ -161,7 +160,7 @@ fn target(link: &Value) -> Value {
 async fn note_unfiled(
     state: &AppState,
     actor: &Actor,
-    company: Uuid,
+    loaded: &LoadedResponsibility,
     links: &[Value],
     moved_to: Option<Uuid>,
 ) {
@@ -174,16 +173,9 @@ async fn note_unfiled(
         if let Some(to) = moved_to {
             details["movedToResponsibilityId"] = json!(to);
         }
-        let on = ("responsibility", from);
-        note_change(
-            state,
-            actor,
-            company,
-            "responsibility.unlinked",
-            on,
-            &details,
-        )
-        .await;
+        let what = ("responsibility.unlinked", ("responsibility", from));
+        let (company, owner) = (loaded.company_id, &loaded.owner);
+        log_change(state, actor, company, owner, what, details).await;
     }
 }
 
@@ -192,7 +184,7 @@ async fn file(
     actor: Actor,
     Path(id): Path<String>,
     Json(body): Json<Value>,
-) -> Answer {
+) -> Result<Response, ApiError> {
     let (id, loaded) = owned(&state, &actor, &id).await?;
     let company = loaded.company_id;
     let body: FileBody = sent(body)?;
@@ -221,22 +213,25 @@ async fn file(
         assert_sees_skill(&state, &actor, company, *skill).await?;
     }
     let scope = require_read_scope(&actor)?;
-    let done = state
-        .store
-        .file_responsibility_work(company, id, &work, from, &scope)
-        .await
-        .map_err(named_missing)?;
+    let (store, owner) = (&state.store, &loaded.owner);
+    let mut change = store
+        .change_dashboard(company, owner, agent_of(&actor), &[])
+        .await?;
+    let done = change.file(id, &work, from, &scope).await;
+    let done = done.map_err(named_missing)?;
+    let saved = change.keep().await?;
     for (link, _) in done.filed.iter().filter(|(_, is_new)| *is_new) {
-        let (action, on) = ("responsibility.linked", ("responsibility", id));
-        note_change(&state, &actor, company, action, on, &target(link)).await;
+        let what = ("responsibility.linked", ("responsibility", id));
+        log_change(&state, &actor, company, owner, what, target(link)).await;
     }
-    note_unfiled(&state, &actor, company, &done.unfiled, Some(id)).await;
+    note_unfiled(&state, &actor, &loaded, &done.unfiled, Some(id)).await;
     let filed = done.filed.iter();
     let filed = filed.map(|(link, is_new)| json!({ "link": link, "created": is_new }));
-    Ok(Json(json!({
+    let answer = Json(json!({
         "filed": filed.collect::<Vec<_>>(),
         "unfiled": done.unfiled,
-    })))
+    }));
+    Ok(with_version(answer.into_response(), saved, owner))
 }
 
 async fn unfile(
@@ -244,15 +239,20 @@ async fn unfile(
     actor: Actor,
     Path(id): Path<String>,
     Json(body): Json<Value>,
-) -> Answer {
+) -> Result<Response, ApiError> {
     let (id, loaded) = owned(&state, &actor, &id).await?;
     let company = loaded.company_id;
     let body: UnfileBody = sent(body)?;
     let work = work(&body.items)?;
-    let store = &state.store;
-    let unfiled = store.unfile_responsibility_work(company, id, &work).await?;
-    note_unfiled(&state, &actor, company, &unfiled, None).await;
-    Ok(Json(json!({ "unfiled": unfiled })))
+    let (store, owner) = (&state.store, &loaded.owner);
+    let mut change = store
+        .change_dashboard(company, owner, agent_of(&actor), &[])
+        .await?;
+    let unfiled = change.unfile(id, &work).await?;
+    let saved = change.keep().await?;
+    note_unfiled(&state, &actor, &loaded, &unfiled, None).await;
+    let answer = Json(json!({ "unfiled": unfiled }));
+    Ok(with_version(answer.into_response(), saved, owner))
 }
 
 async fn delegate(
@@ -262,6 +262,9 @@ async fn delegate(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let (id, loaded) = owned(&state, &actor, &id).await?;
+    if agent_of(&actor).is_some() {
+        return Err(ApiError::forbidden("board access required"));
+    }
     let company = loaded.company_id;
     let body: DelegateBody = sent(body)?;
     let title = body.title.trim();
@@ -404,7 +407,7 @@ fn description(mode: Mode, row: &Value, instructions: &str) -> String {
             "Handle this end to end. Tell me when it is done and what you did."
         }
         Mode::OwnFromNowOn => {
-            "Own this from now on as a standing duty. You now run this responsibility: set up whatever recurring routine it needs, keep its metric current, and tell me what you set up so that I can file it under this responsibility."
+            "Own this from now on as a standing duty. You now run this responsibility: set up whatever recurring routine it needs, file that routine under this responsibility, keep its metric current, and tell me what you set up."
         }
     };
     let said = |key: &str| row[key].as_str().map(str::trim).unwrap_or_default();
@@ -416,13 +419,20 @@ fn description(mode: Mode, row: &Value, instructions: &str) -> String {
     if !said("standard").is_empty() {
         lines.push(format!("**What good looks like:** {}", said("standard")));
     }
+    if mode == Mode::OwnFromNowOn {
+        lines.push(String::new());
+        lines.push(format!(
+            "To file a routine under this responsibility, link it with \
+             `POST /api/responsibilities/{}/links` and `{{ \"routineId\": \"<routine id>\" }}`.",
+            said("id")
+        ));
+    }
     let name = said("metricName");
     if mode == Mode::OwnFromNowOn && !name.is_empty() {
         let (what, value) = match said("metricKind") {
             "yes_no" => (format!("whether \"{name}\" holds"), "true or false"),
             _ => (format!("the latest {name}"), "a number"),
         };
-        lines.push(String::new());
         lines.push(format!(
             "To report {what}, send `PATCH /api/responsibilities/{}` with \
              `{{ \"metricCurrent\": <{value}> }}`.",
@@ -483,6 +493,11 @@ pub(crate) mod tests {
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
 
+    async fn json_of(answer: Result<Response, ApiError>) -> Answer {
+        let body = axum::body::to_bytes(answer?.into_body(), usize::MAX).await;
+        Ok(Json(serde_json::from_slice(&body.unwrap()).unwrap()))
+    }
+
     impl World {
         pub(crate) async fn duties_on(&self) {
             let on = json!({ "enableResponsibilities": true });
@@ -516,12 +531,12 @@ pub(crate) mod tests {
 
         pub(crate) async fn put_under(&self, by: &Actor, duty: Uuid, body: Value) -> Answer {
             let state = State(self.state.clone());
-            file(state, by.clone(), Path(duty.to_string()), Json(body)).await
+            json_of(file(state, by.clone(), Path(duty.to_string()), Json(body)).await).await
         }
 
         async fn put_out(&self, by: &Actor, duty: Uuid, body: Value) -> Answer {
             let state = State(self.state.clone());
-            unfile(state, by.clone(), Path(duty.to_string()), Json(body)).await
+            json_of(unfile(state, by.clone(), Path(duty.to_string()), Json(body)).await).await
         }
 
         async fn hand_over(&self, by: &Actor, duty: Uuid, body: Value) -> Result<Value, ApiError> {
@@ -631,8 +646,7 @@ pub(crate) mod tests {
         assert_eq!(status_of(done), 404);
         assert!(w.under(duty).await.is_empty());
 
-        let agent = w.at_work(task, &w.ann).await;
-        for (by, status) in [(&w.ben, 404), (&w.viewer(), 403), (&agent, 403)] {
+        for (by, status) in [(&w.ben, 404), (&w.viewer(), 403)] {
             let open = || body(item("task", task));
             assert_eq!(status_of(w.put_under(by, duty, open()).await), status);
             assert_eq!(status_of(w.put_out(by, duty, open()).await), status);
@@ -641,6 +655,17 @@ pub(crate) mod tests {
             });
             assert_eq!(status_of(w.hand_over(by, duty, new).await), status);
         }
+        // An agent that Ann directs files for her, and gives nobody work.
+        let agent = w.at_work(task, &w.ann).await;
+        let open = || body(item("task", task));
+        let _ = w.put_under(&agent, duty, open()).await.unwrap();
+        assert_eq!(w.under(duty).await, [task.to_string()]);
+        let _ = w.put_out(&agent, duty, open()).await.unwrap();
+        assert!(w.under(duty).await.is_empty());
+        let new = json!({ "title": "Do", "mode": "plan_with_me", "assigneeAgentId": w.writer });
+        assert_eq!(status_of(w.hand_over(&agent, duty, new).await), 403);
+        let for_ben = w.at_work(task, &w.ben).await;
+        assert_ne!(status_of(w.put_under(&for_ben, duty, open()).await), 200);
         let mut stranger = w.ann.clone();
         if let Actor::Board { memberships, .. } = &mut stranger {
             memberships.clear();
@@ -681,8 +706,7 @@ pub(crate) mod tests {
         assert_eq!(issue["responsibleUserId"], json!(board_user_id(&w.ann)));
         let told = issue["description"].as_str().unwrap();
         assert!(told.starts_with("**How to work:** Own this from now on"));
-        // An agent may not file it, so it is not told to.
-        assert!(!told.contains("/api/"));
+        assert!(told.contains(&format!("`POST /api/responsibilities/{duty}/links`")));
         assert!(told.ends_with("**Instructions:**\n\nBe kind"));
         assert_eq!(w.under(duty).await, [issue["id"].as_str().unwrap()]);
         let store = &w.state.store;
