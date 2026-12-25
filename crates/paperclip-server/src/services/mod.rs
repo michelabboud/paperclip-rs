@@ -1,5 +1,6 @@
 //! Background services: heartbeat execution, routine scheduling, cron translation.
 
+pub(crate) mod account_requests;
 pub mod adapter_models;
 pub(crate) mod agent_accounts;
 pub(crate) mod agent_config;
@@ -49,6 +50,7 @@ pub mod model_http;
 pub(crate) mod model_prices;
 pub(crate) mod org_picture;
 pub mod plan_limits;
+pub mod plan_sign_ins;
 pub mod post_schemas;
 pub(crate) mod program_followers;
 pub(crate) mod program_labels;
@@ -76,6 +78,8 @@ pub(crate) mod schema_fences;
 pub mod secrets;
 pub(crate) mod setup_test;
 pub(crate) mod shared_account;
+mod sign_in_screens;
+pub(crate) mod signed_out;
 pub mod skill_access;
 pub mod skill_audit;
 pub mod skill_git_snapshot;

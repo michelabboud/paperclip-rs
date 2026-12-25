@@ -143,6 +143,14 @@ impl ApiError {
         })
     }
 
+    /// The name of what is wrong, where there is one.
+    pub(crate) fn code(&self) -> Option<&str> {
+        match self {
+            Self::Detailed { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
     pub fn status(&self) -> StatusCode {
         match self {
             Self::NotFound(_) => StatusCode::NOT_FOUND,

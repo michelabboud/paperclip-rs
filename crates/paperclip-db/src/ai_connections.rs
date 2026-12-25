@@ -42,6 +42,9 @@ pub struct SaveAiConnection {
     /// Catalog entry of the provider application.
     pub catalog_slug: String,
     pub application_name: String,
+    /// It was signed in to for this account alone, so that nothing else uses
+    /// up its sign-in.
+    pub is_signed_in_apart: bool,
     /// None only for endpoints without authentication.
     pub credential: Option<AiCredentialMaterial>,
     /// A reconnect loses to any change made after this moment.
@@ -155,6 +158,8 @@ impl Store {
 
     /// Save a sign-in that a program renewed, unless the account has another
     /// one by now, or none. `seen` is the secret and the version it renewed.
+    /// An account that was marked meanwhile works again: another run was refused
+    /// with the sign-in that this one replaces.
     pub async fn renew_ai_credential(
         &self,
         company: Uuid,
@@ -164,9 +169,11 @@ impl Store {
     ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
-            "SELECT g.credential_secret_refs, s.version FROM connection_grants g \
+            "SELECT g.credential_secret_refs, g.connection_id, g.status, s.version \
+             FROM connection_grants g \
              JOIN company_secrets s ON s.company_id = g.company_id AND s.id = ? \
-             WHERE g.company_id = ? AND g.id = ? AND g.status = 'active' \
+             WHERE g.company_id = ? AND g.id = ? \
+               AND g.status IN ('active', 'needs_reauthorization') \
                AND s.deleted_at IS NULL AND s.status = 'active'",
         )
         .bind(secret.to_string())
@@ -195,8 +202,134 @@ impl Store {
             None,
         )
         .await?;
+        if text(&row, "status")? != "active" {
+            let stamp = fmt_time(now());
+            sqlx::query(
+                "UPDATE connection_grants SET status = 'active', updated_at = ? \
+                 WHERE company_id = ? AND id = ?",
+            )
+            .bind(&stamp)
+            .bind(company.to_string())
+            .bind(grant.to_owned())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE tool_connections SET health_status = 'ok', health_message = NULL, \
+                 updated_at = ? WHERE company_id = ? AND id = ?",
+            )
+            .bind(&stamp)
+            .bind(company.to_string())
+            .bind(text(&row, "connection_id")?)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Mark an account whose sign-in the provider does not take any more, so
+    /// that nothing works with it until somebody signs in again. False when it
+    /// has another sign-in than the one that was `seen`, or does not work
+    /// already (TS `markAuthenticationFailed`). With `unless_lent` also when
+    /// another run works with it: that one may have renewed the sign-in, and
+    /// saves it when it ends.
+    pub async fn refuse_ai_sign_in(
+        &self,
+        company: Uuid,
+        (connection, grant): (&str, &str),
+        (secret, version): (Uuid, i64),
+        unless_lent: bool,
+        by: &AiActor<'_>,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query(
+            "SELECT g.credential_secret_refs, c.config, s.version FROM connection_grants g \
+             JOIN tool_connections c ON c.company_id = g.company_id AND c.id = g.connection_id \
+             JOIN company_secrets s ON s.company_id = g.company_id AND s.id = ? \
+             WHERE g.company_id = ? AND g.id = ? AND c.id = ? AND g.status = 'active' \
+               AND c.connection_purpose = 'ai' AND s.deleted_at IS NULL",
+        )
+        .bind(secret.to_string())
+        .bind(company.to_string())
+        .bind(grant.to_owned())
+        .bind(connection.to_owned())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else { return Ok(false) };
+        let refs = stored_json(
+            "credential_secret_refs",
+            &text(&row, "credential_secret_refs")?,
+        )?;
+        let is_its = refs.as_array().into_iter().flatten().any(|one| {
+            one["configPath"] == CREDENTIAL_PATH && one["secretId"] == secret.to_string()
+        });
+        if !is_its || row.try_get::<i64, _>("version")? != version {
+            return Ok(false);
+        }
+        if unless_lent {
+            let others: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? \
+                 AND status = 'running' AND id <> ? \
+                 AND json_extract(context_snapshot, '$.aiConnection.grantId') = ?",
+            )
+            .bind(company.to_string())
+            .bind(by.run_id.map(|run| run.to_string()).unwrap_or_default())
+            .bind(grant.to_owned())
+            .fetch_one(&mut *tx)
+            .await?;
+            if others > 0 {
+                return Ok(false);
+            }
+        }
+        let config = stored_json("config", &text(&row, "config")?)?;
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE connection_grants SET status = 'needs_reauthorization', updated_at = ? \
+             WHERE company_id = ? AND id = ?",
+        )
+        .bind(&stamp)
+        .bind(company.to_string())
+        .bind(grant.to_owned())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE tool_connections SET health_status = 'error', health_message = ?, \
+             updated_at = ? WHERE company_id = ? AND id = ?",
+        )
+        .bind("Sign in again to restore this AI connection.")
+        .bind(&stamp)
+        .bind(company.to_string())
+        .bind(connection.to_owned())
+        .execute(&mut *tx)
+        .await?;
+        self.log_activity_on(
+            &mut tx,
+            company,
+            by.kind,
+            by.id,
+            "ai_connection.authentication_failed",
+            "tool_connection",
+            connection,
+            by.agent_id,
+            by.run_id,
+            &json!({ "provider": config["ai"]["provider"], "grantId": grant }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// The run that was made last for a task.
+    pub async fn latest_run_of_task(&self, company: Uuid, task: Uuid) -> StoreResult<Option<Uuid>> {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        id.map(|id| stored_uuid("id", &id)).transpose()
     }
 
     /// Keep with a run which account it works with.
@@ -283,7 +416,7 @@ impl Store {
         Ok(AiDefaultOutcome::Changed)
     }
 
-    async fn save_ai_connection_on(
+    pub(crate) async fn save_ai_connection_on(
         &self,
         conn: &mut sqlx::AnyConnection,
         input: &SaveAiConnection,
@@ -355,7 +488,7 @@ impl Store {
 
         if let Some(existing) = &reconnect {
             let mut config = existing.config.clone();
-            config["aiIsolatedSubscription"] = json!(false);
+            config["aiIsolatedSubscription"] = json!(input.is_signed_in_apart);
             sqlx::query(
                 "UPDATE tool_connections SET enabled = 1, status = 'active', \
                  health_status = 'ok', health_message = NULL, config = ?, updated_at = ? \
@@ -387,7 +520,7 @@ impl Store {
             let config = json!({
                 "sourceTemplateKey": input.catalog_slug,
                 "ai": ai,
-                "aiIsolatedSubscription": false,
+                "aiIsolatedSubscription": input.is_signed_in_apart,
             });
             sqlx::query(
                 "INSERT INTO tool_connections (id, company_id, application_id, name, uid, \

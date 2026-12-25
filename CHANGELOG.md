@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- When the provider does not take the sign-in of an AI account any more, the
+  account is marked and nothing works with it until somebody signs in again.
+  Whoever the failed run worked for is asked for it in the task, and the agent
+  goes on once that is done. An agent that worked with the sign-in of the host
+  can take an account over in the same way.
+- People can sign in to a plan of Claude, ChatGPT or Grok in the browser and have
+  agents work with it, without a key. The program of the provider has to be
+  installed on the server. Servers that are open to the internet do not offer it.
 - Agents can work with an AI connection of the company: the one that whoever
   they work for chose, a shared one, or one of a person
   (`runtimeConfig.aiConnection`). The key is only there during the run, and the

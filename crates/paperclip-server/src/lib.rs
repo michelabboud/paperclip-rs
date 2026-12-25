@@ -96,6 +96,7 @@ pub mod routes_onboarding_chat;
 pub mod routes_onboarding_seed;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
+pub mod routes_plan_sign_ins;
 pub mod routes_plan_splits;
 pub mod routes_plugin_registry;
 pub mod routes_plugin_tools;
@@ -243,6 +244,8 @@ pub struct AppState {
     pub arcade_http: std::sync::Arc<dyn routes_tool_arcade::ArcadeHttp>,
     /// Who has the plans behind connections looked up now.
     pub plan_looks: services::subscriptions::PlanLooks,
+    /// The programs with which people sign in to their plans now.
+    pub sign_ins: services::plan_sign_ins::SignIns,
     /// How much of plans was used not long ago.
     pub plan_limits: std::sync::Arc<services::plan_limits::KeptLimits>,
     /// Who asks a provider what its projects cost (fake in tests).
@@ -366,6 +369,7 @@ impl AppState {
                 arcade_allow_private,
             )),
             plan_looks: Default::default(),
+            sign_ins: Default::default(),
             plan_limits: Default::default(),
             cost_reports: std::sync::Arc::new(services::provider_costs::HttpCostReports),
             ai_account_reader: std::sync::Arc::new(services::ai_account_probe::HttpAiAccountReader),
@@ -465,6 +469,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_cost_corrections::routes())
         .merge(routes_provider_costs::routes())
         .merge(routes_subscriptions::routes())
+        .merge(routes_plan_sign_ins::routes())
         .merge(routes_billing_invoices::routes())
         .merge(routes_feedback_reads::routes())
         .merge(routes_queued_comments::routes())
@@ -1175,6 +1180,7 @@ async fn health(axum::extract::State(state): axum::extract::State<AppState>) -> 
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "database": if state.store.sqlite { "sqlite" } else { "postgres" },
+        "localAiLoginSupported": services::plan_sign_ins::is_offered(&state),
     });
     if let Some(backup) = services::database_backups::health(&state).await {
         if backup["status"] != "ok" {
@@ -3178,6 +3184,41 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "See how a cost was corrected, and correct it",
     ),
     (
+        "/api/companies/{companyId}/ai-connections/local/attempts",
+        &["post"],
+        "Start to sign in to an AI plan on this server",
+    ),
+    (
+        "/api/companies/{companyId}/ai-connections/local/attempts/{sessionId}",
+        &["delete"],
+        "Call off a sign-in to an AI plan",
+    ),
+    (
+        "/api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
+        &["post"],
+        "Give the program the code from the page of the provider",
+    ),
+    (
+        "/api/companies/{companyId}/ai-connections/local/check",
+        &["post"],
+        "How far a sign-in to an AI plan is",
+    ),
+    (
+        "/api/companies/{companyId}/ai-connections/local",
+        &["post"],
+        "Save the AI plan that somebody signed in to",
+    ),
+    (
+        "/api/companies/{companyId}/ai-connections/login/{sessionId}",
+        &["get"],
+        "The connection that came of a sign-in",
+    ),
+    (
+        "/api/companies/{companyId}/ai-connections/login/{sessionId}/setup",
+        &["get"],
+        "What a sign-in is for",
+    ),
+    (
         "/api/companies/{cid}/costs/subscriptions",
         &["get"],
         "What plans cost by the month, and what was used of them",
@@ -3791,6 +3832,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/connection-intents/{interactionId}/complete",
         &["post"],
         "Complete a connection intent",
+    ),
+    (
+        "/api/agents/{id}/connection-intents/{interactionId}/adopt",
+        &["post"],
+        "Have an agent work with an AI account",
     ),
     (
         "/api/connection-intents/{interactionId}/decline",

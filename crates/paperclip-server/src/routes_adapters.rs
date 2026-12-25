@@ -322,6 +322,7 @@ async fn test_setup(
             named,
             who: opener_of(&actor, &person_of(&actor)),
             person: person_of(&actor),
+            is_trial: false,
         }),
     };
     // Filed before anything is started, as whoever asked can go away while it

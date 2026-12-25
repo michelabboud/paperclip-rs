@@ -10,9 +10,9 @@
 //! `run_identity_contexts` persistence (identityContextId is
 //! the run id); lazy OAuth refresh inside GitHub resolution
 //! (D15 precedent); background delivery sweep (route-authored
-//! tryDeliver only); ai/channel/agentSetup card creators.
-//! S2 board deferrals: savedSetup chat-endpoint handoff, ai
-//! managed-agent binding (conflict outcome), agentSetup
+//! tryDeliver only); channel/agentSetup card creators. The ai
+//! ones are in `services/account_requests.rs` (P76).
+//! S2 board deferrals: savedSetup chat-endpoint handoff, agentSetup
 //! lifecycle recheck (settle-without-wake), satisfied-intent
 //! expired-retirement sweep, policy decide() leg of
 //! grantConnectionAgentTools, touchIssue stamp on phase
@@ -26,6 +26,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use paperclip_db::agent_settings::SettingsChange;
 use paperclip_db::{ToolApplicationRow, ToolConnectionRow};
 use paperclip_domain::{Issue, IssueStatus};
 use serde_json::{Map, Value, json};
@@ -35,11 +36,22 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::routes_access::assert_company_permission;
+use crate::routes_adapters::concrete;
+use crate::routes_agent_instructions::{owner_of, require_host_right};
+use crate::routes_agent_settings::settings_as_read;
+use crate::routes_ai_connections::{catalog_entry, opener_of, visible_accounts};
+use crate::routes_core::save_settings;
 use crate::routes_github_oauth::rfc3339_now;
+use crate::routes_privacy::note_change;
+use crate::services::account_requests::{self, Managed};
+use crate::services::agent_accounts::{Chosen, Named, SETTING};
+use crate::services::authorization::issue_creator;
 use crate::services::runtime_tools_token::{
     CONNECTION_INTENTS_SCOPE, GITHUB_CREDENTIALS_SCOPE, RuntimeToolsClaims,
     verify_runtime_tools_token,
 };
+use crate::services::setup_test::{self, Trial};
 
 /// Runtime surface (R1-R5, S1b fills R1): unprefixed paths,
 /// mounted outside `require_auth` (lib.rs app()).
@@ -71,6 +83,10 @@ pub fn board_routes() -> axum::Router<AppState> {
         .route(
             "/api/connection-intents/{interactionId}/phase",
             post(phase_handler),
+        )
+        .route(
+            "/api/agents/{id}/connection-intents/{interactionId}/adopt",
+            post(adopt_handler),
         )
         .route(
             "/api/connection-intents/{interactionId}/complete",
@@ -147,12 +163,13 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
 // 'active' mode only)
 // ----------------------------------------------------------------
 
-struct RunContext {
-    company_id: Uuid,
-    run_id: Uuid,
-    agent_id: Uuid,
-    responsible_user_id: String,
-    issue: Issue,
+/// The task that a run works on, and for whom.
+pub(crate) struct RunContext {
+    pub company_id: Uuid,
+    pub run_id: Uuid,
+    pub agent_id: Uuid,
+    pub responsible_user_id: String,
+    pub issue: Issue,
 }
 
 fn snapshot_issue_id(snapshot: Option<&str>) -> Option<String> {
@@ -193,40 +210,50 @@ async fn load_run_context(
     let responsible_user_id = run.responsible_user_id.clone().ok_or_else(|| {
         ApiError::forbidden("This task needs a responsible user to connect a service")
     })?;
+    task_of_run(&state.store, run_id, &run, responsible_user_id, false).await
+}
+
+/// The rest of it, which holds for any run. `is_local` says that the server has
+/// one user, who does not sign in.
+pub(crate) async fn task_of_run(
+    store: &paperclip_db::Store,
+    run_id: Uuid,
+    run: &paperclip_db::RunContextRow,
+    responsible_user_id: String,
+    is_local: bool,
+) -> Result<RunContext, ApiError> {
+    let (company_id, agent_id) = (run.company_id, run.agent_id);
     let issue_raw = snapshot_issue_id(run.context_snapshot.as_deref())
         .or_else(|| run.issue_id.map(|id| id.to_string()))
         .ok_or_else(|| unprocessable("Connection requests require a task-bound heartbeat run"))?;
     let issue_id = Uuid::parse_str(&issue_raw)
         .map_err(|_| unprocessable("Connection requests require a task-bound heartbeat run"))?;
-    let issue = state
-        .store
+    let issue = store
         .get_issue(issue_id)
         .await
         .map_err(|_| ApiError::not_found("Runtime task or agent was not found"))?;
-    let agent_id = Uuid::parse_str(&claims.sub)
-        .map_err(|_| ApiError::not_found("Runtime task or agent was not found"))?;
-    let agent_ok = state
-        .store
+    let agent_ok = store
         .get_agent(agent_id)
         .await
         .is_ok_and(|agent| agent.company_id == company_id);
     if !agent_ok {
         return Err(ApiError::not_found("Runtime task or agent was not found"));
     }
-    let membership = state
-        .store
+    let membership = store
         .find_membership(company_id, "user", &responsible_user_id)
         .await?;
-    let authorized = membership.is_some_and(|value| {
-        value.get("status").and_then(Value::as_str) == Some("active")
-            && value
-                .get("membershipRole")
-                .and_then(Value::as_str)
-                .is_some_and(|role| {
-                    let normalized = crate::routes_access::normalize_human_role(role);
-                    normalized != "viewer"
-                })
-    });
+    let is_owner_here = is_local && responsible_user_id == "local-board";
+    let authorized = is_owner_here
+        || membership.is_some_and(|value| {
+            value.get("status").and_then(Value::as_str) == Some("active")
+                && value
+                    .get("membershipRole")
+                    .and_then(Value::as_str)
+                    .is_some_and(|role| {
+                        let normalized = crate::routes_access::normalize_human_role(role);
+                        normalized != "viewer"
+                    })
+        });
     if !authorized {
         return Err(ApiError::forbidden(
             "Responsible user is no longer authorized for company write access",
@@ -881,7 +908,7 @@ async fn load_discovery_index(
 }
 
 #[derive(Clone)]
-struct ResolvedApp {
+pub(crate) struct ResolvedApp {
     slug: String,
     name: String,
     description: Option<String>,
@@ -900,8 +927,8 @@ fn branding_text(app: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn resolve_service(
-    state: &AppState,
+pub(crate) async fn resolve_service(
+    store: &paperclip_db::Store,
     service: &str,
     company_id: Uuid,
     user_id: &str,
@@ -978,8 +1005,7 @@ async fn resolve_service(
     };
     let connection = match preloaded_connection {
         Some(connection) => connection,
-        None => state
-            .store
+        None => store
             .get_tool_connection_in_company(company_id, connection_id)
             .await?
             .ok_or_else(|| ApiError::not_found("Configured connection was not found"))?,
@@ -992,8 +1018,7 @@ async fn resolve_service(
     let grants = match preloaded_grants {
         Some(grants) => grants,
         None => {
-            state
-                .store
+            store
                 .list_connection_grants(company_id, connection_id)
                 .await?
         }
@@ -1008,8 +1033,7 @@ async fn resolve_service(
     let application = match preloaded_application {
         Some(application) => Some(application),
         None => {
-            state
-                .store
+            store
                 .get_tool_application(company_id, connection.application_id)
                 .await?
         }
@@ -1618,7 +1642,7 @@ async fn connections_search(
             None
         };
         let resolved = match resolve_service(
-            state,
+            &state.store,
             service,
             ctx.company_id,
             &ctx.responsible_user_id,
@@ -2058,15 +2082,15 @@ fn intent_payload_slug_purpose(value: &Value) -> (Option<String>, Option<String>
     )
 }
 
-async fn create_intent_card(
-    state: &AppState,
+pub(crate) async fn create_intent_card(
+    store: &paperclip_db::Store,
     ctx: &RunContext,
     resolved: &ResolvedApp,
+    purpose: Option<&str>,
     access_request: Option<&Value>,
     idempotency_key: &str,
 ) -> Result<Value, ApiError> {
-    if let Some(existing) = state
-        .store
+    if let Some(existing) = store
         .find_connection_intent_by_idempotency(ctx.company_id, ctx.issue.id, idempotency_key)
         .await?
     {
@@ -2077,8 +2101,7 @@ async fn create_intent_card(
             "Cannot create an interaction on a closed issue",
         ));
     }
-    let agent_name = state
-        .store
+    let agent_name = store
         .get_agent(ctx.agent_id)
         .await
         .map(|agent| agent.name)
@@ -2096,8 +2119,10 @@ async fn create_intent_card(
     if let Some(access) = access_request {
         payload["accessRequest"] = access.clone();
     }
-    let pending = state
-        .store
+    if let Some(purpose) = purpose {
+        payload["purpose"] = json!(purpose);
+    }
+    let pending = store
         .list_pending_connection_intents(ctx.company_id, ctx.issue.id)
         .await?;
     for candidate in &pending {
@@ -2108,13 +2133,13 @@ async fn create_intent_card(
         {
             continue;
         }
-        let (slug, purpose) = intent_payload_slug_purpose(candidate);
+        let (slug, wanted) = intent_payload_slug_purpose(candidate);
         let candidate_access = candidate
             .get("payload")
             .and_then(|p| p.get("accessRequest"))
             .cloned();
         if slug.as_deref() == Some(resolved.slug.as_str())
-            && purpose.is_none()
+            && wanted.as_deref() == purpose
             && candidate_access == payload.get("accessRequest").cloned()
         {
             return Ok(candidate.clone());
@@ -2133,8 +2158,7 @@ async fn create_intent_card(
         "{} needs this connection to continue.",
         payload["requestingAgentName"].as_str().unwrap_or_default()
     );
-    let created = state
-        .store
+    let created = store
         .create_connection_intent(
             ctx.company_id,
             &paperclip_db::NewConnectionIntent {
@@ -2161,8 +2185,8 @@ async fn create_intent_card(
         {
             continue;
         }
-        let (slug, purpose) = intent_payload_slug_purpose(candidate);
-        if slug.as_deref() == Some(resolved.slug.as_str()) && purpose.is_none() {
+        let (slug, wanted) = intent_payload_slug_purpose(candidate);
+        if slug.as_deref() == Some(resolved.slug.as_str()) && wanted.as_deref() == purpose {
             let superseded_id = candidate
                 .get("id")
                 .and_then(Value::as_str)
@@ -2171,8 +2195,7 @@ async fn create_intent_card(
                 continue;
             }
             if let Ok(uuid) = Uuid::parse_str(superseded_id) {
-                let _ = state
-                    .store
+                let _ = store
                     .supersede_connection_intent(
                         ctx.company_id,
                         ctx.issue.id,
@@ -2238,7 +2261,7 @@ async fn connections_request(
         None
     };
     let resolved = resolve_service(
-        state,
+        &state.store,
         &input.service,
         ctx.company_id,
         &ctx.responsible_user_id,
@@ -2324,9 +2347,10 @@ async fn connections_request(
         idempotency_key.push_str(&format!(":access:{digest_hex}"));
     }
     let interaction = create_intent_card(
-        state,
+        &state.store,
         &ctx,
         &resolved,
+        None,
         access_request.as_ref(),
         &idempotency_key,
     )
@@ -3846,7 +3870,21 @@ async fn deliver_connection_intent(state: &AppState, interaction_id: Uuid) -> Re
             return settle(state).await;
         }
     }
-    if status == "accepted" && payload.get("agentSetup") != Some(&Value::Bool(true)) {
+    let is_for_ai = payload_text(&payload, "purpose").as_deref() == Some("ai");
+    if status == "accepted" && is_for_ai {
+        let person = addressee.clone().unwrap_or_default();
+        let ready = match managed_by(state, &issue, &interaction, &payload).await? {
+            Some(managed) => {
+                let person = (person.as_str(), state.config.is_local_trusted());
+                managed.usable(&state.store, person, false).await?
+            }
+            None => None,
+        };
+        // It waits for the account, as below.
+        if ready.is_none() {
+            return Ok(());
+        }
+    } else if status == "accepted" && payload.get("agentSetup") != Some(&Value::Bool(true)) {
         let Some(requesting_agent) = Uuid::parse_str(&requesting_text).ok() else {
             return settle(state).await;
         };
@@ -3896,7 +3934,6 @@ async fn deliver_connection_intent(state: &AppState, interaction_id: Uuid) -> Re
     let actor_id = interaction_text(&interaction, "resolvedByUserId")
         .or_else(|| addressee.clone())
         .unwrap_or_default();
-    let repairs_ai = payload_text(&payload, "purpose").as_deref() == Some("ai");
     let mut wake_payload = json!({
         "issueId": issue.id.to_string(),
         "interactionId": interaction_id.to_string(),
@@ -3906,7 +3943,7 @@ async fn deliver_connection_intent(state: &AppState, interaction_id: Uuid) -> Re
         "wakeReason": "issue_commented",
         "source": "connection_intent.resolved",
     });
-    if repairs_ai {
+    if is_for_ai {
         wake_payload["forceFreshSession"] = json!(true);
     } else {
         wake_payload["refreshTools"] = json!(true);
@@ -4041,7 +4078,346 @@ fn app_slug_of(app: &Value) -> Option<&str> {
     app.get("slug").and_then(Value::as_str)
 }
 
-async fn setup_options_handler(
+/// What the agent of a request works with, as long as that is what was asked
+/// for.
+async fn managed_by(
+    state: &AppState,
+    task: &Issue,
+    interaction: &Value,
+    payload: &Value,
+) -> Result<Option<Managed>, ApiError> {
+    let agent = payload_text(payload, "requestingAgentId").and_then(|id| id.parse().ok());
+    let service = payload_text(payload, "serviceSlug");
+    let (Some(agent), Some(service)) = (agent, service) else {
+        return Ok(None);
+    };
+    let run = interaction_text(interaction, "sourceRunId").and_then(|id| id.parse().ok());
+    let which = (task.company_id, agent, run);
+    account_requests::managed(&state.store, which, Some(&service)).await
+}
+
+const AI_CHANGED: &str = "The agent’s AI configuration changed. Start a new execution.";
+
+/// The answer for an account of an AI provider: which one would do, and what
+/// is wrong with the one there is.
+async fn ai_setup_options(
+    state: &AppState,
+    actor: &Actor,
+    loaded: &LoadedIntent,
+    payload: &Value,
+    person: &str,
+) -> Result<Value, ApiError> {
+    let managed = managed_by(state, &loaded.issue, &loaded.interaction, payload).await?;
+    let managed = managed.ok_or_else(|| ApiError::conflict(AI_CHANGED))?;
+    let (store, company) = (&state.store, loaded.issue.company_id);
+    let service = catalog_entry(managed.named.provider(), None).0;
+    let agent = managed.agent.id;
+    let app = resolve_service(store, service, company, person, agent, Some("ai"), None).await?;
+    let is_local = state.config.is_local_trusted();
+    let usable = managed
+        .usable(store, (person, is_local), managed.is_new)
+        .await?;
+    let connections = store.list_tool_connections(company).await?;
+    let usable = usable.map(|chosen| chosen.ids().0.to_owned());
+    let existing: Vec<Value> = connections
+        .iter()
+        .filter(|one| Some(one.id.to_string()) == usable)
+        .map(|one| {
+            json!({
+                "id": one.id.to_string(),
+                "applicationId": one.application_id.to_string(),
+                "name": one.name,
+                "status": one.status,
+                "enabled": one.enabled,
+            })
+        })
+        .collect();
+    let state_now = if existing.is_empty() {
+        "available"
+    } else {
+        "needs_user_action"
+    };
+    let mut told = json!({
+        "version": 1,
+        "interaction": loaded.interaction,
+        "service": {
+            "service": app.slug,
+            "name": app.name,
+            "description": app.description,
+            "logoUrl": app.logo_url,
+            "methods": gallery_methods_for_slug(service).unwrap_or_else(|| json!([])),
+            "source": app.source,
+            "state": state_now,
+            "connectionId": Value::Null,
+        },
+        "existingConnections": existing,
+        "requestedAgentId": agent.to_string(),
+        "aiConnection": managed.binding,
+    });
+    if managed.is_new {
+        told["aiConnectionRequiresAdoption"] = json!(true);
+    }
+    let accounts = visible_accounts(store, company, person).await?;
+    let is_it = |account: &&Value| match &managed.named {
+        Named::OfPerson { provider } => {
+            account["provider"] == provider.as_str() && account["isDefault"] == true
+        }
+        Named::One { grant, .. } => account["grantId"] == grant.to_string(),
+    };
+    if let Some(account) = accounts.iter().find(is_it) {
+        let rows = store.list_ai_connection_rows(company).await?;
+        let row = rows
+            .iter()
+            .find(|row| account["grantId"] == row.grant_id.as_str());
+        // A shared one can only be signed in to again by whoever made it.
+        let is_theirs =
+            row.is_some_and(|row| row.grant_created_by_user_id.as_deref() == Some(person));
+        let may = match account["ownership"] == "personal" {
+            true => account["ownerUserId"] == person,
+            false => can_manage_connections(state, actor, company).await?,
+        };
+        told["aiRepair"] = json!({ "connection": account, "canReconnect": is_theirs && may });
+    }
+    Ok(told)
+}
+
+/// Let an agent use a connection, beside those that may already.
+async fn install_for(
+    state: &AppState,
+    company: Uuid,
+    connection: Uuid,
+    agent: Uuid,
+    by: &str,
+) -> Result<(), ApiError> {
+    let installs = state.store.list_connection_installs(company, connection);
+    let mut all: Vec<(String, String)> = installs
+        .await?
+        .into_iter()
+        .map(|install| (install.target_type, install.target_id))
+        .collect();
+    let agent = ("agent".to_owned(), agent.to_string());
+    if all.contains(&agent) || all.iter().any(|(kind, _)| kind == "company") {
+        return Ok(());
+    }
+    all.push(agent);
+    let store = &state.store;
+    store
+        .replace_connection_installs(company, connection, &all, None, Some(by))
+        .await?;
+    Ok(())
+}
+
+/// Have the agent go on with this account, which has to be the one that it
+/// works with.
+async fn complete_with_account(
+    state: &AppState,
+    loaded: &LoadedIntent,
+    managed: &Managed,
+    connection: Uuid,
+    user_id: &str,
+) -> Result<Value, ApiError> {
+    let company = loaded.issue.company_id;
+    let person = (user_id, state.config.is_local_trusted());
+    let id = connection.to_string();
+    let is_it = |chosen: &Chosen| chosen.ids().0 == id;
+    if matches!(managed.named, Named::OfPerson { .. }) {
+        let own = managed.usable(&state.store, person, true).await?;
+        if !own.as_ref().is_some_and(is_it) {
+            return Err(ApiError::conflict(
+                "Choose this account as your personal default in Connections first",
+            ));
+        }
+        install_for(state, company, connection, managed.agent.id, user_id).await?;
+    }
+    let now = managed.usable(&state.store, person, false).await?;
+    if !now.as_ref().is_some_and(is_it) {
+        return Err(ApiError::conflict(
+            "This is not the account selected for the agent",
+        ));
+    }
+    let result = json!({ "version": 1, "outcome": "connected", "connectionId": id });
+    resolve_intent(state, loaded, "accepted", &result, user_id).await
+}
+
+async fn note_connected(
+    state: &AppState,
+    loaded: &LoadedIntent,
+    interaction: &Value,
+    user_id: &str,
+) -> Result<(), ApiError> {
+    let details = json!({
+        "interactionId": interaction_id_of(loaded)?.to_string(),
+        "connectionId": interaction["result"]["connectionId"],
+        "requestingAgentId": interaction["payload"]["requestingAgentId"],
+    });
+    let (company, task) = (loaded.issue.company_id, loaded.issue.id.to_string());
+    let action = "issue.connection_intent_connected";
+    let store = &state.store;
+    store
+        .log_activity(
+            company, "user", user_id, action, "issue", &task, None, None, &details,
+        )
+        .await?;
+    Ok(())
+}
+
+/// `POST /api/agents/{id}/connection-intents/{interactionId}/adopt`: have an
+/// agent that worked with the sign-in of the host work with an account of
+/// whoever it works for, once it has said hello with that.
+pub(crate) async fn adopt_handler(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((agent, raw_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let connection = parse_complete_body(&body)?;
+    let agent = Uuid::parse_str(&agent).map_err(|_| validation_error())?;
+    let (loaded, user_id) = addressed_intent(&state, &actor, &raw_id).await?;
+    let company = loaded.issue.company_id;
+    let payload = intent_payload(&loaded.interaction);
+    if payload_text(&payload, "requestingAgentId") != Some(agent.to_string()) {
+        return Err(intent_not_found());
+    }
+    assert_company_permission(&state, &actor, company, "agents:configure").await?;
+    let bypass = bypass_membership(&actor);
+    assert_write_access(&state, company, &user_id, bypass).await?;
+    let interaction_id = interaction_id_of(&loaded)?;
+    let is_done = loaded.interaction["status"] == "accepted"
+        && loaded.interaction["result"]["connectionId"] == connection.to_string();
+    if is_done {
+        try_deliver_connection_intent(&state, interaction_id).await;
+        return Ok(json_response(StatusCode::OK, loaded.interaction));
+    }
+    require_pending(&loaded)?;
+    let changed = || {
+        ApiError::conflict("The agent’s AI configuration changed. Reload the task and try again.")
+    };
+    let managed = managed_by(&state, &loaded.issue, &loaded.interaction, &payload).await?;
+    let managed = managed.filter(|managed| managed.is_new && payload["purpose"] == "ai");
+    let managed = managed.ok_or_else(changed)?;
+    let require_task = |loaded: &LoadedIntent| match loaded.issue.assignee_agent_id {
+        Some(assignee) if assignee == agent => Ok(()),
+        _ => Err(ApiError::conflict(
+            "Connection request no longer belongs to an active task",
+        )),
+    };
+    require_task(&loaded)?;
+    let owner = owner_of(&state, &managed.agent);
+    // Whoever may not change these settings gets none of what they hide.
+    require_host_right(&actor, &owner, &managed.agent.adapter_config)?;
+    let person = (user_id.as_str(), state.config.is_local_trusted());
+    let own = managed.usable(&state.store, person, true).await?;
+    if own.is_none_or(|own| own.ids().0 != connection.to_string()) {
+        return Err(ApiError::conflict(
+            "This is no longer the selected account. Reload the task and try again.",
+        ));
+    }
+    let before = settings_as_read(&state, &managed.agent).await?;
+    // Filed first, as it starts a program.
+    let tested = json!({
+        "adapterType": managed.agent.adapter_type.as_str(),
+        "connectionIntentId": interaction_id,
+    });
+    let entity = ("agent", agent);
+    note_change(
+        &state,
+        &actor,
+        company,
+        "agent.setup_tested",
+        entity,
+        &tested,
+    )
+    .await;
+    says_hello_with(&state, &actor, &managed, &user_id).await?;
+    // That takes a while, in which everything can change.
+    let (loaded, _) = addressed_intent(&state, &actor, &raw_id).await?;
+    require_pending(&loaded)?;
+    require_task(&loaded)?;
+    assert_company_permission(&state, &actor, company, "agents:configure").await?;
+    assert_write_access(&state, company, &user_id, bypass).await?;
+    let mut runtime = managed.agent.runtime_config.clone();
+    if !runtime.is_object() {
+        runtime = json!({});
+    }
+    runtime[SETTING] = managed.binding.clone();
+    let change = SettingsChange {
+        by: issue_creator(&actor),
+        from: Some(before),
+        ..SettingsChange::default()
+    };
+    // It stays so when the rest fails: asked again, the account is the one the
+    // agent works with.
+    let body = json!({ "runtimeConfig": runtime });
+    let updated = save_settings(&state, &managed.agent, &body, change).await?;
+    let details = json!({ "connectionIntentId": interaction_id, "aiConnectionAdopted": true });
+    note_change(&state, &actor, company, "agent.updated", entity, &details).await;
+    let managed = Managed {
+        agent: updated,
+        is_new: false,
+        ..managed
+    };
+    let interaction =
+        complete_with_account(&state, &loaded, &managed, connection, &user_id).await?;
+    note_connected(&state, &loaded, &interaction, &user_id).await?;
+    try_deliver_connection_intent(&state, interaction_id).await;
+    Ok(json_response(StatusCode::OK, interaction))
+}
+
+/// Start the program of an agent with an account it does not have yet.
+async fn says_hello_with(
+    state: &AppState,
+    actor: &Actor,
+    managed: &Managed,
+    person: &str,
+) -> Result<(), ApiError> {
+    let kind = concrete(managed.agent.adapter_type.as_str())?;
+    let trial = Trial {
+        company: managed.agent.company_id,
+        kind,
+        config: managed.agent.adapter_config.clone(),
+        agent: Some(managed.agent.id),
+        person: person.to_owned(),
+        keys: Default::default(),
+        account: Some(setup_test::Account {
+            named: managed.named.clone(),
+            person: person.to_owned(),
+            who: opener_of(actor, person),
+            is_trial: true,
+        }),
+    };
+    let stop = state.shutdown.child_token();
+    let _stops = stop.clone().drop_guard();
+    let its = state.clone();
+    // It has to end well, as the account may have a new sign-in to save.
+    let test = tokio::spawn(async move { setup_test::run(&its, trial, stop).await });
+    let told = test.await.map_err(|err| {
+        tracing::error!(%err, "the test of an account broke off");
+        ApiError::internal("The test broke off")
+    })?;
+    let checks = told["checks"].as_array().cloned().unwrap_or_default();
+    // A program that is not known cannot be asked.
+    let is_fine = checks.iter().any(|check| {
+        let code = check["code"].as_str().unwrap_or_default();
+        [
+            "hello_probe_passed",
+            "hello_probe_usage_limited",
+            "hello_probe_skipped_custom_command",
+        ]
+        .iter()
+        .any(|end| code.ends_with(end))
+    });
+    if is_fine && told["status"] != "fail" {
+        return Ok(());
+    }
+    let worst = checks.iter().rev().find(|check| check["level"] != "info");
+    let why = worst.and_then(|check| check["message"].as_str());
+    Err(ApiError::validation(format!(
+        "The agent does not work with this account yet. {}",
+        why.unwrap_or("Test it in the settings of the agent.")
+    )))
+}
+
+pub(crate) async fn setup_options_handler(
     State(state): State<AppState>,
     actor: Actor,
     Path(raw_id): Path<String>,
@@ -4063,15 +4439,12 @@ async fn setup_options_handler(
         .ok_or_else(|| ApiError::internal("intent addressee missing"))?;
     let purpose = payload_text(&payload, "purpose");
     if purpose.as_deref() == Some("ai") {
-        // Managed-agent AI binding substrate deferred (plan S2):
-        // the TS !managed outcome.
-        return Err(ApiError::conflict(
-            "The agent’s AI configuration changed. Start a new execution.",
-        ));
+        let options = ai_setup_options(&state, &actor, &loaded, &payload, &addressee);
+        return Ok(json_response(StatusCode::OK, options.await?));
     }
     let can_manage = can_manage_connections(&state, &actor, loaded.issue.company_id).await?;
     let app = resolve_service(
-        &state,
+        &state.store,
         &slug,
         loaded.issue.company_id,
         &addressee,
@@ -4610,7 +4983,13 @@ async fn complete_intent(
     let applications = state.store.list_tool_applications(company_id).await?;
     let applications_by_id: HashMap<Uuid, ToolApplicationRow> =
         applications.into_iter().map(|app| (app.id, app)).collect();
-    if source_slug_for_connection(&selected, &applications_by_id) != intent_catalog_slug(&payload) {
+    let purpose = payload_text(&payload, "purpose");
+    // Of those the account itself is looked at below.
+    let is_for_ai = purpose.as_deref() == Some("ai") && selected.connection_purpose == "ai";
+    if !is_for_ai
+        && source_slug_for_connection(&selected, &applications_by_id)
+            != intent_catalog_slug(&payload)
+    {
         return Err(ApiError::not_found("Connection does not match this intent"));
     }
     if selected.status != "active"
@@ -4621,7 +5000,6 @@ async fn complete_intent(
             "Finish and test this connection before using it for the task",
         ));
     }
-    let purpose = payload_text(&payload, "purpose");
     let slug = payload_text(&payload, "serviceSlug").unwrap_or_default();
     if purpose.as_deref() == Some("channel") {
         if slug != "agentmail" || !can_manage {
@@ -4649,9 +5027,12 @@ async fn complete_intent(
                 "AI authentication cannot satisfy a tool connection request",
             ));
         }
-        return Err(ApiError::conflict(
-            "Configure the agent’s AI connection before using this account",
-        ));
+        let managed = managed_by(state, &loaded.issue, &loaded.interaction, &payload).await?;
+        // One that works with none yet has to be changed first.
+        let managed = managed.filter(|managed| !managed.is_new).ok_or_else(|| {
+            ApiError::conflict("Configure the agent’s AI connection before using this account")
+        })?;
+        return complete_with_account(state, loaded, &managed, connection_id, user_id).await;
     }
     let mut grants = state
         .store
@@ -4728,25 +5109,7 @@ async fn complete_intent(
             )
             .await?;
     }
-    let installs = state
-        .store
-        .list_connection_installs(company_id, selected.id)
-        .await?;
-    let mut requested: Vec<(String, String)> = installs
-        .iter()
-        .map(|install| (install.target_type.clone(), install.target_id.clone()))
-        .collect();
-    let additive = installs.iter().any(|install| {
-        install.target_type == "company"
-            || (install.target_type == "agent" && install.target_id == requesting_text)
-    });
-    if !additive {
-        requested.push(("agent".to_owned(), requesting_text.clone()));
-    }
-    state
-        .store
-        .replace_connection_installs(company_id, selected.id, &requested, None, Some(user_id))
-        .await?;
+    install_for(state, company_id, selected.id, requesting_agent, user_id).await?;
     let interaction_id = interaction_id_of(loaded)?;
     if let Some(request) = access_request {
         grant_agent_tools(
@@ -4801,7 +5164,7 @@ async fn complete_intent(
     resolve_intent(state, loaded, "accepted", &result, user_id).await
 }
 
-async fn complete_handler(
+pub(crate) async fn complete_handler(
     State(state): State<AppState>,
     actor: Actor,
     Path(raw_id): Path<String>,
@@ -4818,38 +5181,12 @@ async fn complete_handler(
     let interaction_id = interaction_id_of(&loaded)?;
     let interaction =
         complete_intent(&state, &loaded, &user_id, connection_id, can_manage, bypass).await?;
-    let connected_id = interaction
-        .get("result")
-        .and_then(|result| result.get("connectionId"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let requesting = intent_payload(&interaction)
-        .get("requestingAgentId")
-        .cloned()
-        .unwrap_or(Value::Null);
-    state
-        .store
-        .log_activity(
-            loaded.issue.company_id,
-            "user",
-            &user_id,
-            "issue.connection_intent_connected",
-            "issue",
-            &loaded.issue.id.to_string(),
-            None,
-            None,
-            &json!({
-                "interactionId": interaction_id.to_string(),
-                "connectionId": connected_id,
-                "requestingAgentId": requesting,
-            }),
-        )
-        .await?;
+    note_connected(&state, &loaded, &interaction, &user_id).await?;
     try_deliver_connection_intent(&state, interaction_id).await;
     Ok(json_response(StatusCode::OK, interaction))
 }
 
-async fn decline_handler(
+pub(crate) async fn decline_handler(
     State(state): State<AppState>,
     actor: Actor,
     Path(raw_id): Path<String>,

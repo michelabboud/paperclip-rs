@@ -170,7 +170,7 @@ pub(super) async fn give_back(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
@@ -187,7 +187,7 @@ mod tests {
     use crate::routes_summary_slots::tests::World;
 
     /// A world with an agent whose program writes down what it was given.
-    async fn world(kind: &str, does: &str) -> (World, PathBuf) {
+    pub(crate) async fn world(kind: &str, does: &str) -> (World, PathBuf) {
         let mut w = World::new().await;
         accept_all(&mut w.state);
         w.run(
@@ -217,19 +217,29 @@ mod tests {
         (w, told)
     }
 
-    async fn names(w: &World, account: Value) {
+    pub(crate) async fn names(w: &World, account: Value) {
         let settings = json!({ SETTING: account }).to_string();
         w.run("UPDATE agents SET runtime_config = ?", &[&settings])
             .await;
     }
 
-    fn own(provider: &str) -> Value {
+    pub(crate) fn own(provider: &str) -> Value {
         json!({ "provider": provider, "method": "api_key", "mode": "responsible_user" })
     }
 
     /// Run the agent once on a new task of this person.
-    async fn works_for(w: &World, person: &crate::auth::Actor) -> HeartbeatRun {
+    pub(crate) async fn works_for(w: &World, person: &crate::auth::Actor) -> HeartbeatRun {
         let task = w.task("Do it", "todo", person, false).await;
+        works_on(w, task, person, &json!({})).await
+    }
+
+    /// Run the agent once on this task, with what woke it.
+    pub(crate) async fn works_on(
+        w: &World,
+        task: Uuid,
+        person: &crate::auth::Actor,
+        why: &Value,
+    ) -> HeartbeatRun {
         let (agent, text) = (w.writer.to_string(), task.to_string());
         w.run(
             "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
@@ -237,14 +247,13 @@ mod tests {
         )
         .await;
         let store = &w.state.store;
-        let none = json!({});
         let run = wake(
             store,
             w.company,
             w.writer,
             Some(task),
             "test",
-            &none,
+            why,
             None,
             None,
             None,
@@ -273,7 +282,7 @@ mod tests {
         files.parent().unwrap().join(name)
     }
 
-    const TALKS: &str = "echo said >> \"$CLAUDE_CONFIG_DIR/projects/talk\"\n\
+    pub(crate) const TALKS: &str = "echo said >> \"$CLAUDE_CONFIG_DIR/projects/talk\"\n\
         echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\
         \"session_id\":\"s1\",\"total_cost_usd\":0.5,\
         \"usage\":{\"input_tokens\":10,\"output_tokens\":5}}'";
@@ -375,7 +384,10 @@ mod tests {
         };
         let old = auth("first", "2026-01-01T00:00:00Z");
         let new = auth("second", "2026-01-02T00:00:00Z");
-        let does = format!("printf '%s' '{new}' > \"$CODEX_HOME/auth.json\"");
+        let does = format!(
+            "while [ -e \"$(dirname \"$0\")/hold\" ]; do sleep 0.05; done\n\
+             printf '%s' '{new}' > \"$CODEX_HOME/auth.json\""
+        );
         let (w, told) = world("codex_local", &does).await;
         names(&w, own("openai")).await;
         let body = json!({
@@ -393,7 +405,21 @@ mod tests {
         let config = config.to_string();
         w.run("UPDATE tool_connections SET config = ?", &[&config])
             .await;
-        works_for(&w, &w.ann).await;
+        // Another run is refused meanwhile, as it had the old one.
+        let hold = told.with_file_name("hold");
+        std::fs::write(&hold, "").unwrap();
+        let marks = async {
+            while !told.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            w.run(
+                "UPDATE connection_grants SET status = 'needs_reauthorization'",
+                &[],
+            )
+            .await;
+            std::fs::remove_file(&hold).unwrap();
+        };
+        tokio::join!(works_for(&w, &w.ann), marks);
         let said = std::fs::read_to_string(&told).unwrap();
         assert!(!said.contains("OPENAI_API_KEY"), "{said}");
         let grant = account["grantId"].as_str().unwrap();
