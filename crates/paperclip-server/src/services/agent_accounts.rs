@@ -415,30 +415,12 @@ pub(crate) async fn of_new_agent(
     let Some(named) = Named::read(said)? else {
         return Ok(None);
     };
-    // Such a key does not get at accounts otherwise either.
-    if let Actor::Board {
-        restricted_key: true,
-        ..
-    } = actor
-    {
-        return Err(ApiError::forbidden(SCOPED_KEY_MSG));
-    }
+    whole_key(actor)?;
     let person = person_of(actor);
     let is_known = stampable(&person) || person == LOCAL_BOARD;
-    let may_share = match &named {
-        Named::One {
-            is_shared: true,
-            connection,
-            ..
-        } => may_share_with(state, actor, company, *connection, &person).await?,
-        _ => false,
-    };
     let asking = Asking {
         company,
-        agent: match may_share {
-            true => ForAgent::Shared,
-            false => ForAgent::New,
-        },
+        agent: for_new(state, actor, company, &named).await?,
         person: is_known.then_some(person.as_str()),
         is_local: state.config.is_local_trusted(),
         adapter,
@@ -464,6 +446,41 @@ pub(crate) async fn of_new_agent(
             Err(err)
         }
     }
+}
+
+/// Refuse a key that is only for some things. It does not get at accounts
+/// otherwise either.
+pub(crate) fn whole_key(actor: &Actor) -> Result<(), ApiError> {
+    match actor {
+        Actor::Board {
+            restricted_key: true,
+            ..
+        } => Err(ApiError::forbidden(SCOPED_KEY_MSG)),
+        _ => Ok(()),
+    }
+}
+
+/// Which accounts whoever makes an agent may give it.
+pub(crate) async fn for_new(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    named: &Named,
+) -> Result<ForAgent, ApiError> {
+    let Named::One {
+        is_shared: true,
+        connection,
+        ..
+    } = named
+    else {
+        return Ok(ForAgent::New);
+    };
+    let person = person_of(actor);
+    let may_share = may_share_with(state, actor, company, *connection, &person).await?;
+    Ok(match may_share {
+        true => ForAgent::Shared,
+        false => ForAgent::New,
+    })
 }
 
 /// Whether somebody may give an account of the company to an agent that they

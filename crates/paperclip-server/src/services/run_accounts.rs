@@ -676,12 +676,23 @@ pub(crate) mod tests {
         }
         let refused = hires(&key, own("anthropic")).await.unwrap_err();
         assert_eq!(refused.status(), 403);
+        let body = json!({ "aiConnection": own("anthropic") });
+        let refused = w.tests(&key, "claude_local", body).await.unwrap_err();
+        assert_eq!(refused.status(), 403);
         hires(&key, Value::Null).await.unwrap();
     }
 
     #[tokio::test]
     async fn only_some_give_a_new_agent_an_account_of_the_company() {
         let (w, _) = world("claude_local", "true").await;
+        let base = w.state.config.paperclip_home.join("work");
+        let (program, given) = (base.join("claude"), base.join("given"));
+        let script = format!(
+            "#!/bin/sh\ncat > /dev/null\necho \"$ANTHROPIC_API_KEY\" > '{}'\n",
+            given.display()
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
         let store = &w.state.store;
         let company = store.get_company(w.company).await.unwrap();
         let body = json!({
@@ -698,10 +709,23 @@ pub(crate) mod tests {
             });
             let body = json!({
                 "name": "New", "adapterType": "claude_local",
-                "runtimeConfig": { SETTING: account },
+                "runtimeConfig": { SETTING: &account },
             });
             let new = crate::routes_core::hire(&w.state, &w.ben, &company, body, None).await;
-            new.map_or_else(|err| err.status().as_u16(), |_| 200)
+            let made = new.map_or_else(|err| err.status().as_u16(), |_| 200);
+            // The test of the same settings goes with it.
+            let _ = std::fs::remove_file(&given);
+            let body = json!({ "aiConnection": account, "adapterConfig": { "command": program } });
+            match w.tests(&w.ben, "claude_local", body).await {
+                Err(err) => assert_eq!(err.status().as_u16(), made),
+                Ok(told) => {
+                    let is_refused = told.to_string().contains("ai_connection_unavailable");
+                    assert_eq!(is_refused, made == 403, "{told}");
+                    let given = std::fs::read_to_string(&given).unwrap_or_default();
+                    assert_eq!(given.contains("for-all"), made == 200, "{told}");
+                }
+            }
+            made
         };
         let ben = board_user_id(&w.ben);
         let is_a = async |role: &str| {
