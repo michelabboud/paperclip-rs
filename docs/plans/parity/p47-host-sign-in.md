@@ -15,7 +15,7 @@ the agent's secrets, and ends after five minutes or when whoever asked goes away
 - **HS-a** A sign-in to Claude that others put into an environment is not looked for, as runs here get no variables of an environment. For
   another environment than this machine the answer is `unknown`.
 - **HS-b** Codex is looked for only in the home of the server's user, where runs find it: Claude, Codex
-  and Grok get that home now. TS also has a home for each company.
+  and Grok get that home now. With it their `git` and `gh` also use the settings and sign-ins of that user, as in TS. TS also has a home for each company.
 - **HS-c** The address to sign in at is told whole. TS cuts it at the question mark.
 - **HS-f** As in TS, a sign-in of Claude Code on this machine does not count as `present`; only a saved one does.
 - **HS-d** One sign-in at a time. A second one gets a 409.
