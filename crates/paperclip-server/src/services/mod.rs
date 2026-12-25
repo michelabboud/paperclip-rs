@@ -10,6 +10,7 @@ pub mod ai_account_probe;
 pub mod ai_api_key;
 pub(crate) mod attention;
 pub(crate) mod attention_feed;
+pub(crate) mod attention_receipts;
 pub(crate) mod attention_rules;
 pub mod attention_shelf;
 pub mod authorization;

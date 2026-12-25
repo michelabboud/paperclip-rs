@@ -41,6 +41,7 @@ use crate::services::agent_config::{masked, unmasked};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::{self as instructions, Owner, synced};
+use crate::services::attention_receipts::Handled;
 use crate::services::authorization::{
     issue_creator, issue_readable, read_scope, redact_issue_references, require_readable_approval,
     require_readable_project, require_readable_run,
@@ -2578,6 +2579,7 @@ async fn decide(
     raw_id: &str,
     decision: ApprovalStatus,
     board_only: bool,
+    note: Option<&str>,
 ) -> JsonResult {
     let id = path_uuid(raw_id)?;
     require_readable_approval(&state.store, actor, id).await?;
@@ -2593,7 +2595,7 @@ async fn decide(
     };
     let decided = match state
         .store
-        .decide_approval(id, decision, &decided_by, None)
+        .decide_approval(id, decision, &decided_by, note)
         .await
     {
         Ok(decided) => decided,
@@ -2621,7 +2623,19 @@ async fn decide(
         ApprovalStatus::Pending => "approval.resubmitted".to_owned(),
         status => format!("approval.{status}"),
     };
-    let details = json!({ "type": decided.approval_type });
+    let mut details = json!({ "type": decided.approval_type });
+    let outcome = match decided.status {
+        ApprovalStatus::Approved => Some("approved"),
+        ApprovalStatus::Rejected => Some("rejected"),
+        ApprovalStatus::RevisionRequested => Some("revision_requested"),
+        ApprovalStatus::Cancelled => Some("withdrawn"),
+        ApprovalStatus::Pending => None,
+    };
+    if let Some(outcome) = outcome {
+        Handled::approval(decided.id, outcome, note)
+            .note_in(&state.store, decided.company_id, actor, &mut details)
+            .await;
+    }
     let entity = ("approval", decided.id);
     note_change(state, actor, decided.company_id, &action, entity, &details).await;
     // Hire gate hook (upstream routes hire approvals into the agent
@@ -2688,7 +2702,7 @@ pub(crate) async fn approve_approval(
     actor: Actor,
     Path(id): Path<String>,
 ) -> JsonResult {
-    decide(&state, &actor, &id, ApprovalStatus::Approved, true).await
+    decide(&state, &actor, &id, ApprovalStatus::Approved, true, None).await
 }
 
 async fn reject_approval(
@@ -2696,7 +2710,7 @@ async fn reject_approval(
     actor: Actor,
     Path(id): Path<String>,
 ) -> JsonResult {
-    decide(&state, &actor, &id, ApprovalStatus::Rejected, true).await
+    decide(&state, &actor, &id, ApprovalStatus::Rejected, true, None).await
 }
 
 async fn request_revision_approval(
@@ -2704,7 +2718,15 @@ async fn request_revision_approval(
     actor: Actor,
     Path(id): Path<String>,
 ) -> JsonResult {
-    decide(&state, &actor, &id, ApprovalStatus::RevisionRequested, true).await
+    decide(
+        &state,
+        &actor,
+        &id,
+        ApprovalStatus::RevisionRequested,
+        true,
+        None,
+    )
+    .await
 }
 
 async fn cancel_approval(
@@ -2712,7 +2734,17 @@ async fn cancel_approval(
     actor: Actor,
     Path(id): Path<String>,
 ) -> JsonResult {
-    decide(&state, &actor, &id, ApprovalStatus::Cancelled, true).await
+    withdraw_approval(&state, &actor, &id, None).await
+}
+
+/// Take back what was asked for, and say why.
+pub(crate) async fn withdraw_approval(
+    state: &AppState,
+    actor: &Actor,
+    id: &str,
+    reason: Option<&str>,
+) -> JsonResult {
+    decide(state, actor, id, ApprovalStatus::Cancelled, true, reason).await
 }
 
 async fn resubmit_approval(
@@ -2735,7 +2767,7 @@ async fn resubmit_approval(
         }
         Actor::None => return Err(ApiError::unauthorized("authentication required")),
     }
-    decide(&state, &actor, &id, ApprovalStatus::Pending, false).await
+    decide(&state, &actor, &id, ApprovalStatus::Pending, false, None).await
 }
 
 // -- heartbeat runs (read + board cancel) ----------------------------------

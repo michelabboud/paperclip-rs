@@ -21,6 +21,7 @@ use crate::routes_decision_queues::seeds;
 use crate::routes_issues::board_user_id;
 use crate::services::attention::Viewer;
 use crate::services::attention_feed::{Feed, View, Wanted};
+use crate::services::attention_receipts;
 use crate::services::attention_rules::at;
 use crate::services::authorization::require_read_scope;
 
@@ -112,7 +113,11 @@ fn wanted_by(query: FeedQuery) -> Result<Wanted, ApiError> {
 }
 
 /// A person of the company, and what they may see.
-async fn viewer(state: &AppState, actor: &Actor, cid: &str) -> Result<(Uuid, Viewer), ApiError> {
+pub(crate) async fn viewer(
+    state: &AppState,
+    actor: &Actor,
+    cid: &str,
+) -> Result<(Uuid, Viewer), ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
@@ -187,7 +192,12 @@ async fn read_feed(
     if fill_queues(&state, company, &feed).await? {
         feed = Feed::read(&state.store, company, &viewer, now()).await?;
     }
-    Ok(Json(feed.page(&wanted).await?))
+    let mut page = feed.page(&wanted).await?;
+    if wanted.view == View::Mine {
+        let receipts = attention_receipts::list(&state.store, company, &viewer, now()).await?;
+        page["receipts"] = Value::Array(receipts);
+    }
+    Ok(Json(page))
 }
 
 async fn read_summary(
@@ -211,7 +221,7 @@ async fn read_tasks(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use paperclip_db::decision_queues::{Shelf, SourceWriter, TriagePatch};
     use serde_json::json;
     use time::Duration;
@@ -242,17 +252,17 @@ mod tests {
             read_feed(State(self.state.clone()), by.clone(), cid, Ok(Query(query))).await
         }
 
-        async fn view(&self, by: &Actor, view: &str) -> Value {
+        pub(crate) async fn view(&self, by: &Actor, view: &str) -> Value {
             self.feed(by, &[("view", view)]).await.unwrap().0
         }
 
         /// The titles that `by` sees in this view.
-        async fn titles(&self, by: &Actor, view: &str) -> Vec<String> {
+        pub(crate) async fn titles(&self, by: &Actor, view: &str) -> Vec<String> {
             titles_in(&self.view(by, view).await)
         }
 
         /// An open question. Returns its id.
-        async fn question(&self, task: Uuid, kind: &str, more: Value) -> String {
+        pub(crate) async fn question(&self, task: Uuid, kind: &str, more: Value) -> String {
             let id = Uuid::now_v7().to_string();
             let when = |key: &str| {
                 more[key]
@@ -304,7 +314,7 @@ mod tests {
             .await;
         }
 
-        async fn approval(&self, task: Option<Uuid>) -> String {
+        pub(crate) async fn approval(&self, task: Option<Uuid>) -> String {
             let (id, at) = (Uuid::now_v7().to_string(), fmt_time(now()));
             let company = self.company.to_string();
             self.run(

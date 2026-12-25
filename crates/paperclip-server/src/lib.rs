@@ -29,6 +29,7 @@ pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
 pub mod routes_ai_connections;
 pub mod routes_attention;
+pub mod routes_attention_actions;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
 pub mod routes_billing_invoices;
@@ -462,6 +463,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_managed_agent_profiles::routes())
         .merge(routes_decision_queues::routes())
         .merge(routes_attention::routes())
+        .merge(routes_attention_actions::routes())
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())
         .merge(routes_tool_cloud_connector::routes())
