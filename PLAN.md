@@ -79,6 +79,7 @@
 | [docs/plans/parity/p99-answers-to-standing-tasks.md](docs/plans/parity/p99-answers-to-standing-tasks.md) | Part of the parity program: people answer what becomes of a task that stands still | running (written 2026-12-26) |
 | [docs/plans/parity/p100-output-that-was-checked.md](docs/plans/parity/p100-output-that-was-checked.md) | Part of the parity program: people let agents read what one without trust wrote, once they checked it | running (written 2026-12-26) |
 | [docs/plans/parity/p101-traces-of-runs.md](docs/plans/parity/p101-traces-of-runs.md) | Part of the parity program: agents' programs tell a service of the company what they do | running (written 2026-12-26) |
+| [docs/plans/parity/p102-keys-of-agents.md](docs/plans/parity/p102-keys-of-agents.md) | Part of the parity program: each agent has a key of its own to sign with | running (written 2026-12-26) |
 | [docs/plans/parity/p96-messages-at-once.md](docs/plans/parity/p96-messages-at-once.md) | A person has the waiting messages heard at once by stopping the run before them | running (written 2026-12-26) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |

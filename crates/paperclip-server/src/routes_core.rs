@@ -47,6 +47,7 @@ use crate::services::agent_accounts;
 use crate::services::agent_config::{masked, unmasked};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
+use crate::services::agent_identity::ensure as identity_of;
 use crate::services::agent_instructions::{self as instructions, Owner, synced};
 use crate::services::agent_skills;
 use crate::services::attention_receipts::Handled;
@@ -58,6 +59,7 @@ use crate::services::built_in_setup;
 use crate::services::built_in_skills;
 use crate::services::fast_responses::acknowledge;
 use crate::services::live_runs::spent;
+use crate::services::secrets::global_provider;
 use crate::services::workspace_policy::{self, new_project_policy};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -82,6 +84,7 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/agents/{id}",
             get(get_agent).patch(patch_agent).delete(delete_agent),
         )
+        .route("/api/agents/{id}/identity", get(agent_identity))
         .route("/api/agents/{id}/pause", post(agent_pause))
         .route("/api/agents/{id}/resume", post(agent_resume))
         .route("/api/agents/{id}/clear-error", post(agent_clear_error))
@@ -1482,6 +1485,14 @@ pub(crate) async fn hire(
             tracing::error!(agent_id = %agent.id, %err, "the budget of a new agent was not set");
         }
     }
+    // It gets one with its first run otherwise.
+    let key = match global_provider(&state.config) {
+        Ok(provider) => identity_of(&state.store, &provider, &agent).await.map(drop),
+        Err(err) => Err(err.to_string()),
+    };
+    if let Err(err) = key {
+        tracing::warn!(agent_id = %agent.id, %err, "a new agent has no key yet");
+    }
     let entity = ("agent", agent.id);
     note_change(state, actor, cid, "agent.created", entity, &json!({})).await;
     Ok(agent)
@@ -1496,6 +1507,26 @@ async fn get_agent(
     let agent = fetch_agent(&state.store, id).await?;
     actor.require_company(agent.company_id)?;
     ok(agent_value(&actor, &agent)?)
+}
+
+/// The public half of the key of an agent, or null when it has none yet.
+pub(crate) async fn agent_identity(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    actor.require_company(agent.company_id)?;
+    let saved = state.store.agent_identity(id).await?;
+    ok(saved.map_or(Value::Null, |saved| {
+        json!({
+            "algorithm": saved.identity.algorithm,
+            "keyId": saved.identity.key_id,
+            "publicKeyPem": saved.identity.public_key_pem,
+            "createdAt": saved.identity.created_at,
+        })
+    }))
 }
 
 async fn agent_me(State(state): State<AppState>, actor: Actor) -> JsonResult {

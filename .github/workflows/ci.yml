@@ -316,6 +316,10 @@ jobs:
         run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib git_
       - name: Terminal tests
         run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib terminal
+      - name: Agent key tests
+        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib agent_key
+      - name: Codex tests
+        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib vendor::codex
       - name: Domain tests
         run: cargo test --no-fail-fast -j 8 -p paperclip-domain
       - name: Remaining server unit tests

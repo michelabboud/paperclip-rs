@@ -1590,6 +1590,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["get"],
         "Tool runtime health summary",
     ),
+    (
+        "/api/agents/{id}/identity",
+        &["get"],
+        "Public key with which an agent shows that it is itself",
+    ),
     ("/api/agents/{id}/pause", &["post"], "Pause an agent"),
     ("/api/agents/{id}/resume", &["post"], "Resume an agent"),
     (

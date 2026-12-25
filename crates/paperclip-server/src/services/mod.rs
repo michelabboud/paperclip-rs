@@ -8,6 +8,7 @@ pub mod agent_file_copies;
 pub(crate) mod agent_file_edits;
 pub(crate) mod agent_files;
 pub(crate) mod agent_first_files;
+pub(crate) mod agent_identity;
 pub(crate) mod agent_instructions;
 pub(crate) mod agent_observability;
 pub(crate) mod agent_pictures;

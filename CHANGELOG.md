@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Each agent has a key pair of its own (Ed25519) and its program can sign with it
+  (`PAPERCLIP_AGENT_PRIVATE_KEY`). `GET /agents/{id}/identity` shows the public half.
 - A company can have the programs of its agents tell a service what they do: Claude Code
   and Codex send prompts, answers and tools as OpenTelemetry to Braintrust or to any OTLP
   receiver (`/companies/{id}/observability`, with `/status` and `/test`). It says what of

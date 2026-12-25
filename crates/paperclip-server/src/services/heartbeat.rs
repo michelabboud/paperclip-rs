@@ -38,6 +38,7 @@ use crate::routes_routine_offers;
 use crate::services::account_requests;
 use crate::services::agent_accounts::Ready;
 use crate::services::agent_file_copies;
+use crate::services::agent_identity;
 use crate::services::agent_observability;
 use crate::services::automation_guidance;
 use crate::services::bar_guidance;
@@ -1727,6 +1728,10 @@ async fn prepare_heartbeat_execution(
             &mut ctx.env,
         )
         .await;
+    }
+    // Last, so that no setting takes its place.
+    if resolved.is_ok() {
+        resolved = agent_identity::give(store, provider.as_ref(), &agent, &mut ctx).await;
     }
     if let Err(message) = resolved {
         let settled = store
