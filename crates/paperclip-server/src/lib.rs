@@ -55,6 +55,7 @@ pub mod routes_chat_bootstrap;
 pub mod routes_chat_reads;
 pub mod routes_cimd;
 pub mod routes_company_artifacts_feedback;
+pub mod routes_company_import;
 pub mod routes_company_overview;
 pub mod routes_company_search;
 pub mod routes_connection_intents;
@@ -76,6 +77,7 @@ pub mod routes_feedback_reads;
 pub mod routes_feedback_votes;
 pub mod routes_folders;
 pub mod routes_github_oauth;
+pub mod routes_import_transfers;
 pub mod routes_inbox_agent_policy;
 pub mod routes_inbox_mine;
 pub mod routes_instance_lifecycle;
@@ -242,6 +244,8 @@ pub struct AppState {
     /// ssrf-guarded client; tests assign a fake after
     /// `AppState::new` (skill_scan injection precedent).
     pub arcade_http: std::sync::Arc<dyn routes_tool_arcade::ArcadeHttp>,
+    /// What is brought in from packages now.
+    pub(crate) imports: std::sync::Arc<services::import_jobs::ImportJobs>,
     /// Who has the plans behind connections looked up now.
     pub plan_looks: services::subscriptions::PlanLooks,
     /// The programs with which people sign in to their plans now.
@@ -368,6 +372,7 @@ impl AppState {
             arcade_http: std::sync::Arc::new(routes_tool_arcade::SsrfArcadeHttp::new(
                 arcade_allow_private,
             )),
+            imports: Default::default(),
             plan_looks: Default::default(),
             sign_ins: Default::default(),
             plan_limits: Default::default(),
@@ -572,6 +577,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_case_documents::routes())
         .merge(routes_case_annotations::routes())
         .merge(routes_portability::routes())
+        .merge(routes_company_import::routes())
+        .merge(routes_import_transfers::routes())
         .merge(routes_skills::routes())
         .merge(routes_skill_policy::routes())
         .merge(routes_skill_sources::routes())
@@ -3617,6 +3624,46 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/exports/preview",
         &["post"],
         "Preview a company export",
+    ),
+    (
+        "/api/companies/import",
+        &["post"],
+        "Bring in a company from a package, also as a new one",
+    ),
+    (
+        "/api/companies/import/preview",
+        &["post"],
+        "Show what a package would bring in",
+    ),
+    (
+        "/api/companies/import/jobs/{jobId}",
+        &["get"],
+        "See what became of an import",
+    ),
+    (
+        "/api/companies/import/transfers",
+        &["post"],
+        "Begin to upload a package in parts, or go on with it",
+    ),
+    (
+        "/api/companies/import/transfers/{id}",
+        &["get"],
+        "See which parts of a package are still missing",
+    ),
+    (
+        "/api/companies/import/transfers/{id}/parts/{position}",
+        &["put"],
+        "Upload one part of a package",
+    ),
+    (
+        "/api/companies/import/transfers/{id}/preview",
+        &["post"],
+        "Show what an uploaded package would bring in",
+    ),
+    (
+        "/api/companies/import/transfers/{id}/apply",
+        &["post"],
+        "Bring in an uploaded package",
     ),
     (
         "/api/companies/{cid}/imports/preview",

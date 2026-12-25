@@ -47,13 +47,17 @@ pub mod external_objects;
 pub mod fast_responses;
 pub mod feedback_votes;
 pub mod grant_renewal;
+pub mod import_transfers;
+pub mod imported_tasks;
 pub mod inbox_agents;
 mod instance_log;
 pub mod issue_privacy;
 pub mod link_previews;
 pub mod live_runs;
+pub mod loops;
 pub mod managed_agent_profiles;
 pub mod model_calls;
+pub mod new_companies;
 pub mod outside_agents;
 pub mod plan_sign_ins;
 pub mod plan_splits;
@@ -864,6 +868,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0177_plan_sign_ins",
         include_str!("../migrations/0177_plan_sign_ins.sql"),
+    ),
+    (
+        "0178_import_transfers",
+        include_str!("../migrations/0178_import_transfers.sql"),
     ),
 ];
 
@@ -2177,36 +2185,8 @@ impl Store {
             }
             other => StoreError::Database(other),
         })?;
-        if let Some((owner, grants)) = owner_setup {
-            sqlx::query(
-                "INSERT INTO company_memberships (id, company_id, principal_type, principal_id,
-                 status, membership_role, created_at, updated_at)
-                 VALUES (?, ?, 'user', ?, 'active', 'owner', ?, ?)",
-            )
-            .bind(new_id().to_string())
-            .bind(&company_id)
-            .bind(owner)
-            .bind(&stamp)
-            .bind(&stamp)
-            .execute(&mut *tx)
-            .await?;
-            let granted_by = (owner != "local-board").then_some(owner);
-            for grant in grants {
-                sqlx::query(
-                    "INSERT INTO principal_permission_grants (id, company_id, principal_type,
-                     principal_id, permission_key, scope, granted_by_user_id, created_at, updated_at)
-                     VALUES (?, ?, 'user', ?, ?, NULL, ?, ?, ?)",
-                )
-                .bind(new_id().to_string())
-                .bind(&company_id)
-                .bind(owner)
-                .bind(grant)
-                .bind(granted_by)
-                .bind(&stamp)
-                .bind(&stamp)
-                .execute(&mut *tx)
-                .await?;
-            }
+        if let Some(owner) = owner_setup {
+            Self::insert_owner_on(&mut tx, &company_id, owner, &stamp).await?;
         }
         tx.commit().await?;
         self.get_company(id).await
@@ -2690,6 +2670,35 @@ impl Store {
         issue_inputs: &[Value],
         secret_ciphertexts: &std::collections::BTreeMap<String, String>,
     ) -> StoreResult<Value> {
+        let brought = new_companies::Brought {
+            agents: inputs,
+            projects: project_inputs,
+            goals: goal_inputs,
+            issues: issue_inputs,
+            parts: None,
+            ciphertexts: secret_ciphertexts,
+            transfer: None,
+        };
+        self.import_all(company_id, None, scope, &brought).await
+    }
+
+    /// The same, also for a company that is made in the same transaction.
+    pub(crate) async fn import_all(
+        &self,
+        company_id: Uuid,
+        new: Option<&new_companies::NewCompany<'_>>,
+        scope: &resource_visibility::ReadScope,
+        brought: &new_companies::Brought<'_>,
+    ) -> StoreResult<Value> {
+        let &new_companies::Brought {
+            agents: inputs,
+            projects: project_inputs,
+            goals: goal_inputs,
+            issues: issue_inputs,
+            parts,
+            ciphertexts: secret_ciphertexts,
+            transfer,
+        } = brought;
         fn slugify(input: &str) -> String {
             let mut slug = String::with_capacity(input.len());
             let mut last_was_dash = true;
@@ -2916,6 +2925,9 @@ impl Store {
         }
 
         let mut tx = self.begin_write().await?;
+        if let Some(new) = new {
+            Self::insert_new_company_on(&mut tx, new).await?;
+        }
         let company = sqlx::query("SELECT id FROM companies WHERE id = ?")
             .bind(company_id.to_string())
             .fetch_optional(&mut *tx)
@@ -3098,11 +3110,15 @@ impl Store {
                 adapter_config["env"] = Value::Object(env_out);
             }
 
+            let is_paused = input.get("paused").and_then(Value::as_bool) == Some(true);
             let status = if input.get("pending_approval").and_then(Value::as_bool) == Some(true) {
                 AgentStatus::PendingApproval.as_str()
+            } else if is_paused {
+                AgentStatus::Paused.as_str()
             } else {
                 AgentStatus::Idle.as_str()
             };
+            let is_paused = status == AgentStatus::Paused.as_str();
             let adapter_type = input
                 .get("adapter_type")
                 .and_then(Value::as_str)
@@ -3125,7 +3141,7 @@ impl Store {
             let appearance = Appearance::parse(&input["appearance"])
                 .map_or_else(Appearance::random, |sent| sent.character());
             sqlx::query(
-                "INSERT INTO agents (id, company_id, name, role, title, status, adapter_type, adapter_config, runtime_config, permissions, budget_monthly_cents, capabilities, appearance, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO agents (id, company_id, name, role, title, status, pause_reason, paused_at, adapter_type, adapter_config, runtime_config, permissions, budget_monthly_cents, capabilities, appearance, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&agent_id)
             .bind(company_id.to_string())
@@ -3133,6 +3149,8 @@ impl Store {
             .bind(role.as_str())
             .bind(input.get("title").and_then(Value::as_str))
             .bind(status)
+            .bind(is_paused.then_some("import"))
+            .bind(is_paused.then_some(stamp.as_str()))
             .bind(adapter_type)
             .bind(adapter_config.to_string())
             .bind(runtime_config.to_string())
@@ -3807,7 +3825,15 @@ impl Store {
         // stay NULL/skipped silently here (route warned);
         // the only in-tx abort is an unresolved skip target.
         let mut issue_results: Vec<Value> = Vec::with_capacity(issue_inputs.len());
+        let mut routine_results: Vec<Value> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
         if !issue_inputs.is_empty() {
+            let mut contents = match parts {
+                Some(parts) => {
+                    Some(imported_tasks::Contents::of(&mut tx, company_id, parts, &stamp).await?)
+                }
+                None => None,
+            };
             // Only projects the caller may read can be matched by name.
             let project_rows =
                 readable_projects_tx(&mut tx, company_id, scope, "id, name, goal_id").await?;
@@ -3934,6 +3960,16 @@ impl Store {
                                 Some("pending_approval") | Some("terminated")
                             )
                         });
+                    if input["routine"].is_object() {
+                        let Some(contents) = &mut contents else {
+                            return Err(invalid(format!(
+                                "issue_inputs[{index}] repeats, and nobody says who brings it in"
+                            )));
+                        };
+                        let place = (project_id, assignee_agent_id);
+                        routine_results.push(contents.put_routine(&mut tx, input, place).await?);
+                        continue;
+                    }
                     // Step 3: goal derive (project goal NULL
                     // wins; projectless takes the earliest goal).
                     let goal_id: Option<Uuid> = match project_id {
@@ -4085,6 +4121,9 @@ impl Store {
                         .await?;
                     }
                 }
+                if let (Some(contents), "created") = (&mut contents, result_action) {
+                    contents.put(&mut tx, issue_uuid, input).await?;
+                }
                 issue_ids_by_slug
                     .entry(slug.clone())
                     .or_insert_with(|| issue_uuid.to_string());
@@ -4093,13 +4132,15 @@ impl Store {
                     "slug": slug, "id": issue_uuid, "title": title, "action": result_action,
                 }));
             }
+            if let Some(contents) = contents {
+                warnings = contents.warnings();
+            }
             // Step 7: parent second pass (batch map only).
             // Edges are accepted in listed order; an edge that
             // would close a cycle through already-accepted
             // edges, a self-parent, or an unknown slug stays
             // NULL silently here (route already warned).
-            let mut accepted_parents: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
+            let mut above = loops::Above::default();
             for (_slug, issue_uuid, index, _created_by) in &created_issues {
                 let input = &issue_inputs[*index];
                 let Some(parent_slug) = input.get("parent_slug").and_then(Value::as_str) else {
@@ -4112,52 +4153,24 @@ impl Store {
                 if *parent_id == issue_id {
                     continue;
                 }
-                let mut cursor = parent_id.clone();
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let mut would_cycle = false;
-                loop {
-                    if cursor == issue_id {
-                        would_cycle = true;
-                        break;
-                    }
-                    if !seen.insert(cursor.clone()) {
-                        break;
-                    }
-                    match accepted_parents.get(&cursor) {
-                        Some(next) => cursor = next.clone(),
-                        None => break,
-                    }
-                }
-                if would_cycle {
-                    continue;
-                }
-                accepted_parents.insert(issue_id, parent_id.clone());
+                above.put(parent_id, &issue_id);
             }
-            for (child_id, parent_id) in &accepted_parents {
+            let top_down = above.from_top();
+            for (child_id, parent_id) in &top_down {
                 sqlx::query(
                     "UPDATE issues SET parent_id = ?, privacy_parent_issue_id = ? \
                      WHERE id = ? AND company_id = ?",
                 )
-                .bind(parent_id)
-                .bind(parent_id)
-                .bind(child_id)
+                .bind((*parent_id).to_owned())
+                .bind((*parent_id).to_owned())
+                .bind((*child_id).to_owned())
                 .bind(company_id.to_string())
                 .execute(&mut *tx)
                 .await?;
             }
             // Nothing opens up under private work: once every link
             // is set, take each child under its parent, top down.
-            let mut top_down: Vec<(usize, &String, &String)> = accepted_parents
-                .iter()
-                .map(|(child_id, parent_id)| {
-                    let above = std::iter::successors(Some(parent_id), |id| {
-                        accepted_parents.get(id.as_str())
-                    });
-                    (above.count(), child_id, parent_id)
-                })
-                .collect();
-            top_down.sort();
-            for (_, child_id, parent_id) in top_down {
+            for (child_id, parent_id) in top_down {
                 resource_visibility::inherit_privacy_on(
                     &mut tx,
                     company_id,
@@ -4172,11 +4185,9 @@ impl Store {
             // (blocker -> blocked) is `blocks` direction,
             // mirroring `create_issue_in_tx`. Self, missing,
             // duplicate, and cycle-closing edges skip silently.
-            let mut blocks_forward: std::collections::HashMap<String, Vec<String>> =
-                std::collections::HashMap::new();
             let mut seen_edges: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
-            let mut accepted_edges: Vec<(String, String, Option<String>)> = Vec::new();
+            let (mut edges, mut creators) = (Vec::new(), Vec::new());
             for (_slug, issue_uuid, index, created_by) in &created_issues {
                 let input = &issue_inputs[*index];
                 let Some(list) = input.get("blocked_by_slugs").and_then(Value::as_array) else {
@@ -4197,39 +4208,15 @@ impl Store {
                     if !seen_edges.insert(pair.clone()) {
                         continue;
                     }
-                    // Cycle iff blocked reaches blocker through
-                    // already-accepted forward edges.
-                    let mut stack: Vec<String> = vec![blocked_id.clone()];
-                    let mut seen: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
-                    let mut would_cycle = false;
-                    while let Some(node) = stack.pop() {
-                        if node == *blocker_id {
-                            would_cycle = true;
-                            break;
-                        }
-                        if !seen.insert(node.clone()) {
-                            continue;
-                        }
-                        if let Some(next) = blocks_forward.get(&node) {
-                            stack.extend(next.iter().cloned());
-                        }
-                    }
-                    if would_cycle {
-                        continue;
-                    }
-                    blocks_forward
-                        .entry(blocker_id.clone())
-                        .or_default()
-                        .push(blocked_id.clone());
-                    accepted_edges.push((
-                        blocker_id.clone(),
-                        blocked_id.clone(),
-                        created_by.clone(),
-                    ));
+                    edges.push(pair);
+                    creators.push(created_by);
                 }
             }
-            for (blocker_id, blocked_id, edge_created_by) in &accepted_edges {
+            let mut before = loops::Before::along(&edges);
+            for ((blocker_id, blocked_id), edge_created_by) in edges.iter().zip(creators) {
+                if !before.put(blocker_id, blocked_id)? {
+                    continue;
+                }
                 sqlx::query(
                     "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, \
                      type, created_by_agent_id, created_by_user_id, created_at, updated_at) \
@@ -4298,10 +4285,13 @@ impl Store {
             )
             .await?;
         }
+        if let Some(transfer) = transfer {
+            import_transfers::complete_on(&mut tx, transfer, company_id).await?;
+        }
         tx.commit().await?;
         Ok(serde_json::json!({
             "agents": results, "projects": project_results, "goals": goal_results,
-            "issues": issue_results,
+            "issues": issue_results, "routines": routine_results, "warnings": warnings,
         }))
     }
 

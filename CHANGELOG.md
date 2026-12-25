@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Tasks that are brought in from a package keep their labels, documents and
+  results, and those that repeat become routines. They do not fill the inbox of
+  whoever brings them in.
+- Schedules of routines keep to steps of days (`*/2`), which were passed over
+  before, and when a day of the month and one of the week are named, both have to
+  match.
+- Large packages are uploaded in parts. After a broken connection the upload goes
+  on where it stopped, and nothing comes in twice.
+- An administrator can make a new company from a package, and members can bring
+  one into theirs. It may be a zip file (`PAPERCLIP_IMPORT_ZIP_MAX_BYTES`, 256 MB
+  by default), and the work can go on after the request was answered. Only some
+  files of it can be chosen, and its agents can be left paused.
 - Agents, projects and tasks can be brought in from a package of files as the
   original writes it (`COMPANY.md` and what belongs to it). Agents that are
   brought in begin with their instructions, and with their heartbeat off.

@@ -15,9 +15,9 @@
 //! deferred loud 422). Phase 19 A2 adds the import issues wave
 //! on the same routes (`issues[]` manifest entries, preview
 //! `issuePlans` unconditional create, single-tx apply via
-//! `import_apply_atomic` issue inputs; export issues and the
-//! recurring/labels/documents/workProducts/attachments/monitor
-//! sub-shapes stay deferred loud per contract 5.2 pins 2/6).
+//! `import_apply_atomic` issue inputs; export issues stays
+//! deferred loud). P82 adds what tasks have besides their texts,
+//! and routines for those that repeat (`services/imported_tasks.rs`).
 //!
 //! Gate for every route: board (after `require_company`) or a
 //! same-company CEO agent (upstream `assertSameCompanyCeoAgentOrBoard`,
@@ -30,33 +30,54 @@
 //! reads use existing `get_company` / `list_agents` /
 //! `get_agent_permissions` ops only. No migration (contract S4).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::routing::{get, post};
 use base64::Engine;
+use paperclip_db::imported_tasks::TaskParts;
+use paperclip_db::loops::{Above, Before};
+use paperclip_db::new_companies::{Brought, NewCompany};
 use paperclip_domain::appearance::Appearance;
 use paperclip_domain::{Agent, AgentRole, AgentStatus, Company};
 use serde_json::{Map, Value, json};
+use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_access::{assert_company_permission, grants_for_human_role};
 use crate::routes_agent_instructions::reads_instructions;
+use crate::routes_company_import::{read_json, require_open, show};
+use crate::routes_issues::board_user_id;
 use crate::services::agent_accounts::{self, Named};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::Owner;
-use crate::services::company_package::{self, clean_path};
+use crate::services::authorization::issue_creator;
+use crate::services::built_in_skills;
+use crate::services::company_package::{self, MOST_WARNINGS, clean_path};
+use crate::services::imported_tasks::{Reads, Rules, colors, repeats};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
 /// How long a name may be that a slug is made of.
 const LONGEST_NAME: usize = 1000;
+/// What may be sent to the routes of one company, as in TS. Packages that are
+/// larger go to `/api/companies/import`.
+const LARGEST_IMPORT: usize = 10 * 1024 * 1024;
+/// How much of the files a preview shows.
+const MOST_SHOWN: usize = 32 * 1024 * 1024;
+/// What a company is called when nobody says it.
+const USUAL_NAME: &str = "Imported Company";
+/// How often a number is tried after a name that is taken.
+const TRIES: usize = 10_000;
 /// How much new agents of one import begin with, all together.
 const MOST_FIRST_BYTES: usize = 64 * 1024 * 1024;
 
@@ -72,6 +93,11 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/companies/{cid}/exports/preview",
             post(post_export_preview),
         )
+        .merge(imports())
+}
+
+fn imports() -> axum::Router<AppState> {
+    axum::Router::new()
         .route(
             "/api/companies/{cid}/imports/preview",
             post(post_import_preview),
@@ -80,6 +106,7 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/companies/{cid}/imports/apply",
             post(post_import_apply),
         )
+        .layer(DefaultBodyLimit::max(LARGEST_IMPORT))
 }
 
 fn ok(value: Value) -> JsonResult {
@@ -354,30 +381,45 @@ pub(crate) fn is_credential_header_value(text: &str) -> bool {
     }
 }
 
-/// Recursive default-deny scrub; `path` names keys only.
+/// Where something is in settings. It only becomes a text when somebody is
+/// told, as keys may be long and have much below them.
+#[derive(Clone, Copy)]
+enum Place<'p> {
+    Top,
+    Key(&'p Place<'p>, &'p str),
+    At(&'p Place<'p>, usize),
+}
+
+impl std::fmt::Display for Place<'_> {
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Top => Ok(()),
+            Self::Key(Self::Top, key) => to.write_str(key),
+            Self::Key(above, key) => write!(to, "{above}.{key}"),
+            Self::At(above, index) => write!(to, "{above}[{index}]"),
+        }
+    }
+}
+
+/// Recursive default-deny scrub; it tells of keys only.
 /// `pub(crate)` for the Phase 11 teams-install override scrub.
-pub(crate) fn scrub_value(
-    value: &Value,
-    path: &str,
-    scope: &str,
-    warnings: &mut Vec<String>,
-) -> Value {
+pub(crate) fn scrub_value(value: &Value, scope: &str, warnings: &mut Vec<String>) -> Value {
+    scrub_below(value, Place::Top, scope, warnings)
+}
+
+fn scrub_below(value: &Value, path: Place<'_>, scope: &str, warnings: &mut Vec<String>) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = Map::new();
             for (key, val) in map {
-                let child_path = if path.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{path}.{key}")
-                };
+                let child_path = Place::Key(&path, key);
                 if carries_material(val) && is_credential_key(key) {
                     warnings.push(format!(
                         "{scope} field \"{child_path}\" was redacted from the export because it looks like credential material."
                     ));
                     out.insert(key.clone(), Value::Null);
                 } else {
-                    out.insert(key.clone(), scrub_value(val, &child_path, scope, warnings));
+                    out.insert(key.clone(), scrub_below(val, child_path, scope, warnings));
                 }
             }
             Value::Object(out)
@@ -386,7 +428,7 @@ pub(crate) fn scrub_value(
             let mut out = Vec::with_capacity(items.len());
             let mut pending = ArgvPending::None;
             for (index, item) in items.iter().enumerate() {
-                let child_path = format!("{path}[{index}]");
+                let child_path = Place::At(&path, index);
                 // Separate-arg forms: `--token value` and
                 // `-H "Authorization: …"` put the credential in the
                 // NEXT entry, which carries no key of its own.
@@ -425,7 +467,7 @@ pub(crate) fn scrub_value(
                 if let Value::String(text) = item {
                     pending = bare_flag_pending(text);
                 }
-                out.push(scrub_value(item, &child_path, scope, warnings));
+                out.push(scrub_below(item, child_path, scope, warnings));
             }
             Value::Array(out)
         }
@@ -435,19 +477,19 @@ pub(crate) fn scrub_value(
 
 /// First credential-shaped key path carrying material (preview
 /// reject walker; errors name keys, never values).
-fn find_credential_key(value: &Value, path: &str) -> Option<String> {
+fn find_credential_key(value: &Value) -> Option<String> {
+    credential_below(value, Place::Top)
+}
+
+fn credential_below(value: &Value, path: Place<'_>) -> Option<String> {
     match value {
         Value::Object(map) => {
             for (key, val) in map {
-                let child_path = if path.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{path}.{key}")
-                };
+                let child_path = Place::Key(&path, key);
                 if carries_material(val) && is_credential_key(key) {
-                    return Some(child_path);
+                    return Some(child_path.to_string());
                 }
-                if let Some(found) = find_credential_key(val, &child_path) {
+                if let Some(found) = credential_below(val, child_path) {
                     return Some(found);
                 }
             }
@@ -456,7 +498,7 @@ fn find_credential_key(value: &Value, path: &str) -> Option<String> {
         Value::Array(items) => {
             let mut pending = ArgvPending::None;
             for (index, item) in items.iter().enumerate() {
-                let child_path = format!("{path}[{index}]");
+                let child_path = Place::At(&path, index);
                 // Mirror of the scrub walker's separate-arg forms.
                 let redact_pending = match pending {
                     ArgvPending::CredentialValue => carries_material(item),
@@ -467,7 +509,7 @@ fn find_credential_key(value: &Value, path: &str) -> Option<String> {
                 };
                 pending = ArgvPending::None;
                 if redact_pending {
-                    return Some(child_path);
+                    return Some(child_path.to_string());
                 }
                 if let Value::String(text) = item
                     && let Some(flag) = text
@@ -477,12 +519,12 @@ fn find_credential_key(value: &Value, path: &str) -> Option<String> {
                         .map(|(flag, _)| flag)
                     && is_credential_key(flag)
                 {
-                    return Some(child_path);
+                    return Some(child_path.to_string());
                 }
                 if let Value::String(text) = item {
                     pending = bare_flag_pending(text);
                 }
-                if let Some(found) = find_credential_key(item, &child_path) {
+                if let Some(found) = credential_below(item, child_path) {
                     return Some(found);
                 }
             }
@@ -938,15 +980,10 @@ async fn build_export(
             &mut warnings,
         ));
         let dropped = drop_top_level_adapter_keys(&agent.adapter_config, &slug, &mut warnings);
-        let adapter_config = scrub_value(
-            &dropped,
-            "",
-            &format!("{scope} adapterConfig"),
-            &mut warnings,
-        );
+        let adapter_config =
+            scrub_value(&dropped, &format!("{scope} adapterConfig"), &mut warnings);
         let runtime_config = scrub_value(
             &agent.runtime_config,
-            "",
             &format!("{scope} runtimeConfig"),
             &mut warnings,
         );
@@ -957,7 +994,6 @@ async fn build_export(
             .map_err(ApiError::from)?;
         let permissions = scrub_value(
             &permissions_raw,
-            "",
             &format!("{scope} permissions"),
             &mut warnings,
         );
@@ -1152,16 +1188,59 @@ fn decode_file_entry(entry: &Value) -> Option<String> {
     }
 }
 
-/// A manifest that is sent as such: `body.manifest`, else a
-/// `manifest.json` inline file (string or base64). Without one, the
-/// files are read as a package (`services::company_package`).
-fn preview_manifest(body: &Value, files: &Map<String, Value>) -> Option<Value> {
-    if let Some(manifest) = body.get("manifest").filter(|sent| !sent.is_null()) {
-        return Some(manifest.clone());
+/// The `manifest.json` among the files (string or base64), when it can be read.
+/// It is measured like a request, as it says little and may become much.
+fn manifest_in(files: &Map<String, Value>) -> Result<Option<Value>, ApiError> {
+    let Some(text) = files.get("manifest.json").and_then(decode_file_entry) else {
+        return Ok(None);
+    };
+    match read_json(text.as_bytes()) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(err @ ApiError::PayloadTooLarge(_)) => Err(err),
+        Err(_) => Ok(None),
     }
-    let entry = files.get("manifest.json")?;
-    let text = decode_file_entry(entry)?;
-    serde_json::from_str(&text).ok()
+}
+
+/// What is in the files that somebody sent.
+struct Found {
+    files: Map<String, Value>,
+    /// Only when there is one, or a package.
+    manifest: Option<Value>,
+    warnings: Vec<String>,
+    is_package: bool,
+}
+
+/// Find the manifest: the one that was sent beside the files, else the one among
+/// them, else what a package says (`services::company_package`). Much may be in
+/// it, so it blocks.
+fn find_manifest(
+    sent: Option<Value>,
+    files: Map<String, Value>,
+    chosen: Option<&BTreeSet<String>>,
+) -> Result<Found, ApiError> {
+    let manifest = match sent {
+        Some(sent) => Some(sent),
+        None => manifest_in(&files)?,
+    };
+    if manifest.is_some() || !company_package::is_package(&files) {
+        return Ok(Found {
+            files,
+            manifest,
+            warnings: Vec::new(),
+            is_package: false,
+        });
+    }
+    let files = match chosen {
+        Some(chosen) => company_package::only(files, chosen),
+        None => files,
+    };
+    let package = company_package::read(&files, chosen)?;
+    Ok(Found {
+        files,
+        manifest: Some(package.manifest),
+        warnings: package.warnings,
+        is_package: true,
+    })
 }
 
 /// Shared preview validation (Phase 10 S4 preview + Phase 11 S4
@@ -1180,6 +1259,8 @@ struct ImportValidation {
     project_plans: Vec<Value>,
     goal_plans: Vec<Value>,
     issue_plans: Vec<Value>,
+    /// The rules of each of those plans, or null when it is done once.
+    issue_rules: Vec<Value>,
 }
 
 /// Trimmed non-empty string field of a manifest entry.
@@ -1310,7 +1391,8 @@ fn check_first_files(
         let own = texts.get(slug).into_iter().flatten();
         let own = own.map(|(_, content)| *content);
         let main = clean_path(agent["path"].as_str().unwrap_or_default());
-        let all = own.chain(files.get(&main));
+        let is_own = main.starts_with(&format!("agents/{slug}/"));
+        let all = own.chain(files.get(&main).filter(|_| !is_own));
         bytes += all.filter_map(Value::as_str).map(str::len).sum::<usize>();
         if bytes > MOST_FIRST_BYTES {
             return Err(ApiError::validation(format!(
@@ -1435,34 +1517,165 @@ async fn take_unused_back(state: &AppState, written: Vec<(Owner, FirstFiles)>) {
     }
 }
 
-async fn validate_import(
+/// Where a package goes.
+pub(crate) enum Target {
+    Existing(Box<Company>),
+    /// Its id is chosen beforehand, as secrets are encrypted for it.
+    New {
+        id: Uuid,
+        name: Option<String>,
+    },
+}
+
+impl Target {
+    fn id(&self) -> Uuid {
+        match self {
+            Self::Existing(company) => company.id,
+            Self::New { id, .. } => *id,
+        }
+    }
+
+    /// Whether new agents wait until somebody lets them in. Whoever makes a
+    /// company with them has just done so.
+    fn asks_first(&self) -> bool {
+        match self {
+            Self::Existing(company) => company.require_board_approval_for_new_agents,
+            Self::New { .. } => false,
+        }
+    }
+}
+
+/// Where somebody wants a package to go, when they may do that.
+pub(crate) async fn target_of(
     state: &AppState,
     actor: &Actor,
-    company: &Company,
-    body: &Value,
+    body: &mut Value,
     for_apply: bool,
-) -> Result<ImportValidation, ApiError> {
-    let company_id = company.id;
-    let Some(object) = body.as_object() else {
+) -> Result<Target, ApiError> {
+    let target = &body["target"];
+    match target["mode"].as_str() {
+        Some("new_company") => {
+            actor.require_instance_admin()?;
+            let name = &target["newCompanyName"];
+            if !name.is_null() && !name.is_string() {
+                return Err(ApiError::validation("target.newCompanyName must be a text"));
+            }
+            let name = trimmed_string(target, "newCompanyName");
+            // There is nothing in it that could be replaced.
+            if body["collisionStrategy"] == "replace" {
+                body["collisionStrategy"] = json!("rename");
+            }
+            let id = Uuid::new_v4();
+            Ok(Target::New { id, name })
+        }
+        Some("existing_company") => {
+            let id = target["companyId"].as_str().map(Uuid::parse_str);
+            let Some(Ok(id)) = id else {
+                return Err(ApiError::validation("target.companyId must be an id"));
+            };
+            require_importer(state, actor, id, for_apply).await?;
+            if body["collisionStrategy"] == "replace" {
+                return Err(ApiError::validation(
+                    "What is in a company is not replaced here. Choose rename or skip.",
+                ));
+            }
+            let company = state.store.get_company(id).await?;
+            Ok(Target::Existing(Box::new(company)))
+        }
+        _ => Err(ApiError::validation(
+            "target.mode must be new_company or existing_company",
+        )),
+    }
+}
+
+/// See that somebody may look at what would come of an import, or do it.
+async fn require_importer(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    for_apply: bool,
+) -> Result<(), ApiError> {
+    actor.require_company(company)?;
+    actor.require_board()?;
+    if for_apply {
+        // It makes agents. Different from TS, which does not ask people.
+        assert_company_permission(state, actor, company, "agents:create").await?;
+    }
+    Ok(())
+}
+
+/// The routes of one company only bring something into that one (TS safe
+/// import).
+fn require_own_target(body: &Value, company: Uuid) -> Result<(), ApiError> {
+    if !body.is_object() {
         return Err(ApiError::validation(
             "import preview body must be an object",
         ));
-    };
-    // Route-level pins (upstream safe-import route, companies.ts
-    // :1145-1160): target must be this company, replace forbidden.
-    let target = object.get("target");
-    let target_company = target
-        .and_then(|t| t.get("companyId"))
-        .and_then(Value::as_str);
-    let target_mode = target.and_then(|t| t.get("mode")).and_then(Value::as_str);
-    if target_mode != Some("existing_company")
-        || target_company != Some(company_id.to_string().as_str())
-    {
+    }
+    let target = &body["target"];
+    if target["mode"] != "existing_company" || target["companyId"] != company.to_string() {
         return Err(ApiError::forbidden(
             "Safe import route can only target the route company",
         ));
     }
-    let collision_strategy = match object.get("collisionStrategy") {
+    Ok(())
+}
+
+/// What a new company is called: as somebody said, or as its package says.
+async fn new_name(
+    state: &AppState,
+    given: Option<&str>,
+    manifest: &Value,
+) -> Result<String, ApiError> {
+    let said = || {
+        trimmed_string(&manifest["company"], "name")
+            .or_else(|| trimmed_string(&manifest["source"], "companyName"))
+            .unwrap_or_else(|| USUAL_NAME.to_owned())
+    };
+    let name = given.map_or_else(said, str::to_owned);
+    if name.len() > LONGEST_NAME {
+        return Err(ApiError::validation(format!(
+            "The name of the company has more than {LONGEST_NAME} bytes"
+        )));
+    }
+    if given.is_some() {
+        return Ok(name);
+    }
+    let all = state.store.list_companies().await?;
+    let taken: HashSet<_> = all
+        .iter()
+        .map(|one| one.name.trim().to_lowercase())
+        .collect();
+    let numbered = (2..TRIES).map(|number| format!("{name} ({number})"));
+    let mut names = std::iter::once(name.clone()).chain(numbered);
+    let free = names.find(|name| !taken.contains(&name.to_lowercase()));
+    // Two companies may have one name.
+    Ok(free.unwrap_or(name))
+}
+
+/// The files that somebody chose of a package.
+fn chosen_files(said: &Value) -> Result<Option<BTreeSet<String>>, ApiError> {
+    if said.is_null() {
+        return Ok(None);
+    }
+    let all = said.as_array().and_then(|all| {
+        let paths = all.iter().map(|path| path.as_str().map(clean_path));
+        paths.collect::<Option<BTreeSet<_>>>()
+    });
+    let all = all.ok_or_else(|| ApiError::validation("selectedFiles must be a list of paths"))?;
+    Ok(Some(all))
+}
+
+/// The files are taken out of what was sent, as they may be large.
+async fn validate_import(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    body: &mut Value,
+) -> Result<ImportValidation, ApiError> {
+    let sent_files = body.pointer_mut("/source/files").map(Value::take);
+    let body = &*body;
+    let collision_strategy = match body.get("collisionStrategy") {
         None | Some(Value::Null) => "rename".to_owned(),
         Some(Value::String(text)) if text == "replace" => {
             return Err(ApiError::forbidden(
@@ -1482,7 +1695,7 @@ async fn validate_import(
 
     // Include resolution: bounded preview plans agents +
     // projects (Phase 12 S5 wave 2) + goals (Phase 18 Z2) +
-    // issues (Phase 19 A2); skills stays deferred loud.
+    // issues (Phase 19 A2); skills are only warned about.
     // Export keeps its own deferred pin.
     let mut include = json!({
         "company": true,
@@ -1492,7 +1705,7 @@ async fn validate_import(
         "issues": false,
         "skills": false,
     });
-    if let Some(requested) = object.get("include").and_then(Value::as_object) {
+    if let Some(requested) = body.get("include").and_then(Value::as_object) {
         for (key, value) in requested {
             match key.as_str() {
                 "company" | "agents" | "projects" | "goals" | "issues" => match value.as_bool() {
@@ -1503,9 +1716,7 @@ async fn validate_import(
                 },
                 "skills" => {
                     if value.as_bool() == Some(true) {
-                        errors.push(format!(
-                            "include.{key} import planning is deferred in the bounded portability slice"
-                        ));
+                        warnings.push("Skills are not brought in yet.".to_owned());
                     }
                 }
                 other => errors.push(format!("unknown include field \"{other}\"")),
@@ -1519,9 +1730,9 @@ async fn validate_import(
     let mut files = Map::new();
     match source.get("type").and_then(Value::as_str) {
         Some("inline") => {
-            match source.get("files").and_then(Value::as_object) {
-                Some(map) => files = map.clone(),
-                None => errors.push("Import source files must be an inline file map.".to_owned()),
+            match sent_files {
+                Some(Value::Object(sent)) => files = sent,
+                _ => errors.push("Import source files must be an inline file map.".to_owned()),
             }
             if let Some(expected) = source.get("expectedFileCount").and_then(Value::as_i64) {
                 let received = files.len() as i64;
@@ -1561,15 +1772,20 @@ async fn validate_import(
     }
 
     let root = source.get("rootPath").and_then(Value::as_str);
-    let mut files = company_package::from_root(files, root);
-    let mut manifest = preview_manifest(body, &files);
-    if manifest.is_none() && company_package::is_package(&files) {
-        // Much may be in it.
-        let read = move || company_package::read(&files).map(|package| (package, files));
-        let (package, back) = blocking(read).await?;
-        files = back;
-        warnings.extend(package.warnings);
-        manifest = Some(package.manifest);
+    let files = company_package::from_root(files, root);
+    let sent = body.get("manifest").filter(|sent| !sent.is_null()).cloned();
+    let chosen = chosen_files(&body["selectedFiles"])?;
+    let chooses = chosen.is_some();
+    let finds = move || find_manifest(sent, files, chosen.as_ref());
+    let Found {
+        files,
+        manifest,
+        warnings: more,
+        is_package,
+    } = blocking(finds).await?;
+    warnings.extend(more);
+    if manifest.is_some() && chooses && !is_package {
+        errors.push("Only the files of a package with a COMPANY.md can be chosen.".to_owned());
     }
     if manifest.is_none() {
         errors.push(
@@ -1590,10 +1806,7 @@ async fn validate_import(
     // every agent adapterConfig/adapterOverrides, recursive, no
     // allowlist; any secret_ref/user_secret_ref binding anywhere in
     // the manifest is instance-local and travels nowhere.
-    let overrides = object
-        .get("adapterOverrides")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let overrides = body.get("adapterOverrides").cloned().unwrap_or(Value::Null);
     for agent in &manifest_agents {
         let slug = agent
             .get("slug")
@@ -1602,7 +1815,7 @@ async fn validate_import(
             .to_owned();
         for field in ["adapterConfig", "runtimeConfig", "permissions", "metadata"] {
             if let Some(value) = agent.get(field)
-                && let Some(found) = find_credential_key(value, "")
+                && let Some(found) = find_credential_key(value)
             {
                 errors.push(format!(
                     "Agent \"{slug}\" {field} contains credential-shaped field \"{found}\"; remove credential material before import."
@@ -1645,7 +1858,7 @@ async fn validate_import(
             .as_object()
             .and_then(|map| map.get(&slug))
             .and_then(|entry| entry.get("adapterConfig"))
-            .and_then(|value| find_credential_key(value, ""))
+            .and_then(find_credential_key)
         {
             errors.push(format!(
                 "Agent \"{slug}\" adapterOverrides.adapterConfig contains credential-shaped field \"{found}\"; remove credential material before import."
@@ -1700,7 +1913,7 @@ async fn validate_import(
 
     // Selection + collision plans against existing company agents.
     // Apply is deferred: plans describe intent only, nothing writes.
-    let selection: Option<Vec<String>> = match object.get("agents") {
+    let selection: Option<HashSet<String>> = match body.get("agents") {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) if text == "all" => None,
         Some(Value::Array(items)) => Some(
@@ -1724,7 +1937,7 @@ async fn validate_import(
         .iter()
         .map(|agent| (agent_slug(agent), agent.id))
         .collect();
-    let name_overrides: HashMap<String, String> = object
+    let name_overrides: HashMap<String, String> = body
         .get("nameOverrides")
         .and_then(Value::as_object)
         .map(|map| {
@@ -2065,13 +2278,14 @@ async fn validate_import(
     // Issue plans (Phase 19 A2, contract 5.2 pins 1-2):
     // EVERY manifest issue is an unconditional `create` (no
     // lookup, no collision check; `skip` never emitted).
-    // Recurring issues ALSO push a loud deferred error so
-    // apply aborts 422 with zero writes (A19-7 default).
+    // Those that repeat become routines; what is wrong with their
+    // rules is an error, so that apply aborts 422 with zero writes.
     // agent_safe policy errors carry the exact upstream
     // strings. `nameOverrides` apply AFTER the loop (Rust
     // projects/goals precedent; recorded divergence from the
     // upstream dead-loop no-op, A19-5).
     let mut issue_plans: Vec<Value> = Vec::new();
+    let mut repeated = Vec::new();
     if include["issues"].as_bool() == Some(true) {
         let manifest_issues = manifest_value["issues"].as_array();
         for entry in manifest_issues.into_iter().flatten() {
@@ -2081,13 +2295,10 @@ async fn validate_import(
                 continue;
             }
             let title = trimmed_string(entry, "title").unwrap_or_else(|| slug.clone());
-            let recurring = entry.get("recurring").and_then(Value::as_bool) == Some(true)
-                || entry.get("routine").is_some_and(|v| !v.is_null())
-                || entry.get("legacyRecurrence").is_some_and(|v| !v.is_null());
+            let recurring = repeats(entry);
             if recurring {
-                errors.push(format!(
-                    "Issue \"{slug}\" routine import is deferred in the bounded portability slice"
-                ));
+                let planned = name_overrides.get(&slug).unwrap_or(&title).clone();
+                repeated.push((issue_plans.len(), entry.clone(), slug.clone(), planned));
             }
             if entry
                 .get("executionWorkspaceSettings")
@@ -2104,23 +2315,6 @@ async fn validate_import(
                 errors.push(format!(
                     "Safe import does not allow task {slug} assigneeAdapterOverrides."
                 ));
-            }
-            if let Some(triggers) = entry
-                .get("routine")
-                .and_then(|routine| routine.get("triggers"))
-                .and_then(Value::as_array)
-            {
-                for trigger in triggers {
-                    let kind = trigger
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if kind != "schedule" {
-                        errors.push(format!(
-                            "Safe import does not allow routine task {slug} {kind} triggers."
-                        ));
-                    }
-                }
             }
             issue_plans.push(json!({
                 "slug": slug,
@@ -2146,13 +2340,18 @@ async fn validate_import(
             }
         }
     }
-    if !for_apply {
-        warnings.push(
-            "Import apply is deferred in the bounded portability slice; this preview writes nothing."
-                .to_owned(),
-        );
-    }
-
+    let mut issue_rules = vec![Value::Null; issue_plans.len()];
+    // Looking for when each is due takes a while.
+    let reads = move || {
+        let mut rules = Rules::default();
+        for (at, entry, slug, planned) in repeated {
+            issue_rules[at] = rules.read(&entry, &slug, &planned);
+        }
+        Ok((issue_rules, rules))
+    };
+    let (issue_rules, rules) = blocking(reads).await?;
+    errors.extend(rules.errors);
+    warnings.extend(rules.warnings);
     Ok(ImportValidation {
         errors,
         warnings,
@@ -2165,6 +2364,7 @@ async fn validate_import(
         project_plans,
         goal_plans,
         issue_plans,
+        issue_rules,
     })
 }
 
@@ -2172,25 +2372,86 @@ async fn post_import_preview(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
-    Json(body): Json<Value>,
-) -> JsonResult {
+    sent: Bytes,
+) -> Result<Response, ApiError> {
+    require_open(&state.config)?;
     let company_id = path_uuid(&cid)?;
     let company =
         require_board_or_company_ceo(&state, &actor, company_id, "company imports").await?;
-    let validation = validate_import(&state, &actor, &company, &body, false).await?;
+    let room = state.imports.room()?;
+    let target = Target::Existing(Box::new(company));
+    let shows = async move {
+        let body = blocking(move || read_json(&sent)).await?;
+        require_own_target(&body, company_id)?;
+        show(&state, &actor, &target, body, room).await
+    };
+    to_the_end(shows).await
+}
+
+/// Tell only as many as somebody can read.
+fn few(warnings: &mut Vec<String>) {
+    let more = warnings.len().saturating_sub(MOST_WARNINGS);
+    if more > 0 {
+        warnings.truncate(MOST_WARNINGS);
+        warnings.push(format!("{more} more warnings are left out."));
+    }
+}
+
+/// Leave out what is in files as soon as all together are too large to be shown.
+/// Their names stay, as somebody may choose some of them. Tells how many it were.
+fn shorten(files: &mut Map<String, Value>) -> usize {
+    let (mut shown, mut left_out) = (0, 0);
+    for content in files.values_mut() {
+        let text = content.as_str().or_else(|| content["data"].as_str());
+        let size = text.map_or(0, str::len);
+        if shown + size > MOST_SHOWN {
+            *content = json!("");
+            left_out += 1;
+        } else {
+            shown += size;
+        }
+    }
+    left_out
+}
+
+/// What would come of an import. It writes nothing.
+pub(crate) async fn preview_of(
+    state: &AppState,
+    actor: &Actor,
+    target: &Target,
+    body: &mut Value,
+) -> Result<Value, ApiError> {
+    let mut validation = validate_import(state, actor, target.id(), body).await?;
+    let (id, name, action) = match target {
+        Target::Existing(company) => {
+            let id = json!(company.id.to_string());
+            (id, company.name.clone(), "none")
+        }
+        Target::New { name, .. } => {
+            let name = new_name(state, name.as_deref(), &validation.manifest).await?;
+            (Value::Null, name, "create")
+        }
+    };
+    few(&mut validation.warnings);
     let env_inputs = validation
         .manifest
         .get("envInputs")
         .cloned()
         .unwrap_or_else(|| json!([]));
+    let more = shorten(&mut validation.files);
+    if more > 0 {
+        validation.warnings.push(format!(
+            "{more} files are too large to be shown here, and look empty. They come along as they are."
+        ));
+    }
     let mut told = json!({
         "include": validation.include,
-        "targetCompanyId": company.id.to_string(),
-        "targetCompanyName": company.name,
+        "targetCompanyId": id,
+        "targetCompanyName": name,
         "collisionStrategy": validation.collision_strategy,
         "selectedAgentSlugs": validation.selected_slugs,
         "plan": {
-            "companyAction": "none",
+            "companyAction": action,
             "agentPlans": validation.agent_plans,
             "projectPlans": validation.project_plans,
             "goalPlans": validation.goal_plans,
@@ -2203,7 +2464,7 @@ async fn post_import_preview(
     // These are large, and `json!` would copy them.
     told["manifest"] = validation.manifest;
     told["files"] = Value::Object(validation.files);
-    ok(told)
+    Ok(told)
 }
 
 // -- import apply (Phase 11 S4 bounded core) ---------------------------------
@@ -2328,7 +2589,7 @@ struct PreparedImport {
 async fn prepare_import(
     state: &AppState,
     actor: &Actor,
-    company: &Company,
+    (company, asks_first): (Uuid, bool),
     manifest: &Value,
     overrides: &Value,
     secret_values: &Map<String, Value>,
@@ -2342,8 +2603,10 @@ async fn prepare_import(
     include_goals: bool,
     goal_plans: &[Value],
     include_issues: bool,
-    issue_plans: &[Value],
+    (issue_plans, issue_rules): (&[Value], &[Value]),
+    files: &Map<String, Value>,
 ) -> Result<PreparedImport, ApiError> {
+    let picked: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let mut warnings: Vec<String> = Vec::new();
     let mut missing_required: Vec<String> = Vec::new();
     let mut ciphertexts: BTreeMap<String, String> = BTreeMap::new();
@@ -2357,7 +2620,7 @@ async fn prepare_import(
             .get("agentSlug")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if !selected.iter().any(|want| want == slug) {
+        if !picked.contains(slug) {
             continue;
         }
         if input.get("portability").and_then(Value::as_str) == Some("system_dependent") {
@@ -2382,7 +2645,7 @@ async fn prepare_import(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        if !selected.iter().any(|want| want == &slug) {
+        if !picked.contains(slug.as_str()) {
             continue;
         }
         let override_entry = overrides
@@ -2430,7 +2693,6 @@ async fn prepare_import(
             drop_top_level_adapter_keys(&Value::Object(adapter_config), &slug, &mut warnings);
         let scrubbed_config = scrub_value(
             &dropped_config,
-            "",
             &format!("Agent {slug} adapterConfig"),
             &mut warnings,
         );
@@ -2463,7 +2725,7 @@ async fn prepare_import(
             .and_then(Value::as_str)
             .map(str::to_owned);
         if let Some(target) = &reports_to_slug
-            && !selected.iter().any(|want| want == target)
+            && !picked.contains(target.as_str())
             && !existing_slugs.contains(target)
         {
             warnings.push(format!(
@@ -2502,7 +2764,7 @@ async fn prepare_import(
                 "secret" => {
                     let slot = format!("{slug}\u{1}{key}");
                     let ciphertext = provider
-                        .encrypt(&company.id.to_string(), &value)
+                        .encrypt(&company.to_string(), &value)
                         .map_err(|err| ApiError::internal(err.to_string()))?;
                     ciphertexts.insert(slot.clone(), ciphertext);
                     env_bindings.insert(key, json!({"kind": "secret", "secret_key": slot}));
@@ -2570,7 +2832,7 @@ async fn prepare_import(
             "budget_monthly_cents": agent.get("budgetMonthlyCents").and_then(Value::as_i64).unwrap_or(0),
             "env_bindings": Value::Object(env_bindings),
             "reports_to_slug": reports_to_slug,
-            "pending_approval": company.require_board_approval_for_new_agents,
+            "pending_approval": asks_first,
             "collision_strategy": collision_strategy,
             "created_by_user_id": created_by,
         }));
@@ -2661,7 +2923,7 @@ async fn prepare_import(
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned);
             if let Some(lead_slug) = &lead_agent_slug
-                && !selected.iter().any(|want| want == lead_slug)
+                && !picked.contains(lead_slug.as_str())
                 && !existing_slugs.contains(lead_slug)
             {
                 warnings.push(format!(
@@ -2732,7 +2994,7 @@ async fn prepare_import(
                     "secret" => {
                         let slot = format!("project:{slug}\u{1}{key}");
                         let ciphertext = provider
-                            .encrypt(&company.id.to_string(), &value)
+                            .encrypt(&company.to_string(), &value)
                             .map_err(|err| ApiError::internal(err.to_string()))?;
                         ciphertexts.insert(slot.clone(), ciphertext);
                         env_bindings.insert(key, json!({"kind": "secret", "secret_key": slot}));
@@ -2873,11 +3135,10 @@ async fn prepare_import(
             }
         }
         let readable =
-            crate::services::authorization::readable_projects(&state.store, actor, company.id)
-                .await?;
+            crate::services::authorization::readable_projects(&state.store, actor, company).await?;
         for project in state
             .store
-            .list_projects(company.id)
+            .list_projects(company)
             .await
             .map_err(ApiError::from)?
             .into_iter()
@@ -2893,7 +3154,7 @@ async fn prepare_import(
         }
         for goal in state
             .store
-            .list_goals(company.id)
+            .list_goals(company)
             .await
             .map_err(ApiError::from)?
         {
@@ -2982,7 +3243,7 @@ async fn prepare_import(
                 project_refs.push(reference.to_owned());
             }
             if let Some(owner) = &owner_agent_slug
-                && !selected.iter().any(|want| want == owner)
+                && !picked.contains(owner.as_str())
                 && !existing_slugs.contains(owner)
             {
                 warnings.push(format!(
@@ -3053,15 +3314,17 @@ async fn prepare_import(
         let mut existing_agent_status: HashMap<String, String> = HashMap::new();
         for agent in state
             .store
-            .list_agents(company.id)
+            .list_agents(company)
             .await
             .map_err(ApiError::from)?
         {
             existing_agent_status.insert(agent_slug(&agent), enum_string(&agent.status));
         }
-        let batch_issue_slugs: HashSet<String> = issue_plans
-            .iter()
-            .filter_map(|plan| plan.get("slug").and_then(Value::as_str).map(str::to_owned))
+        // Those that repeat are no tasks, so that nothing waits for them.
+        let once = issue_plans.iter().zip(issue_rules);
+        let once = once.filter(|(_, rules)| rules.is_null());
+        let batch_issue_slugs: HashSet<String> = once
+            .filter_map(|(plan, _)| plan.get("slug").and_then(Value::as_str).map(str::to_owned))
             .collect();
         // Workspace keys minted by THIS apply's projects
         // section, per project manifest slug (create plans
@@ -3122,10 +3385,17 @@ async fn prepare_import(
         // Accepted-edge state mirroring the store passes
         // (listed order; edges that would close a cycle
         // through already-accepted edges warn-and-skip).
-        let mut accepted_parents: HashMap<String, String> = HashMap::new();
-        let mut accepted_blocks: HashSet<(String, String)> = HashSet::new();
-        let mut blocks_forward: HashMap<String, Vec<String>> = HashMap::new();
-        for plan in issue_plans {
+        let slugs: Vec<_> = manifest_issues.iter().map(manifest_issue_slug).collect();
+        let mut blocks: Vec<(&str, &str)> = Vec::new();
+        for (entry, slug) in manifest_issues.iter().zip(&slugs) {
+            let blockers = entry["blockedBy"].as_array().into_iter().flatten();
+            let blockers = blockers.filter_map(Value::as_str).map(str::trim);
+            let blockers = blockers.filter(|blocker| batch_issue_slugs.contains(*blocker));
+            blocks.extend(blockers.map(|blocker| (blocker, slug.as_str())));
+        }
+        let (mut above, mut before) = (Above::default(), Before::along(&blocks));
+        let mut reads = Reads::from(files);
+        for (plan, rules) in issue_plans.iter().zip(issue_rules) {
             let slug = plan
                 .get("slug")
                 .and_then(Value::as_str)
@@ -3178,7 +3448,7 @@ async fn prepare_import(
             }
             let mut assignee_resolved = false;
             if let Some(assignee) = &assignee_slug {
-                if selected.iter().any(|want| want == assignee) {
+                if picked.contains(assignee.as_str()) {
                     assignee_resolved = true;
                 } else if let Some(agent_status) = existing_agent_status.get(assignee) {
                     if agent_status == "pending_approval" || agent_status == "terminated" {
@@ -3189,6 +3459,24 @@ async fn prepare_import(
                         assignee_resolved = true;
                     }
                 }
+            }
+            if rules.is_object() {
+                if !assignee_resolved {
+                    warnings.push(format!(
+                        "Routine {slug} was imported without an assignee and will stay paused until one is set."
+                    ));
+                }
+                issue_inputs.push(json!({
+                    "slug": slug,
+                    "title": planned_title,
+                    "action": "create",
+                    "description": description,
+                    "priority": priority,
+                    "project_manifest_slug": project_slug,
+                    "assignee_agent_slug": assignee_slug,
+                    "routine": rules,
+                }));
+                continue;
             }
             if status.as_deref() == Some("in_progress") && !assignee_resolved {
                 warnings.push(format!(
@@ -3204,32 +3492,10 @@ async fn prepare_import(
                     warnings.push(format!(
                         "Task {slug} parent {parent} was skipped because that task was not imported."
                     ));
-                } else {
-                    let mut cursor = parent.clone();
-                    let mut seen: HashSet<String> = HashSet::new();
-                    let mut would_cycle = false;
-                    loop {
-                        if cursor == slug {
-                            would_cycle = true;
-                            break;
-                        }
-                        if !seen.insert(cursor.clone()) {
-                            break;
-                        }
-                        match accepted_parents.get(&cursor) {
-                            Some(next) => cursor = next.clone(),
-                            None => break,
-                        }
-                    }
-                    if would_cycle {
-                        warnings.push(format!(
-                            "Task {slug} parent {parent} was skipped because it would create a parent cycle."
-                        ));
-                    } else {
-                        accepted_parents
-                            .entry(slug.clone())
-                            .or_insert_with(|| parent.clone());
-                    }
+                } else if !above.put(parent, &slug) {
+                    warnings.push(format!(
+                        "Task {slug} parent {parent} was skipped because it would create a parent cycle."
+                    ));
                 }
             }
             for blocker in &blocked_by {
@@ -3242,82 +3508,14 @@ async fn prepare_import(
                     ));
                     continue;
                 }
-                let mut stack: Vec<String> = vec![slug.clone()];
-                let mut seen: HashSet<String> = HashSet::new();
-                let mut would_cycle = false;
-                while let Some(node) = stack.pop() {
-                    if &node == blocker {
-                        would_cycle = true;
-                        break;
-                    }
-                    if !seen.insert(node.clone()) {
-                        continue;
-                    }
-                    if let Some(next) = blocks_forward.get(&node) {
-                        stack.extend(next.iter().cloned());
-                    }
-                }
-                if would_cycle {
+                if !before.put(blocker, &slug)? {
                     warnings.push(format!(
                         "Task {slug} blocker {blocker} was skipped because it would create a blocking cycle."
                     ));
-                    continue;
-                }
-                if accepted_blocks.insert((blocker.clone(), slug.clone())) {
-                    blocks_forward
-                        .entry(blocker.clone())
-                        .or_default()
-                        .push(slug.clone());
                 }
             }
-            // Pin-6 deferred sub-shapes: loud warnings, the
-            // issue still creates, zero rows for the shape.
-            let mut labels = deduped_strings(entry.get("labelNames"));
-            if let Some(ids) = entry.get("labelIds").and_then(Value::as_array) {
-                for item in ids {
-                    let text = match item {
-                        Value::String(text) => {
-                            let text = text.trim();
-                            if text.is_empty() {
-                                None
-                            } else {
-                                Some(text.to_owned())
-                            }
-                        }
-                        Value::Null => None,
-                        other => Some(other.to_string()),
-                    };
-                    if let Some(text) = text
-                        && !labels.iter().any(|seen| seen == &text)
-                    {
-                        labels.push(text);
-                    }
-                }
-            }
-            if !labels.is_empty() {
-                warnings.push(format!(
-                    "Task \"{slug}\" labels ({}) were not imported because issue labels are deferred in the bounded portability slice.",
-                    labels.join(", ")
-                ));
-            }
-            if entry
-                .get("documents")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty())
-            {
-                warnings.push(format!(
-                    "Task \"{slug}\" documents were not imported because issue documents are deferred in the bounded portability slice."
-                ));
-            }
-            if entry
-                .get("workProducts")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty())
-            {
-                warnings.push(format!(
-                    "Task \"{slug}\" work products were not imported because issue work products are deferred in the bounded portability slice."
-                ));
-            }
+            // Files do not come along yet: loud warnings, the
+            // issue still creates.
             if let Some(attachments) = entry.get("attachments").and_then(Value::as_array) {
                 for attachment in attachments {
                     let name = attachment
@@ -3329,11 +3527,6 @@ async fn prepare_import(
                         "Task \"{slug}\" attachment {name} was skipped because attachment import is deferred in the bounded portability slice."
                     ));
                 }
-            }
-            if entry.get("monitor").is_some_and(|v| !v.is_null()) {
-                warnings.push(format!(
-                    "Task \"{slug}\" monitor was not imported because issue monitors are deferred in the bounded portability slice."
-                ));
             }
             // Preserved timestamps (pin 1): only valid RFC3339
             // values travel; invalid-with-warning (upstream
@@ -3371,7 +3564,7 @@ async fn prepare_import(
                     let author_agent_slug = trimmed_string(comment, "authorAgentSlug")
                         .or_else(|| trimmed_string(comment, "author_agent_slug"));
                     if let Some(author) = &author_agent_slug
-                        && !selected.iter().any(|want| want == author)
+                        && !picked.contains(author.as_str())
                         && !existing_slugs.contains(author)
                     {
                         warnings.push(format!(
@@ -3408,7 +3601,7 @@ async fn prepare_import(
                     }));
                 }
             }
-            issue_inputs.push(json!({
+            let mut input = json!({
                 "slug": slug,
                 "title": planned_title,
                 "action": "create",
@@ -3421,15 +3614,12 @@ async fn prepare_import(
                 "assignee_agent_slug": assignee_slug.map(Value::String).unwrap_or(Value::Null),
                 "parent_slug": parent_slug.map(Value::String).unwrap_or(Value::Null),
                 "blocked_by_slugs": blocked_by,
-                "labels": labels,
-                "documents": entry.get("documents").cloned().unwrap_or_else(|| json!([])),
-                "work_products": entry.get("workProducts").cloned().unwrap_or_else(|| json!([])),
-                "attachments": entry.get("attachments").cloned().unwrap_or_else(|| json!([])),
-                "monitor": entry.get("monitor").cloned().unwrap_or(Value::Null),
                 "timestamps": Value::Object(timestamps),
                 "comments": comments_out,
                 "created_by_user_id": created_by,
-            }));
+            });
+            reads.put(&mut input, entry, &mut warnings);
+            issue_inputs.push(input);
         }
     }
     Ok(PreparedImport {
@@ -3455,33 +3645,73 @@ async fn post_import_apply(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
-    Json(body): Json<Value>,
+    sent: Bytes,
 ) -> JsonResult {
-    to_the_end(apply_import(state, actor, cid, body)).await
+    require_open(&state.config)?;
+    let company_id = path_uuid(&cid)?;
+    require_importer(&state, &actor, company_id, true).await?;
+    let company = state.store.get_company(company_id).await?;
+    let room = state.imports.room()?;
+    to_the_end(apply_import(state, actor, company, sent, room)).await
 }
 
-async fn apply_import(state: AppState, actor: Actor, cid: String, body: Value) -> JsonResult {
-    let company_id = path_uuid(&cid)?;
-    actor.require_company(company_id)?;
-    actor.require_board()?;
-    // It makes agents. Different from TS, which does not ask people.
-    crate::routes_access::assert_company_permission(&state, &actor, company_id, "agents:create")
-        .await?;
-    let created_by = match &actor {
-        Actor::Board { user_id, .. } => user_id.to_string(),
-        _ => return Err(ApiError::forbidden("board access required")),
-    };
-    let company = state
-        .store
-        .get_company(company_id)
-        .await
-        .map_err(ApiError::from)?;
+/// The room is free again when it is done.
+async fn apply_import(
+    state: AppState,
+    actor: Actor,
+    company: Company,
+    sent: Bytes,
+    _room: OwnedSemaphorePermit,
+) -> JsonResult {
+    let company_id = company.id;
+    let mut body = blocking(move || read_json(&sent)).await?;
     if body.get("collisionStrategy").and_then(Value::as_str) == Some("replace") {
         return Err(ApiError::validation(
             "Safe import route does not allow replace collision strategy",
         ));
     }
-    let validation = validate_import(&state, &actor, &company, &body, true).await?;
+    require_own_target(&body, company_id)?;
+    let target = Target::Existing(Box::new(company));
+    match bring_in(&state, &actor, target, &mut body, None).await? {
+        Ok(told) => ok(told),
+        Err(errors) => Ok(refused(&errors)),
+    }
+}
+
+/// The answer to an import that cannot be done as it is.
+pub(crate) fn refused(errors: &[String]) -> (StatusCode, Json<Value>) {
+    let told = json!({ "error": errors.join("; "), "errors": errors });
+    (StatusCode::UNPROCESSABLE_ENTITY, Json(told))
+}
+
+/// An object of what was sent, that may also be left out.
+fn sent_map(body: &Value, key: &str) -> Result<Map<String, Value>, ApiError> {
+    match &body[key] {
+        Value::Null => Ok(Map::new()),
+        Value::Object(map) => Ok(map.clone()),
+        _ => Err(ApiError::validation(format!(
+            "{key} must be an object of strings"
+        ))),
+    }
+}
+
+/// Bring a package into a company, or make one with it. Whoever calls this saw
+/// that the actor may do it. Gives back what is wrong with the package when
+/// something is; then nothing was written. The upload that it came in is over
+/// when this is done.
+pub(crate) async fn bring_in(
+    state: &AppState,
+    actor: &Actor,
+    target: Target,
+    body: &mut Value,
+    transfer: Option<Uuid>,
+) -> Result<Result<Value, Vec<String>>, ApiError> {
+    let created_by = match actor {
+        Actor::Board { user_id, .. } => user_id.to_string(),
+        _ => return Err(ApiError::forbidden("board access required")),
+    };
+    let company_id = target.id();
+    let validation = validate_import(state, actor, company_id, body).await?;
     let overrides = body.get("adapterOverrides").cloned().unwrap_or(Value::Null);
     let mut errors = validation.errors.clone();
     errors.extend(apply_extra_errors(
@@ -3490,40 +3720,16 @@ async fn apply_import(state: AppState, actor: Actor, cid: String, body: Value) -
         &validation.selected_slugs,
     ));
     if !errors.is_empty() {
-        let message = errors.join("; ");
-        return Ok((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error": message, "errors": errors})),
-        ));
+        return Ok(Err(errors));
     }
-    let secret_values = match body.get("secretValues") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(map)) => map.clone(),
-        Some(_) => {
-            return Err(ApiError::validation(
-                "secretValues must be an object of strings",
-            ));
-        }
-    };
-    let name_overrides = match body.get("nameOverrides") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(map)) => map.clone(),
-        Some(_) => {
-            return Err(ApiError::validation(
-                "nameOverrides must be an object of strings",
-            ));
-        }
-    };
-    let existing_agents = state
-        .store
-        .list_agents(company_id)
-        .await
-        .map_err(ApiError::from)?;
+    let secret_values = sent_map(body, "secretValues")?;
+    let name_overrides = sent_map(body, "nameOverrides")?;
+    let existing_agents = state.store.list_agents(company_id).await?;
     let existing_slugs: HashSet<String> = existing_agents.iter().map(agent_slug).collect();
     let mut prepared = prepare_import(
-        &state,
-        &actor,
-        &company,
+        state,
+        actor,
+        (company_id, target.asks_first()),
         &validation.manifest,
         &overrides,
         &secret_values,
@@ -3537,59 +3743,81 @@ async fn apply_import(state: AppState, actor: Actor, cid: String, body: Value) -
         validation.include["goals"].as_bool() == Some(true),
         &validation.goal_plans,
         validation.include["issues"].as_bool() == Some(true),
-        &validation.issue_plans,
+        (&validation.issue_plans, &validation.issue_rules),
+        &validation.files,
     )
     .await?;
     if !prepared.missing_required.is_empty() {
-        let message = format!(
+        return Ok(Err(vec![format!(
             "Required environment values are missing: {}",
             prepared.missing_required.join(", ")
-        );
-        return Ok((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error": message, "errors": [message]})),
-        ));
+        )]));
     }
-    let scope = crate::services::authorization::require_read_scope(&actor)?;
-    let written = write_first_files(&state, company_id, &validation, &mut prepared).await?;
-    let applied = state
-        .store
-        .import_apply_atomic(
-            company_id,
-            &scope,
-            &prepared.inputs,
-            &prepared.project_inputs,
-            &prepared.goal_inputs,
-            &prepared.issue_inputs,
-            &prepared.ciphertexts,
-        )
-        .await;
-    take_unused_back(&state, written).await;
+    if body["pauseAutomations"] == true {
+        for input in &mut prepared.inputs {
+            input["paused"] = json!(true);
+        }
+        let routines = prepared.issue_inputs.iter_mut();
+        for input in routines.filter(|input| input["routine"].is_object()) {
+            input["routine"]["status"] = json!("paused");
+        }
+    }
+    let scope = crate::services::authorization::require_read_scope(actor)?;
+    let name = match &target {
+        Target::Existing(company) => company.name.clone(),
+        Target::New { name, .. } => new_name(state, name.as_deref(), &validation.manifest).await?,
+    };
+    let written = write_first_files(state, company_id, &validation, &mut prepared).await?;
+    let (reader, by) = (board_user_id(actor), issue_creator(actor));
+    let colors = colors(&validation.manifest);
+    let brought = Brought {
+        agents: &prepared.inputs,
+        projects: &prepared.project_inputs,
+        goals: &prepared.goal_inputs,
+        issues: &prepared.issue_inputs,
+        parts: Some(TaskParts {
+            colors: &colors,
+            files: &validation.files,
+            by: &by,
+            reader: &reader,
+        }),
+        ciphertexts: &prepared.ciphertexts,
+        transfer,
+    };
+    let applied = match &target {
+        Target::Existing(_) => state.store.import_into(company_id, &scope, &brought).await,
+        Target::New { .. } => {
+            let brings_company = validation.include["company"] == true;
+            let company = &validation.manifest["company"];
+            let description = trimmed_string(company, "description");
+            let new = NewCompany {
+                id: company_id,
+                name: &name,
+                description: description.as_deref().filter(|_| brings_company),
+                needs_approval: brings_company
+                    && company["requireBoardApprovalForNewAgents"] == true,
+                owner: &board_user_id(actor),
+                rights: &grants_for_human_role("owner"),
+            };
+            state.store.import_new_company(&new, &scope, &brought).await
+        }
+    };
+    take_unused_back(state, written).await;
     let applied = applied?;
-    let results: Vec<Value> = applied
-        .get("agents")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let project_results: Vec<Value> = applied
-        .get("projects")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let goal_results: Vec<Value> = applied
-        .get("goals")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let issue_results: Vec<Value> = applied
-        .get("issues")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let is_new = matches!(target, Target::New { .. });
+    if is_new {
+        built_in_skills::company_made();
+    }
+    let results = |kind: &str| applied[kind].as_array().map_or(&[][..], Vec::as_slice);
+    let mut warnings = validation.warnings;
+    warnings.append(&mut prepared.warnings);
+    let more = results("warnings").iter().filter_map(Value::as_str);
+    warnings.extend(more.map(str::to_owned));
+    few(&mut warnings);
     // Activity parity (upstream logs company.imported after apply;
     // failure there never un-commits the import).
     let entity_id = company_id.to_string();
-    let _ = state
+    let logged = state
         .store
         .log_activity(
             company_id,
@@ -3601,64 +3829,52 @@ async fn apply_import(state: AppState, actor: Actor, cid: String, body: Value) -
             None,
             None,
             &json!({
-                "agentCount": results.len(),
-                "projectCount": project_results.len(),
-                "issueCount": issue_results.len(),
-                "companyAction": "none",
+                "include": validation.include,
+                "agentCount": results("agents").len(),
+                "projectCount": results("projects").len(),
+                "issueCount": results("issues").len(),
+                "routineCount": results("routines").len(),
+                "warningCount": warnings.len(),
+                "companyAction": if is_new { "created" } else { "none" },
                 "importMode": "agent_safe",
             }),
         )
         .await;
-    let mut warnings = validation.warnings.clone();
-    warnings.extend(prepared.warnings.clone());
-    let agents_out: Vec<Value> = results
-        .iter()
-        .map(|result| {
+    if let Err(err) = logged {
+        tracing::warn!(company_id = %company_id, %err, "an import is not in the activity");
+    }
+    let shown = |kind: &str, called: &str, plans: &[Value]| -> Vec<Value> {
+        let why = |plan: &Value| Some((plan["slug"].as_str()?.to_owned(), plan["reason"].clone()));
+        let why: HashMap<String, Value> = plans.iter().filter_map(why).collect();
+        let all = results(kind).iter().map(|one| {
+            let reason = one["slug"].as_str().and_then(|slug| why.get(slug));
             json!({
-                "id": result.get("id").cloned().unwrap_or(Value::Null),
-                "name": result.get("name").cloned().unwrap_or(Value::Null),
-                "action": result.get("action").cloned().unwrap_or(Value::Null),
+                "slug": one["slug"],
+                "id": one["id"],
+                (called): one[called],
+                "action": one["action"],
+                "reason": reason,
             })
-        })
-        .collect();
-    let projects_out: Vec<Value> = project_results
-        .iter()
-        .map(|result| {
-            json!({
-                "id": result.get("id").cloned().unwrap_or(Value::Null),
-                "name": result.get("name").cloned().unwrap_or(Value::Null),
-                "action": result.get("action").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect();
-    let goals_out: Vec<Value> = goal_results
-        .iter()
-        .map(|result| {
-            json!({
-                "id": result.get("id").cloned().unwrap_or(Value::Null),
-                "title": result.get("title").cloned().unwrap_or(Value::Null),
-                "action": result.get("action").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect();
-    let issues_out: Vec<Value> = issue_results
-        .iter()
-        .map(|result| {
-            json!({
-                "id": result.get("id").cloned().unwrap_or(Value::Null),
-                "title": result.get("title").cloned().unwrap_or(Value::Null),
-                "action": result.get("action").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect();
-    ok(json!({
-        "companyId": company_id.to_string(),
-        "agents": agents_out,
-        "projects": projects_out,
-        "goals": goals_out,
-        "issues": issues_out,
+        });
+        all.collect()
+    };
+    let env_inputs = &validation.manifest["envInputs"];
+    Ok(Ok(json!({
+        "companyId": entity_id,
+        "company": {
+            "id": entity_id,
+            "name": name,
+            "action": if is_new { "created" } else { "unchanged" },
+        },
+        "agents": shown("agents", "name", &validation.agent_plans),
+        "projects": shown("projects", "name", &validation.project_plans),
+        "goals": shown("goals", "title", &validation.goal_plans),
+        "issues": shown("issues", "title", &validation.issue_plans),
+        "skills": [],
+        "routines": results("routines"),
+        "envInputs": if env_inputs.is_array() { env_inputs.clone() } else { json!([]) },
         "warnings": warnings,
-    }))
+    })))
 }
 
 #[cfg(test)]
@@ -3840,14 +4056,11 @@ mod tests {
             assert!(!is_credential_key(key), "{key} must stay clean");
         }
         let separate = json!({ "args": ["--token", "abc123"] });
-        assert_eq!(
-            find_credential_key(&separate, ""),
-            Some("args[1]".to_owned())
-        );
+        assert_eq!(find_credential_key(&separate), Some("args[1]".to_owned()));
         let header = json!({ "args": ["-H", "Authorization: Bearer [REDACTED]"] });
-        assert_eq!(find_credential_key(&header, ""), Some("args[1]".to_owned()));
+        assert_eq!(find_credential_key(&header), Some("args[1]".to_owned()));
         let plain_header = json!({ "args": ["-H", "X-Custom: v"] });
-        assert_eq!(find_credential_key(&plain_header, ""), None);
+        assert_eq!(find_credential_key(&plain_header), None);
     }
 
     #[tokio::test]
@@ -4440,6 +4653,18 @@ mod tests {
             let named = require_names(&json!({ "agents": names }));
             assert_eq!(named.is_ok(), is_fine, "{names:.60}");
         }
+        // What a preview shows has an end.
+        let half = "x".repeat(MOST_SHOWN / 2 + 1);
+        let mut large = Map::new();
+        for (name, content) in [
+            ("a", json!(half)),
+            ("b", json!({ "data": half })),
+            ("c", json!("y")),
+        ] {
+            large.insert(name.to_owned(), content);
+        }
+        assert_eq!(shorten(&mut large), 1);
+        assert_eq!((&large["b"], &large["c"]), (&json!(""), &json!("y")));
         // One file counts for each agent that begins with it, settings and all.
         let head = format!("---\n{}---\n", "a: 1\n".repeat(200_000));
         let one = Map::from_iter([("x.md".to_owned(), json!(head))]);

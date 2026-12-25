@@ -515,6 +515,24 @@ pub(crate) async fn add_trigger_on(
     new: &NewRoutineTrigger<'_>,
     by: &IssueCreator,
 ) -> StoreResult<(RoutineTrigger, Value)> {
+    let id = insert_trigger_on(conn, company_id, routine_id, new, by).await?;
+    let summary = format!("Created {} trigger", new.kind);
+    let revision = append_on(conn, routine_id, by, &summary).await?;
+    let trigger = trigger_on(conn, id)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("routine trigger {id}")))?;
+    Ok((trigger, revision))
+}
+
+/// The same without a revision, which the caller saves after the last one, as
+/// each holds all of the routine.
+pub(crate) async fn insert_trigger_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    routine_id: Uuid,
+    new: &NewRoutineTrigger<'_>,
+    by: &IssueCreator,
+) -> StoreResult<Uuid> {
     let id = new_id();
     let stamp = fmt_time(now());
     let person = by.user_id.clone().filter(|id| identity_stampable(id));
@@ -574,12 +592,7 @@ pub(crate) async fn add_trigger_on(
         }
         other => StoreError::Database(other),
     })?;
-    let summary = format!("Created {} trigger", new.kind);
-    let revision = append_on(conn, routine_id, by, &summary).await?;
-    let trigger = trigger_on(conn, id)
-        .await?
-        .ok_or_else(|| StoreError::NotFound(format!("routine trigger {id}")))?;
-    Ok((trigger, revision))
+    Ok(id)
 }
 
 impl Store {

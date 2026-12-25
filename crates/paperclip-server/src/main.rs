@@ -304,6 +304,10 @@ async fn main() -> Result<()> {
         state.clone(),
         shutdown.clone(),
     ));
+    workspace_jobs.spawn(paperclip_server::services::import_transfers::watch(
+        state.clone(),
+        shutdown.clone(),
+    ));
     workspace_jobs.spawn(paperclip_server::services::run_services::watch_unused(
         state.store.clone(),
         shutdown.clone(),

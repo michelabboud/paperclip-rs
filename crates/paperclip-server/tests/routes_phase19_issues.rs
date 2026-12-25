@@ -3,8 +3,8 @@
 //! with unconditional-create `issuePlans`, single-tx apply via
 //! the store issues op (resolution, goal derivation, preserved
 //! timestamps, comments, forward parent/blockedBy edges,
-//! warn-and-continue skips, deferred sub-shapes loud), the
-//! recurring abort, the no-op shapes, and export
+//! warn-and-continue skips), the abort for routines whose
+//! rules are wrong, the no-op shapes, and export
 //! `include.issues` staying deferred loud 422. Oneshot +
 //! in-memory SQLite only; fake fixtures; no ports, no network.
 
@@ -247,13 +247,7 @@ async fn preview_issue_plans_shape_recurring_policy_and_non_bool() {
     );
     assert!(
         errors.contains(
-            "Issue \"rec-issue\" routine import is deferred in the bounded portability slice"
-        ),
-        "{errors}"
-    );
-    assert!(
-        errors.contains(
-            "Issue \"hook-issue\" routine import is deferred in the bounded portability slice"
+            "Recurring task rec-issue has a schedule trigger missing cronExpression/timezone."
         ),
         "{errors}"
     );
@@ -299,7 +293,7 @@ async fn preview_issue_plans_shape_recurring_policy_and_non_bool() {
 
 /// Apply create (pin 7 case 1): defaults backlog/medium,
 /// contiguous identifiers ignoring any manifest identifier,
-/// stripped `{id,title,action}` response rows, activity
+/// `{slug,id,title,action,reason}` response rows, activity
 /// `issueCount` pin.
 #[tokio::test]
 async fn apply_issues_create_defaults_identifiers_response_and_activity() {
@@ -338,7 +332,11 @@ async fn apply_issues_create_defaults_identifiers_response_and_activity() {
             .collect();
         let mut sorted = keys.clone();
         sorted.sort_unstable();
-        assert_eq!(sorted, vec!["action", "id", "title"], "{row}");
+        assert_eq!(
+            sorted,
+            vec!["action", "id", "reason", "slug", "title"],
+            "{row}"
+        );
         assert_eq!(row["action"], json!("created"), "{row}");
     }
     assert_eq!(issues_out[0]["title"], json!("First"));
@@ -686,9 +684,9 @@ async fn apply_issues_bad_enums_done_downgrade_and_pending_assignee() {
     );
 }
 
-/// Deferred loud + comments (pin 7 case 8): labels,
-/// documents, workProducts, attachments, and monitor warn
-/// with the exact pin-6 strings while the issue and its
+/// What cannot come along + comments (pin 7 case 8): unknown
+/// ids of labels, documents without a file and attachments
+/// warn while the issue, its other labels and its
 /// comments still import (resolved agent author stays agent;
 /// missing author falls back to system with the warning).
 #[tokio::test]
@@ -731,12 +729,10 @@ async fn apply_issues_deferred_shapes_warn_and_comments_import() {
     assert_eq!(body["issues"][0]["action"], json!("created"), "{body}");
     let warnings = joined(&body, "warnings");
     for expected in [
-        "Task \"shaped\" labels (bug, env, l-9) were not imported because issue labels are deferred in the bounded portability slice.",
-        "Task \"shaped\" documents were not imported because issue documents are deferred in the bounded portability slice.",
-        "Task \"shaped\" work products were not imported because issue work products are deferred in the bounded portability slice.",
+        "Task shaped lost 1 of its labels, as the package only has ids of them that are unknown here.",
+        "Task shaped document doc-1 was skipped because its file is missing from the package: ",
         "Task \"shaped\" attachment a.txt was skipped because attachment import is deferred in the bounded portability slice.",
         "Task \"shaped\" attachment deadbeef was skipped because attachment import is deferred in the bounded portability slice.",
-        "Task \"shaped\" monitor was not imported because issue monitors are deferred in the bounded portability slice.",
         "Comment on task shaped was imported as a system comment because author agent ghost was not imported.",
     ] {
         assert!(warnings.contains(expected), "{expected} in:\n{warnings}");
@@ -744,6 +740,9 @@ async fn apply_issues_deferred_shapes_warn_and_comments_import() {
 
     let issues = issues_of(&store, company.id).await;
     let shaped = issue_by_title(&issues, "Shaped");
+    let labels = store.list_labels(company.id).await.expect("labels");
+    let labels: Vec<_> = labels.iter().map(|label| &label["name"]).collect();
+    assert_eq!(labels, [&json!("bug"), &json!("env")]);
     let boss = store
         .list_agents(company.id)
         .await
@@ -904,7 +903,7 @@ async fn apply_issues_recurring_and_policy_abort_zero_writes() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(
         joined(&body, "errors").contains(
-            "Issue \"rec-issue\" routine import is deferred in the bounded portability slice"
+            "Recurring task rec-issue has a schedule trigger missing cronExpression/timezone."
         ),
         "{body}"
     );
