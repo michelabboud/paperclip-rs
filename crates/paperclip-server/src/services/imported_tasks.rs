@@ -28,6 +28,8 @@ const LONGEST_LABEL: usize = 48;
 const LONGEST_TITLE: usize = 200;
 /// In one package. The next time of each is looked for.
 const MOST_SCHEDULES: usize = 1000;
+/// Of one routine. Each version of it holds all of them.
+const MOST_OF_ONE: usize = 50;
 /// After so many no more times are looked for.
 const ENOUGH_ERRORS: usize = 20;
 /// What only means something where a package was made.
@@ -143,10 +145,15 @@ impl<'a> Reads<'a> {
                     one[key] = json!(usual);
                 }
             }
-            let is_first = one["isPrimary"] == true && first.insert(one["type"].clone());
-            one["isPrimary"] = json!(is_first);
+            let is_main = one["isPrimary"] == true && !first.contains(&one["type"]);
+            one["isPrimary"] = json!(is_main);
             match product_fields(&one) {
-                Some(fields) => products.push(fields),
+                Some(fields) => {
+                    if is_main {
+                        first.insert(one["type"].clone());
+                    }
+                    products.push(fields);
+                }
                 None => wrong += 1,
             }
         }
@@ -207,6 +214,10 @@ impl Rules {
         if title.chars().count() > MAX_ROUTINE_TITLE {
             fails("has a title that is too long for a routine.");
         }
+        let words = entry["description"].as_str().unwrap_or_default();
+        if words.len() > LONGEST_DOCUMENT && words.chars().count() > LONGEST_DOCUMENT {
+            fails("has a text that is too long for a routine.");
+        }
         let defined: Vec<Value> = items(&said["variables"]).cloned().collect();
         let variables = routine_variables::parse_definitions(&defined).and_then(|defined| {
             let description = entry["description"].as_str();
@@ -236,6 +247,12 @@ impl Rules {
                     "Recurring task {slug} {why}; add .paperclip.yaml routines.{slug}.triggers."
                 )),
             }
+        }
+        if triggers.len() > MOST_OF_ONE {
+            self.errors.push(format!(
+                "Recurring task {slug} has more than {MOST_OF_ONE} triggers."
+            ));
+            triggers.clear();
         }
         let mut schedules = Vec::new();
         for trigger in &triggers {
@@ -553,6 +570,12 @@ mod tests {
         let mut rules = Rules::default();
         rules.read(&odd, "daily", &"x".repeat(MAX_ROUTINE_TITLE + 1));
         assert_eq!(rules.errors.len(), 2, "{:?}", rules.errors);
+        let mut long = good.clone();
+        long["description"] = json!("x".repeat(LONGEST_DOCUMENT + 1));
+        long["routine"]["triggers"] = json!(vec![schedule("0 9 * * *", "UTC"); MOST_OF_ONE + 1]);
+        let mut rules = Rules::default();
+        rules.read(&long, "daily", "Daily");
+        assert_eq!(rules.errors.len(), 2, "{:?}", rules.errors);
         let mut rules = Rules::default();
         for _ in 0..=MOST_SCHEDULES {
             rules.read(&good, "daily", "Daily");
@@ -581,6 +604,7 @@ mod tests {
                 { "key": "picture", "path": "c.png" },
             ],
             "workProducts": [
+                product("pull_request", "github", "ftp://example.com/0"),
                 product("pull_request", "github", "https://example.com/1"),
                 product("pull_request", "github", "https://example.com/2"),
                 product("pull_request", "github", "javascript:alert(1)"),

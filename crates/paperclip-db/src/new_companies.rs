@@ -154,7 +154,6 @@ mod tests {
     use paperclip_domain::AgentStatus;
     use serde_json::json;
 
-    use super::imported_tasks::TaskParts;
     use super::*;
 
     #[test]

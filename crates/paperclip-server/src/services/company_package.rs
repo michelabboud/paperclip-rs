@@ -51,7 +51,7 @@ const MOST_INPUTS: usize = 10_000;
 const MOST_SKILL_FILES: usize = 100_000;
 /// How many files the company may name. Each is looked for.
 const MOST_INCLUDES: usize = 10_000;
-const MOST_WARNINGS: usize = 500;
+pub(crate) const MOST_WARNINGS: usize = 500;
 /// Up to here a number of JavaScript is exact.
 const LARGEST_WHOLE: f64 = 9_007_199_254_740_992.0;
 
@@ -976,7 +976,7 @@ pub(crate) fn routine(value: &Value) -> Value {
     let variables = items(&value["variables"]).filter_map(|one| {
         let name = text(&one["name"])?;
         let kind = text(&one["type"]).unwrap_or_else(|| "text".to_owned());
-        let known = ["text", "textarea", "number", "boolean", "select"];
+        let known = ["text", "textarea", "number", "boolean", "select", "date"];
         let usual = &one["defaultValue"];
         let is_plain = usual.is_string() || usual.is_number() || usual.is_boolean();
         known.contains(&kind.as_str()).then(|| {

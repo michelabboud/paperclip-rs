@@ -5,6 +5,9 @@
 - Tasks that are brought in from a package keep their labels, documents and
   results, and those that repeat become routines. They do not fill the inbox of
   whoever brings them in.
+- Schedules of routines keep to steps of days (`*/2`), which were passed over
+  before, and when a day of the month and one of the week are named, both have to
+  match.
 - Large packages are uploaded in parts. After a broken connection the upload goes
   on where it stopped, and nothing comes in twice.
 - An administrator can make a new company from a package, and members can bring

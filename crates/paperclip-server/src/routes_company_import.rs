@@ -700,6 +700,9 @@ routines:
       - kind: schedule
         cronExpression: \"0 9 * * *\"
         timezone: Europe/Berlin
+      - kind: schedule
+        cronExpression: \"0 17 */2 * *\"
+        timezone: UTC
 ";
 
     /// A package whose tasks have all that comes along.
@@ -789,11 +792,17 @@ routines:
         assert_eq!(count("issue_inbox_archives", launch).await, 1);
         assert_eq!(count("issue_inbox_archives", named("after")).await, 1);
         let triggers = store.list_routine_triggers(id(daily)).await.unwrap();
-        let triggers = json!(triggers);
-        assert_eq!(triggers[0]["cronExpression"], "0 9 * * *");
-        assert!(triggers[0]["nextRunAt"].is_string(), "{triggers}");
+        assert_eq!(triggers.len(), 2);
+        for cron in ["0 9 * * *", "0 17 */2 * *"] {
+            let trigger = triggers.iter().find(|one| one["cronExpression"] == cron);
+            assert!(trigger.unwrap()["nextRunAt"].is_string(), "{triggers:?}");
+        }
         let triggers = json!(store.list_routine_triggers(id(weekly)).await.unwrap());
         assert_eq!(triggers[0]["cronExpression"], "30 8 * * 4");
+
+        // However many schedules there are, a version holds the whole of it.
+        let revisions = store.list_routine_revisions(company, id(daily)).await;
+        assert_eq!(revisions.unwrap().len(), 2);
 
         // Once more into the same company, whose labels stay as they are.
         sqlx::query("UPDATE labels SET color = '#00ff00' WHERE name = 'bug'")

@@ -86,19 +86,12 @@ fn fmt_utc(value: OffsetDateTime) -> String {
 // Next-fire computation (dependency-free 5-field cron matcher)
 // ---------------------------------------------------------------------
 
-/// One parsed cron field: the matching upstream values plus whether
-/// the field counts as *restricted* for the dom/dow rule below.
-struct ParsedField {
-    values: BTreeSet<u32>,
-    restricted: bool,
-}
-
 struct ParsedCron {
-    minute: ParsedField,
-    hour: ParsedField,
-    dom: ParsedField,
-    month: ParsedField,
-    dow: ParsedField,
+    minute: BTreeSet<u32>,
+    hour: BTreeSet<u32>,
+    dom: BTreeSet<u32>,
+    month: BTreeSet<u32>,
+    dow: BTreeSet<u32>,
 }
 
 /// Map a raw day-of-week value to upstream numbering (Sun=0); the
@@ -114,7 +107,7 @@ fn normalize_dow(value: u32) -> u32 {
 /// `max` is the inclusive validation bound; for day-of-week that is 7
 /// (Sunday alias), while step expansion caps at 6 so `1/2` stays
 /// Mon/Wed/Fri instead of gaining Sunday via 7.
-fn parse_field(text: &str, min: u32, max: u32, is_dow: bool) -> Option<ParsedField> {
+fn parse_field(text: &str, min: u32, max: u32, is_dow: bool) -> Option<BTreeSet<u32>> {
     if text.is_empty() {
         return None;
     }
@@ -181,10 +174,7 @@ fn parse_field(text: &str, min: u32, max: u32, is_dow: bool) -> Option<ParsedFie
             current = current.checked_add(step)?;
         }
     }
-    // Vixie star flag: a field starting with `*` (`*` or `*/S`) is not
-    // restricted for the dom/dow day rule.
-    let restricted = !(text == "*" || text.starts_with("*/"));
-    Some(ParsedField { values, restricted })
+    Some(values)
 }
 
 /// Far above any real expression; each one is read on every tick.
@@ -207,22 +197,12 @@ fn parse_cron(expression: &str) -> Option<ParsedCron> {
     })
 }
 
-/// Day-of-month / day-of-week rule (Vixie cron): when both fields are
-/// restricted, a day matches when *either* matches; when only one is
-/// restricted, that one decides; two wildcards match every day.
+/// Both the day of the month and that of the week have to match, as in TS. Other
+/// programs take a day when one of them does.
 fn day_matches(cron: &ParsedCron, candidate: OffsetDateTime) -> bool {
-    let dom_match = cron.dom.values.contains(&u32::from(candidate.day()));
     // `time` numbers Sunday as 1; upstream cron numbers it 0.
-    let dow_match = cron
-        .dow
-        .values
-        .contains(&u32::from(candidate.weekday().number_from_sunday() - 1));
-    match (cron.dom.restricted, cron.dow.restricted) {
-        (true, true) => dom_match || dow_match,
-        (true, false) => dom_match,
-        (false, true) => dow_match,
-        (false, false) => true,
-    }
+    let weekday = u32::from(candidate.weekday().number_from_sunday() - 1);
+    cron.dom.contains(&u32::from(candidate.day())) && cron.dow.contains(&weekday)
 }
 
 /// The data of an IANA time zone: the system's own, else the copy built in.
@@ -278,22 +258,21 @@ pub fn next_fire_after(
         let wall = local(&zone, candidate)?;
         let (hour, minute) = (i64::from(wall.hour()), i64::from(wall.minute()));
         let quarter = QUARTER - minute % QUARTER;
-        let step = if !cron.month.values.contains(&(wall.month() as u8 as u32))
-            || !day_matches(&cron, wall)
-        {
-            let left = 24 * 60 - hour * 60 - minute;
-            if left > LONGEST_CHANGE {
-                left - LONGEST_CHANGE
-            } else {
+        let step =
+            if !cron.month.contains(&(wall.month() as u8 as u32)) || !day_matches(&cron, wall) {
+                let left = 24 * 60 - hour * 60 - minute;
+                if left > LONGEST_CHANGE {
+                    left - LONGEST_CHANGE
+                } else {
+                    quarter
+                }
+            } else if !cron.hour.contains(&u32::from(wall.hour())) {
                 quarter
-            }
-        } else if !cron.hour.values.contains(&u32::from(wall.hour())) {
-            quarter
-        } else if !cron.minute.values.contains(&u32::from(wall.minute())) {
-            1
-        } else {
-            return Some(candidate);
-        };
+            } else if !cron.minute.contains(&u32::from(wall.minute())) {
+                1
+            } else {
+                return Some(candidate);
+            };
         candidate += time::Duration::minutes(step);
     }
     None
@@ -803,17 +782,45 @@ mod tests {
     }
 
     #[test]
-    fn dom_and_dow_both_restricted_match_or() {
-        // 15th OR Monday: after Sat Jan 10, Monday Jan 12 beats the 15th.
-        assert_eq!(
-            next("0 9 15 * 1", "2026-01-10T10:00:00Z"),
-            Some(dt("2026-01-12T09:00:00Z"))
-        );
-        // After that Monday slot, the 15th (Thursday) is next.
-        assert_eq!(
-            next("0 9 15 * 1", "2026-01-12T09:00:00Z"),
-            Some(dt("2026-01-15T09:00:00Z"))
-        );
+    fn day_of_month_and_of_week_both_have_to_match() {
+        // The 15th is a Monday in June and in February.
+        for (after, expected) in [
+            ("2026-01-10T10:00:00Z", "2026-06-15T09:00:00Z"),
+            ("2026-06-15T09:00:00Z", "2027-02-15T09:00:00Z"),
+        ] {
+            assert_eq!(next("0 9 15 * 1", after), Some(dt(expected)));
+        }
+    }
+
+    #[test]
+    fn steps_of_days_are_kept() {
+        for (cron, after, expected) in [
+            // Odd days: the 1st, the 3rd and so on.
+            (
+                "0 9 */2 * *",
+                "2026-01-01T09:00:00Z",
+                "2026-01-03T09:00:00Z",
+            ),
+            (
+                "0 9 */2 * *",
+                "2026-01-31T09:00:00Z",
+                "2026-02-01T09:00:00Z",
+            ),
+            // Sunday, Tuesday, Thursday and Saturday; the 1st is a Thursday.
+            (
+                "0 9 * * */2",
+                "2026-01-01T09:00:00Z",
+                "2026-01-03T09:00:00Z",
+            ),
+            // Mondays on odd days: not the 12th, but the 19th.
+            (
+                "0 9 */2 * 1",
+                "2026-01-05T09:00:00Z",
+                "2026-01-19T09:00:00Z",
+            ),
+        ] {
+            assert_eq!(next(cron, after), Some(dt(expected)), "{cron}");
+        }
     }
 
     #[test]
