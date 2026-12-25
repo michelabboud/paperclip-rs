@@ -15,7 +15,8 @@ a new company of it or puts it into one that is there, and can answer at once an
 **Threats.** The package comes from somebody else, and may be large.
 - Somebody makes companies, or puts agents into one that is not theirs. A new company needs an administrator of the server; one that is there needs a member who may make agents.
 - A small file fills the memory. A zip file says how large it gets and is held to that: 512 MiB for one file, four times the largest upload for all. JSON is measured before it
-  is read, and settings are counted while they are read. Two packages are worked on at a time; whoever comes third is asked to try again.
+  is read, also the `manifest.json` in a package, and settings are counted while they are read. Two packages are worked on at a time, also when whoever sent one is gone;
+  whoever comes third is asked to try again. A preview shows 32 MiB of files, and eight of them are in memory until they are read. Who could bring nothing in uploads nothing.
 - Links between tasks are made so that checking them takes forever. Each check only looks at what a link changes, and gives up after ten million steps.
 - Half a company is left when something goes wrong. The company and all that is in it are one change of the database, and the files of its agents are taken away again.
 - Somebody reads the job of another person. For anybody else it is not there.
@@ -37,6 +38,10 @@ a new company of it or puts it into one that is there, and can answer at once an
   from somebody else, and nobody reads each setting of it.
 - **BA-e** Agents of a new company do not wait for an approval, as in the original: whoever makes the company lets them in.
 - **BA-f** The limits of what one package has are higher than in P79, as comments are part of the settings: 250 000 parts and 64 MiB in all files, 256 KiB above one text.
+
+- **BA-g** A zip file has at most 256 MB here unless the operator says otherwise, and 1 GB in the original. All of it is in memory.
+- **BA-h** What a company agreed to about sharing feedback does not come along. Somebody else agreed to it, on another server.
+- **BA-i** The older addresses of one company work the same way now: they take 10 MB, `pauseAutomations`, and a wish for skills, which is a warning and no error any more.
 
 **Known limits.** A job is only known until the server starts again, as in the original. Uploads that are larger than the limit need P81. What an import does not bring in yet is
 in `BACKLOG.md`.

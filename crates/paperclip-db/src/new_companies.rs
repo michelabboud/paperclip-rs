@@ -136,12 +136,17 @@ impl Store {
 mod tests {
     use std::collections::BTreeMap;
 
+    use paperclip_domain::AgentStatus;
     use serde_json::json;
 
     use super::*;
 
-    #[tokio::test]
-    async fn a_company_comes_with_all_that_is_in_it_or_not_at_all() {
+    #[test]
+    fn a_company_comes_with_all_that_is_in_it_or_not_at_all() {
+        sqlx::test_block_on(comes());
+    }
+
+    async fn comes() {
         let store = Store::connect_memory().await.unwrap();
         store.create_company("Moonshot", "MOO").await.unwrap();
         let rights = ["agents:create"];
@@ -178,7 +183,14 @@ mod tests {
         assert!(company.require_board_approval_for_new_agents);
         assert_eq!(company.description.as_deref(), Some("Up"));
         let agents = store.list_agents(first.id).await.unwrap();
-        assert_eq!(agents[0].pause_reason.as_deref(), Some("import"));
+        assert_eq!(agents[0].status, AgentStatus::Paused);
+        let why: Option<String> =
+            sqlx::query_scalar("SELECT pause_reason FROM agents WHERE id = ?")
+                .bind(agents[0].id.to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(why.as_deref(), Some("import"));
         let member = store.find_membership(first.id, "user", "local-board");
         assert_eq!(member.await.unwrap().unwrap()["membershipRole"], "owner");
 

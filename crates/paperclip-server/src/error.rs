@@ -151,6 +151,27 @@ impl ApiError {
         }
     }
 
+    /// What whoever asked is told. What only the operator may know is logged.
+    pub(crate) fn told(&self) -> String {
+        match self {
+            Self::Internal(detail) => {
+                tracing::error!(error = %detail, "internal api error");
+                "internal server error".to_owned()
+            }
+            Self::NotFound(message)
+            | Self::Conflict(message)
+            | Self::Unauthorized(message)
+            | Self::Forbidden(message)
+            | Self::TooManyRequests(message)
+            | Self::PayloadTooLarge(message)
+            | Self::UnsupportedMediaType(message)
+            | Self::Validation(message)
+            | Self::BadRequest(message)
+            | Self::Detailed { message, .. } => message.clone(),
+            Self::IssuePaused { .. } => self.to_string(),
+        }
+    }
+
     pub fn status(&self) -> StatusCode {
         match self {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
@@ -209,10 +230,6 @@ impl IntoResponse for ApiError {
                 .into_response();
         }
         let message = match &self {
-            Self::Internal(detail) => {
-                tracing::error!(error = %detail, "internal api error");
-                "internal server error".to_owned()
-            }
             Self::IssuePaused {
                 gate,
                 show_issue,
@@ -241,16 +258,7 @@ impl IntoResponse for ApiError {
                 )
                     .into_response();
             }
-            Self::NotFound(msg)
-            | Self::Conflict(msg)
-            | Self::Unauthorized(msg)
-            | Self::Forbidden(msg)
-            | Self::TooManyRequests(msg)
-            | Self::PayloadTooLarge(msg)
-            | Self::UnsupportedMediaType(msg)
-            | Self::Validation(msg)
-            | Self::BadRequest(msg) => msg.clone(),
-            Self::Detailed { message, .. } => message.clone(),
+            other => other.told(),
         };
         (status, Json(json!({ "error": message }))).into_response()
     }

@@ -37,6 +37,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::routing::{get, post};
 use base64::Engine;
 use paperclip_db::loops::{Above, Before};
@@ -44,6 +45,7 @@ use paperclip_db::new_companies::{Brought, NewCompany};
 use paperclip_domain::appearance::Appearance;
 use paperclip_domain::{Agent, AgentRole, AgentStatus, Company};
 use serde_json::{Map, Value, json};
+use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -51,7 +53,7 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::{assert_company_permission, grants_for_human_role};
 use crate::routes_agent_instructions::reads_instructions;
-use crate::routes_company_import::{read_json, require_open};
+use crate::routes_company_import::{read_json, require_open, show};
 use crate::routes_issues::board_user_id;
 use crate::services::agent_accounts::{self, Named};
 use crate::services::agent_files::{blocking, to_the_end};
@@ -67,6 +69,8 @@ const LONGEST_NAME: usize = 1000;
 /// What may be sent to the routes of one company, as in TS. Packages that are
 /// larger go to `/api/companies/import`.
 const LARGEST_IMPORT: usize = 10 * 1024 * 1024;
+/// How much of the files a preview shows.
+const MOST_SHOWN: usize = 32 * 1024 * 1024;
 /// What a company is called when nobody says it.
 const USUAL_NAME: &str = "Imported Company";
 /// How often a number is tried after a name that is taken.
@@ -1181,16 +1185,59 @@ fn decode_file_entry(entry: &Value) -> Option<String> {
     }
 }
 
-/// A manifest that is sent as such: `body.manifest`, else a
-/// `manifest.json` inline file (string or base64). Without one, the
-/// files are read as a package (`services::company_package`).
-fn preview_manifest(body: &Value, files: &Map<String, Value>) -> Option<Value> {
-    if let Some(manifest) = body.get("manifest").filter(|sent| !sent.is_null()) {
-        return Some(manifest.clone());
+/// The `manifest.json` among the files (string or base64), when it can be read.
+/// It is measured like a request, as it says little and may become much.
+fn manifest_in(files: &Map<String, Value>) -> Result<Option<Value>, ApiError> {
+    let Some(text) = files.get("manifest.json").and_then(decode_file_entry) else {
+        return Ok(None);
+    };
+    match read_json(text.as_bytes()) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(err @ ApiError::PayloadTooLarge(_)) => Err(err),
+        Err(_) => Ok(None),
     }
-    let entry = files.get("manifest.json")?;
-    let text = decode_file_entry(entry)?;
-    serde_json::from_str(&text).ok()
+}
+
+/// What is in the files that somebody sent.
+struct Found {
+    files: Map<String, Value>,
+    /// Only when there is one, or a package.
+    manifest: Option<Value>,
+    warnings: Vec<String>,
+    is_package: bool,
+}
+
+/// Find the manifest: the one that was sent beside the files, else the one among
+/// them, else what a package says (`services::company_package`). Much may be in
+/// it, so it blocks.
+fn find_manifest(
+    sent: Option<Value>,
+    files: Map<String, Value>,
+    chosen: Option<&BTreeSet<String>>,
+) -> Result<Found, ApiError> {
+    let manifest = match sent {
+        Some(sent) => Some(sent),
+        None => manifest_in(&files)?,
+    };
+    if manifest.is_some() || !company_package::is_package(&files) {
+        return Ok(Found {
+            files,
+            manifest,
+            warnings: Vec::new(),
+            is_package: false,
+        });
+    }
+    let files = match chosen {
+        Some(chosen) => company_package::only(files, chosen),
+        None => files,
+    };
+    let package = company_package::read(&files, chosen)?;
+    Ok(Found {
+        files,
+        manifest: Some(package.manifest),
+        warnings: package.warnings,
+        is_package: true,
+    })
 }
 
 /// Shared preview validation (Phase 10 S4 preview + Phase 11 S4
@@ -1720,26 +1767,20 @@ async fn validate_import(
     }
 
     let root = source.get("rootPath").and_then(Value::as_str);
-    let mut files = company_package::from_root(files, root);
-    let mut manifest = preview_manifest(body, &files);
+    let files = company_package::from_root(files, root);
+    let sent = body.get("manifest").filter(|sent| !sent.is_null()).cloned();
     let chosen = chosen_files(&body["selectedFiles"])?;
-    if manifest.is_some() && chosen.is_some() {
+    let chooses = chosen.is_some();
+    let finds = move || find_manifest(sent, files, chosen.as_ref());
+    let Found {
+        files,
+        manifest,
+        warnings: more,
+        is_package,
+    } = blocking(finds).await?;
+    warnings.extend(more);
+    if manifest.is_some() && chooses && !is_package {
         errors.push("Only the files of a package with a COMPANY.md can be chosen.".to_owned());
-    }
-    if manifest.is_none() && company_package::is_package(&files) {
-        // Much may be in it.
-        let read = move || {
-            let files = match &chosen {
-                Some(chosen) => company_package::only(files, chosen),
-                None => files,
-            };
-            let package = company_package::read(&files, chosen.as_ref())?;
-            Ok((package, files))
-        };
-        let (package, back) = blocking(read).await?;
-        files = back;
-        warnings.extend(package.warnings);
-        manifest = Some(package.manifest);
     }
     if manifest.is_none() {
         errors.push(
@@ -1867,7 +1908,7 @@ async fn validate_import(
 
     // Selection + collision plans against existing company agents.
     // Apply is deferred: plans describe intent only, nothing writes.
-    let selection: Option<Vec<String>> = match body.get("agents") {
+    let selection: Option<HashSet<String>> = match body.get("agents") {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) if text == "all" => None,
         Some(Value::Array(items)) => Some(
@@ -2333,15 +2374,36 @@ async fn post_import_preview(
     actor: Actor,
     Path(cid): Path<String>,
     sent: Bytes,
-) -> JsonResult {
+) -> Result<Response, ApiError> {
     require_open(&state.config)?;
     let company_id = path_uuid(&cid)?;
     let company =
         require_board_or_company_ceo(&state, &actor, company_id, "company imports").await?;
-    let mut body = blocking(move || read_json(&sent)).await?;
-    require_own_target(&body, company_id)?;
+    let room = state.imports.room()?;
     let target = Target::Existing(Box::new(company));
-    ok(preview_of(&state, &actor, &target, &mut body).await?)
+    let shows = async move {
+        let body = blocking(move || read_json(&sent)).await?;
+        require_own_target(&body, company_id)?;
+        show(&state, &actor, &target, body, room).await
+    };
+    to_the_end(shows).await
+}
+
+/// Leave out what is in files as soon as all together are too large to be shown.
+/// Their names stay, as somebody may choose some of them. Tells how many it were.
+fn shorten(files: &mut Map<String, Value>) -> usize {
+    let (mut shown, mut left_out) = (0, 0);
+    for content in files.values_mut() {
+        let text = content.as_str().or_else(|| content["data"].as_str());
+        let size = text.map_or(0, str::len);
+        if shown + size > MOST_SHOWN {
+            *content = json!("");
+            left_out += 1;
+        } else {
+            shown += size;
+        }
+    }
+    left_out
 }
 
 /// What would come of an import. It writes nothing.
@@ -2351,7 +2413,7 @@ pub(crate) async fn preview_of(
     target: &Target,
     body: &mut Value,
 ) -> Result<Value, ApiError> {
-    let validation = validate_import(state, actor, target.id(), body).await?;
+    let mut validation = validate_import(state, actor, target.id(), body).await?;
     let (id, name, action) = match target {
         Target::Existing(company) => {
             let id = json!(company.id.to_string());
@@ -2367,6 +2429,12 @@ pub(crate) async fn preview_of(
         .get("envInputs")
         .cloned()
         .unwrap_or_else(|| json!([]));
+    let more = shorten(&mut validation.files);
+    if more > 0 {
+        validation.warnings.push(format!(
+            "{more} files are too large to be shown here, and look empty. They come along as they are."
+        ));
+    }
     let mut told = json!({
         "include": validation.include,
         "targetCompanyId": id,
@@ -3599,6 +3667,19 @@ async fn post_import_apply(
     let company_id = path_uuid(&cid)?;
     require_importer(&state, &actor, company_id, true).await?;
     let company = state.store.get_company(company_id).await?;
+    let room = state.imports.room()?;
+    to_the_end(apply_import(state, actor, company, sent, room)).await
+}
+
+/// The room is free again when it is done.
+async fn apply_import(
+    state: AppState,
+    actor: Actor,
+    company: Company,
+    sent: Bytes,
+    _room: OwnedSemaphorePermit,
+) -> JsonResult {
+    let company_id = company.id;
     let mut body = blocking(move || read_json(&sent)).await?;
     if body.get("collisionStrategy").and_then(Value::as_str) == Some("replace") {
         return Err(ApiError::validation(
@@ -3607,8 +3688,7 @@ async fn post_import_apply(
     }
     require_own_target(&body, company_id)?;
     let target = Target::Existing(Box::new(company));
-    let work = async move { bring_in(&state, &actor, target, &mut body).await };
-    match to_the_end(work).await? {
+    match bring_in(&state, &actor, target, &mut body).await? {
         Ok(told) => ok(told),
         Err(errors) => Ok(refused(&errors)),
     }
@@ -4589,6 +4669,18 @@ mod tests {
             let named = require_names(&json!({ "agents": names }));
             assert_eq!(named.is_ok(), is_fine, "{names:.60}");
         }
+        // What a preview shows has an end.
+        let half = "x".repeat(MOST_SHOWN / 2 + 1);
+        let mut large = Map::new();
+        for (name, content) in [
+            ("a", json!(half)),
+            ("b", json!({ "data": half })),
+            ("c", json!("y")),
+        ] {
+            large.insert(name.to_owned(), content);
+        }
+        assert_eq!(shorten(&mut large), 1);
+        assert_eq!((&large["b"], &large["c"]), (&json!(""), &json!("y")));
         // One file counts for each agent that begins with it, settings and all.
         let head = format!("---\n{}---\n", "a: 1\n".repeat(200_000));
         let one = Map::from_iter([("x.md".to_owned(), json!(head))]);
