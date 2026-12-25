@@ -52,7 +52,7 @@ pub struct Branding {
     pub logo: Option<Option<Uuid>>,
 }
 
-fn asset_from(row: &AnyRow) -> StoreResult<Asset> {
+pub(super) fn asset_from(row: &AnyRow) -> StoreResult<Asset> {
     Ok(Asset {
         id: parse_uuid("id", &text(row, "id")?)?,
         company_id: parse_uuid("company_id", &text(row, "company_id")?)?,
@@ -67,6 +67,26 @@ fn asset_from(row: &AnyRow) -> StoreResult<Asset> {
         created_at: text(row, "created_at")?,
         updated_at: text(row, "updated_at")?,
     })
+}
+
+pub(super) async fn insert_asset_on(conn: &mut AnyConnection, asset: &Asset) -> StoreResult<()> {
+    let sql = format!("INSERT INTO assets ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(asset.id.to_string())
+        .bind(asset.company_id.to_string())
+        .bind(asset.provider.clone())
+        .bind(asset.object_key.clone())
+        .bind(asset.content_type.clone())
+        .bind(asset.byte_size)
+        .bind(asset.sha256.clone())
+        .bind(asset.original_filename.clone())
+        .bind(asset.created_by_agent_id.clone())
+        .bind(asset.created_by_user_id.clone())
+        .bind(asset.created_at.clone())
+        .bind(asset.updated_at.clone())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 async fn asset_on(conn: &mut AnyConnection, id: &str) -> StoreResult<Option<Asset>> {
@@ -90,23 +110,7 @@ impl Store {
     /// Note a file that was kept, with a word on it in the activity log.
     pub async fn create_asset(&self, asset: &Asset, by: &Doer, details: &Value) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
-        let sql =
-            format!("INSERT INTO assets ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(asset.id.to_string())
-            .bind(asset.company_id.to_string())
-            .bind(asset.provider.clone())
-            .bind(asset.object_key.clone())
-            .bind(asset.content_type.clone())
-            .bind(asset.byte_size)
-            .bind(asset.sha256.clone())
-            .bind(asset.original_filename.clone())
-            .bind(asset.created_by_agent_id.clone())
-            .bind(asset.created_by_user_id.clone())
-            .bind(asset.created_at.clone())
-            .bind(asset.updated_at.clone())
-            .execute(&mut *tx)
-            .await?;
+        insert_asset_on(&mut tx, asset).await?;
         self.log_activity_on(
             &mut tx,
             asset.company_id,

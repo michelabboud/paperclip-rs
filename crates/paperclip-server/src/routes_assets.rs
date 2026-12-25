@@ -2,6 +2,8 @@
 //! (W2-06, P27; TS `routes/assets.ts`, `services/asset-content-access.ts`,
 //! `routes/companies.ts`). Plan: `docs/plans/parity/w2-06-assets-and-logos.md`.
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::body::Body;
 use axum::extract::multipart::{Multipart, MultipartError, MultipartRejection};
@@ -46,20 +48,26 @@ type Answer = Result<Json<Value>, ApiError>;
 
 /// `most` is how large a file may be.
 pub fn routes(most: u64) -> axum::Router<AppState> {
-    let most = usize::try_from(most).unwrap_or(usize::MAX);
     axum::Router::new()
         .route("/api/companies/{cid}/assets/images", post(upload_file))
         .route("/api/companies/{cid}/logo", post(upload_logo))
-        .layer(DefaultBodyLimit::max(most.saturating_add(FORM)))
+        .layer(DefaultBodyLimit::max(upload_limit(most)))
         .route("/api/companies/{cid}/branding", patch(rebrand))
         .route("/api/assets/{id}/content", get(content))
 }
 
-struct Upload {
-    name: Option<String>,
-    kind: String,
-    bytes: Vec<u8>,
-    namespace: Option<String>,
+/// Of a request with a file of at most `most` bytes.
+pub(crate) fn upload_limit(most: u64) -> usize {
+    let most = usize::try_from(most).unwrap_or(usize::MAX);
+    most.saturating_add(FORM)
+}
+
+/// A file, and what else was in its form.
+pub(crate) struct Upload {
+    pub name: Option<String>,
+    pub kind: String,
+    pub bytes: Vec<u8>,
+    pub fields: HashMap<String, String>,
 }
 
 /// The name without the folders it was in.
@@ -69,9 +77,9 @@ fn file_name(name: &str) -> Option<String> {
     Some(name.collect::<String>()).filter(|name| !name.is_empty())
 }
 
-/// Read the field `file` of a form, and `namespace`. The caller was let in
+/// Read the field `file` of a form, and the others. The caller was let in
 /// before, so that nobody else can have the server read much.
-async fn read_form(
+pub(crate) async fn read_form(
     form: Result<Multipart, MultipartRejection>,
     most: u64,
     what: &str,
@@ -86,13 +94,14 @@ async fn read_form(
     };
     let missing = || ApiError::bad_request("Missing file field 'file'");
     let mut form = form.map_err(|_| missing())?;
-    let (mut file, mut namespace) = (None, None);
+    let (mut file, mut fields) = (None, HashMap::new());
     while let Some(mut field) = form.next_field().await.map_err(failed)? {
         let is_file = field.file_name().is_some();
         match field.name() {
             Some("file") if is_file && file.is_none() => {}
-            Some("namespace") if !is_file => {
-                namespace = Some(field.text().await.map_err(failed)?);
+            Some(name) if !is_file => {
+                let name = name.to_owned();
+                fields.insert(name, field.text().await.map_err(failed)?);
                 continue;
             }
             _ if is_file => return Err(ApiError::bad_request("Unexpected field")),
@@ -114,7 +123,7 @@ async fn read_form(
         name,
         kind,
         bytes,
-        namespace,
+        fields,
     })
 }
 
@@ -126,7 +135,7 @@ fn is_namespace(text: &str) -> bool {
         && !text.split('/').any(|part| matches!(part, "." | ".."))
 }
 
-fn doer(actor: &Actor) -> Doer {
+pub(crate) fn doer(actor: &Actor) -> Doer {
     match actor {
         Actor::Agent {
             agent_id, run_id, ..
@@ -145,31 +154,21 @@ fn doer(actor: &Actor) -> Doer {
     }
 }
 
-/// Keep a file and note it.
-async fn keep(
+/// Keep a file for `space`. Nothing knows of it yet.
+pub(crate) async fn stored(
     state: &AppState,
     actor: &Actor,
     company: Uuid,
     space: &str,
     file: Upload,
-) -> Result<Response, ApiError> {
-    let mut bytes = file.bytes;
-    if file.kind == file_types::SVG {
-        let clean = svg::clean(&bytes);
-        let clean = clean.ok_or_else(|| ApiError::validation("SVG could not be sanitized"))?;
-        bytes = clean.into_bytes();
-    }
-    if bytes.is_empty() {
-        return Err(ApiError::validation("Image is empty"));
-    }
+) -> Result<Asset, ApiError> {
     let by = doer(actor);
     let storage = Storage::of(&state.config)?;
-    let size = bytes.len();
-    let space = format!("assets/{space}");
-    let kept = storage.keep(company, &space, file.name.as_deref(), bytes);
+    let size = file.bytes.len();
+    let kept = storage.keep(company, space, file.name.as_deref(), file.bytes);
     let kept = kept.await?;
     let stamp = fmt_time(now());
-    let asset = Asset {
+    Ok(Asset {
         id: new_id(),
         company_id: company,
         provider: PROVIDER.to_owned(),
@@ -179,17 +178,40 @@ async fn keep(
         sha256: kept.sha256,
         original_filename: file.name,
         created_by_agent_id: by.agent.map(|agent| agent.to_string()),
-        // An agent works for somebody, whose file it is too.
-        created_by_user_id: match actor {
-            Actor::Agent {
-                responsible_user_id,
-                ..
-            } => Some(responsible_user_id.clone()).filter(|id| !id.is_empty()),
-            _ => Some(by.id.clone()),
-        },
+        created_by_user_id: by.agent.is_none().then_some(by.id),
         created_at: stamp.clone(),
         updated_at: stamp,
-    };
+    })
+}
+
+/// Keep a file and note it.
+async fn keep(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    space: &str,
+    mut file: Upload,
+) -> Result<Response, ApiError> {
+    if file.kind == file_types::SVG {
+        let clean = svg::clean(&file.bytes);
+        let clean = clean.ok_or_else(|| ApiError::validation("SVG could not be sanitized"))?;
+        file.bytes = clean.into_bytes();
+    }
+    if file.bytes.is_empty() {
+        return Err(ApiError::validation("Image is empty"));
+    }
+    let by = doer(actor);
+    let space = format!("assets/{space}");
+    let mut asset = stored(state, actor, company, &space, file).await?;
+    // An agent works for somebody, whose file it is too.
+    if let Actor::Agent {
+        responsible_user_id,
+        ..
+    } = actor
+    {
+        let person = Some(responsible_user_id.clone()).filter(|id| !id.is_empty());
+        asset.created_by_user_id = person;
+    }
     let mut details = json!({
         "contentType": asset.content_type,
         "byteSize": asset.byte_size,
@@ -202,7 +224,9 @@ async fn keep(
         details["originalFilename"] = json!(asset.original_filename);
     }
     if let Err(err) = state.store.create_asset(&asset, &by, &details).await {
-        storage.forget(company, &asset.object_key).await;
+        Storage::of(&state.config)?
+            .forget(company, &asset.object_key)
+            .await;
         return Err(err.into());
     }
     let mut shown =
@@ -225,7 +249,8 @@ async fn upload_file(
     actor.require_company(company)?;
     let config = &state.config;
     let file = read_form(form, config.attachment_max_bytes, "File").await?;
-    let space = file.namespace.as_deref().map_or("general", str::trim);
+    let space = file.fields.get("namespace");
+    let space = space.map_or("general", |space| space.trim());
     if !is_namespace(space) {
         return Err(ApiError::bad_request(NAMESPACE_RULE));
     }
@@ -392,6 +417,27 @@ async fn content(
         Actor::None => return Err(ApiError::unauthorized("authentication required")),
         _ => readable_asset(&state, &actor, id?).await?,
     };
+    let how = Serve {
+        cache: "private, no-store",
+        is_download: false,
+    };
+    serve(&state, &asset, &headers, &how).await
+}
+
+pub(crate) struct Serve {
+    pub cache: &'static str,
+    /// The caller wants to keep it, not to see it.
+    pub is_download: bool,
+}
+
+/// Give a file, or the part of it that the request asks for. The caller may
+/// read it.
+pub(crate) async fn serve(
+    state: &AppState,
+    asset: &Asset,
+    headers: &HeaderMap,
+    how: &Serve,
+) -> Result<Response, ApiError> {
     let size = u64::try_from(asset.byte_size).unwrap_or(0);
     let mut answer = HeaderMap::new();
     answer.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -415,21 +461,21 @@ async fn content(
     let storage = Storage::of(&state.config)?;
     let file = storage.read(asset.company_id, &asset.object_key, begin, length);
     let file = file.await?;
-    show(&asset, &mut answer);
-    answer.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store"),
-    );
+    show(asset, how.is_download, &mut answer);
+    answer.insert(header::CACHE_CONTROL, HeaderValue::from_static(how.cache));
     answer.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     let body = Body::from_stream(ReaderStream::new(file));
     Ok((status, answer, body).into_response())
 }
 
 /// How a browser may take the file. What could run there is only downloaded.
-fn show(asset: &Asset, answer: &mut HeaderMap) {
+fn show(asset: &Asset, is_download: bool, answer: &mut HeaderMap) {
     let kind = file_types::essence(&asset.content_type);
     let is_shown = file_types::is_shown(&kind);
-    let how = if is_shown { "inline" } else { "attachment" };
+    let how = match is_shown && !is_download {
+        true => "inline",
+        false => "attachment",
+    };
     let name = asset.original_filename.as_deref().unwrap_or("asset");
     if let Some(said) = disposition(how, name) {
         answer.insert(header::CONTENT_DISPOSITION, said);
@@ -462,7 +508,7 @@ pub(crate) async fn logo_for_invite(state: &AppState, company: Uuid) -> Result<R
         err => err,
     })?;
     let mut answer = HeaderMap::new();
-    show(&asset, &mut answer);
+    show(&asset, false, &mut answer);
     answer.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=60"),
@@ -578,15 +624,15 @@ async fn rebrand(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::routes_summary_slots::tests::{World, status_of};
     use axum::extract::FromRequest;
 
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n and more";
+    pub(crate) const PNG: &[u8] = b"\x89PNG\r\n\x1a\n and more";
 
     /// A form with a file and other fields.
-    async fn form(
+    pub(crate) async fn form(
         name: &str,
         kind: &str,
         bytes: &[u8],
@@ -608,7 +654,7 @@ mod tests {
         Multipart::from_request(request, &()).await
     }
 
-    async fn told(answer: Response) -> (u16, HeaderMap, Vec<u8>) {
+    pub(crate) async fn told(answer: Response) -> (u16, HeaderMap, Vec<u8>) {
         let (parts, body) = answer.into_parts();
         let body = axum::body::to_bytes(body, 1 << 24).await.unwrap();
         (parts.status.as_u16(), parts.headers, body.to_vec())

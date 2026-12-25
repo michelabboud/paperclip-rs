@@ -21,6 +21,7 @@ pub mod agent_settings;
 pub mod agent_timers;
 pub mod ai_connections;
 pub mod assets;
+pub mod attachments;
 pub mod attention;
 pub mod automation;
 pub mod automation_talks;
@@ -1585,6 +1586,23 @@ fn constraint_conflict(e: sqlx::Error, message: String) -> StoreError {
         }
         other => StoreError::Database(other),
     }
+}
+
+/// A comment to be made.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NewComment<'a> {
+    pub company: Uuid,
+    pub issue: Uuid,
+    pub agent: Option<Uuid>,
+    pub user: Option<&'a str>,
+    pub run: Option<Uuid>,
+    pub body: &'a str,
+    pub client_request_id: Option<&'a str>,
+    pub source_trust: Option<&'a Value>,
+    /// The person an agent speaks for.
+    pub on_behalf_of: Option<&'a str>,
+    /// Attachments of the task that belong to the comment.
+    pub files: &'a [Uuid],
 }
 
 /// Who makes a task, from verified credentials (W2-17). People act for
@@ -4665,6 +4683,8 @@ impl Store {
         if private {
             issue_privacy::share_new_issue_on(conn, id, inherited, creator).await?;
         }
+        let words = new.description.as_deref();
+        attachments::take_drafts_on(conn, company_id, id, words, creator).await?;
         let mut workspace = creator.workspace.clone();
         if workspace == Default::default() {
             let (parent, project) = (new.parent_id, new.project_id);
@@ -5263,6 +5283,55 @@ impl Store {
 
     // -- comments ----------------------------------------------------------
 
+    /// Create a comment that takes files of its task with it.
+    pub async fn create_comment_with_files(&self, new: &NewComment<'_>) -> StoreResult<Uuid> {
+        let author_type = match (new.agent, new.user) {
+            (Some(_), _) => "agent",
+            (None, Some(_)) => "user",
+            (None, None) => "system",
+        };
+        let id = new_id();
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
+             author_type, created_by_run_id, client_request_id, body, source_trust, \
+             on_behalf_of_user_id, conversation_session_generation, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(new.company.to_string())
+        .bind(new.issue.to_string())
+        .bind(new.agent.map(|u| u.to_string()))
+        .bind(new.user)
+        .bind(author_type)
+        .bind(new.run.map(|u| u.to_string()))
+        .bind(new.client_request_id)
+        .bind(new.body)
+        .bind(new.source_trust.map(p10_encode).transpose()?)
+        .bind(new.on_behalf_of)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
+                "duplicate client_request_id for this issue/author".to_owned(),
+            ),
+            other => StoreError::Database(other),
+        })?;
+        let by = assets::Doer {
+            kind: author_type,
+            id: String::new(),
+            agent: new.agent,
+            run: new.run,
+        };
+        let place = (new.company, new.issue, id);
+        attachments::give_to_comment_on(&mut tx, place, new.files, &by).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
     /// Create a comment. Delegates to `create_comment_attributed`
     /// with `on_behalf_of_user_id = None` (Phase 18 Z1 pin 2 —
     /// signature and behavior preserved for every existing
@@ -5323,43 +5392,19 @@ impl Store {
         source_trust: Option<&Value>,
         on_behalf_of_user_id: Option<&str>,
     ) -> StoreResult<uuid::Uuid> {
-        let author_type = if author_agent_id.is_some() {
-            "agent"
-        } else if author_user_id.is_some() {
-            "user"
-        } else {
-            "system"
-        };
-        let id = new_id();
-        let stamp = fmt_time(now());
-        sqlx::query(
-            "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
-             author_type, created_by_run_id, client_request_id, body, source_trust, \
-             on_behalf_of_user_id, conversation_session_generation, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(issue_id.to_string())
-        .bind(author_agent_id.map(|u| u.to_string()))
-        .bind(author_user_id)
-        .bind(author_type)
-        .bind(created_by_run_id.map(|u| u.to_string()))
-        .bind(client_request_id)
-        .bind(body)
-        .bind(source_trust.map(p10_encode).transpose()?)
-        .bind(on_behalf_of_user_id)
-        .bind(&stamp)
-        .bind(&stamp)
-        .execute(&self.pool)
+        self.create_comment_with_files(&NewComment {
+            company: company_id,
+            issue: issue_id,
+            agent: author_agent_id,
+            user: author_user_id,
+            run: created_by_run_id,
+            body,
+            client_request_id,
+            source_trust,
+            on_behalf_of: on_behalf_of_user_id,
+            files: &[],
+        })
         .await
-        .map_err(|e| match e {
-            sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
-                "duplicate client_request_id for this issue/author".to_owned(),
-            ),
-            other => StoreError::Database(other),
-        })?;
-        Ok(id)
     }
 
     pub async fn list_comments(&self, issue_id: Uuid) -> StoreResult<Vec<Value>> {
@@ -16943,7 +16988,7 @@ impl Store {
              assignee_user_id = ?, updated_at = ? WHERE id = ?",
         )
         .bind(upd.title.unwrap_or(cur.title))
-        .bind(upd.description.unwrap_or(cur.description))
+        .bind(upd.description.clone().unwrap_or(cur.description))
         .bind(upd.priority.unwrap_or(cur.priority).as_str())
         .bind(assignee_agent.map(|u| u.to_string()))
         .bind(assignee_user)
@@ -16951,6 +16996,8 @@ impl Store {
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
+        let words = upd.description.flatten();
+        attachments::take_drafts_on(&mut tx, company_id, id, words.as_deref(), &upd.by).await?;
         if let Some(private) = upd.private {
             issue_privacy::set_issue_privacy_on(&mut tx, company_id, id, private, &upd.by).await?;
         }
@@ -16967,6 +17014,7 @@ impl Store {
             return Err(StoreError::Conflict(why.to_owned()));
         }
         workspace_choice::leave_on(&mut tx, id).await?;
+        attachments::drop_files_on(&mut tx, id).await?;
         let res = sqlx::query("DELETE FROM issues WHERE id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)

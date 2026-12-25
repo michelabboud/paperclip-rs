@@ -32,6 +32,7 @@ pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
 pub mod routes_ai_connections;
 mod routes_assets;
+mod routes_attachments;
 pub mod routes_attention;
 pub mod routes_attention_actions;
 pub mod routes_attention_run_history;
@@ -416,6 +417,9 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_live::routes())
         .merge(routes_live_runs::routes())
         .merge(routes_assets::routes(state.config.attachment_max_bytes))
+        .merge(routes_attachments::routes(
+            state.config.attachment_max_bytes,
+        ))
         .merge(routes_action_audit::routes())
         .merge(routes_agent_sessions::routes())
         .merge(routes_task_documents::routes())
@@ -4247,6 +4251,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/branding",
         &["patch"],
         "Change the name, description or logo of a company",
+    ),
+    (
+        "/api/companies/{cid}/issues/{issueId}/attachments",
+        &["post"],
+        "Upload a file for a task",
+    ),
+    (
+        "/api/issues/{id}/attachments",
+        &["get"],
+        "List the files of a task",
+    ),
+    (
+        "/api/attachments/{id}",
+        &["delete"],
+        "Delete a file of a task",
+    ),
+    (
+        "/api/attachments/{id}/content",
+        &["get"],
+        "Read a file of a task",
     ),
     (
         "/api/assets/{id}/content",

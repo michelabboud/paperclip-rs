@@ -54,6 +54,77 @@ const SHOWN: [&str; 9] = [
     "video/x-m4v",
 ];
 
+/// What programs say when they do not know a type.
+const UNKNOWN: [&str; 3] = [
+    "application/octet-stream",
+    "binary/octet-stream",
+    "application/x-binary",
+];
+const OFFICE: [(&str, &str); 9] = [
+    (
+        ".docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+    (
+        ".xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    (
+        ".pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
+    (".doc", "application/msword"),
+    (".xls", "application/vnd.ms-excel"),
+    (".ppt", "application/vnd.ms-powerpoint"),
+    (".odt", "application/vnd.oasis.opendocument.text"),
+    (".ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    (".odp", "application/vnd.oasis.opendocument.presentation"),
+];
+const VIDEOS: [(&str, &str); 6] = [
+    (".mp4", "video/mp4"),
+    (".m4v", "video/mp4"),
+    (".webm", "video/webm"),
+    (".mov", "video/quicktime"),
+    (".qt", "video/quicktime"),
+    (".quicktime", "video/quicktime"),
+];
+const MARKDOWN: [&str; 4] = [
+    "text/markdown",
+    "text/x-markdown",
+    "application/markdown",
+    "application/x-markdown",
+];
+
+fn by_ending(name: &str, known: &[(&str, &'static str)]) -> Option<&'static str> {
+    let name = name.trim().to_lowercase();
+    let found = known.iter().find(|(ending, _)| name.ends_with(ending));
+    found.map(|(_, kind)| *kind)
+}
+
+/// The type to keep of an uploaded file. An office document says its own when
+/// the browser does not know it.
+pub(crate) fn of_upload(kind: &str, name: Option<&str>) -> String {
+    let kind = if kind.is_empty() { UNKNOWN[0] } else { kind };
+    let office = UNKNOWN.contains(&kind).then_some(name).flatten();
+    let office = office.and_then(|name| by_ending(name, &OFFICE));
+    office.unwrap_or(kind).to_owned()
+}
+
+/// The type to give a browser for a file that was kept with this one.
+pub(crate) fn to_show(kind: &str, name: &str) -> String {
+    let kind = essence(kind);
+    let is_unknown = kind.is_empty() || UNKNOWN.contains(&kind.as_str());
+    let lower = name.to_lowercase();
+    let is_named_so = lower.ends_with(".md") || lower.ends_with(".markdown");
+    let video = by_ending(name, &VIDEOS).filter(|_| is_unknown);
+    let shown = video.map_or(kind.clone(), str::to_owned);
+    if MARKDOWN.contains(&kind.as_str()) || (is_named_so && (is_unknown || kind == "text/plain")) {
+        // Or letters outside of ASCII come out wrong.
+        return format!("{shown}; charset=utf-8");
+    }
+    shown
+}
+
 /// The patterns of a setting: types, and beginnings as `image/*`.
 pub(crate) fn allowed_types(said: Option<&str>) -> Vec<String> {
     let said = said.unwrap_or_default().split(',');
@@ -121,6 +192,24 @@ mod tests {
         assert!(is_among("x/y", &allowed_types(Some("*"))));
         assert_eq!(essence("Text/Plain; charset=utf-8"), "text/plain");
         assert!(is_shown("image/png") && !is_shown(SVG) && !is_shown("text/html"));
+    }
+
+    #[test]
+    fn a_name_tells_what_a_browser_does_not() {
+        let unknown = "application/octet-stream";
+        assert_eq!(of_upload("", Some("a")), unknown);
+        assert_eq!(of_upload(unknown, Some("A.DOC")), "application/msword");
+        assert_eq!(of_upload("text/plain", Some("a.doc")), "text/plain");
+        assert_eq!(of_upload(unknown, None), unknown);
+        for (kind, name, shown) in [
+            (unknown, "a.MOV", "video/quicktime"),
+            ("image/png", "a.mov", "image/png"),
+            ("text/plain", "a.md", "text/plain; charset=utf-8"),
+            ("Text/Markdown", "a", "text/markdown; charset=utf-8"),
+            ("text/html", "a.md", "text/html"),
+        ] {
+            assert_eq!(to_show(kind, name), shown);
+        }
     }
 
     #[test]

@@ -1,0 +1,488 @@
+//! The files of tasks (W2-07; TS `routes/issues.ts`, the attachment parts).
+//! Plan: `docs/plans/parity/w2-07-task-attachments.md`.
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::multipart::{Multipart, MultipartRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use paperclip_db::StoreError;
+use paperclip_db::attachments::{Attachment, NewAttachment};
+use paperclip_domain::Issue;
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::Actor;
+use crate::error::ApiError;
+use crate::routes_assets::{Serve, doer, read_form, serve, stored, upload_limit};
+use crate::routes_core::path_uuid;
+use crate::routes_issues::{board_user_id, load_issue_by_ref};
+use crate::routes_work_products::write_gates;
+use crate::services::file_types;
+use crate::services::storage::Storage;
+
+/// Most files that a comment can take.
+const MOST_IN_COMMENT: usize = 20;
+
+pub fn routes(most: u64) -> axum::Router<AppState> {
+    axum::Router::new()
+        .route(
+            "/api/companies/{cid}/issues/{ref}/attachments",
+            post(upload),
+        )
+        .layer(DefaultBodyLimit::max(upload_limit(most)))
+        .route("/api/issues/{ref}/attachments", get(of_task))
+        .route("/api/attachments/{id}", delete(remove))
+        .route("/api/attachments/{id}/content", get(content))
+}
+
+fn missing() -> ApiError {
+    ApiError::not_found("Attachment not found")
+}
+
+/// A file of a task that the caller may read, with the task.
+async fn readable(
+    state: &AppState,
+    actor: &Actor,
+    id: &str,
+) -> Result<(Attachment, Issue), ApiError> {
+    if matches!(actor, Actor::None) {
+        return Err(ApiError::unauthorized("authentication required"));
+    }
+    let id = Uuid::parse_str(id).map_err(|_| missing())?;
+    let found = state.store.task_file(id).await?.ok_or_else(missing)?;
+    let task = load_issue_by_ref(state, actor, &found.issue.to_string()).await;
+    let task = task.map_err(|err| match err {
+        ApiError::NotFound(_) => missing(),
+        err => err,
+    })?;
+    Ok((found, task))
+}
+
+async fn of_task(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(task): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let task = load_issue_by_ref(&state, &actor, &task).await?;
+    Ok(Json(shown_files(&state, &task).await?))
+}
+
+pub(crate) async fn shown_files(state: &AppState, task: &Issue) -> Result<Value, ApiError> {
+    let files = state.store.task_files(task.id).await?;
+    Ok(files.iter().map(Attachment::shown).collect())
+}
+
+/// A field of the form that names a comment, or says yes or no.
+fn about(fields: &HashMap<String, String>) -> Result<(Option<Uuid>, bool), ApiError> {
+    let wrong = || ApiError::bad_request("Invalid attachment metadata");
+    let comment = fields.get("issueCommentId");
+    let comment = comment.map(|id| Uuid::parse_str(id).map_err(|_| wrong()));
+    let is_of_issue = match fields.get("issueLevel").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(wrong()),
+    };
+    Ok((comment.transpose()?, is_of_issue))
+}
+
+fn refused(err: StoreError) -> ApiError {
+    match err {
+        StoreError::InvalidData(_, why) => ApiError::validation(why),
+        StoreError::NotFound(_) => ApiError::not_found("Issue comment not found"),
+        err => err.into(),
+    }
+}
+
+async fn upload(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((company, task)): Path<(String, String)>,
+    form: Result<Multipart, MultipartRejection>,
+) -> Result<Response, ApiError> {
+    let company = path_uuid(&company)?;
+    let task = load_issue_by_ref(&state, &actor, &task).await?;
+    if task.company_id != company {
+        return Err(ApiError::validation("Issue does not belong to company"));
+    }
+    let is_board = matches!(actor, Actor::Board { .. });
+    let owner = task.conversation_user_id.as_deref();
+    if is_board
+        && task.conversation_agent_id.is_some()
+        && owner != Some(board_user_id(&actor).as_str())
+    {
+        return Err(ApiError::forbidden(
+            "Only the conversation owner can upload attachments",
+        ));
+    }
+    let trust = write_gates(&state, &actor, &task).await?;
+    let most = state.config.attachment_max_bytes;
+    let mut upload = read_form(form, most, "Attachment").await?;
+    upload.kind = file_types::of_upload(&upload.kind, upload.name.as_deref());
+    if upload.bytes.is_empty() {
+        return Err(ApiError::validation("Attachment is empty"));
+    }
+    let (comment, is_of_issue) = about(&upload.fields)?;
+    let file = stored(
+        &state,
+        &actor,
+        company,
+        &format!("issues/{}", task.id),
+        upload,
+    )
+    .await?;
+    let new = NewAttachment {
+        file: &file,
+        issue: task.id,
+        comment,
+        is_of_issue,
+        source_trust: trust.source_trust.as_ref(),
+    };
+    let mut by = doer(&actor);
+    by.run = trust.created_by_run_id;
+    match state.store.attach_file(&new, &by).await {
+        Ok(made) => Ok((StatusCode::CREATED, Json(made.shown())).into_response()),
+        Err(err) => {
+            // After an error of the database it may be noted all the same.
+            if !matches!(err, StoreError::Database(_)) {
+                let storage = Storage::of(&state.config)?;
+                storage.forget(company, &file.object_key).await;
+            }
+            Err(refused(err))
+        }
+    }
+}
+
+async fn content(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let (mut found, _) = readable(&state, &actor, &id).await?;
+    let said = query.get("download");
+    let is_download = said.is_some_and(|said| said == "1" || said == "true");
+    let name = found
+        .file
+        .original_filename
+        .get_or_insert_with(|| "attachment".to_owned());
+    found.file.content_type = file_types::to_show(&found.file.content_type, name);
+    let how = Serve {
+        cache: "private, max-age=60",
+        is_download,
+    };
+    serve(&state, &found.file, &headers, &how).await
+}
+
+async fn remove(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (found, task) = readable(&state, &actor, &id).await?;
+    write_gates(&state, &actor, &task).await?;
+    if !state.store.remove_task_file(&found, &doer(&actor)).await? {
+        return Err(missing());
+    }
+    forget_files(&state, &[found]).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Remove files from the disk that nothing knows of any more.
+pub(crate) async fn forget_files(state: &AppState, files: &[Attachment]) {
+    let Ok(storage) = Storage::of(&state.config) else {
+        return;
+    };
+    for gone in files {
+        let file = &gone.file;
+        storage.forget(file.company_id, &file.object_key).await;
+    }
+}
+
+/// The first bytes of a file, or none if it is gone from the disk.
+pub(crate) async fn first_bytes(
+    state: &AppState,
+    found: &Attachment,
+    most: usize,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    let file = &found.file;
+    let length = u64::try_from(file.byte_size).unwrap_or(0).min(most as u64);
+    let storage = Storage::of(&state.config)?;
+    let opened = storage.read(file.company_id, &file.object_key, 0, length);
+    let mut opened = match opened.await {
+        Ok(opened) => opened,
+        Err(ApiError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut bytes = Vec::new();
+    let read = opened.read_to_end(&mut bytes).await;
+    read.map_err(|err| ApiError::internal(format!("a file was not read: {err}")))?;
+    Ok(Some(bytes))
+}
+
+/// The files that a comment is to take, from its request.
+pub(crate) fn files_in(said: Option<&Vec<String>>) -> Result<Vec<Uuid>, ApiError> {
+    let Some(said) = said else {
+        return Ok(Vec::new());
+    };
+    let wrong = || ApiError::validation("attachmentIds must be 1 to 20 different ids");
+    let ids = said
+        .iter()
+        .map(|id| Uuid::parse_str(id).map_err(|_| wrong()));
+    let mut ids = ids.collect::<Result<Vec<_>, _>>()?;
+    ids.sort();
+    ids.dedup();
+    if ids.len() != said.len() || !(1..=MOST_IN_COMMENT).contains(&ids.len()) {
+        return Err(wrong());
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes_assets::tests::{PNG, form, told};
+    use crate::routes_summary_slots::tests::{World, status_of};
+
+    impl World {
+        async fn adds(
+            &self,
+            by: &Actor,
+            task: Uuid,
+            (name, kind, bytes): (&str, &str, &[u8]),
+            more: &[(&str, &str)],
+        ) -> Result<Value, ApiError> {
+            let at = Path((self.company.to_string(), task.to_string()));
+            let form = form(name, kind, bytes, more).await;
+            let answer = upload(State(self.state.clone()), by.clone(), at, form).await?;
+            let (status, _, body) = told(answer).await;
+            assert_eq!(status, 201);
+            Ok(serde_json::from_slice(&body).unwrap())
+        }
+
+        async fn opens(
+            &self,
+            by: &Actor,
+            file: &Value,
+            query: &[(&str, &str)],
+        ) -> Result<(HeaderMap, Vec<u8>), ApiError> {
+            let query = query.iter().map(|(key, value)| (*key, *value));
+            let query = query.map(|(key, value)| (key.to_owned(), value.to_owned()));
+            let at = Path(file["id"].as_str().unwrap().to_owned());
+            let (state, query) = (State(self.state.clone()), Query(query.collect()));
+            let answer = content(state, by.clone(), at, query, HeaderMap::new()).await?;
+            let (status, headers, body) = told(answer).await;
+            assert_eq!(status, 200);
+            Ok((headers, body))
+        }
+
+        async fn drops(&self, by: &Actor, file: &Value) -> Result<Json<Value>, ApiError> {
+            let at = Path(file["id"].as_str().unwrap().to_owned());
+            remove(State(self.state.clone()), by.clone(), at).await
+        }
+
+        async fn files_of(&self, by: &Actor, task: Uuid) -> Result<Vec<Value>, ApiError> {
+            let at = Path(task.to_string());
+            let files = of_task(State(self.state.clone()), by.clone(), at).await?;
+            Ok(files.0.as_array().unwrap().clone())
+        }
+
+        fn agent_in(&self, run: Option<Uuid>) -> Actor {
+            Actor::Agent {
+                agent_id: self.writer,
+                company_id: self.company,
+                responsible_user_id: board_user_id(&self.ann),
+                run_id: run,
+                relayed_human_user_id: None,
+            }
+        }
+
+        fn on_disk(&self, file: &Value) -> bool {
+            let folder = self.state.config.storage_dir.clone().unwrap();
+            folder.join(file["objectKey"].as_str().unwrap()).exists()
+        }
+
+        async fn clean_disk(self) {
+            let _ = std::fs::remove_dir_all(&self.state.config.paperclip_home);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_task_are_for_its_readers() {
+        let w = World::new().await;
+        let task = w.task("Closed", "todo", &w.ann, true).await;
+        let png = ("a.png", "image/png", PNG);
+        let file = w.adds(&w.ann, task, png, &[]).await.unwrap();
+        let id = file["id"].as_str().unwrap();
+        assert_eq!(
+            file["contentPath"],
+            format!("/api/attachments/{id}/content")
+        );
+        assert_eq!(w.files_of(&w.ann, task).await.unwrap(), [file.clone()]);
+        let (headers, bytes) = w.opens(&w.ann, &file, &[]).await.unwrap();
+        assert_eq!(bytes, PNG);
+        assert_eq!(headers["content-disposition"], "inline; filename=\"a.png\"");
+        let loaded = w.opens(&w.ann, &file, &[("download", "1")]).await;
+        let shown = &loaded.unwrap().0["content-disposition"];
+        assert_eq!(shown, "attachment; filename=\"a.png\"");
+
+        for (by, status) in [(&w.ben, 404), (&Actor::None, 401)] {
+            assert_eq!(status_of(w.files_of(by, task).await), status);
+            assert_eq!(status_of(w.opens(by, &file, &[]).await), status);
+            assert_eq!(status_of(w.drops(by, &file).await), status);
+            assert_eq!(status_of(w.adds(by, task, png, &[]).await), status);
+        }
+        let open = w.task("Open", "todo", &w.ann, false).await;
+        assert_eq!(status_of(w.adds(&w.viewer(), open, png, &[]).await), 403);
+        for (sent, more, status) in [
+            (("a", "image/png", b"".as_slice()), &[][..], 422),
+            (png, &[("issueLevel", "maybe")], 400),
+            (png, &[("issueCommentId", "x")], 400),
+            (
+                png,
+                &[("issueCommentId", "00000000-0000-0000-0000-000000000001")],
+                404,
+            ),
+        ] {
+            let answer = w.adds(&w.ann, open, sent, more).await;
+            assert_eq!(status_of(answer), status, "{more:?}");
+        }
+        assert!(w.files_of(&w.ann, open).await.unwrap().is_empty());
+
+        // It goes with its place on the disk.
+        assert!(w.on_disk(&file));
+        w.drops(&w.ann, &file).await.unwrap();
+        assert!(!w.on_disk(&file));
+        assert_eq!(status_of(w.drops(&w.ann, &file).await), 404);
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn what_a_browser_would_run_is_only_downloaded() {
+        let w = World::new().await;
+        let task = w.task("Work", "todo", &w.ann, false).await;
+        for (name, kind, shown, is_inline) in [
+            ("a.html", "text/html", "text/html", false),
+            ("a.svg", "image/svg+xml", "image/svg+xml", false),
+            (
+                "a.md",
+                "text/markdown",
+                "text/markdown; charset=utf-8",
+                true,
+            ),
+            ("a.mov", "application/octet-stream", "video/quicktime", true),
+            ("a.docx", "application/octet-stream", DOCX, false),
+            ("a.bin", "", "application/octet-stream", false),
+        ] {
+            let file = w.adds(&w.ann, task, (name, kind, b"x"), &[]).await.unwrap();
+            let (headers, _) = w.opens(&w.ann, &file, &[]).await.unwrap();
+            assert_eq!(headers["content-type"], shown, "{name}");
+            let how = headers["content-disposition"].to_str().unwrap();
+            assert_eq!(how.starts_with("inline"), is_inline, "{name}");
+            assert_eq!(headers.contains_key("content-security-policy"), !is_inline);
+        }
+        w.clean_disk().await;
+    }
+
+    const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+    #[tokio::test]
+    async fn what_a_run_attaches_is_a_result_of_it() {
+        let w = World::new().await;
+        let task = w.task("Work", "in_progress", &w.ann, false).await;
+        let run: Uuid = w.failed_run(w.writer, Some(task)).await.parse().unwrap();
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'running', finished_at = NULL",
+            &[],
+        )
+        .await;
+        let agent = w.agent_in(Some(run));
+        let note = ("note.md", "text/markdown", b"# Note".as_slice());
+        let file = w.adds(&agent, task, note, &[]).await.unwrap();
+        assert_eq!(file["originatingRunId"], json!(run));
+        assert_eq!(file["createdByAgentId"], json!(w.writer));
+        let store = &w.state.store;
+        let products = store.list_issue_work_products(w.company, task).await;
+        let products = products.unwrap();
+        assert_eq!(products.len(), 1);
+        assert_eq!(products[0]["title"], "note.md");
+        assert_eq!(products[0]["metadata"]["attachmentId"], file["id"]);
+
+        // It cannot add to the comments of others.
+        let ann = board_user_id(&w.ann);
+        let said =
+            store.create_comment(w.company, task, None, Some(&ann), None, "Hello", None, None);
+        let said = said.await.unwrap().to_string();
+        let more = [("issueCommentId", said.as_str())];
+        assert_eq!(status_of(w.adds(&agent, task, note, &more).await), 422);
+        let own = w.adds(&w.ann, task, note, &more).await.unwrap();
+        assert_eq!(own["issueCommentId"], json!(said));
+        // Nor to a task that another agent works on.
+        let other = w.task("Other", "todo", &w.ann, false).await;
+        let kind = "claude_local".parse().unwrap();
+        let role = paperclip_domain::AgentRole::General;
+        let config = json!({});
+        let busy = store.create_agent(w.company, "Busy", role, &kind, &config, None, false);
+        let busy = busy.await.unwrap().id.to_string();
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&busy, &other.to_string()],
+        )
+        .await;
+        assert_eq!(status_of(w.adds(&agent, other, note, &[]).await), 403);
+        w.clean_disk().await;
+    }
+
+    #[tokio::test]
+    async fn a_comment_takes_files_of_its_task_once() {
+        let w = World::new().await;
+        let task = w.task("Work", "todo", &w.ann, false).await;
+        let other = w.task("Other", "todo", &w.ann, false).await;
+        let png = ("a.png", "image/png", PNG);
+        let id = |file: &Value| file["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+        let first = id(&w.adds(&w.ann, task, png, &[]).await.unwrap());
+        let foreign = id(&w.adds(&w.ann, other, png, &[]).await.unwrap());
+        let says = async |by: &Actor, files: &[Uuid]| {
+            let store = &w.state.store;
+            let user = board_user_id(by);
+            let new = paperclip_db::NewComment {
+                company: w.company,
+                issue: task,
+                user: Some(&user),
+                body: "See",
+                files,
+                ..Default::default()
+            };
+            store.create_comment_with_files(&new).await
+        };
+        assert!(matches!(
+            says(&w.ann, &[first, foreign]).await,
+            Err(StoreError::InvalidData(..))
+        ));
+        // Neither the comment nor a part of its files stayed.
+        let files = w.files_of(&w.ann, task).await.unwrap();
+        assert_eq!(files[0]["issueCommentId"], Value::Null);
+        assert!(w.state.store.list_comments(task).await.unwrap().is_empty());
+        let said = says(&w.ann, &[first]).await.unwrap();
+        let files = w.files_of(&w.ann, task).await.unwrap();
+        assert_eq!(files[0]["issueCommentId"], json!(said));
+        let again = says(&w.ann, &[first]).await;
+        assert!(matches!(again, Err(StoreError::Conflict(_))));
+
+        let ids = |count: usize| (0..count).map(|_| Uuid::new_v4().to_string()).collect();
+        let many: Vec<String> = ids(MOST_IN_COMMENT + 1);
+        let twice = vec![many[0].clone(), many[0].clone()];
+        for said in [vec![], vec!["x".to_owned()], twice, many] {
+            assert_eq!(status_of(files_in(Some(&said))), 422);
+        }
+        assert_eq!(files_in(Some(&ids(2))).unwrap().len(), 2);
+        assert!(files_in(None).unwrap().is_empty());
+        w.clean_disk().await;
+    }
+}

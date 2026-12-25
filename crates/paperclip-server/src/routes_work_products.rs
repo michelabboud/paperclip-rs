@@ -13,6 +13,7 @@ use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use paperclip_db::StoreError;
+use paperclip_db::attachments::Attachment;
 use paperclip_domain::Issue;
 use paperclip_domain::redaction::redact_value;
 use serde::Deserialize;
@@ -22,6 +23,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_attachments::first_bytes;
 use crate::routes_issues::board_user_id;
 use crate::routes_mcp4::{ensure_work_product_review_document, require_write_access};
 use crate::services::authorization::{issue_readable, read_scope, redact_issue_references};
@@ -767,29 +769,38 @@ fn canonical_attachment_metadata(attachment: &Value, attachment_id: Uuid) -> Val
     })
 }
 
-/// W2-07 adapter stub: authorized attachment metadata lookup.
-/// Returns None until the coordinator binds W2-07 storage.
-#[allow(unused_variables)]
+/// A file of this very task. The caller may read the task.
+async fn file_of_task(
+    state: &AppState,
+    issue: &Issue,
+    attachment_id: Uuid,
+) -> Result<Option<Attachment>, ApiError> {
+    let found = state.store.task_file(attachment_id).await;
+    let found = found.map_err(|_| internal_error())?;
+    Ok(found.filter(|found| found.issue == issue.id && found.file.company_id == issue.company_id))
+}
+
 async fn find_work_product_attachment(
     state: &AppState,
-    actor: &Actor,
     issue: &Issue,
     attachment_id: Uuid,
 ) -> Result<Option<Value>, ApiError> {
-    Ok(None)
+    let found = file_of_task(state, issue, attachment_id).await?;
+    Ok(found.map(|found| found.shown()))
 }
 
-/// W2-07 adapter stub: bounded attachment bytes (at most
-/// `max_bytes + 1`). None means the object is absent.
-#[allow(unused_variables)]
+/// At most `max_bytes + 1` bytes of a file, so that a longer one is seen to be
+/// one. None means it is gone from the disk.
 async fn load_markdown_attachment(
     state: &AppState,
-    actor: &Actor,
     issue: &Issue,
     attachment_id: Uuid,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, ApiError> {
-    Ok(None)
+    match file_of_task(state, issue, attachment_id).await? {
+        Some(found) => first_bytes(state, &found, max_bytes + 1).await,
+        None => Ok(None),
+    }
 }
 
 fn attachment_id_of(metadata: &Value) -> Result<Uuid, ApiError> {
@@ -857,7 +868,7 @@ async fn canonicalize_attachment(
         }
     };
     let attachment_id = attachment_id_of(&metadata_value)?;
-    let found = find_work_product_attachment(state, actor, issue, attachment_id).await?;
+    let found = find_work_product_attachment(state, issue, attachment_id).await?;
     let Some(found) = found else {
         return Err(ApiError::validation(
             "Attachment artifact must reference an attachment on the same issue",
@@ -1092,7 +1103,6 @@ fn markdown_media_accepted(content_type: &str, filename: Option<&str>) -> bool {
 /// size 413 → UTF-8 422 → disappeared object 404.
 async fn load_review_body(
     state: &AppState,
-    actor: &Actor,
     issue: &Issue,
     product: &Value,
 ) -> Result<String, ApiError> {
@@ -1128,7 +1138,7 @@ async fn load_review_body(
             "Work product attachment is not Markdown",
         ));
     }
-    let found = find_work_product_attachment(state, actor, issue, attachment_id).await?;
+    let found = find_work_product_attachment(state, issue, attachment_id).await?;
     let Some(found) = found else {
         return Err(ApiError::validation(
             "Work product attachment must reference an attachment on the same issue",
@@ -1157,8 +1167,7 @@ async fn load_review_body(
             "Markdown attachment exceeds the review document size limit",
         ));
     }
-    let bytes =
-        load_markdown_attachment(state, actor, issue, attachment_id, REVIEW_DOC_MAX_BYTES).await?;
+    let bytes = load_markdown_attachment(state, issue, attachment_id, REVIEW_DOC_MAX_BYTES).await?;
     let Some(bytes) = bytes else {
         return Err(ApiError::not_found("Attachment content not found"));
     };
@@ -1197,15 +1206,14 @@ async fn best_effort_review(state: &AppState, actor: &Actor, issue: &Issue, prod
     if !canonical {
         return;
     }
-    match load_review_body(state, actor, issue, product).await {
+    match load_review_body(state, issue, product).await {
         Ok(body) => {
             let metadata = product.get("metadata").cloned().unwrap_or(Value::Null);
             let attachment_id = match attachment_id_of(&metadata) {
                 Ok(id) => id,
                 Err(_) => return,
             };
-            let found = match find_work_product_attachment(state, actor, issue, attachment_id).await
-            {
+            let found = match find_work_product_attachment(state, issue, attachment_id).await {
                 Ok(Some(found)) => found,
                 _ => return,
             };
@@ -1582,7 +1590,7 @@ async fn resolve_product_parent(
 /// Shared write gates after concealment (W2-05): company
 /// write authority, assignee gate, status-only recovery
 /// guard, then server trust resolution.
-async fn write_gates(
+pub(crate) async fn write_gates(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -1817,7 +1825,7 @@ async fn review_document(
         return Err(work_product_not_found());
     }
     conceal_quarantined_for_redacted(&state, &actor, &issue, &product).await?;
-    let body = load_review_body(&state, &actor, &issue, &product).await?;
+    let body = load_review_body(&state, &issue, &product).await?;
     let metadata = product.get("metadata").cloned().unwrap_or(Value::Null);
     let attachment_id = attachment_id_of(&metadata).map_err(|_| {
         ApiError::validation("Work product is not an attachment-backed Paperclip artifact")
