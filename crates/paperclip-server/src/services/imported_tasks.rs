@@ -2,7 +2,7 @@
 //! repeat are due (P82; TS `services/company-portability.ts`). A package is from
 //! somebody else, so all of it is checked as if it were sent here.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 
 use paperclip_db::routine_variables;
@@ -191,23 +191,23 @@ impl<'a> Reads<'a> {
 
         let task = input["id"].as_str().unwrap_or_default().to_owned();
         let files = self.attachments((&task, entry), comments, warnings, &of);
-        let mut free: Vec<&Value> = files.iter().collect();
+        // What a result says of its file, as text.
+        let named = |of: &Value| ["originalFilename", "byteSize"].map(|key| of[key].to_string());
+        let mut free: HashMap<_, VecDeque<&Value>> = HashMap::new();
+        for file in &files {
+            free.entry(named(file)).or_default().push_back(file);
+        }
 
         let (mut products, mut first) = (Vec::new(), HashSet::new());
         let (mut without_file, mut wrong) = (0, 0);
         for mut one in work_products(&entry["workProducts"]) {
             if one["type"] == "artifact" && one["provider"] == "paperclip" {
                 // Its id is not in the package, but what file it is.
-                let is_it = |file: &&Value| {
-                    ["originalFilename", "byteSize"]
-                        .iter()
-                        .all(|key| file[*key] == one["metadata"][*key])
-                };
-                let Some(at) = free.iter().position(is_it) else {
+                let those = free.get_mut(&named(&one["metadata"]));
+                let Some(file) = those.and_then(VecDeque::pop_front) else {
                     without_file += 1;
                     continue;
                 };
-                let file = free.remove(at);
                 let id = file["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
                 let id = id.unwrap_or_default();
                 one["externalId"] = json!(id);

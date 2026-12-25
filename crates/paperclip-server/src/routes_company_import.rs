@@ -852,6 +852,9 @@ tasks:
       - sha256: NOTES
         contentType: text/plain
         originalFilename: again.txt
+      - sha256: PAGE
+        contentType: \"image/x,text/html\"
+        originalFilename: shot.png
     workProducts:
       - type: artifact
         provider: paperclip
@@ -863,8 +866,9 @@ tasks:
     async fn files_and_pictures_come_along() {
         let server = Server::new(&[]).await;
         let hash = |bytes: &str| hex(&Sha256::digest(bytes));
-        let (picture, notes) = (hash("picture"), hash("notes"));
+        let (picture, notes, page) = (hash("picture"), hash("notes"), hash("<script>"));
         let more = FILES.replace("PICTURE", &picture).replace("NOTES", &notes);
+        let more = more.replace("PAGE", &page);
         let old = "/api/assets/0190a000-0000-7000-8000-000000000001/content";
         let mut files = files();
         // What stands last there is the company.
@@ -873,6 +877,7 @@ tasks:
             json!({ "encoding": "base64", "data": "bG9nbw==", "contentType": "image/png" });
         files[format!("blobs/{picture}")] = json!("picture");
         files[format!("blobs/{notes}")] = json!("notes");
+        files[format!("blobs/{page}")] = json!("<script>");
         files["tasks/launch/TASK.md"] = json!(format!("---\nname: Launch\n---\n![x]({old})"));
         let mut sent = json!({
             "source": { "type": "inline", "files": files },
@@ -893,7 +898,7 @@ tasks:
         let shown = store.asset(shown).await.unwrap().unwrap();
         assert_eq!(shown.sha256, picture);
         let attached = store.task_files(task).await.unwrap();
-        assert_eq!(attached.len(), 2);
+        assert_eq!(attached.len(), 3);
         let named = |name: &str| {
             let mut all = attached.iter();
             all.find(|one| one.file.original_filename.as_deref() == Some(name))
@@ -905,6 +910,9 @@ tasks:
             comments[0]["id"].as_str()
         );
         assert_eq!(named("again.txt").comment, None);
+        // What is no type of a file is none here, or a browser would run it.
+        let page = &named("shot.png").file.content_type;
+        assert_eq!(page, "application/octet-stream");
         let product: String =
             sqlx::query_scalar("SELECT external_id FROM issue_work_products WHERE issue_id = ?")
                 .bind(task.to_string())
@@ -912,6 +920,15 @@ tasks:
                 .await
                 .unwrap();
         assert_eq!(product, named("again.txt").id.to_string());
+
+        // A company that is there keeps its logo.
+        let new = sent["target"].take();
+        sent["target"] = json!({ "mode": "existing_company", "companyId": company });
+        let (status, told) = server.sends_json("", &sent).await;
+        assert_eq!(status, 200, "{told}");
+        let still = store.company_logo(company).await.unwrap().unwrap();
+        assert_eq!(still.id, logo.id);
+        sent["target"] = new;
 
         // One that is not what its name says stops all of it.
         sent["source"]["files"][format!("blobs/{notes}")] = json!("nodes");

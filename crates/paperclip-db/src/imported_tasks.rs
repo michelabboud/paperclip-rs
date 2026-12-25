@@ -248,19 +248,16 @@ impl<'a> Contents<'a> {
         task: &str,
         file: &Value,
     ) -> StoreResult<()> {
-        let comment = said(file, "comment_id");
-        let is_of_task = i64::from(comment.is_none());
         sqlx::query(
             "INSERT INTO issue_attachments (id, company_id, issue_id, asset_id, \
              issue_comment_id, issue_level, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
         )
         .bind(said(file, "id"))
         .bind(self.company.to_string())
         .bind(task.to_owned())
         .bind(said(file, "asset_id"))
-        .bind(comment)
-        .bind(is_of_task)
+        .bind(said(file, "comment_id"))
         .bind(self.stamp.clone())
         .bind(self.stamp.clone())
         .execute(&mut *conn)
