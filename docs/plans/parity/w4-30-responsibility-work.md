@@ -22,7 +22,8 @@ a responsibility or moved to another one, an agent gets a task under it, and its
 
 - **R-a** Agents read a dashboard only in a run that its person directed, as in TS. Until now every agent of the
   company could read all of them. The local operator has no account: a run is theirs when they wrote what woke it, or
-  made its task by hand.
+  made its task by hand, which the task remembers (`made_by_operator`). Tasks from a package or an outside message name
+  nobody either and are not theirs. Where people sign in there is no local operator.
 - **R-b** Agents change nothing here yet. In TS each of their changes for a person is saved as a version that the
   person can take back. Those versions come with W4-22, and the right to file comes with them. Until
   then an agent that takes a responsibility over is not told to file its routine; it tells the person.
