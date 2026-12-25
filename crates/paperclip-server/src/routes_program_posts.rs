@@ -107,7 +107,7 @@ struct PostBody {
     result_schema: Option<Value>,
 }
 
-fn wrong(why: &str) -> ApiError {
+pub(crate) fn wrong(why: &str) -> ApiError {
     let code = "validation_error";
     ApiError::detailed(StatusCode::BAD_REQUEST, why, code, json!({}))
 }
@@ -368,7 +368,7 @@ fn reply_view(task: &ProgramTask, reply: &Reply, last: i64) -> Value {
 }
 
 /// What was asked, where a name can come several times.
-fn asked(pairs: Vec<(String, String)>) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn asked(pairs: Vec<(String, String)>) -> BTreeMap<String, Vec<String>> {
     let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, value) in pairs {
         all.entry(name).or_default().push(value);
@@ -377,7 +377,7 @@ fn asked(pairs: Vec<(String, String)>) -> BTreeMap<String, Vec<String>> {
 }
 
 /// The parts of what comes several times or with commas between.
-fn listed(all: &BTreeMap<String, Vec<String>>, name: &str) -> Vec<String> {
+pub(crate) fn listed(all: &BTreeMap<String, Vec<String>>, name: &str) -> Vec<String> {
     let said = all.get(name).into_iter().flatten();
     said.flat_map(|one| one.split(','))
         .map(str::trim)

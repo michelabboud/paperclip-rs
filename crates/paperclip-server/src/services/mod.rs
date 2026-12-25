@@ -45,6 +45,7 @@ pub mod mcp_skills;
 pub mod model_http;
 pub(crate) mod model_prices;
 pub(crate) mod org_picture;
+pub(crate) mod program_followers;
 pub(crate) mod program_labels;
 pub(crate) mod program_scopes;
 pub(crate) mod programs;

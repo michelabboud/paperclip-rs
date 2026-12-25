@@ -1012,7 +1012,10 @@ pub(crate) async fn save_new_issue(
             saved.await?
         }
         Some(_) => match store.create_post(company_id, id, &new, &creator).await? {
-            Posted::New(issue) => issue,
+            Posted::New(issue) => {
+                state.log_bell.ring(company_id);
+                issue
+            }
             Posted::Before(issue) => return Ok((issue, false)),
             Posted::KeyIsUsed => {
                 return Err(ApiError::detailed(
