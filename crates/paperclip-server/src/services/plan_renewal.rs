@@ -194,6 +194,7 @@ impl Renewal {
     }
 
     async fn tell(&self, row: &AiConnectionRow) {
+        let details = json!({ "provider": "openai", "grantId": row.grant_id });
         let told = self.state.store.log_activity(
             self.company,
             "system",
@@ -203,7 +204,7 @@ impl Renewal {
             &row.connection_id,
             None,
             None,
-            &json!({ "provider": "openai", "grantId": row.grant_id }),
+            &details,
         );
         if let Err(err) = told.await {
             tracing::error!(%err, "it was not filed that a sign-in was renewed");
