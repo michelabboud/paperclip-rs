@@ -1163,6 +1163,7 @@ pub(super) mod tests {
     pub(crate) async fn imported(server: &Server, files: &Value) -> Value {
         let sent = json!({
             "source": { "type": "inline", "files": files }, "target": { "mode": "new_company" },
+            "include": { "projects": true, "issues": true },
         });
         let (status, told) = server.sends_json("", &sent).await;
         assert_eq!(status, 200, "{told}");
