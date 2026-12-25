@@ -27,6 +27,7 @@ pub mod routes_agent_file_candidates;
 pub mod routes_agent_file_edits;
 pub mod routes_agent_instructions;
 pub mod routes_agent_interactions;
+pub mod routes_agent_observability;
 pub mod routes_agent_permission_grants;
 pub mod routes_agent_project_access;
 pub mod routes_agent_sessions;
@@ -535,6 +536,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_mcp4::routes())
         .merge(routes_work_products::routes())
         .merge(routes_checked_output::routes())
+        .merge(routes_agent_observability::routes())
         .merge(routes_mcp5::routes())
         .merge(routes_workspace_preferences::routes())
         .merge(routes_recovery_observability::routes())
@@ -2619,6 +2621,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/work-products",
         &["get", "post"],
         "List or create issue work products",
+    ),
+    (
+        "/api/companies/{cid}/observability",
+        &["get", "put", "delete"],
+        "Read, save or remove where agents' programs tell what they do",
+    ),
+    (
+        "/api/companies/{cid}/observability/status",
+        &["get"],
+        "Whether agents' programs tell somebody what they do",
+    ),
+    (
+        "/api/companies/{cid}/observability/test",
+        &["post"],
+        "See whether that place takes a record and a span",
     ),
     (
         "/api/issues/{id}/low-trust/promotions",

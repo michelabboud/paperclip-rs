@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A company can have the programs of its agents tell a service what they do: Claude Code
+  and Codex send prompts, answers and tools as OpenTelemetry to Braintrust or to any OTLP
+  receiver (`/companies/{id}/observability`, with `/status` and `/test`). It says what of
+  that is told. Off until somebody sets it up.
 - People answer what becomes of a task that stands still: `POST
   /issues/{id}/recovery-actions/resolve` has its agent go on, or says that it is done, in
   review or blocked. A task shows what is asked about it as `activeRecoveryAction`.

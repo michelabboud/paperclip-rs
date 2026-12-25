@@ -38,6 +38,7 @@ use crate::routes_routine_offers;
 use crate::services::account_requests;
 use crate::services::agent_accounts::Ready;
 use crate::services::agent_file_copies;
+use crate::services::agent_observability;
 use crate::services::automation_guidance;
 use crate::services::bar_guidance;
 use crate::services::dashboard_guidance;
@@ -1785,6 +1786,17 @@ async fn prepare_heartbeat_execution(
     }
     let task = issue.as_ref().map(|issue| issue.id);
     run_wake::set(store, &mut ctx.env, snapshot.as_ref(), task).await?;
+    let (whose, has_account) = ((&agent, run), account.is_some());
+    // After all settings, as the company says this.
+    Box::pin(agent_observability::lend(
+        store,
+        provider.as_ref(),
+        whose,
+        person,
+        has_account,
+        &mut ctx,
+    ))
+    .await;
     if let Some(home) = &told.home {
         let home = home.to_string_lossy().into_owned();
         ctx.env.insert(AGENT_HOME_ENV.to_owned(), home);

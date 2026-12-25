@@ -242,3 +242,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Costs · Questions about budgets that an older version asked for each agent stay open when the agent goes on; they do nothing any more. Source: review of P92. Status: open.
 - 2026-12-26 · Costs · Runs that wait for money: a run cancelled before it used anything, and what is freed as a leftover, wakes nobody, so that the next one waits up to 10 minutes; only the oldest one is woken, also when it waits for another budget; and how often a run waited is not forgotten once it began. Source: second review of P92. Status: open.
 - 2026-12-26 · Tasks · Lists of tasks (`GET /companies/{id}/issues`, the inbox) do not show `activeRecoveryAction`; only the task itself does. Source: P99. Status: open.
+- 2026-12-26 · Observability · Codex over ACP or with its own home, and all programs but Claude Code and Codex, tell the company's service nothing; each run says so. Source: P101. Status: open.
+- 2026-12-26 · Observability · Only Codex 0.170.0 is told where to send what it does. Check newer versions and let them do it too. Source: P101. Status: open.

@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
-    Adapter, AdapterError, AdapterEvent, ExecCtx, ProbeOk, as_object, get_secs, grace_from_secs,
-    merged_config, resolve_binary,
+    Adapter, AdapterError, AdapterEvent, ExecCtx, ProbeOk, TELEMETRY_ENV, Telemetry, as_object,
+    get_secs, grace_from_secs, merged_config, resolve_binary,
 };
 
 use super::acp_engine::{
@@ -43,6 +43,17 @@ const FAST_MODE_MODELS: [&str; 5] = [
     "gpt-5.4",
 ];
 
+/// The version whose settings about telemetry are known (TS
+/// `codex-local/src/server/execute.ts`).
+const TELLS_AS_KNOWN: &str = "codex-cli 0.170.0";
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tell nobody anything.
+const TELLS_NOBODY: [&str; 3] = [
+    "otel.exporter=\"none\"",
+    "otel.trace_exporter=\"none\"",
+    "otel.metrics_exporter=\"none\"",
+];
+
 /// Parsed `codex_local` config (contract sections 5 and 6.2). `command`
 /// is `None` when absent (vendor default applies) and `Some("")` when
 /// present but empty (error at execute time, allowed at construction).
@@ -66,6 +77,8 @@ struct CodexConfig {
     engine: Engine,
     acp_command: Option<String>,
     acp_cancel_grace_sec: Option<f64>,
+    /// Not of the agent: the company says that.
+    telemetry: Vec<String>,
 }
 
 fn normalize_model(raw: &str) -> String {
@@ -209,6 +222,7 @@ impl CodexConfig {
             acp_command,
             acp_cancel_grace_sec,
             session_id,
+            telemetry: Vec::new(),
         })
     }
 
@@ -339,6 +353,11 @@ impl CodexConfig {
         }
         argv.extend(self.args.iter().cloned());
         argv.extend(self.extra_args.iter().cloned());
+        // Last, so that nothing above says otherwise.
+        for setting in &self.telemetry {
+            argv.push("-c".into());
+            argv.push(setting.clone());
+        }
         match &self.session_id {
             Some(session_id) => {
                 argv.push("resume".into());
@@ -362,7 +381,51 @@ fn child_env_keys(ctx: &ExecCtx) -> Vec<String> {
     keys.push("PAPERCLIP_RUN_ID".into());
     keys.push("PAPERCLIP_AGENT_ID".into());
     keys.push("PAPERCLIP_COMPANY_ID".into());
+    if ctx.telemetry.is_some() {
+        keys.retain(|key| !TELEMETRY_ENV.contains(&key.as_str()));
+    }
     keys
+}
+
+/// Whether the program is the version that is known.
+async fn tells_as_known(ctx: &ExecCtx, command: &str) -> bool {
+    let mut program = tokio::process::Command::new(command);
+    program
+        .arg("--version")
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        program.env("PATH", path);
+    }
+    // It needs no secret for that.
+    for name in ["PATH", "HOME", "CODEX_HOME"] {
+        if let Some(value) = ctx.env.get(name) {
+            program.env(name, value);
+        }
+    }
+    let told = tokio::select! {
+        told = tokio::time::timeout(VERSION_TIMEOUT, program.output()) => told,
+        () = ctx.cancellation.cancelled() => return false,
+    };
+    match told {
+        Ok(Ok(told)) if told.status.success() => {
+            String::from_utf8_lossy(&told.stdout).trim() == TELLS_AS_KNOWN
+        }
+        _ => false,
+    }
+}
+
+/// The same run, but it tells nobody what it does.
+fn silent(ctx: &ExecCtx) -> ExecCtx {
+    let mut ctx = ctx.clone();
+    ctx.env
+        .retain(|name, _| !TELEMETRY_ENV.contains(&name.as_str()));
+    ctx.telemetry = Some(Telemetry {
+        settings: TELLS_NOBODY.map(str::to_owned).to_vec(),
+        is_on: false,
+    });
+    ctx
 }
 
 fn run_spec(
@@ -469,7 +532,27 @@ impl Adapter for CodexAdapter {
             }
             return super::acp_engine::execute(&acp_ctx, &spec, events).await;
         }
-        let (cfg, command, cwd) = self.resolved(ctx)?;
+        let (mut cfg, command, cwd) = self.resolved(ctx)?;
+        let is_on = ctx.telemetry.as_ref().is_some_and(|it| it.is_on);
+        let held_back;
+        let ctx = if is_on && !tells_as_known(ctx, &command).await {
+            let word = format!(
+                "[paperclip] Nothing is sent to the company's observability service: only \
+                 {TELLS_AS_KNOWN} is known to keep back what it should.\n"
+            );
+            let said = AdapterEvent::Log {
+                stream: "stderr",
+                chunk: word,
+            };
+            let _ = events.send(said).await;
+            held_back = silent(ctx);
+            &held_back
+        } else {
+            ctx
+        };
+        if let Some(telemetry) = &ctx.telemetry {
+            cfg.telemetry.clone_from(&telemetry.settings);
+        }
         let timeout = ctx.effective_timeout(cfg.timeout_sec);
         let grace = cfg.grace();
         let env_keys = child_env_keys(ctx);
@@ -966,6 +1049,45 @@ mod tests {
                 .any(|a| a == "shell_environment_policy.inherit=all")
         );
         assert!(!bare.iter().any(|a| a.contains("include_only")));
+    }
+
+    #[test]
+    fn what_the_company_says_about_telemetry_comes_last() {
+        let mut cfg = parse_ok(json!({
+            "extraArgs": ["-c", "otel.exporter=\"other\""], "sessionId": "s1",
+        }));
+        cfg.telemetry = strings(&["otel.exporter=\"none\""]);
+        let argv = cfg.build_argv(&[]);
+        assert_eq!(
+            argv[argv.len() - 7..],
+            strings(&[
+                "-c",
+                "otel.exporter=\"other\"",
+                "-c",
+                "otel.exporter=\"none\"",
+                "resume",
+                "s1",
+                "-",
+            ])
+        );
+    }
+
+    #[test]
+    fn what_a_program_starts_does_not_see_whom_it_tells() {
+        let id = uuid::Uuid::now_v7();
+        let mut ctx = ExecCtx::new(id, id, id, json!({}), PathBuf::from("/tmp"));
+        let name = "OTEL_EXPORTER_OTLP_LOGS_HEADERS";
+        for key in [name, "MINE"] {
+            ctx.env.insert(key.to_owned(), "secret".to_owned());
+        }
+        let sees = |ctx: &ExecCtx, key: &str| child_env_keys(ctx).iter().any(|one| one == key);
+        // As before, when the company says nothing.
+        assert!(sees(&ctx, name));
+        ctx.telemetry = Some(Telemetry::default());
+        assert!(sees(&ctx, "MINE") && !sees(&ctx, name));
+        let silent = silent(&ctx);
+        assert!(!silent.env.contains_key(name) && silent.env.contains_key("MINE"));
+        assert_eq!(silent.telemetry.unwrap().settings, TELLS_NOBODY);
     }
 
     #[test]

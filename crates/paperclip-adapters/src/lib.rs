@@ -141,6 +141,49 @@ pub const AGENT_HOME_ENV: &str = "AGENT_HOME";
 /// Where a run reaches the server.
 pub const API_URL_ENV: &str = "PAPERCLIP_API_URL";
 
+/// What programs read about whom they tell what they do (P101). The company
+/// sets these, so an agent has none of its own, and what its program starts
+/// does not see them.
+pub const TELEMETRY_ENV: [&str; 27] = [
+    "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+    "ENABLE_ENHANCED_TELEMETRY_BETA",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_TIMEOUT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
+    "OTEL_LOGS_EXPORTER",
+    "OTEL_LOG_ASSISTANT_RESPONSES",
+    "OTEL_LOG_RAW_API_BODIES",
+    "OTEL_LOG_TOOL_CONTENT",
+    "OTEL_LOG_TOOL_DETAILS",
+    "OTEL_LOG_USER_PROMPTS",
+    "OTEL_METRICS_EXPORTER",
+    "OTEL_RESOURCE_ATTRIBUTES",
+    "OTEL_TRACES_EXPORTER",
+];
+
+/// Settings of Codex about whom it tells what it does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Telemetry {
+    /// As `key=value` for `-c`. With what it signs in is in the environment.
+    pub settings: Vec<String>,
+    /// Whether it tells somebody. Only a version is told to that is known to
+    /// keep back what it is not to tell.
+    pub is_on: bool,
+}
+
 /// Everything an adapter needs for one execution.
 #[derive(Debug, Clone)]
 pub struct ExecCtx {
@@ -161,6 +204,8 @@ pub struct ExecCtx {
     /// Variables with no secret in them, though nobody else could know: those
     /// that the server set beside the key of an account.
     pub plain: Vec<String>,
+    /// Where Codex tells about its run, or that it tells nobody.
+    pub telemetry: Option<Telemetry>,
     /// Execute timeout; a `timeoutSec` in config takes precedence.
     /// `Duration::ZERO` means "no ctx timeout".
     pub timeout: Duration,
@@ -187,6 +232,7 @@ impl ExecCtx {
             skills: None,
             hidden: Vec::new(),
             plain: Vec::new(),
+            telemetry: None,
             timeout: Duration::ZERO,
             prompt: String::new(),
             cancellation: CancellationToken::new(),
