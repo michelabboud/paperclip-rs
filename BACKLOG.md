@@ -176,3 +176,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Skills · `slack` and `agentmail` are not among the skills of a company until their connectors are there. Source: P17 c. Status: open.
 - 2026-12-25 · Tasks · A decision can give a task to an agent that is gone or waits for its approval; it checks only that the agent exists. Source: review of P40. Status: open.
 - 2026-12-25 · Tasks · A task cannot be made with a monitor, and `monitor/check-now` does not start a run that waits to be tried again. Source: P41. Status: open.
+- 2026-12-25 · Tasks · On PostgreSQL an answer that an agent passes on takes no lock on its question, so one that is given to somebody else at that moment is answered still. SQLite is not concerned. Source: review of P42. Status: open.
+- 2026-12-25 · Tasks · Whether a task is still open is checked before an answer is saved, not while it is. Source: review of P42. Status: open.
+- 2026-12-25 · Tasks · An agent can ask a question with `connectionAuthorization`, which nobody can accept or reject. Source: review of P42. Status: open.
+- 2026-12-25 · Tasks · Releasing a task leaves its monitor scheduled; it is cleared only when it falls due. Source: review of P43. Status: open.

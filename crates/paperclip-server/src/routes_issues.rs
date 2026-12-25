@@ -18,7 +18,9 @@ use paperclip_db::task_blockers::TaskStop;
 use paperclip_db::task_workspace::TaskWorkspaceChange;
 use paperclip_db::tree_control::TreeControlActor;
 use paperclip_db::{IssueCreator, IssueUpdate, NewComment, NewIssue, StoreError};
-use paperclip_domain::{CostEvent, CostStatus, Issue, IssuePriority, IssueStatus, new_id, now};
+use paperclip_domain::{
+    CostEvent, CostStatus, HeartbeatRunStatus, Issue, IssuePriority, IssueStatus, new_id, now,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -413,6 +415,8 @@ struct TitleBody {
 struct CheckoutBody {
     agent_id: Option<String>,
     run_id: Option<String>,
+    /// How the caller believes the task to be. Any way will do without it.
+    expected_statuses: Option<Vec<IssueStatus>>,
 }
 
 #[derive(Deserialize)]
@@ -1529,9 +1533,38 @@ async fn checkout_issue(
     let Some(agent_id) = agent_id.or(issue.assignee_agent_id) else {
         return Err(validation("agentId is required to check out an issue"));
     };
+    // The run that asks is meant when it is there for this task.
+    let own_run = match &actor {
+        Actor::Agent {
+            run_id: Some(run), ..
+        } if body.run_id.is_none() => match state.store.get_run(*run).await {
+            Ok(run) => {
+                let is_here = run.issue_id == Some(id) && run.agent_id == agent_id;
+                Some(run.id).filter(|_| is_here && run.status == HeartbeatRunStatus::Running)
+            }
+            Err(StoreError::NotFound(_)) => None,
+            Err(err) => return Err(err.into()),
+        },
+        _ => None,
+    };
+    if own_run.is_some() && issue.checkout_run_id == own_run && issue.execution_run_id == own_run {
+        return issue_response(&state, &actor, StatusCode::OK, &issue).await;
+    }
+    let goes_on = issue.status == IssueStatus::InProgress && !issue.is_locked();
+    if let Some(expected) = &body.expected_statuses
+        && !expected.contains(&issue.status)
+        && !goes_on
+    {
+        return Err(ApiError::conflict(format!(
+            "Issue checkout conflict: the task is {} now",
+            issue.status.as_str()
+        )));
+    }
+    let own_run = own_run.map(|run| run.to_string());
+    let asked_run = body.run_id.or(own_run);
     // F: without an explicit runId, enqueue + checkout atomically in
     // the store (409 via ApiError::from on Conflict).
-    if body.run_id.is_none() {
+    if asked_run.is_none() {
         let (actor_type, actor_id) = match &actor {
             Actor::Agent { agent_id: aid, .. } => ("agent".to_owned(), aid.to_string()),
             Actor::Board { .. } => ("board".to_owned(), board_user_id(&actor)),
@@ -1574,7 +1607,7 @@ async fn checkout_issue(
                     .store
                     .settle_run(
                         run.id,
-                        paperclip_domain::HeartbeatRunStatus::Failed,
+                        HeartbeatRunStatus::Failed,
                         None,
                         None,
                         Some(&message),
@@ -1594,7 +1627,7 @@ async fn checkout_issue(
         note_status(&state, &actor, "issue.checked_out", &issue, &checked_out).await;
         return issue_response(&state, &actor, StatusCode::CREATED, &checked_out).await;
     }
-    let run_id = match &body.run_id {
+    let run_id = match &asked_run {
         Some(raw) if !raw.trim().is_empty() => {
             Uuid::parse_str(raw.trim()).map_err(|_| validation("runId must be a valid uuid"))?
         }
@@ -5495,7 +5528,6 @@ mod issue_visibility_tests {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use paperclip_domain::HeartbeatRunStatus;
 
     use super::*;
     use crate::routes_summary_slots::tests::{World, status_of};
@@ -5728,7 +5760,12 @@ pub(crate) mod tests {
         let assigned = r#"{"wakeReason":"issue_assigned"}"#;
         let answer = r#"{"wakeReason":"issue_commented","interactionId":"x"}"#;
         let said = r#"{"wakeReason":"issue_commented"}"#;
+        let decided = r#"{"decisionId":"x","outcome":"decided"}"#;
+        let too_late = r#"{"decisionId":"x","outcome":"expired"}"#;
         for (status, why, then) in [
+            ("in_review", decided, IssueStatus::InProgress),
+            ("in_review", too_late, IssueStatus::InReview),
+            ("backlog", said, IssueStatus::InProgress),
             ("todo", assigned, IssueStatus::InProgress),
             ("blocked", said, IssueStatus::InProgress),
             ("blocked", answer, IssueStatus::Blocked),
@@ -5748,6 +5785,14 @@ pub(crate) mod tests {
         assert_eq!(w.status_now(waits).await, IssueStatus::Todo);
         w.end_runs().await;
 
+        // Somebody set it aside before the agent began.
+        let aside = begins("backlog", assigned).await;
+        let run = store.claim_next_run(w.writer).await.unwrap().unwrap().id;
+        let taken = store.checkout_issue(aside, w.writer, run).await;
+        assert!(matches!(taken, Err(StoreError::Conflict(_))));
+        assert_eq!(w.status_now(aside).await, IssueStatus::Backlog);
+        w.end_runs().await;
+
         // Whoever lets go of it has not done it.
         let task = begins("todo", assigned).await;
         let run = run_of(&w.on(task).await);
@@ -5755,6 +5800,35 @@ pub(crate) mod tests {
         let now = store.get_issue(task).await.unwrap();
         assert_eq!(now.status, IssueStatus::Todo);
         assert_eq!(now.assignee_agent_id, Some(w.writer));
+    }
+
+    #[tokio::test]
+    async fn a_run_checks_out_its_own_task_again() {
+        let w = World::new().await;
+        let given = json!({ "title": "Fix it", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let agent = w.on(task).await;
+        let checks_out = async |task: Uuid, expected: Value| {
+            let body = json!({ "agentId": w.writer, "expectedStatuses": expected });
+            let body = Json(serde_json::from_value(body).unwrap());
+            let at = Path(task.to_string());
+            status_of(checkout_issue(State(w.state.clone()), agent.clone(), at, body).await)
+        };
+        // As the skill tells it to, though it has the task already.
+        let usual = json!(["todo", "backlog", "blocked"]);
+        assert_eq!(checks_out(task, usual.clone()).await, 200);
+        let run = run_of(&agent);
+        w.state.store.release_issue(task, run).await.unwrap();
+        w.run("UPDATE issues SET status = 'in_review'", &[]).await;
+        assert_eq!(checks_out(task, usual.clone()).await, 409);
+        w.run("UPDATE issues SET status = 'blocked'", &[]).await;
+        assert_eq!(checks_out(task, json!(["todo"])).await, 409);
+        assert_eq!(checks_out(task, usual).await, 200);
+        let now = w.state.store.get_issue(task).await.unwrap();
+        assert_eq!(
+            (now.status, now.checkout_run_id),
+            (IssueStatus::InProgress, Some(run))
+        );
     }
 
     #[tokio::test]
@@ -5828,7 +5902,15 @@ pub(crate) mod tests {
         let store = &w.state.store;
         store.checkout_issue(task, other, run.id).await.unwrap();
         let change = json!({ "title": "New" });
-        assert_eq!(status_of(w.tries(&agent, task, change).await), 409);
+        assert_eq!(status_of(w.tries(&agent, task, change.clone()).await), 409);
+        // Once that has ended it can be, also when the task still says so.
+        store.cancel_run(run.id).await.unwrap();
+        w.run(
+            "UPDATE issues SET status = 'in_progress' WHERE id = ?",
+            &[&task.to_string()],
+        )
+        .await;
+        w.alters(&agent, task, change).await;
 
         // Its own goes back to who wanted it, or to a member of the company.
         let nobody = json!({ "assigneeUserId": Uuid::now_v7() });

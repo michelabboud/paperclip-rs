@@ -5124,6 +5124,11 @@ impl Store {
             return Ok(issue);
         }
         let news = tree_control::news_of_task(conn, run).await?;
+        if issue.status == IssueStatus::Backlog && news == tree_control::TaskNews::Given {
+            return Err(StoreError::Conflict(format!(
+                "issue {issue_id} was set aside since agent {agent_id} got it"
+            )));
+        }
         let review_continuation = issue.status == IssueStatus::InReview
             && issue.assignee_agent_id == Some(agent_id)
             && issue.assignee_user_id.is_none()
@@ -5224,7 +5229,8 @@ impl Store {
         let result = sqlx::query(
             "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, \
              tree_released_execution_run_id = ?, execution_locked_at = NULL, updated_at = ?, \
-             status = CASE WHEN status = 'in_progress' THEN 'todo' ELSE status END \
+             status = CASE WHEN status = 'in_progress' AND conversation_agent_id IS NULL \
+                THEN 'todo' ELSE status END \
              WHERE company_id = ? AND id = ? AND (checkout_run_id = ? OR execution_run_id = ?)",
         )
         .bind(leased_status.map(|_| run_id.to_string()))
