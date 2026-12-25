@@ -6,6 +6,12 @@
   task records it (`resolve-from-comment`).
 - A question with `supersedeOnUserComment` ends once a person comments. Before,
   the field did nothing.
+- A skill that was forked can still be used by agents. Before, forking it took
+  its version away; those are given back.
+- Each company has the skills that come with Paperclip, read-only and always
+  those of the server it runs on. A new CEO and the first agent of a company
+  begin with the ones their instructions speak of. The description of a skill
+  can go over several lines.
 - An agent can have itself woken later to look at something outside that its
   task waits for (`executionPolicy.monitor`), and people can have it look now.
 - Agents can make tasks for other agents, and give away and change the tasks of

@@ -22,6 +22,7 @@ pub(crate) mod automation_guidance;
 pub(crate) mod bar_guidance;
 pub(crate) mod built_in_agents;
 pub mod built_in_setup;
+pub mod built_in_skills;
 pub mod content_deletion_worker;
 pub mod cron;
 pub(crate) mod dashboard_changes;

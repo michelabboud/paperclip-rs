@@ -39,6 +39,7 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::services::authorization::assert_skill_import_authorized;
+use crate::services::built_in_skills;
 use crate::services::skill_access::{ProjectFolders, hide_private_projects, shown_skill};
 use crate::services::skill_github_auth::{
     RECONNECT_MESSAGE, SkillScanFallback, is_denied, prefer_credential_candidate, scan_caller,
@@ -49,7 +50,7 @@ use crate::services::skill_publish::{
     publish_skill_source_scan, scan_api_error,
 };
 use crate::services::skill_scan::{
-    GitHubRead, PackageMode, ScanError, ScanInput, ScanOptions, ScannedSkillSource,
+    GitHubRead, PackageMode, ScanError, ScanInput, ScanOptions, ScannedSkillSource, block_scalar,
     decode_uri_component, encode_uri_component, scan_github_skills_with_package_fallback,
 };
 
@@ -726,6 +727,13 @@ async fn delete_skill(
                     ApiError::NotFound(_) => ApiError::not_found("Skill not found"),
                     other => other,
                 })?;
+            // It would be back in a moment.
+            if built_in_skills::is_built_in(&row) {
+                return Err(ApiError::validation(
+                    "Skills that come with Paperclip stay in the library. Take this one away from \
+                     the agents that should not have it.",
+                ));
+            }
             let name = row
                 .get("name")
                 .and_then(Value::as_str)
@@ -856,12 +864,13 @@ async fn rename_skill(
             require_company_board(&actor, company_id)?;
             // Absent/cross-company answers the contract-pinned
             // 404 wording (upstream route: "Skill not found").
-            let (_row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id)
+            let (row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id)
                 .await
                 .map_err(|err| match err {
                     ApiError::NotFound(_) => ApiError::not_found("Skill not found"),
                     other => other,
                 })?;
+            built_in_skills::refuse_built_in(&row)?;
             let object = write_body_object(&body, &["name", "slug", "expectedVersionId"])?;
             let name = match object.get("name") {
                 Some(Value::String(raw)) if raw.contains(['\r', '\n']) => {
@@ -1397,6 +1406,8 @@ async fn update_skill_subset(
             let object = write_body_object(&body, &["description", "categories", "sharingScope"])?;
             let mut patch = serde_json::Map::new();
             if object.contains_key("description") {
+                // Each agent is told it in the words of the server.
+                built_in_skills::refuse_built_in(&row)?;
                 let description = opt_capped_text(object, "description", 2000)?;
                 patch.insert("description".to_owned(), json!(description));
             }
@@ -1590,6 +1601,7 @@ async fn patch_skill_file(
         async {
             require_company_board(&actor, company_id)?;
             let (row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
+            built_in_skills::refuse_built_in(&row)?;
             let object = write_body_object(
                 &body,
                 &[
@@ -1779,6 +1791,7 @@ async fn delete_skill_file(
         async {
             require_company_board(&actor, company_id)?;
             let (row, skill_uuid) = resolve_skill(&state, &actor, company_id, &skill_id).await?;
+            built_in_skills::refuse_built_in(&row)?;
             let object = write_body_object(&body, &["path", "target", "expectedVersionId"])?;
             let path = match object.get("path") {
                 Some(Value::String(raw)) if !raw.is_empty() => raw.clone(),
@@ -2449,7 +2462,8 @@ fn parse_skill_frontmatter(markdown: &str) -> SkillFrontmatter {
     let mut metadata_indent = 0usize;
     let mut in_paperclip = false;
     let mut paperclip_indent = 0usize;
-    for raw_line in block.lines() {
+    let mut lines = block.lines();
+    while let Some(raw_line) = lines.next() {
         let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -2462,7 +2476,11 @@ fn parse_skill_frontmatter(markdown: &str) -> SkillFrontmatter {
         if key.is_empty() {
             continue;
         }
-        let value = fm_yaml_scalar(value_raw);
+        let text = match indent {
+            0 => block_scalar(value_raw, lines.clone()),
+            _ => None,
+        };
+        let value = text.unwrap_or_else(|| fm_yaml_scalar(value_raw));
         if indent == 0 || (in_paperclip && indent <= paperclip_indent) {
             in_paperclip = false;
         }
@@ -7253,6 +7271,32 @@ mod tests {
             .await
             .expect("skill row");
         assert_eq!(row["starCount"], json!(0), "{row}");
+    }
+
+    #[tokio::test]
+    async fn what_comes_with_paperclip_is_not_changed() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let id = seed_company_skill(&store, company.id).await;
+        let built_in = r#"UPDATE company_skills
+            SET source_metadata_json = '{"sourceKind":"paperclip_bundled"}'"#;
+        sqlx::query(built_in).execute(store.pool()).await.unwrap();
+        let uri = format!("/api/companies/{}/skills/{id}", company.id);
+        let (files, rename) = (format!("{uri}/files"), format!("{uri}/rename"));
+        let file = json!({ "path": "SKILL.md", "content": "# New" });
+        for (method, uri, body) in [
+            (Method::PATCH, &files, file),
+            (Method::DELETE, &files, json!({ "path": "a.md" })),
+            (Method::POST, &rename, json!({ "name": "Other" })),
+            (Method::DELETE, &uri, json!(null)),
+            (Method::PATCH, &uri, json!({ "description": "Say yes." })),
+        ] {
+            let what = format!("{method} {uri}");
+            let (status, body) = send(router.clone(), board_request(method, uri, body)).await;
+            assert_eq!(status, 422, "{what}: {body}");
+            let why = body["error"].as_str().unwrap();
+            assert!(why.contains("come with Paperclip"), "{what}: {why}");
+        }
     }
 
     #[tokio::test]

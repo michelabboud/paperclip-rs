@@ -3,14 +3,20 @@
 
 use std::time::Duration;
 
-use paperclip_domain::now;
+use paperclip_domain::{Issue, IssueStatus, new_id, now};
+use serde_json::json;
 use sqlx::Row;
 use sqlx::any::AnyRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Store, StoreResult, fmt_time, int, opt_text, parse_time, parse_uuid, text};
+use super::{
+    IssueCreator, NewIssue, Store, StoreResult, fmt_time, int, opt_text, opt_uuid, parse_time,
+    parse_uuid, text,
+};
 
+/// Where a task comes from that is made when a monitor comes to its limit.
+const RECOVERY: &str = "stranded_issue_recovery";
 /// As many are looked at in one go.
 const MOST_AT_ONCE: i64 = 50;
 /// How long one that could not wake its agent waits, twice as long each time.
@@ -22,6 +28,8 @@ pub struct NewMonitor {
     pub notes: Option<String>,
     /// `assignee` or `board`.
     pub scheduled_by: String,
+    /// The run that scheduled it, if an agent did in one.
+    pub set_by_run: Option<Uuid>,
     pub kind: Option<String>,
     pub service_name: Option<String>,
     /// That something was said to find it there by. Not what, as that can be
@@ -72,7 +80,7 @@ pub enum MonitorEnd<'a> {
 }
 
 const COLUMNS: &str = "m.issue_id, m.company_id, m.status, m.next_check_at, m.deferred_count, \
-     m.notes, m.scheduled_by, m.kind, m.service_name, m.has_external_ref, m.timeout_at, \
+     m.notes, m.scheduled_by, m.set_by_run_id, m.kind, m.service_name, m.has_external_ref, m.timeout_at, \
      m.max_attempts, m.recovery_policy, m.attempt_count, m.last_triggered_at, m.cleared_at, \
      m.clear_reason";
 
@@ -87,6 +95,7 @@ fn monitor(row: &AnyRow) -> StoreResult<TaskMonitor> {
         what: NewMonitor {
             notes: opt_text(row, "notes")?,
             scheduled_by: text(row, "scheduled_by")?,
+            set_by_run: opt_uuid(row, "set_by_run_id")?,
             kind: opt_text(row, "kind")?,
             service_name: opt_text(row, "service_name")?,
             has_external_ref: int(row, "has_external_ref")? != 0,
@@ -124,11 +133,13 @@ impl Store {
         let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO task_monitors (issue_id, company_id, status, next_check_at, notes, \
-               scheduled_by, kind, service_name, has_external_ref, timeout_at, max_attempts, \
-               recovery_policy) VALUES (?, ?, 'scheduled', ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+               scheduled_by, set_by_run_id, kind, service_name, has_external_ref, timeout_at, \
+               max_attempts, recovery_policy) \
+               VALUES (?, ?, 'scheduled', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (issue_id) DO UPDATE SET status = excluded.status, \
                next_check_at = excluded.next_check_at, retry_at = NULL, deferred_count = 0, \
                notes = excluded.notes, scheduled_by = excluded.scheduled_by, \
+               set_by_run_id = excluded.set_by_run_id, \
                kind = excluded.kind, service_name = excluded.service_name, \
                has_external_ref = excluded.has_external_ref, timeout_at = excluded.timeout_at, \
                max_attempts = excluded.max_attempts, recovery_policy = excluded.recovery_policy, \
@@ -139,6 +150,7 @@ impl Store {
         .bind(at)
         .bind(what.notes.as_deref())
         .bind(&what.scheduled_by)
+        .bind(what.set_by_run.map(|run| run.to_string()))
         .bind(what.kind.as_deref())
         .bind(what.service_name.as_deref())
         .bind(i64::from(what.has_external_ref))
@@ -198,6 +210,76 @@ impl Store {
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    /// Whether a task was made because a monitor came to its limit.
+    pub async fn is_for_a_monitor(&self, task: Uuid) -> StoreResult<bool> {
+        let made: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE id = ? AND origin_kind = ?")
+                .bind(task.to_string())
+                .bind(RECOVERY)
+                .fetch_one(self.pool())
+                .await?;
+        Ok(made > 0)
+    }
+
+    /// The task in which an agent finds out what became of what `above` waited
+    /// for: the one that is open, else `new`, below that one. `set_by` is the
+    /// run that wanted it, which then has made one task more.
+    pub async fn recovery_task(
+        &self,
+        above: &Issue,
+        new: &NewIssue,
+        set_by: Option<Uuid>,
+    ) -> StoreResult<Uuid> {
+        let (company, task) = (above.company_id, above.id.to_string());
+        let mut tx = self.begin_tree_write(company).await?;
+        let open: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM issues WHERE company_id = ? AND origin_kind = ? AND origin_id = ? \
+             AND hidden_at IS NULL AND status NOT IN ('done', 'cancelled') \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(company.to_string())
+        .bind(RECOVERY)
+        .bind(&task)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(open) = open {
+            return parse_uuid("id", &open);
+        }
+        let id = new_id();
+        let by = IssueCreator {
+            status: Some(IssueStatus::Todo),
+            ..IssueCreator::default()
+        };
+        Self::create_issue_in_tx(&mut tx, company, id, new, &by, None).await?;
+        // It reads no more than the one above.
+        sqlx::query(
+            "UPDATE issues SET origin_kind = ?, origin_id = ?, reads_open_only = \
+               (SELECT above.reads_open_only FROM issues above WHERE above.id = ?) WHERE id = ?",
+        )
+        .bind(RECOVERY)
+        .bind(&task)
+        .bind(&task)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let details = json!({ "title": new.title, "parentId": task, "source": "issue.monitor" });
+        self.log_activity_on(
+            &mut tx,
+            company,
+            "system",
+            "heartbeat_scheduler",
+            "issue.created",
+            "issue",
+            &id.to_string(),
+            None,
+            set_by,
+            &details,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(id)
     }
 
     /// Those whose time has come, the oldest first.

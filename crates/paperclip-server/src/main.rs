@@ -235,6 +235,10 @@ async fn main() -> Result<()> {
     workspace_jobs.spawn(paperclip_server::services::built_in_setup::update_all(
         state.clone(),
     ));
+    workspace_jobs.spawn(paperclip_server::services::built_in_skills::watch(
+        state.clone(),
+        shutdown.clone(),
+    ));
     workspace_jobs.spawn(paperclip_server::services::status_cards::watch(
         state.clone(),
         shutdown.clone(),

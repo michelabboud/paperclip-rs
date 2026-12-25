@@ -202,6 +202,11 @@ async fn issue_value(state: &AppState, actor: &Actor, issue: &Issue) -> Result<V
     let workspace = state.store.task_workspace(issue.id).await?;
     workspace_policy::show_on(&mut value, &workspace);
     let monitor = state.store.task_monitor(issue.id).await?;
+    if monitor.as_ref().is_some_and(|monitor| monitor.is_scheduled) {
+        // Whoever sends back what they see is to lose nothing of it.
+        let policy = state.store.get_issue_execution_policy(issue.id).await?;
+        value["executionPolicy"] = policy.unwrap_or(Value::Null);
+    }
     task_monitors::show_on(&mut value, monitor.as_ref());
     redact_issue_references(
         &state.store,
@@ -6070,6 +6075,7 @@ pub(crate) mod tests {
         for wrong in [
             waits,
             looks_in(-1, json!({})),
+            looks_in(60, json!({ "nextCheckAt": "9999-12-31T23:59:59-01:00" })),
             looks_in(60, json!({ "maxAttempts": 0 })),
             looks_in(60, json!({ "recoveryPolicy": "none" })),
             looks_in(60, json!({ "serviceName": "AI provider quota" })),
@@ -6079,8 +6085,9 @@ pub(crate) mod tests {
             assert_eq!(status, 422, "{wrong}");
         }
         let other = w.files_task(&w.ann, json!({ "title": "Other" })).await;
-        let status = status_of(w.tries(&agent, other, looks_in(60, json!({}))).await);
-        assert_eq!(status, 403);
+        let mut looks = looks_in(60, json!({}));
+        looks.as_object_mut().unwrap().remove("status");
+        assert_eq!(status_of(w.tries(&agent, other, looks).await), 403);
 
         // A run without trust has nobody else look.
         let bounded = json!({ "authorizationPolicy": {
@@ -6131,6 +6138,113 @@ pub(crate) mod tests {
                 "{policy}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_monitor_reaches_an_agent_that_can_work() {
+        let w = World::new().await;
+        let given = json!({ "title": "Release", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        w.end_runs().await;
+        let store = &w.state.store;
+        let mut looks = looks_in(60, json!({}));
+        looks["status"] = json!("in_review");
+        w.alters(&w.ann, task, looks).await;
+        let later = |hours| paperclip_domain::now() + time::Duration::hours(hours);
+        let writer = w.writer.to_string();
+        w.run(
+            "UPDATE agents SET status = 'paused' WHERE id = ?",
+            &[&writer],
+        )
+        .await;
+        assert_eq!(
+            task_monitors::check_due(&w.state, later(2)).await.unwrap(),
+            0
+        );
+        assert!(w.awaits(task).await.is_empty());
+        let look = check_monitor(
+            State(w.state.clone()),
+            w.ann.clone(),
+            Path(task.to_string()),
+        );
+        assert_eq!(status_of(look.await), 409);
+        assert!(
+            store
+                .task_monitor(task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_scheduled
+        );
+
+        w.run("UPDATE agents SET status = 'idle' WHERE id = ?", &[&writer])
+            .await;
+        assert_eq!(
+            task_monitors::check_due(&w.state, later(3)).await.unwrap(),
+            1
+        );
+        let run = store.claim_next_run(w.writer).await.unwrap().unwrap();
+        let checked = store.checkout_issue(task, w.writer, run.id).await.unwrap();
+        assert_eq!(checked.status, IssueStatus::InReview);
+    }
+
+    #[tokio::test]
+    async fn a_task_made_for_a_monitor_counts_as_made_by_its_run() {
+        let w = World::new().await;
+        let given = json!({ "title": "Release", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let agent = w.works_for_ann(task).await;
+        let store = &w.state.store;
+        let later = |minutes| paperclip_domain::now() + time::Duration::minutes(minutes);
+        let looks = || {
+            let timeout = paperclip_db::fmt_time(later(70));
+            looks_in(
+                60,
+                json!({ "timeoutAt": timeout, "recoveryPolicy": "create_recovery_issue" }),
+            )
+        };
+
+        // What reads for everybody makes no work for anyone.
+        let mut everybody = agent.clone();
+        if let Actor::Agent {
+            responsible_user_id,
+            ..
+        } = &mut everybody
+        {
+            *responsible_user_id = crate::auth::EVERYBODY.to_owned();
+        }
+        let refused = w.tries(&everybody, task, looks()).await;
+        assert_eq!(status_of(refused), 403);
+
+        w.run(
+            "UPDATE issues SET reads_open_only = 1 WHERE id = ?",
+            &[&task.to_string()],
+        )
+        .await;
+        let mut made = Vec::new();
+        for _ in 0..2 {
+            w.alters(&agent, task, looks()).await;
+            task_monitors::check_due(&w.state, later(90)).await.unwrap();
+            let one: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM issues WHERE parent_id = ? AND reads_open_only = 1",
+            )
+            .bind(task.to_string())
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+            made.push(one);
+        }
+        // The one that is open is used again.
+        assert_eq!(made[0].len(), 1);
+        assert_eq!(made[0], made[1]);
+        let run = run_of(&agent);
+        let reach = store.reach_of(w.company, w.writer, Some(run)).await;
+        assert_eq!(reach.unwrap().created, 1);
+
+        // It makes no more of them itself.
+        let next = made[0][0].parse().unwrap();
+        assert_eq!(w.awaits(next).await[0], "issue_monitor_recovery_issue");
+        assert_eq!(status_of(w.tries(&w.ann, next, looks()).await), 422);
     }
 
     #[tokio::test]

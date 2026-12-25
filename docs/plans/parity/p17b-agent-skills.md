@@ -27,7 +27,7 @@ its own copy.
   a skill; tasks that name skills are not ported.
 - **SK-e** When somebody else changed the settings meanwhile, the change is made again on those. TS overwrites them.
 
-Left for later: the skills that come with Paperclip in the library of each company, skills of connected apps in runs,
+Left for later: skills of connected apps in runs,
 skills that a task or comment names, skills of connectors (Slack, AgentMail).
 
 Tests: `services/agent_skills.rs`, `services/run_skills.rs`, `routes_agent_skills.rs`, `services/heartbeat.rs`
