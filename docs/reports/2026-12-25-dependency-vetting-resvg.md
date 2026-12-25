@@ -10,16 +10,18 @@ Rule 1.5 record. `org.png` is the org chart with the names of agents, which can 
 | headless browser | | A second program on each host. |
 | libvips, as in TS | | A C library to install on each host. |
 
-For the agents' characters `resvg` was turned down ([vetting](2026-12-25-dependency-vetting-pictures.md)), because they
-are fixed shapes without text. Here the text is the reason: fallback fonts, joined letters and right-to-left names.
+For the agents' characters `resvg` was turned down ([vetting](2026-12-25-dependency-vetting-pictures.md)), because
+they are fixed shapes without text. Here the text is the reason: fallback fonts, joined letters and right-to-left
+names.
 
 27 crates are new in the lock file: `bytemuck_derive`, `color_quant`, `data-url`, `euclid`, `float-cmp`, `font-types`,
-`fontconfig-parser`, `fontdb`, `gif`, `harfrust`, `imagesize`, `kurbo`, `pico-args`, `polycool`, `read-fonts`, `resvg`, `rgb`,
-`simplecss`, `siphasher`, `skrifa`, `slotmap`, `svgtypes`, `unicode-script`, `unicode-vo`, `usvg`, `weezl`, `xmlwriter`. All are
-MIT, Apache-2.0 or Zlib, each has at least 18 million downloads in 90 days, and OSV has no advisory for the versions in
-the lock file.
+`fontconfig-parser`, `fontdb`, `gif`, `harfrust`, `imagesize`, `kurbo`, `pico-args`, `polycool`, `read-fonts`,
+`resvg`, `rgb`, `simplecss`, `siphasher`, `skrifa`, `slotmap`, `svgtypes`, `unicode-script`, `unicode-vo`, `usvg`,
+`weezl`, `xmlwriter`. All are MIT, Apache-2.0 or Zlib, each has at least 18 million downloads in 90 days, and OSV has
+no advisory for the versions in the lock file.
 
-The SVG that it reads is always our own (`services/org_picture.rs`) and names no pictures. Pictures are on for the fonts whose emoji are such. Mapping font files
-into memory (`memmap-fonts`) is off: a font that is replaced meanwhile could stop the server.
+The SVG that it reads is always our own (`services/org_picture.rs`) and names no pictures. Pictures are on for the
+fonts whose emoji are such. Mapping font files into memory (`memmap-fonts`) is off: a font that is replaced meanwhile
+could stop the server.
 
 Read live on 2026-12-25 from `crates.io` and `api.osv.dev`.

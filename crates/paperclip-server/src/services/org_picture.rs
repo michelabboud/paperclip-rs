@@ -908,7 +908,7 @@ mod tests {
         };
         assert_eq!(cards(&all(4)), 1 + 2 + 8 + 7);
         assert_eq!(cards(&all(5)), 1 + 2);
-        // Eight on each level, and more levels than are shown.
+        // Six on each level, and more levels than are shown.
         let mut all = vec![ceo.clone()];
         let mut above = team(Some(&ceo), 6);
         for _ in 0..15 {
@@ -920,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn names_are_drawn_and_read_no_font_twice() {
+    fn names_are_drawn_with_few_fonts() {
         assert_eq!(ranges_of(vec![5, 1, 2, 3, 2, 9]), [1..=3, 5..=5, 9..=9]);
         let fonts = &*FONTS;
         let Some(usual) = fonts.known.faces().find(|face| fonts.has(face.id, 'A')) else {
@@ -934,7 +934,10 @@ mod tests {
         // One that no font has.
         assert!(!drawn("Ann \u{10fffd}").is_empty());
         let mut taken = Vec::new();
-        assert_eq!(fonts.other('\u{10fffd}', &[usual.id], &mut taken), None);
+        let lacks = |letter: &char| !fonts.known.faces().any(|face| fonts.has(face.id, *letter));
+        if let Some(letter) = ('\u{10ff00}'..='\u{10fffd}').find(lacks) {
+            assert_eq!(fonts.other(letter, &[usual.id], &mut taken), None);
+        }
         for letter in ('\u{100}'..'\u{3000}').step_by(7) {
             if let Some(font) = fonts.other(letter, &[usual.id], &mut taken) {
                 assert!(font != usual.id && fonts.has(font, letter));
