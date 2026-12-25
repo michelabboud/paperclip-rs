@@ -29,3 +29,6 @@ inbox; and the Claude agents that a company set up at Anthropic, with the secret
 - **T-4. A second profile for the same version and environment of an agent is a conflict**, not an internal error.
 - **T-5. Profiles are only kept here.** Nothing runs an agent through one yet, as this port has no adapter for it. The
   same holds for the templates and cases: handing over a case along a workflow is not ported.
+- **T-6. Input of profiles is stricter than in TS.** Nothing in place of `defaultModel` or `defaultMaxListCostUsd`, a cost
+  as a text, and unknown fields are refused with 422.
+- **T-7. The entries on inboxes say who allowed it, not how the person was found.** TS adds `targetResolvedFrom`.

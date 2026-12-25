@@ -125,3 +125,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · W4-31 · open · No adapter runs an agent through a managed agent profile yet (`runtime-selection.ts` of TS).
 - 2026-12-25 · W4-36 · open · Cases do not name a workflow yet, and are not handed over along one (`case-handoffs.ts`, `case-workflows.ts` of TS).
 - 2026-12-25 · W4-16 · open · The searches of a reactive status card go through all tasks of the company, at most once a minute for each card while something changes. One pass for all cards of a company would cost less. So would loading no comments and documents for searches in titles, and reading what the found tasks are about in one query (`read_search_signals`).
+- 2026-12-25 · W4-31 · open · A managed agent profile cannot be deleted, and holds on to the API key it names until it names another one.

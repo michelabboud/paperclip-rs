@@ -348,6 +348,8 @@ mod tests {
         let secret = w.secret("KEY").await;
         for (key, value) in [
             ("profileKey", json!(" ")),
+            ("displayName", json!("my sk-abcdefgh12")),
+            ("displayName", json!("github_pat_11ABCDEFG0abcdefgh")),
             ("profileKey", json!(Uuid::now_v7())),
             ("displayName", json!("Bearer abcdefghij")),
             ("agentVersion", json!("03")),
@@ -405,6 +407,12 @@ mod tests {
             assert_eq!(status_of(w.profile(&agent, body(secret)).await), status);
         }
         assert_eq!(status_of(w.profiles(&Actor::None).await), 401);
+        assert_eq!(status_of(w.profile(&w.viewer(), body(secret)).await), 403);
+        // A word that only looks like the beginning of a key.
+        let mut plain = body(secret);
+        plain["profileKey"] = json!("task-management");
+        plain["displayName"] = json!("Risk-assessment helper");
+        assert!(w.profile(&w.ann, plain).await.is_ok());
     }
 
     #[tokio::test]
@@ -413,6 +421,11 @@ mod tests {
         let (secret, spare) = (w.secret("KEY").await, w.secret("SPARE").await);
         w.profile(&w.ann, enabled(secret)).await.unwrap();
         let (store, by) = (&w.state.store, issue_creator(&w.ann));
+        // Nor when the connection goes that used it as well.
+        let ids = [secret.to_string(), spare.to_string()];
+        let used = store.secret_ids_referenced_elsewhere(w.company, Uuid::now_v7(), &ids);
+        let used = used.await.unwrap();
+        assert!(used.contains(&ids[0]) && !used.contains(&ids[1]));
         let kept = store.remove_company_secret(w.company, secret, &[], &by);
         let kept = kept.await.unwrap_err();
         assert!(matches!(kept, SecretRemovalError::ApiKey(name) if name == "Helper"));

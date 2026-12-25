@@ -858,16 +858,24 @@ async fn presence_read_unread_archive_cycle_and_gates() {
     let (status, body) = send(seed.board.clone(), "DELETE", &archive_uri, None, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({ "ok": true, "userId": "local-board" }));
-    // Agent archive is deferred loud 403.
-    let (status, _) = send(
-        seed.auth.clone(),
-        "POST",
-        &archive_uri,
-        Some("key-a"),
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    // An agent keeps the inbox of the member it works for, and no other.
+    let as_agent = |method: &'static str| {
+        let body = (method == "POST").then(|| json!({}));
+        send(seed.auth.clone(), method, &archive_uri, Some("key-a"), body)
+    };
+    assert_eq!(as_agent("POST").await.0, StatusCode::FORBIDDEN);
+    seed.store
+        .ensure_membership(seed.company_a, "user", "user-1", Some("member"))
+        .await
+        .expect("membership");
+    let (status, body) = as_agent("POST").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["userId"], json!("user-1"));
+    assert_eq!(body["archivedByActorType"], json!("agent"));
+    assert_eq!(body["archivedByAgentId"], json!(seed.agent_a));
+    let (status, body) = as_agent("DELETE").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["userId"], json!("user-1"));
 }
 
 #[tokio::test]

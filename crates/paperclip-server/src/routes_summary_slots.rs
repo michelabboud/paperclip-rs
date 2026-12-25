@@ -537,6 +537,30 @@ pub(crate) mod tests {
         }
     }
 
+    impl World {
+        /// Ben, when he may only look.
+        pub(crate) fn viewer(&self) -> Actor {
+            let mut ben = self.ben.clone();
+            if let Actor::Board {
+                read_only_companies,
+                ..
+            } = &mut ben
+            {
+                read_only_companies.push(self.company);
+            }
+            ben
+        }
+
+        /// Take the trust from all agents.
+        pub(crate) async fn distrust(&self) {
+            self.run(
+                "UPDATE agents SET permissions = '{\"trustPreset\":\"low_trust_review\"}'",
+                &[],
+            )
+            .await;
+        }
+    }
+
     pub(crate) fn status_of<T>(answer: Result<T, ApiError>) -> u16 {
         answer.map_or_else(|err| err.status().as_u16(), |_| 200)
     }

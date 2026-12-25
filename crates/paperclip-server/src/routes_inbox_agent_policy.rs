@@ -454,19 +454,32 @@ mod tests {
         }
 
         let none = json!({ "mode": "allowlist", "allowedAgentIds": [] });
-        w.allow(&w.ann, none).await.unwrap();
+        let _ = w.allow(&w.ann, none).await.unwrap();
         let refused = w.enter(&agent, None).await;
         assert_eq!(code_of(refused), "inbox_agent_not_allowed");
         let this = json!({ "mode": "allowlist", "allowedAgentIds": [w.writer] });
-        w.allow(&w.ann, this).await.unwrap();
+        let _ = w.allow(&w.ann, this).await.unwrap();
         assert!(w.enter(&agent, None).await.is_ok());
-        w.allow(&w.ann, json!({ "mode": "disabled" }))
+        let _ = w
+            .allow(&w.ann, json!({ "mode": "disabled" }))
             .await
             .unwrap();
         // A grant does not overrule the person it works for.
         w.grant(None).await;
         let refused = w.enter(&agent, None).await;
         assert_eq!(code_of(refused), "inbox_management_disabled");
+    }
+
+    #[tokio::test]
+    async fn neither_viewers_nor_low_trust_agents_change_anything() {
+        let w = World::new().await;
+        let open = json!({ "mode": "open" });
+        assert_eq!(status_of(w.allow(&w.viewer(), open).await), 403);
+        let agent = w.agent_for(&p13_presence_user(&w.ann).unwrap());
+        assert!(w.enter(&agent, None).await.is_ok());
+        w.distrust().await;
+        assert_eq!(status_of(w.enter(&agent, None).await), 403);
+        assert_eq!(w.own_policy(&w.ben).await.unwrap()["materialized"], false);
     }
 
     #[tokio::test]
@@ -477,9 +490,10 @@ mod tests {
         // Nothing saved is not leave.
         let refused = w.enter(&agent, Some(&ben)).await;
         assert_eq!(code_of(refused), "inbox_cross_user_grant_required");
-        w.allow(&w.ben, json!({ "mode": "open" })).await.unwrap();
+        let _ = w.allow(&w.ben, json!({ "mode": "open" })).await.unwrap();
         assert_eq!(w.enter(&agent, Some(&ben)).await.unwrap().0, ben);
-        w.allow(&w.ben, json!({ "mode": "disabled" }))
+        let _ = w
+            .allow(&w.ben, json!({ "mode": "disabled" }))
             .await
             .unwrap();
         for useless in [
