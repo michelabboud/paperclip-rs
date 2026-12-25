@@ -47,13 +47,16 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_agent_instructions::reads_instructions;
-use crate::services::agent_accounts;
+use crate::services::agent_accounts::{self, Named};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::Owner;
-use crate::services::company_package::{self, clean_path};
+use crate::services::company_package::{self, MOST_AGENTS, clean_path};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
+
+/// How long a name may be that a slug is made of.
+const LONGEST_NAME: usize = 1000;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -1151,7 +1154,7 @@ fn decode_file_entry(entry: &Value) -> Option<String> {
 /// `manifest.json` inline file (string or base64). Without one, the
 /// files are read as a package (`services::company_package`).
 fn preview_manifest(body: &Value, files: &Map<String, Value>) -> Option<Value> {
-    if let Some(manifest) = body.get("manifest") {
+    if let Some(manifest) = body.get("manifest").filter(|sent| !sent.is_null()) {
         return Some(manifest.clone());
     }
     let entry = files.get("manifest.json")?;
@@ -1223,22 +1226,66 @@ fn is_valid_rfc3339(text: &str) -> bool {
     time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).is_ok()
 }
 
+/// See that what is in a manifest can be told apart, before any of it is said
+/// again in errors and plans.
+fn require_names(manifest: &Value) -> Result<(), ApiError> {
+    for kind in ["agents", "projects", "goals", "issues"] {
+        for one in manifest[kind].as_array().into_iter().flatten() {
+            let all = [&one["slug"], &one["title"], &one["name"]];
+            let slug = all.into_iter().find_map(Value::as_str);
+            if one["slug"].is_string() {
+                company_package::require_slug(slug.unwrap_or_default(), kind)?;
+            } else if slug.is_some_and(|name| name.len() > LONGEST_NAME) {
+                return Err(ApiError::validation(format!(
+                    "One of the {kind} has a name of more than {LONGEST_NAME} bytes and no slug"
+                )));
+            }
+        }
+    }
+    let agents = manifest["agents"].as_array().map_or(&[][..], Vec::as_slice);
+    if agents.len() > MOST_AGENTS {
+        return Err(ApiError::validation(format!(
+            "One import makes at most {MOST_AGENTS} agents"
+        )));
+    }
+    let mut seen = HashSet::new();
+    let slugs = agents.iter().filter_map(|agent| agent["slug"].as_str());
+    for slug in slugs.filter(|slug| !slug.is_empty()) {
+        if !seen.insert(slug) {
+            return Err(ApiError::validation(format!(
+                "Two agents have the slug \"{slug}\". Give one of them another."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The texts in the folders of agents, by the slugs of those.
+type AgentTexts<'f> = HashMap<&'f str, Vec<(&'f str, &'f Value)>>;
+
+fn agent_texts(files: &Map<String, Value>) -> AgentTexts<'_> {
+    let mut all = AgentTexts::new();
+    for (path, content) in files.iter().filter(|(_, content)| content.is_string()) {
+        let below = path.strip_prefix("agents/");
+        if let Some((slug, name)) = below.and_then(|below| below.split_once('/')) {
+            all.entry(slug).or_default().push((name, content));
+        }
+    }
+    all
+}
+
 /// What an agent of a package begins with: its Markdown file without the
 /// settings at the head of it, and what else is in its folder.
 fn first_files_of(
     agent: &Value,
-    files: &Map<String, Value>,
+    (files, texts): (&Map<String, Value>, &AgentTexts<'_>),
 ) -> Result<Option<FirstFiles>, ApiError> {
     const ENTRY: &str = "AGENTS.md";
-    let folder = format!("agents/{}/", agent["slug"].as_str().unwrap_or_default());
-    let mut own = Map::new();
-    for (path, content) in files {
-        if let Some(name) = path.strip_prefix(folder.as_str())
-            && content.is_string()
-        {
-            own.insert(name.to_owned(), content.clone());
-        }
-    }
+    let slug = agent["slug"].as_str().unwrap_or_default();
+    let folder = format!("agents/{slug}/");
+    let own = texts.get(slug).into_iter().flatten();
+    let own = own.map(|(name, content)| ((*name).to_owned(), (*content).clone()));
+    let mut own: Map<String, Value> = own.collect();
     let path = clean_path(agent["path"].as_str().unwrap_or_default());
     let main = own.get(ENTRY).or_else(|| files.get(&path));
     if let Some(main) = main.and_then(Value::as_str) {
@@ -1273,7 +1320,9 @@ fn quiet_runtime(said: &Value, slug: &str, warnings: &mut Vec<String>) -> Value 
     }
     // An account of another server is none here.
     let account = runtime.get(agent_accounts::SETTING);
-    if account.is_some_and(|account| account["mode"] != "responsible_user") {
+    let is_of_person =
+        |account: &Value| matches!(Named::read(account), Ok(Some(Named::OfPerson { .. })));
+    if account.is_some_and(|account| !is_of_person(account)) {
         runtime.remove(agent_accounts::SETTING);
         warnings.push(format!(
             "The AI account of agent {slug} does not come along. Choose one here."
@@ -1291,6 +1340,7 @@ async fn write_first_files(
     prepared: &mut PreparedImport,
 ) -> Result<Vec<(Owner, FirstFiles)>, ApiError> {
     let mut written = Vec::new();
+    let texts = agent_texts(&validation.files);
     for input in &mut prepared.inputs {
         let slug = input["slug"].clone();
         let is_new = validation
@@ -1306,8 +1356,15 @@ async fn write_first_files(
             .into_iter()
             .flatten();
         let agent = agents.find(|agent| agent["slug"] == slug);
-        let first = agent.map(|agent| first_files_of(agent, &validation.files));
-        let Some(first) = first.transpose()?.flatten() else {
+        let first = agent.map(|agent| first_files_of(agent, (&validation.files, &texts)));
+        let first = match first.transpose() {
+            Ok(first) => first.flatten(),
+            Err(err) => {
+                take_unused_back(state, written).await;
+                return Err(err);
+            }
+        };
+        let Some(first) = first else {
             let slug = slug.as_str().unwrap_or_default();
             prepared.warnings.push(format!(
                 "Agent {slug} has no instructions in the package, so it begins without any."
@@ -1316,16 +1373,13 @@ async fn write_first_files(
         };
         let id = Uuid::new_v4();
         let owner = Owner::new(&state.config.paperclip_home, company, id);
-        let (of, files, config) = (
-            owner.clone(),
-            first.clone(),
-            input["adapter_config"].clone(),
-        );
-        match blocking(move || files.write(&of, &config)).await {
+        let names = first.names();
+        let (of, config) = (owner.clone(), input["adapter_config"].clone());
+        match blocking(move || first.write(&of, &config)).await {
             Ok(config) => {
                 input["adapter_config"] = config;
                 input["id"] = json!(id);
-                written.push((owner, first));
+                written.push((owner, names));
             }
             Err(err) => {
                 take_unused_back(state, written).await;
@@ -1340,11 +1394,15 @@ async fn write_first_files(
 async fn take_unused_back(state: &AppState, written: Vec<(Owner, FirstFiles)>) {
     for (owner, first) in written {
         // Only when it is certain that nobody has them.
-        let agent = state.store.get_agent(owner.agent_id).await;
-        if !matches!(agent, Err(paperclip_db::StoreError::NotFound(_))) {
-            continue;
-        }
         let id = owner.agent_id;
+        match state.store.get_agent(id).await {
+            Ok(_) => continue,
+            Err(paperclip_db::StoreError::NotFound(_)) => {}
+            Err(err) => {
+                tracing::warn!(agent_id = %id, %err, "files that an agent may not need are left");
+                continue;
+            }
+        }
         if let Err(err) = blocking(move || first.take_back(&owner)).await {
             tracing::warn!(agent_id = %id, %err, "files of an agent that was not brought in are left");
         }
@@ -1477,10 +1535,13 @@ async fn validate_import(
     }
 
     let root = source.get("rootPath").and_then(Value::as_str);
-    let files = company_package::from_root(files, root);
+    let mut files = company_package::from_root(files, root);
     let mut manifest = preview_manifest(body, &files);
     if manifest.is_none() && company_package::is_package(&files) {
-        let package = company_package::read(&files)?;
+        // Much may be in it.
+        let read = move || company_package::read(&files).map(|package| (package, files));
+        let (package, back) = blocking(read).await?;
+        files = back;
         warnings.extend(package.warnings);
         manifest = Some(package.manifest);
     }
@@ -1492,6 +1553,8 @@ async fn validate_import(
         );
     }
     let manifest_value = manifest.unwrap_or_else(|| json!({}));
+    require_names(&manifest_value)?;
+    let texts = agent_texts(&files);
     let manifest_agents: Vec<Value> = manifest_value
         .get("agents")
         .and_then(Value::as_array)
@@ -1686,7 +1749,7 @@ async fn validate_import(
             None => ("create", Value::Null, Value::Null),
         };
         if action == "create"
-            && let Err(err) = first_files_of(agent, &files)
+            && let Err(err) = first_files_of(agent, (&files, &texts))
         {
             errors.push(format!(
                 "Agent \"{slug}\" cannot begin with its files: {err}"
@@ -3464,12 +3527,13 @@ async fn apply_import(state: AppState, actor: Actor, cid: String, body: Value) -
             Json(json!({"error": message, "errors": [message]})),
         ));
     }
+    let scope = crate::services::authorization::require_read_scope(&actor)?;
     let written = write_first_files(&state, company_id, &validation, &mut prepared).await?;
     let applied = state
         .store
         .import_apply_atomic(
             company_id,
-            &crate::services::authorization::require_read_scope(&actor)?,
+            &scope,
             &prepared.inputs,
             &prepared.project_inputs,
             &prepared.goal_inputs,
@@ -4337,6 +4401,11 @@ mod tests {
         assert_eq!(told["errors"], json!([]));
         assert_eq!(told["plan"]["agentPlans"][0]["plannedName"], "Ada");
 
+        // Nobody could say which one is meant.
+        let mut two = files.clone();
+        two["acme/agents/bob/AGENTS.md"] = json!("---\nslug: ada\n---\n");
+        let (status, _) = sends("preview", &two).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         // Nothing is left of an import that does not work.
         let mut bad = files.clone();
         bad["acme/agents/bob/x.md"] = json!("x".repeat(1024 * 1024 + 1));
@@ -4350,6 +4419,19 @@ mod tests {
         let (status, _) = sends("apply", &bad).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(!home.exists());
+
+        // Also not of one that the database does not take.
+        let refuses = "CREATE TRIGGER no_bob BEFORE INSERT ON agents WHEN NEW.name = 'Bob' \
+                       BEGIN SELECT RAISE(ABORT, 'no'); END";
+        sqlx::query(refuses).execute(store.pool()).await.unwrap();
+        let (status, _) = sends("apply", &files).await;
+        assert!(status.is_server_error(), "{status}");
+        assert!(store.list_agents(company.id).await.unwrap().is_empty());
+        let some = Owner::new(&home, company.id, Uuid::nil()).managed_root();
+        let all = some.ancestors().nth(2).unwrap();
+        assert_eq!(std::fs::read_dir(all).unwrap().count(), 0);
+        let again = "DROP TRIGGER no_bob";
+        sqlx::query(again).execute(store.pool()).await.unwrap();
 
         let (status, told) = sends("apply", &files).await;
         assert_eq!(status, StatusCode::OK, "{told}");
