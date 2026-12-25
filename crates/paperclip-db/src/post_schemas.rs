@@ -27,6 +27,20 @@ pub struct SchemaAuthor {
     pub profile: Option<String>,
 }
 
+/// How many there can be, and how many characters they can have together.
+#[derive(Debug, Clone, Copy)]
+pub struct SchemaRoom {
+    pub count: i64,
+    pub size: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SchemaLimits {
+    pub company: SchemaRoom,
+    /// Of one agent or person.
+    pub author: SchemaRoom,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SchemaAdded {
     New(PostSchema),
@@ -86,25 +100,38 @@ impl Store {
     }
 
     /// Add one, of which `id` and `created_at` are made here, unless the
-    /// company has `most` already.
+    /// company or who adds it has `most` already.
     pub async fn add_post_schema(
         &self,
         company: Uuid,
         new: PostSchema,
         by: &SchemaAuthor,
-        most: i64,
+        most: &SchemaLimits,
     ) -> StoreResult<SchemaAdded> {
         let mut tx = self.begin_tree_write(company).await?;
         if let Some(there) = schema_on(&mut tx, company, &new.name, new.version).await? {
             return Ok(SchemaAdded::There(there));
         }
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM company_schemas WHERE company_id = ?")
-                .bind(company.to_string())
-                .fetch_one(&mut *tx)
-                .await?;
-        if count >= most {
-            return Ok(SchemaAdded::TooMany);
+        let schema = new.schema.to_string();
+        let agent = by.agent.map(|id| id.to_string());
+        for (room, is_theirs) in [(most.company, 0i64), (most.author, 1)] {
+            let (count, size): (i64, i64) = sqlx::query_as(
+                "SELECT COUNT(*), CAST(COALESCE(SUM(LENGTH(json_schema)), 0) AS BIGINT) \
+                 FROM company_schemas WHERE company_id = ? AND (? = 0 \
+                   OR (COALESCE(created_by_agent_id, '') = ? \
+                     AND COALESCE(created_by_user_id, '') = ?))",
+            )
+            .bind(company.to_string())
+            .bind(is_theirs)
+            .bind(agent.clone().unwrap_or_default())
+            .bind(by.user.clone().unwrap_or_default())
+            .fetch_one(&mut *tx)
+            .await?;
+            let size =
+                size.saturating_add(i64::try_from(schema.chars().count()).unwrap_or(i64::MAX));
+            if count >= room.count || size > room.size {
+                return Ok(SchemaAdded::TooMany);
+            }
         }
         let new = PostSchema {
             id: new_id().to_string(),
@@ -121,8 +148,8 @@ impl Store {
         .bind(new.name.clone())
         .bind(new.version)
         .bind(new.description.clone())
-        .bind(new.schema.to_string())
-        .bind(by.agent.map(|id| id.to_string()))
+        .bind(schema)
+        .bind(agent)
         .bind(by.user.clone())
         .bind(by.profile.clone())
         .bind(new.created_at.clone())

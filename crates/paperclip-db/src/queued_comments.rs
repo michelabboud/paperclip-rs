@@ -70,7 +70,7 @@ fn queue_revision(queue_id: Option<&str>, comments: &[(Uuid, String)]) -> String
     hex[..32].to_string()
 }
 
-const COMMENT_COLUMNS: &str = "id, company_id, issue_id, author_type, origin,     author_agent_id, author_user_id, on_behalf_of_user_id, created_by_run_id,     body, presentation, metadata, client_request_id,     conversation_session_generation, source_trust, created_at, updated_at,     deleted_at, deleted_by_type, deleted_by_agent_id, deleted_by_user_id,     deleted_by_run_id";
+const COMMENT_COLUMNS: &str = "id, company_id, issue_id, author_type, origin,     author_agent_id, author_user_id, on_behalf_of_user_id, created_by_run_id,     body, presentation, metadata, client_request_id,     conversation_session_generation, source_trust, created_at, updated_at,     deleted_at, deleted_by_type, deleted_by_agent_id, deleted_by_user_id,     deleted_by_run_id, schema_blocks";
 
 fn comment_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     let author_agent_id = opt_text(row, "author_agent_id")?;
@@ -108,7 +108,7 @@ fn comment_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "fastResponseRequestId": Value::Null,
         "actorProfile": Value::Null,
         "kvLabels": json!({}),
-        "schemaBlocks": json!([]),
+        "schemaBlocks": opt_json_or_null(row, "schema_blocks")?,
         "noSync": false,
     })))
 }
@@ -841,7 +841,7 @@ impl Store {
                     next_stamp_after(&entry.updated_at)?
                 };
                 sqlx::query(
-                    "UPDATE issue_comments SET body = ?, updated_at = ? \
+                    "UPDATE issue_comments SET body = ?, schema_blocks = '[]', updated_at = ? \
                      WHERE id = ? AND company_id = ? AND issue_id = ? \
                        AND deleted_at IS NULL",
                 )

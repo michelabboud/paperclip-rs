@@ -256,7 +256,7 @@ pub(crate) async fn tell_comment_on(
 }
 
 /// A comment says something else now, or was taken back with all that was said
-/// with it.
+/// with it. The data goes in both cases, as it belongs to what was said then.
 pub(crate) async fn retell_comment_on(
     conn: &mut AnyConnection,
     comment: Uuid,
@@ -265,14 +265,12 @@ pub(crate) async fn retell_comment_on(
     sqlx::query(
         "UPDATE board_events SET payload = JSON_SET(payload, '$.body', ?, '$.labels', \
            CASE WHEN ? = 1 THEN JSON_EXTRACT(payload, '$.labels') ELSE JSON('{}') END, \
-           '$.blocks', \
-           CASE WHEN ? = 1 THEN JSON_EXTRACT(payload, '$.blocks') ELSE JSON('[]') END) \
+           '$.blocks', JSON('[]')) \
          WHERE event_type = 'comment.posted' \
            AND issue_id = (SELECT issue_id FROM issue_comments WHERE id = ?) \
            AND JSON_EXTRACT(payload, '$.commentId') = ?",
     )
     .bind(body.map(told).unwrap_or_default())
-    .bind(i64::from(body.is_some()))
     .bind(i64::from(body.is_some()))
     .bind(comment.to_string())
     .bind(comment.to_string())

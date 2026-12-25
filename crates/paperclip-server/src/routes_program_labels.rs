@@ -280,7 +280,7 @@ mod tests {
             (json!({ "text": " " }), 422),
             (json!({ "text": "x", "after": "x" }), 400),
             (json!({ "text": "x", "labels": { "A": "1" } }), 400),
-            (json!({ "text": "x", "blocks": [{}] }), 422),
+            (json!({ "text": "x", "blocks": [{}] }), 400),
             (json!({ "text": "x", "reopen": true }), 403),
         ] {
             assert_eq!(p.says(&key, wrong.clone()).await.0, status, "{wrong}");

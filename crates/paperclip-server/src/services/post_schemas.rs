@@ -3,19 +3,26 @@
 //! `services/headless-schemas.ts`). It is a small part of JSON Schema: what is
 //! not looked at here is kept, and holds nobody back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::iter::Peekable;
+use std::str::Chars;
 use std::sync::LazyLock;
 
 use axum::http::StatusCode;
+use paperclip_domain::redaction::redact_value;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::ApiError;
 use crate::routes_program_posts::wrong;
+use crate::services::agent_files::blocking;
 
 const LONGEST_NAME: usize = 64;
+/// As the database can keep it anywhere.
+const LAST_VERSION: i64 = i32::MAX as i64;
 /// Of a schema, as JSON.
 pub(crate) const LARGEST_SCHEMA: usize = 64 * 1024;
 /// Of all data that comes with one post, as JSON.
@@ -24,7 +31,15 @@ const MOST_BLOCKS: usize = 32;
 const MOST_CHOICES: usize = 1000;
 const LONGEST_PATTERN: usize = 512;
 /// Of a pattern once it is made ready, in bytes.
-const LARGEST_PATTERN: usize = 512 * 1024;
+const LARGEST_PATTERN: usize = 128 * 1024;
+/// Different ones in a schema.
+const MOST_PATTERNS: usize = 64;
+/// How much is looked at until data is refused: a value, a choice or a name
+/// each count as one, and a pattern that is made ready as many.
+const MOST_STEPS: usize = 1_000_000;
+const STEPS_OF_A_PATTERN: usize = 5_000;
+/// Data that is longer is not laid out over many lines.
+const LARGEST_LAID_OUT: usize = 4 * 1024;
 /// A longer text is not compared to a pattern.
 const LONGEST_MATCHED: usize = 16_384;
 /// So many mistakes are told.
@@ -37,6 +52,39 @@ const NOT_VALID: &str = "schema_validation_failed";
 const TYPES: [&str; 7] = [
     "string", "number", "integer", "boolean", "object", "array", "null",
 ];
+
+/// So many schemas are looked at or used at once, so that the rest of the server
+/// goes on.
+static LOOKS: Semaphore = Semaphore::const_new(4);
+
+/// Do such work away from that of others. It keeps its place until it is done,
+/// also when whoever asked has gone.
+async fn aside<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    let place = LOOKS.acquire().await;
+    let place = place.map_err(|err| ApiError::internal(err.to_string()))?;
+    blocking(move || {
+        let done = work();
+        drop(place);
+        Ok(done)
+    })
+    .await
+}
+
+pub(crate) fn is_version(version: i64) -> bool {
+    (1..=LAST_VERSION).contains(&version)
+}
+
+/// The place of something in data or in a schema. One that would not be told
+/// whole anyway does not grow further.
+fn below(path: &str, more: std::fmt::Arguments<'_>) -> String {
+    if path.len() > LONGEST_MISTAKE {
+        path.to_owned()
+    } else {
+        format!("{path}{more}")
+    }
+}
 
 /// `name@version`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +112,10 @@ impl SchemaRef {
     pub(crate) fn read(said: &str) -> Option<Self> {
         let (name, version) = said.trim().split_once('@')?;
         let is_number = version.bytes().all(|byte| byte.is_ascii_digit());
-        let version = version.parse().ok().filter(|version| *version > 0)?;
+        let version = version
+            .parse()
+            .ok()
+            .filter(|version| is_version(*version))?;
         (is_number && is_schema_name(name)).then(|| Self {
             name: name.to_owned(),
             version,
@@ -179,63 +230,231 @@ pub(crate) fn built_in(at: &SchemaRef) -> Option<&'static BuiltIn> {
     all.find(|one| at.version == 1 && one.name == at.name)
 }
 
+/// What JavaScript takes for a space, as a class without its brackets.
+const SPACES: &str = r"\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
+
+/// One thing in a pattern.
+enum Atom {
+    /// A character, which stands for itself.
+    One(char),
+    /// Any of some, which can also stand in brackets.
+    Class(String),
+    /// A place between two characters.
+    Place(&'static str),
+}
+
+/// What comes after a backslash.
+fn escaped(all: &mut Peekable<Chars<'_>>) -> Result<Atom, String> {
+    let next = all.next().ok_or("it ends with a backslash")?;
+    let digits = match next {
+        'x' => 2,
+        'u' => 4,
+        _ => 0,
+    };
+    if digits > 0 {
+        let code: String = all.by_ref().take(digits).collect();
+        let is_code = code.len() == digits && code.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let one = u32::from_str_radix(&code, 16).ok().and_then(char::from_u32);
+        return one
+            .filter(|_| is_code)
+            .map(Atom::One)
+            .ok_or_else(|| format!("\\{next} needs {digits} digits that name a character"));
+    }
+    Ok(match next {
+        'd' => Atom::Class("[0-9]".to_owned()),
+        'D' => Atom::Class("[^0-9]".to_owned()),
+        'w' => Atom::Class("[0-9A-Za-z_]".to_owned()),
+        'W' => Atom::Class("[^0-9A-Za-z_]".to_owned()),
+        's' => Atom::Class(format!("[{SPACES}]")),
+        'S' => Atom::Class(format!("[^{SPACES}]")),
+        'b' => Atom::Place(r"(?-u:\b)"),
+        'B' => Atom::Place(r"(?-u:\B)"),
+        't' => Atom::One('\t'),
+        'n' => Atom::One('\n'),
+        'r' => Atom::One('\r'),
+        'f' => Atom::One('\u{c}'),
+        'v' => Atom::One('\u{b}'),
+        next if next.is_ascii_alphanumeric() => {
+            return Err(format!("\\{next} is not known in patterns"));
+        }
+        next => Atom::One(next),
+    })
+}
+
+/// What stands in brackets, of which the first is read already.
+fn bracketed(all: &mut Peekable<Chars<'_>>, made: &mut String) -> Result<(), String> {
+    made.push('[');
+    if all.next_if_eq(&'^').is_some() {
+        made.push('^');
+    }
+    if all.peek() == Some(&']') {
+        return Err("it has empty brackets".to_owned());
+    }
+    // What a range can begin with, and whether one has begun.
+    let (mut first, mut is_range): (Option<char>, bool) = (None, false);
+    loop {
+        let atom = match all.next().ok_or("its brackets do not end")? {
+            ']' if is_range => {
+                // A line before the end stands for itself.
+                made.push_str(r"\-]");
+                return Ok(());
+            }
+            ']' => {
+                made.push(']');
+                return Ok(());
+            }
+            '-' if first.is_some() && !is_range => {
+                is_range = true;
+                continue;
+            }
+            '\\' => escaped(all)?,
+            c => Atom::One(c),
+        };
+        match atom {
+            Atom::One(c) => {
+                if is_range {
+                    made.push('-');
+                }
+                made.push_str(&regex::escape(&c.to_string()));
+                // `a-c-e` is a range, a line and an e.
+                first = (!is_range).then_some(c);
+            }
+            // JavaScript takes that for no range, but few would.
+            Atom::Class(_) if is_range => {
+                return Err("it has a range up to a class in brackets".to_owned());
+            }
+            Atom::Class(class) => {
+                made.push_str(&class);
+                if all.next_if_eq(&'-').is_some() {
+                    if all.peek() != Some(&']') {
+                        return Err("it has a range from a class in brackets".to_owned());
+                    }
+                    made.push_str(r"\-");
+                }
+                first = None;
+            }
+            Atom::Place(_) => return Err(r"it has \b or \B in brackets".to_owned()),
+        }
+        is_range = false;
+    }
+}
+
+/// `{2}`, `{2,}` or `{2,5}`, of which the first bracket is read already.
+fn counted(all: &mut Peekable<Chars<'_>>) -> Option<String> {
+    let mut said = String::new();
+    loop {
+        match all.next()? {
+            '}' => break,
+            c => said.push(c),
+        }
+    }
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let is_right = match said.split_once(',') {
+        Some((least, most)) => is_number(least) && (most.is_empty() || is_number(most)),
+        None => is_number(&said),
+    };
+    is_right.then(|| format!("{{{said}}}"))
+}
+
+/// What can be repeated.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    Nothing,
+    Atom,
+    /// A repeat, after which `?` asks for the shortest.
+    Repeat,
+}
+
 /// A pattern as JavaScript means it, for an engine whose work grows only with
-/// the length of pattern and text. What the two read differently is refused.
+/// the length of pattern and text. Each thing in it is read here and said anew,
+/// and what the two read differently or is not known is refused.
 fn pattern(said: &str) -> Result<Regex, String> {
     if said.chars().count() > LONGEST_PATTERN {
         return Err(format!("it has more than {LONGEST_PATTERN} characters"));
     }
     let mut made = String::with_capacity(said.len());
     let mut all = said.chars().peekable();
-    let mut in_class = false;
+    let mut before = Before::Nothing;
     while let Some(c) = all.next() {
-        match c {
-            '\\' => {
-                let next = all.next().ok_or("it ends with a backslash")?;
-                match next {
-                    'd' => made.push_str("[0-9]"),
-                    'D' => made.push_str("[^0-9]"),
-                    'w' => made.push_str("[0-9A-Za-z_]"),
-                    'W' => made.push_str("[^0-9A-Za-z_]"),
-                    'b' | 'B' if in_class => return Err("it has \\b in brackets".to_owned()),
-                    'b' => made.push_str("(?-u:\\b)"),
-                    'B' => made.push_str("(?-u:\\B)"),
-                    // The beginning and end of a text there.
-                    'A' | 'z' | '<' | '>' => {
-                        return Err(format!("\\{next} is not known in patterns"));
-                    }
-                    next => made.extend(['\\', next]),
+        let now = match c {
+            '*' | '+' | '{' | '?' => {
+                let is_short = c == '?' && before == Before::Repeat;
+                if before != Before::Atom && !is_short {
+                    return Err(format!("it has nothing to repeat before {c}"));
+                }
+                if c == '{' {
+                    let count = counted(&mut all);
+                    made.push_str(&count.ok_or("{ needs one or two numbers and }")?);
+                } else {
+                    made.push(c);
+                }
+                if is_short {
+                    Before::Nothing
+                } else {
+                    Before::Repeat
                 }
             }
-            '[' if in_class => made.push_str("\\["),
-            '&' | '~' if in_class => made.extend(['\\', c]),
-            '-' if in_class && all.peek() == Some(&'-') => {
-                return Err("it has -- in brackets".to_owned());
+            '^' | '$' | '|' => {
+                made.push(c);
+                Before::Nothing
+            }
+            '(' => {
+                made.push('(');
+                if all.next_if_eq(&'?').is_some() {
+                    made.push('?');
+                    match all.next() {
+                        Some(':') => made.push(':'),
+                        Some('<') if !matches!(all.peek(), Some('=' | '!')) => {
+                            made.push('<');
+                            for c in all.by_ref() {
+                                made.push(c);
+                                if c == '>' {
+                                    break;
+                                }
+                            }
+                        }
+                        // Else it looks around, or is a flag.
+                        _ => {
+                            return Err(
+                                "only (?: and (?<name> are known after a bracket".to_owned()
+                            );
+                        }
+                    }
+                }
+                Before::Nothing
+            }
+            ')' => {
+                made.push(')');
+                Before::Atom
             }
             '[' => {
-                in_class = true;
-                made.push('[');
-                if all.next_if_eq(&'^').is_some() {
-                    made.push('^');
-                }
-                if all.peek() == Some(&']') {
-                    return Err("it has empty brackets".to_owned());
-                }
+                bracketed(&mut all, &mut made)?;
+                Before::Atom
             }
-            ']' if in_class => {
-                in_class = false;
-                made.push(']');
+            '.' => {
+                made.push_str(r"[^\n\r\x{2028}\x{2029}]");
+                Before::Atom
             }
-            '(' if !in_class && all.peek() == Some(&'?') => {
-                made.push_str("(?");
-                all.next();
-                // Else it is a flag, which JavaScript has not.
-                if !matches!(all.peek(), Some(':' | '<')) {
-                    return Err("only (?: and (?<name> are known after a bracket".to_owned());
+            '\\' => match escaped(&mut all)? {
+                Atom::One(c) => {
+                    made.push_str(&regex::escape(&c.to_string()));
+                    Before::Atom
                 }
+                Atom::Class(class) => {
+                    made.push_str(&class);
+                    Before::Atom
+                }
+                Atom::Place(place) => {
+                    made.push_str(place);
+                    Before::Nothing
+                }
+            },
+            c => {
+                made.push_str(&regex::escape(&c.to_string()));
+                Before::Atom
             }
-            c => made.push(c),
-        }
+        };
+        before = now;
     }
     RegexBuilder::new(&made)
         .size_limit(LARGEST_PATTERN)
@@ -244,24 +463,46 @@ fn pattern(said: &str) -> Result<Regex, String> {
         .map_err(|_| "it is no pattern that can be used here, or too large".to_owned())
 }
 
-/// Why a new schema cannot be used, if so.
-pub(crate) fn unusable(schema: &Value) -> Option<String> {
+/// A new schema, if it can be used.
+pub(crate) async fn usable(schema: Value) -> Result<Value, ApiError> {
+    let (schema, why) = aside(move || {
+        let why = unusable(&schema);
+        (schema, why)
+    })
+    .await?;
+    match why {
+        Some(why) => Err(wrong(&why)),
+        None => Ok(schema),
+    }
+}
+
+fn unusable(schema: &Value) -> Option<String> {
     if schema.to_string().len() > LARGEST_SCHEMA {
         return Some(format!(
             "jsonSchema can have at most {LARGEST_SCHEMA} bytes"
         ));
     }
-    unusable_at(schema, "$")
+    unusable_at(schema, "$", &mut HashSet::new())
 }
 
-fn unusable_at(node: &Value, path: &str) -> Option<String> {
+/// Whether these are texts, each only once.
+fn are_names(all: &Value) -> bool {
+    let mut seen = HashSet::new();
+    all.as_array().is_some_and(|all| {
+        all.iter()
+            .all(|one| one.as_str().is_some_and(|one| seen.insert(one)))
+    })
+}
+
+/// `patterns` are those that were found good so far.
+fn unusable_at<'a>(node: &'a Value, path: &str, patterns: &mut HashSet<&'a str>) -> Option<String> {
     let Some(node) = node.as_object() else {
         return Some(format!("{path}: must be an object"));
     };
     if let Some(kinds) = node.get("type") {
         let is_known = |kind: &Value| kind.as_str().is_some_and(|kind| TYPES.contains(&kind));
         let is_known = match kinds {
-            Value::Array(kinds) => !kinds.is_empty() && kinds.iter().all(is_known),
+            Value::Array(all) => !all.is_empty() && are_names(kinds) && all.iter().all(is_known),
             kind => is_known(kind),
         };
         if !is_known {
@@ -270,11 +511,28 @@ fn unusable_at(node: &Value, path: &str) -> Option<String> {
     }
     if let Some(said) = node.get("pattern") {
         let why = match said.as_str() {
-            Some(said) => pattern(said).err(),
+            Some(said) if patterns.contains(said) => None,
+            Some(_) if patterns.len() >= MOST_PATTERNS => {
+                Some(format!("a schema can have at most {MOST_PATTERNS} of them"))
+            }
+            Some(said) => {
+                patterns.insert(said);
+                pattern(said).err()
+            }
             None => Some("it is no text".to_owned()),
         };
         if let Some(why) = why {
             return Some(format!("{path}.pattern: {why}"));
+        }
+    }
+    if node.get("required").is_some_and(|names| !are_names(names)) {
+        return Some(format!(
+            "{path}.required: must be a list of different names"
+        ));
+    }
+    for limit in ["minLength", "maxLength", "minimum", "maximum"] {
+        if node.get(limit).is_some_and(|limit| !limit.is_number()) {
+            return Some(format!("{path}.{limit}: must be a number"));
         }
     }
     if let Some(choices) = node.get("enum")
@@ -288,8 +546,9 @@ fn unusable_at(node: &Value, path: &str) -> Option<String> {
         let Some(properties) = properties.as_object() else {
             return Some(format!("{path}.properties: must be an object"));
         };
-        for (name, below) in properties {
-            let why = unusable_at(below, &format!("{path}.properties.{name}"));
+        for (name, node) in properties {
+            let at = below(path, format_args!(".properties.{name}"));
+            let why = unusable_at(node, &at, patterns);
             if why.is_some() {
                 return why;
             }
@@ -297,15 +556,17 @@ fn unusable_at(node: &Value, path: &str) -> Option<String> {
     }
     match node.get("items") {
         Some(Value::Array(all)) => {
-            for (at, below) in all.iter().enumerate() {
-                let why = unusable_at(below, &format!("{path}.items[{at}]"));
+            for (at, node) in all.iter().enumerate() {
+                let at = below(path, format_args!(".items[{at}]"));
+                let why = unusable_at(node, &at, patterns);
                 if why.is_some() {
                     return why;
                 }
             }
         }
-        Some(below) => {
-            let why = unusable_at(below, &format!("{path}.items"));
+        Some(node) => {
+            let at = below(path, format_args!(".items"));
+            let why = unusable_at(node, &at, patterns);
             if why.is_some() {
                 return why;
             }
@@ -314,7 +575,10 @@ fn unusable_at(node: &Value, path: &str) -> Option<String> {
     }
     match node.get("additionalProperties") {
         None | Some(Value::Bool(_)) => None,
-        Some(below) => unusable_at(below, &format!("{path}.additionalProperties")),
+        Some(node) => {
+            let at = below(path, format_args!(".additionalProperties"));
+            unusable_at(node, &at, patterns)
+        }
     }
 }
 
@@ -370,11 +634,18 @@ fn kind_of(value: &Value) -> &'static str {
 struct Checking<'a> {
     patterns: HashMap<&'a str, Option<Regex>>,
     mistakes: Vec<String>,
+    steps: usize,
 }
 
 impl<'a> Checking<'a> {
     fn is_over(&self) -> bool {
-        self.mistakes.len() >= MOST_MISTAKES
+        self.mistakes.len() >= MOST_MISTAKES || self.steps > MOST_STEPS
+    }
+
+    /// Whether it can go on with so much more to look at.
+    fn goes_on(&mut self, steps: usize) -> bool {
+        self.steps = self.steps.saturating_add(steps);
+        !self.is_over()
     }
 
     fn wrong(&mut self, path: &str, why: &str) {
@@ -384,13 +655,25 @@ impl<'a> Checking<'a> {
     }
 
     fn matches(&mut self, said: &'a str, text: &str) -> bool {
+        if !self.patterns.contains_key(said) {
+            if !self.goes_on(STEPS_OF_A_PATTERN) {
+                return false;
+            }
+            // Only so many are kept at once.
+            if self.patterns.len() >= MOST_PATTERNS {
+                self.patterns.clear();
+            }
+        }
         let made = self.patterns.entry(said);
         let made = made.or_insert_with(|| pattern(said).ok());
         made.as_ref().is_some_and(|made| made.is_match(text))
     }
 
     fn look(&mut self, schema: &'a Value, value: &Value, path: &str) {
-        let Some(schema) = schema.as_object().filter(|_| !self.is_over()) else {
+        if !self.goes_on(1) {
+            return;
+        }
+        let Some(schema) = schema.as_object() else {
             return;
         };
         if let Some(kinds) = schema.get("type") {
@@ -408,6 +691,7 @@ impl<'a> Checking<'a> {
             }
         }
         if let Some(choices) = schema.get("enum").and_then(Value::as_array)
+            && self.goes_on(choices.len())
             && !choices.iter().any(|choice| is_same(value, choice))
         {
             let first = choices.iter().take(MOST_MISTAKES).map(Value::to_string);
@@ -449,12 +733,15 @@ impl<'a> Checking<'a> {
             }
             Value::Array(all) => {
                 for (at, one) in all.iter().enumerate() {
-                    let below = match schema.get("items") {
+                    if self.is_over() {
+                        return;
+                    }
+                    let node = match schema.get("items") {
                         Some(Value::Array(items)) => items.get(at),
                         items => items,
                     };
-                    let Some(below) = below else { break };
-                    self.look(below, one, &format!("{path}[{at}]"));
+                    let Some(node) = node else { break };
+                    self.look(node, one, &below(path, format_args!("[{at}]")));
                 }
             }
             Value::Object(all) => self.look_below(schema, all, path),
@@ -465,7 +752,7 @@ impl<'a> Checking<'a> {
     fn look_below(&mut self, schema: &'a Map<String, Value>, all: &Map<String, Value>, path: &str) {
         let required = schema.get("required").and_then(Value::as_array);
         for name in required.into_iter().flatten().filter_map(Value::as_str) {
-            if self.is_over() {
+            if !self.goes_on(1) {
                 return;
             }
             if !all.contains_key(name) {
@@ -477,9 +764,9 @@ impl<'a> Checking<'a> {
             if self.is_over() {
                 return;
             }
-            let at = format!("{path}.{name}");
-            if let Some(below) = known.and_then(|known| known.get(name)) {
-                self.look(below, value, &at);
+            let at = below(path, format_args!(".{name}"));
+            if let Some(node) = known.and_then(|known| known.get(name)) {
+                self.look(node, value, &at);
                 continue;
             }
             match schema.get("additionalProperties") {
@@ -487,18 +774,23 @@ impl<'a> Checking<'a> {
                     let why = format!("additional property \"{name}\" is not allowed");
                     self.wrong(&at, &why);
                 }
-                Some(below) => self.look(below, value, &at),
+                Some(node) => self.look(node, value, &at),
                 None => {}
             }
         }
     }
 }
 
-/// What is wrong with some data, at most a few things.
-fn mistakes(schema: &Value, data: &Value) -> Vec<String> {
-    let mut checking = Checking::default();
-    checking.look(schema, data, "$");
-    checking.mistakes
+impl<'a> Checking<'a> {
+    /// What is wrong with some data, at most a few things.
+    fn mistakes(&mut self, schema: &'a Value, data: &Value) -> Vec<String> {
+        self.look(schema, data, "$");
+        let mut mistakes = std::mem::take(&mut self.mistakes);
+        if self.steps > MOST_STEPS {
+            mistakes.push("$: there is too much to compare".to_owned());
+        }
+        mistakes
+    }
 }
 
 /// Data that comes with a post, and what it has to be like.
@@ -524,7 +816,7 @@ impl Block {
                 .as_str()
                 .filter(|name| is_schema_name(name))?
                 .to_owned(),
-            version: version.as_i64().filter(|version| *version > 0)?,
+            version: version.as_i64().filter(|version| is_version(*version))?,
         };
         said.is_empty().then_some(Self { schema, data })
     }
@@ -590,6 +882,9 @@ pub(crate) async fn checked_blocks(
     company: Uuid,
     blocks: &[Block],
 ) -> Result<Vec<Value>, ApiError> {
+    if blocks.is_empty() {
+        return Ok(Vec::new());
+    }
     let stored: Vec<Value> = blocks.iter().map(Block::stored).collect();
     let size: usize = stored.iter().map(|block| block.to_string().len()).sum();
     if size > LARGEST_DATA {
@@ -609,20 +904,28 @@ pub(crate) async fn checked_blocks(
                     json!({ "schema": name, "errors": [why] }),
                 ));
             };
-            known.insert(name.clone(), schema);
-        }
-        let mistakes = mistakes(&known[&name], &block.data);
-        if !mistakes.is_empty() {
-            return Err(refuse(
-                format!(
-                    "Block '{name}' failed schema validation: {}",
-                    mistakes.join("; ")
-                ),
-                json!({ "schema": name, "errors": mistakes }),
-            ));
+            known.insert(name, schema);
         }
     }
-    Ok(stored)
+    let blocks = blocks.to_vec();
+    let wrong = aside(move || {
+        let mut checking = Checking::default();
+        blocks.iter().find_map(|block| {
+            let name = block.schema.to_string();
+            let mistakes = checking.mistakes(known.get(&name)?, &block.data);
+            (!mistakes.is_empty()).then_some((name, mistakes))
+        })
+    });
+    match wrong.await? {
+        None => Ok(stored),
+        Some((name, mistakes)) => Err(refuse(
+            format!(
+                "Block '{name}' failed schema validation: {}",
+                mistakes.join("; ")
+            ),
+            json!({ "schema": name, "errors": mistakes }),
+        )),
+    }
 }
 
 /// The schema of a result that somebody names, if the company has it.
@@ -716,7 +1019,14 @@ pub(crate) async fn result_blocks(
 pub(crate) fn in_words(blocks: &[Value]) -> Option<String> {
     let one = |block: &Value| {
         let name = block["schema"].as_str().unwrap_or_default();
-        let data = serde_json::to_string_pretty(&block["data"]).unwrap_or_default();
+        // As where the data itself is told. Words would not show it as a secret.
+        let data = redact_value(&block["data"]);
+        let short = data.to_string();
+        let data = if short.len() > LARGEST_LAID_OUT {
+            short
+        } else {
+            serde_json::to_string_pretty(&data).unwrap_or(short)
+        };
         format!("```json schema={name}@{}\n{data}\n```", block["version"])
     };
     let all: Vec<String> = blocks.iter().map(one).collect();
@@ -743,6 +1053,7 @@ mod tests {
             "a b@1",
             "-a@1",
             "a@99999999999999999999",
+            "a@2147483648",
         ] {
             assert!(SchemaRef::read(wrong).is_none(), "{wrong}");
         }
@@ -764,6 +1075,29 @@ mod tests {
             (r"^(?:ab|a)+$", "abab", true),
             (r"^(?<year>\d{4})$", "2026", true),
             (r"^.$", "é", true),
+            (r"^.$", "\r", false),
+            (r"^.$", "\u{2028}", false),
+            (r"^\s$", "\u{feff}", true),
+            (r"^\s$", "\u{85}", false),
+            (r"^[^\s]$", "\u{85}", true),
+            (r"^\S$", "\u{a0}", false),
+            (r"^\x41\u0042$", "AB", true),
+            (r"^[a-c-e]+$", "b-e", true),
+            (r"^[a-c-e]+$", "d", false),
+            (r"^[-a]+$", "-a", true),
+            (r"^[a-]+$", "-a", true),
+            (r"^[\w-]+$", "a-b", true),
+            (r"^[\w.-]+@[\w-]+$", "a.b@c", true),
+            (r"^[+\-*/]$", "-", true),
+            (r"^[.]$", "a", false),
+            (r"^[\]\\]+$", "]\\", true),
+            (r"a\Bb", "ab", true),
+            (r"a\B", "a", false),
+            (r"^a{2,3}?$", "aa", true),
+            (r"^\$\{x\}$", "${x}", true),
+            (r"^a]}$", "a]}", true),
+            (r"^\<$", "<", true),
+            (r"^#é $", "#é ", true),
         ] {
             let made = pattern(said).unwrap_or_else(|why| panic!("{said}: {why}"));
             assert_eq!(made.is_match(text), is, "{said} {text}");
@@ -781,11 +1115,84 @@ mod tests {
             r"(",
             r"[a",
             r"\Aa",
+            r"^[+-\d]+$",
+            r"[\w-.]",
+            r"[\d-a]",
+            r"[c-a]",
+            r"[\b]",
+            r"\pL",
+            r"\p{L}",
+            r"\a",
+            r"\0",
+            r"\cA",
+            r"\x4",
+            r"\x{41}",
+            r"\u{41}",
+            r"\ud800",
+            r"a{,5}",
+            r"a{x}",
+            r"a{2",
+            r"a**",
+            r"a{2}{3}",
+            r"*a",
+            r"^*",
+            r"(?P<a>b)",
+            r"(?<a",
             r"(?:(?:a{1000}){1000}){1000}",
         ] {
             assert!(pattern(wrong).is_err(), "{wrong}");
         }
         assert!(pattern(&"a".repeat(LONGEST_PATTERN + 1)).is_err());
+    }
+
+    fn mistakes(schema: &Value, data: &Value) -> Vec<String> {
+        Checking::default().mistakes(schema, data)
+    }
+
+    #[test]
+    fn nobody_is_kept_busy_for_long() {
+        let many = |count: usize| {
+            let one = |at: usize| {
+                (
+                    format!("a{at}"),
+                    json!({ "pattern": format!("^a{{{at}}}$") }),
+                )
+            };
+            json!({ "properties": (0..count).map(one).collect::<Map<_, _>>() })
+        };
+        assert_eq!(unusable(&many(MOST_PATTERNS)), None);
+        assert!(unusable(&many(MOST_PATTERNS + 1)).is_some());
+        // One that is there again counts once.
+        let same: Vec<Value> = vec![json!({ "pattern": "^a$" }); 500];
+        assert_eq!(unusable(&json!({ "items": same })), None);
+
+        let choices: Vec<usize> = (0..MOST_CHOICES).collect();
+        let schema = json!({ "items": { "enum": choices } });
+        assert_eq!(unusable(&schema), None);
+        assert!(mistakes(&schema, &json!(vec![999; 500])).is_empty());
+        assert_eq!(
+            mistakes(&schema, &json!(vec![999; 5000])),
+            ["$: there is too much to compare"]
+        );
+        // The same holds for all that comes with one post.
+        let mut checking = Checking::default();
+        let some = json!(vec![999; 700]);
+        assert!(checking.mistakes(&schema, &some).is_empty());
+        assert!(!checking.mistakes(&schema, &some).is_empty());
+    }
+
+    #[test]
+    fn data_in_words_shows_no_secret_and_stays_short() {
+        let block = |data: Value| [json!({ "schema": "a", "version": 1, "data": data })];
+        let told = in_words(&block(json!({ "password": "hunter2hunter2", "b": 1 }))).unwrap();
+        assert!(
+            !told.contains("hunter2") && told.contains("\"b\": 1"),
+            "{told}"
+        );
+        let deep = (0..100).fold(json!(1), |inner, _| json!([inner]));
+        let told = in_words(&block(json!({ "a": vec![deep; 100] }))).unwrap();
+        assert!(told.len() < 30_000, "{}", told.len());
+        assert_eq!(in_words(&[]), None);
     }
 
     #[test]
@@ -866,6 +1273,12 @@ mod tests {
             json!({ "type": "text" }),
             json!({ "type": [] }),
             json!({ "pattern": 1 }),
+            json!({ "type": ["string", "string"] }),
+            json!({ "required": "a" }),
+            json!({ "required": ["a", 1] }),
+            json!({ "required": ["a", "a"] }),
+            json!({ "minLength": "2" }),
+            json!({ "maximum": null }),
             json!({ "enum": "a" }),
             json!({ "enum": vec![1; MOST_CHOICES + 1] }),
             json!({ "properties": { "a": { "pattern": "(" } } }),

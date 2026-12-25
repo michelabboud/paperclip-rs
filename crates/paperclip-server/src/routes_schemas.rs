@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
-use paperclip_db::post_schemas::{PostSchema, SchemaAdded, SchemaAuthor};
+use paperclip_db::post_schemas::{PostSchema, SchemaAdded, SchemaAuthor, SchemaLimits, SchemaRoom};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -20,14 +20,24 @@ use crate::routes_privacy::note_change;
 use crate::routes_program_posts::wrong;
 use crate::services::agent_files::to_the_end;
 use crate::services::post_schemas::{
-    BUILT_IN, BuiltIn, SchemaRef, built_in, is_same, is_schema_name, unusable,
+    BUILT_IN, BuiltIn, SchemaRef, built_in, is_same, is_schema_name, is_version, usable,
 };
 use crate::services::programs::{Caller, is_in_private};
 use crate::services::trust_preset::agent_has_standard_trust;
 
 const LONGEST_DESCRIPTION: usize = 1000;
-/// So many a company can have. None is ever taken away, as posts name them.
-const MOST_SCHEMAS: i64 = 500;
+/// So many a company can have, and one agent or person of them. None is ever
+/// taken away, as posts name them, so nobody can fill it all.
+const MOST_SCHEMAS: SchemaLimits = SchemaLimits {
+    company: SchemaRoom {
+        count: 500,
+        size: 2_000_000,
+    },
+    author: SchemaRoom {
+        count: 100,
+        size: 500_000,
+    },
+};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -35,18 +45,21 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{companyId}/schemas/{ref}", get(one))
 }
 
-fn view(company: Uuid, one: &PostSchema) -> Value {
-    json!({
+fn view(company: Uuid, one: PostSchema) -> Value {
+    let mut view = json!({
         "id": one.id,
         "companyId": company,
         "name": one.name,
         "version": one.version,
         "ref": format!("{}@{}", one.name, one.version),
         "description": one.description,
-        "jsonSchema": one.schema,
+        "jsonSchema": null,
         "builtIn": false,
         "createdAt": one.created_at,
-    })
+    });
+    // It can be large.
+    view["jsonSchema"] = one.schema;
+    view
 }
 
 fn built_in_view(one: &BuiltIn) -> Value {
@@ -72,7 +85,7 @@ async fn list(
     let company = path_uuid(&company)?;
     caller.known(&state, company, Some("read")).await?;
     let own = state.store.post_schemas(company).await?;
-    let mut items: Vec<Value> = own.iter().map(|one| view(company, one)).collect();
+    let mut items: Vec<Value> = own.into_iter().map(|one| view(company, one)).collect();
     items.extend(BUILT_IN.iter().map(built_in_view));
     items.sort_by_key(|one| {
         let name = one["name"].as_str().unwrap_or_default().to_owned();
@@ -112,7 +125,7 @@ async fn one(
             json!({ "ref": at.to_string() }),
         )
     })?;
-    Ok(Json(view(company, &found)))
+    Ok(Json(view(company, found)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,10 +148,10 @@ impl NewBody {
                     "Say ref, such as finding@1, or both name and version",
                 ));
             };
-            if !is_schema_name(name) || version < 1 {
+            if !is_schema_name(name) || !is_version(version) {
                 return Err(wrong(
                     "name must have 1 to 64 lower-case letters, digits, '-' and '_', and version \
-                     must be 1 or more",
+                     must be from 1 to 2147483647",
                 ));
             }
             return Ok(SchemaRef {
@@ -193,16 +206,14 @@ async fn create(
             "A run on a private task cannot add schemas, as everybody in the company reads them",
         ));
     }
-    let body: NewBody = parsed(body)?;
+    let mut body: NewBody = parsed(body)?;
     let at = body.at()?;
     if (body.description.as_ref()).is_some_and(|text| text.chars().count() > LONGEST_DESCRIPTION) {
         return Err(wrong(&format!(
             "description can have at most {LONGEST_DESCRIPTION} characters"
         )));
     }
-    if let Some(why) = unusable(&body.json_schema) {
-        return Err(wrong(&why));
-    }
+    body.json_schema = usable(body.json_schema.take()).await?;
     if let Some(built_in) = built_in(&at) {
         if !is_same(&built_in.schema, &body.json_schema) {
             return Err(is_another(&at));
@@ -227,7 +238,7 @@ async fn create(
     to_the_end(async move {
         let store = &state.store;
         match store
-            .add_post_schema(company, new, &by, MOST_SCHEMAS)
+            .add_post_schema(company, new, &by, &MOST_SCHEMAS)
             .await?
         {
             SchemaAdded::New(one) => {
@@ -244,17 +255,22 @@ async fn create(
                     &details,
                 )
                 .await;
-                let told = json!({ "schema": view(company, &one), "created": true });
+                let told = json!({ "schema": view(company, one), "created": true });
                 Ok((StatusCode::CREATED, Json(told)))
             }
             SchemaAdded::There(one) if is_same(&one.schema, &body.json_schema) => {
-                let told = json!({ "schema": view(company, &one), "created": false });
+                let told = json!({ "schema": view(company, one), "created": false });
                 Ok((StatusCode::OK, Json(told)))
             }
             SchemaAdded::There(_) => Err(is_another(&at)),
-            SchemaAdded::TooMany => Err(ApiError::conflict(format!(
-                "A company can have at most {MOST_SCHEMAS} schemas"
-            ))),
+            SchemaAdded::TooMany => {
+                let (all, one) = (MOST_SCHEMAS.company, MOST_SCHEMAS.author);
+                Err(ApiError::conflict(format!(
+                    "A company can have at most {} schemas of {} characters together, and one \
+                     agent or person {} of {}",
+                    all.count, all.size, one.count, one.size
+                )))
+            }
         }
     })
     .await
@@ -369,6 +385,17 @@ mod tests {
             let done = l.asks(&l.ann, "POST", "schemas", body.clone()).await;
             assert_eq!(done.0, status, "{body}");
         }
+        // One cannot fill it for all.
+        let large = "x".repeat(60_000);
+        for version in 1..=9 {
+            let new = json!({ "ref": format!("large@{version}"),
+                "jsonSchema": { "description": large } });
+            let status = if version < 9 { 201 } else { 409 };
+            let done = l.asks(&l.ann, "POST", "schemas", new).await;
+            assert_eq!(done.0, status, "{version}");
+        }
+        let small = json!({ "ref": "small@1", "jsonSchema": {} });
+        assert_eq!(l.asks(&l.tool, "POST", "schemas", small).await.0, 201);
         l.w.distrust().await;
         let new = json!({ "ref": "b@1", "jsonSchema": {} });
         assert_eq!(l.asks(&l.tool, "POST", "schemas", new).await.0, 403);
@@ -423,6 +450,14 @@ mod tests {
             json!([block])
         );
 
+        for (schema, is) in [("score", true), ("score@1", true), ("score@2", false)] {
+            let log = format!("events/wait?after=evt_0&timeoutMs=0&schema={schema}");
+            let told = l.asks(&l.ann, "GET", &log, json!({})).await;
+            assert_eq!(told.0, 200, "{}", told.1);
+            let is_told = told.1.to_string().contains("comment.posted");
+            assert_eq!(is_told, is, "{schema}: {}", told.1);
+        }
+
         // Whoever takes back what they said takes back the data too.
         let at = format!(
             "/api/issues/{}/comments/{}",
@@ -469,7 +504,9 @@ mod tests {
         // An agent does not free itself from that by handing the task on.
         let hands = json!({ "claimToken": token, "resultSchema": null });
         assert_eq!(l.on(&l.tool, &task, "handoff", hands).await.0, 403);
-        let body = json!({ "claimToken": token, "data": { "score": 7 } });
+        // What comes as data is the result, and not a block of the same kind.
+        let other = json!([{ "schema": "score", "version": 1, "data": { "score": 3 } }]);
+        let body = json!({ "claimToken": token, "data": { "score": 7 }, "blocks": other });
         let done = l.on(&l.tool, &task, "claim/complete", body).await;
         assert_eq!(
             (done.0, &done.1["status"]),
@@ -492,6 +529,9 @@ mod tests {
         let free = json!({ "resultSchema": null });
         let free = l.on(&l.ann, &task, "handoff", free).await;
         assert_eq!((free.0, &free.1["resultSchemaRef"]), (200, &Value::Null));
+        // Nothing says what this is like.
+        let loose = json!({ "data": { "score": 1 } });
+        assert_eq!(l.on(&l.ann, &task, "claim/complete", loose).await.0, 400);
         let asks_for = json!({ "resultSchema": "finding@1" });
         let asks_for = l.on(&l.tool, &task, "handoff", asks_for).await;
         assert_eq!(asks_for.0, 200, "{}", asks_for.1);

@@ -117,6 +117,15 @@ pub struct ClaimLost {
     pub status: String,
 }
 
+/// What the result of a task has to be like from now on.
+#[derive(Debug, Clone)]
+pub struct NewDemand {
+    /// As `name@version`, or nothing in particular.
+    pub schema: Option<String>,
+    /// Not if something else is asked for already.
+    pub only_if_none: bool,
+}
+
 /// Where a task goes from here.
 #[derive(Debug, Clone)]
 pub struct Moving {
@@ -129,8 +138,7 @@ pub struct Moving {
     /// Not to an agent if the task was made private meanwhile.
     pub assign_only_open: bool,
     pub priority: Option<IssuePriority>,
-    /// What its result has to be like, or nothing in particular.
-    pub result_schema: Option<Option<String>>,
+    pub result_schema: Option<NewDemand>,
     /// What it waits for from now on besides, and what no longer.
     pub blockers: (Vec<Uuid>, Vec<Uuid>),
     pub by: IssueCreator,
@@ -148,6 +156,8 @@ pub enum ClaimEnd {
         pull_request: Option<String>,
         /// The result as data, which comes with the comment too.
         blocks: Vec<Value>,
+        /// What the task asked for when these were looked at.
+        asked: Option<String>,
         /// Not while something that it asked to use is looked at.
         waits_for_tools: bool,
     },
@@ -176,6 +186,8 @@ pub enum ClaimEnded {
     /// Closed already.
     Finished,
     TooManyLabels,
+    /// The result has to be like something else.
+    OtherDemand,
     /// These are not as they were to be.
     OtherLabels(Vec<String>),
     /// Tasks move only between open channels: who reads them would change.
@@ -633,6 +645,16 @@ impl Store {
                 return Ok(ClaimEnded::AskedAlready);
             }
         }
+        if let ClaimEnd::Complete { asked, .. } = end {
+            let now: Option<String> =
+                sqlx::query_scalar("SELECT result_schema_ref FROM issues WHERE id = ?")
+                    .bind(task.to_string())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if now != *asked {
+                return Ok(ClaimEnded::OtherDemand);
+            }
+        }
         let trust = comment.and_then(|new| new.source_trust);
         let comment = match comment {
             Some(new) => Some(Self::create_comment_on(&mut tx, new).await?),
@@ -705,12 +727,21 @@ impl Store {
                         .execute(&mut *tx)
                         .await?;
                 }
-                if let Some(schema) = &moving.result_schema {
-                    sqlx::query("UPDATE issues SET result_schema_ref = ? WHERE id = ?")
-                        .bind(schema.clone())
-                        .bind(task.to_string())
-                        .execute(&mut *tx)
-                        .await?;
+                if let Some(demand) = &moving.result_schema {
+                    let done = sqlx::query(
+                        "UPDATE issues SET result_schema_ref = ? WHERE id = ? \
+                         AND (? = 0 OR COALESCE(result_schema_ref, ?) = ?)",
+                    )
+                    .bind(demand.schema.clone())
+                    .bind(task.to_string())
+                    .bind(i64::from(demand.only_if_none))
+                    .bind(demand.schema.clone().unwrap_or_default())
+                    .bind(demand.schema.clone().unwrap_or_default())
+                    .execute(&mut *tx)
+                    .await?;
+                    if done.rows_affected() == 0 {
+                        return Ok(ClaimEnded::OtherDemand);
+                    }
                 }
                 if let Some(channel) = &moving.channel
                     && let Err(why) = move_on(&mut tx, on, channel).await?

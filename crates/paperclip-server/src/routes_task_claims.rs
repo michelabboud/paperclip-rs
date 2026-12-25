@@ -16,7 +16,7 @@ use paperclip_db::board_events::{EventActor, LabelChange, ProgramComment, event_
 use paperclip_db::channel_posts::LabelFilter;
 use paperclip_db::channels::{Channel, ChannelRef, ChannelUser};
 use paperclip_db::task_claims::{
-    Claim, ClaimEnd, ClaimEnded, ClaimLost, ClaimProof, Claimant, Moving, Outside, Pool,
+    Claim, ClaimEnd, ClaimEnded, ClaimLost, ClaimProof, Claimant, Moving, NewDemand, Outside, Pool,
     QueueRules, Whose,
 };
 use paperclip_domain::{Issue, IssuePriority, IssueStatus};
@@ -653,6 +653,14 @@ impl Ending {
             seq,
         } = ended
         else {
+            if let (ClaimEnd::HandOff(_), ClaimEnded::OtherDemand) = (&self.end, &ended) {
+                return Err(ApiError::detailed(
+                    StatusCode::FORBIDDEN,
+                    "Only people can change or take away what the result of a task has to be like",
+                    "result_schema_ref_immutable_for_agent",
+                    json!({}),
+                ));
+            }
             return Err(refused(&ended));
         };
         state.log_bell.ring(company);
@@ -729,6 +737,11 @@ fn refused(ended: &ClaimEnded) -> ApiError {
             "label_conflict",
             "Labels are not as they were expected to be",
             json!({ "conflictingKeys": names }),
+        ),
+        ClaimEnded::OtherDemand => claim_refused(
+            "result_schema_mismatch",
+            "What the result of the task has to be like was changed just now. Read the task again",
+            json!({}),
         ),
         ClaimEnded::IsPrivate => ApiError::validation(
             "A task cannot be moved into or out of a private channel, as others would read it then",
@@ -852,6 +865,7 @@ async fn complete(
         end: ClaimEnd::Complete {
             pull_request,
             blocks,
+            asked: task.result_schema,
             waits_for_tools: program.agent.is_some(),
         },
         says: filled(body.message).or(filled(body.comment)).or(made),
@@ -983,20 +997,12 @@ async fn hand_off(
         Some(Some(said)) => Some(Some(known_schema(&state, company, &said).await?)),
         said => said,
     };
-    if let Some(next) = &result_schema
-        && matches!(actor, Actor::Agent { .. })
-    {
-        let now = state.store.program_task(company, issue.id).await?;
-        // Else it could complete the task without the result that is asked for.
-        if now.result_schema.is_some() && now.result_schema != *next {
-            return Err(ApiError::detailed(
-                StatusCode::FORBIDDEN,
-                "Only people can change or take away what the result of a task has to be like",
-                "result_schema_ref_immutable_for_agent",
-                json!({}),
-            ));
-        }
-    }
+    // Else an agent could complete the task without the result that is asked for.
+    let only_if_none = matches!(actor, Actor::Agent { .. });
+    let result_schema = result_schema.map(|schema| NewDemand {
+        schema,
+        only_if_none,
+    });
     let agent = match body.assignee {
         _ if body.unassign => Some(None),
         Some(None) => Some(None),
