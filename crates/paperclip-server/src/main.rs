@@ -331,6 +331,7 @@ async fn main() -> Result<()> {
     let plugin_job_ticker = paperclip_server::plugin_jobs::spawn_ticker(
         std::sync::Arc::clone(&state.plugin_jobs),
         std::sync::Arc::clone(&state.plugins),
+        state.drain.clone(),
         std::time::Duration::from_secs(30),
     );
 

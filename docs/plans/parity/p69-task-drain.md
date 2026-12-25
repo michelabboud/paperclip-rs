@@ -14,8 +14,9 @@ and is counted in the same step. What people ask for is saved as always, and sta
 
 **Decisions.**
 - **TD-a** Only the process knows of it, as in TS. A restart ends it, so that no server stays held back after an update. The plan of wave 2 thought of a table.
-- **TD-b** Held back are runs, timers, monitors, watchdogs, retries and pools. Routines, scheduled posts and status cards go on, as in TS: what is due then is
-  not missed, and agents do it afterwards. With `purpose: "idle"` those rest, too.
+- **TD-b** Held back are runs, timers, monitors, watchdogs, retries and pools. Routines, scheduled posts, status cards, the reminders of what waits for a
+  decision and jobs of plugins go on, as in TS: what is due then is not missed, and agents do it afterwards. With `purpose: "idle"` those rest, too. In TS
+  nearly all of the server rests then; here claims still end, copies are made, and what was deleted is cleared away.
 - **TD-c** `pendingWakes` counts what the server is looking through at the moment. A wake of a person is saved with their request and is not counted.
   What goes on by TD-b is only counted with `idle`, as `quiescent` would come and go otherwise.
 - **TD-d** `quiescent` says that no run of an agent and no such look is under way. The answers that the server writes itself with a model, the setup test of an

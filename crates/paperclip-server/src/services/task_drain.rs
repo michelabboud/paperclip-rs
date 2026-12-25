@@ -18,8 +18,8 @@ pub(crate) struct Drain {
     started_at: OffsetDateTime,
     /// None is until somebody ends it.
     expires_at: Option<OffsetDateTime>,
-    /// Whose it is, when only they may end it. The server itself begins nothing
-    /// new meanwhile, either.
+    /// Whose it is, when only they may end it. What is planned rests
+    /// meanwhile, too.
     pub(crate) owner: Option<Uuid>,
 }
 

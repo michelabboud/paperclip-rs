@@ -226,6 +226,7 @@ async fn resolve_request(
 mod tests {
     use super::*;
     use crate::routes_summary_slots::tests::{World, status_of};
+    use crate::services::task_drain::Drain;
 
     impl World {
         async fn runs_live(&self, by: &Actor, said: &[(&str, &str)]) -> Answer {
@@ -436,6 +437,12 @@ mod tests {
         assert_eq!(rows[0]["execution"]["cause"], "previous_run_settling");
         assert_eq!(rows[0]["triggerDetail"], "why");
         assert_eq!(active, Value::Null);
+        let not_begun = "UPDATE heartbeat_runs SET started_at = NULL WHERE id = ?";
+        w.run(not_begun, &[&run]).await;
+        w.state.drain.set(Some(Drain::new(None, false)));
+        let (rows, _) = w.on_page(&w.ann, task).await;
+        assert_eq!(rows[0]["execution"]["cause"], "task_drain");
+        w.state.drain.set(None);
         // The one that holds the task tells how it stands.
         let shown = w.standing_of(&w.ann, task).await;
         assert_eq!(shown["runId"], json!(old));

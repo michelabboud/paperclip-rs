@@ -325,6 +325,7 @@ mod tests {
     use paperclip_db::live_runs::{LastOutput, Recovery};
 
     use super::*;
+    use crate::services::task_drain::{Drain, TaskDrain};
 
     const NOW: OffsetDateTime = time::macros::datetime!(2026-12-25 12:00 UTC);
 
@@ -362,6 +363,20 @@ mod tests {
             recovery: None,
             questions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_what_waits_says_that_work_is_held_back() {
+        let mut runs = [run("queued"), run("queued"), run("running")];
+        runs[0].started_at = None;
+        runs[0].waits_for = Some(WaitsFor::Workspace);
+        let drain = TaskDrain::default();
+        drain.tell(&mut runs);
+        assert_eq!(runs[0].waits_for, Some(WaitsFor::Workspace));
+        drain.set(Some(Drain::new(None, false)));
+        drain.tell(&mut runs);
+        let told = runs.map(|run| run.waits_for);
+        assert_eq!(told, [Some(WaitsFor::Maintenance), None, None]);
     }
 
     #[test]
