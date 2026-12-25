@@ -1,6 +1,6 @@
 # P58 · Programs take tasks for a while
 
-Status: running. Written 2026-12-25. Mode: production. Sixth part of what programs from outside need. TS: `services/headless-task-queue.ts`,
+Status: landed 2026-12-25 (27012d0). Written 2026-12-25. Mode: production. Sixth part of what programs from outside need. TS: `services/headless-task-queue.ts`,
 `packages/shared/src/headless/leases.ts` and the claim addresses in `routes/headless-queues-events.ts`.
 
 **Goal.** Several programs can work through the tasks of a channel: each takes one that is free, has it for a while, and completes it, says why

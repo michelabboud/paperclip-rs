@@ -81,10 +81,12 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   (d5f0f6a).
 - P54 to P57 channels, posts, following events, answers and labels for
   programs: landed 2026-12-25 (3509859).
-- Waiting: lane/p59-moving-tasks, with P58 (taking tasks for a while) and P59
-  (handing them on). P58 is accepted; corrections of P59 are looked at again.
-  Migration 0168.
-- The latest migration here is 0167.
+- P58 and P59 programs take tasks for a while and hand them on: landed
+  2026-12-25 (27012d0). Migration 0168.
+- Waiting, each on top of the one before: lane/p60-questions, p61-schedules
+  (0169), p62-schemas (0170), p63-many-tasks (0171), all accepted in review;
+  p64-reading-tasks and p65-changing-tasks, in review.
+- The latest migration here is 0168.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
