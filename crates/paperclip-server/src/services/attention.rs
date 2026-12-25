@@ -125,6 +125,11 @@ impl Card {
         self.hidden.as_ref().is_some_and(|hidden| hidden.is_active)
     }
 
+    /// Somebody was asked by name.
+    pub fn is_addressed(&self) -> bool {
+        self.route.addressee.is_some()
+    }
+
     /// It is shown with another card, which leads.
     pub fn follows(&self) -> Option<&str> {
         let (_, lead) = self.joined.as_ref()?;
@@ -945,7 +950,9 @@ impl Desk<'_> {
         if open.is_empty() {
             return Ok(());
         }
-        let projects = store.project_names(self.company).await?;
+        let projects = store
+            .project_names(self.company, &self.viewer.scope)
+            .await?;
         for incident in &open {
             let is_hard = incident["thresholdType"] == "hard";
             let limit = incident["amountLimitCents"].as_i64().unwrap_or(0);
@@ -960,6 +967,10 @@ impl Desk<'_> {
                 continue;
             }
             let scope = word(incident, "scopeId");
+            // Of a project that the viewer may not read.
+            if incident["scopeType"] == "project" && !projects.contains_key(scope) {
+                continue;
+            }
             let name = match word(incident, "scopeType") {
                 "agent" => self.agents.get(scope).map(|agent| word(agent, "name")),
                 "project" => projects.get(scope).map(String::as_str),

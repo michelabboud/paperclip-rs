@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, EVERYBODY};
 use crate::error::ApiError;
+use crate::routes_attention::sees_joins;
 use crate::routes_cases::actor_values;
 use crate::routes_mcp4::fmt_time;
 use crate::services::authorization::require_read_scope;
@@ -140,6 +141,7 @@ impl Visit {
             reader: SourceReader {
                 scope: require_read_scope(actor)?,
                 agent,
+                sees_joins: agent.is_none() && sees_joins(&state, actor, company).await?,
             },
             writer: SourceWriter {
                 agent,
@@ -683,6 +685,49 @@ pub(crate) mod tests {
         let (state, cid) = w.here();
         let seeds = list_seeds(state, w.ben.clone(), Path(cid)).await.unwrap();
         assert_eq!(seeds.as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_task_that_blocks_others_can_be_laid_aside() {
+        let w = World::new().await;
+        let end = w.task("End", "todo", &w.ann, false).await;
+        let middle = w.task("Middle", "todo", &w.ann, false).await;
+        let stuck = w.task("Stuck", "blocked", &w.ann, false).await;
+        let alone = w.task("Alone", "todo", &w.ann, false).await;
+        w.block(end, middle).await;
+        w.block(middle, stuck).await;
+        let kind = "blocker_attention";
+        for what in [Shelf::Keep(true), Shelf::Archive, Shelf::Revive] {
+            for id in [end, stuck] {
+                let done = w.shelf(&w.ann, kind, &id.to_string(), what).await;
+                assert!(done.is_ok(), "{:?}", done.err());
+            }
+            let done = w.shelf(&w.ann, kind, &alone.to_string(), what).await;
+            assert_eq!(status_of(done), 404);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_log_tells_only_of_what_its_reader_may_read() {
+        let w = World::new().await;
+        let open = w.task("Open", "in_review", &w.ann, false).await.to_string();
+        let own = w.task("Own", "in_review", &w.ann, true).await.to_string();
+        for id in [&open, &own] {
+            let done = w.shelf(&w.ann, "review", id, Shelf::Archive).await;
+            let _ = done.unwrap();
+        }
+        let store = &w.state.store;
+        for (by, seen) in [(&w.ann, 2), (&w.ben, 1)] {
+            let scope = require_read_scope(by).unwrap();
+            let log = store.list_activity(w.company, &scope, 50).await.unwrap();
+            let named = |id: &str| {
+                let name = format!("review:{id}");
+                let its = log.iter().filter(|one| one["entityId"] == json!(name));
+                its.count()
+            };
+            assert_eq!(named(&open) + named(&own), seen);
+            assert_eq!(named(&open), 1);
+        }
     }
 
     #[tokio::test]

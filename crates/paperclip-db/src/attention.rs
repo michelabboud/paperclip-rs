@@ -3,7 +3,7 @@
 //! becomes a card are in the server (`services/attention.rs`). Mirrors TS
 //! `services/attention-source-lanes.ts`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use sqlx::Row;
@@ -13,12 +13,15 @@ use uuid::Uuid;
 use super::decision_queues::Source;
 use super::resource_visibility::{
     ReadCondition, ReadScope, approval_read_condition, decision_read_condition,
-    issue_read_condition, run_read_condition,
+    issue_read_condition, project_read_condition, run_read_condition,
 };
 use super::{Store, StoreResult, text};
 
 /// How many ids go into one statement.
 const CHUNK: usize = 200;
+/// How far and how much of the work that a task holds up is counted.
+const HELD_UP_STEPS: usize = 8;
+const HELD_UP_MOST: usize = 2000;
 
 /// A task that somebody can be asked about, as `i`. Checks of the harness are
 /// not, and a chat only when it is one with an agent.
@@ -421,13 +424,22 @@ impl Store {
         Ok(agents.into_iter().map(by_id).collect())
     }
 
-    /// The names of projects, by id.
-    pub async fn project_names(&self, company: Uuid) -> StoreResult<BTreeMap<String, String>> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT id, name FROM projects WHERE company_id = ?")
-                .bind(company.to_string())
-                .fetch_all(self.pool())
-                .await?;
+    /// The names of the projects that the reader may read, by id.
+    pub async fn project_names(
+        &self,
+        company: Uuid,
+        scope: &ReadScope,
+    ) -> StoreResult<BTreeMap<String, String>> {
+        let readable = project_read_condition("j", scope);
+        let sql = format!(
+            "SELECT j.id, j.name FROM projects j WHERE j.company_id = ? AND {}",
+            readable.sql
+        );
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+        for value in bound(company, readable) {
+            query = query.bind(value);
+        }
+        let rows: Vec<(String, String)> = query.fetch_all(self.pool()).await?;
         Ok(rows.into_iter().collect())
     }
 
@@ -471,38 +483,83 @@ impl Store {
     }
 
     /// The open work that each of these tasks holds up: what it blocks, what
-    /// that blocks, and what is below. As pairs of blocker and task.
+    /// that blocks, and what is below. As pairs of blocker and task. Not
+    /// further than some steps and not more than some tasks for each, as this
+    /// is asked again for every page.
     pub async fn work_held_up(
         &self,
         company: Uuid,
         ids: &[String],
     ) -> StoreResult<Vec<(String, String)>> {
+        let mut found: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        // Where to go on, and for which of the blockers.
+        let mut edge: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for id in ids {
+            edge.entry(id.clone()).or_default().insert(id);
+        }
+        for step in 0..HELD_UP_STEPS {
+            let from: Vec<_> = edge.keys().cloned().collect();
+            let steps = self.held_up_by(company, &from, step > 0).await?;
+            let mut next: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+            for (from, id) in steps {
+                for &root in edge.get(&from).into_iter().flatten() {
+                    let seen = found.entry(root).or_default();
+                    if id == root || seen.len() >= HELD_UP_MOST || !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    next.entry(id.clone()).or_default().insert(root);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            edge = next;
+        }
+        let pairs = found.into_iter().flat_map(|(root, held)| {
+            let pair = move |id| (root.to_owned(), id);
+            held.into_iter().map(pair)
+        });
+        Ok(pairs.collect())
+    }
+
+    /// The open tasks that these block, and those below them, one step on.
+    async fn held_up_by(
+        &self,
+        company: Uuid,
+        from: &[String],
+        with_below: bool,
+    ) -> StoreResult<Vec<(String, String)>> {
+        let is_open = "d.company_id = ? AND d.hidden_at IS NULL \
+            AND d.status NOT IN ('done', 'cancelled')";
         let mut found = Vec::new();
-        for ids in ids.chunks(CHUNK) {
-            let sql = format!(
-                "WITH RECURSIVE held (root, id) AS (\
-                   SELECT r.issue_id, d.id FROM issue_relations r \
-                     JOIN issues d ON d.id = r.related_issue_id AND d.company_id = r.company_id \
-                   WHERE r.company_id = ? AND r.type = 'blocks' AND r.issue_id IN ({}) \
-                     AND d.hidden_at IS NULL AND d.status NOT IN ('done', 'cancelled') \
-                   UNION \
-                   SELECT held.root, d.id FROM held JOIN issues d \
-                     ON d.parent_id = held.id OR d.id IN (SELECT r.related_issue_id \
-                       FROM issue_relations r WHERE r.issue_id = held.id AND r.type = 'blocks') \
-                   WHERE d.company_id = ? AND d.hidden_at IS NULL \
-                     AND d.status NOT IN ('done', 'cancelled')) \
-                 SELECT root, id FROM held WHERE id <> root",
-                marks(ids.len())
+        for ids in from.chunks(CHUNK) {
+            let marks = marks(ids.len());
+            let blocked = format!(
+                "SELECT r.issue_id, d.id FROM issue_relations r \
+                 JOIN issues d ON d.id = r.related_issue_id \
+                 WHERE r.company_id = ? AND r.issue_id IN ({marks}) AND r.type = 'blocks' \
+                   AND {is_open}"
             );
-            let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(company.to_string());
+            let below = format!(
+                "SELECT d.parent_id, d.id FROM issues d \
+                 WHERE {is_open} AND d.parent_id IN ({marks})"
+            );
+            let company = company.to_string();
+            let mut query = sqlx::query_as(sqlx::AssertSqlSafe(blocked)).bind(company.clone());
             for id in ids {
                 query = query.bind(id.clone());
             }
-            let rows: Vec<(String, String)> = query
-                .bind(company.to_string())
-                .fetch_all(self.pool())
-                .await?;
+            let rows: Vec<(String, String)> =
+                query.bind(company.clone()).fetch_all(self.pool()).await?;
             found.extend(rows);
+            if with_below {
+                let mut query = sqlx::query_as(sqlx::AssertSqlSafe(below)).bind(company);
+                for id in ids {
+                    query = query.bind(id.clone());
+                }
+                let rows: Vec<(String, String)> = query.fetch_all(self.pool()).await?;
+                found.extend(rows);
+            }
         }
         Ok(found)
     }
@@ -596,15 +653,21 @@ impl Store {
             "workspace_id",
             "workspace_name",
         ];
+        // Who may read a task may not always read its project.
+        let project = project_read_condition("pr", scope);
         let places = format!(
             "SELECT i.id AS issue_id, pr.id AS project_id, pr.name AS project_name, pr.color, \
              pr.icon, pw.id AS workspace_id, pw.name AS workspace_name FROM issues i \
              LEFT JOIN projects pr ON pr.id = i.project_id AND pr.company_id = i.company_id \
+               AND {} \
              LEFT JOIN project_workspaces pw ON pw.id = i.project_workspace_id \
-               AND pw.company_id = i.company_id WHERE {tasks} ({ids_in}) AND {}",
-            readable.sql
+               AND pw.company_id = i.company_id AND pw.project_id = pr.id \
+             WHERE {tasks} ({ids_in}) AND {}",
+            project.sql, readable.sql
         );
-        found.places = self.records(places, binds(), columns).await?;
+        let mut of_places = project.binds;
+        of_places.extend(binds());
+        found.places = self.records(places, of_places, columns).await?;
         let plans = format!(
             "SELECT i.id AS issue_id, dc.title, dc.latest_body FROM issues i \
              JOIN issue_documents idoc ON idoc.issue_id = i.id AND idoc.key = 'plan' \
