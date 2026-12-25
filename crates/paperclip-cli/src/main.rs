@@ -301,28 +301,28 @@ enum ServiceAction {
 
 #[derive(Debug, Clone, Args)]
 struct CostRangeArgs {
-    /// `all` or `month` (upstream cost range period).
+    /// `all` or `month`. Without it and without dates it is this month.
     #[arg(long)]
     period: Option<String>,
     /// ISO date/datetime lower bound.
     #[arg(long)]
     from: Option<String>,
-    /// ISO date/datetime upper bound.
+    /// ISO date/datetime upper bound. A date covers that whole day.
     #[arg(long)]
     to: Option<String>,
-    /// Max rows (1..=500, default 100 on list reads).
+    /// Max rows (1..=500; all of them without it).
     #[arg(long)]
     limit: Option<u32>,
 }
 
 #[derive(Debug, Subcommand)]
 enum CostAction {
-    /// Legacy company cost summary (GET .../costs/summary).
+    /// What the company spent, beside its budget (GET .../costs/summary).
     Summary {
         #[command(flatten)]
         range: CostRangeArgs,
     },
-    /// Legacy costs grouped by agent (GET .../costs/by-agent).
+    /// Costs grouped by agent (GET .../costs/by-agent).
     ByAgent {
         #[command(flatten)]
         range: CostRangeArgs,

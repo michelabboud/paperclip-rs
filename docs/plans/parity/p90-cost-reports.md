@@ -9,6 +9,7 @@ run of Codex with a key, which until now counted as free for every budget, and o
 **Threats.**
 - A wrong price stops an agent, or lets it go over its budget. Only the maker's own bill is estimated: no plan, nobody between, no model without a price, and nothing where it is not known how much was
   written to a cache that costs more. The entry says `estimated`, and how it came about.
+- A run pays again for the runs before it. Codex tells what its whole session used, also when it goes on with one. See BJ-e.
 - A program says itself that a price is an estimate, or from where. Only the server says that.
 - Whoever may read the costs sees more. The reports keep their guards; names of agents are for all members already, and what is of a hidden project keeps no name.
 
@@ -17,8 +18,14 @@ run of Codex with a key, which until now counted as free for every budget, and o
 **Decisions.**
 - **BJ-a** Without a period a report is of this month, as in TS. Before, it was of all time. `period=all` is that.
 - **BJ-b** All rows are told, unless `limit` is given. Before, it was a hundred, so that the sums of a page could be too small.
-- **BJ-c** The names from before (`amountSubCents`, `spendCents`, `totalAmountSubCents`) stay beside those of the original. `GET …/costs/by-agent` is a list now, no longer `{ byAgent }`.
-- **BJ-d** Fast use of Codex costs twice as much, as in TS.
+- **BJ-c** The names from before (`amountSubCents`, `spendCents`, `totalAmountSubCents`) stay beside those of the original. `GET …/costs/by-agent` is a list now, no longer `{ byAgent }`, and
+  `…/costs/summary` has no `byAgent` any more. Agents may read both as before, and see more there now: the budget, the tokens and the status of all agents. TS also asks agents for `company_scope:read`.
+- **BJ-d** Fast use of Codex costs twice as much, as in TS. Here also when it is asked for by arguments.
+- **BJ-e** (differs from TS) A run keeps the totals that Codex told of its session (`sessionTotals`), and is booked with what came on top since the last run of that session. TS books the totals with each run, so
+  that ten equal runs on a task cost as much as fifty-five. When a run goes on with a session of which no totals are kept, as from before this change, it stays `unpriced`, and its tokens are those of the session.
+- **BJ-f** (differs from TS) A date without a time as `to` covers that whole day, in all reports of costs, as it did before in most of them. In TS it leaves that day out. The pages send full times.
+- **BJ-g** A wrong period or date is 400 in all these reports, as in TS. Before, it was 422 in those by provider, biller, project, and agent with model.
+- **BJ-h** A stopped run of Claude whose messages are of several models gets no estimate, as no one price is right.
 
 **Known limits.** Runs over ACP are still without a price. Codex without a model in its settings does not say which it used, so that such a run stays `unpriced`.
 

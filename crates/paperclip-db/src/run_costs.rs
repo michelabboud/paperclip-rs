@@ -305,6 +305,32 @@ impl Store {
         Ok(true)
     }
 
+    /// What a session of an agent had used after the last of its other runs, for
+    /// a program that tells of all of it.
+    pub async fn session_totals(
+        &self,
+        agent: Uuid,
+        run: Uuid,
+        session: &str,
+    ) -> StoreResult<Option<Value>> {
+        let totals: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(usage_json, '$.sessionTotals') FROM heartbeat_runs \
+             WHERE agent_id = ? AND id <> ? \
+               AND CASE WHEN json_valid(usage_json) \
+                 THEN json_extract(usage_json, '$.sessionTotals.session') END = ? \
+             ORDER BY COALESCE(finished_at, created_at) DESC, id DESC LIMIT 1",
+        )
+        .bind(agent.to_string())
+        .bind(run.to_string())
+        .bind(session.to_owned())
+        .fetch_optional(self.pool())
+        .await?;
+        totals
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|err| StoreError::InvalidData("usage_json".to_owned(), err.to_string()))
+    }
+
     /// Keep what a run reported that this server could not end itself, as when
     /// it was too late. It is booked once the run is over.
     pub async fn keep_usage(&self, run: Uuid, usage: &Value) -> StoreResult<()> {
