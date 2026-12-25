@@ -399,7 +399,9 @@ impl Store {
                 .enumerate()
                 .partition(|(at, _)| is_kept(at));
             dropped = gone.into_iter().map(|(_, metric)| metric.title).collect();
-            kept.into_iter().map(|(_, metric)| metric).collect::<Vec<_>>()
+            kept.into_iter()
+                .map(|(_, metric)| metric)
+                .collect::<Vec<_>>()
         });
         if let Some(metrics) = &metrics {
             replace_supporting(&mut tx, company, &id.to_string(), metrics, chooser).await?;

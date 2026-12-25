@@ -358,7 +358,9 @@ impl Proposed {
         if let Some(display) = display {
             assert_drawn("This bar's metric", display, bar_displays(template.kind))?;
         }
-        let metrics = self.metrics.map(|all| beside(Some(&input.metric_name), all));
+        let metrics = self
+            .metrics
+            .map(|all| beside(Some(&input.metric_name), all));
         let metrics = metrics.transpose()?;
         let is_unproven =
             |metric: &NewMetric| !metric.readings.is_empty() && metric.evidence.is_none();
@@ -545,7 +547,9 @@ async fn accept(
     let done = done.await?.map_err(refused)?;
     let (before, after) = (&done.before, &done.after);
     let on = ("responsibility", talk.responsibility);
-    let changed = BAR_FIELDS.iter().filter(|key| before[**key] != after[**key]);
+    let changed = BAR_FIELDS
+        .iter()
+        .filter(|key| before[**key] != after[**key]);
     let details = json!({
         "fields": changed.collect::<Vec<_>>(),
         "fromMetricKind": before["metricKind"],
@@ -568,8 +572,7 @@ async fn accept(
     }
     if done.metrics.is_some() || done.display.is_some() {
         let named = done.metrics.iter().flatten();
-        let named =
-            named.map(|metric| json!({ "title": metric.title, "display": metric.display }));
+        let named = named.map(|metric| json!({ "title": metric.title, "display": metric.display }));
         let details = json!({
             "source": "bar_conversation",
             "issueId": talk.id,
@@ -665,8 +668,8 @@ mod tests {
             decline(state, by.clone(), path, None).await
         }
 
-        /// Ann begins to talk about the bar of "Mail". That, the task, and the
-        /// agent in a run on it.
+        /// Ann begins to talk about the bar of "Mail", which wakes the agent.
+        /// That, the task, and the agent in a run on it.
         async fn weighing(&self) -> (Uuid, Uuid, Actor) {
             self.duties_on().await;
             let duty = self.duty(&self.ann, "Mail", "active").await;
@@ -677,6 +680,10 @@ mod tests {
                 (StatusCode::CREATED, &json!("discussing"))
             );
             let talk = id_in(&shown["conversation"]["issueId"]);
+            let store = &self.state.store;
+            let run = store.claim_next_run(self.writer).await.unwrap().unwrap();
+            assert_eq!(run.issue_id, Some(talk));
+            self.end_runs().await;
             (duty, talk, self.at_work(talk, &self.ann).await)
         }
 
@@ -689,9 +696,7 @@ mod tests {
             };
             found
                 .iter()
-                .map(|(metric, readings)| {
-                    (metric.position, metric.title.clone(), values(readings))
-                })
+                .map(|(metric, readings)| (metric.position, metric.title.clone(), values(readings)))
                 .collect()
         }
     }
@@ -721,16 +726,17 @@ mod tests {
         let w = World::new().await;
         let (duty, talk, agent) = w.weighing().await;
         let store = &w.state.store;
-        // Once more it is the same one, and its agent was woken.
+        // Once more it is the same one.
         let (status, again) = w.weighs(&w.ann, duty, json!({})).await.unwrap();
         assert_eq!(status, StatusCode::OK);
         assert_eq!(id_in(&again["conversation"]["issueId"]), talk);
         assert_eq!(again["defaultAgentId"], json!(w.writer));
         let issue = store.get_issue(talk).await.unwrap();
-        assert_eq!(issue.title, "Edit the bar for Mail");
-        w.end_runs().await;
-        let run = store.claim_next_run(w.writer).await.unwrap().unwrap();
-        assert_eq!(run.issue_id, Some(talk));
+        assert_eq!(issue.title, "Set the bar for Mail");
+        let Actor::Agent { run_id, .. } = &agent else {
+            unreachable!("an agent is at work");
+        };
+        let run = store.get_run(run_id.unwrap()).await.unwrap();
         let told = bar_guidance::for_run(store, &run, talk).await;
         let told = told.unwrap().unwrap();
         assert!(told.contains("- Title: Mail\n"), "{told}");
@@ -738,7 +744,11 @@ mod tests {
 
         let (_, first) = w.offers(&agent, talk, answered()).await.unwrap();
         assert_eq!(
-            (&first["title"], &first["summary"], &first["continuationPolicy"]),
+            (
+                &first["title"],
+                &first["summary"],
+                &first["continuationPolicy"]
+            ),
             (
                 &json!("Proposed bar"),
                 &json!("Mail is answered within a day"),
@@ -824,6 +834,7 @@ mod tests {
         // A new conversation can begin.
         let (status, _) = w.weighs(&w.ann, duty, json!({})).await.unwrap();
         assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(done["responsibility"]["links"], json!([]));
     }
 
     #[tokio::test]
@@ -911,7 +922,10 @@ mod tests {
 
         let shown = w.leaves_bar(&w.ann, card).await.unwrap();
         assert_eq!(shown["result"]["outcome"], "declined");
-        assert_eq!(w.weighed(&w.ann, duty).await.unwrap()["state"], "discussing");
+        assert_eq!(
+            w.weighed(&w.ann, duty).await.unwrap()["state"],
+            "discussing"
+        );
         assert_eq!(status_of(w.takes_bar(&w.ann, card, json!({})).await), 409);
         // It is not theirs any more to change.
         let (_, again) = w.offers(&agent, talk, answered()).await.unwrap();
@@ -947,6 +961,10 @@ mod tests {
             let body = sent::<Proposed>(body);
             body.and_then(|body| body.on(Uuid::nil(), "Mail")).is_ok()
         };
+        for example in bar_guidance::examples() {
+            let body = sent::<Proposed>(example.clone()).unwrap();
+            assert!(body.on(Uuid::nil(), "Mail").is_ok(), "{example}");
+        }
         assert!(is_fine(json!({ "metricUnit": "%" })));
         assert!(is_fine(json!({ "metricCurrent": null, "metrics": [] })));
         let same = json!([
