@@ -749,3 +749,5 @@
   of the work runs by itself. Reviewed and accepted.
 - 2026-12-25 — W4-25 landed (33a46be; migration 0146): a model of the company
   answers small questions of the server, and each call is booked.
+- 2026-12-25 — W4-23 short acknowledgements by a quick model landed
+  (fcd6408), after a second review. All tests pass but the 7 old ledger pins.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A company can choose a shared connection whose quick model writes a short
+  acknowledgement when a person asks an agent for something, until the agent
+  answers. It is off until somebody chooses one, and each call costs money.
 - A company can choose a shared connection whose model answers small questions
   of the server, and see what was asked and what it cost.
 - Agents wake up at the interval in their settings, which was stored but had no

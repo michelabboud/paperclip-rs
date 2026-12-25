@@ -58,11 +58,13 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   landed 2026-12-25 (462ea01). An agent whose settings have an interval on
   now really wakes at it, and that spends tokens.
 - W4-25 the decision model: landed 2026-12-25 (33a46be).
-- Waiting to land, each on the one before: W4-23 fast responses
-  (lane/w4-23-acknowledgements, accepted, in test), W4-32 how a
-  responsibility stands and its summaries
-  (lane/w4-32-responsibility-summaries, in review).
-- The latest migration here is 0146; the waiting lanes go up to 0149.
+- W4-23 short acknowledgements by a quick model: landed 2026-12-25
+  (fcd6408).
+- Waiting to land, each on the one before: W4-32 how a responsibility
+  stands and its summaries (lane/w4-32-responsibility-summaries,
+  accepted, in test), P05 and P06 the counts in the sidebar and the live
+  runs (lane/p06-live-runs, in review).
+- The latest migration here is 0148; the waiting lanes go up to 0149.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
