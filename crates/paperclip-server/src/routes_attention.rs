@@ -879,14 +879,14 @@ pub(crate) mod tests {
     }
 
     impl World {
-        async fn history(&self, by: &Actor, query: Value) -> Answer {
+        async fn told(&self, by: &Actor, query: Value) -> Answer {
             let query = serde_json::from_value(query).unwrap();
             let cid = Path(self.company.to_string());
             read_history(State(self.state.clone()), by.clone(), cid, Ok(Query(query))).await
         }
 
         async fn past(&self, by: &Actor, query: Value) -> Vec<String> {
-            let page = self.history(by, query).await.unwrap();
+            let page = self.told(by, query).await.unwrap();
             let items = page["items"].as_array().unwrap().iter();
             items
                 .map(|item| item["title"].as_str().unwrap().to_owned())
@@ -968,7 +968,7 @@ pub(crate) mod tests {
             let mut seen = Vec::new();
             let mut query = json!({ "limit": 1, "sort": sort });
             loop {
-                let page = w.history(&w.ann, query.clone()).await.unwrap().0;
+                let page = w.told(&w.ann, query.clone()).await.unwrap().0;
                 seen.push(page["items"][0]["title"].as_str().unwrap().to_owned());
                 if page["nextCursor"].is_null() {
                     break;
@@ -977,7 +977,7 @@ pub(crate) mod tests {
             }
             assert_eq!(seen, w.past(&w.ann, json!({ "sort": sort })).await);
         }
-        let page = w.history(&w.ann, json!({ "outcome": "withdrawn" })).await;
+        let page = w.told(&w.ann, json!({ "outcome": "withdrawn" })).await;
         let item = page.unwrap()["items"][0].clone();
         assert_eq!(item["label"], "Withdrawn by user");
         assert_eq!(item["reason"], "So");
@@ -997,7 +997,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let for_me = json!({ "handledForMe": true });
-        let page = w.history(&w.ann, for_me.clone()).await.unwrap();
+        let page = w.told(&w.ann, for_me.clone()).await.unwrap();
         assert_eq!(page["items"][0]["handledForUserId"], json!(ann));
         assert_eq!(page["items"][0]["action"]["outcome"], "withdrawn");
         assert!(w.past(&w.ben, for_me).await.is_empty());
@@ -1009,7 +1009,7 @@ pub(crate) mod tests {
             json!({ "outcome": "x".repeat(41) }),
         ] {
             assert_eq!(
-                status_of(w.history(&w.ann, wrong.clone()).await),
+                status_of(w.told(&w.ann, wrong.clone()).await),
                 400,
                 "{wrong}"
             );
