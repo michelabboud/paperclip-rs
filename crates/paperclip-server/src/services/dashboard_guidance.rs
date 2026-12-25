@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 /// So many earlier proposals are told of.
 const PROPOSALS: i64 = 3;
+/// The answers of so many cards are told of.
+const ANSWERS: i64 = 5;
 /// So many areas are told of that hold nothing.
 const OTHER_AREAS: usize = 40;
 
@@ -27,7 +29,7 @@ pub(crate) fn interview() -> Value {
         "version": 1,
         "title": "A few quick questions",
         "submitLabel": "Send answers",
-        // A typed message wakes the agent as well.
+        // A typed message takes its place.
         "supersedeOnUserComment": true,
         "questions": [
             {
@@ -132,7 +134,52 @@ pub(crate) async fn for_run(
         .iter()
         .map(|(changes, status, result)| (*changes, state_of(status, result)));
     let told: Vec<_> = told.collect();
-    Ok(Some(guidance(&talk, name.as_deref(), &dashboard, &told)))
+    let mut text = guidance(&talk, name.as_deref(), &dashboard, &told);
+    let answered = store.answered_questions(talk.id, ANSWERS).await?;
+    let answers: Vec<String> = answered
+        .iter()
+        .flat_map(|(asked, got)| answers_of(asked, got))
+        .collect();
+    if !answers.is_empty() {
+        text.push_str("\n\nWhat they answered so far, the newest first:\n");
+        text.push_str(&answers.join("\n"));
+    }
+    Ok(Some(text))
+}
+
+/// Each question of a card with its answer, a line each.
+fn answers_of(asked: &Value, got: &Value) -> Vec<String> {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let answers = list(&got["answers"]);
+    let line = |question: &Value| {
+        let answer = answers
+            .iter()
+            .find(|answer| answer["questionId"] == question["id"])?;
+        let options = list(&question["options"]);
+        let label = |id: &Value| {
+            let option = options.iter().find(|option| option["id"] == *id);
+            let label = option.map_or(id, |option| &option["label"]);
+            label.as_str().unwrap_or_default().to_owned()
+        };
+        let mut said: Vec<String> = list(&answer["optionIds"]).iter().map(label).collect();
+        let typed = answer["otherText"].as_str().unwrap_or_default();
+        let typed: Vec<&str> = typed.split_whitespace().collect();
+        if !typed.is_empty() {
+            said.push(typed.join(" "));
+        }
+        if said.is_empty() {
+            said.push("No answer".to_owned());
+        }
+        let prompt = question["prompt"].as_str().unwrap_or_default();
+        Some(format!("- {prompt} {}", said.join(", ")))
+    };
+    let mut lines: Vec<String> = list(&asked["questions"]).iter().filter_map(line).collect();
+    if let Some(summary) = got["summaryMarkdown"].as_str().map(str::trim)
+        && !summary.is_empty()
+    {
+        lines.push(format!("- They added: {summary}"));
+    }
+    lines
 }
 
 fn state_of(status: &str, result: &Value) -> String {
@@ -321,6 +368,25 @@ mod tests {
         assert_eq!(card, interview());
         let last = card["questions"].as_array().unwrap().last().unwrap();
         assert_eq!(last["options"][0]["id"], "no");
+    }
+
+    #[test]
+    fn it_tells_what_was_answered() {
+        let got = json!({ "answers": [
+            { "questionId": "areas", "optionIds": ["people", "other"], "otherText": "My\ngarden" },
+            { "questionId": "avoid", "optionIds": [] },
+            { "questionId": "nothing", "optionIds": ["what"] },
+        ], "summaryMarkdown": "Thanks" });
+        assert_eq!(
+            answers_of(&interview(), &got),
+            [
+                "- What do you care about at work? Pick all that apply. People and hiring, \
+                 Something else, My garden",
+                "- Is there anything I should stay out of? No answer",
+                "- They added: Thanks",
+            ]
+        );
+        assert!(answers_of(&interview(), &Value::Null).is_empty());
     }
 
     #[test]

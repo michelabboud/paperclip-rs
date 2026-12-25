@@ -61,8 +61,10 @@ they accept is saved as a version, so it can be put back.
   the person did not see.
 - Way in: the task and its cards, the five routes, the older routes that settle cards.
 - Answer: the task is read only by its person and by an agent that works for them, not by administrators. Only its agent
-  proposes and only its person accepts; to others the task is not found. The card holds what is shown, with the names as
-  they were; when something it names has changed since, nothing is done. The older routes refuse this kind of card.
+  proposes and only its person accepts; to others the task is not found. The card holds what is shown. When a
+  sentence or a name that it changes is not the one shown any more, or an area that goes holds more than the card names,
+  nothing is done. The older routes do not create, accept or reject this kind of card. They withdraw and dismiss it for
+  those who may read the task, which changes nothing on the dashboard.
 
 ## Decisions
 
@@ -76,5 +78,8 @@ they accept is saved as a version, so it can be put back.
 - **T-g** The guidance is written into the prompt of every run, from the dashboard as it is then. When it cannot be
   read, the run goes on without it, and the log says so.
 - **T-h** The conversations of the local operator are kept under `local-board`, the id that they read by everywhere.
+- **T-j** Answers to a card of questions wake the agent now, in all tasks, as TS does. What was answered in this
+  conversation is written into the guidance. TS sends the answers with the wake.
+- **T-k** An agent of the same person in another task sees the proposal that waits when it reads the dashboard, as in TS.
 - **T-i** Other kinds of personal conversation (a responsibility, a status report, an automation) come with their own
   features, and need the same rule for who reads them.

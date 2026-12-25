@@ -532,8 +532,9 @@ mod tests {
     use super::*;
     use crate::auth::BoardSource;
     use crate::routes_issues::board_user_id;
-    use crate::routes_mcp4::read_issue_interactions;
+    use crate::routes_mcp4::{read_issue_interactions, respond_interaction};
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
+    use crate::services::dashboard_guidance;
 
     impl World {
         async fn talks(&self, by: &Actor, body: Value) -> Made {
@@ -609,7 +610,7 @@ mod tests {
         let w = World::new().await;
         let off = w.talks(&w.ann, json!({ "mode": "create" })).await;
         assert_eq!(status_of(off), 404);
-        let (talk, agent) = w.talking("create").await;
+        let (talk, _) = w.talking("create").await;
         let store = &w.state.store;
         let shown = w.stands(&w.ann).await;
         assert_eq!(
@@ -624,6 +625,21 @@ mod tests {
         let cards = read_issue_interactions(&w.state, &issue).await.unwrap();
         assert_eq!(cards[0]["kind"], "ask_user_questions");
         assert_eq!(cards[0]["createdByAgentId"], json!(w.writer));
+        // Her answers wake it, and are told to it.
+        w.end_runs().await;
+        let card = cards[0]["id"].as_str().unwrap().to_owned();
+        let answers = json!([{ "questionId": "role", "optionIds": ["investor"] }]);
+        let (state, path) = (State(w.state.clone()), Path((talk.to_string(), card)));
+        let body = Json(json!({ "answers": answers }));
+        let _ = respond_interaction(state, w.ann.clone(), path, body)
+            .await
+            .unwrap();
+        let run = store.claim_next_run(w.writer).await.unwrap().unwrap();
+        assert_eq!(run.issue_id, Some(talk));
+        let told = dashboard_guidance::for_run(store, w.writer, talk).await;
+        assert!(told.unwrap().unwrap().contains("Investor or fund partner"));
+        w.end_runs().await;
+        let agent = w.at_work(talk, &w.ann).await;
         // Once more it is the same one.
         let (status, again) = w.talks(&w.ann, json!({ "mode": "edit" })).await.unwrap();
         assert_eq!(status, StatusCode::OK);
@@ -748,6 +764,34 @@ mod tests {
         let now = store.dashboard_now(w.company, &owner).await.unwrap();
         assert_eq!(now.areas.len(), 1);
         assert_eq!(w.stands(&w.ann).await["state"], "proposal_waiting");
+
+        // What the card shows is not what is there now.
+        let gate = duty("The gate is shut");
+        let _ = w.refuses(&w.ann, talk, id_in(&card["id"])).await.unwrap();
+        for (changes, sql, back) in [
+            (
+                json!([{ "op": "reword_responsibility", "responsibilityId": gate,
+                         "sentence": "It is locked" }]),
+                "UPDATE responsibilities SET title = 'The gate is shut at night' WHERE title = 'The gate is shut'",
+                "UPDATE responsibilities SET title = 'The gate is shut' WHERE title = 'The gate is shut at night'",
+            ),
+            (
+                json!([{ "op": "rename_area", "areaId": area, "name": "Yard" }]),
+                "UPDATE responsibility_areas SET title = 'Ground'",
+                "UPDATE responsibility_areas SET title = 'Outside'",
+            ),
+            (
+                json!([{ "op": "remove_area", "areaId": area, "reason": "Sold" }]),
+                "UPDATE responsibilities SET status = 'active' WHERE title = 'Mail'",
+                "UPDATE responsibilities SET status = 'let_go' WHERE title = 'Mail'",
+            ),
+        ] {
+            let (_, Json(card)) = w.proposes(&agent, talk, changes).await.unwrap();
+            w.run(sql, &[]).await;
+            let stale = w.agrees(&w.ann, talk, id_in(&card["id"]), json!({})).await;
+            assert_eq!(status_of(stale), 409, "{sql}");
+            w.run(back, &[]).await;
+        }
 
         // An area goes with what is in it.
         let changes = json!([{ "op": "remove_area", "areaId": area, "reason": "Sold" }]);
