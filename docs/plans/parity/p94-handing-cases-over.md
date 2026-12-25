@@ -28,7 +28,7 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p94-handin
 - **CH-a** What they came with (key, sign-in, run) is kept with the handoff, as for scheduled posts, and has to be good still when the task is given over later. If not, the handoff waits and says why, until it is or somebody calls it off.
 - **CH-c** (as TS) `POST /companies/:id/cases` without a key goes on updating the oldest case of that type without a key, also when more are there now.
 - **CH-b** (as TS) The main task of a case cannot be deleted. Who may read the case is asked of that task too, so that nobody could any more. It can be cancelled.
-- **CH-d** While a task is on its way to another agent no run begins on it, whoever asks for that, also while cases are off. Calling the handoff off ends that.
+- **CH-d** While a task is on its way to another agent no run begins on it, whoever asks for that, also while cases are off. Calling the handoff off ends that, and so does a newer decision on the task.
 - **CH-e** Agents can hand a task on until it had 30 runs without a person, as for other ways to wake each other. TS has no such limit.
 
 **Checks.** `routes_case_handoffs.rs`, `paperclip-db/src/case_handoffs.rs`.
