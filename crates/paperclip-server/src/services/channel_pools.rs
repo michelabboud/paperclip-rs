@@ -428,7 +428,7 @@ mod tests {
         .unwrap();
         assert_eq!(person, Some(board_user_id(&s.w.ben)));
         let last: String =
-            sqlx::query_scalar("SELECT type FROM board_events ORDER BY seq DESC LIMIT 1")
+            sqlx::query_scalar("SELECT event_type FROM board_events ORDER BY seq DESC LIMIT 1")
                 .fetch_one(s.w.state.store.pool())
                 .await
                 .unwrap();
