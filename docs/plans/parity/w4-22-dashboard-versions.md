@@ -36,3 +36,8 @@ back any of the last 30.
 - **V-h** Giving an agent a task under a responsibility stays with people.
 - **V-i** `areaTitle` works on the older routes now: it takes the area with this title, or makes one.
 - **V-j** When a version was pushed out while it was put back, the new version does not name it.
+- **V-k** Unlike TS, a card that was accepted before a responsibility was made again does not delete it another time,
+  and a deleted area is not swapped for one that only holds its name until it is put back itself.
+- **V-l** Unlike TS, a deletion by an agent saves a version and names it, like its other changes.
+- **V-m** A restore files projects, tasks and routines as they were, also those that the person cannot read now. The
+  reading routes still hide them.

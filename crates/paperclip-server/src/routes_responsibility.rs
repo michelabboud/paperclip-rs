@@ -7,13 +7,14 @@
 //! (LocalImplicit nil UUID string, deterministic recorded
 //! divergence); board writes require row owner == actor else
 //! 403 `Only the person who owns this responsibility can change
-//! it`; a requested `ownerUserId` mismatch answers 404. Agent
-//! writes answer 403 before the store until W4-22, but for the
-//! reading of a bar the agent works under ([`load_to_report`]). Agent
-//! reads are for the dashboard of the person who directed the
-//! run ([`dashboard_owner`]). Deferred loud with no
-//! route: overview totals/loose, detail embeds, rollups,
-//! agent changes.
+//! it`; a requested `ownerUserId` mismatch answers 404. An agent
+//! reads and changes the dashboard of the person who directed its
+//! run ([`dashboard_owner`]), and records the reading of a bar it
+//! works under ([`load_to_report`]). Deferred loud with no
+//! route: overview totals/loose, detail embeds, rollups.
+//!
+//! What an agent changes is saved as a version (W4-22):
+//! `routes_responsibility_versions`.
 //!
 //! `file`, `unfile`, `delegate` and `runs` are in
 //! `routes_responsibility_work` (W4-30, W4-08), metrics and their
@@ -554,14 +555,15 @@ fn id_of(row: &Value) -> Result<Uuid, ApiError> {
 }
 
 /// Nothing brings back what an agent deletes, so it does that only when the
-/// owner accepted the card on which it asked. Returns the card.
+/// owner accepted the card on which it asked, at `since` or later. Returns the
+/// card.
 async fn assert_confirmed(
     state: &AppState,
     actor: &Actor,
     company: Uuid,
     owner: &str,
     params: &HashMap<String, String>,
-    key: &str,
+    (key, since): (&str, &str),
 ) -> Result<Option<Uuid>, ApiError> {
     let Some(agent) = agent_of(actor) else {
         return Ok(None);
@@ -572,7 +574,7 @@ async fn assert_confirmed(
         Some(card) => {
             let store = &state.store;
             store
-                .deletion_confirmed_by(company, agent, card, key)
+                .deletion_confirmed_by(company, agent, card, (key, since))
                 .await?
         }
         None => None,
@@ -824,8 +826,9 @@ pub(crate) async fn delete_area(
     require_writer(&state, &actor, loaded.company_id, &loaded.owner).await?;
     let area_id = parse_uuid(&id, "Area")?;
     let (company_id, owner) = (loaded.company_id, &loaded.owner);
+    // An area that is put back has a new id, so a card works once.
     let key = format!("responsibility-area-delete:{area_id}");
-    let card = assert_confirmed(&state, &actor, company_id, owner, &params, &key).await?;
+    let card = assert_confirmed(&state, &actor, company_id, owner, &params, (&key, "")).await?;
     let mut touched = vec![area_id];
     touched.extend(move_to);
     let mut change = state
@@ -2030,8 +2033,13 @@ pub(crate) async fn patch_responsibility(
             "from": from.map_or(Value::Null, |v| json!(v)),
             "to": to.map_or(Value::Null, |v| json!(v)),
         });
-        let what = ("responsibility.metric_updated", ("responsibility", resp_id));
-        log_change(&state, &actor, company_id, owner, what, details).await;
+        let (action, on) = ("responsibility.metric_updated", ("responsibility", resp_id));
+        if loaded.is_seen {
+            log_change(&state, &actor, company_id, owner, (action, on), details).await;
+        } else {
+            // Its run may work for nobody, so it names nobody.
+            note_change(&state, &actor, company_id, action, on, &details).await;
+        }
     }
     if let Some(area) = &activated {
         log_area_activated(&state, &actor, company_id, owner, (area, &updated)).await;
@@ -2057,7 +2065,12 @@ pub(crate) async fn delete_responsibility(
     let resp_id = parse_uuid(&id, "Responsibility")?;
     let (company_id, owner) = (loaded.company_id, &loaded.owner);
     let key = format!("responsibility-delete:{resp_id}");
-    let card = assert_confirmed(&state, &actor, company_id, owner, &params, &key).await?;
+    // It can be put back under its id. A card from before then is used up.
+    let since = loaded.row["createdAt"]
+        .as_str()
+        .ok_or_else(|| ApiError::internal("responsibility row missing its time"))?;
+    let asked = (key.as_str(), since);
+    let card = assert_confirmed(&state, &actor, company_id, owner, &params, asked).await?;
     let mut change = state
         .store
         .change_dashboard(company_id, owner, agent_of(&actor), &[])

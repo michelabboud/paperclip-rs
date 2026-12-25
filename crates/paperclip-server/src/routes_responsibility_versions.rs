@@ -202,8 +202,10 @@ mod tests {
             let payload = json!({ "target": { "type": "custom", "key": key } });
             self.run(
                 "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, status, \
-                 created_by_agent_id, resolved_by_user_id, payload, created_at, updated_at) \
-                 VALUES (?, ?, ?, 'request_confirmation', ?, ?, ?, ?, '2026-01-01', '2026-01-01')",
+                 created_by_agent_id, resolved_by_user_id, payload, resolved_at, created_at, \
+                 updated_at) \
+                 VALUES (?, ?, ?, 'request_confirmation', ?, ?, ?, ?, ?, '2026-01-01', \
+                 '2026-01-01')",
                 &[
                     &card,
                     &self.company.to_string(),
@@ -212,6 +214,7 @@ mod tests {
                     &self.writer.to_string(),
                     &board_user_id(by),
                     &payload.to_string(),
+                    &paperclip_db::fmt_time(paperclip_domain::now()),
                 ],
             )
             .await;
@@ -368,6 +371,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_that_moved_goes_back_to_its_area() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let store = &w.state.store;
+        let mut made = Vec::new();
+        for (title, area) in [("Mail", "Office"), ("Roses", "Home")] {
+            let new = json!({ "title": title, "areaTitle": area });
+            made.push(seen(w.makes(&w.ann, new).await).await.1);
+        }
+        let list = w.all_versions(&w.ann).await.unwrap();
+        let first = list["versions"][0]["id"].as_str().unwrap().to_owned();
+        // Office goes, and Home takes its name.
+        let (office, home) = (&made[0]["areaId"], &made[1]["areaId"]);
+        let (state, path) = (State(w.state.clone()), Path(id_in(office).to_string()));
+        let query = Query(HashMap::new());
+        let _ = delete_area(state, w.ann.clone(), path, query)
+            .await
+            .unwrap();
+        w.run(
+            "UPDATE responsibility_areas SET title = 'Office' WHERE id = ?",
+            &[&id_in(home).to_string()],
+        )
+        .await;
+        let _ = w.back_to(&w.ann, &first).await.unwrap();
+        let areas = store
+            .list_responsibility_areas(w.company, &board_user_id(&w.ann), false)
+            .await
+            .unwrap();
+        for (row, title) in made.iter().zip(["Office", "Home"]) {
+            let row = store.get_responsibility(id_in(&row["id"])).await.unwrap();
+            let area = areas.iter().find(|area| area["id"] == row["areaId"]);
+            assert_eq!(area.unwrap()["title"], title);
+        }
+        assert_eq!(areas.len(), 2);
+    }
+
+    #[tokio::test]
     async fn only_its_owner_puts_a_dashboard_back() {
         let w = World::new().await;
         let off = w.all_versions(&w.ann).await;
@@ -450,6 +490,12 @@ mod tests {
         let logged = w.logged("responsibility.deleted").await;
         assert_eq!(logged[0]["confirmationInteractionId"], json!(card));
         assert_eq!(w.story().await[0].1, "Let go of 1 responsibility");
+        // It is put back, and the card from before does not delete it again.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let list = w.all_versions(&w.ann).await.unwrap();
+        let before = list["versions"][0]["previousVersionId"].as_str().unwrap();
+        let _ = w.back_to(&w.ann, before).await.unwrap();
+        assert_eq!(status_of(w.deletes(&agent, duty, Some(&card)).await), 403);
         // An area is another thing to confirm.
         let (state, path) = (State(w.state.clone()), Path(w.company.to_string()));
         let made = create_area(state, agent.clone(), path, Json(json!({ "title": "Home" })));
