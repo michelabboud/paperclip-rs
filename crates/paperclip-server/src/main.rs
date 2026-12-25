@@ -210,6 +210,9 @@ async fn main() -> Result<()> {
         files_host,
         shutdown.clone(),
     ));
+    workspace_jobs.spawn(paperclip_server::services::built_in_setup::update_all(
+        state.clone(),
+    ));
     workspace_jobs.spawn(paperclip_server::services::run_services::watch_unused(
         state.store.clone(),
         shutdown.clone(),

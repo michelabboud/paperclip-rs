@@ -32,7 +32,7 @@ use crate::services::agent_instructions::{self as instructions, Mode, Place, syn
 use crate::services::authorization::issue_creator;
 use crate::services::built_in_agents::{
     Belongings, Bundle, Compared, Definition, ENTRY, SETUP_REQUIRED, Stock, belongings, definition,
-    instructions_now, is_complete, is_set_up, routine_origin,
+    definitions, instructions_now, is_complete, is_set_up, routine_origin,
 };
 use crate::services::routines::next_fire_after;
 
@@ -378,6 +378,43 @@ pub(crate) async fn finish_hire(state: &AppState, agent: Uuid) -> Result<(), Api
     let definition = definition(&key)?;
     let _turn = TURN.lock().await;
     deliver(state, None, definition, agent, How::Complete, Parts::ALL).await
+}
+
+/// When the server starts it may bring newer versions of what comes with
+/// the agents that companies have.
+pub async fn update_all(state: AppState) {
+    let companies = match state.store.list_companies().await {
+        Ok(companies) => companies,
+        Err(err) => {
+            tracing::error!(%err, "could not look for built-in agents");
+            return;
+        }
+    };
+    for company in companies {
+        for definition in definitions().iter().filter(|one| one.bundle.is_some()) {
+            // One that fails does not keep the others from it.
+            if let Err(err) = Box::pin(update(&state, company.id, definition)).await {
+                let key = &definition.key;
+                tracing::error!(?err, company = %company.id, key, "built-in agent not updated");
+            }
+        }
+    }
+}
+
+async fn update(
+    state: &AppState,
+    company: Uuid,
+    definition: &'static Definition,
+) -> Result<(), ApiError> {
+    let _turn = TURN.lock().await;
+    let found = state.store.built_in_agent(company, &definition.key).await?;
+    match found {
+        Some(found) if found.agent.status != AgentStatus::PendingApproval => {
+            let agent = found.agent.id;
+            deliver(state, None, definition, agent, How::Update, Parts::ALL).await
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Put back what was delivered. Whoever calls has checked that `actor` may

@@ -1804,7 +1804,7 @@ async fn agent_pause(
     .await
 }
 
-async fn agent_resume(
+pub(crate) async fn agent_resume(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,

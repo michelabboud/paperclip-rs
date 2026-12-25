@@ -3,10 +3,11 @@
 //! `docs/plans/parity/w4-19-built-in-agents.md`.
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
-use paperclip_domain::Approval;
+use paperclip_domain::{Agent, AgentStatus, Approval};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -15,11 +16,13 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_core::{path_uuid, require_agent_manager};
+use crate::routes_access::assert_company_permission;
+use crate::routes_core::{agent_resume, path_uuid, require_agent_manager};
 use crate::routes_privacy::note_change;
+use crate::routes_routines::{run_routine, switch_schedule};
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::read_scope;
-use crate::services::built_in_agents::{Definition, definition, definitions, shown};
+use crate::services::built_in_agents::{Definition, belongings, definition, definitions, shown};
 use crate::services::built_in_setup::{Asked, Parts, reset, set_up};
 
 type Answer = Result<Json<Value>, ApiError>;
@@ -42,6 +45,18 @@ pub fn routes() -> axum::Router<AppState> {
         .route(
             "/api/companies/{cid}/built-in-agents/{key}/reset",
             post(put_back),
+        )
+        .route(
+            "/api/companies/{cid}/built-in-agents/{key}/routines/{routine}/enable",
+            post(turn_on),
+        )
+        .route(
+            "/api/companies/{cid}/built-in-agents/{key}/routines/{routine}/disable",
+            post(turn_off),
+        )
+        .route(
+            "/api/companies/{cid}/built-in-agents/{key}/routines/{routine}/run",
+            post(run_now),
         )
 }
 
@@ -150,22 +165,24 @@ impl Wanted {
         Box::pin(work).await
     }
 
-    /// How it is after `action`, which is filed.
-    async fn done(&self, action: &str, approval: Option<&Approval>) -> Result<Value, ApiError> {
+    /// How it is after `action`, which is filed with `details`.
+    async fn done(&self, action: &str, mut details: Value) -> Result<Value, ApiError> {
         let (state, actor, key) = (&self.state, &self.actor, &self.definition.key);
         let shown = seen_by(state, actor, self.company, key).await?;
         let agent = shown["agentId"].as_str().and_then(|id| id.parse().ok());
         if let Some(agent) = agent {
-            let details = json!({
-                "key": key,
-                "status": shown["status"],
-                "approvalId": approval.map(|approval| approval.id),
-            });
+            details["key"] = json!(key);
+            details["status"] = shown["status"].clone();
             let entity = ("agent", agent);
             note_change(state, actor, self.company, action, entity, &details).await;
         }
         Ok(shown)
     }
+}
+
+/// The approval that an agent waits for, as it is filed.
+fn waits_for(approval: Option<&Approval>) -> Value {
+    json!({ "approvalId": approval.map(|approval| approval.id) })
 }
 
 type Told = Result<(StatusCode, Json<Value>), ApiError>;
@@ -208,7 +225,7 @@ async fn provision(
     to_the_end(async move {
         let approval = wanted.set_up(asked).await?;
         let action = "built_in_agent.provision_requested";
-        let mut shown = wanted.done(action, approval.as_ref()).await?;
+        let mut shown = wanted.done(action, waits_for(approval.as_ref())).await?;
         shown["approval"] = json!(approval);
         let status = match approval {
             Some(_) => StatusCode::ACCEPTED,
@@ -233,7 +250,8 @@ async fn reconcile(
     to_the_end(async move {
         let approval = wanted.set_up(Asked::default()).await?;
         let action = "built_in_agent.reconcile";
-        Ok(Json(wanted.done(action, approval.as_ref()).await?))
+        let details = waits_for(approval.as_ref());
+        Ok(Json(wanted.done(action, details).await?))
     })
     .await
 }
@@ -257,7 +275,139 @@ async fn put_back(
         let (state, actor) = (&wanted.state, &wanted.actor);
         let work = reset(state, actor, wanted.company, wanted.definition, parts);
         Box::pin(work).await?;
-        Ok(Json(wanted.done("built_in_agent.reset", None).await?))
+        Ok(Json(wanted.done("built_in_agent.reset", json!({})).await?))
+    })
+    .await
+}
+
+/// The routine of a built-in agent, for a person who may assign tasks.
+struct Controlled {
+    wanted: Wanted,
+    agent: Agent,
+    routine_key: String,
+    routine: Uuid,
+    schedule: Option<Uuid>,
+    /// Whether it is this agent that does its work.
+    is_its_own: bool,
+}
+
+type At = (String, String, String);
+
+impl Controlled {
+    async fn by(state: AppState, actor: Actor, at: At) -> Result<Self, ApiError> {
+        let (cid, key, routine_key) = at;
+        let company = opened(&state, &actor, &cid).await?;
+        if !matches!(actor, Actor::Board { .. }) {
+            return Err(ApiError::forbidden(
+                "Only board operators can control built-in routines.",
+            ));
+        }
+        assert_company_permission(&state, &actor, company, "tasks:assign").await?;
+        let missing = || ApiError::not_found("Built-in routine not found");
+        let definition = definition(&key)?;
+        let bundle = definition.bundle.as_ref().ok_or_else(missing)?;
+        if bundle.routine.routine_key != routine_key {
+            return Err(missing());
+        }
+        let found = state.store.built_in_agent(company, &key).await?;
+        let Some(found) = found else {
+            return Err(ApiError::not_found("Built-in agent is not provisioned"));
+        };
+        let has = belongings(&state, definition, bundle, &found.agent).await?;
+        let saved = has.saved_routine.ok_or_else(missing)?;
+        let mut schedules = has
+            .triggers
+            .iter()
+            .filter(|trigger| trigger["kind"] == "schedule")
+            .filter_map(|trigger| trigger["id"].as_str()?.parse().ok());
+        Ok(Self {
+            schedule: schedules.next(),
+            routine: has.routine.id.ok_or_else(missing)?,
+            is_its_own: saved["assigneeAgentId"] == json!(found.agent.id),
+            agent: found.agent,
+            routine_key,
+            wanted: Wanted {
+                state,
+                actor,
+                company,
+                definition,
+            },
+        })
+    }
+
+    /// Let the agent work, if it is paused. That takes the right to it.
+    async fn wake(&self) -> Result<(), ApiError> {
+        if self.is_its_own && self.agent.status == AgentStatus::Paused {
+            let (state, actor) = (State(self.wanted.state.clone()), self.wanted.actor.clone());
+            let id = Path(self.agent.id.to_string());
+            Box::pin(agent_resume(state, actor, id)).await?;
+        }
+        Ok(())
+    }
+
+    async fn switch(&self, on: bool) -> Result<Value, ApiError> {
+        let schedule = self
+            .schedule
+            .ok_or_else(|| ApiError::not_found("Built-in routine schedule not found"))?;
+        if on {
+            self.wake().await?;
+        }
+        let (state, actor) = (&self.wanted.state, &self.wanted.actor);
+        switch_schedule(state, actor, self.routine, schedule, on).await?;
+        let action = match on {
+            true => "built_in_agent.routine_schedule_enabled",
+            false => "built_in_agent.routine_schedule_disabled",
+        };
+        let more = json!({ "routineKey": self.routine_key });
+        self.wanted.done(action, more).await
+    }
+}
+
+async fn turn_on(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(at): Path<At>,
+    body: Option<Json<Value>>,
+) -> Answer {
+    let routine = Controlled::by(state, actor, at).await?;
+    let Nothing {} = sent(body)?;
+    to_the_end(async move { Ok(Json(routine.switch(true).await?)) }).await
+}
+
+async fn turn_off(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(at): Path<At>,
+    body: Option<Json<Value>>,
+) -> Answer {
+    let routine = Controlled::by(state, actor, at).await?;
+    let Nothing {} = sent(body)?;
+    to_the_end(async move { Ok(Json(routine.switch(false).await?)) }).await
+}
+
+async fn run_now(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(at): Path<At>,
+    body: Option<Json<Value>>,
+) -> Told {
+    let routine = Controlled::by(state, actor, at).await?;
+    let Nothing {} = sent(body)?;
+    to_the_end(async move {
+        routine.wake().await?;
+        let (state, actor) = (&routine.wanted.state, &routine.wanted.actor);
+        let run = run_routine(
+            State(state.clone()),
+            actor.clone(),
+            Path(routine.routine.to_string()),
+            HeaderMap::new(),
+            Bytes::new(),
+        );
+        let (status, Json(run)) = Box::pin(run).await?;
+        let action = "built_in_agent.routine_run_triggered";
+        let more = json!({ "routineKey": routine.routine_key, "routineRunId": run["id"] });
+        routine.wanted.done(action, more).await?;
+        Ok((status, Json(run)))
     })
     .await
 }
@@ -911,5 +1061,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(whose, [id]);
+    }
+
+    impl World {
+        async fn control(&self, actor: &Actor, routine: &str, what: &str) -> Post {
+            let state = State(self.state.clone());
+            let company = self.company.to_string();
+            let at = Path((company, COACH.to_owned(), routine.to_owned()));
+            let actor = actor.clone();
+            let ok = |body| (StatusCode::OK, body);
+            let told = match what {
+                "enable" => turn_on(state, actor, at, None).await.map(ok),
+                "disable" => turn_off(state, actor, at, None).await.map(ok),
+                _ => run_now(state, actor, at, None).await,
+            };
+            match told {
+                Ok((status, Json(body))) => (status.as_u16(), body),
+                Err(err) => (err.status().as_u16(), json!(err.to_string())),
+            }
+        }
+    }
+
+    const REFLECT: &str = "recent-agent-reflection";
+
+    #[tokio::test]
+    async fn its_routine_is_turned_on_and_off_and_run() {
+        let w = World::new().await;
+        let (status, _) = w.control(&w.ann, REFLECT, "enable").await;
+        assert_eq!(status, 404);
+        let shown = w.done(COACH, "provision", json!({})).await;
+        let id = shown["agentId"].as_str().unwrap().to_owned();
+        let itself = Actor::Agent {
+            agent_id: id.parse().unwrap(),
+            company_id: w.company,
+            responsible_user_id: "local-board".to_owned(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        for what in ["enable", "disable", "run"] {
+            let (status, _) = w.control(&itself, REFLECT, what).await;
+            assert_eq!(status, 403, "{what}");
+            let (status, _) = w.control(&w.ann, "another", what).await;
+            assert_eq!(status, 404, "{what}");
+        }
+        assert_eq!(w.status(COACH).await["status"], "paused");
+
+        let (status, shown) = w.control(&w.ann, REFLECT, "enable").await;
+        assert_eq!(status, 200, "{shown}");
+        assert_eq!(shown["resources"][2]["scheduleEnabled"], json!(true));
+        assert_eq!(stock_of(&shown), ["stock_current"; 3]);
+        assert_ne!(shown["status"], "paused");
+        let next: Option<String> =
+            sqlx::query_scalar("SELECT next_run_at FROM routine_triggers WHERE enabled = 1")
+                .fetch_one(w.state.store.pool())
+                .await
+                .unwrap();
+        assert!(next.is_some());
+        let (status, shown) = w.control(&w.ann, REFLECT, "disable").await;
+        assert_eq!(status, 200, "{shown}");
+        assert_eq!(shown["resources"][2]["scheduleEnabled"], json!(false));
+
+        let (status, run) = w.control(&w.ann, REFLECT, "run").await;
+        assert_eq!(status, 202, "{run}");
+        assert!(run["issueId"].is_string(), "{run}");
+    }
+
+    #[tokio::test]
+    async fn the_server_brings_them_up_to_date_when_it_starts() {
+        let w = World::new().await;
+        w.done(COACH, "provision", json!({})).await;
+        let agent = w.agents().await.remove(0);
+        // One of these came with an earlier version, the others are changed.
+        w.change_all(&agent).await;
+        let shown = w.status(COACH).await;
+        let skill = &shown["resources"][1];
+        let text = |name: &str| skill[name].as_str().unwrap().to_owned();
+        let earlier = Delivery {
+            kind: SKILL.to_owned(),
+            key: text("resourceKey"),
+            resource_id: text("resourceId").parse().unwrap(),
+            version: "2026-01-01".to_owned(),
+            hash: text("currentHash"),
+        };
+        let store = &w.state.store;
+        store
+            .note_built_in_delivery(w.company, COACH, &earlier, &json!({}))
+            .await
+            .unwrap();
+        let start = || crate::services::built_in_setup::update_all(w.state.clone());
+        start().await;
+        let expected = ["operator_modified", "stock_current", "operator_modified"];
+        assert_eq!(w.stock().await, expected);
+
+        // What somebody removed does not come back by itself.
+        w.run("DELETE FROM routines", &[]).await.unwrap();
+        start().await;
+        assert_eq!(w.stock().await[2], "missing");
+        let shown = w.done(COACH, "reconcile", json!({})).await;
+        assert_eq!(stock_of(&shown)[2], "stock_current");
+        assert_eq!(w.agents().await.len(), 1);
     }
 }

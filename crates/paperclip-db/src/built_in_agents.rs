@@ -2,6 +2,8 @@
 //! (W4-19). Mirrors TS `lib/built-in-agent-metadata.ts` and the queries of
 //! `services/built-in-agents.ts`.
 
+use std::collections::HashSet;
+
 use paperclip_domain::{Agent, AgentStatus, Approval, ApprovalType};
 use serde_json::{Value, json};
 use sqlx::AnyConnection;
@@ -277,6 +279,18 @@ impl Store {
         .fetch_optional(self.pool())
         .await?;
         Ok(key.flatten())
+    }
+
+    /// Every agent of a company that is a built-in one, or was.
+    pub async fn built_in_agent_ids(&self, company: Uuid) -> StoreResult<HashSet<Uuid>> {
+        let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM agents WHERE company_id = ? \
+             AND json_extract(metadata, '$.{MARKER}.key') IS NOT NULL"
+        )))
+        .bind(company.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        ids.iter().map(|id| parse_uuid("id", id)).collect()
     }
 
     /// The one agent at the top of a company, when there is only one, not

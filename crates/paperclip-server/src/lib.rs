@@ -1139,6 +1139,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Put back what came with a built-in agent",
     ),
     (
+        "/api/companies/{companyId}/built-in-agents/{key}/routines/{routineKey}/enable",
+        &["post"],
+        "Turn on the schedule of a built-in agent",
+    ),
+    (
+        "/api/companies/{companyId}/built-in-agents/{key}/routines/{routineKey}/disable",
+        &["post"],
+        "Turn off the schedule of a built-in agent",
+    ),
+    (
+        "/api/companies/{companyId}/built-in-agents/{key}/routines/{routineKey}/run",
+        &["post"],
+        "Run the routine of a built-in agent now",
+    ),
+    (
         "/api/agents/{id}/config-revisions",
         &["get"],
         "List changes to the settings of an agent",

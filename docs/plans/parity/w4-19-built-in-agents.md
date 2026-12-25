@@ -42,4 +42,9 @@ an administrator turns on `enableBuiltInAgents`.
   brings it up to date, and turns its routine off when a newer one comes. Here rights and skill are given once, the name
   is put back only by `reset`, and a routine that was turned on stays on.
 - **B-8. An agent uses the newest version of its skill,** not the one there was when it was set up.
+- **B-10. Turning the routine on or running it wakes a paused agent only for somebody who may do that,** which takes the
+  right to make agents. In TS the right to assign tasks is enough. At the start of the server nothing comes back that
+  somebody removed; `reconcile` brings it.
+- **B-11. The chief of a company is not given `agents:configure` and `skills:create` by itself.** TS gives them at every
+  start, also after somebody took them away.
 - **B-9. The model is not checked against a list.** Rust has no list of models yet.
