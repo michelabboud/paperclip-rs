@@ -7,7 +7,10 @@
 //! worked are not overwritten. The run's text is kept for a person to settle.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::fs::Permissions;
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -31,6 +34,9 @@ use crate::routes_access::person_may;
 const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often to try before the changes of a run are given up.
 const TRIES: usize = 3;
+/// How long a copy stays that could not be saved.
+const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const SAVE_FAILED: &str = "AGENT_FILES_SAVE_FAILED";
 /// Files with an entry of their own in the feed for one run.
 const MOST_NOTED: usize = 200;
 
@@ -90,7 +96,7 @@ pub(super) async fn prepare(
         let to = of.make(&root)?;
         let mut base = FileHashes::new();
         for file in from.list(Leaving::Nothing)? {
-            match from.copy_to(&file.path, &to) {
+            match from.copy_to(&file.path, &to, false) {
                 Ok(Some((hash, _))) => {
                     base.insert(file.path, hash);
                 }
@@ -118,10 +124,38 @@ pub(super) async fn prepare(
 }
 
 fn discard(owner: &Owner, run_id: Uuid) -> Result<(), ApiError> {
-    match std::fs::remove_dir_all(owner.copy_of(run_id)) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(FileError::Io(err).into()),
-        _ => Ok(()),
+    Ok(remove_all(&owner.copy_of(run_id)).map_err(FileError::Io)?)
+}
+
+/// Remove a folder with all that is in it, if it is there.
+fn remove_all(folder: &Path) -> std::io::Result<()> {
+    let gone = |done: std::io::Result<()>| match done {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        done => done,
+    };
+    match gone(std::fs::remove_dir_all(folder)) {
+        // Some tools leave folders that nothing can be removed from.
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            unlock(folder)?;
+            gone(std::fs::remove_dir_all(folder))
+        }
+        done => done,
     }
+}
+
+fn unlock(folder: &Path) -> std::io::Result<()> {
+    let mut left = vec![folder.to_owned()];
+    while let Some(folder) = left.pop() {
+        std::fs::set_permissions(&folder, Permissions::from_mode(0o700))?;
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            // That of a link is not that of what it leads to.
+            if entry.file_type()?.is_dir() {
+                left.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a run is told of its copy.
@@ -204,7 +238,8 @@ async fn try_collect(
     let mut tries = 0;
     let end = loop {
         tries += 1;
-        match save(store, host, &owner, &copy).await {
+        let is_again = tries > 1 || copy.state == CopyState::Saving;
+        match save(store, host, &owner, &copy, is_again).await {
             Err(err) if tries < TRIES => {
                 tracing::warn!(%run_id, %err, "the files of a run are not saved yet");
             }
@@ -213,7 +248,7 @@ async fn try_collect(
                 tracing::error!(%run_id, %err, "the files of a run are not saved");
                 break Saved::failed(format!(
                     "What the run changed in the files of the agent was not all saved: {err}. Its \
-                     copy is left in {}.",
+                     copy stays in {} for seven days.",
                     owner.copy_of(run_id).display()
                 ));
             }
@@ -235,10 +270,18 @@ struct Saved {
 }
 
 impl Saved {
+    fn too_much(why: &str, text: Option<(String, String)>) -> Self {
+        let message = format!(
+            "What the run changed in the files of the agent was not saved. {why}. Runs go on; \
+             remove or shrink files in AGENT_HOME."
+        );
+        Self::refused("AGENT_FILES_LIMIT_EXCEEDED", message, text)
+    }
+
     fn failed(message: String) -> Self {
         Self {
             leaves_copy: true,
-            ..Self::refused("AGENT_FILES_SAVE_FAILED", message, None)
+            ..Self::refused(SAVE_FAILED, message, None)
         }
     }
 
@@ -271,17 +314,18 @@ struct Left {
 }
 
 /// Compare the copy with what the run began with. It blocks.
-fn look(owner: &Owner, copy: &FileCopy) -> Result<Left, ApiError> {
-    let folder = owner.open(&owner.copy_of(copy.run_id).join("live"))?;
+fn look(owner: &Owner, copy: &FileCopy) -> Result<Left, FileError> {
     // An agent that removes the whole folder did not mean each file.
-    let folder = folder.ok_or_else(|| ApiError::not_found("AGENT_HOME is not there any more"))?;
+    let Some(folder) = owner.open(&owner.copy_of(copy.run_id).join("live"))? else {
+        return Ok(Left::default());
+    };
     let mut left = Left::default();
     let mut found = HashSet::new();
     for file in folder.list(Leaving::Nothing)? {
         let read = match folder.inspect(&file.path, 0) {
             Ok(Some(read)) => read,
             Ok(None) | Err(FileError::Link) => continue,
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         };
         found.insert(file.path.clone());
         if copy.base.get(&file.path) != Some(&read.hash) && own_path(&file.path).is_ok() {
@@ -298,12 +342,16 @@ fn look(owner: &Owner, copy: &FileCopy) -> Result<Left, ApiError> {
     Ok(left)
 }
 
-/// The run's text of the instructions with its hash, if it is one. It blocks.
-fn entry_text(owner: &Owner, copy: &FileCopy) -> Result<Option<(String, String)>, ApiError> {
+/// The run's text of a file with its hash, if it is one. It blocks.
+fn text_of(
+    owner: &Owner,
+    copy: &FileCopy,
+    path: &str,
+) -> Result<Option<(String, String)>, FileError> {
     let Some(folder) = owner.open(&owner.copy_of(copy.run_id).join("live"))? else {
         return Ok(None);
     };
-    let read = folder.inspect(&copy.entry_file, MAX_TEXT_BYTES)?;
+    let read = folder.inspect(path, MAX_TEXT_BYTES)?;
     Ok(read.and_then(|read| Some((String::from_utf8(read.bytes?).ok()?, read.hash))))
 }
 
@@ -313,17 +361,24 @@ async fn save(
     host: &RunHost,
     owner: &Owner,
     copy: &FileCopy,
+    is_again: bool,
 ) -> Result<Saved, ApiError> {
     let (of, from) = (owner.clone(), copy.clone());
-    let (mut left, text) = blocking(move || {
-        let left = look(&of, &from)?;
-        let text = match left.written.contains_key(&from.entry_file) {
-            true => entry_text(&of, &from)?,
-            false => None,
+    let (left, text) = blocking(move || {
+        let left = match look(&of, &from) {
+            Err(FileError::Limit(why)) => Err(why),
+            left => Ok(left?),
         };
+        // It is kept should nothing be saved.
+        let text = text_of(&of, &from, &from.entry_file).unwrap_or_default();
+        let text = text.filter(|(_, hash)| from.base.get(&from.entry_file) != Some(hash));
         Ok((left, text))
     })
     .await?;
+    let mut left = match left {
+        Ok(left) => left,
+        Err(why) => return Ok(Saved::too_much(&why, text)),
+    };
     if left.written.is_empty() && left.removed.is_empty() {
         return Ok(Saved {
             how: CopyEnd {
@@ -360,32 +415,43 @@ async fn save(
             text,
         ));
     }
-    // The instructions have rules of their own.
+    // The instructions have rules of their own, also when another file was
+    // made the one that holds them.
     let mut trouble = None;
-    let entry = &copy.entry_file;
-    if left.written.contains_key(entry) {
-        let (of, from) = (owner.clone(), copy.clone());
-        let is_same = place.entry == *entry && blocking(move || is_as_before(&of, &from)).await?;
-        if text.is_none() {
-            left.written.remove(entry);
-            trouble = Some((
+    let mut entries = vec![place.entry.clone(), copy.entry_file.clone()];
+    entries.dedup();
+    for entry in &entries {
+        if !left.written.contains_key(entry) {
+            continue;
+        }
+        let (of, from, path) = (owner.clone(), copy.clone(), entry.clone());
+        let (is_same, text) = blocking(move || {
+            let wrote = text_of(&of, &from, &path)?;
+            let hash = wrote.as_ref().map(|(_, hash)| hash.as_str());
+            Ok((is_as_before(&of, &from, &path, hash)?, wrote))
+        })
+        .await?;
+        if text.is_some() && is_same {
+            continue;
+        }
+        left.written.remove(entry);
+        let found = match text {
+            None => (
                 "INSTRUCTION_CONTENT_INVALID",
                 "The run's instructions were not saved, as they are no text, or larger than 1 MiB.",
                 None,
-            ));
-        } else if !is_same {
-            left.written.remove(entry);
-            trouble = Some((
+            ),
+            text => (
                 "INSTRUCTION_REVISION_CONFLICT",
                 "Instructions changed after this run started. The run's are kept for a person to \
                  decide.",
                 text,
-            ));
-        }
+            ),
+        };
+        trouble.get_or_insert(found);
     }
-    let kept = [entry, &place.entry];
-    if left.removed.iter().any(|path| kept.contains(&path)) {
-        left.removed.retain(|path| !kept.contains(&path));
+    if left.removed.iter().any(|path| entries.contains(path)) {
+        left.removed.retain(|path| !entries.contains(path));
         trouble.get_or_insert((
             "INSTRUCTION_FILE_MISSING",
             "The run removed the instructions of the agent. They were kept.",
@@ -393,23 +459,20 @@ async fn save(
         ));
     }
     let (of, from) = (owner.clone(), copy.clone());
-    let applied = blocking(move || match apply(&of, &from, &left) {
-        Ok(done) => Ok(Ok(done)),
-        Err(FileError::Limit(why)) => Ok(Err(why)),
-        Err(err) => Err(err.into()),
-    });
-    let done = match applied.await? {
-        Ok(done) => done,
-        Err(why) => {
-            let message = format!(
-                "What the run changed in the files of the agent was not saved. {why}. Runs go on; \
-                 remove or shrink files in AGENT_HOME."
-            );
-            let text = trouble.and_then(|(_, _, text)| text);
-            return Ok(Saved::refused("AGENT_FILES_LIMIT_EXCEEDED", message, text));
-        }
-    };
+    // Whoever tries again leaves alone what others saved after this.
+    store.file_copy_is_saving(copy.run_id).await?;
+    let (done, applied) = blocking(move || {
+        let mut done = Vec::new();
+        let applied = apply(&of, &from, &left, is_again, &mut done);
+        Ok((done, applied))
+    })
+    .await?;
     note(store, copy, &works_for, &done).await;
+    match applied {
+        Ok(()) => {}
+        Err(FileError::Limit(why)) => return Ok(Saved::too_much(&why, text)),
+        Err(err) => return Err(err.into()),
+    }
     if let Some((code, message, text)) = trouble {
         return Ok(Saved::refused(code, message.to_owned(), text));
     }
@@ -427,18 +490,19 @@ async fn save(
     })
 }
 
-/// Whether the instructions are what the run began with, or what it made of
+/// Whether a file is what the run began with, or what it made of
 /// them already. It blocks.
-fn is_as_before(owner: &Owner, copy: &FileCopy) -> Result<bool, ApiError> {
+fn is_as_before(
+    owner: &Owner,
+    copy: &FileCopy,
+    path: &str,
+    wrote: Option<&str>,
+) -> Result<bool, FileError> {
     let now = match owner.open(&owner.managed_root())? {
-        Some(folder) => folder.inspect(&copy.entry_file, 0)?.map(|read| read.hash),
+        Some(folder) => folder.inspect(path, 0)?.map(|read| read.hash),
         None => None,
     };
-    if now.as_ref() == copy.base.get(&copy.entry_file) {
-        return Ok(true);
-    }
-    let wrote = entry_text(owner, copy)?.map(|(_, hash)| hash);
-    Ok(now.is_some() && now == wrote)
+    Ok(now.as_ref() == copy.base.get(path) || (now.is_some() && now.as_deref() == wrote))
 }
 
 /// One file as it was saved.
@@ -449,9 +513,16 @@ struct Done {
     created: bool,
 }
 
-/// Bring what a run changed to the files of the agent. Doing it twice does
-/// no harm. It blocks.
-fn apply(owner: &Owner, copy: &FileCopy, left: &Left) -> Result<Vec<Done>, FileError> {
+/// Bring what a run changed to the files of the agent. When it is done
+/// again, what is neither from before the run nor its own stays, as somebody
+/// may have saved it on top of what the first time brought. It blocks.
+fn apply(
+    owner: &Owner,
+    copy: &FileCopy,
+    left: &Left,
+    is_again: bool,
+    done: &mut Vec<Done>,
+) -> Result<(), FileError> {
     let from = owner.open(&owner.copy_of(copy.run_id).join("live"))?;
     let from = from.ok_or(FileError::Path)?;
     let to: Folder = owner.make(&owner.managed_root())?;
@@ -473,7 +544,6 @@ fn apply(owner: &Owner, copy: &FileCopy, left: &Left) -> Result<Vec<Done>, FileE
         .collect();
     require_limits(sizes.values().sum(), sizes.len() + folders.len())?;
 
-    let mut done = Vec::new();
     for path in removed {
         to.remove(path)?;
         to.remove_empty_above(path)?;
@@ -484,11 +554,14 @@ fn apply(owner: &Owner, copy: &FileCopy, left: &Left) -> Result<Vec<Done>, FileE
             created: false,
         });
     }
-    for path in left.written.keys() {
+    for (path, (hash, _)) in &left.written {
         file_path(path)?;
         let before = to.inspect(path, 0)?.map(|read| read.hash);
+        if is_again && before.as_ref() != copy.base.get(path) && before.as_ref() != Some(hash) {
+            continue;
+        }
         // What is saved is what is read now, should it still change.
-        let Some((hash, size)) = from.copy_to(path, &to)? else {
+        let Some((hash, size)) = from.copy_to(path, &to, true)? else {
             continue;
         };
         if before.as_ref() != Some(&hash) {
@@ -500,7 +573,7 @@ fn apply(owner: &Owner, copy: &FileCopy, left: &Left) -> Result<Vec<Done>, FileE
             });
         }
     }
-    Ok(done)
+    Ok(())
 }
 
 /// File what was saved. The files are what counts, so that they stay when
@@ -553,10 +626,67 @@ pub(super) async fn collect_left(store: &Store, host: &RunHost, agent_id: Option
     }
 }
 
+/// Remove copies that are of no use any more: those that could not be
+/// removed when their runs ended, and after a while those that could not be
+/// saved.
+async fn tidy(store: &Store, host: &RunHost) -> Result<(), ApiError> {
+    let Some(home) = host.home().map(Path::to_owned) else {
+        return Ok(());
+    };
+    for (run_id, folder) in blocking(move || Ok(copies_in(&home).map_err(FileError::Io)?)).await? {
+        let copy = store.file_copy(run_id).await?;
+        let stays = copy.is_some_and(|copy| {
+            let failed = copy.error_code.as_deref() == Some(SAVE_FAILED);
+            copy.state.is_open() || (failed && !is_old(&folder))
+        });
+        if stays || is_working(run_id) {
+            continue;
+        }
+        let removed = blocking(move || Ok(remove_all(&folder).map_err(FileError::Io)?));
+        if let Err(err) = removed.await {
+            tracing::warn!(%run_id, %err, "the copy of a run's files cannot be removed");
+        }
+    }
+    Ok(())
+}
+
+fn is_old(folder: &Path) -> bool {
+    let changed = std::fs::metadata(folder).and_then(|about| about.modified());
+    changed.is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago > KEPT_FOR))
+}
+
+/// Every copy below the server's folder, whoever's it is. It blocks.
+fn copies_in(home: &Path) -> std::io::Result<Vec<(Uuid, PathBuf)>> {
+    let below = |folder: &Path| -> std::io::Result<Vec<PathBuf>> {
+        match std::fs::read_dir(folder) {
+            Ok(all) => all.map(|entry| Ok(entry?.path())).collect(),
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err),
+        }
+    };
+    let mut found = Vec::new();
+    for company in below(&home.join("companies"))? {
+        for agent in below(&company.join("agents"))? {
+            for run in below(&agent.join("file-sync/runs"))? {
+                let id = run.file_name().and_then(|name| name.to_str());
+                if let Some(Ok(id)) = id.map(Uuid::parse_str) {
+                    found.push((id, run));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Look for them from time to time, until the server stops.
 pub async fn watch(store: Store, host: RunHost, shutdown: CancellationToken) {
     loop {
         collect_left(&store, &host, None).await;
+        if let Err(err) = tidy(&store, &host).await {
+            tracing::error!(%err, "could not look for old copies of agents' files");
+        }
         tokio::select! {
             () = tokio::time::sleep(LOOK_EVERY) => {}
             () = shutdown.cancelled() => return,
@@ -682,8 +812,6 @@ mod tests {
 
     #[tokio::test]
     async fn what_a_run_changes_is_saved_when_it_ends() {
-        use std::os::unix::fs::PermissionsExt;
-
         let w = World::new().await;
         let (run, copy) = w.run().await;
         assert_eq!(std::fs::read(copy.join("notes/a.md")).unwrap(), b"a");
@@ -774,6 +902,69 @@ mod tests {
             (w.has("AGENTS.md"), w.has("new.md")),
             ("One".into(), "new".into())
         );
+    }
+
+    #[tokio::test]
+    async fn another_file_that_became_the_instructions_is_not_overwritten() {
+        let w = World::new().await;
+        w.write("GUIDE.md", "Guide");
+        let (run, copy) = w.run().await;
+        std::fs::write(copy.join("GUIDE.md"), "The run's").unwrap();
+        w.write("GUIDE.md", "Ann's");
+        let config = json!({
+            "instructionsBundleMode": "managed",
+            "instructionsRootPath": w.owner.managed_root().to_str(),
+            "instructionsEntryFile": "GUIDE.md",
+        });
+        sqlx::query("UPDATE agents SET adapter_config = ?")
+            .bind(config.to_string())
+            .execute(w.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(w.end(run).await.0, CopyState::Conflict);
+        assert_eq!(w.has("GUIDE.md"), "Ann's");
+    }
+
+    #[tokio::test]
+    async fn saving_again_leaves_what_came_on_top() {
+        let w = World::new().await;
+        let (run, copy) = w.run().await;
+        std::fs::write(copy.join("notes/a.md"), "The run's").unwrap();
+        std::fs::write(copy.join("notes/b.md"), "The run's").unwrap();
+        // The server stopped after it had saved the first one, and Ann went
+        // on from there.
+        w.store.file_copy_is_saving(run).await.unwrap();
+        w.write("notes/a.md", "Ann's on top");
+        assert_eq!(w.end(run).await.0, CopyState::Saved);
+        assert_eq!(w.has("notes/a.md"), "Ann's on top");
+        assert_eq!(w.has("notes/b.md"), "The run's");
+    }
+
+    #[tokio::test]
+    async fn what_a_run_leaves_does_not_fill_the_disk() {
+        let w = World::new().await;
+        let (run, copy) = w.run().await;
+        // Large, and nothing on the disk.
+        let large = std::fs::File::create(copy.join("large")).unwrap();
+        large.set_len(257 * 1024 * 1024).unwrap();
+        std::fs::write(copy.join("AGENTS.md"), "Two").unwrap();
+        assert_eq!(w.end(run).await.0, CopyState::Conflict);
+        assert_eq!(w.has("AGENTS.md"), "One");
+
+        let (run, copy) = w.run().await;
+        let locked = copy.join("cache");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("x"), "x").unwrap();
+        std::fs::set_permissions(&locked, Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(w.end(run).await.0, CopyState::Saved);
+
+        // One of a run that is over, and one that is not.
+        let old = w.owner.copy_of(run);
+        std::fs::create_dir_all(old.join("live")).unwrap();
+        let (run, _) = w.run().await;
+        set_working(run, false);
+        tidy(&w.store, &w.host).await.unwrap();
+        assert!(!old.exists() && w.owner.copy_of(run).exists());
     }
 
     #[tokio::test]

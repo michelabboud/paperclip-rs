@@ -25,7 +25,9 @@ use crate::services::agent_file_copies::may_save_own;
 use crate::services::agent_file_edits::{
     Before, difference, is_taken, own_path, put, require_text, token, told,
 };
-use crate::services::agent_files::{Folder, LEGACY_PROMPT, MAX_TEXT_BYTES, blocking, file_path};
+use crate::services::agent_files::{
+    Folder, LEGACY_PROMPT, MAX_TEXT_BYTES, blocking, file_path, to_the_end,
+};
 use crate::services::agent_instructions::{self as instructions, Mode, Move, Owner, Place};
 use crate::services::authorization::issue_creator;
 
@@ -264,6 +266,15 @@ struct PutBody {
 }
 
 pub(crate) async fn put_file(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Answer {
+    to_the_end(do_put_file(State(state), actor, Path(id), Json(body))).await
+}
+
+async fn do_put_file(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -568,6 +579,15 @@ pub(crate) async fn delete_file(
     Path(id): Path<String>,
     Query(query): Query<DeleteQuery>,
 ) -> Answer {
+    to_the_end(do_delete_file(State(state), actor, Path(id), Query(query))).await
+}
+
+async fn do_delete_file(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Query(query): Query<DeleteQuery>,
+) -> Answer {
     let path = query.path.unwrap_or_default();
     if path.trim().is_empty() {
         return Err(ApiError::validation("Query parameter 'path' is required"));
@@ -769,6 +789,15 @@ struct RestoreBody {
 /// Go back to a version. As only the content there is can be read, there is
 /// nothing to change: this says so, or that the content is gone.
 pub(crate) async fn restore(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Answer {
+    to_the_end(do_restore(State(state), actor, Path(id), Json(body))).await
+}
+
+async fn do_restore(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,

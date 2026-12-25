@@ -56,4 +56,6 @@ Step 3 is therefore part of this plan.
   to settle, and the rest is saved. In TS the run overwrites them. A file that a run removed stays when somebody else
   changed it meanwhile.
 - **I-9. What could not be saved stays known.** When whom the run worked for may not change the agent, the text of the
-  instructions is kept as a candidate too. When the disk fails, the copy is left and the run says where.
+  instructions is kept as a candidate too. When the disk fails, the copy is left for
+  seven days and the run says where. When the server stops while it saves, it goes on later, and leaves alone what
+  somebody saved on top meanwhile.

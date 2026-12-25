@@ -109,6 +109,8 @@ use crate::auth::{
 };
 use crate::config::Config;
 use crate::error::ApiError;
+use crate::routes_agent_instructions::require_host_right;
+use crate::services::agent_instructions::{Owner, synced};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -2323,6 +2325,10 @@ async fn approve_join_request(
             Some(v @ Value::Object(_)) => v.clone(),
             _ => json!({}),
         };
+        // Whoever approves answers for what whoever joins asked for.
+        let nobody = Owner::new(&state.config.paperclip_home, company_id, Uuid::new_v4());
+        let config = synced(&nobody, &json!({}), &config)?;
+        require_host_right(&actor, &nobody, &config)?;
         let created = state
             .store
             .create_agent(

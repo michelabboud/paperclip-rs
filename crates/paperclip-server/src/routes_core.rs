@@ -1260,10 +1260,11 @@ pub(crate) async fn create_agent(
         Some(value) => value.clone(),
     };
     reject_credential_adapter_config(&adapter_config)?;
-    // It has no folder of its own yet, so that each one named is the host's.
-    let nobody = Owner::new(&state.config.paperclip_home, cid, Uuid::nil());
-    let adapter_config = synced(&nobody, &json!({}), &adapter_config)?;
-    require_host_right(&actor, &nobody, &adapter_config)?;
+    // Nobody knows its folder yet, so that each one named is the host's.
+    let id = Uuid::new_v4();
+    let owner = Owner::new(&state.config.paperclip_home, cid, id);
+    let adapter_config = synced(&owner, &json!({}), &adapter_config)?;
+    require_host_right(&actor, &owner, &adapter_config)?;
     let role = role.unwrap_or(AgentRole::General);
     let first_files = first_files(&actor, &body, &company, &role, &adapter_type)?;
     // W1 (Phase 24 §12-W): collect + resolve every
@@ -1324,8 +1325,6 @@ pub(crate) async fn create_agent(
         None
     };
     // Its files come first, so that its settings are right from the start.
-    let id = Uuid::new_v4();
-    let owner = Owner::new(&state.config.paperclip_home, cid, id);
     let first_files = first_files.filter(|_| !instructions::is_named(&adapter_config));
     let adapter_config = match first_files.clone() {
         Some(first) => {
@@ -1545,7 +1544,7 @@ pub(crate) async fn patch_agent(
     Json(body): Json<Value>,
 ) -> JsonResult {
     let id = path_uuid(&id)?;
-    let agent = fetch_agent(&state.store, id).await?;
+    let mut agent = fetch_agent(&state.store, id).await?;
     actor.require_company(agent.company_id)?;
     object(&body)?;
     match &actor {
@@ -1589,6 +1588,8 @@ pub(crate) async fn patch_agent(
             ));
         }
         change.from = Some(now.settings);
+        // Not older than those, as what is not sent is taken from it.
+        agent = fetch_agent(&state.store, id).await?;
     }
     let has_settings = ["adapterConfig", "runtimeConfig"]
         .iter()

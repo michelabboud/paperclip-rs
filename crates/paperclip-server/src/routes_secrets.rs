@@ -1107,7 +1107,8 @@ async fn check_may_clear(
                 }
                 let agent = found(state.store.get_agent(used.target).await)?;
                 let external = agent.is_some_and(|agent| {
-                    agent.adapter_config["instructionsBundleMode"] == "external"
+                    let owner = crate::routes_agent_instructions::owner_of(state, &agent);
+                    crate::services::agent_instructions::reads_host(&owner, &agent.adapter_config)
                 });
                 if external {
                     return Err(denied());

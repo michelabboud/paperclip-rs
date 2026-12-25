@@ -22,7 +22,7 @@ use crate::routes_agent_file_edits;
 use crate::routes_agent_settings::{require_reader, settings_as_read};
 use crate::routes_core::{fetch_agent, path_uuid, save_settings};
 use crate::routes_privacy::note_change;
-use crate::services::agent_files::blocking;
+use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_instructions::{self as instructions, Mode, Move, Owner};
 use crate::services::authorization::issue_creator;
 
@@ -256,6 +256,15 @@ async fn set_path(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Answer {
+    to_the_end(do_set_path(State(state), actor, Path(id), Json(body))).await
+}
+
+async fn do_set_path(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Answer {
     let (agent, owner) = movable(&state, &actor, &id).await?;
     let body: PathBody = parsed(body)?;
     let path = body
@@ -310,6 +319,15 @@ struct MoveBody {
 }
 
 async fn move_bundle(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Answer {
+    to_the_end(do_move_bundle(State(state), actor, Path(id), Json(body))).await
+}
+
+async fn do_move_bundle(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,

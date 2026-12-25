@@ -75,6 +75,15 @@ impl From<FileError> for ApiError {
 
 type FileResult<T> = Result<T, FileError>;
 
+/// Do a change to its end, also when whoever asked for it has gone. Else it
+/// would stop between its files and its settings.
+pub(crate) async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    let done = tokio::spawn(work).await;
+    done.map_err(|_| ApiError::internal("The files of the agent cannot be changed"))?
+}
+
 /// Do what blocks, away from the work of others.
 pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
@@ -155,6 +164,13 @@ pub(crate) enum Leaving {
     Nothing,
     /// What tools leave behind in a folder of the host.
     Clutter,
+}
+
+/// What is left when the server stops while it writes.
+fn is_half_written(name: &str) -> bool {
+    let id = name.strip_prefix(".instruction-");
+    let id = id.and_then(|rest| rest.strip_suffix(".tmp"));
+    id.is_some_and(|id| Uuid::parse_str(id).is_ok())
 }
 
 fn is_clutter(name: &str, is_folder: bool) -> bool {
@@ -311,18 +327,25 @@ impl Folder {
     /// Put a file in its place at once: whoever reads it sees the one before
     /// or this one, and a link in its place is replaced, not followed.
     pub(crate) fn write(&self, path: &str, bytes: &[u8]) -> FileResult<()> {
-        self.place(path, false, |file| Ok(file.write_all(bytes)?))
+        self.place(path, (false, true), |file| Ok(file.write_all(bytes)?))
     }
 
     /// Put a file of this folder at the same place in another one. Gives its
     /// hash and size, or nothing when there is none.
-    pub(crate) fn copy_to(&self, path: &str, to: &Self) -> FileResult<Option<(String, u64)>> {
+    ///
+    /// `lasting` ones are on the disk before the next step.
+    pub(crate) fn copy_to(
+        &self,
+        path: &str,
+        to: &Self,
+        lasting: bool,
+    ) -> FileResult<Option<(String, u64)>> {
         let Some(mut from) = self.open_file(path)? else {
             return Ok(None);
         };
         let can_run = from.metadata()?.permissions().mode() & 0o100 != 0;
         let (mut digest, mut size) = (Sha256::new(), 0);
-        to.place(path, can_run, |file| {
+        to.place(path, (can_run, lasting), |file| {
             let mut buffer = vec![0; 64 * 1024];
             loop {
                 let read = from.read(&mut buffer)?;
@@ -343,7 +366,7 @@ impl Folder {
     fn place(
         &self,
         path: &str,
-        can_run: bool,
+        (can_run, lasting): (bool, bool),
         fill: impl FnOnce(&mut File) -> FileResult<()>,
     ) -> FileResult<()> {
         let (folder, name) = self.parent(path, true)?.ok_or(FileError::Path)?;
@@ -356,7 +379,10 @@ impl Folder {
         mode.set(Mode::S_IXUSR, can_run);
         let mut file = File::from(openat(&folder, new.as_str(), flags, mode)?);
         let written = fill(&mut file)
-            .and_then(|()| Ok(file.sync_all()?))
+            .and_then(|()| match lasting {
+                true => Ok(file.sync_all()?),
+                false => Ok(()),
+            })
             .and_then(|()| Ok(renameat(&folder, new.as_str(), &folder, name)?));
         if written.is_err() {
             let _ = unlinkat(&folder, new.as_str(), UnlinkatFlags::NoRemoveDir);
@@ -458,7 +484,7 @@ fn walk(
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
-        if matches!(name, "." | "..") {
+        if matches!(name, "." | "..") || is_half_written(name) {
             continue;
         }
         *entries += 1;

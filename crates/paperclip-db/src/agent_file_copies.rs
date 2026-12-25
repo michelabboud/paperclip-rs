@@ -18,6 +18,8 @@ pub enum CopyState {
     Preparing,
     /// A run works in it, or did.
     Prepared,
+    /// Its changes are being saved, or some were when the server stopped.
+    Saving,
     Saved,
     Unchanged,
     /// The run's text of the instructions is kept for a person to settle.
@@ -33,6 +35,7 @@ impl CopyState {
         match self {
             Self::Preparing => "preparing",
             Self::Prepared => "prepared",
+            Self::Saving => "saving",
             Self::Saved => "saved",
             Self::Unchanged => "unchanged",
             Self::Conflict => "conflict",
@@ -42,9 +45,10 @@ impl CopyState {
     }
 
     fn parse(said: &str) -> StoreResult<Self> {
-        const ALL: [CopyState; 7] = [
+        const ALL: [CopyState; 8] = [
             CopyState::Preparing,
             CopyState::Prepared,
+            CopyState::Saving,
             CopyState::Saved,
             CopyState::Unchanged,
             CopyState::Conflict,
@@ -57,7 +61,7 @@ impl CopyState {
 
     /// Whether its files may still have to be saved.
     pub fn is_open(self) -> bool {
-        matches!(self, Self::Preparing | Self::Prepared)
+        matches!(self, Self::Preparing | Self::Prepared | Self::Saving)
     }
 }
 
@@ -162,6 +166,19 @@ impl Store {
         }
     }
 
+    /// Say that its changes are about to be saved, before the first is.
+    pub async fn file_copy_is_saving(&self, run_id: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE agent_file_copies SET state = 'saving', updated_at = ? \
+             WHERE run_id = ? AND state = 'prepared'",
+        )
+        .bind(fmt_time(now()))
+        .bind(run_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Forget a copy that no run has worked in.
     pub async fn forget_file_copy(&self, run_id: Uuid) -> StoreResult<()> {
         sqlx::query("DELETE FROM agent_file_copies WHERE run_id = ? AND state = 'preparing'")
@@ -179,7 +196,8 @@ impl Store {
         let done = sqlx::query(
             "UPDATE agent_file_copies SET state = ?, base = NULL, entry_hash = ?, \
              candidate = ?, candidate_hash = ?, error_code = ?, error_message = ?, \
-             updated_at = ? WHERE run_id = ? AND state = ?",
+             updated_at = ? WHERE run_id = ? \
+             AND (state = ? OR (state = 'saving' AND ? = 'prepared'))",
         )
         .bind(end.state.as_str())
         .bind(entry.cloned())
@@ -189,6 +207,7 @@ impl Store {
         .bind(message)
         .bind(fmt_time(now()))
         .bind(copy.run_id.to_string())
+        .bind(copy.state.as_str())
         .bind(copy.state.as_str())
         .execute(&self.pool)
         .await?;
@@ -213,7 +232,7 @@ impl Store {
         let sql = format!(
             "SELECT copy.run_id FROM agent_file_copies copy \
              JOIN heartbeat_runs run ON run.id = copy.run_id \
-             WHERE copy.state IN ('preparing', 'prepared') \
+             WHERE copy.state IN ('preparing', 'prepared', 'saving') \
              AND run.status NOT IN ('queued', 'scheduled_retry', 'running') {of} \
              ORDER BY copy.created_at, copy.run_id"
         );
@@ -237,7 +256,8 @@ impl Store {
         Ok(said.transpose()?.flatten())
     }
 
-    /// Copies whose changes were not saved, the newest first.
+    /// Copies whose changes were not saved: first those that a person can
+    /// settle, the newest first.
     pub async fn unsaved_file_copies(
         &self,
         company_id: Uuid,
@@ -246,7 +266,8 @@ impl Store {
         let rows = sqlx::query(
             "SELECT * FROM agent_file_copies WHERE company_id = ? AND agent_id = ? \
              AND state IN ('conflict', 'unavailable') \
-             ORDER BY created_at DESC, run_id DESC LIMIT 50",
+             ORDER BY CASE state WHEN 'conflict' THEN 0 ELSE 1 END, \
+             created_at DESC, run_id DESC LIMIT 50",
         )
         .bind(company_id.to_string())
         .bind(agent_id.to_string())

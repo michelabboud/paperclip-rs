@@ -15,7 +15,7 @@ use crate::error::ApiError;
 use crate::routes_agent_file_edits::put_file;
 use crate::routes_agent_instructions::{parsed, readable, said};
 use crate::services::agent_file_edits::told;
-use crate::services::agent_files::blocking;
+use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_instructions::Place;
 
 type Answer = Result<Json<Value>, ApiError>;
@@ -64,6 +64,21 @@ struct ResolveBody {
 
 /// Save what a person made of it, as any other change of the instructions.
 pub(crate) async fn resolve(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((id, run_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Answer {
+    to_the_end(do_resolve(
+        State(state),
+        actor,
+        Path((id, run_id)),
+        Json(body),
+    ))
+    .await
+}
+
+async fn do_resolve(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, run_id)): Path<(String, String)>,

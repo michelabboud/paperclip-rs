@@ -9,12 +9,16 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::agent_file_edits::{Before, own_path, put, require_text};
+use super::agent_files::FileError;
 use super::agent_instructions::{DEFAULT_ENTRY, Mode, Owner, placed, without_prompt};
 use crate::error::ApiError;
 
 const ANY: &str = include_str!("../../assets/agent-files/default.md");
 const CEO: &str = include_str!("../../assets/agent-files/ceo.md");
 const CHIEF_OF_STAFF: &str = include_str!("../../assets/agent-files/chief-of-staff.md");
+
+/// An agent may have more once it is there. Each one takes a moment here.
+const MOST_FILES: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +84,11 @@ impl FirstFiles {
                 "instructionsBundle.files must contain at least one file",
             ));
         }
+        if first.files.len() > MOST_FILES {
+            return Err(ApiError::validation(format!(
+                "instructionsBundle.files has more than {MOST_FILES} files"
+            )));
+        }
         first.entry_file = own_path(first.entry_file.trim())?.to_owned();
         let mut taken = BTreeMap::new();
         for (path, content) in &first.files {
@@ -102,8 +111,15 @@ impl FirstFiles {
     pub(crate) fn write(&self, owner: &Owner, config: &Value) -> Result<Value, ApiError> {
         let root = owner.managed_root();
         let folder = owner.make(&root)?;
-        for (path, content) in &self.files {
-            put(&folder, path, content.as_bytes(), &Before::default())?;
+        let put_all = || -> Result<(), ApiError> {
+            for (path, content) in &self.files {
+                put(&folder, path, content.as_bytes(), &Before::default())?;
+            }
+            Ok(())
+        };
+        if let Err(err) = put_all() {
+            self.take_back(owner)?;
+            return Err(err);
         }
         Ok(placed(
             &without_prompt(config),
@@ -117,7 +133,11 @@ impl FirstFiles {
     pub(crate) fn take_back(&self, owner: &Owner) -> Result<(), ApiError> {
         if let Some(folder) = owner.open(&owner.managed_root())? {
             for path in self.files.keys() {
-                folder.remove(path)?;
+                // Below another file there is none.
+                match folder.remove(path) {
+                    Ok(()) | Err(FileError::Link) => {}
+                    Err(err) => return Err(err.into()),
+                }
             }
         }
         Ok(())
@@ -185,6 +205,11 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"g");
         first.take_back(&owner).unwrap();
         assert!(!file.exists());
+        // A file cannot be a folder as well.
+        let bad = json!({ "files": { "a": "", "a/b": "" } });
+        let bad = FirstFiles::asked(&bad).unwrap().unwrap();
+        assert!(bad.write(&owner, &json!({})).is_err());
+        assert!(!owner.managed_root().join("a").exists());
         std::fs::remove_dir_all(&home).unwrap();
     }
 }
