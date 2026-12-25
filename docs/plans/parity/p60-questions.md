@@ -23,6 +23,10 @@ The addresses are in `routes_task_questions.rs`.
 - **QU-e** After a no at `/reject` the task stays blocked, and after a no on the board it goes on, both as in TS.
 - **QU-f** What stands for a tool that waits or a secret that is proposed is decided on the board, by people too, as in TS.
 - **QU-g** Asking and answering here wakes nobody as a comment does. An answer wakes the agent of the task if the question says so.
+- **QU-i** An answer of a program has a blocked task with an agent go on, and so has the board when the question was to requeue it. After another
+  answer on the board, the agent is woken and sees for itself, as in TS.
+- **QU-j** What a person says with an answer on the board stays in the log, as in TS. What is said here goes with its comment.
+- **QU-k** The comment of a question or an answer ends no other question.
 - **QU-h** Texts are as long at most as on the board, and a question is refused when it is empty.
 
 **Not here.** Schedules, schemas, making many tasks at once, managed pools.

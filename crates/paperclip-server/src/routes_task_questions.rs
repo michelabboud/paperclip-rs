@@ -35,6 +35,8 @@ use crate::services::programs::{Caller, Program};
 /// As a question on the board can have.
 const LONGEST_QUESTION: usize = 4000;
 const LONGEST_CHOICE: usize = 1000;
+const LONGEST_ANSWER: usize = 20_000;
+const LONGEST_REASON: usize = 4000;
 const MOST_CHOICES: usize = 129;
 const LONGEST_KEY: usize = 255;
 /// So much of a question is its title.
@@ -180,6 +182,9 @@ impl Asking {
             && before["payload"] == new.payload
             && before["requestedResolverPolicy"] == new.who_answers
             && before["addresseeAgentId"] == json!(new.for_agent)
+            && new
+                .then
+                .is_none_or(|then| before["continuationPolicy"] == then)
             && before["createdByAgentId"] == json!(new.by.0)
             && before["createdByUserId"] == json!(new.by.1);
         if is_same {
@@ -517,6 +522,11 @@ async fn answer(
     }
     let first = if is_yes { body.answer } else { body.reason };
     let text = filled(first).or(filled(body.note));
+    let (what, most) = match is_yes {
+        true => ("An answer", LONGEST_ANSWER),
+        false => ("A reason", LONGEST_REASON),
+    };
+    let text = text.map(|text| a_text(&text, what, most)).transpose()?;
     let said = match (is_yes, &text) {
         (true, Some(text)) => text.clone(),
         (true, None) => "Approved".to_owned(),
@@ -594,6 +604,8 @@ async fn answer(
 
 #[cfg(test)]
 mod tests {
+    use paperclip_db::board_events::EventActor;
+
     use super::*;
     use crate::routes_program_identity::tests::{asks, plain};
     use crate::routes_summary_slots::tests::{World, id_in};
@@ -765,6 +777,84 @@ mod tests {
         assert_eq!(h.status().await, "blocked");
     }
 
+    /// What the task waited for before is done, which would wake its agent when
+    /// somebody blocks it.
+    #[tokio::test]
+    async fn nobody_works_on_before_there_is_an_answer() {
+        let h = Hall::new().await;
+        let before = json!({ "title": "Before", "status": "todo" });
+        let before = h.w.files_task(&h.w.ann, before).await;
+        let blockers = json!({ "blockedByIssueIds": [before] });
+        h.w.alters(&h.w.ann, h.task, blockers).await;
+        let done = json!({ "status": "done" });
+        h.w.alters(&h.w.ann, before, done).await;
+        h.w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&h.w.writer.to_string(), &h.task.to_string()],
+        )
+        .await;
+        let asked = h.does(&h.ann, "ask", json!({ "question": "Now?" })).await;
+        assert_eq!(asked.0, 200, "{}", asked.1);
+        assert_eq!(asked.1["continuationPolicy"], "wake_assignee");
+        assert_eq!(h.status().await, "blocked");
+        assert!(h.w.awaits(h.task).await.is_empty());
+        assert_eq!(h.does(&h.ann, "approve", json!({})).await.0, 200);
+        assert_eq!(h.status().await, "todo");
+        assert_eq!(h.w.awaits(h.task).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_ends_no_other_question() {
+        let h = Hall::new().await;
+        let first = h.does(&h.ann, "ask", json!({ "question": "A?" })).await.1;
+        let then = h.does(&h.ann, "confirm", json!({ "prompt": "B?" })).await.1;
+        h.w.run(
+            "UPDATE issue_thread_interactions \
+             SET payload = json_set(payload, '$.supersedeOnUserComment', json('true')) \
+             WHERE id = ?",
+            &[then["id"].as_str().unwrap()],
+        )
+        .await;
+        let first = json!({ "interactionId": first["id"] });
+        assert_eq!(h.does(&h.ann, "approve", first).await.0, 200);
+        assert_eq!(h.status().await, "blocked");
+        let yes = h.does(&h.ann, "approve", json!({})).await;
+        assert_eq!((yes.0, &yes.1["id"]), (200, &then["id"]));
+        assert_eq!(h.status().await, "todo");
+    }
+
+    /// The task is closed after it was looked at.
+    #[tokio::test]
+    async fn a_closed_task_takes_no_answer() {
+        let h = Hall::new().await;
+        let asked = h.does(&h.ann, "ask", json!({ "question": "A?" })).await.1;
+        h.w.run(
+            "UPDATE issues SET status = 'done' WHERE id = ?",
+            &[&h.task.to_string()],
+        )
+        .await;
+        let by = EventActor::default();
+        let answer = NewAnswer {
+            question: id_in(&asked["id"]),
+            status: "answered",
+            result: json!({ "version": 1, "answers": [] }),
+            by: (None, None, None),
+        };
+        let how = Answered {
+            by: &by,
+            is_yes: true,
+            note: None,
+            comment: None,
+            is_hidden: false,
+            by_program: true,
+        };
+        let store = &h.w.state.store;
+        let on = (h.w.company, h.task);
+        assert!(store.settle_question(on, &answer, None, how).await.is_err());
+        let still = store.last_open_question(on).await.unwrap().unwrap();
+        assert_eq!(still["id"], asked["id"]);
+    }
+
     #[tokio::test]
     async fn only_who_is_asked_can_answer() {
         let h = Hall::new().await;
@@ -877,6 +967,18 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let ask = json!({ "prompt": "A?", "idempotencyKey": "k" });
+        assert_eq!(h.does(&h.ann, "confirm", ask.clone()).await.0, 200);
+        let mut other = ask.clone();
+        other["wakeOnAccept"] = json!(true);
+        assert_eq!(h.does(&h.ann, "confirm", ask).await.0, 200);
+        assert_eq!(h.does(&h.ann, "confirm", other).await.0, 409);
+        for (what, body) in [
+            ("approve", json!({ "answer": "x".repeat(20_001) })),
+            ("reject", json!({ "reason": "x".repeat(4001) })),
+        ] {
+            assert_eq!(h.does(&h.ann, what, body).await.0, 400, "{what}");
+        }
         assert_eq!(h.does(&h.ann, "cancel", json!({})).await.0, 200);
         let closed = h.does(&h.ann, "ask", json!({ "question": "A?" })).await;
         assert_eq!(closed.0, 409, "{}", closed.1);

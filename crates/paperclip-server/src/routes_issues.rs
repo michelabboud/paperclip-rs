@@ -2704,8 +2704,11 @@ pub(crate) async fn tell_of_comment(
         true => take_up_again(state, actor, issue).await,
         false => None,
     };
-    // Before anybody is woken, who else would still see them open.
-    outdate_questions(state, actor, issue, comment_id).await;
+    // Before anybody is woken, who else would still see them open. What only
+    // goes with something else was not said to end them.
+    if !ready.is_quiet {
+        outdate_questions(state, actor, issue, comment_id).await;
+    }
     // As it is now, as somebody can have closed it or handed it on since.
     match state.store.get_issue(issue.id).await {
         Ok(_) if ready.is_quiet => {}

@@ -31,8 +31,8 @@ use crate::error::ApiError;
 use crate::routes_agent_instructions::{parsed, said};
 use crate::routes_core::path_uuid;
 use crate::routes_issues::{
-    CommentBody, IssueWriteGate, ReadyComment, board_user_id, comment_refused, issue_change,
-    issue_write_gate, program_task, ready_comment, tell_of_comment,
+    CommentBody, IssueWriteGate, board_user_id, comment_refused, issue_change, issue_write_gate,
+    program_task, ready_comment, tell_of_comment,
 };
 use crate::routes_privacy::{note_change, require_issue_privacy_manager};
 use crate::routes_program_channels::{
@@ -683,7 +683,11 @@ impl Ending {
         };
         note_change(state, actor, company, action, ("issue", issue.id), &details).await;
         task_monitors::settle(state, &after).await;
-        task_wakes::changed(state, actor, issue, &after).await;
+        // Its agent would work on without the answer, if what the task waited for
+        // before is done.
+        if !matches!(self.end, ClaimEnd::Ask(_)) {
+            task_wakes::changed(state, actor, issue, &after).await;
+        }
         if let (Some(id), Some(ready)) = (comment, says) {
             let told = tell_of_comment(state, actor, &after, (id, ready), false).await;
             if let Err(err) = told {

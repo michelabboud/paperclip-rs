@@ -5379,7 +5379,7 @@ pub(crate) async fn respond_interaction(
     // Claim + delivery row in ONE tx (contract 4.4); the delivery
     // consumer is deferred, so the row persists unconsumed. The
     // assignee is woken as for the other cards.
-    let mut tx = state.store.begin_write().await?;
+    let mut tx = state.store.begin_tree_write(issue.company_id).await?;
     let claimed = paperclip_db::Store::claim_interaction_resolution_tx(
         &mut tx,
         issue.company_id,

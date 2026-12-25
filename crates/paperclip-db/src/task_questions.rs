@@ -8,7 +8,10 @@ use uuid::Uuid;
 
 use super::board_events::{EventActor, told};
 use super::task_claims::{tell_on, tell_ready_on};
-use super::{NewComment, Store, StoreResult, fmt_time, interaction_value, parse_uuid};
+use super::{
+    NewComment, Store, StoreError, StoreResult, fmt_time, interaction_value, opt_text, parse_uuid,
+    text,
+};
 
 /// A question or something to say yes or no to.
 #[derive(Debug, Clone)]
@@ -201,7 +204,7 @@ impl Store {
     }
 
     /// Tell that a question is answered, which is saved by then, and have its
-    /// task go on. Returns the last entry in the log, and whether it does.
+    /// task go on. The company is locked by then (`begin_tree_write`). Returns the last entry in the log, and whether it does.
     pub async fn after_answer_on(
         conn: &mut AnyConnection,
         question: &Value,
@@ -209,6 +212,17 @@ impl Store {
     ) -> StoreResult<(i64, bool)> {
         let id = |name: &str| parse_uuid(name, question[name].as_str().unwrap_or_default());
         let on = (id("companyId")?, id("issueId")?);
+        let task = sqlx::query("SELECT status, assignee_agent_id FROM issues WHERE id = ?")
+            .bind(on.1.to_string())
+            .fetch_one(&mut *conn)
+            .await?;
+        // It was open when they looked.
+        if ["done", "cancelled"].contains(&text(&task, "status")?.as_str()) {
+            return Err(StoreError::Conflict(
+                "Cannot resolve an interaction on a closed issue".to_owned(),
+            ));
+        }
+        let has_agent = opt_text(&task, "assignee_agent_id")?.is_some();
         let mut payload = json!({
             "interactionId": question["id"],
             "kind": question["kind"],
@@ -225,16 +239,11 @@ impl Store {
             payload["quarantined"] = json!(true);
         }
         let seq = tell_on(conn, on, how.by, "interaction.resolved", payload).await?;
-        let agent: Option<String> =
-            sqlx::query_scalar("SELECT assignee_agent_id FROM issues WHERE id = ?")
-                .bind(on.1.to_string())
-                .fetch_one(&mut *conn)
-                .await?;
         // On the board, nobody would look at it again after a no.
         let goes_on = match question["continuationPolicy"].as_str() {
             Some("requeue_on_resolve") => how.is_yes || !how.by_program,
-            Some("wake_assignee") => how.by_program && agent.is_some(),
-            Some("wake_assignee_on_accept") => how.by_program && agent.is_some() && how.is_yes,
+            Some("wake_assignee") => how.by_program && has_agent,
+            Some("wake_assignee_on_accept") => how.by_program && has_agent && how.is_yes,
             _ => false,
         };
         if goes_on && let Some(seq) = go_on_on(conn, on, question, how.by).await? {

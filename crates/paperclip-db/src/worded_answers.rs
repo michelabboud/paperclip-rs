@@ -67,7 +67,7 @@ impl Store {
     ) -> StoreResult<Option<bool>> {
         let id = question["id"].as_str().unwrap_or_default();
         let id = super::parse_uuid("question", id)?;
-        let mut tx = self.begin_write().await?;
+        let mut tx = self.begin_tree_write(at.company).await?;
         if answer_facts_in(&mut tx, at).await?.as_ref() != Some(facts)
             || question_in(&mut tx, at, id).await?.as_ref() != Some(question)
         {
