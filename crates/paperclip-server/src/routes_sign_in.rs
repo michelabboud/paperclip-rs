@@ -26,7 +26,7 @@ use crate::routes_adapters::concrete;
 use crate::routes_core::{fetch_agent, path_uuid, require_agent_manager};
 use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
-use crate::services::heartbeat::config_env;
+use crate::services::heartbeat::{config_env, ensure_home_env};
 
 /// The personal secret that a sign-in to Claude is kept in (TS
 /// `CLAUDE_CODE_OAUTH_DEFINITION`).
@@ -204,10 +204,10 @@ async fn claude_login(
     // Where its runs look for it (`signs_in_at_home`). It needs none of the secrets for that.
     let mut env = config_env(&agent.adapter_config);
     let home = state.adapter_models.home();
-    if let Some(home) = &home {
-        env.entry("HOME".to_owned())
-            .or_insert_with(|| home.to_string_lossy().into_owned());
-    }
+    let own_home = home
+        .as_ref()
+        .map(|home| home.to_string_lossy().into_owned());
+    ensure_home_env(&mut env, true, own_home);
     if let Ok(path) = std::env::var("PATH") {
         env.entry("PATH".to_owned()).or_insert(path);
     }
@@ -221,11 +221,13 @@ async fn claude_login(
         &json!({}),
     )
     .await;
-    let hidden: Vec<String> = env
+    let mut hidden: Vec<String> = env
         .iter()
         .filter(|(name, value)| value.len() >= 4 && !["HOME", "PATH"].contains(&name.as_str()))
         .map(|(_, value)| value.clone())
         .collect();
+    // One can begin with another.
+    hidden.sort_by_key(|value| std::cmp::Reverse(value.len()));
     let told = |said: &str| {
         let said = hidden
             .iter()

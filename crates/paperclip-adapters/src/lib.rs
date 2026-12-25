@@ -123,9 +123,9 @@ pub const WAKE_ENV: [&str; 7] = [
 ];
 
 /// Whether the value of this variable stays in what a run writes. The server
-/// sets these itself.
+/// sets these itself, and the home of its user is in the path of most files.
 pub fn is_shown(name: &str) -> bool {
-    [AGENT_HOME_ENV, API_URL_ENV].contains(&name)
+    [AGENT_HOME_ENV, API_URL_ENV, "HOME"].contains(&name)
         || WORKSPACE_ENV.contains(&name)
         || WAKE_ENV.contains(&name)
 }
@@ -1652,7 +1652,7 @@ mod tests {
     fn why_a_run_works_is_not_hidden_in_what_it_says() {
         let (id, cwd) = (Uuid::nil(), PathBuf::new());
         let mut ctx = ExecCtx::new(id, id, id, Value::Null, cwd);
-        for name in WAKE_ENV {
+        for name in WAKE_ENV.into_iter().chain(["HOME"]) {
             ctx.env.insert(name.to_owned(), "standard".to_owned());
         }
         ctx.env.insert("MY_KEY".to_owned(), "k3y-value".to_owned());
