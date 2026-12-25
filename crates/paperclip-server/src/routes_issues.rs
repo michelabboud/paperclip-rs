@@ -1905,6 +1905,7 @@ async fn stop_run(
     };
     let source = match why {
         TaskStop::Interrupted => "issue_comment_interrupt",
+        TaskStop::Waiting => "queued_comment_interrupt",
         TaskStop::Reassigned => "issue_reassigned",
         TaskStop::Cancelled => "issue_cancelled",
     };
@@ -5686,75 +5687,20 @@ fn p13_context_usage_value(raw: &Value) -> Option<Value> {
 /// The `pending` arm needs the active run's context snapshot,
 /// which the runs projection lacks (recorded divergence: an
 /// active assignee run reads `agent_busy`).
-async fn p13_compaction_availability(state: &AppState, issue: &Issue) -> Result<Value, ApiError> {
-    if issue.status.is_terminal() {
-        return Ok(json!({
-            "status": "unavailable",
-            "reasonCode": "task_closed",
-            "reason": "Available while the task is open.",
-        }));
-    }
-    let Some(assignee) = issue.assignee_agent_id else {
-        return Ok(json!({
-            "status": "unavailable",
-            "reasonCode": "no_assignee",
-            "reason": "Assign an agent to compact its context.",
-        }));
+/// Whether the context of a task can be summed up on request. Only the native
+/// runner of the original does that, and it is not part of this server.
+fn p13_compaction_availability(issue: &Issue) -> Value {
+    let (code, why) = if issue.status.is_terminal() {
+        ("task_closed", "Available while the task is open.")
+    } else if issue.assignee_agent_id.is_none() {
+        ("no_assignee", "Assign an agent to compact its context.")
+    } else {
+        (
+            "unsupported",
+            "This agent's harness can't compact on request.",
+        )
     };
-    let agent = match state.store.get_agent(assignee).await {
-        Ok(agent) if agent.company_id == issue.company_id => agent,
-        _ => {
-            return Ok(json!({
-                "status": "unavailable",
-                "reasonCode": "no_assignee",
-                "reason": "Assign an agent to compact its context.",
-            }));
-        }
-    };
-    let provider = agent
-        .adapter_config
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("codex");
-    let supported = agent.adapter_type.as_str() == "paperclip_runner"
-        && (provider == "codex"
-            || (provider == "acpx"
-                && agent
-                    .adapter_config
-                    .get("acpxAgent")
-                    .and_then(Value::as_str)
-                    == Some("claude")));
-    if !supported {
-        return Ok(json!({
-            "status": "unavailable",
-            "reasonCode": "unsupported",
-            "reason": "This agent's harness can't compact on request.",
-        }));
-    }
-    let runs = state
-        .store
-        .runs_for_issue(issue.company_id, issue.id, &ReadScope::System, 200, &[])
-        .await
-        .map_err(p13_store_error)?;
-    let busy = runs.iter().any(|run| {
-        run.get("agentId").and_then(Value::as_str) == Some(assignee.to_string().as_str())
-            && matches!(
-                run.get("status").and_then(Value::as_str),
-                Some("queued" | "scheduled_retry" | "running")
-            )
-    });
-    if busy {
-        return Ok(json!({
-            "status": "unavailable",
-            "reasonCode": "agent_busy",
-            "reason": "Available when the agent finishes its current run.",
-        }));
-    }
-    Ok(json!({
-        "status": "available",
-        "reasonCode": Value::Null,
-        "reason": Value::Null,
-    }))
+    json!({ "status": "unavailable", "reasonCode": code, "reason": why })
 }
 
 async fn issue_context_usage(
@@ -5774,7 +5720,7 @@ async fn issue_context_usage(
     let Some(mut usage) = p13_context_usage_value(&raw) else {
         return Ok(json_response(StatusCode::OK, Value::Null));
     };
-    let compaction = p13_compaction_availability(&state, &issue).await?;
+    let compaction = p13_compaction_availability(&issue);
     if let Some(map) = usage.as_object_mut() {
         map.insert("compaction".to_owned(), compaction);
     }
@@ -5799,15 +5745,10 @@ async fn compact_context(
             "Only the conversation owner can compact a chat agent's context",
         ));
     }
-    let now = p13_compaction_availability(&state, &issue).await?;
-    let code = now["reasonCode"].as_str().unwrap_or("unsupported");
-    let why = now["reason"]
-        .as_str()
-        .unwrap_or("The native runner that can compact on request is not part of this server.");
-    let status = match code {
-        "agent_busy" => StatusCode::CONFLICT,
-        _ => StatusCode::UNPROCESSABLE_ENTITY,
-    };
+    let now = p13_compaction_availability(&issue);
+    let said = |name: &str| now[name].as_str().unwrap_or_default();
+    let (code, why) = (said("reasonCode"), said("reason"));
+    let status = StatusCode::UNPROCESSABLE_ENTITY;
     Err(ApiError::detailed(status, why, code, json!({})))
 }
 
@@ -6296,6 +6237,29 @@ pub(crate) mod tests {
             )
             .await;
         }
+    }
+
+    #[tokio::test]
+    async fn no_agent_here_sums_up_its_context_when_asked() {
+        let w = World::new().await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let asks = async |by: &Actor| {
+            let asked = compact_context(State(w.state.clone()), by.clone(), Path(task.to_string()));
+            let refused = asked.await.unwrap_err();
+            let code = match &refused {
+                ApiError::Detailed { code, .. } => code.clone(),
+                _ => String::new(),
+            };
+            (refused.status().as_u16(), code)
+        };
+        assert_eq!(asks(&w.ann).await, (422, "no_assignee".to_owned()));
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&w.writer.to_string(), &task.to_string()],
+        )
+        .await;
+        assert_eq!(asks(&w.ann).await, (422, "unsupported".to_owned()));
+        assert_eq!(asks(&w.viewer()).await.0, 403);
     }
 
     #[tokio::test]

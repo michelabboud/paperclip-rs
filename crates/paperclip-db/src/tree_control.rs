@@ -1971,6 +1971,8 @@ pub enum TaskStop {
     Reassigned,
     /// A person has said something it is to hear at once.
     Interrupted,
+    /// Somebody wants the messages that wait for its end heard at once.
+    Waiting,
 }
 
 impl TaskStop {
@@ -1979,6 +1981,10 @@ impl TaskStop {
             Self::Cancelled => (ISSUE_CANCEL_REASON, "issue_cancelled"),
             Self::Reassigned => ("Cancelled before issue reassignment", "issue_reassigned"),
             Self::Interrupted => ("Interrupted by board comment", "operator_interrupted"),
+            Self::Waiting => (
+                "Interrupted to send queued messages",
+                "operator_interrupted",
+            ),
         }
     }
 }
