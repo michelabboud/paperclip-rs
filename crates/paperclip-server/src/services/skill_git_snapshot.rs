@@ -76,7 +76,7 @@ const MSG_GIT_REQUIRED: &str =
 const MSG_START_FAILED: &str = "Could not start the repository download. Try again.";
 const MSG_DENIED: &str =
     "GitHub denied repository access. Reconnect GitHub or choose an authorized connection.";
-const MSG_REF_UNAVAILABLE: &str =
+pub(crate) const MSG_REF_UNAVAILABLE: &str =
     "The repository branch or commit is unavailable. Check the URL and try again.";
 const MSG_DOWNLOAD_FAILED: &str =
     "Could not download the GitHub repository. Check your connection and try again.";
@@ -808,6 +808,32 @@ impl BareRepoSnapshot {
             input: None,
         }
     }
+
+    /// One file that is not larger than it may be.
+    async fn read_up_to(
+        &self,
+        entry: &TreeEntry,
+        most: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, ScanError> {
+        throw_if_cancelled(cancel)?;
+        let declared_ok = entry.size.is_some_and(|size| size <= most);
+        if self.is_released()
+            || !is_lower_hex40(&entry.sha)
+            || entry.type_ != "blob"
+            || !declared_ok
+        {
+            return Err(unprocessable(MSG_INVALID_FILE));
+        }
+        let mut opts = self.opener_run(cancel);
+        opts.max_output = most as usize;
+        run_git(
+            self.dir.path(),
+            &strings(&["cat-file", "blob", &entry.sha]),
+            opts,
+        )
+        .await
+    }
 }
 
 #[async_trait]
@@ -837,23 +863,15 @@ impl GitSkillSnapshot for BareRepoSnapshot {
         entry: &TreeEntry,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, ScanError> {
-        throw_if_cancelled(cancel)?;
-        let declared_ok = entry.size.is_some_and(|size| size <= MAX_FILE_BYTES);
-        if self.is_released()
-            || !is_lower_hex40(&entry.sha)
-            || entry.type_ != "blob"
-            || !declared_ok
-        {
-            return Err(unprocessable(MSG_INVALID_FILE));
-        }
-        let mut opts = self.opener_run(cancel);
-        opts.max_output = MAX_FILE_BYTES as usize;
-        run_git(
-            self.dir.path(),
-            &strings(&["cat-file", "blob", &entry.sha]),
-            opts,
-        )
-        .await
+        self.read_up_to(entry, MAX_FILE_BYTES, cancel).await
+    }
+
+    async fn read_large(
+        &self,
+        entry: &TreeEntry,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, ScanError> {
+        self.read_up_to(entry, MAX_REPOSITORY_BYTES, cancel).await
     }
 
     async fn read_blobs(
@@ -971,7 +989,8 @@ pub async fn open_git_skill_snapshot(
     )
     .await?;
     let pinned_sha = input.commit_sha.clone();
-    if pinned_sha.is_none() && !is_hex40(&input.ref_) {
+    // Git does not take the name of the first branch for that of a branch.
+    if pinned_sha.is_none() && !is_hex40(&input.ref_) && input.ref_ != "HEAD" {
         run_git(
             dir.path(),
             &strings(&["check-ref-format", "--branch", &input.ref_]),

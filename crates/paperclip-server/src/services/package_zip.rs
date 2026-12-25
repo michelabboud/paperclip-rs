@@ -135,7 +135,7 @@ fn unpacked(method: u16, bytes: &[u8], most: usize) -> Unzipped<Vec<u8>> {
 }
 
 /// As the files of a package are sent otherwise.
-fn entry(path: &str, bytes: Vec<u8>) -> Value {
+pub(crate) fn entry(path: &str, bytes: Vec<u8>) -> Value {
     const ANY: &str = "application/octet-stream";
     let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
     let kind = name.rsplit_once('.').map(|(_, kind)| kind.to_lowercase());

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A company can be brought in from a public repository on GitHub, by its address, a
+  folder in it, or a branch, tag or commit.
 - An export of a company is a package now, with its agents, their instructions, its
   skills, logo and pictures, and can be brought in again here or in the original.
   Projects, tasks with all they have, and routines come along when they are

@@ -55,7 +55,7 @@ pub(crate) const MOST_WARNINGS: usize = 500;
 /// Up to here a number of JavaScript is exact.
 const LARGEST_WHOLE: f64 = 9_007_199_254_740_992.0;
 
-const COMPANY: &str = "COMPANY.md";
+pub(crate) const COMPANY: &str = "COMPANY.md";
 const AGENT: &str = "AGENTS.md";
 const PROJECT: &str = "PROJECT.md";
 const TASK: &str = "TASK.md";

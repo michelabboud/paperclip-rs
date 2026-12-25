@@ -68,6 +68,7 @@ use crate::services::company_package::{self, MOST_WARNINGS, clean_path};
 use crate::services::imported_files::{ImportedFiles, bytes_of, size_of, take_back, wrong_blobs};
 use crate::services::imported_skills::{self, Has, ImportedSkills, Library};
 use crate::services::imported_tasks::{Reads, Rules, colors, repeats};
+use crate::services::package_from_github;
 use crate::services::skill_access::{skill_visibility, skill_visible};
 use crate::services::skill_policy::SkillPolicyPrincipal;
 use crate::services::skill_publish::normalize_agent_url_key;
@@ -1557,8 +1558,7 @@ async fn validate_import(
         }
     }
 
-    // Source: inline files only (contract S4.1). GitHub fetch is a
-    // deferred SSRF surface — loud in errors[], never fetched.
+    // Only from github.com, whatever the address says.
     let source = &body["source"];
     let mut files = Map::new();
     match source.get("type").and_then(Value::as_str) {
@@ -1577,15 +1577,13 @@ async fn validate_import(
             }
         }
         Some("github") => {
-            errors.push(
-                "Import source type \"github\" is deferred in the bounded portability slice; provide inline files."
-                    .to_owned(),
-            );
+            files = package_from_github::fetch(state, actor, company_id, source, &mut warnings)
+                .await?;
         }
         Some(other) => errors.push(format!(
-            "Import source type \"{other}\" is not supported; provide inline files."
+            "Import source type \"{other}\" is not supported; provide inline files or a package on GitHub."
         )),
-        None => errors.push("Import source is required (inline files).".to_owned()),
+        None => errors.push("Import source is required (inline files or GitHub).".to_owned()),
     }
     for (path, entry) in &files {
         match entry {
