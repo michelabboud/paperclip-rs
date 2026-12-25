@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- One page shows what agents, people and the server did, with filters, and can
+  be exported. Who did it for whom is only for those with the right to see it.
+- The documents of many tasks can be read at once.
 - The sidebar counts what waits for a person, and the dashboard and the page of
   a task show the runs that work now, what they said last and whether they are
   silent.

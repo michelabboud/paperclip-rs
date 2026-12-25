@@ -757,3 +757,6 @@
 - 2026-12-25 — P05 and P06 landed (5034e0c): the counts in the sidebar, the runs
   that work now, how it stands with a task. Accepted in review. All tests pass
   but the 7 old ledger pins.
+- 2026-12-25 — P29 and P32 landed (1c906ab): the audit of actions and its export,
+  the documents of many tasks. Accepted in review. All tests pass but the 7 old
+  ledger pins.
