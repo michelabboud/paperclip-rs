@@ -1137,9 +1137,14 @@ mod tests {
         };
         assert_eq!(agents(&told), agents(&again));
         assert_eq!(agents(&told)[0][3], "Leads: all");
-        for path in ["agents/bob/AGENTS.md", "agents/ada/docs/how.md", COMPANY] {
+        for path in ["agents/bob/AGENTS.md", "agents/ada/docs/how.md"] {
             assert_eq!(files[path], again["files"][path]);
         }
+        // No two companies have one name.
+        let company = files[COMPANY].as_str().unwrap();
+        let company = company.replace("\"Moon\"", "\"Moon (2)\"");
+        let company = company.replace("\"moon\"", "\"moon-2\"");
+        assert_eq!(again["files"][COMPANY], company);
         let pictures = |told: &Value| told["files"][AGENT_OF_ADA].as_str().unwrap().to_owned();
         assert_ne!(pictures(&told), pictures(&again));
         assert!(!pictures(&told).contains(OLD));
