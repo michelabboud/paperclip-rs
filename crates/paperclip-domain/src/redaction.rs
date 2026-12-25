@@ -379,17 +379,30 @@ fn quoted_end(bytes: &[u8], from: usize, quote: u8, slashes: usize) -> Option<us
     None
 }
 
+/// How a shell writes an apostrophe in a text in apostrophes, also within JSON.
+const APOSTROPHES: [&[u8]; 4] = [br"'\''", br#"'"'"'"#, br"'\\''", br#"'\"'\"'"#];
+
 /// Where a value ends that goes on after its quotes, as a shell joins what is
 /// written without a space between. `end` is where the first part ends.
-fn joined_end(bytes: &[u8], end: usize) -> Option<usize> {
-    let (_, _, after) = quote_at(bytes, end)?;
+fn joined_end(bytes: &[u8], mut end: usize) -> usize {
+    while let Some(joint) = APOSTROPHES.iter().find(|&&j| bytes[end..].starts_with(j)) {
+        let Some(next) = quoted_end(bytes, end + joint.len(), b'\'', 0) else {
+            break;
+        };
+        end = next;
+    }
+    let Some((_, _, after)) = quote_at(bytes, end) else {
+        return end;
+    };
     let is_quote = |b: u8| matches!(b, b'"' | b'\'' | b'\\');
     let is_end =
         |b: u8| is_whitespace_byte(b) || matches!(b, b',' | b';' | b':' | b'}' | b']' | b')');
-    // More quotes can end the text around it.
-    let next = bytes[after..].iter().find(|&&b| !is_quote(b))?;
-    if is_end(*next) {
-        return None;
+    // More quotes can end the text around it, and so can a new line in JSON.
+    let quotes = bytes[after..].iter().take_while(|&&b| is_quote(b)).count();
+    let next = after + quotes;
+    let is_line = bytes[next - 1] == b'\\' && matches!(bytes.get(next), Some(b'n' | b'r' | b't'));
+    if is_line || bytes.get(next).is_none_or(|&b| is_end(b)) {
+        return end;
     }
     let rest = bytes[after..]
         .iter()
@@ -398,7 +411,7 @@ fn joined_end(bytes: &[u8], end: usize) -> Option<usize> {
     while last > after && (is_quote(bytes[last - 1]) || is_end(bytes[last - 1])) {
         last -= 1;
     }
-    Some(last)
+    last
 }
 
 /// Replace the value of every credential-shaped `key=value` /
@@ -433,6 +446,11 @@ fn redact_key_values(text: &str) -> String {
             pos += 1;
         }
         if let Some((quote, slashes, start)) = quote_at(bytes, pos) {
+            if !is_text_credential_key(&text[key_start..key_end]) {
+                // There can be one within.
+                i = start;
+                continue;
+            }
             let end = quoted_end(bytes, start, quote, slashes).or_else(|| {
                 // Cut off. What is left of the line belongs to it.
                 let rest = &bytes[start..];
@@ -440,9 +458,11 @@ fn redact_key_values(text: &str) -> String {
                 closed.map(|_| start + line.count())
             });
             if let Some(end) = end {
-                let joined = joined_end(bytes, end).filter(|_| closed.is_none());
-                let end = joined.unwrap_or(end);
-                if end > start && is_text_credential_key(&text[key_start..key_end]) {
+                let end = match closed {
+                    Some(_) => end,
+                    None => joined_end(bytes, end),
+                };
+                if end > start {
                     out.push_str(&text[last..start]);
                     out.push_str(REDACTED);
                     last = end;
@@ -692,6 +712,14 @@ mod tests {
                 "PASSWORD='***REDACTED***' next",
             ),
             (
+                r#"password='ab;c'"'"';d e' next"#,
+                "password='***REDACTED***' next",
+            ),
+            (
+                r#"{"said":"password=\"abcd\"\nnext","n":1}"#,
+                r#"{"said":"password=\"***REDACTED***\"\nnext","n":1}"#,
+            ),
+            (
                 r#"password=""hunter2345 password="foo"barbaz1, ok"#,
                 r#"password="***REDACTED*** password="***REDACTED***, ok"#,
             ),
@@ -742,6 +770,16 @@ mod tests {
         ] {
             assert_eq!(redact_text(plain), plain);
         }
+    }
+
+    #[test]
+    fn a_long_text_without_spaces_takes_no_longer() {
+        let began = std::time::Instant::now();
+        for part in ["a='b'", "password='b'", "a=\"", "token=\\\"", "a='b'\\''"] {
+            let text = part.repeat(512 * 1024 / part.len());
+            assert!(!redact_text(&text).is_empty());
+        }
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
     }
 
     #[test]

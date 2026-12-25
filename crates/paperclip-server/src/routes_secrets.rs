@@ -1726,7 +1726,7 @@ pub(crate) async fn agent_me_secret_value(
             return Err(ApiError::internal(err.to_string()));
         }
     };
-    run_secrets::add(ctx.actor.run_id, &value);
+    run_secrets::add(ctx.actor.run_id, &value)?;
     record_secret_access_event(&state.store, event).await;
     state
         .store
@@ -4347,7 +4347,7 @@ async fn create_secret_proposal_handler(
             "Secret value must be at most {PROPOSAL_MAX_VALUE_BYTES} bytes"
         )));
     }
-    run_secrets::add(ctx.actor.run_id, value);
+    run_secrets::add(ctx.actor.run_id, value)?;
     let key_source = body
         .get("key")
         .and_then(Value::as_str)

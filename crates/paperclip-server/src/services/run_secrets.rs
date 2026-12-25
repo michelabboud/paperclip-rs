@@ -8,13 +8,10 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use paperclip_domain::redaction::{REDACTED, redact_text};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default)]
-struct Secrets {
-    /// The longest first, as one may be a part of another.
-    all: Arc<[String]>,
-    /// There are more than are kept.
-    is_full: bool,
-}
+use crate::error::ApiError;
+
+/// The longest first, as one may be a part of another.
+type Secrets = Arc<[String]>;
 
 static KNOWN: LazyLock<Mutex<HashMap<Uuid, Secrets>>> = LazyLock::new(Mutex::default);
 
@@ -35,11 +32,12 @@ impl Drop for Kept {
 /// Shorter ones are parts of ordinary words.
 const SHORTEST: usize = 4;
 
-/// So much of what a run gets or makes itself is kept, as each piece of its
-/// output is searched for all of it.
-const MOST: usize = 1024 * 1024;
+/// A run gets and makes no more, as each piece of its output is searched for all
+/// of them.
+const MOST_BYTES: usize = 1024 * 1024;
+const MOST: usize = 1_000;
 
-fn sorted(secrets: impl Iterator<Item = String>) -> Arc<[String]> {
+fn sorted(secrets: impl Iterator<Item = String>) -> Secrets {
     // Programs print them without the end of the line.
     let secrets = secrets.map(|secret| secret.trim().to_owned());
     let mut secrets: Vec<_> = secrets.filter(|one| one.len() >= SHORTEST).collect();
@@ -51,29 +49,30 @@ fn sorted(secrets: impl Iterator<Item = String>) -> Arc<[String]> {
 /// Know these secrets of a run until the answer is dropped.
 #[must_use]
 pub(crate) fn keep(run: Uuid, given: Vec<String>) -> Kept {
-    let all = sorted(given.into_iter());
-    let is_full = false;
-    known().insert(run, Secrets { all, is_full });
+    known().insert(run, sorted(given.into_iter()));
     Kept(run)
 }
 
-/// A run that works got one more, or made it itself.
-pub(crate) fn add(run: Uuid, secret: &str) {
+/// A run that works gets one more, or makes it itself. Refused when it has too
+/// many: what is not known could be shown.
+pub(crate) fn add(run: Uuid, secret: &str) -> Result<(), ApiError> {
     let mut known = known();
     let Some(had) = known.get_mut(&run) else {
-        return;
+        return Ok(());
     };
     let secret = secret.trim();
-    if had.all.iter().any(|one| one == secret) {
-        return;
+    if had.iter().any(|one| one == secret) {
+        return Ok(());
     }
-    let size: usize = had.all.iter().map(String::len).sum();
-    if size + secret.len() > MOST {
-        had.is_full = true;
-        return;
+    let size: usize = had.iter().map(String::len).sum();
+    if had.len() >= MOST || size + secret.len() > MOST_BYTES {
+        return Err(ApiError::too_many_requests(
+            "This run has used too many secrets. Another run can go on.",
+        ));
     }
     let more = std::iter::once(secret.to_owned());
-    had.all = sorted(had.all.iter().cloned().chain(more));
+    *had = sorted(had.iter().cloned().chain(more));
+    Ok(())
 }
 
 fn replaced(secrets: &[String], text: String) -> String {
@@ -89,18 +88,14 @@ fn replaced(secrets: &[String], text: String) -> String {
 /// This text without the secrets of a run, as far as they are known.
 pub(crate) fn without(run: Uuid, text: String) -> String {
     let secrets = known().get(&run).cloned().unwrap_or_default();
-    replaced(&secrets.all, text)
+    replaced(&secrets, text)
 }
 
 /// What a run wrote, without its secrets and what looks like one. Nothing when
-/// this server does not know them all, as it did not start the run or there are
-/// too many.
+/// this server does not know them, as it did not start the run.
 pub(crate) fn hide(run: Uuid, text: &str) -> Option<String> {
     let secrets = known().get(&run).cloned()?;
-    if secrets.is_full {
-        return None;
-    }
-    Some(redact_text(&replaced(&secrets.all, text.to_owned())))
+    Some(redact_text(&replaced(&secrets, text.to_owned())))
 }
 
 #[cfg(test)]
@@ -120,13 +115,13 @@ mod tests {
             shown,
             format!("It said {REDACTED}, then {REDACTED}, and {REDACTED}.")
         );
-        add(run, "pear-tree-7");
+        add(run, "pear-tree-7").unwrap();
         assert_eq!(
             without(run, "A pear-tree-7".into()),
             format!("A {REDACTED}")
         );
         // Nobody knows what another one was given.
-        add(other, "plum-tree-42");
+        add(other, "plum-tree-42").unwrap();
         assert_eq!(hide(other, said), None);
         assert_eq!(without(other, said.into()), said);
         drop(kept);
@@ -134,16 +129,17 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_too_many_secrets_says_nothing() {
+    fn a_run_gets_only_so_many() {
         let run = Uuid::now_v7();
-        let _kept = keep(run, vec!["plum-tree-42".into()]);
-        let half = MOST / 2;
-        add(run, &"a".repeat(half));
+        let _kept = keep(run, Vec::new());
+        let half = MOST_BYTES / 2;
+        assert!(add(run, &"a".repeat(half)).is_ok());
+        assert!(add(run, &"b".repeat(half)).is_ok());
+        assert!(add(run, "plum-tree-42").is_err());
         // The same again is not more.
-        add(run, &"a".repeat(half));
-        assert!(hide(run, "Hm.").is_some());
-        add(run, &"b".repeat(half));
-        assert_eq!(hide(run, "Hm."), None);
-        assert_eq!(without(run, "plum-tree-42".into()), REDACTED);
+        assert!(add(run, &"a".repeat(half)).is_ok());
+
+        let _kept = keep(run, (0..MOST).map(|n| format!("secret-{n}")).collect());
+        assert!(add(run, "plum-tree-42").is_err());
     }
 }
