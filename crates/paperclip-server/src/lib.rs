@@ -141,7 +141,9 @@ pub mod routes_skills;
 pub mod routes_status_cards;
 pub mod routes_status_reports;
 pub mod routes_summary_slots;
+pub mod routes_task_claims;
 pub mod routes_task_documents;
+pub mod routes_task_handling;
 pub mod routes_task_moves;
 pub mod routes_task_watchdogs;
 pub mod routes_task_workspace;
@@ -464,6 +466,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_program_identity::routes())
         .merge(routes_program_events::routes())
         .merge(routes_program_labels::routes())
+        .merge(routes_task_claims::routes())
+        .merge(routes_task_handling::routes())
         .merge(routes_program_posts::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
@@ -1776,6 +1780,48 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/kv-labels",
         &["patch"],
         "Change the labels of a task that have values",
+    ),
+    (
+        "/api/companies/{companyId}/tasks/claim",
+        &["post"],
+        "Take a task that is free for a while",
+    ),
+    (
+        "/api/issues/{id}/claim/renew",
+        &["post"],
+        "Have a task for longer",
+    ),
+    (
+        "/api/issues/{id}/claim/release",
+        &["post"],
+        "Give a task back so that others can take it",
+    ),
+    (
+        "/api/issues/{id}/claim/complete",
+        &["post"],
+        "Say that a task is done",
+    ),
+    (
+        "/api/issues/{id}/claim/fail",
+        &["post"],
+        "Say why a task could not be done",
+    ),
+    (
+        "/api/issues/{id}/handoff",
+        &["post"],
+        "Have others go on with a task",
+    ),
+    (
+        "/api/issues/{id}/assign",
+        &["post"],
+        "Give a task to an agent, or take it back",
+    ),
+    ("/api/issues/{id}/cancel", &["post"], "Cancel a task"),
+    ("/api/issues/{id}/reopen", &["post"], "Reopen a task"),
+    (
+        "/api/issues/{id}/dependencies",
+        &["get", "post"],
+        "Which tasks a task waits for",
     ),
     (
         "/api/issues/{id}/watchdog",

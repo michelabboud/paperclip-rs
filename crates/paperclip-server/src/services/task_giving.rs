@@ -75,7 +75,7 @@ async fn is_for_its_person(
     })
 }
 
-fn refuse_to_reach() -> ApiError {
+pub(crate) fn refuse_to_reach() -> ApiError {
     ApiError::forbidden(
         "A run that is not trusted can change only its own task and give work to nobody else",
     )
@@ -130,7 +130,9 @@ pub(crate) async fn may_change(
     require_trust(state, actor, company, place, refuse_to_reach).await?;
     // Whoever works on it would not learn of it, and lose what they do.
     // A task says that it is in progress also when no run is there any more.
-    if store.is_worked_on(company, task.id, *run_id).await? {
+    if store.is_worked_on(company, task.id, *run_id).await?
+        || store.is_claimed_by_other(task.id, *agent_id).await?
+    {
         return Err(ApiError::conflict(
             "Another agent works on this task now. Say on the task what should be done instead.",
         ));
@@ -237,6 +239,10 @@ pub(crate) enum Given<'a> {
     },
 }
 
+fn has_somebody(task: &Issue) -> bool {
+    task.assignee_agent_id.is_some() || task.assignee_user_id.is_some()
+}
+
 /// Whether a task can be given to an agent or a person.
 pub(crate) async fn may_give(
     state: &AppState,
@@ -292,7 +298,17 @@ pub(crate) async fn may_give(
     {
         return Err(refuse_to_act_for_another());
     }
-    if to_agent == Some(*agent_id) || (to_agent.is_none() && to_person.is_none()) {
+    if to_agent.is_none() && to_person.is_none() {
+        // What nobody has, anybody can take, and does what it says there.
+        return match given {
+            Given::Task(task) if has_somebody(task) => {
+                let place = (task.id, task.project_id);
+                require_trust(state, actor, company, place, refuse_to_reach).await
+            }
+            _ => Ok(()),
+        };
+    }
+    if to_agent == Some(*agent_id) {
         return Ok(());
     }
     let (task, below, project) = match given {

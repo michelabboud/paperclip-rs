@@ -18,7 +18,8 @@ count as other changes of tasks do.
 - **AL-b** Answers wake agents and put tasks back to work as other comments do. In TS those of programs do not.
 - **AL-g** What an agent without trust says is marked in the log, and agents that are not to read it are told only that something was said. In TS
   its words are in the log for all.
-- **AL-c** An answer by a key that may not `write` leaves a task that is closed or blocked as it is. Files, `reopen`, `resume` and `interrupt` need a key that may also `write`.
+- **AL-c** An answer by a key that may not `write` leaves the state of a task that is closed or blocked as it is, though
+  the agent of a blocked one still hears of it. Files, `reopen`, `resume` and `interrupt` need a key that may also `write`.
 - **AL-d** The log forgets what a comment said when it is deleted, and tells what it says when it is changed. In TS it keeps the first text.
 - **AL-e** A change of labels that changes nothing is not told.
 - **AL-f** A task can have 64 labels with values, also by several changes.

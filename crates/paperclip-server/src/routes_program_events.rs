@@ -23,7 +23,7 @@ use crate::routes_program_posts::{asked, wrong};
 use crate::services::program_followers::{Follower, event_view};
 
 const USUAL_WAIT: Duration = Duration::from_secs(30);
-const LONGEST_WAIT: Duration = Duration::from_secs(120);
+pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(120);
 /// So that nothing on the way takes a quiet stream for a dead one.
 const SIGN_OF_LIFE: Duration = Duration::from_secs(25);
 
@@ -34,7 +34,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// A time as people write it: `30s`, `1.5m` (TS `parseDurationMs`).
-fn duration(said: &str) -> Option<f64> {
+pub(crate) fn duration(said: &str) -> Option<f64> {
     let said = said.trim().to_ascii_lowercase();
     let end = said.find(|c: char| c.is_ascii_alphabetic())?;
     let (count, unit) = (said[..end].trim_end(), &said[end..]);

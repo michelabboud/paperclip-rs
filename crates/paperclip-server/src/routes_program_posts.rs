@@ -167,12 +167,14 @@ pub(crate) fn event_actor(caller: &Caller, program: &Program) -> EventActor {
     let profile = program.profile.clone();
     match &program.agent {
         Some((id, name)) => EventActor {
+            is_system: false,
             is_agent: true,
             id: Some(id.to_string()),
             name: Some(name.clone()),
             profile,
         },
         None => EventActor {
+            is_system: false,
             is_agent: false,
             id: Some(board_user_id(&caller.actor)),
             name: None,
@@ -296,7 +298,7 @@ async fn file(
     .await
 }
 
-async fn filed_view(
+pub(crate) async fn filed_view(
     state: &AppState,
     caller: &Caller,
     company: Uuid,
@@ -359,6 +361,12 @@ fn view(company: Uuid, task: &ProgramTask, last: i64) -> Value {
         "kvLabels": task.labels,
         "tagLabels": task.tags,
         "blocks": [],
+        "claimEpoch": task.claim.epoch,
+        "claimAttemptCount": task.claim.attempts,
+        "claimHolderAgentId": task.claim.agent,
+        "claimHolderUserId": task.claim.user,
+        "claimHolderProfile": task.claim.profile,
+        "claimLeaseExpiresAt": task.claim.expires_at,
         "resultSchemaRef": null,
         "isPassivePost": task.scope == "channel" && task.status == "backlog" && nobody,
         "cursor": event_cursor(task.seq.unwrap_or(last)),

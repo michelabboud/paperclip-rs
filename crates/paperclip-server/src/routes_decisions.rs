@@ -2483,6 +2483,8 @@ async fn decide_inner(
         .store
         .settle_decision_execution(decision_id, aggregate, &settle_metadata)
         .await?;
+    // It can have said something on a task.
+    state.log_bell.ring(company_id);
     deliver_decision_continuation(state, decision_id).await;
     fresh_outcome(state, decision_id).await
 }

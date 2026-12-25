@@ -315,9 +315,11 @@ async fn respond(
         // It can be turned off meanwhile.
         if let Some(text) = &outcome.text
             && experimental_setting(&state, FEATURE).await
-            && let Err(err) = store.show_fast(&run, &opened, &redact_text(text)).await
         {
-            tracing::warn!(%id, %err, "a fast response is not shown");
+            match store.show_fast(&run, &opened, &redact_text(text)).await {
+                Ok(_) => state.log_bell.ring(run.request.company),
+                Err(err) => tracing::warn!(%id, %err, "a fast response is not shown"),
+            }
         }
         let end = Settled {
             is_answered: outcome.text.is_some(),

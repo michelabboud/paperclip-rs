@@ -12,7 +12,7 @@ use sqlx::any::AnyRow;
 use uuid::Uuid;
 
 use super::board_events::{EventActor, NewEvent, append_on, told};
-use super::channels::{ChannelRefused, ChannelUser, channel_for_post_on};
+use super::channels::{Channel, ChannelRefused, ChannelUser, channel_for_post_on};
 use super::issue_privacy::{private_by_channel_on, subject_scope};
 use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
 use super::{
@@ -85,10 +85,9 @@ pub(crate) async fn file_on(
     let stamp = fmt_time(now());
     let (key, digest) = post.once.clone().unzip();
     sqlx::query(
-        "UPDATE issues SET channel_id = ?, scope = ?, kv_labels = ?, created_by_profile = ?, \
+        "UPDATE issues SET scope = ?, kv_labels = ?, created_by_profile = ?, \
          origin_id = ?, origin_fingerprint = COALESCE(?, origin_fingerprint) WHERE id = ?",
     )
-    .bind(channel.id.to_string())
     .bind(if post.on_board { "board" } else { "channel" })
     .bind(json!(post.labels).to_string())
     .bind(post.actor.profile.clone())
@@ -97,25 +96,9 @@ pub(crate) async fn file_on(
     .bind(id.to_string())
     .execute(&mut *conn)
     .await?;
-    if channel.is_private {
-        private_by_channel_on(conn, id, creator).await?;
-        if let Some(agent) = new.assignee_agent_id {
-            let scope = subject_scope("agent", &agent.to_string())?;
-            let ids = BTreeSet::from([id]);
-            let readable = readable_issue_ids_on(conn, company, &scope, &ids).await?;
-            if readable.is_empty() {
-                return Err(StoreError::Conflict(
-                    "The agent is no member of this private channel".to_owned(),
-                ));
-            }
-        }
-    }
+    let agent = new.assignee_agent_id;
+    put_in_channel_on(conn, (company, id), &channel, agent, creator).await?;
     let tags = tag_on(conn, company, id, &post.tags, &stamp).await?;
-    sqlx::query("UPDATE channels SET last_activity_at = ? WHERE id = ?")
-        .bind(stamp)
-        .bind(channel.id.to_string())
-        .execute(&mut *conn)
-        .await?;
 
     let is_task = status == IssueStatus::Todo;
     let is_ready = is_task && new.assignee_agent_id.is_none() && new.assignee_user_id.is_none();
@@ -156,6 +139,40 @@ pub(crate) async fn file_on(
         };
         append_on(conn, company, &post.actor, event).await?;
     }
+    Ok(())
+}
+
+/// Have a task in a channel, which its agent has to be able to read then.
+pub(crate) async fn put_in_channel_on(
+    conn: &mut AnyConnection,
+    (company, task): (Uuid, Uuid),
+    channel: &Channel,
+    agent: Option<Uuid>,
+    by: &IssueCreator,
+) -> StoreResult<()> {
+    sqlx::query("UPDATE issues SET channel_id = ? WHERE id = ?")
+        .bind(channel.id.to_string())
+        .bind(task.to_string())
+        .execute(&mut *conn)
+        .await?;
+    if channel.is_private {
+        private_by_channel_on(conn, task, by).await?;
+        if let Some(agent) = agent {
+            let scope = subject_scope("agent", &agent.to_string())?;
+            let ids = BTreeSet::from([task]);
+            let readable = readable_issue_ids_on(conn, company, &scope, &ids).await?;
+            if readable.is_empty() {
+                return Err(StoreError::Conflict(
+                    "The agent is no member of this private channel".to_owned(),
+                ));
+            }
+        }
+    }
+    sqlx::query("UPDATE channels SET last_activity_at = ? WHERE id = ?")
+        .bind(fmt_time(now()))
+        .bind(channel.id.to_string())
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -230,6 +247,18 @@ pub struct ThreadQuery {
     pub limit: i64,
 }
 
+/// Who took a task, if anybody has it. The secret is not told.
+#[derive(Debug, Clone, Default)]
+pub struct TaskClaim {
+    /// One more each time that it is taken.
+    pub epoch: i64,
+    pub attempts: i64,
+    pub agent: Option<Uuid>,
+    pub user: Option<String>,
+    pub profile: Option<String>,
+    pub expires_at: Option<String>,
+}
+
 /// A task as programs see it.
 #[derive(Debug, Clone)]
 pub struct ProgramTask {
@@ -246,6 +275,8 @@ pub struct ProgramTask {
     pub assignee_user: Option<String>,
     pub profile: Option<String>,
     pub labels: Value,
+    /// Who has it for now, and until when.
+    pub claim: TaskClaim,
     pub tags: Vec<String>,
     /// Those that are not done.
     pub blockers: Vec<Uuid>,
@@ -315,6 +346,14 @@ fn program_task(row: &AnyRow) -> StoreResult<ProgramTask> {
         assignee_user: opt_text(row, "assignee_user_id")?,
         profile: opt_text(row, "created_by_profile")?,
         labels: json_text(row, "kv_labels")?,
+        claim: TaskClaim {
+            epoch: int(row, "claim_epoch")?,
+            attempts: int(row, "claim_attempt_count")?,
+            agent: opt_uuid(row, "claim_holder_agent_id")?,
+            user: opt_text(row, "claim_holder_user_id")?,
+            profile: opt_text(row, "claim_holder_profile")?,
+            expires_at: opt_text(row, "claim_lease_expires_at")?,
+        },
         tags: Vec::new(),
         blockers: Vec::new(),
         seq: (seq > 0).then_some(seq),
@@ -327,6 +366,8 @@ fn program_task(row: &AnyRow) -> StoreResult<ProgramTask> {
 
 const TASK: &str = "SELECT i.id, i.identifier, i.title, i.description, i.status, i.scope, \
      i.priority, i.channel_id, zc.path AS channel_path, i.project_id, i.assignee_agent_id, \
+     i.claim_epoch, i.claim_attempt_count, i.claim_holder_agent_id, i.claim_holder_user_id, \
+     i.claim_holder_profile, i.claim_lease_expires_at, \
      i.assignee_user_id, i.created_by_profile, i.kv_labels, i.created_at, i.updated_at, \
      COALESCE((SELECT MAX(e.seq) FROM board_events e WHERE e.issue_id = i.id), 0) AS seq, \
      (SELECT COUNT(*) FROM issue_comments m WHERE m.issue_id = i.id AND m.deleted_at IS NULL) \
@@ -336,6 +377,30 @@ const TASK: &str = "SELECT i.id, i.identifier, i.title, i.description, i.status,
 /// Where the value of a label is. Its name has no quotes, which is checked.
 fn label_path(name: &str) -> String {
     format!("$.\"{name}\"")
+}
+
+/// That a task `i` has these labels.
+pub(crate) fn label_conditions(labels: &[LabelFilter], sql: &mut String, binds: &mut Vec<String>) {
+    for label in labels {
+        match label {
+            LabelFilter::Has(name) => {
+                sql.push_str(
+                    " AND (JSON_TYPE(i.kv_labels, ?) IS NOT NULL OR EXISTS (SELECT 1 \
+                         FROM issue_labels il JOIN labels l ON l.id = il.label_id \
+                         WHERE il.issue_id = i.id AND l.name = ?))",
+                );
+                binds.extend([label_path(name), name.clone()]);
+            }
+            LabelFilter::Is(name, values) => {
+                sql.push_str(&format!(
+                    " AND JSON_EXTRACT(i.kv_labels, ?) IN ({})",
+                    vec!["?"; values.len()].join(", ")
+                ));
+                binds.push(label_path(name));
+                binds.extend(values.iter().cloned());
+            }
+        }
+    }
 }
 
 /// What was filed before with a key, if anything was.
@@ -426,26 +491,7 @@ impl Store {
             ));
             binds.extend(query.statuses.iter().map(|one| one.as_str().to_owned()));
         }
-        for label in &query.labels {
-            match label {
-                LabelFilter::Has(name) => {
-                    sql.push_str(
-                        " AND (JSON_TYPE(i.kv_labels, ?) IS NOT NULL OR EXISTS (SELECT 1 \
-                         FROM issue_labels il JOIN labels l ON l.id = il.label_id \
-                         WHERE il.issue_id = i.id AND l.name = ?))",
-                    );
-                    binds.extend([label_path(name), name.clone()]);
-                }
-                LabelFilter::Is(name, values) => {
-                    sql.push_str(&format!(
-                        " AND JSON_EXTRACT(i.kv_labels, ?) IN ({})",
-                        marks(values.len())
-                    ));
-                    binds.push(label_path(name));
-                    binds.extend(values.iter().cloned());
-                }
-            }
-        }
+        label_conditions(&query.labels, &mut sql, &mut binds);
         match &query.after {
             None => {}
             Some(ThreadsAfter::Event(seq)) => {

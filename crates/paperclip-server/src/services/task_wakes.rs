@@ -46,6 +46,8 @@ fn worker(task: &Issue) -> Option<Uuid> {
 
 /// A new task.
 pub(crate) async fn created(state: &AppState, actor: &Actor, task: &Issue) {
+    // Also for who waits for a task to take.
+    state.log_bell.ring(task.company_id);
     if let Some(agent) = worker(task) {
         assigned(state, actor, task, agent, "create").await;
     }
@@ -53,6 +55,13 @@ pub(crate) async fn created(state: &AppState, actor: &Actor, task: &Issue) {
 
 /// A task somebody changed, which was `before` until then.
 pub(crate) async fn changed(state: &AppState, actor: &Actor, before: &Issue, after: &Issue) {
+    if before.status != IssueStatus::Done
+        && after.status == IssueStatus::Done
+        && let Err(err) = state.store.tell_freed(after.company_id, after.id).await
+    {
+        tracing::warn!(%err, issue = %after.id, "the log does not tell which tasks can begin");
+    }
+    state.log_bell.ring(after.company_id);
     if let Err(err) = tell_others(state, actor, before, after).await {
         tracing::warn!(%err, issue = %after.id, "nobody was woken for what a change of a task means");
     }
@@ -94,6 +103,7 @@ pub(crate) async fn changed(state: &AppState, actor: &Actor, before: &Issue, aft
 
 /// Somebody took away what a task had to wait for.
 pub(crate) async fn let_go(state: &AppState, actor: &Actor, task: &Issue) {
+    state.log_bell.ring(task.company_id);
     let Some(agent) = worker(task) else { return };
     let why = json!({
         "wakeReason": "issue_blockers_resolved",

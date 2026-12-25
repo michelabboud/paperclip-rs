@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use paperclip_db::board_events::{BoardEvent, EventPage, EventQuery, event_cursor, event_seq};
+use paperclip_db::board_events::{
+    BoardEvent, COMMENT_WORDS, EventPage, EventQuery, event_cursor, event_seq,
+};
 use paperclip_db::channel_posts::LabelFilter;
 use paperclip_db::resource_visibility::ReadScope;
 use serde_json::{Value, json};
@@ -75,6 +77,70 @@ impl LogBell {
     pub(crate) fn ring(&self, company: Uuid) {
         // It is an error when nobody listens.
         let _ = self.0.send(company);
+    }
+
+    pub(crate) fn listen(&self, company: Uuid) -> Rings {
+        Rings {
+            company,
+            all: self.0.subscribe(),
+        }
+    }
+}
+
+/// The rings for one company from when it was asked for them.
+pub(crate) struct Rings {
+    company: Uuid,
+    all: broadcast::Receiver<Uuid>,
+}
+
+impl Rings {
+    /// Until it is worth looking again.
+    pub(crate) async fn rung(&mut self) {
+        let company = self.company;
+        let rings = &mut self.all;
+        let heard = async {
+            loop {
+                match rings.recv().await {
+                    Ok(other) if other != company => {}
+                    Ok(_) | Err(RecvError::Lagged(_)) => return,
+                    // The server ends.
+                    Err(RecvError::Closed) => std::future::pending().await,
+                }
+            }
+        };
+        // Either way they look.
+        let _ = tokio::time::timeout(LOOK_AGAIN, heard).await;
+        // One look is for all rings so far.
+        while self.all.try_recv().is_ok() {}
+    }
+}
+
+/// Somebody who waits for something, with what they came. It is checked again
+/// at each look, as a key can be taken back meanwhile.
+pub(crate) struct Standing {
+    state: AppState,
+    parts: Parts,
+    company: Uuid,
+    /// What they do.
+    action: &'static str,
+}
+
+impl Standing {
+    pub(crate) fn new(state: AppState, parts: Parts, company: Uuid, action: &'static str) -> Self {
+        Self {
+            state,
+            parts,
+            company,
+            action,
+        }
+    }
+
+    /// Who they are now, if they still may do that at all.
+    pub(crate) async fn now(&self) -> Result<(Caller, Program), ApiError> {
+        let mut parts = self.parts.clone();
+        let caller = Caller::from_request_parts(&mut parts, &self.state).await?;
+        let program = (caller.known(&self.state, self.company, Some(self.action))).await?;
+        Ok((caller, program))
     }
 }
 
@@ -188,14 +254,12 @@ pub(crate) fn event_view(company: Uuid, event: &BoardEvent) -> Value {
 
 /// Somebody who follows the log of a company.
 pub(crate) struct Follower {
-    state: AppState,
-    /// With what they came. It is checked again at each look.
-    parts: Parts,
+    standing: Standing,
     pub(crate) company: Uuid,
     wanted: Wanted,
     /// All up to this one was looked at.
     pub(crate) seen: i64,
-    rings: broadcast::Receiver<Uuid>,
+    rings: Rings,
 }
 
 impl Follower {
@@ -207,10 +271,9 @@ impl Follower {
         asked: &BTreeMap<String, Vec<String>>,
     ) -> Result<Self, ApiError> {
         // First, so that nothing is added unheard after the first look.
-        let rings = state.log_bell.0.subscribe();
+        let rings = state.log_bell.listen(company);
         let mut follower = Self {
-            state,
-            parts,
+            standing: Standing::new(state, parts, company, "events.read"),
             company,
             wanted: Wanted::default(),
             seen: 0,
@@ -220,7 +283,7 @@ impl Follower {
         follower.wanted = Wanted::of(asked)?;
         let after = asked.get("after").and_then(|all| all.first());
         follower.seen = match after.map(|after| after.trim()) {
-            None | Some("") => follower.state.store.last_event(company).await?,
+            None | Some("") => follower.standing.state.store.last_event(company).await?,
             Some(after) => event_seq(after).ok_or_else(|| {
                 let why = "Invalid cursor: expected evt_ and a number, such as evt_12";
                 wrong(why)
@@ -231,10 +294,7 @@ impl Follower {
 
     /// What they may read now, if they still may at all.
     async fn allowed(&self) -> Result<(Actor, Program, ReadScope), ApiError> {
-        let mut parts = self.parts.clone();
-        let caller = Caller::from_request_parts(&mut parts, &self.state).await?;
-        let action = Some("events.read");
-        let program = caller.known(&self.state, self.company, action).await?;
+        let (caller, program) = self.standing.now().await?;
         let scope = require_read_scope(&caller.actor)?;
         Ok((caller.actor, program, scope))
     }
@@ -243,7 +303,8 @@ impl Follower {
     pub(crate) async fn look(&mut self) -> Result<EventPage, ApiError> {
         let (actor, program, scope) = self.allowed().await?;
         let query = &self.wanted.query;
-        let store = &self.state.store;
+        let state = &self.standing.state;
+        let store = &state.store;
         let mut page = store
             .events_after(self.company, &scope, self.seen, query)
             .await?;
@@ -255,12 +316,19 @@ impl Follower {
             };
             let is_shown = match shown.get(&task) {
                 Some(is_shown) => *is_shown,
-                None => shows_quarantined(&self.state, &actor, task).await,
+                None => shows_quarantined(state, &actor, task).await,
             };
             shown.insert(task, is_shown);
             if !is_shown {
-                event.payload["body"] = json!(LOW_TRUST_QUARANTINED_BODY);
+                if event.kind == "comment.posted" {
+                    event.payload["body"] = json!(LOW_TRUST_QUARANTINED_BODY);
+                }
                 event.payload["labels"] = json!({});
+                for said in COMMENT_WORDS {
+                    if event.payload.get(said).is_some() {
+                        event.payload[said] = json!(LOW_TRUST_QUARANTINED_BODY);
+                    }
+                }
             }
         }
         page.events.retain(|event| {
@@ -277,22 +345,7 @@ impl Follower {
 
     /// Until it is worth looking again.
     pub(crate) async fn rung(&mut self) {
-        let company = self.company;
-        let rings = &mut self.rings;
-        let heard = async {
-            loop {
-                match rings.recv().await {
-                    Ok(other) if other != company => {}
-                    Ok(_) | Err(RecvError::Lagged(_)) => return,
-                    // The server ends.
-                    Err(RecvError::Closed) => std::future::pending().await,
-                }
-            }
-        };
-        // Either way they look.
-        let _ = tokio::time::timeout(LOOK_AGAIN, heard).await;
-        // One look is for all rings so far.
-        while self.rings.try_recv().is_ok() {}
+        self.rings.rung().await;
     }
 }
 

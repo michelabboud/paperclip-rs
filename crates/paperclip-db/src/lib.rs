@@ -78,6 +78,7 @@ pub mod status_reports;
 pub mod summary_calls;
 pub mod summary_slots;
 pub mod task_blockers;
+pub mod task_claims;
 pub mod task_documents;
 pub mod task_giving;
 pub mod task_monitors;
@@ -809,6 +810,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0167_program_answers",
         include_str!("../migrations/0167_program_answers.sql"),
+    ),
+    (
+        "0168_task_claims",
+        include_str!("../migrations/0168_task_claims.sql"),
     ),
 ];
 
@@ -5232,7 +5237,7 @@ impl Store {
              tree_released_execution_run_id = NULL, execution_locked_at = ?, \
              started_at = COALESCE(started_at, ?), updated_at = ? \
              WHERE id = ? AND company_id = ? AND assignee_agent_id = ? AND assignee_user_id IS NULL \
-             AND checkout_run_id IS NULL AND execution_run_id IS NULL \
+             AND checkout_run_id IS NULL AND execution_run_id IS NULL AND claim_token_hash IS NULL \
              AND (tree_released_execution_run_id IS NULL OR tree_released_execution_run_id = ?) \
              AND (status IN ('backlog', 'todo', 'blocked', 'in_progress') OR (status = 'in_review' AND ? = 1)) \
              AND EXISTS (SELECT 1 FROM heartbeat_runs WHERE id = ? AND company_id = ? AND agent_id = ? \
@@ -5360,15 +5365,35 @@ impl Store {
         self.get_issue(issue_id).await
     }
 
+    /// The same, unless somebody took the task since its claims counted so
+    /// many.
+    pub async fn set_unclaimed_status(
+        &self,
+        issue_id: Uuid,
+        status: IssueStatus,
+        stamp_field: Option<OffsetDateTime>,
+        claims: i64,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        task_claims::refuse_new_claim_on(&mut tx, issue_id, Some(claims)).await?;
+        let stamp = fmt_time(now());
+        Self::write_issue_status(&mut *tx, issue_id, status, stamp_field, &stamp).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// An issue PATCH to cancelled stops the target's active run. The caller
     /// signals the executor after the status and run stop commit together.
+    /// With `claims`, not if somebody took the task since these were so many.
     pub async fn cancel_issue_from_patch(
         &self,
         company_id: Uuid,
         issue_id: Uuid,
         previous_assignee: Option<Uuid>,
+        claims: Option<i64>,
     ) -> StoreResult<Option<Uuid>> {
         let mut tx = self.begin_tree_write(company_id).await?;
+        task_claims::refuse_new_claim_on(&mut tx, issue_id, claims).await?;
         let issue = Self::get_issue_on(&mut *tx, issue_id).await?;
         if issue.company_id != company_id {
             return Err(StoreError::NotFound(format!("issue {issue_id}")));
@@ -16736,6 +16761,8 @@ pub struct IssueUpdate {
     /// Refuse a new assignee if the task has become private meanwhile:
     /// nobody checked whether the caller manages its access.
     pub assign_only_open: bool,
+    /// Refuse it if somebody took the task since its claims counted so many.
+    pub claims: Option<i64>,
     /// Who changes it.
     pub by: IssueCreator,
 }
@@ -17202,6 +17229,7 @@ impl Store {
         let company_id = self.get_issue(id).await?.company_id;
         let mut tx = self.begin_tree_write(company_id).await?;
         let cur = Self::get_issue_on(&mut *tx, id).await?;
+        task_claims::refuse_new_claim_on(&mut tx, id, upd.claims).await?;
         let assignee = upd.assignee_agent_id.flatten();
         Self::validate_same_company_ref_tx(
             &mut tx,

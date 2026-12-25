@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::routes_agent_instructions::said;
 use crate::routes_attachments::{files_in, forget_files};
 use crate::routes_inbox_agent_policy::inbox_target;
 use crate::routes_privacy::note_change;
@@ -389,9 +390,13 @@ fn with_criteria(
 #[serde(rename_all = "camelCase")]
 struct PatchIssueBody {
     title: Option<String>,
+    // With null, there is none from then on.
+    #[serde(default, deserialize_with = "said")]
     description: Option<Option<String>>,
     priority: Option<String>,
+    #[serde(default, deserialize_with = "said")]
     assignee_agent_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "said")]
     assignee_user_id: Option<Option<String>>,
     status: Option<String>,
     visibility: Option<String>,
@@ -424,6 +429,9 @@ struct PatchIssueBody {
     execution_workspace_id: Option<Value>,
     workspace_selection: Option<Value>,
     inherit_execution_workspace_from_issue_id: Option<Value>,
+    /// Only if nobody took the task since its claims counted so many.
+    #[serde(skip)]
+    claims: Option<i64>,
 }
 
 /// Present-null → `Some(None)`; present value → `Some(Some(v))`;
@@ -503,6 +511,9 @@ pub(crate) struct CommentBody {
     /// Whoever says it may do nothing else, so the task stays as it is.
     #[serde(skip)]
     only_says: bool,
+    /// Said by who has the task for now, and shows it.
+    #[serde(skip)]
+    is_on_claim: bool,
 }
 
 /// What programs can say with a comment (P57).
@@ -540,6 +551,15 @@ impl CommentBody {
         Self {
             body: Some(text),
             ..Self::default()
+        }
+    }
+
+    /// What a program says when it ends its work on a task.
+    pub(crate) fn on_claim(text: String, program: ProgramComment, is_on_claim: bool) -> Self {
+        Self {
+            program: Some(program),
+            is_on_claim,
+            ..Self::saying(text)
         }
     }
 }
@@ -773,7 +793,7 @@ pub(crate) async fn sync_issue_title_description(
 }
 
 /// What a task waits for steers other work.
-fn refuse_to_block() -> ApiError {
+pub(crate) fn refuse_to_block() -> ApiError {
     ApiError::forbidden("A run that is not trusted cannot decide what a task waits for")
 }
 
@@ -782,7 +802,7 @@ fn refuse_to_resume() -> ApiError {
 }
 
 /// Refuse what a run without trust may not do to a task.
-async fn require_trust_of(
+pub(crate) async fn require_trust_of(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -1195,6 +1215,22 @@ async fn patch_issue(
     to_the_end(change_issue(state, actor, id, body)).await
 }
 
+/// The same for others that change a task, who say it as people do.
+pub(crate) async fn change_task(
+    state: &AppState,
+    actor: &Actor,
+    id: Uuid,
+    change: Value,
+    claims: Option<i64>,
+) -> Result<(), ApiError> {
+    let change = serde_json::from_value::<PatchIssueBody>(change);
+    let mut change = change.map_err(|err| ApiError::internal(err.to_string()))?;
+    change.claims = claims;
+    change_issue(state.clone(), actor.clone(), id.to_string(), change)
+        .await
+        .map(|_| ())
+}
+
 async fn change_issue(
     state: AppState,
     actor: Actor,
@@ -1432,6 +1468,7 @@ async fn change_issue(
                     assignee_user_id,
                     private,
                     assign_only_open: reassigned && private.is_none() && issue.visibility == "open",
+                    claims: body.claims,
                     by: IssueCreator {
                         wrote: trust.is_some(),
                         trust: trust.flatten(),
@@ -1464,11 +1501,13 @@ async fn change_issue(
         if let Some(blockers) = &blockers {
             task_blockers::save(&state, &actor, &issue, blockers).await?;
         }
+        // To take it from somebody ends their claim, which counts too.
+        let claims = body.claims.filter(|_| !has_other_fields);
         if status == Some(IssueStatus::Cancelled) {
             // The outgoing assignee can still be running after releasing checkout.
             if let Some(run_id) = state
                 .store
-                .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id)
+                .cancel_issue_from_patch(issue.company_id, id, issue.assignee_agent_id, claims)
                 .await?
             {
                 heartbeat::signal_cancel(&run_id);
@@ -1479,11 +1518,16 @@ async fn change_issue(
             } else {
                 None
             };
-            state
-                .store
-                .set_issue_status(id, new_status, stamp)
-                .await
-                .map_err(ApiError::from)?;
+            let store = &state.store;
+            match claims {
+                Some(claims) => {
+                    let set = store.set_unclaimed_status(id, new_status, stamp, claims);
+                    set.await?;
+                }
+                None => {
+                    store.set_issue_status(id, new_status, stamp).await?;
+                }
+            }
         }
         if workspace != TaskWorkspaceChange::default() {
             let store = &state.store;
@@ -2401,9 +2445,16 @@ pub(crate) struct ReadyComment {
     resume: bool,
     interrupt: bool,
     program: Option<ProgramComment>,
+    is_on_claim: bool,
 }
 
 impl ReadyComment {
+    /// An agent without trust says it, so that it is not for all to read.
+    pub(crate) fn is_quarantined(&self) -> bool {
+        let trust = self.trust.source_trust.as_ref();
+        trust.is_some_and(|trust| trust["disposition"] == "quarantined")
+    }
+
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
@@ -2553,7 +2604,15 @@ pub(crate) async fn ready_comment(
         IssueWriteGate::ReadDenied => return Err(ApiError::not_found("issue not found")),
         IssueWriteGate::WriteDenied(message) => return Err(ApiError::forbidden(message)),
     }
-    task_giving::may_reach(state, actor, issue.company_id, Some(issue)).await?;
+    // Work on a task that is theirs for now is no talk on tasks of others.
+    let holds_it = match actor {
+        Actor::Agent { agent_id, .. } => state.store.holds_claim(issue.id, *agent_id).await?,
+        _ => false,
+    };
+    let is_on_claim = body.is_on_claim || holds_it;
+    if !is_on_claim {
+        task_giving::may_reach(state, actor, issue.company_id, Some(issue)).await?;
+    }
     let context = IssueTrustContext {
         issue_id: issue.id,
         company_id: issue.company_id,
@@ -2587,12 +2646,13 @@ pub(crate) async fn ready_comment(
         resume: body.resume,
         interrupt: body.interrupt,
         program: body.program,
+        is_on_claim,
     })
 }
 
 /// Save a comment and have who is to hear it do so. `takes_up` says whether it
 /// puts the task back to work. Returns it as it is shown.
-async fn file_comment(
+pub(crate) async fn file_comment(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -2620,6 +2680,9 @@ pub(crate) async fn tell_of_comment(
     if let Some(program) = &ready.program {
         details["actorProfile"] = json!(program.actor.profile);
         details["internal"] = json!(program.is_internal);
+    }
+    if ready.is_on_claim {
+        details["onClaim"] = json!(true);
     }
     let entity = ("issue", issue.id);
     let (company_id, action) = (issue.company_id, "issue.comment_added");

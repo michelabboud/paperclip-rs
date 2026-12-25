@@ -1048,7 +1048,12 @@ async fn read_mine_facts(
             if !audit_excluded(&activity.action, details.as_ref()) {
                 bump_max(&mut facts.last_audit_at, &activity.created_at);
             }
-            if activity.action == "issue.updated"
+            let moves_on = [
+                "issue.updated",
+                "issue.completed",
+                "issue.claim_poison_blocked",
+            ];
+            if moves_on.contains(&activity.action.as_str())
                 && let Some(details) = &details
                 && let Some(archived) = &facts.archived_at
                 && time_gt(Some(&activity.created_at), Some(archived))
