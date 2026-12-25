@@ -110,6 +110,26 @@ pub const WORKSPACE_ENV: [&str; 10] = [
     "PAPERCLIP_RUNTIME_PRIMARY_URL",
 ];
 
+/// What a run is told of why it runs, in words that are in every text. Not
+/// hidden either.
+pub const WAKE_ENV: [&str; 7] = [
+    "PAPERCLIP_TASK_ID",
+    "PAPERCLIP_ISSUE_WORK_MODE",
+    "PAPERCLIP_WAKE_REASON",
+    "PAPERCLIP_WAKE_COMMENT_ID",
+    "PAPERCLIP_APPROVAL_ID",
+    "PAPERCLIP_APPROVAL_STATUS",
+    "PAPERCLIP_LINKED_ISSUE_IDS",
+];
+
+/// Whether the value of this variable stays in what a run writes. The server
+/// sets these itself, and the home of its user is in the path of most files.
+pub fn is_shown(name: &str) -> bool {
+    [AGENT_HOME_ENV, API_URL_ENV, "HOME"].contains(&name)
+        || WORKSPACE_ENV.contains(&name)
+        || WAKE_ENV.contains(&name)
+}
+
 /// The folder of an agent's own files. Not hidden either.
 pub const AGENT_HOME_ENV: &str = "AGENT_HOME";
 
@@ -127,6 +147,9 @@ pub struct ExecCtx {
     pub config: Value,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// The folder with the skills of the agent, in `.claude/skills`, for
+    /// programs that can be given one. All others are told of it.
+    pub skills: Option<PathBuf>,
     /// Execute timeout; a `timeoutSec` in config takes precedence.
     /// `Duration::ZERO` means "no ctx timeout".
     pub timeout: Duration,
@@ -150,6 +173,7 @@ impl ExecCtx {
             config,
             cwd,
             env: BTreeMap::new(),
+            skills: None,
             timeout: Duration::ZERO,
             prompt: String::new(),
             cancellation: CancellationToken::new(),
@@ -180,7 +204,7 @@ impl ExecCtx {
 
     /// Values that must never appear in log output or result tails:
     /// every ctx env value of at least 4 bytes but the server's own word on
-    /// where the run works ([`WORKSPACE_ENV`]) and its address, plus secret-ish values
+    /// where and why the run works ([`WORKSPACE_ENV`], [`WAKE_ENV`]) and its address, plus secret-ish values
     /// found in `ctx.config` (header values, values under secret-ish
     /// keys, and argv values following secret-ish flags), longest first
     /// so longer secrets are replaced before their prefixes can match.
@@ -188,11 +212,7 @@ impl ExecCtx {
         let mut secrets: Vec<String> = self
             .env
             .iter()
-            .filter(|(key, v)| {
-                let key = key.as_str();
-                let known = [AGENT_HOME_ENV, API_URL_ENV].contains(&key);
-                v.len() >= 4 && !known && !WORKSPACE_ENV.contains(&key)
-            })
+            .filter(|(key, v)| v.len() >= 4 && !is_shown(key))
             .map(|(_, v)| v.clone())
             .collect();
         collect_config_secrets(&self.config, &mut secrets);
@@ -1627,6 +1647,17 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_a_run_works_is_not_hidden_in_what_it_says() {
+        let (id, cwd) = (Uuid::nil(), PathBuf::new());
+        let mut ctx = ExecCtx::new(id, id, id, Value::Null, cwd);
+        for name in WAKE_ENV.into_iter().chain(["HOME"]) {
+            ctx.env.insert(name.to_owned(), "standard".to_owned());
+        }
+        ctx.env.insert("MY_KEY".to_owned(), "k3y-value".to_owned());
+        assert_eq!(ctx.secret_values(), ["k3y-value"]);
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

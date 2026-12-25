@@ -185,6 +185,7 @@ fn ctx_for(dir: &Path, capture: &Path, prompt: &str) -> ExecCtx {
         cwd: dir.to_path_buf(),
         env,
         timeout: Duration::from_secs(30),
+        skills: None,
         prompt: prompt.to_owned(),
         cancellation: CancellationToken::new(),
         local_spawn_guard: None,

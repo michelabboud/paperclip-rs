@@ -24,7 +24,8 @@ const MAX_NAMES: usize = 100;
 const MAX_VALUE: usize = 32 * 1024;
 
 /// Names that change how a run's shell or the server's own tools start.
-const RESERVED: [&str; 6] = [
+const RESERVED: [&str; 7] = [
+    "AGENT_HOME",
     "BASH_ENV",
     "BASHOPTS",
     "SHELLOPTS",
@@ -187,15 +188,16 @@ pub(crate) async fn add_routine_env(
                 out.insert(name.clone(), value.to_owned());
             }
             Some("secret_ref") => {
-                let value = company_secret(
-                    store,
-                    provider,
-                    run,
-                    responsible,
-                    low_trust_allowed,
-                    (routine.routine_id, name, binding),
-                )
-                .await?;
+                let user = SecretUser {
+                    company: run.company_id,
+                    agent: run.agent_id,
+                    run: Some(run.id),
+                    issue: run.issue_id,
+                    person: responsible,
+                    owner: (ROUTINE, routine.routine_id),
+                    allowed: low_trust_allowed,
+                };
+                let value = company_secret(store, provider, &user, (name, binding)).await?;
                 out.insert(name.clone(), value);
             }
             _ => {}
@@ -218,7 +220,7 @@ pub(crate) async fn add_routine_env(
         run.company_id,
         run.agent_id,
         (ROUTINE, routine.routine_id),
-        run.id,
+        Some(run.id),
         person,
         low_trust_allowed,
         &Value::Object(own),
@@ -234,38 +236,52 @@ pub(crate) async fn add_routine_env(
     })
 }
 
-async fn company_secret(
+/// Who gets a company secret, for what has it among its variables.
+pub(crate) struct SecretUser<'a> {
+    pub(crate) company: Uuid,
+    pub(crate) agent: Uuid,
+    pub(crate) run: Option<Uuid>,
+    pub(crate) issue: Option<Uuid>,
+    pub(crate) person: Option<&'a str>,
+    /// Its kind and id.
+    pub(crate) owner: (&'a str, Uuid),
+    /// The only bindings that a run without trust may use.
+    pub(crate) allowed: Option<&'a [Uuid]>,
+}
+
+/// The value of a company secret under this name. The error names no value.
+pub(crate) async fn company_secret(
     store: &Store,
     provider: Option<&Arc<dyn SecretProvider>>,
-    run: &HeartbeatRun,
-    responsible: Option<&str>,
-    low_trust_allowed: Option<&[Uuid]>,
-    (routine_id, name, binding): (Uuid, &str, &Value),
+    user: &SecretUser<'_>,
+    (name, binding): (&str, &Value),
 ) -> Result<String, String> {
+    refuse_shown(name)?;
+    let (company_id, owner) = (user.company, user.owner);
     let mut event = NewSecretAccessEvent {
-        company_id: run.company_id,
+        company_id,
         secret_id: None,
         user_secret_definition_id: None,
         secret_scope: "company".to_owned(),
         version: None,
         provider: "local_encrypted".to_owned(),
-        responsible_user_id: responsible.map(str::to_owned),
+        responsible_user_id: user.person.map(str::to_owned),
         credential_owner_user_id: None,
         credential_subject_type: None,
         credential_subject_id: None,
         actor_type: "agent".to_owned(),
-        actor_id: Some(run.agent_id.to_string()),
-        consumer_type: ROUTINE.to_owned(),
-        consumer_id: routine_id.to_string(),
+        actor_id: Some(user.agent.to_string()),
+        consumer_type: owner.0.to_owned(),
+        consumer_id: owner.1.to_string(),
         config_path: Some(format!("env.{name}")),
-        issue_id: run.issue_id,
-        heartbeat_run_id: Some(run.id),
+        issue_id: user.issue,
+        heartbeat_run_id: user.run,
         plugin_id: None,
         outcome: "failure".to_owned(),
         error_code: None,
     };
     let found = store
-        .routine_secret(run.company_id, routine_id, name, binding, low_trust_allowed)
+        .bound_secret(company_id, owner, name, binding, user.allowed)
         .await;
     let (code, why) = match found {
         Ok(Ok(secret)) => {
@@ -273,7 +289,7 @@ async fn company_secret(
             event.version = Some(secret.version);
             event.provider = secret.provider;
             let value = provider
-                .map(|provider| provider.decrypt(&run.company_id.to_string(), &secret.ciphertext));
+                .map(|provider| provider.decrypt(&company_id.to_string(), &secret.ciphertext));
             match value {
                 Some(Ok(value)) => {
                     event.outcome = "success".to_owned();
@@ -286,7 +302,10 @@ async fn company_secret(
         }
         Ok(Err(SecretRefused::NotBound)) => (
             "binding_missing",
-            "is not bound to the routine any more. Run the routine again",
+            match owner.0 {
+                ROUTINE => "is not bound to the routine any more. Run the routine again",
+                _ => "is not bound to the agent. Save its settings again",
+            },
         ),
         Ok(Err(SecretRefused::NotAllowed)) => (
             "binding_not_allowed",
@@ -308,9 +327,45 @@ async fn company_secret(
     Err(format!("The secret for {name} {why}"))
 }
 
+/// A secret under a name that is not masked would be seen in the log.
+pub(crate) fn refuse_shown(name: &str) -> Result<(), String> {
+    match paperclip_adapters::is_shown(name) {
+        true => Err(format!(
+            "{name} is set by the server and cannot hold a secret"
+        )),
+        false => Ok(()),
+    }
+}
+
+/// Add the company secrets among the variables of an agent. An error fails the
+/// run, as with those of a routine.
+pub(crate) async fn add_agent_secrets(
+    store: &Store,
+    provider: Option<&Arc<dyn SecretProvider>>,
+    user: &SecretUser<'_>,
+    env: &Value,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    for (name, binding) in env.as_object().into_iter().flatten() {
+        if binding["type"] == "secret_ref" && !env_key_skipped(name) {
+            let value = company_secret(store, provider, user, (name, binding)).await?;
+            out.insert(name.clone(), value);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_secret_is_under_a_name_that_is_shown() {
+        for name in ["PAPERCLIP_API_URL", "AGENT_HOME", "PAPERCLIP_TASK_ID"] {
+            assert!(refuse_shown(name).is_err(), "{name}");
+        }
+        assert!(refuse_shown("GH_TOKEN").is_ok());
+    }
 
     #[test]
     fn an_environment_is_saved_in_one_form() {

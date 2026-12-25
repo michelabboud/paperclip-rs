@@ -2,6 +2,62 @@
 
 ## Unreleased
 
+- A run that ended because the model was busy, the account was used up for a
+  while, no turns were left or the server stopped is tried again by itself, a few
+  times. You can have it begin at once.
+- You can have the agent of a task go on from its last run with one press, and
+  approve, send back or ask for changes on a review that nobody looks at. A
+  review with a scheduled check is not shown as stalled any more.
+- An agent makes the tasks of an accepted plan in one call, and none of them
+  twice. A task below another takes over its project and goal, and can have
+  acceptance criteria and hold up the one above.
+- Where an agent is set up it is told whether Codex is signed in on the server's
+  machine, and whether you saved a sign-in to Claude. An administrator can start
+  the sign-in of Claude Code on that machine.
+- Claude Code and Codex get the home of the server's user, as in TS. So their
+  `git` and `gh` use the settings and sign-ins of that user.
+- A company secret among the variables of an agent reaches its runs. Before, it
+  was saved and nothing else. An agent that got its settings otherwise than by
+  saving them, such as one that joined by an invitation, fails until they are
+  saved again.
+- The settings of an agent can be tested before it is saved: its program is asked
+  to say hello, and what is wrong is told.
+- The models that an agent can be set to are listed for each kind of agent:
+  the known ones, what Anthropic or OpenRouter offers, and what Cursor, OpenCode
+  or Pi on the machine of the server can use.
+- A task is in progress as soon as an agent works on it, and to do again when
+  the agent releases it.
+- A person can answer a confirmation in a comment, and the agent at work on the
+  task records it (`resolve-from-comment`).
+- A question with `supersedeOnUserComment` ends once a person comments. Before,
+  the field did nothing.
+- A skill that was forked can still be used by agents. Before, forking it took
+  its version away; those are given back.
+- Each company has the skills that come with Paperclip, read-only and always
+  those of the server it runs on. A new CEO and the first agent of a company
+  begin with the ones their instructions speak of. The description of a skill
+  can go over several lines.
+- An agent can have itself woken later to look at something outside that its
+  task waits for (`executionPolicy.monitor`), and people can have it look now.
+- Agents can make tasks for other agents, and give away and change the tasks of
+  the person they work for. A run does so only so many times, and after 30 runs
+  without a person agents no longer start each other on a task.
+- A task can be changed and commented on in one call, and a comment of a person
+  can stop what the agent does so that it hears it at once. A task that is taken
+  from an agent stops its run.
+- One can say which other tasks a task waits for. Its agent begins once they are
+  done.
+- A run is told in words why it runs, with the new comments, their files, the
+  answer it waited for and the state of related tasks. Before, it got ids.
+  Agents of the types `process` and `http` get the same text and no longer the
+  JSON of the wake-up.
+- What happens to a task starts its agent: being given the task, a comment, its
+  leaving the backlog or being reopened, the last task it waited for being done
+  and the last of its parts being closed. Before, somebody had to wake it.
+- A comment of a person takes up a closed or blocked task of an agent again, and
+  a task can be created with a `status`.
+- One can choose which skills of the library an agent has, and its runs have them.
+  Before, the choice was kept but no run got a skill.
 - The board shows a card with news of the maker of Paperclip, read from
   `pages.paperclip.ing`. `PAPERCLIP_ANNOUNCEMENTS_ENABLED=false` turns it off.
 - A link to a pull request at GitHub can be shown with its title and state,

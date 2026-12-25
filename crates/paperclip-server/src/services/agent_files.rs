@@ -85,7 +85,7 @@ pub(crate) async fn to_the_end<T: Send + 'static>(
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
     let done = tokio::spawn(work).await;
-    done.map_err(|_| ApiError::internal("The files of the agent cannot be changed"))?
+    done.map_err(|_| ApiError::internal("The change could not be finished"))?
 }
 
 /// Do what blocks, away from the work of others.
@@ -393,6 +393,12 @@ impl Folder {
     /// or this one, and a link in its place is replaced, not followed.
     pub(crate) fn write(&self, path: &str, bytes: &[u8]) -> FileResult<()> {
         self.place(path, (false, true), |file| Ok(file.write_all(bytes)?))
+    }
+
+    /// The same for a file that somebody may have to run, and that is gone
+    /// after a power loss.
+    pub(crate) fn write_new(&self, path: &str, bytes: &[u8], can_run: bool) -> FileResult<()> {
+        self.place(path, (can_run, false), |file| Ok(file.write_all(bytes)?))
     }
 
     /// Put a file of this folder at the same place in another one. Gives its

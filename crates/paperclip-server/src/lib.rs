@@ -31,6 +31,7 @@ pub mod routes_agent_project_access;
 pub mod routes_agent_sessions;
 pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
+pub mod routes_agent_skills;
 pub mod routes_ai_connections;
 pub mod routes_announcements;
 mod routes_assets;
@@ -70,6 +71,7 @@ pub mod routes_execution_workspaces;
 pub mod routes_external_objects;
 pub mod routes_fast_responses;
 pub mod routes_feedback_reads;
+pub mod routes_feedback_votes;
 pub mod routes_folders;
 pub mod routes_github_oauth;
 pub mod routes_inbox_agent_policy;
@@ -92,6 +94,7 @@ pub mod routes_onboarding_chat;
 pub mod routes_onboarding_seed;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
+pub mod routes_plan_splits;
 pub mod routes_plugin_registry;
 pub mod routes_plugin_tools;
 pub mod routes_plugins;
@@ -123,6 +126,7 @@ pub mod routes_secret_addresses;
 pub mod routes_secrets;
 pub mod routes_setup_progress_read;
 pub mod routes_sidebar_counts;
+pub mod routes_sign_in;
 pub mod routes_skill_policy;
 pub mod routes_skill_sources;
 pub mod routes_skill_test_fixtures;
@@ -133,6 +137,8 @@ pub mod routes_status_cards;
 pub mod routes_status_reports;
 pub mod routes_summary_slots;
 pub mod routes_task_documents;
+pub mod routes_task_moves;
+pub mod routes_task_watchdogs;
 pub mod routes_task_workspace;
 pub mod routes_tool_access_handoff;
 pub mod routes_tool_applications;
@@ -227,6 +233,8 @@ pub struct AppState {
     pub model_http: std::sync::Arc<dyn services::model_http::ModelHttp>,
     /// What a model wrote about responsibilities.
     pub(crate) summaries: std::sync::Arc<services::responsibility_summaries::Summaries>,
+    /// Which models each kind of agent can work with.
+    pub adapter_models: std::sync::Arc<services::adapter_models::AdapterModels>,
     /// W3-16 Composio MCP transport slot (fake in tests).
     pub composio_http: std::sync::Arc<dyn routes_tool_composio::ComposioMcpHttp>,
     /// W3-20b remote-tool probe slot (fake in tests).
@@ -330,6 +338,7 @@ impl AppState {
             announcements,
             model_http: std::sync::Arc::new(services::model_http::HttpModels::default()),
             summaries: std::sync::Arc::default(),
+            adapter_models: services::adapter_models::AdapterModels::of_server().into(),
             composio_http,
             tool_probe_http: std::sync::Arc::new(routes_tool_onboarding::SsrfToolProbeHttp::new(
                 arcade_allow_private,
@@ -431,6 +440,7 @@ pub fn app(state: AppState) -> Router {
         ))
         .merge(routes_action_audit::routes())
         .merge(routes_agent_sessions::routes())
+        .merge(routes_agent_skills::routes())
         .merge(routes_task_documents::routes())
         .merge(routes_sidebar_counts::routes())
         .merge(routes_runner::routes())
@@ -439,6 +449,10 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_routine_annotations::routes())
         .merge(routes_auth::routes())
         .merge(routes_adapters::routes())
+        .merge(routes_plan_splits::routes())
+        .merge(routes_task_moves::routes())
+        .merge(routes_task_watchdogs::routes())
+        .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
         .merge(routes_secret_addresses::routes())
         .merge(routes_secrets::routes())
@@ -1683,6 +1697,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["post"],
         "Create a child issue",
     ),
+    (
+        "/api/issues/{id}/accepted-plan-decompositions",
+        &["get", "post"],
+        "The tasks made from accepted plans, and make them",
+    ),
+    (
+        "/api/issues/{id}/watchdog",
+        &["get", "put", "delete"],
+        "Which agent looks at a task once nothing goes on there",
+    ),
+    (
+        "/api/issues/{id}/stalled-review-decision",
+        &["post"],
+        "Decide on a review nobody looks at",
+    ),
+    (
+        "/api/issues/{id}/scheduled-retry/retry-now",
+        &["post"],
+        "Have a run that waits to be tried again begin now",
+    ),
+    (
+        "/api/issues/{id}/retry",
+        &["post"],
+        "Have the agent of a task go on from its last run",
+    ),
     ("/api/issues/{id}/checkout", &["post"], "Check out an issue"),
     (
         "/api/issues/{id}/release",
@@ -1761,8 +1800,8 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     (
         "/api/issues/{id}/feedback-votes",
-        &["get"],
-        "List the signed-in user's feedback votes on an issue",
+        &["get", "post"],
+        "List the signed-in user's feedback votes on an issue, and vote on what an agent wrote",
     ),
     (
         "/api/issues/{id}/feedback-traces",
@@ -2116,6 +2155,36 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Adapter config field schema",
     ),
     (
+        "/api/companies/{cid}/adapters/{type}/models",
+        &["get"],
+        "List the models of an adapter type",
+    ),
+    (
+        "/api/companies/{cid}/adapters/{type}/test-environment",
+        &["post"],
+        "Test whether an agent with these settings could work",
+    ),
+    (
+        "/api/companies/{cid}/adapters/{type}/auth-signal",
+        &["get"],
+        "Tell whether a local program is signed in",
+    ),
+    (
+        "/api/companies/{cid}/claude-oauth-token-status",
+        &["get"],
+        "Show which personal secret holds your sign-in to Claude",
+    ),
+    (
+        "/api/agents/{id}/claude-login",
+        &["post"],
+        "Sign in to Claude Code on this machine",
+    ),
+    (
+        "/api/companies/{cid}/adapters/{type}/detect-model",
+        &["get"],
+        "Show the model a local program is set to",
+    ),
+    (
         "/api/llms/agent-configuration.txt",
         &["get"],
         "Agent configuration index",
@@ -2325,6 +2394,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/interactions/{interactionId}/reject",
         &["post"],
         "Reject a confirmation interaction",
+    ),
+    (
+        "/api/issues/{id}/interactions/{interactionId}/resolve-from-comment",
+        &["post"],
+        "Record what a person answered to a confirmation in a comment",
     ),
     (
         "/api/issues/{id}/interactions/{interactionId}/respond",
@@ -4107,9 +4181,7 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     // user-secret definitions + me values (Lane S), issue
     // diagnostics/activity/presence and interaction verdicts
     // (Lane I), invite onboarding and CLI-auth challenges
-    // (Lane A). Chat (Lane C) adds no new route or method;
-    // resolve-from-comment stays unregistered (deferred loud
-    // 404), so it has no catalog row.
+    // (Lane A). Chat (Lane C) adds no new route or method.
     (
         "/api/companies/{cid}/secret-providers",
         &["get"],

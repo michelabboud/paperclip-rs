@@ -616,7 +616,7 @@ mod tests {
         let issue = &body["issue"];
         assert_eq!(issue["id"], json!(seed.issue_a.to_string()));
         assert_eq!(issue["title"], json!("Issue A"));
-        assert_eq!(issue["status"], json!("backlog"));
+        assert_eq!(issue["status"], json!("todo"));
         assert_eq!(issue["blockedBy"], json!([]));
         assert_eq!(issue["blocks"], json!([]));
         assert_eq!(issue["activeRecoveryAction"], Value::Null);

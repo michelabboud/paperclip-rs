@@ -113,6 +113,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
+use crate::routes_issues::outdate_questions;
 use crate::services::authorization::require_read_scope;
 use crate::services::secrets::global_provider;
 use crate::services::trust_preset::build_low_trust_source_trust;
@@ -3090,7 +3091,7 @@ async fn create_chat_publication(
     // comment. The payload text is projected first (gap-fix F2);
     // the comment body itself stores verbatim.
     let projected = project_publication_text(&text);
-    let (row, ..) = state
+    let (row, _, comment) = state
         .store
         .create_board_chat_publication(
             endpoint.company_id,
@@ -3103,6 +3104,13 @@ async fn create_chat_publication(
             &json!({ "text": projected }),
         )
         .await?;
+    // None when it was sent before.
+    if let Some(comment) = comment {
+        match state.store.get_issue(issue_id).await {
+            Ok(task) => outdate_questions(&state, &actor, &task, comment).await,
+            Err(err) => tracing::warn!(%err, %issue_id, "questions stay open after a comment"),
+        }
+    }
     let head = publication_batch_head(&state, &endpoint, conversation_uuid, &row).await?;
     Ok((StatusCode::CREATED, Json(publication_json(&head))))
 }

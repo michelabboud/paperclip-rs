@@ -39,6 +39,7 @@ pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
 pub mod fast_responses;
+pub mod feedback_votes;
 pub mod grant_renewal;
 pub mod inbox_agents;
 pub mod issue_privacy;
@@ -46,6 +47,7 @@ pub mod link_previews;
 pub mod live_runs;
 pub mod managed_agent_profiles;
 pub mod model_calls;
+pub mod plan_splits;
 pub mod project_git_authorization;
 pub mod project_repositories;
 pub mod project_workspaces;
@@ -63,6 +65,7 @@ pub mod routine_offers;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod run_logs;
+pub mod run_retries;
 pub mod secret_removal;
 pub mod sidebar_counts;
 pub mod standing_checks;
@@ -70,11 +73,18 @@ pub mod status_cards;
 pub mod status_reports;
 pub mod summary_calls;
 pub mod summary_slots;
+pub mod task_blockers;
 pub mod task_documents;
+pub mod task_giving;
+pub mod task_monitors;
+pub mod task_moves;
 pub mod task_sessions;
+pub mod task_wakes;
+pub mod task_watchdogs;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
+pub mod worded_answers;
 pub mod workflows;
 pub mod workspace_choice;
 pub mod workspace_files;
@@ -756,6 +766,30 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0157_announcements",
         include_str!("../migrations/0157_announcements.sql"),
     ),
+    (
+        "0158_run_told_at",
+        include_str!("../migrations/0158_run_told_at.sql"),
+    ),
+    (
+        "0159_activity_by_run",
+        include_str!("../migrations/0159_activity_by_run.sql"),
+    ),
+    (
+        "0160_task_monitors",
+        include_str!("../migrations/0160_task_monitors.sql"),
+    ),
+    (
+        "0161_skill_versions_of_forks",
+        include_str!("../migrations/0161_skill_versions_of_forks.sql"),
+    ),
+    (
+        "0162_plan_splits",
+        include_str!("../migrations/0162_plan_splits.sql"),
+    ),
+    (
+        "0163_task_watchdogs",
+        include_str!("../migrations/0163_task_watchdogs.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -1214,6 +1248,8 @@ pub struct RunSettlement<'a> {
     pub stdout_excerpt: Option<&'a str>,
     pub stderr_excerpt: Option<&'a str>,
     pub session_after: Option<&'a str>,
+    /// Why it can be tried again, if it can.
+    pub ended: Option<run_retries::Ended>,
 }
 
 #[derive(Clone)]
@@ -1650,8 +1686,17 @@ pub struct IssueCreator {
     /// They asked for it to be private. What it is placed under can make
     /// it private without that.
     pub private: bool,
+    /// Else it waits in the backlog, or is to be done when it has an
+    /// assignee.
+    pub status: Option<IssueStatus>,
     /// Where they want it to be worked on.
     pub workspace: task_workspace::TaskWorkspaceChange,
+    /// The task above it is to wait for it.
+    pub blocks_parent: bool,
+    /// The place it has in an accepted plan.
+    pub part_of: Option<plan_splits::PlanPart>,
+    /// Who watches it from the start.
+    pub watchdog: Option<task_watchdogs::NewWatchdog>,
 }
 
 impl IssueCreator {
@@ -4587,11 +4632,7 @@ impl Store {
                 blockers.push(*blocker);
             }
         }
-        if blockers.contains(&id) {
-            return Err(StoreError::Conflict(
-                "an issue cannot block itself".to_owned(),
-            ));
-        }
+        task_blockers::refuse_circle_on(conn, company_id, id, &blockers).await?;
         for blocker in &blockers {
             Self::validate_same_company_ref_tx(
                 conn,
@@ -4601,34 +4642,6 @@ impl Store {
                 company_id,
             )
             .await?;
-        }
-        // Cycle walk mirroring upstream `syncBlockedByIssueIds`:
-        // from each blocker, follow incoming `blocks` edges
-        // transitively; reaching the new id would close a cycle.
-        // Unreachable for a freshly allocated id (no edges point at
-        // it yet); pinned for parity/reuse.
-        let mut visited: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
-        let mut stack: Vec<Uuid> = blockers.clone();
-        while let Some(current) = stack.pop() {
-            if current == id {
-                return Err(StoreError::Conflict(
-                    "blocked-by relations would create a cycle".to_owned(),
-                ));
-            }
-            if !visited.insert(current) {
-                continue;
-            }
-            let rows = sqlx::query(
-                "SELECT issue_id FROM issue_relations \
-                 WHERE company_id = ? AND related_issue_id = ? AND type = 'blocks'",
-            )
-            .bind(company_id.to_string())
-            .bind(current.to_string())
-            .fetch_all(&mut *conn)
-            .await?;
-            for row in &rows {
-                stack.push(parse_uuid("issue_id", &text(row, "issue_id")?)?);
-            }
         }
         let stamp = fmt_time(now());
         // Allocate the number in-tx (tx variant of
@@ -4668,12 +4681,18 @@ impl Store {
             }
         }
         let private = privacy.root.is_some();
+        let has_assignee = new.assignee_agent_id.is_some() || new.assignee_user_id.is_some();
+        let status = creator.status.unwrap_or(match has_assignee {
+            true => IssueStatus::Todo,
+            false => IssueStatus::Backlog,
+        });
         sqlx::query(
             "INSERT INTO issues (id, company_id, project_id, goal_id, parent_id, title, description, \
              priority, assignee_agent_id, assignee_user_id, issue_number, identifier, source_trust, created_at, updated_at, \
              visibility, privacy_root_issue_id, privacy_parent_issue_id, \
-             created_by_user_id, created_by_agent_id, responsible_user_id, made_by_operator) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             created_by_user_id, created_by_agent_id, responsible_user_id, made_by_operator, \
+             status, completed_at, cancelled_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -4697,6 +4716,9 @@ impl Store {
         .bind(creator.agent_id.map(|u| u.to_string()))
         .bind(responsible)
         .bind(i64::from(creator.is_operator))
+        .bind(status.as_str())
+        .bind((status == IssueStatus::Done).then_some(&stamp))
+        .bind((status == IssueStatus::Cancelled).then_some(&stamp))
         .execute(&mut *conn)
         .await
         .map_err(|e| match e {
@@ -4713,21 +4735,10 @@ impl Store {
             }
             other => StoreError::Database(other),
         })?;
+        let by = (creator.agent_id, creator.user_id.as_deref());
         for blocker in &blockers {
-            sqlx::query(
-                "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, \
-                 type, created_by_agent_id, created_by_user_id, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, 'blocks', NULL, ?, ?, ?)",
-            )
-            .bind(new_id().to_string())
-            .bind(company_id.to_string())
-            .bind(blocker.to_string())
-            .bind(id.to_string())
-            .bind(creator.user_id.as_deref())
-            .bind(&stamp)
-            .bind(&stamp)
-            .execute(&mut *conn)
-            .await?;
+            let pair = (*blocker, id);
+            task_blockers::add_blocker_on(conn, company_id, pair, by, &stamp).await?;
         }
         if private {
             issue_privacy::share_new_issue_on(conn, id, inherited, creator).await?;
@@ -4740,6 +4751,16 @@ impl Store {
             workspace = task_workspace::taken_over_on(conn, company_id, parent, project).await?;
         }
         task_workspace::save_on(conn, company_id, id, &workspace).await?;
+        if let Some(parent) = new.parent_id.filter(|_| creator.blocks_parent) {
+            task_blockers::refuse_circle_on(conn, company_id, parent, &[id]).await?;
+            task_blockers::add_blocker_on(conn, company_id, (id, parent), by, &stamp).await?;
+        }
+        if let Some(part) = &creator.part_of {
+            plan_splits::add_part_on(conn, part, id, &stamp).await?;
+        }
+        if let Some(watchdog) = &creator.watchdog {
+            Self::set_watchdog_on(conn, (company_id, id), watchdog).await?;
+        }
         Ok(id)
     }
 
@@ -4841,6 +4862,27 @@ impl Store {
         Self::create_issue_in_tx(conn, company_id, id, new, creator, source_trust).await?;
         tx.commit().await?;
         self.get_issue(id).await
+    }
+
+    /// Whether all of these could be made now, one after the other, without
+    /// doing so. Else the place of the first that cannot, and why.
+    pub async fn check_new_issues(
+        &self,
+        company_id: Uuid,
+        all: &[(Uuid, &NewIssue, &IssueCreator)],
+    ) -> StoreResult<Result<(), (usize, StoreError)>> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let mut could = Ok(());
+        for (at, (id, new, creator)) in all.iter().enumerate() {
+            let trust = creator.trust.as_ref();
+            let made = Self::create_issue_in_tx(&mut tx, company_id, *id, new, creator, trust);
+            if let Err(err) = made.await {
+                could = Err((at, err));
+                break;
+            }
+        }
+        tx.rollback().await?;
+        Ok(could)
     }
 
     pub async fn get_issue(&self, id: Uuid) -> StoreResult<Issue> {
@@ -5133,11 +5175,18 @@ impl Store {
         {
             return Ok(issue);
         }
+        let news = tree_control::news_of_task(conn, run.id).await?;
+        if issue.status == IssueStatus::Backlog && news == tree_control::TaskNews::Given {
+            return Err(StoreError::Conflict(format!(
+                "issue {issue_id} was set aside since agent {agent_id} got it"
+            )));
+        }
         let review_continuation = issue.status == IssueStatus::InReview
             && issue.assignee_agent_id == Some(agent_id)
             && issue.assignee_user_id.is_none()
             && !issue.is_locked()
-            && tree_control::is_tree_continuation(conn, run).await?;
+            && (news != tree_control::TaskNews::Nothing
+                || tree_control::is_tree_continuation(conn, run).await?);
         if !review_continuation && !issue.may_checkout_by(agent_id) {
             return Err(StoreError::Conflict(format!(
                 "issue {issue_id} cannot be checked out by agent {agent_id} now"
@@ -5190,9 +5239,12 @@ impl Store {
                 "issue {issue_id} was claimed concurrently"
             )));
         }
+        task_wakes::begin_on(conn, &issue, news, &stamp).await?;
         Self::get_issue_on(conn, issue_id).await
     }
 
+    /// Have a run let go of its task, which is to be done again then. The task
+    /// stays with its agent, as nobody else could check it out.
     pub async fn release_issue(&self, issue_id: Uuid, run_id: Uuid) -> StoreResult<()> {
         let not_owner = || {
             StoreError::Conflict(format!(
@@ -5228,7 +5280,9 @@ impl Store {
         // Release the checkout while keeping the live executor's dispatch fence.
         let result = sqlx::query(
             "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, \
-             tree_released_execution_run_id = ?, execution_locked_at = NULL, updated_at = ? \
+             tree_released_execution_run_id = ?, execution_locked_at = NULL, updated_at = ?, \
+             status = CASE WHEN status = 'in_progress' AND conversation_agent_id IS NULL \
+                THEN 'todo' ELSE status END \
              WHERE company_id = ? AND id = ? AND (checkout_run_id = ? OR execution_run_id = ?)",
         )
         .bind(leased_status.map(|_| run_id.to_string()))
@@ -5290,8 +5344,9 @@ impl Store {
         let interrupted = if issue.status == IssueStatus::Cancelled {
             None
         } else {
-            tree_control::interrupt_running_issue(&mut tx, &issue, previous_assignee, &stamp)
-                .await?
+            let who = (previous_assignee, None);
+            let why = tree_control::TaskStop::Cancelled;
+            tree_control::interrupt_running_issue(&mut tx, &issue, who, why, &stamp).await?
         };
         Self::write_issue_status(
             &mut *tx,
@@ -5334,6 +5389,25 @@ impl Store {
 
     /// Create a comment that takes files of its task with it.
     pub async fn create_comment_with_files(&self, new: &NewComment<'_>) -> StoreResult<Uuid> {
+        let mut tx = self.begin_write().await?;
+        let id = Self::create_comment_on(&mut tx, new).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Whether it could be created now, without doing so: that its files are
+    /// there for it, and that it is not there already.
+    pub async fn check_comment(&self, new: &NewComment<'_>) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        let could = Self::create_comment_on(&mut tx, new).await;
+        tx.rollback().await?;
+        could.map(|_| ())
+    }
+
+    async fn create_comment_on(
+        conn: &mut sqlx::AnyConnection,
+        new: &NewComment<'_>,
+    ) -> StoreResult<Uuid> {
         let author_type = match (new.agent, new.user) {
             (Some(_), _) => "agent",
             (None, Some(_)) => "user",
@@ -5341,7 +5415,6 @@ impl Store {
         };
         let id = new_id();
         let stamp = fmt_time(now());
-        let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
              author_type, created_by_run_id, client_request_id, body, source_trust, \
@@ -5361,7 +5434,7 @@ impl Store {
         .bind(new.on_behalf_of)
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(|e| match e {
             sqlx::Error::Database(ref d) if d.is_unique_violation() => StoreError::Conflict(
@@ -5376,8 +5449,7 @@ impl Store {
             run: new.run,
         };
         let place = (new.company, new.issue, id);
-        attachments::give_to_comment_on(&mut tx, place, new.files, &by).await?;
-        tx.commit().await?;
+        attachments::give_to_comment_on(conn, place, new.files, &by).await?;
         Ok(id)
     }
 
@@ -12440,7 +12512,11 @@ impl Store {
                         .unwrap_or("")
                         .trim()
                         .to_owned();
-                    if reason == "issue_commented" && pair_source == "issue.comment" {
+                    if matches!(
+                        (reason.as_str(), pair_source.as_str()),
+                        ("issue_commented", "issue.comment")
+                            | ("issue_reopened_via_comment", "issue.comment.reopen")
+                    ) {
                         tree_control::verified_queue_comment(
                             conn, company_id, iid, payload, actor_type, actor_id,
                         )
@@ -12674,6 +12750,56 @@ impl Store {
         Ok((running, issue))
     }
 
+    /// Have a run that was claimed wait again, as another one took its task
+    /// in between. Whether that is so.
+    pub async fn wait_for_task(
+        &self,
+        company_id: Uuid,
+        issue_id: Uuid,
+        run_id: Uuid,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let stamp = fmt_time(now());
+        let waits = sqlx::query(
+            "UPDATE heartbeat_runs SET status = 'queued', started_at = NULL, \
+             active_identity_context_id = NULL, updated_at = ? \
+             WHERE id = ? AND company_id = ? AND status = 'running' AND EXISTS ( \
+               SELECT 1 FROM issues i JOIN heartbeat_runs r \
+                 ON r.id IN (i.execution_run_id, i.checkout_run_id) \
+               WHERE i.id = ? AND i.company_id = ? AND r.company_id = i.company_id \
+                 AND i.assignee_agent_id = heartbeat_runs.agent_id AND r.id <> ? \
+                 AND (r.status = 'running' OR r.tree_executor_boot_id IS NOT NULL))",
+        )
+        .bind(&stamp)
+        .bind(run_id.to_string())
+        .bind(company_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(company_id.to_string())
+        .bind(run_id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if waits {
+            // Whom it speaks for is decided anew, as somebody can join it.
+            sqlx::query("DELETE FROM run_identity_contexts WHERE run_id = ? AND company_id = ?")
+                .bind(run_id.to_string())
+                .bind(company_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE agent_wakeup_requests SET status = 'queued', claimed_at = NULL, \
+                 updated_at = ? WHERE run_id = ? AND status = 'claimed'",
+            )
+            .bind(&stamp)
+            .bind(run_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(waits)
+    }
+
     async fn start_queued_run(
         conn: &mut sqlx::AnyConnection,
         run_id: Uuid,
@@ -12794,8 +12920,22 @@ impl Store {
                 if workspace_choice::held_on(&mut tx, issue_id, run.id).await? {
                     continue;
                 }
-                // W2-12 queued-comment runs: another running holder
-                // fences this run, and a verified legacy receipt is
+                // Nor do two runs work on one task: this one is next.
+                let held: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM issues i JOIN heartbeat_runs r \
+                       ON r.id IN (i.execution_run_id, i.checkout_run_id) \
+                     WHERE i.company_id = ? AND i.id = ? AND r.id <> ? \
+                       AND r.status = 'running' AND r.company_id = i.company_id",
+                )
+                .bind(company_id.to_string())
+                .bind(issue_id.to_string())
+                .bind(run.id.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+                if held > 0 {
+                    continue;
+                }
+                // W2-12 queued-comment runs: a verified legacy receipt is
                 // indexed before the claim starts it.
                 let wake_id: Option<String> =
                     sqlx::query_scalar("SELECT wakeup_request_id FROM heartbeat_runs WHERE id = ?")
@@ -12848,31 +12988,18 @@ impl Store {
                             None => None,
                         }
                     };
-                    if has_rows || legacy_wake.is_some() {
-                        let held: i64 = sqlx::query_scalar(
-                            "SELECT COUNT(*) FROM issues i                              JOIN heartbeat_runs r                                ON r.id IN (i.execution_run_id, i.checkout_run_id)                              WHERE i.company_id = ? AND i.id = ? AND r.id <> ?                                AND r.status = 'running' AND r.company_id = i.company_id",
+                    if let Some((payload, atype, aid)) = legacy_wake {
+                        queued_comments::materialize_legacy_queue_on(
+                            &mut tx,
+                            company_id,
+                            issue_id,
+                            &wake_id,
+                            &payload,
+                            atype.as_deref(),
+                            aid.as_deref(),
+                            &fmt_time(now()),
                         )
-                        .bind(company_id.to_string())
-                        .bind(issue_id.to_string())
-                        .bind(run.id.to_string())
-                        .fetch_one(&mut *tx)
                         .await?;
-                        if held > 0 {
-                            continue;
-                        }
-                        if let Some((payload, atype, aid)) = legacy_wake {
-                            queued_comments::materialize_legacy_queue_on(
-                                &mut tx,
-                                company_id,
-                                issue_id,
-                                &wake_id,
-                                &payload,
-                                atype.as_deref(),
-                                aid.as_deref(),
-                                &fmt_time(now()),
-                            )
-                            .await?;
-                        }
                     }
                 }
             }
@@ -12936,6 +13063,7 @@ impl Store {
                 stdout_excerpt,
                 stderr_excerpt,
                 session_after,
+                ended: None,
             },
             false,
         )
@@ -12957,7 +13085,8 @@ impl Store {
             "UPDATE heartbeat_runs SET status = ?, exit_code = COALESCE(?, exit_code), signal = COALESCE(?, signal), error = COALESCE(?, error), \
              usage_json = COALESCE(?, usage_json), result_json = COALESCE(?, result_json), \
              stdout_excerpt = COALESCE(?, stdout_excerpt), stderr_excerpt = COALESCE(?, stderr_excerpt), \
-             session_id_after = COALESCE(?, session_id_after), run_token_hash = NULL, run_token_expires_at = NULL, \
+             session_id_after = COALESCE(?, session_id_after), \
+             error_code = COALESCE(?, error_code), run_token_hash = NULL, run_token_expires_at = NULL, \
              finished_at = ?, updated_at = ? \
              WHERE id = ? AND company_id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
         )
@@ -12970,6 +13099,7 @@ impl Store {
         .bind(result.stdout_excerpt)
         .bind(result.stderr_excerpt)
         .bind(result.session_after)
+        .bind(result.ended.map(run_retries::Ended::code))
         .bind(&stamp)
         .bind(&stamp)
         .bind(run_id.to_string())
@@ -13014,6 +13144,9 @@ impl Store {
         .bind(run_id.to_string())
         .execute(&mut *conn)
         .await?;
+        if let Some(ended) = result.ended {
+            run_retries::follow_on(conn, company_id, run_id, ended).await?;
+        }
         Self::get_run_on(conn, run_id).await
     }
 
@@ -15257,7 +15390,9 @@ impl Store {
             // Arm 3: the run it retries/continues (D33). A verbatim
             // predecessor person who left falls through (D42); a
             // NULL/D1 predecessor is an explicit-null stop.
-            if let Some(predecessor) = opt_text(row, "retry_of_run_id")? {
+            // Not for whoever asked for it by hand, who is not that person.
+            if let Some(predecessor) = opt_text(row, "retry_of_run_id")?.filter(|_| !manual_marker)
+            {
                 let person =
                     Self::identity_predecessor_person(conn, company_id, &predecessor).await?;
                 match person {
@@ -17137,6 +17272,7 @@ impl Store {
         .await?;
         let (comment, when) = (id.to_string(), fmt_time(now()));
         decision_training::forget_comment_on(&mut tx, &company, &comment, &when).await?;
+        feedback_votes::forget_comment_on(&mut tx, &company, &comment).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -56000,15 +56136,10 @@ impl Store {
         .bind(&stamp)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "UPDATE company_skills SET current_version_id = ?, fork_count = fork_count + 1, \
-             updated_at = ? WHERE id = ?",
-        )
-        .bind(version_id.to_string())
-        .bind(&stamp)
-        .bind(source_skill_id.to_string())
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("UPDATE company_skills SET fork_count = fork_count + 1 WHERE id = ?")
+            .bind(source_skill_id.to_string())
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE company_skills SET current_version_id = ? WHERE id = ?")
             .bind(version_id.to_string())
             .bind(id.to_string())

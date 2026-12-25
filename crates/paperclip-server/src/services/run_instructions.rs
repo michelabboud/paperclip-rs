@@ -17,7 +17,7 @@ use crate::routes_agent_instructions::reads_instructions;
 
 /// Some commands get the prompt as an argument, which a host takes up to 128
 /// KiB. Longer instructions are left to the agent to read.
-const MOST_TOLD: usize = 96 * 1024;
+const MOST_TOLD: usize = 76 * 1024;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Told {

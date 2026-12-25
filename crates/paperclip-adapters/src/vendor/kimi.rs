@@ -70,6 +70,8 @@ struct KimiConfig {
     effort: Option<String>,
     dangerously_skip_permissions: bool,
     session_id: Option<String>,
+    /// What the server gives a run, and no setting.
+    skills: Option<PathBuf>,
     engine: Engine,
     acp_command: Option<String>,
     acp_cancel_grace_sec: Option<f64>,
@@ -124,6 +126,7 @@ impl KimiConfig {
             acp_command,
             acp_cancel_grace_sec,
             session_id,
+            skills: None,
         })
     }
 
@@ -155,7 +158,7 @@ impl KimiConfig {
     }
 
     /// Exact argv per contract section 8 (upstream CLI-lane builder
-    /// `execute.ts:525`, minus not-ported `--add-dir`/`--skills-dir`).
+    /// `execute.ts:525`, minus not-ported `--add-dir`).
     /// `args`/`extraArgs` precede the prompt pair (upstream order).
     /// `dangerouslySkipPermissions` has no argv effect: the Kimi CLI
     /// lane has no upstream bypass flag.
@@ -171,6 +174,10 @@ impl KimiConfig {
         if let Some(model) = &self.model {
             argv.push("-m".into());
             argv.push(model.clone());
+        }
+        if let Some(skills) = &self.skills {
+            argv.push("--skills-dir".into());
+            argv.push(skills.join(".claude/skills").display().to_string());
         }
         argv.extend(self.args.iter().cloned());
         argv.extend(self.extra_args.iter().cloned());
@@ -248,7 +255,8 @@ impl KimiAdapter {
     }
 
     fn resolved(&self, ctx: &ExecCtx) -> Result<(KimiConfig, String, PathBuf), AdapterError> {
-        let cfg = KimiConfig::parse(&merged_config(&self.config, &ctx.config))?;
+        let mut cfg = KimiConfig::parse(&merged_config(&self.config, &ctx.config))?;
+        cfg.skills = ctx.skills.clone();
         cfg.check_denylist()?;
         let command = cfg.resolved_command()?;
         let cwd = cfg.resolved_cwd(ctx);
@@ -627,10 +635,14 @@ mod tests {
         assert!(KimiConfig::parse(&json!({ "dangerouslySkipPermissions": 1 })).is_err());
         assert!(KimiConfig::parse(&json!({ "extraArgs": [1] })).is_err());
         assert!(KimiConfig::parse(&json!({ "command": 7 })).is_err());
-        // Unknown keys incl. not-ported `--add-dir`/`--skills-dir`
-        // config shapes are ignored, never synthesized into argv.
-        let cfg = parse_ok(json!({ "addDir": "/etc", "skillsDir": "/tmp/skills" }));
-        assert!(!cfg.build_argv("").iter().any(|a| a == "--add-dir"));
+        // Unknown keys incl. `--add-dir`/`--skills-dir` config shapes are
+        // ignored, never synthesized into argv.
+        let mut cfg = parse_ok(json!({ "addDir": "/etc", "skillsDir": "/tmp/skills" }));
+        assert_eq!(cfg.build_argv("").len(), 2);
+        // The skills are what the server gives a run.
+        cfg.skills = Some("/run".into());
+        let argv = cfg.build_argv("");
+        assert_eq!(argv[2..], ["--skills-dir", "/run/.claude/skills"]);
     }
 
     #[test]

@@ -91,7 +91,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-24 · P10 S5c · For a routine that waits for activity in its project, a message that comes in by chat is no news, as its entry does not name the project; for one that waits on the whole company it is. Source: P10 S5c review. Status: open.
 - 2026-12-24 · P10 S5c · Whether a waiting routine has news is found by reading every entry since its last run: about 3 s for a million entries in one project. An index by project, or a stop at a number of entries, once a company gets there. Source: P10 S5c review. Status: open.
 - 2026-12-24 · P09 · A person's page can show fewer than 12 recent things, and counts entries about skills the reader may not see, as those are left out after the limit. Source: P10 S5c review. Status: open.
-- 2026-12-24 · Agents · An agent's own `env` does not take `secret_ref`: it is saved but never reaches a run. Routines resolve them since P10 S5d (`services/routine_env.rs`), which can be shared. Source: P10 S5d. Status: planned.
+- 2026-12-25 · Agents · A company secret as a setting of an adapter, such as the `apiKey` of a gateway, is saved but not given to runs. Among the variables it is since P46. Source: P46. Status: open.
 - 2026-12-24 · Agents · Runs with the `cursor_cloud` adapter are not given their environment variables, also not those of a routine; the secrets are still read and noted as used. Older than P10. Source: P10 S5d review. Status: open.
 - 2026-12-24 · P10 S5d · When a routine uses a person's own secrets and its agent asks leave for a tool, a yes from anybody else ends the use of those secrets, so the work cannot go on. Let a plain yes without words pass. Source: P10 S5d review. Status: open.
 - 2026-12-24 · People · An owner can still clear a member's role (`PATCH /members/{id}` with null). That person has no rights then; TS gives them an ordinary member's at its next start. Decide which is meant. Source: agent rights review. Status: open.
@@ -137,7 +137,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · W4-22 · open · When a card can be accepted by an answer in a chat, that path has to set `resolved_at`, else such a confirmation of a deletion is refused (`deletion_confirmed_by`). Source: review of W4-22.
 - 2026-12-25 · W4-22 · open · A cancelled conversation about a dashboard that is opened again gets its card back, which then can be accepted. Source: review of W4-22.
 - 2026-12-25 · W4-22 · open · An agent may take back its card on a closed task; in TS only a person may. Source: review of W4-22.
-- 2026-12-25 · W4-22 · open · A reply that a person types does not close a question card that waits (`supersedeOnUserComment`), and wakes the agent only by the separate call.
 - 2026-12-25 · W4-22 · open · A proposal can hold changes that never can all be accepted together, such as a responsibility reworded and removed. Source: review of W4-22.
 - 2026-12-25 · W4-27 · open · An agent without standard trust can be the one that reports on a responsibility. It cannot write a status, so a request to it is never answered. Source: review of W4-27.
 - 2026-12-25 · W4-27 · open · The reminder to write a status asks the store three times for each responsibility over a task. Source: review of W4-27.
@@ -165,3 +164,33 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Costs · `GET /companies/:id/costs/by-agent` answers only the id and the sum of each agent, as `{ byAgent }`. TS answers a list with names, looks, token counts and run counts, and takes a period. Source: review of P31. Status: open.
 - 2026-12-25 · Company export · The `README.md` of an export has two lines. TS lists what is in the package, its agents and skills, and shows the org chart, which it adds as `images/org-chart.png` (`company-export-readme.ts`). The picture can be drawn now (`services/org_picture.rs`). Source: P24. Status: open.
 - 2026-12-25 · Link previews · A GitHub sign-in that GitHub ended before its time is not renewed when a link preview is refused, as the list of repositories does (`github_renewal::Refused`). Source: review of P30. Status: open.
+- 2026-12-25 · Skills · The skills that come with Paperclip (`skills/` in TS: how to use the server, hiring, planning and others) are not put in the library of a company, so agents do not have them. Source: P17 b. Status: next.
+- 2026-12-25 · Skills · Runs do not have the approved skills of connected apps (`applyMcpConnectionSkills`), those that a task or comment names, nor those of connectors. Source: P17 b. Status: open.
+- 2026-12-25 · Tasks · Tasks have no labels (`labelIds`), and `blocked` is taken without a word on what the task waits for (TS `unblockDescriptor`). Source: P39. Status: open.
+- 2026-12-25 · Tasks · Nobody can say who may give work to an agent or in a project (TS `authorizationPolicy.assignmentPolicy`, `protectedAgent`). Source: P40. Status: open.
+- 2026-12-25 · Tasks · A task that is released stays with its agent, and only the assignee can check a task out. In TS it belongs to nobody then, and any agent can take it. Source: P43. Status: open.
+- 2026-12-25 · Tasks · The task above is not told when a part is stopped. Source: P37. Status: open.
+- 2026-12-25 · Heartbeats · No pause between runs on one task that change nothing (TS `issue-rewake-throttle.ts`). Source: P37. Status: open.
+- 2026-12-25 · Tasks · A decision that creates a task or sets its status, and the handover when a member leaves, wake nobody. Source: review of P37. Status: open.
+- 2026-12-25 · Skills · The skills that come with Paperclip name addresses that are not here: `cases/:id/handoffs`, `case-handoffs`, `schemas/:kind`, `kv-labels` of a task. Agents get 404 there. Source: P17 c. Status: open.
+- 2026-12-25 · Skills · `slack` and `agentmail` are not among the skills of a company until their connectors are there. Source: P17 c. Status: open.
+- 2026-12-25 · Tasks · A decision can give a task to an agent that is gone or waits for its approval; it checks only that the agent exists. Source: review of P40. Status: open.
+- 2026-12-25 · Tasks · A task cannot be made with a monitor. Source: P41. Status: open.
+- 2026-12-25 · Tasks · On PostgreSQL an answer that an agent passes on takes no lock on its question, so one that is given to somebody else at that moment is answered still. SQLite is not concerned. Source: review of P42. Status: open.
+- 2026-12-25 · Tasks · Whether a task is still open is checked before an answer is saved, not while it is. Source: review of P42. Status: open.
+- 2026-12-25 · Tasks · An agent can ask a question with `connectionAuthorization`, which nobody can accept or reject. Source: review of P42. Status: open.
+- 2026-12-25 · Tasks · Releasing a task leaves its monitor scheduled; it is cleared only when it falls due. Source: review of P43. Status: open.
+- 2026-12-25 · Agents · The test of an agent's settings does not call webhooks, gateways or Cursor's cloud; it only reads their settings. TS asks them. Source: P45. Status: open.
+- 2026-12-25 · Agents · An agent that joins by an invitation with a company secret among its variables gets no binding to it, so its runs fail until somebody saves its settings. Source: review of P46. Status: open.
+- 2026-12-25 · Agents · The test of a saved agent with low trust uses secrets that its runs may not, so it can pass where they fail. Source: review of P46. Status: open.
+- 2026-12-25 · Secrets · Whether a binding may use a class 3 lease is checked when it is saved, not on each use as in TS. Source: review of P46. Status: open.
+- 2026-12-25 · Agents · Signing in to a program from the browser (P22 `login-sessions`, P23 setup token) needs a sandbox that a plugin provides. Source: P47. Status: open, waits for sandboxes.
+- 2026-12-25 · Tasks · An agent to which a person gave `tasks:retry` cannot retry a task yet (TS `services/agent-task-retry.ts`: at most 3 a day for each task). Source: P49. Status: open.
+- 2026-12-25 · Runs · New runs are not held back while the account of an agent is used up (TS `heartbeat/provider-limit-wait.ts`), and a crash of Codex without an answer is not tried again (TS `isCodexHarnessCrash`). Source: P50. Status: open.
+- 2026-12-25 · Tasks · `monitor/check-now` does not start a run that waits to be tried again. Source: P41, P50. Status: open.
+- 2026-12-25 · Tasks · A watchdog cannot make a follow-up for a bug of Paperclip outside of what it watches (`watchdogDiscovery` at `POST /companies/:id/issues`), and the tasks it makes do not wait for each other. Source: P51. Status: open.
+- 2026-12-25 · Runs · A comment wakes the agent of a task that waits for others; if that run ends because the model is busy, it is not tried again, and the comment is heard with the next run. Source: review of P50. Status: open.
+- 2026-12-25 · Runs · After a crash of the server in a container that is made anew, or on PostgreSQL after the computer started again, runs are not tried again, as it is not known that their programs ended. A mark saved just before a program starts would also close the short gap in which its process is not recorded. Source: review of P50. Status: open.
+- 2026-12-25 · Tasks · Votes on what agents wrote stay on the server. TS can send them with the text, the instructions of the agent and the log of its run to the makers of Paperclip (`feedback-share-client.ts`, `GET /feedback-traces/:traceId/bundle`). Whether and where to send them is for the owner to decide. Source: P52. Status: open, waits for a decision.
+- 2026-12-25 · Watchdogs · When several tasks of a watched tree are stuck, the first repair makes the tree live, the others get a 409, and what is left is "less of what was looked at" and stays quiet (as in TS). Keep the ones that were not decided on. Source: review of P51. Status: open.
+- 2026-12-25 · Watchdogs · A watchdog run that fails for good leaves its review open, and the same standstill is not looked at again (as in TS). Source: review of P51. Status: open.

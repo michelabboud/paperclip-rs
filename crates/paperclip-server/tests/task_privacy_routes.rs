@@ -4055,10 +4055,33 @@ async fn a_routines_run_finds_its_environment() {
     let routine: Uuid = made["id"].as_str().unwrap().parse().unwrap();
     let named = token(&secret, json!("latest"));
     let store = &w.store;
-    let got = store.routine_secret(w.company, routine, "TOKEN", &named, Some(&[]));
+    let got = store.bound_secret(w.company, ("routine", routine), "TOKEN", &named, Some(&[]));
     let refused = got.await.unwrap().err();
     let not_allowed = paperclip_db::routine_env::SecretRefused::NotAllowed;
     assert_eq!(refused, Some(not_allowed));
+
+    // An agent has company secrets among its variables in the same way.
+    patch(json!({ "env": null })).await;
+    let mut settings = config.clone();
+    settings["env"]["TOKEN"] = token(&other, json!("latest"));
+    let path = format!("/api/agents/{}", w.agent);
+    let body = json!({ "adapterConfig": settings });
+    let (status, body) = w.send("PATCH", &path, ADMIN, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = fire(&one, STRANGER, None).await.unwrap();
+    assert_eq!(found, "of the agent|of the agent|other-value|");
+    w.exec(
+        "DELETE FROM company_secret_bindings WHERE target_type = 'agent'",
+        &[],
+    )
+    .await;
+    let why = fire(&one, STRANGER, None).await.unwrap_err();
+    assert!(why.contains("TOKEN is not bound to the agent"), "{why}");
+    w.exec(
+        "UPDATE agents SET adapter_config = ? WHERE id = ?",
+        &[&config.to_string(), &w.agent.to_string()],
+    )
+    .await;
 
     // One's own secrets are for one's own runs.
     let mine = json!({ "type": "user_secret_ref", "key": "mine" });
@@ -9007,8 +9030,10 @@ async fn people_choose_where_a_task_is_worked_on() {
         "title": "Part", "projectId": site, "executionWorkspaceSettings": shared,
     }));
     assert_eq!(child.await["executionWorkspaceSettings"], shared);
+    // It is in the same project unless it says another.
     let child = below(json!({ "title": "Part" })).await;
-    assert_eq!(child["projectWorkspaceId"], Value::Null, "{child}");
+    assert_eq!(child["projectId"], json!(site), "{child}");
+    assert_eq!(child["projectWorkspaceId"], folder, "{child}");
 
     let strategy = |strategy: Value| json!({ "executionWorkspaceSettings": { "workspaceStrategy": strategy } });
     for (key, body, expected) in [

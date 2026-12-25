@@ -286,7 +286,7 @@ fn status_origin_deny_preempts_strict_and_bad_status() {
             .fetch_one(store.pool())
             .await
             .expect("status");
-        assert_eq!(status, "backlog");
+        assert_eq!(status, "todo");
     });
 }
 

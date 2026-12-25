@@ -1,4 +1,5 @@
-//! One shell command run to its end, with a time limit and capped output.
+//! One shell command, or one program, run to its end, with a time limit and
+//! capped output.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -20,6 +21,19 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 pub struct ShellJob {
     pub command: String,
+    pub cwd: PathBuf,
+    /// All it gets to see; nothing of the server's own is added.
+    pub env: BTreeMap<String, String>,
+    pub timeout: Duration,
+    /// Cancelled when the server stops.
+    pub stop: CancellationToken,
+}
+
+/// A program with its arguments, which no shell reads.
+#[derive(Debug, Clone)]
+pub struct ProgramJob {
+    pub program: String,
+    pub args: Vec<String>,
     pub cwd: PathBuf,
     /// All it gets to see; nothing of the server's own is added.
     pub env: BTreeMap<String, String>,
@@ -112,12 +126,25 @@ pub(crate) fn shell() -> PathBuf {
 /// is killed with everything it started.
 pub async fn run_shell_job(job: ShellJob) -> std::io::Result<ShellOutcome> {
     let mut command = Command::new(shell());
+    command.arg("-c").arg(&job.command);
+    command.current_dir(&job.cwd).env_clear().envs(&job.env);
+    run(command, job.timeout, job.stop).await
+}
+
+/// As [`run_shell_job`]. An error says that it could not be started.
+pub async fn run_program_job(job: ProgramJob) -> std::io::Result<ShellOutcome> {
+    let mut command = Command::new(&job.program);
+    command.args(&job.args);
+    command.current_dir(&job.cwd).env_clear().envs(&job.env);
+    run(command, job.timeout, job.stop).await
+}
+
+async fn run(
+    mut command: Command,
+    timeout: Duration,
+    stop: CancellationToken,
+) -> std::io::Result<ShellOutcome> {
     command
-        .arg("-c")
-        .arg(&job.command)
-        .current_dir(&job.cwd)
-        .env_clear()
-        .envs(&job.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -134,11 +161,11 @@ pub async fn run_shell_job(job: ShellJob) -> std::io::Result<ShellOutcome> {
     let (mut timed_out, mut stopped) = (false, false);
     let status = tokio::select! {
         status = child.wait() => status,
-        () = tokio::time::sleep(job.timeout) => {
+        () = tokio::time::sleep(timeout) => {
             timed_out = true;
             terminate_group(&mut child, STOP_GRACE).await
         }
-        () = job.stop.cancelled() => {
+        () = stop.cancelled() => {
             stopped = true;
             terminate_group(&mut child, STOP_GRACE).await
         }
@@ -190,6 +217,22 @@ mod tests {
     }
 
     const LONG: Duration = Duration::from_secs(30);
+
+    #[tokio::test]
+    async fn no_shell_reads_the_words_for_a_program() {
+        let job = |program: &str| ProgramJob {
+            program: program.to_owned(),
+            args: ["%s", "$PATH; echo no"].map(str::to_owned).into(),
+            cwd: std::env::temp_dir(),
+            env: [("PATH".to_owned(), "/usr/bin:/bin".to_owned())].into(),
+            timeout: LONG,
+            stop: CancellationToken::new(),
+        };
+        let done = run_program_job(job("printf")).await.unwrap();
+        assert_eq!(done.exit_code, Some(0));
+        assert_eq!(done.stdout.text, "$PATH; echo no");
+        assert!(run_program_job(job("not-there-at-all")).await.is_err());
+    }
 
     #[tokio::test]
     async fn a_command_tells_its_output_and_how_it_ended() {

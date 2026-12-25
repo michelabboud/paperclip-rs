@@ -232,6 +232,13 @@ async fn others_spoke_on(
     Ok(found.is_some())
 }
 
+/// The number of a version, however it was written.
+fn version_in(said: &Value) -> Option<i64> {
+    let whole = |number: f64| (number.fract() == 0.0).then_some(number as i64);
+    let number = said.as_i64().or_else(|| said.as_f64().and_then(whole));
+    number.or_else(|| said.as_str()?.parse().ok())
+}
+
 impl Store {
     /// The environment for a run on this task, when a routine made it: as
     /// it was when the routine fired. For a secret that is deleted since, it
@@ -326,13 +333,13 @@ impl Store {
         }))
     }
 
-    /// The company secret this name of a routine's environment stands for,
-    /// if it is bound there. `allowed` holds the only bindings that may be
+    /// The company secret this name of an environment stands for, if it is
+    /// bound there: that of a routine or an agent, which `target` says. `allowed` holds the only bindings that may be
     /// used, for a run that is not trusted.
-    pub async fn routine_secret(
+    pub async fn bound_secret(
         &self,
         company_id: Uuid,
-        routine_id: Uuid,
+        target: (&str, Uuid),
         name: &str,
         binding: &Value,
         allowed: Option<&[Uuid]>,
@@ -343,8 +350,8 @@ impl Store {
              AND target_id = ? AND config_path = ? AND secret_id = ?",
         )
         .bind(company_id.to_string())
-        .bind(ROUTINE)
-        .bind(routine_id.to_string())
+        .bind(target.0)
+        .bind(target.1.to_string())
         .bind(format!("env.{name}"))
         .bind(secret_id.clone())
         .fetch_optional(self.pool())
@@ -367,7 +374,14 @@ impl Store {
             provider: secret.provider,
             ciphertext: secret.ciphertext,
         };
-        let wanted = binding["version"].as_i64();
+        let wanted = match &binding["version"] {
+            Value::Null => None,
+            Value::String(newest) if newest == "latest" => None,
+            said => match version_in(said) {
+                Some(wanted) => Some(wanted),
+                None => return Ok(Err(SecretRefused::NoSuchVersion)),
+            },
+        };
         if let Some(wanted) = wanted.filter(|wanted| *wanted != found.version) {
             let material: Option<String> = sqlx::query_scalar(
                 "SELECT material FROM company_secret_versions WHERE secret_id = ? \
@@ -389,5 +403,24 @@ impl Store {
             (found.version, found.ciphertext) = (wanted, ciphertext.to_owned());
         }
         Ok(Ok(found))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_is_a_whole_number() {
+        for (said, version) in [
+            (json!(2), Some(2)),
+            (json!(2.0), Some(2)),
+            (json!("2"), Some(2)),
+            (json!(2.5), None),
+            (json!("newest"), None),
+            (json!(true), None),
+        ] {
+            assert_eq!(version_in(&said), version, "{said}");
+        }
     }
 }

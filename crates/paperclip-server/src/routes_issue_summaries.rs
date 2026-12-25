@@ -1375,19 +1375,6 @@ pub(crate) async fn stuck_tasks(
     Ok(stuck)
 }
 
-/// Those of these tasks where something goes on: a run, a question, an
-/// approval, or a talk elsewhere.
-pub(crate) async fn tasks_going_on(
-    store: &Store,
-    cid: Uuid,
-    ids: &[Uuid],
-) -> StoreResult<BTreeSet<Uuid>> {
-    Ok(read_summary_signals(store, cid, ids)
-        .await?
-        .into_keys()
-        .collect())
-}
-
 fn children_map(rows: &BTreeMap<Uuid, SummaryRow>) -> BTreeMap<Uuid, Vec<Uuid>> {
     let mut children: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
     for row in rows.values() {

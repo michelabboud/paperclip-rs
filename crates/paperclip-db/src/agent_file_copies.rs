@@ -277,6 +277,20 @@ impl Store {
         rows.iter().map(copy_from).collect()
     }
 
+    /// Agents of all companies, each with its company, after this one.
+    pub async fn agents_after(&self, after: &str, most: i64) -> StoreResult<Vec<(Uuid, Uuid)>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT company_id, id FROM agents WHERE id > ? ORDER BY id LIMIT ?")
+                .bind(after)
+                .bind(most)
+                .fetch_all(&self.pool)
+                .await?;
+        let read = |(company, id): &(String, String)| {
+            Ok((parse_uuid("company_id", company)?, parse_uuid("id", id)?))
+        };
+        rows.iter().map(read).collect()
+    }
+
     /// Whom a run works for, as its row says.
     pub async fn responsible_user_of_run(&self, run_id: Uuid) -> StoreResult<Option<String>> {
         let row = sqlx::query("SELECT responsible_user_id FROM heartbeat_runs WHERE id = ?")

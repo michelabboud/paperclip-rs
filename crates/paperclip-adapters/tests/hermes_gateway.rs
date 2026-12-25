@@ -152,6 +152,7 @@ fn ctx_for(prompt: &str) -> ExecCtx {
         cwd: std::env::temp_dir(),
         env: BTreeMap::new(),
         timeout: Duration::from_secs(30),
+        skills: None,
         prompt: prompt.to_owned(),
         cancellation: CancellationToken::new(),
         local_spawn_guard: None,

@@ -770,9 +770,23 @@ pub fn classify_inventory_kind(relative_path: &str) -> String {
 
 // ---- Frontmatter scalar subset (E37-8) ----
 
+/// A text over several lines, which `>` or `|` announces: the lines `after` it
+/// that are indented. None when `raw` is something else.
+pub(crate) fn block_scalar<'a>(raw: &str, after: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mark = raw.trim();
+    let joint = match mark.trim_end_matches(['-', '+']) {
+        ">" => " ",
+        "|" => "\n",
+        _ => return None,
+    };
+    let lines = after.take_while(|line| line.starts_with([' ', '\t']) || line.trim().is_empty());
+    let lines: Vec<_> = lines.map(str::trim).collect();
+    Some(lines.join(joint).trim().to_owned())
+}
+
 /// Scalar subset only: plain / single-quoted /
-/// double-quoted scalars in the leading `---` block.
-/// Folded/literal styles and nesting diverge (recorded).
+/// double-quoted scalars and texts over several lines in the leading `---`
+/// block. Nesting diverges (recorded).
 pub fn parse_frontmatter(content: &str) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = HashMap::new();
     let mut lines = content.lines();
@@ -781,7 +795,7 @@ pub fn parse_frontmatter(content: &str) -> HashMap<String, String> {
         _ => return out,
     }
     let mut closed = false;
-    for line in lines {
+    while let Some(line) = lines.next() {
         if line.trim_end() == "---" {
             closed = true;
             break;
@@ -801,6 +815,10 @@ pub fn parse_frontmatter(content: &str) -> HashMap<String, String> {
             continue;
         }
         let raw = line[colon + 1..].trim();
+        if let Some(text) = block_scalar(raw, lines.clone()) {
+            out.insert(key.to_string(), text);
+            continue;
+        }
         let quoted = (raw.starts_with('\'') && raw.ends_with('\''))
             || (raw.starts_with('"') && raw.ends_with('"'));
         let value = parse_scalar(raw);
@@ -3882,6 +3900,12 @@ Prose `[prose](references/prose.md)` end. Inline `scripts/run.sh` and `scripts/g
         assert!(!parsed.contains_key("when"));
         assert_eq!(parsed.get("quoted").map(String::as_str), Some("42"));
         assert_eq!(parsed.get("plain").map(String::as_str), Some("keep#hash"));
+        let parsed = parse_frontmatter(
+            "---\ndescription: >\n  One: and\n  two.\nkept: |-\n  a\n  b\nname: x\n---\nbody\n",
+        );
+        assert_eq!(parsed["description"], "One: and two.");
+        assert_eq!(parsed["kept"], "a\nb");
+        assert_eq!(parsed["name"], "x");
         // Inline-code named prefixes are case-insensitive
         // upstream (regex /i).
         assert!(is_resource_target("References/guide.md"));

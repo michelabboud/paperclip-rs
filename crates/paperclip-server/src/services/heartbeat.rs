@@ -46,10 +46,14 @@ use crate::services::bar_guidance;
 use crate::services::dashboard_guidance;
 use crate::services::fast_responses;
 use crate::services::project_checkout::RunHost;
+use crate::services::routine_env::{SecretUser, add_agent_secrets, add_routine_env, refuse_shown};
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
+use crate::services::run_retries;
 use crate::services::run_services;
+use crate::services::run_skills;
 use crate::services::run_token;
+use crate::services::run_wake;
 use crate::services::secrets::{SecretProvider, record_secret_access_event};
 use crate::services::standing_checks;
 use crate::services::status_guidance;
@@ -249,6 +253,10 @@ async fn settle_cancelled(
     run_id: Uuid,
     error: &str,
 ) -> Result<HeartbeatRun, ServiceError> {
+    if error == SERVER_SHUTDOWN_ERROR {
+        let settled = store.settle_run_at_shutdown(run_id, error, run_retries::SHUTDOWN);
+        return accept_durable_cancel(store, run_id, settled.await).await;
+    }
     let settled = store
         .settle_run(
             run_id,
@@ -571,25 +579,6 @@ async fn task_guidance(
     status_guidance::for_run(store, run, issue, is_local).await
 }
 
-/// Prompt = context-snapshot JSON, then issue title/description if any.
-fn build_prompt(snapshot: Option<&Value>, issue: Option<&Issue>) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(snap) = snapshot
-        && !snap.is_null()
-    {
-        parts.push(snap.to_string());
-    }
-    if let Some(issue) = issue {
-        parts.push(issue.title.clone());
-        if let Some(desc) = &issue.description
-            && !desc.is_empty()
-        {
-            parts.push(desc.clone());
-        }
-    }
-    parts.join("\n\n")
-}
-
 /// `adapter_config.env` object, texts only, bare or as `{type: plain}`,
 /// the form people are shown; others are skipped.
 /// Loader-injection keys (`LD_*` / `DYLD_*`) are never folded into the
@@ -598,7 +587,7 @@ fn build_prompt(snapshot: Option<&Value>, issue: Option<&Issue>) -> String {
 /// keys are likewise stripped: `PAPERCLIP_RUN_TOKEN` and
 /// `PAPERCLIP_RUN_ID` are only ever set by the minted-token path in
 /// [`run_once`], never by agent config.
-fn config_env(config: &Value) -> BTreeMap<String, String> {
+pub(crate) fn config_env(config: &Value) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if let Some(obj) = config.get("env").and_then(Value::as_object) {
         for (k, v) in obj {
@@ -647,7 +636,7 @@ async fn record_guard_access_event(
     company_id: Uuid,
     agent_id: Uuid,
     consumer: (&str, Uuid),
-    run_id: Uuid,
+    run_id: Option<Uuid>,
     responsible_user_id: Option<&str>,
     definition_id: Option<Uuid>,
     secret_id: Option<Uuid>,
@@ -676,7 +665,7 @@ async fn record_guard_access_event(
             consumer_id: consumer.1.to_string(),
             config_path: Some(config_path.to_owned()),
             issue_id: None,
-            heartbeat_run_id: Some(run_id),
+            heartbeat_run_id: run_id,
             plugin_id: None,
             outcome: outcome.to_owned(),
             error_code: error_code.map(str::to_owned),
@@ -753,7 +742,7 @@ async fn resolve_user_secret_env(
         company_id,
         agent_id,
         ("agent", agent_id),
-        run_id,
+        Some(run_id),
         responsible_user_id,
         low_trust_allowed_bindings,
         env_config,
@@ -771,7 +760,7 @@ pub(crate) async fn resolve_user_secret_env_for(
     company_id: Uuid,
     agent_id: Uuid,
     consumer: (&str, Uuid),
-    run_id: Uuid,
+    run_id: Option<Uuid>,
     responsible_user_id: Option<&str>,
     low_trust_allowed_bindings: Option<&[Uuid]>,
     env_config: &Value,
@@ -792,6 +781,7 @@ pub(crate) async fn resolve_user_secret_env_for(
         if binding.get("type").and_then(Value::as_str) != Some("user_secret_ref") {
             continue;
         }
+        refuse_shown(env_key)?;
         let config_path = format!("env.{env_key}");
         // Parse: a malformed user_secret_ref counts as a required
         // failure (fatal), code `binding_invalid` — never a silent
@@ -1123,14 +1113,20 @@ pub(crate) async fn resolve_user_secret_env_for(
     Ok(())
 }
 
-/// Insert the server `HOME` into a grok child's environment when the
+/// Whether the program of this type looks for its sign-in below `HOME`, so
+/// that it has to be the one of the server's user.
+pub(crate) fn signs_in_at_home(adapter_type: &str) -> bool {
+    matches!(adapter_type, "claude_local" | "codex_local" | "grok_local")
+}
+
+/// Insert the server `HOME` into a child's environment when the
 /// agent config did not set a non-empty one (phase 8 contract
 /// section 8). Grok locates `~/.grok/auth.json` through `HOME`, and
 /// every spawn path clears the environment and applies only
 /// `ctx.env`, so the server `HOME` would otherwise never reach it.
 /// A config `HOME` always wins; nothing is invented when the server
 /// `HOME` is unset or empty, so the run still fails closed.
-fn ensure_home_env(
+pub(crate) fn ensure_home_env(
     env: &mut BTreeMap<String, String>,
     adapter_type_ok: bool,
     server_home: Option<String>,
@@ -1332,6 +1328,7 @@ async fn one_run(
     if !matches!(prepared, Ok(ControlFlow::Continue(_))) {
         // Nothing has worked in it, so that this only removes it.
         Box::pin(agent_file_copies::collect(store, host, run.id)).await;
+        Box::pin(run_skills::clear(host, run)).await;
     }
     match prepared {
         Ok(ControlFlow::Continue(prepared)) => {
@@ -1371,12 +1368,15 @@ struct PreparedHeartbeatExecution {
     adapter: Arc<dyn Adapter>,
     ctx: ExecCtx,
     issue: Option<Issue>,
-    snapshot: Option<Value>,
     admitted: HeartbeatRun,
     interaction_comment: Option<VerifiedComment>,
     session: Option<SessionPlan>,
     /// What the prompt begins with.
     instructions: String,
+    /// Up to when `wake` says what was said, if it does.
+    told_at: Option<time::OffsetDateTime>,
+    /// Why it runs, and for what.
+    wake: String,
     admitted_at: Instant,
 }
 
@@ -1523,7 +1523,20 @@ async fn prepare_heartbeat_execution(
     // Atomic issue checkout; a conflict settles the run cancelled.
     let mut issue: Option<Issue> = None;
     if let Some(issue_id) = run.issue_id {
-        match store.checkout_issue(issue_id, agent_id, run.id).await {
+        let mut taken = store.checkout_issue(issue_id, agent_id, run.id).await;
+        if matches!(taken, Err(StoreError::Conflict(_))) {
+            // Two runs can be claimed for one task before either has it.
+            let waits = store.wait_for_task(run.company_id, issue_id, run.id);
+            if waits.await? {
+                return Ok(ControlFlow::Break(RunOutcome {
+                    run: store.get_run(run.id).await?,
+                    budget_blocked: false,
+                }));
+            }
+            // The other one could have let go of it by now.
+            taken = store.checkout_issue(issue_id, agent_id, run.id).await;
+        }
+        match taken {
             Ok(checked_out) => issue = Some(checked_out),
             Err(StoreError::IssuePaused(_)) => {
                 let settled = store.get_run(run.id).await?;
@@ -1606,7 +1619,9 @@ async fn prepare_heartbeat_execution(
         }
     };
     let told = Box::pin(run_instructions::told(store, host, &agent, run)).await;
-    for warning in folder.warnings.iter().chain(&told.warnings) {
+    let skills = Box::pin(run_skills::given(store, host, &agent, run)).await;
+    let warnings = folder.warnings.iter().chain(&told.warnings);
+    for warning in warnings.chain(&skills.warnings) {
         let said = (Some("system"), Some("warn"), Some(warning.as_str()));
         let (stream, level, message) = said;
         let filed = store.append_run_event(run.id, "log", stream, level, message, None);
@@ -1705,12 +1720,14 @@ async fn prepare_heartbeat_execution(
         folder.cwd.clone(),
     );
     ctx.env = config_env(&agent.adapter_config);
+    ctx.skills = skills.folder;
     let reads_open_only = store.rules_of_run(run.id).await?.reads_open_only;
     let terms = Terms {
         settings: &agent.adapter_config,
         cwd: &folder.cwd,
         instructions: &told.text,
         home: told.home.as_deref(),
+        skills: skills.digest.as_deref(),
         policy: retain_outcome.execution_policy.as_ref(),
         reads_open_only,
     };
@@ -1751,9 +1768,22 @@ async fn prepare_heartbeat_execution(
         &mut ctx.env,
     )
     .await;
+    if resolved.is_ok() {
+        let user = SecretUser {
+            company: run.company_id,
+            agent: agent_id,
+            run: Some(run.id),
+            issue: run.issue_id,
+            person: responsible_raw.as_deref(),
+            owner: ("agent", agent_id),
+            allowed: low_trust_allowed_bindings.as_deref(),
+        };
+        let provider = provider.as_ref();
+        resolved = add_agent_secrets(store, provider, &user, &env_config, &mut ctx.env).await;
+    }
     // What the routine sets goes over what the agent has.
     if resolved.is_ok() {
-        resolved = crate::services::routine_env::add_routine_env(
+        resolved = add_routine_env(
             store,
             provider.as_ref(),
             run,
@@ -1786,7 +1816,7 @@ async fn prepare_heartbeat_execution(
     }
     ensure_home_env(
         &mut ctx.env,
-        agent.adapter_type.as_str() == "grok_local",
+        signs_in_at_home(agent.adapter_type.as_str()),
         std::env::var("HOME").ok(),
     );
     for (key, value) in folder.variables() {
@@ -1796,6 +1826,8 @@ async fn prepare_heartbeat_execution(
             None => ctx.env.remove(key),
         };
     }
+    let task = issue.as_ref().map(|issue| issue.id);
+    run_wake::set(store, &mut ctx.env, snapshot.as_ref(), task).await?;
     if let Some(home) = &told.home {
         let home = home.to_string_lossy().into_owned();
         ctx.env.insert(AGENT_HOME_ENV.to_owned(), home);
@@ -1834,15 +1866,22 @@ async fn prepare_heartbeat_execution(
             budget_blocked: false,
         }));
     }
+    let told_at = interaction_comment.is_none().then(now);
+    let wake = match &interaction_comment {
+        None => run_wake::told(store, &agent, run, issue.as_ref(), snapshot.as_ref()).await,
+        // It hears only that comment.
+        Some(_) => String::new(),
+    };
     Ok(ControlFlow::Continue(PreparedHeartbeatExecution {
         adapter,
         ctx,
         issue,
-        snapshot,
         admitted,
         interaction_comment,
         session,
-        instructions: told.text,
+        instructions: told.text + &skills.text,
+        told_at,
+        wake,
         admitted_at,
     }))
 }
@@ -2022,11 +2061,12 @@ async fn execute_heartbeat_run(
         adapter,
         mut ctx,
         issue,
-        snapshot,
         admitted,
         interaction_comment,
         mut session,
         instructions,
+        told_at,
+        wake,
         admitted_at,
     } = prepared;
     let cancellation = ctx.cancellation.clone();
@@ -2066,34 +2106,7 @@ async fn execute_heartbeat_run(
             comment.body,
         );
     } else {
-        let base_prompt = build_prompt(snapshot.as_ref(), issue.as_ref());
-        // W2-12: claimed queued comments ride along in the normal
-        // prompt only; the verified-interaction branch above keeps
-        // its paused-work prompt untouched.
-        ctx.prompt = match issue.as_ref() {
-            Some(issue_ref) => match store
-                .claimed_queued_comments(issue_ref.company_id, issue_ref.id, run.id)
-                .await
-            {
-                Ok(comments) if !comments.is_empty() => {
-                    let mut prompt = base_prompt;
-                    prompt.push_str("\n\nQueued comments:\n");
-                    for comment in &comments {
-                        let redacted = crate::services::trust_preset::redact_quarantined_body(
-                            &serde_json::json!({
-                                "body": comment.body,
-                                "sourceTrust": comment.source_trust,
-                            }),
-                        );
-                        let body = redacted["body"].as_str().unwrap_or_default();
-                        prompt.push_str(&format!("\n{}: {}", comment.id, body));
-                    }
-                    prompt
-                }
-                _ => base_prompt,
-            },
-            None => base_prompt,
-        };
+        ctx.prompt = wake;
         if issue.is_none() && run.invocation_source == "timer" {
             ctx.prompt.push_str("\n\n");
             ctx.prompt.push_str(TIMER_PROMPT);
@@ -2132,7 +2145,7 @@ async fn execute_heartbeat_run(
         ctx.prompt.push_str("\n\n");
         ctx.prompt.push_str(handoff);
     }
-    ctx.prompt.insert_str(0, &instructions);
+    ctx.prompt = run_wake::fitted(&instructions, &ctx.prompt);
     let launched = Arc::new(Notify::new());
     let (panic_children, mut abandoned_children) = mpsc::unbounded_channel();
     ctx.local_spawn_guard = Some(Arc::new(HeartbeatSpawnGuard {
@@ -2210,6 +2223,7 @@ async fn execute_heartbeat_run(
         usage,
         session: own_session,
     } = done_with;
+    Box::pin(run_skills::clear(host, run)).await;
     // Before the run is over, as the next one of the agent begins with it.
     if let Some(files) = Box::pin(agent_file_copies::collect(store, host, run_id)).await {
         let level = if files.is_fine { "info" } else { "warn" };
@@ -2262,6 +2276,24 @@ async fn execute_heartbeat_run(
     } else {
         error
     };
+    let rest = stderr_excerpt.as_deref().unwrap_or_default();
+    let ended = match status {
+        HeartbeatRunStatus::Cancelled if interrupted_by_shutdown => Some(run_retries::SHUTDOWN),
+        HeartbeatRunStatus::Failed => {
+            let said = error.as_deref().unwrap_or_default();
+            run_retries::ended(adapter.type_id(), said, rest, now())
+        }
+        _ => None,
+    };
+    // Not when no model heard it, as for a login that has expired: the next run
+    // is told the same again, rather than nobody.
+    let has_heard =
+        status == HeartbeatRunStatus::Succeeded || task_sessions::used_tokens(usage.as_ref());
+    if let Some(at) = told_at.filter(|_| has_heard)
+        && let Err(err) = store.note_told(run_id, at).await
+    {
+        tracing::error!(%run_id, %err, "the next run is told again what this one was");
+    }
     // Before the run is over, as the next one on the task goes on with it.
     if let Some(plan) = &session
         && !lease_lost.is_cancelled()
@@ -2288,6 +2320,7 @@ async fn execute_heartbeat_run(
             usage: usage.as_ref(),
             stdout_excerpt: stdout_excerpt.as_deref(),
             stderr_excerpt: stderr_excerpt.as_deref(),
+            ended,
             ..Default::default()
         },
         &lease_lost,
@@ -2308,7 +2341,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use paperclip_db::NewIssue;
-    use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
+    use paperclip_domain::{AdapterType, AgentRole, IssuePriority, IssueStatus};
 
     async fn seeded(config: Value) -> (Store, Uuid, Uuid) {
         seeded_typed("process", config).await
@@ -2548,7 +2581,7 @@ mod tests {
             .create_issue(company_id, issue_for(agent_id))
             .await
             .unwrap();
-        let status_before = issue.status;
+        assert_eq!(issue.status, IssueStatus::Todo);
 
         wake(
             &store,
@@ -2583,7 +2616,8 @@ mod tests {
         let after = store.get_issue(issue.id).await.unwrap();
         assert_eq!(after.checkout_run_id, None, "issue lock released");
         assert_eq!(after.execution_run_id, None, "issue lock released");
-        assert_eq!(after.status, status_before, "settle does not move status");
+        // It was taken up, and only the agent says that it is done.
+        assert_eq!(after.status, IssueStatus::InProgress);
 
         let events = store.list_run_events(outcome.run.id).await.unwrap();
         let logged_hello = events.iter().any(|e| {
@@ -3210,6 +3244,37 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn only_a_run_that_worked_counts_as_told() {
+        for (command, is_told) in [("exit 1", false), ("exit 0", true)] {
+            let config = json!({ "command": "sh", "args": ["-c", command] });
+            let (store, company, agent) = seeded_typed("process", config).await;
+            let task = store.create_issue(company, issue_for(agent)).await.unwrap();
+            let none = json!({});
+            let queued = wake(
+                &store,
+                company,
+                agent,
+                Some(task.id),
+                "test",
+                &none,
+                None,
+                None,
+                None,
+            );
+            queued.await.unwrap();
+            let types = Registry::new();
+            let done = run_once(&store, &types, agent, None, None).await;
+            done.unwrap().expect("one queued run");
+            let told_at: Option<String> = sqlx::query_scalar("SELECT told_at FROM heartbeat_runs")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(told_at.is_some(), is_told, "{command}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_run_begins_with_the_instructions_of_its_agent() {
         let base = grok_test_base("instructions");
         let command = base.join("told");
@@ -3254,10 +3319,100 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
             instructions.contains("Be kind.") && task.contains("Say hello"),
             "{told}"
         );
+        let told_at: Option<String> = sqlx::query_scalar("SELECT told_at FROM heartbeat_runs")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(told_at.is_some());
         // What it wrote down is there for the next one, and its copy is gone.
         assert_eq!(std::fs::read(root.join("life/a.md")).unwrap(), b"learned");
         let copies = root.parent().unwrap().join("file-sync/runs");
         assert_eq!(std::fs::read_dir(copies).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_has_the_skills_of_its_agent() {
+        let base = grok_test_base("skills");
+        let command = base.join("told");
+        let capture = base.join("capture.txt");
+        // It reads the first one, wherever it is told that it is.
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$*\" > '{0}'\n\
+             all=$(sed -n 's/^Each is a folder in \\(.*\\), with a SKILL.md .*/\\1/p' '{0}')\n\
+             cat \"$all\"/review--*/SKILL.md >> '{0}'\n",
+            capture.display()
+        );
+        std::fs::write(&command, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&command, mode).unwrap();
+        let config = json!({
+            "command": command.to_str(), "cwd": base.to_str(),
+            "paperclipSkillSync": { "desiredSkills": ["review", "gone", "secret"] },
+        });
+        let (store, company, agent) = seeded_typed("grok_local", config).await;
+        for (key, text) in [("review", "Look twice."), ("plan", "Think.")] {
+            store
+                .insert_company_skill(company, key, key, text)
+                .await
+                .unwrap();
+        }
+        // One from a place the run may not look at.
+        let secret = store.insert_company_skill(company, "secret", "secret", "Psst.");
+        secret.await.unwrap();
+        sqlx::query("UPDATE company_skills SET access_source_id = '' WHERE slug = 'secret'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        // What an earlier run left, as the server stopped.
+        let all = (base.join("companies").join(company.to_string()))
+            .join(format!("agents/{agent}/run-skills"));
+        let host = RunHost::at(&base).trusting_all(true);
+        let on = CancellationToken::new();
+        let mut before: Option<Uuid> = None;
+        for _ in 0..2 {
+            let task = store.create_issue(company, issue_for(agent)).await.unwrap();
+            let none = json!({});
+            wake(
+                &store,
+                company,
+                agent,
+                Some(task.id),
+                "test",
+                &none,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            if let Some(run) = before {
+                std::fs::create_dir_all(all.join(run.to_string()).join("a")).unwrap();
+                std::fs::create_dir_all(all.join("other")).unwrap();
+            }
+            let types = Registry::new();
+            let done = run_once_with_shutdown(&store, &types, agent, None, None, Some(&host), &on);
+            let done = done.await.unwrap().expect("one queued run");
+            before = Some(done.run.id);
+        }
+        let told = std::fs::read_to_string(&capture).unwrap();
+        assert!(told.ends_with("Look twice."), "{told}");
+        assert!(told.contains("not enabled for you: plan."), "{told}");
+        assert!(
+            told.contains("Say hello") && !told.contains("gone"),
+            "{told}"
+        );
+        assert!(!told.contains("secret"), "{told}");
+        // The agent may never run again.
+        std::fs::create_dir_all(all.join(before.unwrap().to_string()).join("a")).unwrap();
+        run_skills::tidy(&store, &host).await.unwrap();
+        let left: Vec<_> = std::fs::read_dir(&all).unwrap().collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].as_ref().unwrap().file_name(), "other");
+        let events = store.list_run_events(before.unwrap()).await.unwrap();
+        let is_told = |event: &Value| event.to_string().contains("The skill gone is enabled");
+        assert!(events.iter().any(is_told));
         let _ = std::fs::remove_dir_all(&base);
     }
 

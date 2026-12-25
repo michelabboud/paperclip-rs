@@ -779,6 +779,80 @@ pub(super) async fn is_tree_continuation(
     .is_some())
 }
 
+/// What a run was asked for by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskNews {
+    /// An answer to a card, or a decision that the agent asked for.
+    Answer,
+    /// The task was given to the agent.
+    Given,
+    /// Something else that happened to its task. All of these have to reach the
+    /// agent also while the task is in review.
+    Other,
+    Nothing,
+}
+
+pub(super) async fn news_of_task(conn: &mut AnyConnection, run: Uuid) -> StoreResult<TaskNews> {
+    let context: Option<String> =
+        sqlx::query_scalar("SELECT context_snapshot FROM heartbeat_runs WHERE id = ?")
+            .bind(run.to_string())
+            .fetch_optional(conn)
+            .await?
+            .flatten();
+    let context = context.and_then(|context| serde_json::from_str::<Value>(&context).ok());
+    if let Some(context) = &context {
+        let of = |name: &str| context.get(name).is_some_and(Value::is_string);
+        if of("interactionId") {
+            return Ok(TaskNews::Answer);
+        }
+        if of("decisionId") {
+            // One that ended without anybody deciding is news, but no answer.
+            let is_decided = context.get("outcome").is_none_or(|how| how == "decided");
+            return Ok(match is_decided {
+                true => TaskNews::Answer,
+                false => TaskNews::Other,
+            });
+        }
+    }
+    let reason = context.as_ref().and_then(|context| {
+        let reason = context.get("wakeReason").or_else(|| context.get("reason"));
+        reason.and_then(Value::as_str)
+    });
+    let has_words = |context: &Value| {
+        let words = context.get("wakeCommentIds").and_then(Value::as_array);
+        words.is_some_and(|words| !words.is_empty())
+    };
+    if context.as_ref().is_some_and(has_words) {
+        // Somebody spoke while it waited, and it is the only one to hear it.
+        return Ok(TaskNews::Other);
+    }
+    if reason == Some("issue_assigned") {
+        return Ok(TaskNews::Given);
+    }
+    let is_news = matches!(
+        reason,
+        Some(
+            "issue_commented"
+                | "issue_reopened_via_comment"
+                | "issue_status_changed"
+                | "issue_blockers_resolved"
+                | "issue_children_completed"
+                | "issue_monitor_due"
+                | "issue_monitor_recovery"
+                | "issue_monitor_recovery_issue"
+                | "task_retry"
+                | "task_watchdog_stopped_subtree"
+                | "transient_failure_retry"
+                | "max_turns_continuation_retry"
+                | "server_restart_retry"
+        )
+    );
+    Ok(match is_news {
+        true => TaskNews::Other,
+        false => TaskNews::Nothing,
+    })
+}
+
 pub(super) async fn run_pause_gate(
     conn: &mut AnyConnection,
     run: &HeartbeatRun,
@@ -923,6 +997,38 @@ pub(super) async fn owe_run_on(
     Ok(())
 }
 
+impl Store {
+    /// The same, once for each pause. `false` when the work goes on already.
+    pub async fn owe_run(
+        &self,
+        company_id: Uuid,
+        agent_id: Uuid,
+        issue_id: Uuid,
+        gate: &TreePauseGate,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_tree_write(company_id).await?;
+        let now = active_pause(&mut tx, company_id, issue_id).await?;
+        if now.is_none_or(|now| now.hold_id != gate.hold_id) {
+            return Ok(false);
+        }
+        let owed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
+             AND issue_id = ? AND tree_pause_hold_id = ? AND tree_pause_resumed_at IS NULL",
+        )
+        .bind(company_id.to_string())
+        .bind(agent_id.to_string())
+        .bind(issue_id.to_string())
+        .bind(gate.hold_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if owed == 0 {
+            owe_run_on(&mut tx, company_id, agent_id, issue_id, gate).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+}
+
 pub(super) async fn suppress_run(
     conn: &mut AnyConnection,
     run: &HeartbeatRun,
@@ -1057,6 +1163,16 @@ pub(super) async fn clear_stopped_run_locks(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Which start of the computer a scope is of.
+fn boot_of(scope: &str) -> &str {
+    scope.split('/').next().unwrap_or_default()
+}
+
+/// Whether an agent of this kind works in a process of this computer.
+fn runs_here(adapter: &str) -> bool {
+    adapter.ends_with("_local") || ["cursor", "process"].contains(&adapter)
 }
 
 #[cfg(target_os = "linux")]
@@ -1844,10 +1960,33 @@ pub(super) async fn interrupt_decision_tree(
     Ok(interrupted)
 }
 
+/// Why the run of a task is stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStop {
+    Cancelled,
+    /// Somebody else has the task now.
+    Reassigned,
+    /// A person has said something it is to hear at once.
+    Interrupted,
+}
+
+impl TaskStop {
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Cancelled => (ISSUE_CANCEL_REASON, "issue_cancelled"),
+            Self::Reassigned => ("Cancelled before issue reassignment", "issue_reassigned"),
+            Self::Interrupted => ("Interrupted by board comment", "operator_interrupted"),
+        }
+    }
+}
+
+/// `previous_assignee` is who worked on it, and `except` a run that is to go
+/// on, as it is the one that asks for this.
 pub(super) async fn interrupt_running_issue(
     conn: &mut AnyConnection,
     issue: &Issue,
-    previous_assignee: Option<Uuid>,
+    (previous_assignee, except): (Option<Uuid>, Option<Uuid>),
+    why: TaskStop,
     stamp: &str,
 ) -> StoreResult<Option<Uuid>> {
     let runs = active_runs(conn, issue.company_id, &HashSet::from([issue.id])).await?;
@@ -1862,14 +2001,15 @@ pub(super) async fn interrupt_running_issue(
                 .rev()
                 .find(|run| Some(run.agent_id) == previous_assignee)
         });
-    if let Some(run) = run
+    let (reason, code) = why.words();
+    if let Some(run) = run.filter(|run| Some(run.id) != except)
         && interrupt_run(
             conn,
             issue.company_id,
             run.id,
             None,
-            ISSUE_CANCEL_REASON,
-            Some("issue_cancelled"),
+            reason,
+            Some(code),
             stamp,
         )
         .await?
@@ -3036,7 +3176,9 @@ impl Store {
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT id, company_id, tree_executor_boot_id, tree_executor_lease_until, \
-                    tree_executor_scope, tree_executor_group, tree_executor_group_start_time \
+                    tree_executor_scope, tree_executor_group, tree_executor_group_start_time, \
+                    invocation_source, \
+                    (SELECT a.adapter_type FROM agents a WHERE a.id = heartbeat_runs.agent_id) AS adapter \
              FROM heartbeat_runs WHERE {reapable}",
         )))
         .bind(&cutoff)
@@ -3059,6 +3201,19 @@ impl Store {
             }
             let company_id = parse_uuid("company_id", &text(&row, "company_id")?)?;
             let boot_id = opt_text(&row, "tree_executor_boot_id")?;
+            // Else whoever works on it could go on beside the next one.
+            let is_over = boot_id.is_some()
+                && text(&row, "invocation_source")? != "checkout"
+                && match (&recorded_scope, &scope) {
+                    (Some(then), Some(now)) => {
+                        then == now || (self.sqlite && boot_of(then) != boot_of(now))
+                    }
+                    (None, Some(_)) => {
+                        let adapter = opt_text(&row, "adapter")?.unwrap_or_default();
+                        group.is_none() && runs_here(&adapter)
+                    }
+                    (_, None) => false,
+                };
             let reason = if boot_id.is_some() {
                 "execution lease expired"
             } else {
@@ -3091,6 +3246,7 @@ impl Store {
                 HeartbeatRunStatus::Failed,
                 &RunSettlement {
                     error: Some(reason),
+                    ended: is_over.then_some(super::run_retries::Ended::Restarted("process_lost")),
                     ..Default::default()
                 },
                 true,

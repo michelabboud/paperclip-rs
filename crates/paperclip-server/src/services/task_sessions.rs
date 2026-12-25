@@ -123,7 +123,7 @@ fn input_tokens(usage: &Value) -> i64 {
 }
 
 /// Whether a model was asked at all.
-fn used_tokens(usage: Option<&Value>) -> bool {
+pub(super) fn used_tokens(usage: Option<&Value>) -> bool {
     usage.is_some_and(|usage| {
         input_tokens(usage) > 0
             || count(usage, &["outputTokens", "output_tokens"]) > 0
@@ -141,6 +141,8 @@ pub(super) struct Terms<'a> {
     /// which is another one for each run.
     pub instructions: &'a str,
     pub home: Option<&'a Path>,
+    /// What tells the skills it has from others.
+    pub skills: Option<&'a str>,
     /// The boundary of an agent that is not trusted.
     pub policy: Option<&'a Value>,
     pub reads_open_only: bool,
@@ -153,7 +155,7 @@ impl Terms<'_> {
             None => self.instructions.to_owned(),
         };
         let told = told.replace(&run.id.to_string(), "-");
-        let all = json!([
+        let mut all = json!([
             1,
             adapter,
             self.settings,
@@ -164,6 +166,10 @@ impl Terms<'_> {
             run.responsible_user_id,
             task.conversation_session_generation,
         ]);
+        // Sessions of before go on where there are none.
+        if let (Some(skills), Some(all)) = (self.skills, all.as_array_mut()) {
+            all.push(json!(skills));
+        }
         let digest = Sha256::digest(all.to_string().as_bytes());
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
     }
