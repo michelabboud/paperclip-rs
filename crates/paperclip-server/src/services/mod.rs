@@ -27,6 +27,7 @@ pub(crate) mod built_in_agents;
 pub mod built_in_setup;
 pub mod built_in_skills;
 pub mod channel_pools;
+pub(crate) mod company_package;
 pub mod content_deletion_worker;
 pub mod cron;
 pub(crate) mod dashboard_changes;

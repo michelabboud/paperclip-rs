@@ -3004,8 +3004,12 @@ impl Store {
                 .unwrap_or_default();
             let created_by = input.get("created_by_user_id").and_then(Value::as_str);
             // Agent id is minted before bindings so secret_ref
-            // binding rows can target it in this same tx.
-            let agent_id = new_id().to_string();
+            // binding rows can target it in this same tx. Whoever has
+            // already written files for the agent says which it is.
+            let agent_id = match input.get("id").and_then(Value::as_str) {
+                Some(id) => parse_uuid("inputs.id", id)?.to_string(),
+                None => new_id().to_string(),
+            };
             if let Some(bindings) = input.get("env_bindings").and_then(Value::as_object) {
                 for (key, binding) in bindings {
                     let kind = binding
