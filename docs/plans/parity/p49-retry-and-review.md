@@ -12,13 +12,14 @@ run that waits or works already is joined.
 
 **How.** A review is stalled when no person has it and there is no run, question, approval, recovery or scheduled check for it, and no chat
 outside. The inbox did not look at scheduled checks before and now does. The review ends only if it is still one when that is saved. The note
-is said before the agent is woken. A retry looks at the last run and makes the next under one lock. The next names the one it follows and is for
+is saved with it. A retry looks at the last run and makes the next under one lock. The next names the one it follows and is for
 the person who pressed. If something else happened since they looked, they are told so and nothing begins.
 
 **Decisions.**
 - **RT-a** A task that waits for others gets a 409 on retry: its run would find nothing to do. It is woken once they are done.
 - **RT-b** `move_forward` never begins a run here, as nothing keeps what is left of an ended run. It says that the task moved on.
-- **RT-c** An agent with the right `tasks:retry` cannot press it yet, and `scheduled-retry/retry-now` waits for retries that the server
-  schedules itself (BACKLOG).
+- **RT-c** An agent with the right `tasks:retry` cannot press it yet (BACKLOG).
+- **RT-d** Whoever presses without being a member of the company does not have the run speak for the person of the one before. It is decided
+  as for any other run.
 
 **Checks.** Tests in `routes_task_moves.rs`.

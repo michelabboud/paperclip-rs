@@ -42,7 +42,7 @@ const LONGEST_PROMPT: usize = 127 * 1024;
 
 /// Of what a wake-up carries, what the prompt says in words, and what only the
 /// server needs.
-const SAID: [&str; 29] = [
+const SAID: [&str; 34] = [
     "_paperclipWakeContext",
     "activeTreeHold",
     "blockerIssueIds",
@@ -63,6 +63,11 @@ const SAID: [&str; 29] = [
     "refreshTools",
     "reopenedFrom",
     "resolvedBlockerIssueId",
+    "retryCounts",
+    "retryOfRunId",
+    "retryReason",
+    "scheduledRetryAt",
+    "scheduledRetryAttempt",
     "source",
     "sourceCommentId",
     "sourceRunId",
@@ -166,6 +171,15 @@ fn meaning(reason: &str) -> Option<&'static str> {
         "issue_reopened_via_comment" => "a comment took the task up again",
         "issue_blockers_resolved" => "this task does not have to wait for others any more",
         "issue_children_completed" => "every part of this task is closed",
+        "transient_failure_retry" => {
+            "your last run ended before it was done, as the model could not answer. Go on from there"
+        }
+        "max_turns_continuation_retry" => {
+            "your last run took as many turns as it may. Go on from where it ended"
+        }
+        "server_restart_retry" => {
+            "the server ended your last run. See what of it is done, then go on from there"
+        }
         "task_retry" => "somebody asks you to go on from where your last run ended",
         "issue_monitor_due" => {
             "the check that was scheduled for this task is due. It is not scheduled any more: \

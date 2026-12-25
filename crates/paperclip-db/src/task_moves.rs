@@ -6,9 +6,11 @@ use paperclip_domain::{HeartbeatRunStatus, Issue, IssueStatus, now};
 use serde_json::json;
 use uuid::Uuid;
 
+use super::attention::TASK_SHOWN;
+use super::task_wakes::waits_on;
 use super::{
-    Store, StoreError, StoreResult, WakeAdmission, WakeupInput, fmt_time, opt_text, parse_uuid,
-    text,
+    NewComment, Store, StoreError, StoreResult, WakeAdmission, WakeupInput, fmt_time, new_id,
+    opt_text, parse_uuid, run_retries, text,
 };
 
 /// Somebody presses Retry on a task.
@@ -29,6 +31,8 @@ pub struct WantedRetry<'a> {
 pub enum Retried {
     /// Something else happened since they looked. The last run now.
     TooLate(Option<Uuid>),
+    /// The task waits for others.
+    Waits,
     /// The last run ended and nothing waits.
     MovedOn(Uuid),
     Asked {
@@ -42,43 +46,85 @@ pub enum Retried {
     },
 }
 
+/// A task `i` in review that nobody has and where nothing goes on that could
+/// end that: no run, question, approval, recovery or check that is scheduled,
+/// and no chat outside.
+fn stalled() -> String {
+    format!(
+        "i.status = 'in_review' AND i.assignee_user_id IS NULL \
+         AND i.conversation_agent_id IS NULL AND {TASK_SHOWN} \
+         AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.company_id = i.company_id \
+           AND r.issue_id = i.id AND r.status IN ('queued', 'running', 'scheduled_retry')) \
+         AND NOT EXISTS (SELECT 1 FROM agent_wakeup_requests w \
+           WHERE w.company_id = i.company_id AND w.status = 'deferred_issue_execution' \
+           AND json_extract(w.payload, '$.issueId') = i.id) \
+         AND NOT EXISTS (SELECT 1 FROM issue_thread_interactions q \
+           WHERE q.company_id = i.company_id AND q.issue_id = i.id AND q.status = 'pending' \
+           AND q.kind NOT IN ('suggest_routine', 'propose_responsibility_bar', \
+             'propose_automation', 'propose_dashboard_changes')) \
+         AND NOT EXISTS (SELECT 1 FROM issue_approvals l JOIN approvals a \
+           ON a.id = l.approval_id AND a.company_id = l.company_id \
+           WHERE l.company_id = i.company_id AND l.issue_id = i.id \
+           AND a.status IN ('pending', 'revision_requested')) \
+         AND NOT EXISTS (SELECT 1 FROM chat_conversations t JOIN chat_endpoints e \
+           ON e.id = t.endpoint_id AND e.company_id = t.company_id \
+           WHERE t.company_id = i.company_id AND t.issue_id = i.id \
+           AND t.state IN ('active', 'waiting') AND e.status IN ('active', 'verifying') \
+           AND (e.assigned_agent_id = i.assignee_agent_id \
+             OR (t.state = 'waiting' AND e.provider IN ('slack', 'speko')))) \
+         AND NOT EXISTS (SELECT 1 FROM issue_recovery_actions m \
+           WHERE m.company_id = i.company_id AND m.source_issue_id = i.id \
+           AND m.status IN ('active', 'escalated')) \
+         AND NOT EXISTS (SELECT 1 FROM task_monitors s \
+           WHERE s.issue_id = i.id AND s.next_check_at IS NOT NULL)"
+    )
+}
+
 impl Store {
-    /// Those that somebody mends, whoever it is, and those that an agent looks
-    /// at again when their time comes.
-    pub async fn tasks_looked_after(&self, company: Uuid) -> StoreResult<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT source_issue_id FROM issue_recovery_actions \
-             WHERE company_id = ? AND status IN ('active', 'escalated') \
-             UNION SELECT issue_id FROM task_monitors \
-             WHERE company_id = ? AND next_check_at IS NOT NULL",
-        )
-        .bind(company.to_string())
-        .bind(company.to_string())
-        .fetch_all(self.pool())
-        .await?)
+    /// The reviews that nobody will end.
+    pub async fn stalled_reviews(&self, company: Uuid) -> StoreResult<Vec<String>> {
+        let sql = format!(
+            "SELECT i.id FROM issues i WHERE i.company_id = ? AND {}",
+            stalled()
+        );
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(company.to_string())
+            .fetch_all(self.pool())
+            .await?)
     }
 
-    /// End the review of a task, unless somebody did so or took it meanwhile.
+    /// End such a review, with what is said about that. None when it is none,
+    /// also when it was one a moment ago.
     pub async fn end_review(
         &self,
         company: Uuid,
         task: Uuid,
         to: IssueStatus,
-    ) -> StoreResult<Option<Issue>> {
+        note: Option<&NewComment<'_>>,
+    ) -> StoreResult<Option<(Issue, Option<Uuid>)>> {
         let mut tx = self.begin_tree_write(company).await?;
-        let now_is = Self::get_issue_on(&mut *tx, task).await?;
-        if now_is.company_id != company
-            || now_is.status != IssueStatus::InReview
-            || now_is.assignee_user_id.is_some()
-        {
+        let sql = format!(
+            "SELECT i.id FROM issues i WHERE i.company_id = ? AND i.id = ? AND {}",
+            stalled()
+        );
+        let is_stalled: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(company.to_string())
+            .bind(task.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if is_stalled.is_none() {
             return Ok(None);
         }
+        let said = match note {
+            Some(note) => Some(Self::create_comment_on(&mut tx, note).await?),
+            None => None,
+        };
         let at = now();
         let ended = to.is_terminal().then_some(at);
         Self::write_issue_status(&mut *tx, task, to, ended, &fmt_time(at)).await?;
         let after = Self::get_issue_on(&mut *tx, task).await?;
         tx.commit().await?;
-        Ok(Some(after))
+        Ok(Some((after, said)))
     }
 
     /// Have the agent of a task go on from its last run. All under one lock, so
@@ -93,6 +139,7 @@ impl Store {
         }
         let before = sqlx::query(
             "SELECT id, requested_by_actor_id, json_extract(payload, '$.issueId') AS task, \
+             json_extract(payload, '$.requestId') AS request, \
              json_extract(payload, '$.sourceRunId') AS last FROM agent_wakeup_requests \
              WHERE company_id = ? AND idempotency_key = ?",
         )
@@ -108,42 +155,110 @@ impl Store {
                     "This retry request belongs to a different task or user.".to_owned(),
                 ));
             }
+            let request = match opt_text(&before, "request")? {
+                Some(joined) => joined,
+                None => text(&before, "id")?,
+            };
             return Ok(Retried::Asked {
-                request: parse_uuid("id", &text(&before, "id")?)?,
+                request: parse_uuid("id", &request)?,
                 last: parse_uuid("sourceRunId", &text(&before, "last")?)?,
                 joined: false,
                 again: true,
             });
         }
-        let last: Option<(String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, agent_id, status, wakeup_request_id FROM heartbeat_runs \
-             WHERE company_id = ? AND issue_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+        // Those that never began because something else took their place are
+        // not what the task ended with.
+        let last: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? \
+             AND NOT (status = 'cancelled' AND started_at IS NULL \
+               AND COALESCE(error_code, '') IN ('queued_comment_discarded', 'superseded_by_run')) \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(&company)
         .bind(wanted.task.to_string())
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((id, agent, status, request)) = last else {
+        let Some(last) = last else {
             return Ok(Retried::TooLate(None));
         };
-        let (last, agent) = (parse_uuid("id", &id)?, parse_uuid("agent_id", &agent)?);
-        if task.status.is_terminal()
-            || task.assignee_agent_id != Some(agent)
-            || wanted.seen != Some(last)
-        {
+        let mut last = parse_uuid("id", &last)?;
+        let Some(agent) = task
+            .assignee_agent_id
+            .filter(|_| !task.status.is_terminal())
+        else {
+            return Ok(Retried::TooLate(Some(last)));
+        };
+        let live: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, status, wakeup_request_id FROM heartbeat_runs \
+             WHERE company_id = ? AND issue_id = ? AND agent_id = ? \
+             AND status IN ('running', 'queued', 'scheduled_retry') \
+             ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, created_at, id",
+        )
+        .bind(&company)
+        .bind(wanted.task.to_string())
+        .bind(agent.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let seen = wanted.seen.map(|run| run.to_string());
+        if let Some((first, ..)) = live.first() {
+            let Some((id, status, request)) = live.iter().find(|run| Some(&run.0) == seen.as_ref())
+            else {
+                return Ok(Retried::TooLate(Some(parse_uuid("id", first)?)));
+            };
+            last = parse_uuid("id", id)?;
+            // One that waits for its time does not have to.
+            let is_there = status != HeartbeatRunStatus::ScheduledRetry.as_str()
+                || run_retries::begin_on(&mut tx, wanted.company, last).await? == Some(Ok(()));
+            if is_there {
+                let request = match request {
+                    Some(request) => parse_uuid("wakeup_request_id", request)?,
+                    None => last,
+                };
+                let receipt = json!({
+                    "issueId": wanted.task,
+                    "sourceRunId": last,
+                    "requestId": request,
+                });
+                let stamp = fmt_time(now());
+                sqlx::query(
+                    "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, \
+                     trigger_detail, reason, payload, status, requested_by_actor_type, \
+                     requested_by_actor_id, idempotency_key, run_id, requested_at, finished_at, \
+                     created_at, updated_at) \
+                     VALUES (?, ?, ?, 'on_demand', 'manual', 'task_retry', ?, 'coalesced', \
+                     'board', ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(new_id().to_string())
+                .bind(&company)
+                .bind(agent.to_string())
+                .bind(receipt.to_string())
+                .bind(wanted.person.to_owned())
+                .bind(&key)
+                .bind(id.clone())
+                .bind(&stamp)
+                .bind(&stamp)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Ok(Retried::Asked {
+                    request,
+                    last,
+                    joined: true,
+                    again: false,
+                });
+            }
+        }
+        let by: String = sqlx::query_scalar("SELECT agent_id FROM heartbeat_runs WHERE id = ?")
+            .bind(last.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+        if by != agent.to_string() || wanted.seen != Some(last) {
             return Ok(Retried::TooLate(Some(last)));
         }
-        let is_live = [HeartbeatRunStatus::Queued, HeartbeatRunStatus::Running]
-            .iter()
-            .any(|live| live.as_str() == status);
-        if is_live {
-            let request = request.map(|id| parse_uuid("wakeup_request_id", &id));
-            return Ok(Retried::Asked {
-                request: request.transpose()?.unwrap_or(last),
-                last,
-                joined: true,
-                again: false,
-            });
+        if waits_on(&mut tx, wanted.company, wanted.task).await? {
+            return Ok(Retried::Waits);
         }
         if wanted.moves_on {
             return Ok(Retried::MovedOn(last));

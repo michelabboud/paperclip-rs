@@ -240,16 +240,14 @@ async fn make(
             split
         }
     };
-    let (value, _) = shown(state, actor, task.company_id, &split).await?;
-    let ids = value["childIssueIds"].clone();
     if !new.is_empty() {
         let details = json!({
             "identifier": task.identifier,
             "acceptedPlanRevisionId": wanted.revision,
             "decompositionId": split.id,
-            "status": value["status"],
+            "status": split.shown["status"],
             "requestedChildCount": wanted.children.len(),
-            "childIssueIds": ids,
+            "childIssueIds": split.children,
             "newlyCreatedChildIssueIds": new,
         });
         let action = "issue.accepted_plan_decomposition_updated";
@@ -257,6 +255,8 @@ async fn make(
         note_change(state, actor, task.company_id, action, entity, &details).await;
     }
     ended?;
+    let (value, _) = shown(state, actor, task.company_id, &split).await?;
+    let ids = value["childIssueIds"].clone();
     Ok(Json(json!({
         "decomposition": value,
         "childIssueIds": ids,

@@ -1705,6 +1705,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Decide on a review nobody looks at",
     ),
     (
+        "/api/issues/{id}/scheduled-retry/retry-now",
+        &["post"],
+        "Have a run that waits to be tried again begin now",
+    ),
+    (
         "/api/issues/{id}/retry",
         &["post"],
         "Have the agent of a task go on from its last run",

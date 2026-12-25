@@ -5,7 +5,6 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
-use paperclip_db::Store;
 use paperclip_db::task_moves::{Retried, WantedRetry};
 use paperclip_domain::{Issue, IssueStatus};
 use serde::Deserialize;
@@ -16,10 +15,9 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_core::path_uuid;
-use crate::routes_issue_summaries::tasks_going_on;
 use crate::routes_issues::{
-    CommentBody, board_user_id, check_ready_comment, file_comment, issue_value, load_issue,
-    ready_comment,
+    CommentBody, board_user_id, comment_refused, issue_value, load_issue, ready_comment,
+    tell_of_comment,
 };
 use crate::routes_privacy::note_change;
 use crate::services::agent_files::to_the_end;
@@ -27,6 +25,10 @@ use crate::services::{task_monitors, task_wakes};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/issues/{id}/scheduled-retry/retry-now",
+            post(retry_now),
+        )
         .route("/api/issues/{id}/stalled-review-decision", post(decide))
         .route("/api/issues/{id}/retry", post(retry))
 }
@@ -37,6 +39,17 @@ async fn moved_by(state: &AppState, actor: &Actor, id: &str) -> Result<Issue, Ap
         return Err(ApiError::forbidden("Board access required"));
     }
     load_issue(state, actor, path_uuid(id)?).await
+}
+
+async fn may_have_it_done(state: &AppState, actor: &Actor, task: &Issue) -> Result<(), ApiError> {
+    if let Some(agent) = task.assignee_agent_id
+        && !task_wakes::may_speak_for(state, actor, task, agent).await
+    {
+        return Err(ApiError::forbidden(
+            "Only who takes part in a private task can have its agent work on it",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -68,21 +81,6 @@ fn not_stalled() -> ApiError {
     ApiError::conflict("Issue is no longer a stalled review")
 }
 
-/// Whether nobody and nothing will end the review of this task.
-async fn is_stalled(store: &Store, task: &Issue) -> Result<bool, ApiError> {
-    if task.status != IssueStatus::InReview
-        || task.assignee_user_id.is_some()
-        || task.conversation_agent_id.is_some()
-        || !tasks_going_on(store, task.company_id, &[task.id])
-            .await?
-            .is_empty()
-    {
-        return Ok(false);
-    }
-    let looked_after = store.tasks_looked_after(task.company_id).await?;
-    Ok(!looked_after.contains(&task.id.to_string()))
-}
-
 /// `POST /api/issues/{id}/stalled-review-decision`.
 async fn decide(
     State(state): State<AppState>,
@@ -94,6 +92,10 @@ async fn decide(
     if body.action == Decision::RequestChanges && body.note.is_none() {
         return Err(ApiError::validation("Request changes requires a note"));
     }
+    // Its agent is to work on it again, which it does for them.
+    if body.action != Decision::Approve {
+        may_have_it_done(&state, &actor, &task).await?;
+    }
     to_the_end(async move { end_review(&state, &actor, &task, body).await }).await
 }
 
@@ -104,43 +106,51 @@ async fn end_review(
     body: DecisionBody,
 ) -> Result<Json<Value>, ApiError> {
     let store = &state.store;
-    if !is_stalled(store, task).await? {
-        return Err(not_stalled());
-    }
     let note = match body.note {
-        Some(note) => {
-            let ready = ready_comment(state, actor, task, CommentBody::saying(note)).await?;
-            check_ready_comment(state, task, &ready).await?;
-            Some(ready)
-        }
+        Some(note) => Some(ready_comment(state, actor, task, CommentBody::saying(note)).await?),
         None => None,
     };
     let to = match body.action {
         Decision::Approve => IssueStatus::Done,
         Decision::RequestChanges | Decision::SendBack => IssueStatus::Todo,
     };
-    let after = store.end_review(task.company_id, task.id, to).await?;
-    let after = after.ok_or_else(not_stalled)?;
+    let company = task.company_id;
+    let said = note.as_ref().map(|note| note.of(task));
+    let ended = store.end_review(company, task.id, to, said.as_ref()).await;
+    let ended = ended.map_err(comment_refused)?;
+    let (after, said) = ended.ok_or_else(not_stalled)?;
     let details = json!({
         "identifier": after.identifier,
         "action": body.action.name(),
         "status": after.status,
-        "hasNote": note.is_some(),
+        "commentId": said,
         "_previous": { "status": task.status },
     });
-    let (company, entity) = (task.company_id, ("issue", task.id));
+    let entity = ("issue", task.id);
     let action = "issue.stalled_review_decided";
     note_change(state, actor, company, action, entity, &details).await;
     task_monitors::settle(state, &after).await;
-    // Said first, so that the run that is woken knows it.
-    let said = match note {
-        Some(note) => Some(file_comment(state, actor, &after, note, false).await),
-        None => None,
+    // Told first, so that the run that is woken knows it.
+    let comment = match (said, note) {
+        (Some(id), Some(note)) => {
+            let bare = json!({ "id": id, "issueId": task.id, "body": note.text() });
+            let told = tell_of_comment(state, actor, &after, (id, note), false).await;
+            // It is decided and said by now.
+            told.unwrap_or_else(|err| {
+                tracing::warn!(%err, issue = %task.id, "a comment on a review is not told of");
+                bare
+            })
+        }
+        _ => Value::Null,
     };
     task_wakes::changed(state, actor, task, &after).await;
-    let comment = said.transpose()?;
-    let is_open = !after.status.is_terminal();
-    let is_woken = is_open && !tasks_going_on(store, company, &[task.id]).await?.is_empty();
+    let is_woken = match after.assignee_agent_id {
+        Some(agent) if !after.status.is_terminal() => {
+            store.is_run_awaited(company, agent, task.id).await?
+                || store.is_worked_on(company, task.id, None).await?
+        }
+        _ => false,
+    };
     Ok(Json(json!({
         "issue": issue_value(state, actor, &after).await?,
         "action": body.action.name(),
@@ -181,13 +191,7 @@ async fn retry(
             "Only the conversation owner can retry a chat run",
         ));
     }
-    if let Some(agent) = task.assignee_agent_id
-        && !task_wakes::may_speak_for(&state, &actor, &task, agent).await
-    {
-        return Err(ApiError::forbidden(
-            "Only who takes part in a private task can have its agent try again",
-        ));
-    }
+    may_have_it_done(&state, &actor, &task).await?;
     to_the_end(async move { try_again(&state, &actor, &task, &person, &body).await }).await
 }
 
@@ -199,11 +203,6 @@ async fn try_again(
     body: &RetryBody,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let store = &state.store;
-    if store.waits_for_tasks(task.company_id, task.id).await? {
-        return Err(ApiError::conflict(
-            "This task waits for others. Its agent goes on once they are done.",
-        ));
-    }
     let wanted = WantedRetry {
         company: task.company_id,
         task: task.id,
@@ -222,6 +221,11 @@ async fn try_again(
     };
     Ok(match store.retry_task(&wanted).await? {
         Retried::TooLate(last) => (StatusCode::OK, Json(not_done(last, true))),
+        Retried::Waits => {
+            return Err(ApiError::conflict(
+                "This task waits for others. Its agent goes on once they are done.",
+            ));
+        }
         Retried::MovedOn(last) => {
             let mut told = not_done(Some(last), false);
             told["alreadyMovedOn"] = json!(true);
@@ -252,6 +256,39 @@ async fn try_again(
             (StatusCode::ACCEPTED, Json(told))
         }
     })
+}
+
+/// `POST /api/issues/{id}/scheduled-retry/retry-now`: do not wait for the time
+/// at which the server tries again by itself.
+async fn retry_now(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let task = moved_by(&state, &actor, &id).await?;
+    may_have_it_done(&state, &actor, &task).await?;
+    to_the_end(async move {
+        let begun = state
+            .store
+            .begin_retry_now(task.company_id, task.id)
+            .await?;
+        let (outcome, message) = (begun.outcome, begun.message);
+        let run = json!(begun.run);
+        let details = json!({
+            "identifier": task.identifier,
+            "outcome": outcome,
+            "message": message,
+            "scheduledRetry": run,
+        });
+        let (action, entity) = ("issue.scheduled_retry_retry_now", ("issue", task.id));
+        note_change(&state, &actor, task.company_id, action, entity, &details).await;
+        Ok(Json(json!({
+            "outcome": outcome,
+            "message": message,
+            "scheduledRetry": run,
+        })))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -430,6 +467,121 @@ mod tests {
             .unwrap();
         assert_eq!(joined["requestId"], first["requestId"]);
         assert_eq!(w.awaits(task).await.len(), 1);
+        // It can work on the task, though that is in review.
+        w.on(task).await;
+    }
+
+    #[tokio::test]
+    async fn a_run_that_works_is_not_doubled() {
+        let w = World::new().await;
+        let given = json!({ "title": "Check", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let agent = w.on(task).await;
+        let Actor::Agent {
+            run_id: Some(works),
+            ..
+        } = agent
+        else {
+            unreachable!("it works in a run");
+        };
+        w.speaks(&w.ben, task, json!({ "body": "Wait" }))
+            .await
+            .unwrap();
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'cancelled', \
+             error_code = 'queued_comment_discarded' WHERE status = 'queued'",
+            &[],
+        )
+        .await;
+        let sql = "SELECT id FROM heartbeat_runs WHERE status = 'cancelled'";
+        let gone: String = sqlx::query_scalar(sql)
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        let seen = (Uuid::new_v4(), Some(gone.parse().unwrap()));
+        let (_, told) = w.presses(&w.ann, task, seen).await.unwrap();
+        assert_eq!(told["stale"], true, "{told}");
+        assert_eq!(told["observedRunId"], json!(works));
+        let seen = (Uuid::new_v4(), Some(works));
+        let (_, told) = w.presses(&w.ann, task, seen).await.unwrap();
+        assert_eq!(told["accepted"], true);
+        assert!(w.awaits(task).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retry_speaks_for_nobody_who_did_not_press() {
+        let w = World::new().await;
+        let (task, run) = w.reviewed().await;
+        let ben = board_user_id(&w.ben);
+        w.run("UPDATE heartbeat_runs SET responsible_user_id = ?", &[&ben])
+            .await;
+        let mut admin = w.ann.clone();
+        if let Actor::Board {
+            user_id,
+            instance_admin,
+            memberships,
+            ..
+        } = &mut admin
+        {
+            *user_id = Uuid::new_v4();
+            *instance_admin = true;
+            memberships.clear();
+        }
+        let press = w.presses(&admin, task, (Uuid::new_v4(), Some(run)));
+        assert_eq!(press.await.unwrap().0, 202);
+        w.on(task).await;
+        let sql = "SELECT responsible_user_id FROM heartbeat_runs WHERE retry_of_run_id = ?";
+        let person: Option<String> = sqlx::query_scalar(sql)
+            .bind(run.to_string())
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_ne!(person, Some(ben));
+    }
+
+    #[tokio::test]
+    async fn what_the_server_ended_goes_on_by_itself() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        let given = json!({ "title": "Check", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let end = async |on: &Actor| {
+            let Actor::Agent {
+                run_id: Some(run), ..
+            } = on
+            else {
+                unreachable!("it works in a run");
+            };
+            let why = crate::services::run_retries::SHUTDOWN;
+            store
+                .settle_run_at_shutdown(*run, "ended", why)
+                .await
+                .unwrap();
+        };
+        end(&w.on(task).await).await;
+        assert!(w.awaits(task).await.is_empty());
+        let later = paperclip_domain::now() + time::Duration::seconds(1);
+        assert_eq!(store.begin_due_retries(later).await.unwrap(), 1);
+        assert_eq!(w.awaits(task).await, ["server_restart_retry"]);
+
+        // The next waits a while, which one can end.
+        end(&w.on(task).await).await;
+        assert_eq!(store.begin_due_retries(later).await.unwrap(), 0);
+        let now = async |by: &Actor| {
+            let at = Path(task.to_string());
+            let told = retry_now(State(w.state.clone()), by.clone(), at).await;
+            told.map(|Json(told)| told["outcome"].clone())
+        };
+        assert_eq!(status_of(now(&w.viewer()).await), 403);
+        assert_eq!(now(&w.ann).await.unwrap(), "promoted");
+        assert_eq!(now(&w.ann).await.unwrap(), "already_promoted");
+
+        // Whoever has the task no more does not go on with it.
+        end(&w.on(task).await).await;
+        w.run("UPDATE issues SET assignee_agent_id = NULL", &[])
+            .await;
+        assert_eq!(now(&w.ann).await.unwrap(), "gate_suppressed");
+        assert_eq!(now(&w.ann).await.unwrap(), "no_scheduled_retry");
     }
 
     #[tokio::test]

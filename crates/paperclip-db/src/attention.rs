@@ -28,7 +28,7 @@ const HELD_UP_MOST: usize = 2000;
 
 /// A task that somebody can be asked about, as `i`. Checks of the harness are
 /// not, and a chat only when it is one with an agent.
-const TASK_SHOWN: &str = "i.hidden_at IS NULL AND i.harness_kind IS NULL \
+pub(super) const TASK_SHOWN: &str = "i.hidden_at IS NULL AND i.harness_kind IS NULL \
     AND (i.conversation_agent_id IS NOT NULL OR COALESCE(i.scope, '') <> 'chat')";
 
 /// The tables of the lanes with their columns. The columns are ours.

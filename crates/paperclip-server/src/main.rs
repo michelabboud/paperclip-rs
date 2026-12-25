@@ -256,6 +256,10 @@ async fn main() -> Result<()> {
             shutdown.clone(),
         ));
     }
+    workspace_jobs.spawn(paperclip_server::services::run_retries::watch(
+        state.store.clone(),
+        shutdown.clone(),
+    ));
     workspace_jobs.spawn(paperclip_server::services::decision_model::watch(
         state.store.clone(),
         shutdown.clone(),

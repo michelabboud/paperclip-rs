@@ -1,0 +1,648 @@
+//! Runs that the server has tried again by itself (P50; TS
+//! `heartbeat/retries.ts`): when what they ask was too busy or their account
+//! used up, when they had no turns left, and when the server ended under them.
+//!
+//! The next run is saved together with the end of the last one. It waits as
+//! `scheduled_retry` until its time and is looked at again then.
+
+use paperclip_domain::{HeartbeatRun, HeartbeatRunStatus, IssueStatus, now};
+use serde_json::{Value, json};
+use sqlx::{AnyConnection, Row};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use super::{
+    RunSettlement, Store, StoreResult, fmt_time, json_text, new_id, opt_text, parse_time,
+    parse_uuid, text,
+};
+
+/// Why a run ended that can be tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// Whom it asked had too much to do, under this name.
+    Busy(&'static str),
+    /// Its account is used up, until then if they said so.
+    UsedUp(Option<OffsetDateTime>),
+    /// It took as many turns as one run may.
+    OutOfTurns,
+    /// The server ended, under this name.
+    Restarted(&'static str),
+}
+
+impl Ended {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Busy(code) | Self::Restarted(code) => code,
+            Self::UsedUp(_) => "provider_quota",
+            Self::OutOfTurns => "max_turns_exhausted",
+        }
+    }
+
+    fn lane(self) -> Lane {
+        match self {
+            Self::Busy(_) | Self::UsedUp(_) => Lane::Failure,
+            Self::OutOfTurns => Lane::Turns,
+            Self::Restarted(_) => Lane::Restart,
+        }
+    }
+}
+
+/// Each has a number of times of its own, which the runs that follow each
+/// other share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Failure,
+    Turns,
+    Restart,
+}
+
+impl Lane {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Failure => "transient_failure",
+            Self::Turns => "max_turns_continuation",
+            Self::Restart => "server_restart",
+        }
+    }
+
+    fn wake_reason(self) -> &'static str {
+        match self {
+            Self::Failure => "transient_failure_retry",
+            Self::Turns => "max_turns_continuation_retry",
+            Self::Restart => "server_restart_retry",
+        }
+    }
+}
+
+const MOST_FAILURES: i64 = 2;
+const MOST_RESTARTS: i64 = 6;
+const RESTARTS_WITHIN: Duration = Duration::HOUR;
+/// The wait before the first, which each one after it doubles.
+const FIRST_WAIT: Duration = Duration::seconds(30);
+/// As long as it waits at most after a restart.
+const LONGEST_WAIT: Duration = Duration::seconds(60);
+/// How often an agent goes on after its last turn, unless its settings say so,
+/// and what they can say at most.
+const TURNS_AGAIN: i64 = 2;
+const MOST_TURNS_AGAIN: i64 = 10;
+const TURNS_WAIT_MS: i64 = 1_000;
+const MOST_TURNS_WAIT_MS: i64 = 5 * 60 * 1_000;
+/// An account that is free again later than this is for people to look at.
+const LONGEST_USED_UP: Duration = Duration::days(8);
+const MOST_AT_ONCE: i64 = 50;
+
+/// What was tried before, along the runs that follow each other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Counts {
+    failures: i64,
+    turns: i64,
+    restarts: i64,
+    restarts_since: Option<OffsetDateTime>,
+}
+
+impl Counts {
+    fn read(value: &Value) -> Self {
+        let count = |name: &str| value[name].as_i64().unwrap_or(0).max(0);
+        let since = value["restartsSince"].as_str();
+        Self {
+            failures: count("failures"),
+            turns: count("turns"),
+            restarts: count("restarts"),
+            restarts_since: since.and_then(|at| parse_time("restartsSince", at).ok()),
+        }
+    }
+
+    fn shown(&self) -> Value {
+        json!({
+            "failures": self.failures,
+            "turns": self.turns,
+            "restarts": self.restarts,
+            "restartsSince": self.restarts_since.map(fmt_time),
+        })
+    }
+}
+
+/// The next time, if there is one: which it is, how many there are and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Next {
+    attempt: i64,
+    most: i64,
+    at: OffsetDateTime,
+}
+
+/// `chance` is from 0 to 1 and spreads those that failed together.
+fn wait(attempt: i64, chance: f64) -> Duration {
+    let doubled = 1_i32 << (attempt - 1).clamp(0, 10);
+    FIRST_WAIT * doubled * (0.8 + 0.4 * chance)
+}
+
+fn next(
+    ended: Ended,
+    settings: &Value,
+    counts: &mut Counts,
+    now: OffsetDateTime,
+    chance: f64,
+) -> Option<Next> {
+    let (attempt, most, at) = match ended {
+        Ended::Busy(_) | Ended::UsedUp(_) => {
+            counts.failures += 1;
+            let soonest = now + wait(counts.failures, chance);
+            let at = match ended {
+                // Else somebody has to look at the account.
+                Ended::UsedUp(free) => {
+                    let free = free.filter(|free| *free <= now + LONGEST_USED_UP)?;
+                    free.max(soonest)
+                }
+                _ => soonest,
+            };
+            (counts.failures, MOST_FAILURES, at)
+        }
+        Ended::OutOfTurns => {
+            let asked = &settings["heartbeat"]["maxTurnContinuation"];
+            if asked["enabled"] == json!(false) {
+                return None;
+            }
+            let number = |name: &str, usual: i64, most: i64| {
+                let asked = asked[name].as_f64().map(|asked| asked.floor() as i64);
+                asked.unwrap_or(usual).clamp(0, most)
+            };
+            counts.turns += 1;
+            let most = number("maxAttempts", TURNS_AGAIN, MOST_TURNS_AGAIN);
+            let wait = number("delayMs", TURNS_WAIT_MS, MOST_TURNS_WAIT_MS);
+            (counts.turns, most, now + Duration::milliseconds(wait))
+        }
+        Ended::Restarted(_) => {
+            let since = counts
+                .restarts_since
+                .filter(|at| now - *at < RESTARTS_WITHIN);
+            if since.is_none() {
+                counts.restarts = 0;
+                counts.restarts_since = Some(now);
+            }
+            counts.restarts += 1;
+            // It is not the fault of the run, but it can be what ends it.
+            let wait = match counts.restarts {
+                1 => Duration::ZERO,
+                again => wait(again - 1, chance).min(LONGEST_WAIT),
+            };
+            (counts.restarts, MOST_RESTARTS, now + wait)
+        }
+    };
+    (attempt <= most).then_some(Next { attempt, most, at })
+}
+
+/// Why the next run cannot begin, in a word and in words.
+type Stopped = (&'static str, &'static str);
+
+/// Whether an agent can go on with a task after this run.
+async fn stopped_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    run: Uuid,
+    lane: &str,
+) -> StoreResult<Option<Stopped>> {
+    let row = sqlx::query(
+        "SELECT r.agent_id, r.issue_id, r.scope_kind, r.created_at, a.status AS agent_status, \
+         c.status AS company_status, i.status AS task_status, i.assignee_agent_id \
+         FROM heartbeat_runs r JOIN agents a ON a.id = r.agent_id \
+         JOIN companies c ON c.id = r.company_id \
+         LEFT JOIN issues i ON i.id = r.issue_id AND i.company_id = r.company_id \
+         WHERE r.company_id = ? AND r.id = ?",
+    )
+    .bind(company.to_string())
+    .bind(run.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    let agent = text(&row, "agent_id")?;
+    let is_away = ["paused", "terminated", "pending_approval"];
+    if is_away.contains(&text(&row, "agent_status")?.as_str())
+        || text(&row, "company_status")? != "active"
+    {
+        return Ok(Some(("agent_not_invokable", "The agent cannot run now")));
+    }
+    let Some(task) = opt_text(&row, "issue_id")? else {
+        return Ok(match text(&row, "scope_kind")?.as_str() {
+            "issue" => Some(("issue_not_found", "The task is gone")),
+            _ => None,
+        });
+    };
+    if opt_text(&row, "assignee_agent_id")?.as_deref() != Some(agent.as_str()) {
+        return Ok(Some(("issue_reassigned", "Somebody else has the task now")));
+    }
+    let status = opt_text(&row, "task_status")?.unwrap_or_default();
+    let is = |one: IssueStatus| status == one.as_str();
+    if is(IssueStatus::Done) || is(IssueStatus::Cancelled) {
+        return Ok(Some(("issue_terminal_status", "The task is closed")));
+    }
+    if lane == Lane::Turns.name() && !is(IssueStatus::InProgress) {
+        let why = "The task is not being worked on any more";
+        return Ok(Some(("issue_not_in_progress", why)));
+    }
+    let taken: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? AND issue_id = ? \
+         AND id <> ? AND (status IN ('queued', 'running') OR created_at > ?) LIMIT 1",
+    )
+    .bind(company.to_string())
+    .bind(agent)
+    .bind(task)
+    .bind(run.to_string())
+    .bind(text(&row, "created_at")?)
+    .fetch_optional(conn)
+    .await?;
+    let why = "Another run takes care of the task";
+    Ok(taken.map(|_| ("superseded_by_run", why)))
+}
+
+/// A word of the server in the log of a run.
+async fn note_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    run: Uuid,
+    (level, word, more): (&str, &str, Value),
+) -> StoreResult<()> {
+    let stamp = fmt_time(now());
+    let row = sqlx::query(
+        "UPDATE heartbeat_runs SET next_event_seq = next_event_seq + 1 \
+         WHERE company_id = ? AND id = ? RETURNING next_event_seq, agent_id",
+    )
+    .bind(company.to_string())
+    .bind(run.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    let next: i64 = row.try_get("next_event_seq")?;
+    sqlx::query(
+        "INSERT INTO heartbeat_run_events (id, company_id, run_id, agent_id, seq, event_type, \
+         stream, level, message, payload, created_at) \
+         VALUES (?, ?, ?, ?, ?, 'lifecycle', 'system', ?, ?, ?, ?)",
+    )
+    .bind(new_id().to_string())
+    .bind(company.to_string())
+    .bind(run.to_string())
+    .bind(text(&row, "agent_id")?)
+    .bind(next - 1)
+    .bind(level.to_owned())
+    .bind(word.to_owned())
+    .bind(more.to_string())
+    .bind(stamp)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Save the run that follows this one, which has just ended, if one does.
+pub(super) async fn follow_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    run: Uuid,
+    ended: Ended,
+) -> StoreResult<Option<Uuid>> {
+    let row = sqlx::query(
+        "SELECT r.agent_id, r.issue_id, r.scope_kind, r.invocation_source, r.trigger_detail, \
+         r.responsible_user_id, r.retry_of_run_id, a.runtime_config, w.payload, \
+         w.requested_by_actor_type, w.requested_by_actor_id, \
+         (SELECT COUNT(*) FROM heartbeat_runs n WHERE n.retry_of_run_id = r.id) AS followed \
+         FROM heartbeat_runs r JOIN agents a ON a.id = r.agent_id \
+         LEFT JOIN agent_wakeup_requests w ON w.id = r.wakeup_request_id \
+           AND w.company_id = r.company_id \
+         WHERE r.company_id = ? AND r.id = ?",
+    )
+    .bind(company.to_string())
+    .bind(run.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    // The timer of the agent comes again by itself.
+    if text(&row, "invocation_source")? == "timer" || row.try_get::<i64, _>("followed")? > 0 {
+        return Ok(None);
+    }
+    let lane = ended.lane();
+    let mut why = json_text(&row, "payload").unwrap_or_default();
+    if !why.is_object() {
+        why = json!({});
+    }
+    // Only the server writes that, and only for runs that follow others.
+    let mut counts = match opt_text(&row, "retry_of_run_id")? {
+        Some(_) => Counts::read(&why["retryCounts"]),
+        None => Counts::default(),
+    };
+    let settings = json_text(&row, "runtime_config").unwrap_or_default();
+    let chance = f64::from(Uuid::new_v4().as_bytes()[0]) / 255.0;
+    let at = now();
+    let Some(next) = next(ended, &settings, &mut counts, at, chance) else {
+        let word = match ended {
+            Ended::UsedUp(_) => "Not tried again: look at the account that this agent uses",
+            _ => "Not tried again: it was tried as often as it may be",
+        };
+        let more = json!({ "retryReason": lane.name(), "errorCode": ended.code() });
+        note_on(conn, company, run, ("warn", word, more)).await?;
+        return Ok(None);
+    };
+    if let Some((code, word)) = stopped_on(conn, company, run, lane.name()).await? {
+        let word = format!("Not tried again: {word}");
+        let more = json!({ "retryReason": lane.name(), "reason": code });
+        note_on(conn, company, run, ("info", &word, more)).await?;
+        return Ok(None);
+    }
+    if let Some(fields) = why.as_object_mut() {
+        // Those belong to the run that ended.
+        for name in ["_paperclipWakeContext", "wakeCommentIds"] {
+            fields.remove(name);
+        }
+    }
+    let due = fmt_time(next.at);
+    why["wakeReason"] = json!(lane.wake_reason());
+    why["retryOfRunId"] = json!(run);
+    why["retryReason"] = json!(lane.name());
+    why["scheduledRetryAt"] = json!(due);
+    why["scheduledRetryAttempt"] = json!(next.attempt);
+    why["retryCounts"] = counts.shown();
+    let (request, new) = (new_id(), new_id());
+    let (stamp, why) = (fmt_time(at), why.to_string());
+    sqlx::query(
+        "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, trigger_detail, \
+         reason, payload, status, requested_by_actor_type, requested_by_actor_id, run_id, \
+         requested_at, created_at, updated_at) \
+         VALUES (?, ?, ?, 'automation', 'system', ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(request.to_string())
+    .bind(company.to_string())
+    .bind(text(&row, "agent_id")?)
+    .bind(lane.wake_reason())
+    .bind(&why)
+    .bind(opt_text(&row, "requested_by_actor_type")?)
+    .bind(opt_text(&row, "requested_by_actor_id")?)
+    .bind(new.to_string())
+    .bind(&stamp)
+    .bind(&stamp)
+    .bind(&stamp)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, \
+         invocation_source, trigger_detail, status, wakeup_request_id, context_snapshot, \
+         created_at, updated_at, responsible_user_id, retry_of_run_id, scheduled_retry_at, \
+         scheduled_retry_attempt, scheduled_retry_reason) \
+         VALUES (?, ?, ?, ?, ?, 'automation', 'system', 'scheduled_retry', ?, ?, ?, ?, ?, ?, ?, \
+         ?, ?)",
+    )
+    .bind(new.to_string())
+    .bind(company.to_string())
+    .bind(text(&row, "agent_id")?)
+    .bind(text(&row, "scope_kind")?)
+    .bind(opt_text(&row, "issue_id")?)
+    .bind(request.to_string())
+    .bind(&why)
+    .bind(&stamp)
+    .bind(&stamp)
+    .bind(opt_text(&row, "responsible_user_id")?)
+    .bind(run.to_string())
+    .bind(&due)
+    .bind(next.attempt)
+    .bind(lane.name())
+    .execute(&mut *conn)
+    .await?;
+    let word = format!("Tried again at {due} ({} of {})", next.attempt, next.most);
+    let more = json!({
+        "retryRunId": new,
+        "retryReason": lane.name(),
+        "scheduledRetryAttempt": next.attempt,
+        "scheduledRetryAt": due,
+        "maxAttempts": next.most,
+    });
+    note_on(conn, company, run, ("warn", &word, more)).await?;
+    Ok(Some(new))
+}
+
+/// Have a run that waits begin now, or give it up. None when it waits no more.
+pub(super) async fn begin_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    run: Uuid,
+) -> StoreResult<Option<Result<(), Stopped>>> {
+    let lane: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT scheduled_retry_reason FROM heartbeat_runs WHERE company_id = ? AND id = ? \
+         AND status = 'scheduled_retry' AND scheduled_retry_at IS NOT NULL",
+    )
+    .bind(company.to_string())
+    .bind(run.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(lane) = lane else {
+        return Ok(None);
+    };
+    let stamp = fmt_time(now());
+    let stopped = stopped_on(conn, company, run, &lane.unwrap_or_default()).await?;
+    let Some((code, word)) = stopped else {
+        sqlx::query("UPDATE heartbeat_runs SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(HeartbeatRunStatus::Queued.as_str())
+            .bind(stamp)
+            .bind(run.to_string())
+            .execute(conn)
+            .await?;
+        return Ok(Some(Ok(())));
+    };
+    sqlx::query(
+        "UPDATE heartbeat_runs SET status = ?, error = ?, error_code = ?, finished_at = ?, \
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(HeartbeatRunStatus::Cancelled.as_str())
+    .bind(word)
+    .bind(code)
+    .bind(&stamp)
+    .bind(&stamp)
+    .bind(run.to_string())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE agent_wakeup_requests SET status = 'cancelled', error = ?, finished_at = ?, \
+         updated_at = ? WHERE company_id = ? AND run_id = ?",
+    )
+    .bind(word)
+    .bind(&stamp)
+    .bind(&stamp)
+    .bind(company.to_string())
+    .bind(run.to_string())
+    .execute(conn)
+    .await?;
+    Ok(Some(Err((code, word))))
+}
+
+/// What became of a run that somebody does not want to wait for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BegunNow {
+    /// In the words of the API.
+    pub outcome: &'static str,
+    pub message: String,
+    /// The run as it is now, if there is one.
+    pub run: Option<Value>,
+}
+
+impl Store {
+    /// End a run that has not begun its work because the server ends, and have
+    /// it tried again after that.
+    pub async fn settle_run_at_shutdown(
+        &self,
+        run: Uuid,
+        error: &str,
+        ended: Ended,
+    ) -> StoreResult<HeartbeatRun> {
+        let company = self.get_run(run).await?.company_id;
+        let mut tx = self.begin_tree_write(company).await?;
+        let end = RunSettlement {
+            error: Some(error),
+            ended: Some(ended),
+            ..RunSettlement::default()
+        };
+        let status = HeartbeatRunStatus::Cancelled;
+        let settled = Self::settle_run_on(&mut tx, run, company, status, &end, false).await?;
+        tx.commit().await?;
+        Ok(settled)
+    }
+
+    /// Have the runs begin whose time has come, and say how many do.
+    pub async fn begin_due_retries(&self, at: OffsetDateTime) -> StoreResult<usize> {
+        let due: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, company_id FROM heartbeat_runs WHERE status = 'scheduled_retry' \
+             AND scheduled_retry_at <= ? ORDER BY scheduled_retry_at, id LIMIT ?",
+        )
+        .bind(fmt_time(at))
+        .bind(MOST_AT_ONCE)
+        .fetch_all(self.pool())
+        .await?;
+        let mut begun = 0;
+        for (run, company) in due {
+            let (run, company) = (parse_uuid("id", &run)?, parse_uuid("company_id", &company)?);
+            let mut tx = self.begin_tree_write(company).await?;
+            if begin_on(&mut tx, company, run).await? == Some(Ok(())) {
+                begun += 1;
+            }
+            tx.commit().await?;
+        }
+        Ok(begun)
+    }
+
+    /// Have the run that waits for a task begin now (TS
+    /// `retryScheduledRetryNow`).
+    pub async fn begin_retry_now(&self, company: Uuid, task: Uuid) -> StoreResult<BegunNow> {
+        let mut tx = self.begin_tree_write(company).await?;
+        let run: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? \
+             AND retry_of_run_id IS NOT NULL \
+             AND status IN ('scheduled_retry', 'queued', 'running') \
+             ORDER BY CASE WHEN status = 'scheduled_retry' THEN 0 ELSE 1 END, created_at DESC, \
+             id DESC LIMIT 1",
+        )
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(run) = run else {
+            return Ok(BegunNow {
+                outcome: "no_scheduled_retry",
+                message: "No live scheduled retry exists for this issue".to_owned(),
+                run: None,
+            });
+        };
+        let run = parse_uuid("id", &run)?;
+        let (outcome, message) = match begin_on(&mut tx, company, run).await? {
+            Some(Ok(())) => (
+                "promoted",
+                "Scheduled retry was promoted to the queued run pool",
+            ),
+            Some(Err((_, word))) => ("gate_suppressed", word),
+            None => ("already_promoted", "Scheduled retry was already promoted"),
+        };
+        let row = sqlx::query(
+            "SELECT r.id, r.status, r.agent_id, a.name, r.retry_of_run_id, \
+             r.scheduled_retry_at, CAST(r.scheduled_retry_attempt AS BIGINT) AS attempt, \
+             r.scheduled_retry_reason, r.error, r.error_code FROM heartbeat_runs r \
+             JOIN agents a ON a.id = r.agent_id WHERE r.id = ?",
+        )
+        .bind(run.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let shown = json!({
+            "runId": run,
+            "status": text(&row, "status")?,
+            "agentId": text(&row, "agent_id")?,
+            "agentName": text(&row, "name")?,
+            "retryOfRunId": opt_text(&row, "retry_of_run_id")?,
+            "scheduledRetryAt": opt_text(&row, "scheduled_retry_at")?,
+            "scheduledRetryAttempt": row.try_get::<i64, _>("attempt")?,
+            "scheduledRetryReason": opt_text(&row, "scheduled_retry_reason")?,
+            "error": opt_text(&row, "error")?,
+            "errorCode": opt_text(&row, "error_code")?,
+        });
+        Ok(BegunNow {
+            outcome,
+            message: message.to_owned(),
+            run: Some(shown),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::datetime;
+
+    const NOW: OffsetDateTime = datetime!(2026-12-25 12:00 UTC);
+
+    fn times(ended: Ended, settings: &Value) -> Vec<Duration> {
+        let mut counts = Counts::default();
+        let mut waits = Vec::new();
+        while let Some(next) = next(ended, settings, &mut counts, NOW, 0.5) {
+            assert_eq!(next.attempt as usize, waits.len() + 1);
+            waits.push(next.at - NOW);
+            counts = Counts::read(&counts.shown());
+        }
+        waits
+    }
+
+    #[test]
+    fn each_way_to_end_is_tried_again_so_many_times() {
+        let none = json!({});
+        let seconds = |all: &[i64]| {
+            all.iter()
+                .map(|s| Duration::seconds(*s))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(Ended::Busy("x"), &none), seconds(&[30, 60]));
+        assert_eq!(times(Ended::OutOfTurns, &none), seconds(&[1, 1]));
+        assert_eq!(
+            times(Ended::Restarted("x"), &none),
+            seconds(&[0, 30, 60, 60, 60, 60])
+        );
+        let more = json!({ "maxAttempts": 99, "delayMs": 0 });
+        let more = json!({ "heartbeat": { "maxTurnContinuation": more } });
+        assert_eq!(times(Ended::OutOfTurns, &more).len(), 10);
+        let off = json!({ "heartbeat": { "maxTurnContinuation": { "enabled": false } } });
+        assert!(times(Ended::OutOfTurns, &off).is_empty());
+    }
+
+    #[test]
+    fn an_account_is_tried_when_it_is_free_again() {
+        let free = NOW + Duration::hours(3);
+        let none = json!({});
+        assert_eq!(
+            times(Ended::UsedUp(Some(free)), &none)[0],
+            Duration::hours(3)
+        );
+        assert!(times(Ended::UsedUp(None), &none).is_empty());
+        let far = NOW + Duration::days(30);
+        assert!(times(Ended::UsedUp(Some(far)), &none).is_empty());
+    }
+
+    #[test]
+    fn restarts_long_ago_do_not_count() {
+        let mut counts = Counts {
+            failures: 1,
+            restarts: 6,
+            restarts_since: Some(NOW - Duration::hours(2)),
+            ..Counts::default()
+        };
+        let next = next(Ended::Restarted("x"), &json!({}), &mut counts, NOW, 0.5);
+        assert_eq!(next.unwrap().attempt, 1);
+        assert_eq!((counts.failures, counts.restarts), (1, 1));
+    }
+}

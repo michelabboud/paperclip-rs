@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A run that ended because the model was busy, the account was used up for a
+  while, no turns were left or the server stopped is tried again by itself, a few
+  times. You can have it begin at once.
 - You can have the agent of a task go on from its last run with one press, and
   approve, send back or ask for changes on a review that nobody looks at. A
   review with a scheduled check is not shown as stalled any more.

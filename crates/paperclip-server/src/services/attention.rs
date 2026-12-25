@@ -16,7 +16,7 @@ use super::attention_rules::{
     fingerprint, is_the_hidden_one, later_first, old_because, rank_of,
 };
 use crate::error::ApiError;
-use crate::routes_issue_summaries::{stuck_tasks, tasks_going_on};
+use crate::routes_issue_summaries::stuck_tasks;
 
 /// From here on a budget that is not used up yet is shown.
 const BUDGET_WARNING_PERCENT: f64 = 85.0;
@@ -750,13 +750,8 @@ impl Desk<'_> {
         for (task, approval) in store.approvals_of_reviews(self.company).await? {
             approvals.entry(task).or_insert(approval);
         }
-        let ids: Vec<_> = rows
-            .iter()
-            .map(|task| word(task, "id").to_owned())
-            .collect();
-        let going_on = tasks_going_on(store, self.company, &uuids(&ids)).await?;
-        let looked_after: HashSet<_> = store
-            .tasks_looked_after(self.company)
+        let stalled: HashSet<_> = store
+            .stalled_reviews(self.company)
             .await?
             .into_iter()
             .collect();
@@ -764,8 +759,7 @@ impl Desk<'_> {
             let id = word(row, "id");
             let approval = approvals.get(id);
             let is_assigned = row["assignee_user_id"].is_string();
-            let is_live = id.parse().is_ok_and(|id| going_on.contains(&id));
-            let is_stalled = !is_assigned && !is_live && !looked_after.contains(id);
+            let is_stalled = stalled.contains(id);
             if !is_stalled && !is_assigned && approval.is_none() {
                 continue;
             }

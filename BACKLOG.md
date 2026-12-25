@@ -175,7 +175,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Skills · The skills that come with Paperclip name addresses that are not here: `cases/:id/handoffs`, `case-handoffs`, `schemas/:kind`, `kv-labels` of a task. Agents get 404 there. Source: P17 c. Status: open.
 - 2026-12-25 · Skills · `slack` and `agentmail` are not among the skills of a company until their connectors are there. Source: P17 c. Status: open.
 - 2026-12-25 · Tasks · A decision can give a task to an agent that is gone or waits for its approval; it checks only that the agent exists. Source: review of P40. Status: open.
-- 2026-12-25 · Tasks · A task cannot be made with a monitor, and `monitor/check-now` does not start a run that waits to be tried again. Source: P41. Status: open.
+- 2026-12-25 · Tasks · A task cannot be made with a monitor. Source: P41. Status: open.
 - 2026-12-25 · Tasks · On PostgreSQL an answer that an agent passes on takes no lock on its question, so one that is given to somebody else at that moment is answered still. SQLite is not concerned. Source: review of P42. Status: open.
 - 2026-12-25 · Tasks · Whether a task is still open is checked before an answer is saved, not while it is. Source: review of P42. Status: open.
 - 2026-12-25 · Tasks · An agent can ask a question with `connectionAuthorization`, which nobody can accept or reject. Source: review of P42. Status: open.
@@ -186,4 +186,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Secrets · Whether a binding may use a class 3 lease is checked when it is saved, not on each use as in TS. Source: review of P46. Status: open.
 - 2026-12-25 · Agents · Signing in to a program from the browser (P22 `login-sessions`, P23 setup token) needs a sandbox that a plugin provides. Source: P47. Status: open, waits for sandboxes.
 - 2026-12-25 · Tasks · An agent to which a person gave `tasks:retry` cannot retry a task yet (TS `services/agent-task-retry.ts`: at most 3 a day for each task). Source: P49. Status: open.
-- 2026-12-25 · Runs · The server does not schedule a retry of a failed run itself, so `POST /api/issues/{id}/scheduled-retry/retry-now` is missing with it (TS `scheduleBoundedRetry`). Source: P49. Status: open.
+- 2026-12-25 · Runs · New runs are not held back while the account of an agent is used up (TS `heartbeat/provider-limit-wait.ts`), and a crash of Codex without an answer is not tried again (TS `isCodexHarnessCrash`). Source: P50. Status: open.
+- 2026-12-25 · Tasks · `monitor/check-now` does not start a run that waits to be tried again. Source: P41, P50. Status: open.

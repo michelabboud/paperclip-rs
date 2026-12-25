@@ -49,6 +49,7 @@ use crate::services::project_checkout::RunHost;
 use crate::services::routine_env::{SecretUser, add_agent_secrets, add_routine_env, refuse_shown};
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
+use crate::services::run_retries;
 use crate::services::run_services;
 use crate::services::run_skills;
 use crate::services::run_token;
@@ -252,6 +253,10 @@ async fn settle_cancelled(
     run_id: Uuid,
     error: &str,
 ) -> Result<HeartbeatRun, ServiceError> {
+    if error == SERVER_SHUTDOWN_ERROR {
+        let settled = store.settle_run_at_shutdown(run_id, error, run_retries::SHUTDOWN);
+        return accept_durable_cancel(store, run_id, settled.await).await;
+    }
     let settled = store
         .settle_run(
             run_id,
@@ -2271,6 +2276,15 @@ async fn execute_heartbeat_run(
     } else {
         error
     };
+    let rest = stderr_excerpt.as_deref().unwrap_or_default();
+    let ended = match status {
+        HeartbeatRunStatus::Cancelled if interrupted_by_shutdown => Some(run_retries::SHUTDOWN),
+        HeartbeatRunStatus::Failed => {
+            let said = error.as_deref().unwrap_or_default();
+            run_retries::ended(adapter.type_id(), said, rest, now())
+        }
+        _ => None,
+    };
     // Not when no model heard it, as for a login that has expired: the next run
     // is told the same again, rather than nobody.
     let has_heard =
@@ -2306,6 +2320,7 @@ async fn execute_heartbeat_run(
             usage: usage.as_ref(),
             stdout_excerpt: stdout_excerpt.as_deref(),
             stderr_excerpt: stderr_excerpt.as_deref(),
+            ended,
             ..Default::default()
         },
         &lease_lost,

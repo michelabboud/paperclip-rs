@@ -840,6 +840,10 @@ pub(super) async fn news_of_task(conn: &mut AnyConnection, run: Uuid) -> StoreRe
                 | "issue_monitor_due"
                 | "issue_monitor_recovery"
                 | "issue_monitor_recovery_issue"
+                | "task_retry"
+                | "transient_failure_retry"
+                | "max_turns_continuation_retry"
+                | "server_restart_retry"
         )
     );
     Ok(match is_news {
@@ -3216,6 +3220,7 @@ impl Store {
                 HeartbeatRunStatus::Failed,
                 &RunSettlement {
                     error: Some(reason),
+                    ended: Some(super::run_retries::Ended::Restarted("process_lost")),
                     ..Default::default()
                 },
                 true,

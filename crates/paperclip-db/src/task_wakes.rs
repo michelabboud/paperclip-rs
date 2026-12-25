@@ -77,7 +77,11 @@ const FREED: &str = "SELECT i.id AS id, i.assignee_agent_id AS agent FROM issues
          WHERE r.company_id = i.company_id AND r.type = 'blocks' \
            AND r.related_issue_id = i.id AND b.status <> 'done')";
 
-async fn waits_on(conn: &mut AnyConnection, company: Uuid, task: Uuid) -> StoreResult<bool> {
+pub(super) async fn waits_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    task: Uuid,
+) -> StoreResult<bool> {
     let open: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM issue_relations r \
          JOIN issues b ON b.id = r.issue_id AND b.company_id = r.company_id \

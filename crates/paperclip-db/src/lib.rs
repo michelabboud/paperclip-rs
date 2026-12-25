@@ -64,6 +64,7 @@ pub mod routine_offers;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod run_logs;
+pub mod run_retries;
 pub mod secret_removal;
 pub mod sidebar_counts;
 pub mod standing_checks;
@@ -1241,6 +1242,8 @@ pub struct RunSettlement<'a> {
     pub stdout_excerpt: Option<&'a str>,
     pub stderr_excerpt: Option<&'a str>,
     pub session_after: Option<&'a str>,
+    /// Why it can be tried again, if it can.
+    pub ended: Option<run_retries::Ended>,
 }
 
 #[derive(Clone)]
@@ -13049,6 +13052,7 @@ impl Store {
                 stdout_excerpt,
                 stderr_excerpt,
                 session_after,
+                ended: None,
             },
             false,
         )
@@ -13070,7 +13074,8 @@ impl Store {
             "UPDATE heartbeat_runs SET status = ?, exit_code = COALESCE(?, exit_code), signal = COALESCE(?, signal), error = COALESCE(?, error), \
              usage_json = COALESCE(?, usage_json), result_json = COALESCE(?, result_json), \
              stdout_excerpt = COALESCE(?, stdout_excerpt), stderr_excerpt = COALESCE(?, stderr_excerpt), \
-             session_id_after = COALESCE(?, session_id_after), run_token_hash = NULL, run_token_expires_at = NULL, \
+             session_id_after = COALESCE(?, session_id_after), \
+             error_code = COALESCE(?, error_code), run_token_hash = NULL, run_token_expires_at = NULL, \
              finished_at = ?, updated_at = ? \
              WHERE id = ? AND company_id = ? AND status IN ('queued', 'running', 'scheduled_retry')",
         )
@@ -13083,6 +13088,7 @@ impl Store {
         .bind(result.stdout_excerpt)
         .bind(result.stderr_excerpt)
         .bind(result.session_after)
+        .bind(result.ended.map(run_retries::Ended::code))
         .bind(&stamp)
         .bind(&stamp)
         .bind(run_id.to_string())
@@ -13127,6 +13133,9 @@ impl Store {
         .bind(run_id.to_string())
         .execute(&mut *conn)
         .await?;
+        if let Some(ended) = result.ended {
+            run_retries::follow_on(conn, company_id, run_id, ended).await?;
+        }
         Self::get_run_on(conn, run_id).await
     }
 
@@ -15370,7 +15379,9 @@ impl Store {
             // Arm 3: the run it retries/continues (D33). A verbatim
             // predecessor person who left falls through (D42); a
             // NULL/D1 predecessor is an explicit-null stop.
-            if let Some(predecessor) = opt_text(row, "retry_of_run_id")? {
+            // Not for whoever asked for it by hand, who is not that person.
+            if let Some(predecessor) = opt_text(row, "retry_of_run_id")?.filter(|_| !manual_marker)
+            {
                 let person =
                     Self::identity_predecessor_person(conn, company_id, &predecessor).await?;
                 match person {

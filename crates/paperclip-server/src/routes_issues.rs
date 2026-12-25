@@ -2152,21 +2152,11 @@ async fn speak(
     file_comment(state, actor, issue, ready, takes_up).await
 }
 
-fn comment_refused(err: StoreError) -> ApiError {
+pub(crate) fn comment_refused(err: StoreError) -> ApiError {
     match err {
         StoreError::InvalidData(field, why) if field == "attachment" => validation(why),
         err => err.into(),
     }
-}
-
-/// Whether a comment that may be made can be saved.
-pub(crate) async fn check_ready_comment(
-    state: &AppState,
-    issue: &Issue,
-    ready: &ReadyComment,
-) -> Result<(), ApiError> {
-    let could = state.store.check_comment(&ready.of(issue)).await;
-    could.map_err(comment_refused)
 }
 
 /// A comment that may be made, with who makes it.
@@ -2185,6 +2175,10 @@ pub(crate) struct ReadyComment {
 }
 
 impl ReadyComment {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Whether it is to do more than to be read.
     fn asks_for_more(&self) -> bool {
         self.reopen || self.resume
@@ -2203,7 +2197,7 @@ impl ReadyComment {
         takes_up_again(state, actor, issue, asked, is_trusted, is_waiting).await
     }
 
-    fn of<'a>(&'a self, issue: &Issue) -> NewComment<'a> {
+    pub(crate) fn of<'a>(&'a self, issue: &Issue) -> NewComment<'a> {
         NewComment {
             company: issue.company_id,
             issue: issue.id,
@@ -2367,7 +2361,7 @@ pub(crate) async fn ready_comment(
 
 /// Save a comment and have who is to hear it do so. `takes_up` says whether it
 /// puts the task back to work. Returns it as it is shown.
-pub(crate) async fn file_comment(
+async fn file_comment(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -2379,6 +2373,17 @@ pub(crate) async fn file_comment(
         .create_comment_with_files(&ready.of(issue))
         .await;
     let comment_id = made.map_err(comment_refused)?;
+    tell_of_comment(state, actor, issue, (comment_id, ready), takes_up).await
+}
+
+/// The rest of that for a comment that is saved.
+pub(crate) async fn tell_of_comment(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    (comment_id, ready): (Uuid, ReadyComment),
+    takes_up: bool,
+) -> Result<Value, ApiError> {
     let details = json!({ "commentId": comment_id, "identifier": issue.identifier });
     let entity = ("issue", issue.id);
     let (company_id, action) = (issue.company_id, "issue.comment_added");

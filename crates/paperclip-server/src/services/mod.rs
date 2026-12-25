@@ -54,6 +54,7 @@ pub(crate) mod routine_env;
 pub mod routines;
 pub mod run_folder;
 pub(crate) mod run_instructions;
+pub mod run_retries;
 pub mod run_services;
 pub(crate) mod run_skills;
 pub mod run_token;
