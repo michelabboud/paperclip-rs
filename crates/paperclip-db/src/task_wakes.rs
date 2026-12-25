@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use sqlx::AnyConnection;
 use uuid::Uuid;
 
-use super::tree_control::TaskNews;
+use super::tree_control::{TaskNews, news_of_task};
 use super::{Store, StoreResult, fmt_time, now, parse_uuid, text};
 use paperclip_domain::{Issue, IssueStatus};
 use time::OffsetDateTime;
@@ -245,24 +245,35 @@ impl Store {
         }))
     }
 
-    /// The run of an agent for this task that has not begun, which will see
-    /// the task as it is by then.
-    pub async fn queued_run_for(
+    /// Whether a run of an agent for this task has not begun, and will see the
+    /// task as it is by then. One that waits only because the task was given
+    /// does not begin while that is set aside.
+    pub async fn is_run_awaited(
         &self,
         company: Uuid,
         agent: Uuid,
         task: Uuid,
-    ) -> StoreResult<Option<Uuid>> {
-        let run: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
-             AND issue_id = ? AND status = 'queued' ORDER BY created_at, id LIMIT 1",
+    ) -> StoreResult<bool> {
+        let waiting: Vec<(String, String)> = sqlx::query_as(
+            "SELECT r.id, i.status FROM heartbeat_runs r JOIN issues i ON i.id = r.issue_id \
+             WHERE r.company_id = ? AND r.agent_id = ? AND r.issue_id = ? \
+             AND r.status = 'queued' ORDER BY r.created_at, r.id",
         )
         .bind(company.to_string())
         .bind(agent.to_string())
         .bind(task.to_string())
-        .fetch_optional(self.pool())
+        .fetch_all(self.pool())
         .await?;
-        run.map(|run| parse_uuid("id", &run)).transpose()
+        for (run, status) in waiting {
+            if status != IssueStatus::Backlog.as_str() {
+                return Ok(true);
+            }
+            let mut conn = self.pool().acquire().await?;
+            if news_of_task(&mut conn, parse_uuid("id", &run)?).await? != TaskNews::Given {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// What others said on a task that no run of this agent was told, the oldest

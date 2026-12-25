@@ -5797,9 +5797,15 @@ pub(crate) mod tests {
         let later = w.files_task(&w.ann, given).await;
         w.alters(&w.ann, later, json!({ "status": "backlog" }))
             .await;
+        let is_awaited = async || {
+            let awaited = store.is_run_awaited(w.company, w.writer, later);
+            awaited.await.unwrap()
+        };
+        assert!(!is_awaited().await);
         let said = json!({ "body": "Please start after all." });
         w.speaks(&w.ann, later, said).await.unwrap();
         assert_eq!(w.awaits(later).await.len(), 1);
+        assert!(is_awaited().await);
         w.on(later).await;
         assert_eq!(w.status_now(later).await, IssueStatus::InProgress);
         w.end_runs().await;

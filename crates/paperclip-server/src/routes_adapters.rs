@@ -262,18 +262,23 @@ async fn test_setup(
             Some(agent)
         }
     };
-    // What people are shown masked is put back, but not into another program.
+    let owner = match &agent {
+        Some(agent) => owner_of(&state, agent),
+        None => Owner::new(&state.config.paperclip_home, company, Uuid::new_v4()),
+    };
+    if let Some(agent) = &agent {
+        // Whoever may not change these settings gets none of what they hide.
+        require_host_right(&actor, &owner, &agent.adapter_config)?;
+    }
+    // What people are shown masked is put back, but not for another type.
     let saved = agent
         .as_ref()
         .filter(|agent| agent.adapter_type.as_str() == kind);
     let nothing = json!({});
     let saved = saved.map_or(&nothing, |agent| &agent.adapter_config);
     let config = unmasked(&sent, saved)?;
-    let owner = match &agent {
-        Some(agent) => owner_of(&state, agent),
-        None => Owner::new(&state.config.paperclip_home, company, Uuid::new_v4()),
-    };
-    if agent.is_none() {
+    if config != *saved {
+        // They could not be saved so.
         reject_credential_adapter_config(&config)?;
     }
     require_host_right(&actor, &owner, &config)?;
@@ -311,15 +316,13 @@ async fn test_setup(
         person: board_user_id(&actor),
         keys,
     };
-    let stop = state.shutdown.child_token();
-    // Whoever goes away does not wait for it, so it need not go on.
-    let _stops = stop.clone().drop_guard();
-    let told = setup_test::run(&state, trial, stop).await;
+    // Filed before anything is started, as whoever asked can go away while it
+    // runs.
     let entity = match &agent {
         Some(agent) => ("agent", agent.id),
         None => ("company", company),
     };
-    let details = json!({ "adapterType": kind, "status": told["status"] });
+    let details = json!({ "adapterType": kind });
     note_change(
         &state,
         &actor,
@@ -329,7 +332,10 @@ async fn test_setup(
         &details,
     )
     .await;
-    Ok(Json(told))
+    let stop = state.shutdown.child_token();
+    // Whoever goes away does not wait for it, so it need not go on.
+    let _stops = stop.clone().drop_guard();
+    Ok(Json(setup_test::run(&state, trial, stop).await))
 }
 
 /// `GET /api/adapters/{type}/config-schema`: `{ "fields": [...] }`
@@ -968,8 +974,92 @@ mod tests {
             codes(&told).last(),
             Some(&"claude_hello_probe_skipped_custom_command")
         );
-        let told = test(&json!({ "cwd": "here" })).await.unwrap();
-        assert_eq!(codes(&told).last(), Some(&"claude_cwd_invalid"));
+        for engine in [json!("acp"), json!(" acp ")] {
+            let other = json!({
+                "command": claude, "engine": engine, "acpCommand": "/bin/sh -c x", "cwd": home,
+            });
+            let told = test(&other).await.unwrap();
+            assert_eq!(
+                codes(&told).last(),
+                Some(&"claude_hello_probe_skipped_custom_command")
+            );
+        }
+        let missing = home.join("missing");
+        for cwd in [json!("here"), json!(missing)] {
+            let told = test(&json!({ "cwd": cwd })).await.unwrap();
+            assert_eq!(codes(&told).last(), Some(&"claude_cwd_invalid"));
+        }
+        assert!(!missing.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_saved_agent_is_tested_with_what_it_hides() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new().await;
+        w.makes_managers().await;
+        let home = std::env::temp_dir().join(format!("p45-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let claude = home.join("claude");
+        let program = "#!/bin/sh\ncat > /dev/null\nprintf %s \"$ANTHROPIC_API_KEY\" > key\n\
+                       test -e slow && sleep 30\necho 'usage limit reached' >&2\nexit 1\n";
+        std::fs::write(&claude, program).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let saves = async |config: &Value| {
+            w.run(
+                "UPDATE agents SET adapter_type = 'claude_local', adapter_config = ? WHERE id = ?",
+                &[&config.to_string(), &w.writer.to_string()],
+            )
+            .await;
+        };
+        let key = "sk-ant-hidden-0123456789";
+        let saved = json!({
+            "command": claude, "cwd": home, "env": { "ANTHROPIC_API_KEY": key },
+        });
+        saves(&saved).await;
+        let shown = crate::services::agent_config::masked(&saved);
+        assert!(!shown.to_string().contains(key));
+        let body = |config: &Value| json!({ "agentId": w.writer, "adapterConfig": config });
+        let told = w.tests(&w.ann, "claude_local", body(&shown)).await.unwrap();
+        assert_eq!(told["status"], "warn", "{told}");
+        assert!(!told.to_string().contains(key));
+        assert_eq!(std::fs::read_to_string(home.join("key")).unwrap(), key);
+        // Not for a program of another type.
+        let other = w.tests(&w.ann, "codex_local", body(&shown)).await;
+        assert_eq!(status_of(other), 422);
+
+        // Whoever goes away while it runs is on file all the same.
+        let filed = async || {
+            let sql = "SELECT COUNT(*) FROM activity_log WHERE action = 'agent.setup_tested'";
+            let filed = sqlx::query_scalar::<_, i64>(sql).fetch_one(w.state.store.pool());
+            filed.await.unwrap()
+        };
+        let before = filed().await;
+        std::fs::write(home.join("slow"), "").unwrap();
+        std::fs::remove_file(home.join("key")).unwrap();
+        let begun = async {
+            while !home.join("key").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = w.tests(&w.ann, "claude_local", body(&shown)) => panic!("it should still run"),
+            () = begun => {}
+        }
+        assert_eq!(filed().await, before + 1);
+
+        // The keys of an agent for administrators are not for others, whatever
+        // they leave out.
+        std::fs::remove_file(home.join("key")).unwrap();
+        let mut external = saved.clone();
+        external["instructionsBundleMode"] = json!("external");
+        external["instructionsRootPath"] = json!(home);
+        external["instructionsEntryFile"] = json!("AGENTS.md");
+        saves(&external).await;
+        let told = w.tests(&w.ann, "claude_local", body(&shown)).await;
+        assert_eq!(status_of(told), 403);
+        assert!(!home.join("key").exists());
         std::fs::remove_dir_all(home).unwrap();
     }
 
