@@ -146,14 +146,28 @@ pub(crate) fn is_among(kind: &str, patterns: &[String]) -> bool {
         })
 }
 
-/// A type without what else is said about it.
+/// Whether this is one type, as `image/png`. A browser reads a list of types as
+/// the last of them.
+fn is_one(kind: &str) -> bool {
+    let is_part = |part: &str| {
+        let is_sign = |sign: u8| sign.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&sign);
+        !part.is_empty() && part.bytes().all(is_sign)
+    };
+    kind.split_once('/')
+        .is_some_and(|(first, second)| is_part(first) && is_part(second))
+}
+
+/// A type without what else is said about it. Empty when it is none.
 pub(crate) fn essence(kind: &str) -> String {
-    let kind = kind.split(';').next().unwrap_or_default();
-    kind.trim().to_lowercase()
+    let kind = kind.split(';').next().unwrap_or_default().trim();
+    match is_one(kind) {
+        true => kind.to_lowercase(),
+        false => String::new(),
+    }
 }
 
 pub(crate) fn is_shown(kind: &str) -> bool {
-    kind != SVG && (kind.starts_with("image/") || SHOWN.contains(&kind))
+    is_one(kind) && kind != SVG && (kind.starts_with("image/") || SHOWN.contains(&kind))
 }
 
 /// `10 MB`, as people read it.
@@ -191,6 +205,16 @@ mod tests {
         }
         assert!(is_among("x/y", &allowed_types(Some("*"))));
         assert_eq!(essence("Text/Plain; charset=utf-8"), "text/plain");
+        for wrong in [
+            "",
+            "image",
+            "image/",
+            "image/x,text/html",
+            "image/x text/html",
+            "a/b/c",
+        ] {
+            assert!(essence(wrong).is_empty() && !is_shown(wrong), "{wrong}");
+        }
         assert!(is_shown("image/png") && !is_shown(SVG) && !is_shown("text/html"));
     }
 

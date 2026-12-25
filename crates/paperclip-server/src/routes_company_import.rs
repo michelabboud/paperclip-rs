@@ -834,6 +834,109 @@ routines:
         assert_eq!(store.list_companies().await.unwrap().len(), 1);
     }
 
+    const FILES: &str = "
+  logoPath: images/logo.png
+embeddedAssets:
+  - assetId: 0190a000-0000-7000-8000-000000000001
+    sha256: PICTURE
+    contentType: image/png
+tasks:
+  launch:
+    comments:
+      - body: See this
+    attachments:
+      - sha256: NOTES
+        contentType: text/plain
+        originalFilename: notes.txt
+        commentIndex: 0
+      - sha256: NOTES
+        contentType: text/plain
+        originalFilename: again.txt
+      - sha256: PAGE
+        contentType: \"image/x,text/html\"
+        originalFilename: shot.png
+    workProducts:
+      - type: artifact
+        provider: paperclip
+        title: Notes
+        metadata: {\"originalFilename\": \"again.txt\", \"byteSize\": 5}
+";
+
+    #[tokio::test]
+    async fn files_and_pictures_come_along() {
+        let server = Server::new(&[]).await;
+        let hash = |bytes: &str| hex(&Sha256::digest(bytes));
+        let (picture, notes, page) = (hash("picture"), hash("notes"), hash("<script>"));
+        let more = FILES.replace("PICTURE", &picture).replace("NOTES", &notes);
+        let more = more.replace("PAGE", &page);
+        let old = "/api/assets/0190a000-0000-7000-8000-000000000001/content";
+        let mut files = files();
+        // What stands last there is the company.
+        files[".paperclip.yaml"] = json!(format!("{}{more}", SETTINGS.trim_end()));
+        files["images/logo.png"] =
+            json!({ "encoding": "base64", "data": "bG9nbw==", "contentType": "image/png" });
+        files[format!("blobs/{picture}")] = json!("picture");
+        files[format!("blobs/{notes}")] = json!("notes");
+        files[format!("blobs/{page}")] = json!("<script>");
+        files["tasks/launch/TASK.md"] = json!(format!("---\nname: Launch\n---\n![x]({old})"));
+        let mut sent = json!({
+            "source": { "type": "inline", "files": files },
+            "include": { "issues": true }, "target": { "mode": "new_company" },
+        });
+        let (status, told) = server.sends_json("", &sent).await;
+        assert_eq!(status, 200, "{told}");
+        let store = &server.state.store;
+        let id = |of: &Value| Uuid::parse_str(of.as_str().unwrap()).unwrap();
+        let company = id(&told["companyId"]);
+        let logo = store.company_logo(company).await.unwrap().unwrap();
+        assert!(logo.is_logo());
+        let task = id(&told["issues"][0]["id"]);
+        let words = store.get_issue(task).await.unwrap().description.unwrap();
+        let begin = "![x](/api/assets/";
+        assert!(words.starts_with(begin) && !words.contains(old), "{words}");
+        let shown = Uuid::parse_str(&words[begin.len()..][..36]).unwrap();
+        let shown = store.asset(shown).await.unwrap().unwrap();
+        assert_eq!(shown.sha256, picture);
+        let attached = store.task_files(task).await.unwrap();
+        assert_eq!(attached.len(), 3);
+        let named = |name: &str| {
+            let mut all = attached.iter();
+            all.find(|one| one.file.original_filename.as_deref() == Some(name))
+                .unwrap()
+        };
+        let comments = store.list_comments(task).await.unwrap();
+        assert_eq!(
+            named("notes.txt").comment.as_deref(),
+            comments[0]["id"].as_str()
+        );
+        assert_eq!(named("again.txt").comment, None);
+        // What is no type of a file is none here, or a browser would run it.
+        let page = &named("shot.png").file.content_type;
+        assert_eq!(page, "application/octet-stream");
+        let product: String =
+            sqlx::query_scalar("SELECT external_id FROM issue_work_products WHERE issue_id = ?")
+                .bind(task.to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(product, named("again.txt").id.to_string());
+
+        // A company that is there keeps its logo.
+        let new = sent["target"].take();
+        sent["target"] = json!({ "mode": "existing_company", "companyId": company });
+        let (status, told) = server.sends_json("", &sent).await;
+        assert_eq!(status, 200, "{told}");
+        let still = store.company_logo(company).await.unwrap().unwrap();
+        assert_eq!(still.id, logo.id);
+        sent["target"] = new;
+
+        // One that is not what its name says stops all of it.
+        sent["source"]["files"][format!("blobs/{notes}")] = json!("nodes");
+        let (status, told) = server.sends_json("", &sent).await;
+        assert_eq!(status, 422, "{told}");
+        assert_eq!(store.list_companies().await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn a_zip_file_becomes_a_company() {
         let server = Server::new(&[]).await;

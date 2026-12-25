@@ -61,6 +61,7 @@
 | [docs/plans/parity/p80-new-companies-from-packages.md](docs/plans/parity/p80-new-companies-from-packages.md) | A package becomes a new company, also as a zip file and while nobody waits for it | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p81-uploads-in-parts.md](docs/plans/parity/p81-uploads-in-parts.md) | A large package is uploaded in parts and goes on after a broken connection | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p82-tasks-with-all-they-have.md](docs/plans/parity/p82-tasks-with-all-they-have.md) | Tasks of a package bring labels, documents and results, and what repeats becomes a routine | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p83-files-of-packages.md](docs/plans/parity/p83-files-of-packages.md) | Attachments, pictures and the logo of a package come along | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

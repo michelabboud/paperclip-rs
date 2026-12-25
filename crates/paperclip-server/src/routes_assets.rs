@@ -35,9 +35,9 @@ const FORM: usize = 1024 * 1024;
 const MOST_NAMESPACE: usize = 120;
 const MOST_NAME: usize = 255;
 /// Below `assets`, as the database knows it.
-const LOGOS: &str = "companies";
+pub(crate) const LOGOS: &str = "companies";
 const NO_SVG: &str = "SVG could not be sanitized: it is no SVG, or has more than 1 MB";
-const LOGO_TYPES: [&str; 6] = [
+pub(crate) const LOGO_TYPES: [&str; 6] = [
     "image/png",
     "image/jpeg",
     "image/jpg",
@@ -76,7 +76,7 @@ pub(crate) struct Upload {
 }
 
 /// The name without the folders it was in.
-fn file_name(name: &str) -> Option<String> {
+pub(crate) fn file_name(name: &str) -> Option<String> {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     let name = name.chars().filter(|c| !c.is_control()).take(MOST_NAME);
     Some(name.collect::<String>()).filter(|name| !name.is_empty())
@@ -508,7 +508,9 @@ fn show(asset: &Asset, is_download: bool, answer: &mut HeaderMap) {
         answer.insert(header::CONTENT_DISPOSITION, said);
     }
     let unknown = HeaderValue::from_static("application/octet-stream");
-    let kind = HeaderValue::from_str(&asset.content_type).unwrap_or(unknown);
+    // What is no type is not said to be one, as browsers guess what it means.
+    let said = HeaderValue::from_str(&asset.content_type).ok();
+    let kind = said.filter(|_| !kind.is_empty()).unwrap_or(unknown);
     answer.insert(header::CONTENT_TYPE, kind);
     answer.insert(
         header::X_CONTENT_TYPE_OPTIONS,

@@ -10,10 +10,9 @@
 //! settlement replay, unregister cancel sweep, idle
 //! projection, coordinator bus sync.
 //!
-//! The cron port intentionally differs from
-//! `services::routines` cron: TS plugin cron requires
-//! day-of-month AND day-of-week to match (routines uses the
-//! Vixie OR rule) and bounds dow to 0..=6 (no 7=Sunday).
+//! Like `services::routines`, both the day of the month and
+//! the day of the week have to match. Unlike there, 7 is not
+//! a Sunday here, as in the original.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};

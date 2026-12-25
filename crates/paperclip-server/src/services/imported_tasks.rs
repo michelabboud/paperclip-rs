@@ -2,25 +2,29 @@
 //! repeat are due (P82; TS `services/company-portability.ts`). A package is from
 //! somebody else, so all of it is checked as if it were sent here.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 
 use paperclip_db::routine_variables;
+use paperclip_domain::new_id;
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use time::{Date, OffsetDateTime};
+use uuid::Uuid;
 
 use crate::routes_mcp4::{LONGEST_DOCUMENT, normalize_key};
 use crate::routes_routines::{
     CATCH_UP_POLICIES, CONCURRENCY_POLICIES, MAX_ROUTINE_TITLE, MAX_TRIGGER_LABEL,
 };
 use crate::routes_work_products::{
-    HEALTH_STATUSES, PRODUCT_STATUSES, REVIEW_STATES, product_fields,
+    HEALTH_STATUSES, PRODUCT_STATUSES, REVIEW_STATES, canonical_attachment_metadata, product_fields,
 };
 use crate::services::company_package::{
     clean_path, items, labels, monitor, routine, text, texts, whole, work_products,
 };
+use crate::services::file_types;
+use crate::services::imported_files::{ImportedFiles, Use};
 use crate::services::routines::{is_time_zone, local, next_fire_after, time_zone};
 use crate::services::task_monitors::LONGEST_NOTES;
 
@@ -65,15 +69,16 @@ fn shortened(text: String, most: usize) -> String {
 /// Reads what goes with one task after another.
 pub(crate) struct Reads<'a> {
     files: &'a Map<String, Value>,
+    own: &'a mut ImportedFiles,
     /// Files that are documents already. If many could be made of a large one,
     /// a small package would become a lot.
     used: HashSet<String>,
 }
 
 impl<'a> Reads<'a> {
-    pub(crate) fn from(files: &'a Map<String, Value>) -> Self {
+    pub(crate) fn from(files: &'a Map<String, Value>, own: &'a mut ImportedFiles) -> Self {
         let used = HashSet::new();
-        Self { files, used }
+        Self { files, own, used }
     }
 
     fn document(&mut self, one: &Value) -> Result<Value, (String, String)> {
@@ -96,8 +101,66 @@ impl<'a> Reads<'a> {
         Ok(json!({ "key": key, "title": title, "path": path }))
     }
 
-    /// Put what a task has into what is written of it.
-    pub(crate) fn put(&mut self, input: &mut Value, entry: &Value, warnings: &mut Vec<String>) {
+    /// The files that are attached to a task or to one of its comments, which
+    /// have these ids.
+    fn attachments(
+        &mut self,
+        (task, entry): (&str, &Value),
+        comments: &[Option<Uuid>],
+        warnings: &mut Vec<String>,
+        of: &str,
+    ) -> Vec<Value> {
+        let mut all = Vec::new();
+        for one in items(&entry["attachments"]) {
+            let sha256 = text(&one["sha256"]).map(|sha256| sha256.to_lowercase());
+            let name = text(&one["originalFilename"]);
+            let label = name.as_ref().or(sha256.as_ref());
+            let label = label.map_or("without a name", String::as_str);
+            let Some(sha256) = &sha256 else {
+                warnings.push(format!(
+                    "{of} attachment {label} was skipped because the package does not say which file it is"
+                ));
+                continue;
+            };
+            let kind = file_types::essence(one["contentType"].as_str().unwrap_or_default());
+            let kind = file_types::of_upload(&kind, name.as_deref());
+            let what = Use {
+                name: name.as_deref(),
+                kind: kind.clone(),
+                space: format!("issues/{task}"),
+            };
+            let (asset, size) = match self.own.attach(self.files, sha256, what) {
+                Ok(taken) => taken,
+                Err(Some(why)) => {
+                    warnings.push(format!("{of} attachment {label} was skipped because {why}"));
+                    continue;
+                }
+                Err(None) => continue,
+            };
+            let at = whole(&one["commentIndex"]);
+            let comment = at.and_then(|at| *comments.get(usize::try_from(at).ok()?)?);
+            if at.is_some() && comment.is_none() {
+                warnings.push(format!(
+                    "{of} attachment {label} was imported at task scope because its comment reference could not be resolved."
+                ));
+            }
+            all.push(json!({
+                "id": new_id(), "asset_id": asset, "comment_id": comment,
+                "originalFilename": name, "contentType": kind, "byteSize": size,
+            }));
+        }
+        all
+    }
+
+    /// Put what a task has into what is written of it. Its comments have these
+    /// ids, in the order that they are in the package.
+    pub(crate) fn put(
+        &mut self,
+        input: &mut Value,
+        entry: &Value,
+        comments: &[Option<Uuid>],
+        warnings: &mut Vec<String>,
+    ) {
         let of = format!("Task {}", input["slug"].as_str().unwrap_or_default());
         let (names, long): (Vec<_>, Vec<_>) = texts(&entry["labelNames"])
             .into_iter()
@@ -126,14 +189,30 @@ impl<'a> Reads<'a> {
         }
         input["documents"] = json!(documents);
 
+        let task = input["id"].as_str().unwrap_or_default().to_owned();
+        let files = self.attachments((&task, entry), comments, warnings, &of);
+        // What a result says of its file, as text.
+        let named = |of: &Value| ["originalFilename", "byteSize"].map(|key| of[key].to_string());
+        let mut free: HashMap<_, VecDeque<&Value>> = HashMap::new();
+        for file in &files {
+            free.entry(named(file)).or_default().push_back(file);
+        }
+
         let (mut products, mut first) = (Vec::new(), HashSet::new());
         let (mut without_file, mut wrong) = (0, 0);
         for mut one in work_products(&entry["workProducts"]) {
             if one["type"] == "artifact" && one["provider"] == "paperclip" {
-                without_file += 1;
-                continue;
-            }
-            if let Some(metadata) = one["metadata"].as_object_mut() {
+                // Its id is not in the package, but what file it is.
+                let those = free.get_mut(&named(&one["metadata"]));
+                let Some(file) = those.and_then(VecDeque::pop_front) else {
+                    without_file += 1;
+                    continue;
+                };
+                let id = file["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+                let id = id.unwrap_or_default();
+                one["externalId"] = json!(id);
+                one["metadata"] = canonical_attachment_metadata(file, id);
+            } else if let Some(metadata) = one["metadata"].as_object_mut() {
                 metadata.retain(|key, _| !OF_ANOTHER_SERVER.contains(&key.as_str()));
             }
             for (key, known, usual) in [
@@ -159,7 +238,7 @@ impl<'a> Reads<'a> {
         }
         if without_file > 0 {
             warnings.push(format!(
-                "{of} lost {without_file} of its results, as they are files, which are not brought in yet."
+                "{of} lost {without_file} of its results, as their files do not come along."
             ));
         }
         if wrong > 0 {
@@ -168,6 +247,7 @@ impl<'a> Reads<'a> {
             ));
         }
         input["work_products"] = json!(products);
+        input["attachments"] = json!(files);
 
         let monitor = monitor(&entry["monitor"]);
         if monitor.is_object() {
@@ -473,6 +553,7 @@ fn of_recurrence(entry: &Value) -> Result<(Value, bool), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     fn cron(recurrence: Value, schedule: Value) -> Result<String, String> {
         let entry = json!({ "legacyRecurrence": recurrence, "legacySchedule": schedule });
@@ -587,7 +668,9 @@ mod tests {
     fn what_only_means_something_elsewhere_stays_there() {
         let files =
             json!({ "a.md": "A", "b.md": "B", "c.png": { "encoding": "base64", "data": "" } });
-        let mut reads = Reads::from(files.as_object().unwrap());
+        let files = files.as_object().unwrap();
+        let mut own = ImportedFiles::of(files, &Config::from_getter(|_| None).unwrap());
+        let mut reads = Reads::from(files, &mut own);
         let product = |kind: &str, provider: &str, url: &str| {
             json!({
                 "type": kind, "provider": provider, "title": "It", "url": url, "isPrimary": true,
@@ -614,7 +697,7 @@ mod tests {
             "monitor": { "notes": "Look", "scheduledBy": "nobody" },
         });
         let (mut input, mut warnings) = (json!({ "slug": "one" }), Vec::new());
-        reads.put(&mut input, &entry, &mut warnings);
+        reads.put(&mut input, &entry, &[], &mut warnings);
         assert_eq!(input["label_names"], json!(["bug"]));
         assert_eq!(
             input["documents"],

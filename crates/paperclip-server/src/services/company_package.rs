@@ -554,7 +554,7 @@ fn blobs(value: &Value) -> Vec<Value> {
     all.collect()
 }
 
-fn embedded_assets(value: &Value) -> Vec<Value> {
+pub(crate) fn embedded_assets(value: &Value) -> Vec<Value> {
     let mut seen = HashSet::new();
     let all = items(value).filter_map(|one| {
         let (id, sha256) = (hash(&one["assetId"])?, hash(&one["sha256"])?);

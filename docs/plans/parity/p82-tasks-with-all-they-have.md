@@ -16,8 +16,7 @@ results along, and what repeats becomes a routine. TS: `importBundle` and `resol
 The tasks are not new in the inbox of whoever brings them in.
 
 **Threats.** The package comes from somebody else.
-- A result leads to a file of another task, or its link runs a script. Results are checked like those that somebody sends. Those that are files stay behind until files come along
-  (P83), and paths on the other server are left out.
+- A result leads to a file of another task, or its link runs a script. Results are checked like those that somebody sends. Those that are files came along with P83, and paths on the other server are left out.
 - A small package becomes a lot. Each file is one document at most. A package has at most 1000 schedules and a routine 50, and all of
   them make one version of it, as each version holds the whole routine. After twenty that are wrong no more are looked at, as finding out
   that one is never due takes a while.

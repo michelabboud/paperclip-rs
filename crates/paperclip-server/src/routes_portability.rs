@@ -44,7 +44,7 @@ use paperclip_db::imported_tasks::TaskParts;
 use paperclip_db::loops::{Above, Before};
 use paperclip_db::new_companies::{Brought, NewCompany};
 use paperclip_domain::appearance::Appearance;
-use paperclip_domain::{Agent, AgentRole, AgentStatus, Company};
+use paperclip_domain::{Agent, AgentRole, AgentStatus, Company, new_id};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
@@ -63,6 +63,7 @@ use crate::services::agent_instructions::Owner;
 use crate::services::authorization::issue_creator;
 use crate::services::built_in_skills;
 use crate::services::company_package::{self, MOST_WARNINGS, clean_path};
+use crate::services::imported_files::{ImportedFiles, take_back, wrong_blobs};
 use crate::services::imported_tasks::{Reads, Rules, colors, repeats};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -1794,6 +1795,12 @@ async fn validate_import(
                 .to_owned(),
         );
     }
+    let checks = move || {
+        let wrong = wrong_blobs(&files);
+        Ok((files, wrong))
+    };
+    let (files, wrong) = blocking(checks).await?;
+    errors.extend(wrong);
     let manifest_value = manifest.unwrap_or_else(|| json!({}));
     require_names(&manifest_value)?;
     let manifest_agents: Vec<Value> = manifest_value
@@ -2605,6 +2612,7 @@ async fn prepare_import(
     include_issues: bool,
     (issue_plans, issue_rules): (&[Value], &[Value]),
     files: &Map<String, Value>,
+    own: &mut ImportedFiles,
 ) -> Result<PreparedImport, ApiError> {
     let picked: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let mut warnings: Vec<String> = Vec::new();
@@ -3394,7 +3402,7 @@ async fn prepare_import(
             blocks.extend(blockers.map(|blocker| (blocker, slug.as_str())));
         }
         let (mut above, mut before) = (Above::default(), Before::along(&blocks));
-        let mut reads = Reads::from(files);
+        let mut reads = Reads::from(files, own);
         for (plan, rules) in issue_plans.iter().zip(issue_rules) {
             let slug = plan
                 .get("slug")
@@ -3514,20 +3522,6 @@ async fn prepare_import(
                     ));
                 }
             }
-            // Files do not come along yet: loud warnings, the
-            // issue still creates.
-            if let Some(attachments) = entry.get("attachments").and_then(Value::as_array) {
-                for attachment in attachments {
-                    let name = attachment
-                        .get("originalFilename")
-                        .and_then(Value::as_str)
-                        .or_else(|| attachment.get("sha256").and_then(Value::as_str))
-                        .unwrap_or("attachment");
-                    warnings.push(format!(
-                        "Task \"{slug}\" attachment {name} was skipped because attachment import is deferred in the bounded portability slice."
-                    ));
-                }
-            }
             // Preserved timestamps (pin 1): only valid RFC3339
             // values travel; invalid-with-warning (upstream
             // `readPortableIssueTimestamp` form).
@@ -3556,11 +3550,16 @@ async fn prepare_import(
                 }
             }
             let mut comments_out: Vec<Value> = Vec::new();
+            // Files name a comment by its place in the package.
+            let mut comment_ids: Vec<Option<Uuid>> = Vec::new();
             if let Some(comments) = entry.get("comments").and_then(Value::as_array) {
                 for comment in comments {
                     let Some(body) = comment.get("body").and_then(Value::as_str) else {
+                        comment_ids.push(None);
                         continue;
                     };
+                    let comment_id = new_id();
+                    comment_ids.push(Some(comment_id));
                     let author_agent_slug = trimmed_string(comment, "authorAgentSlug")
                         .or_else(|| trimmed_string(comment, "author_agent_slug"));
                     if let Some(author) = &author_agent_slug
@@ -3578,6 +3577,7 @@ async fn prepare_import(
                         .filter(|text| is_valid_rfc3339(text))
                         .map(str::to_owned);
                     comments_out.push(json!({
+                        "id": comment_id,
                         "body": body,
                         "author_type": comment
                             .get("authorType")
@@ -3602,6 +3602,7 @@ async fn prepare_import(
                 }
             }
             let mut input = json!({
+                "id": new_id(),
                 "slug": slug,
                 "title": planned_title,
                 "action": "create",
@@ -3618,7 +3619,7 @@ async fn prepare_import(
                 "comments": comments_out,
                 "created_by_user_id": created_by,
             });
-            reads.put(&mut input, entry, &mut warnings);
+            reads.put(&mut input, entry, &comment_ids, &mut warnings);
             issue_inputs.push(input);
         }
     }
@@ -3711,7 +3712,7 @@ pub(crate) async fn bring_in(
         _ => return Err(ApiError::forbidden("board access required")),
     };
     let company_id = target.id();
-    let validation = validate_import(state, actor, company_id, body).await?;
+    let mut validation = validate_import(state, actor, company_id, body).await?;
     let overrides = body.get("adapterOverrides").cloned().unwrap_or(Value::Null);
     let mut errors = validation.errors.clone();
     errors.extend(apply_extra_errors(
@@ -3724,6 +3725,24 @@ pub(crate) async fn bring_in(
     }
     let secret_values = sent_map(body, "secretValues")?;
     let name_overrides = sent_map(body, "nameOverrides")?;
+    let takes_logo = matches!(target, Target::New { .. }) && validation.include["company"] == true;
+    let config = state.config.clone();
+    let takes = move || {
+        let ImportValidation {
+            files,
+            manifest,
+            warnings,
+            ..
+        } = &mut validation;
+        let mut own = ImportedFiles::of(files, &config);
+        if takes_logo {
+            own.take_logo(files, manifest, warnings);
+        }
+        own.take_pictures(files, manifest, warnings);
+        own.rename_pictures(files, manifest);
+        Ok((validation, own))
+    };
+    let (validation, mut own) = blocking(takes).await?;
     let existing_agents = state.store.list_agents(company_id).await?;
     let existing_slugs: HashSet<String> = existing_agents.iter().map(agent_slug).collect();
     let mut prepared = prepare_import(
@@ -3745,6 +3764,7 @@ pub(crate) async fn bring_in(
         validation.include["issues"].as_bool() == Some(true),
         (&validation.issue_plans, &validation.issue_rules),
         &validation.files,
+        &mut own,
     )
     .await?;
     if !prepared.missing_required.is_empty() {
@@ -3767,7 +3787,16 @@ pub(crate) async fn bring_in(
         Target::Existing(company) => company.name.clone(),
         Target::New { name, .. } => new_name(state, name.as_deref(), &validation.manifest).await?,
     };
+    let more_files = own.more();
+    let logo = own.logo;
     let written = write_first_files(state, company_id, &validation, &mut prepared).await?;
+    let kept = match own.keep(state, actor, company_id, &validation.files).await {
+        Ok(kept) => kept,
+        Err(err) => {
+            take_unused_back(state, written).await;
+            return Err(err);
+        }
+    };
     let (reader, by) = (board_user_id(actor), issue_creator(actor));
     let colors = colors(&validation.manifest);
     let brought = Brought {
@@ -3780,6 +3809,8 @@ pub(crate) async fn bring_in(
             files: &validation.files,
             by: &by,
             reader: &reader,
+            assets: &kept,
+            logo,
         }),
         ciphertexts: &prepared.ciphertexts,
         transfer,
@@ -3803,16 +3834,21 @@ pub(crate) async fn bring_in(
         }
     };
     take_unused_back(state, written).await;
+    if let Err(err) = &applied {
+        take_back(state, company_id, &kept, err).await;
+    }
     let applied = applied?;
     let is_new = matches!(target, Target::New { .. });
     if is_new {
         built_in_skills::company_made();
     }
     let results = |kind: &str| applied[kind].as_array().map_or(&[][..], Vec::as_slice);
-    let mut warnings = validation.warnings;
+    // These are few and are about all of it, so they come first.
+    let said = results("warnings").iter().filter_map(Value::as_str);
+    let mut warnings: Vec<String> = said.map(str::to_owned).collect();
+    warnings.extend(more_files);
+    warnings.extend(validation.warnings);
     warnings.append(&mut prepared.warnings);
-    let more = results("warnings").iter().filter_map(Value::as_str);
-    warnings.extend(more.map(str::to_owned));
     few(&mut warnings);
     // Activity parity (upstream logs company.imported after apply;
     // failure there never un-commits the import).

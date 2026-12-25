@@ -731,8 +731,8 @@ async fn apply_issues_deferred_shapes_warn_and_comments_import() {
     for expected in [
         "Task shaped lost 1 of its labels, as the package only has ids of them that are unknown here.",
         "Task shaped document doc-1 was skipped because its file is missing from the package: ",
-        "Task \"shaped\" attachment a.txt was skipped because attachment import is deferred in the bounded portability slice.",
-        "Task \"shaped\" attachment deadbeef was skipped because attachment import is deferred in the bounded portability slice.",
+        "Task shaped attachment a.txt was skipped because the package does not say which file it is",
+        "Task shaped attachment deadbeef was skipped because its blob is missing from the package: blobs/deadbeef",
         "Comment on task shaped was imported as a system comment because author agent ghost was not imported.",
     ] {
         assert!(warnings.contains(expected), "{expected} in:\n{warnings}");
