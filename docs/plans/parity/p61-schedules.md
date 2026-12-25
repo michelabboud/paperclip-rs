@@ -1,6 +1,6 @@
 # P61 · Posting later
 
-Status: running. Written 2026-12-25. Mode: production. Ninth part of what programs from outside need. TS: `createSchedule`, `listSchedules`,
+Status: landed 2026-12-25 (2d7c828). Written 2026-12-25. Mode: production. Ninth part of what programs from outside need. TS: `createSchedule`, `listSchedules`,
 `cancelSchedule` and `createScheduledBoardPostsWorker` in `services/headless-events-schedules-interactions.ts`.
 
 **Goal.** A program or a person has something posted in a channel or on a task later, once or again and again, sees what is to come and cancels it.

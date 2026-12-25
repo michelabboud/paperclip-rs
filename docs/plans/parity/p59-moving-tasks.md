@@ -1,6 +1,6 @@
 # P59 · Programs hand tasks on, assign, cancel and reopen them
 
-Status: running. Written 2026-12-25. Mode: production. Seventh part of what programs from outside need. TS:
+Status: landed 2026-12-25 (27012d0). Written 2026-12-25. Mode: production. Seventh part of what programs from outside need. TS:
 `services/headless-task-workflows.ts`, `services/headless-task-dependencies.ts` and their addresses in `routes/headless-queues-events.ts`.
 
 **Goal.** A program can do with a task what a person does on the board, by its name: give it to an agent, hand it on to another channel, cancel

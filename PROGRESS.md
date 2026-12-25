@@ -776,3 +776,11 @@
 - 2026-12-25 — P54 to P57 landed (3509859; migrations 0165 to 0167): channels with
   their members, posts and the log of events, following it, answers and labels.
   Each accepted in review. All tests pass but the 7 old ledger pins.
+- 2026-12-25 — P58 and P59 landed (27012d0; migration 0168): programs take tasks for a
+  while, complete, fail or release them, hand them on, assign, cancel and reopen
+  them, and have them wait for others. Accepted in review. All tests pass but the
+  7 old ledger pins.
+- 2026-12-25 — P60 to P62 landed (2d7c828; migrations 0169 and 0170): programs ask on
+  tasks and wait for the answer, have something posted later, and send data that
+  is as a schema says. Each accepted in review. All tests pass but the 7 old
+  ledger pins; one test of P62 expected too much and is corrected.
