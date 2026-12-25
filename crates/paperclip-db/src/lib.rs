@@ -720,6 +720,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0150_run_logs_and_sessions",
         include_str!("../migrations/0150_run_logs_and_sessions.sql"),
     ),
+    (
+        "0151_silent_run_decisions",
+        include_str!("../migrations/0151_silent_run_decisions.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
