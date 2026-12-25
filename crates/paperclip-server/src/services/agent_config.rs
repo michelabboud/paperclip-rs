@@ -235,6 +235,31 @@ fn has_mask(value: &Value) -> bool {
     }
 }
 
+/// Where settings that were shown have something masked.
+pub(crate) fn masked_places(shown: &Value) -> Vec<String> {
+    fn look(at: &str, value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::String(text) if text.contains(REDACTED) => found.push(at.to_owned()),
+            Value::Array(items) => {
+                for (nth, item) in items.iter().enumerate() {
+                    look(&format!("{at}.{nth}"), item, found);
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    look(&format!("{at}.{key}"), item, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for (key, value) in shown.as_object().into_iter().flatten() {
+        look(key, value, &mut found);
+    }
+    found
+}
+
 /// Put back what `sent` holds masked, from what is saved. A mask that is
 /// somewhere else than it was shown is refused, so that it neither
 /// overwrites a secret nor carries one to another place.

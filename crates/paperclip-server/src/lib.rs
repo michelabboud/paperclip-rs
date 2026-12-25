@@ -22,6 +22,7 @@ pub mod routes_adapters;
 pub mod routes_agent_interactions;
 pub mod routes_agent_permission_grants;
 pub mod routes_agent_project_access;
+pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
 pub mod routes_ai_connections;
 pub mod routes_attention_run_history;
@@ -207,6 +208,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(store: paperclip_db::Store, config: Config) -> Self {
+        let store = store.with_settings_mask(services::agent_config::masked);
         let (tx, _rx) = watch::channel(true);
         let plugins =
             std::sync::Arc::new(plugin_worker::PluginManager::new_with_store_and_secrets(
@@ -439,6 +441,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_mcp_app_views::routes())
         .merge(routes_agent_permission_grants::routes())
         .merge(routes_agent_project_access::routes())
+        .merge(routes_agent_settings::routes())
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())
         .merge(routes_tool_cloud_connector::routes())
@@ -1058,6 +1061,36 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agents/{id}/interaction-permissions",
         &["get", "patch"],
         "Get or update agent interaction permissions",
+    ),
+    (
+        "/api/companies/{companyId}/agent-configurations",
+        &["get"],
+        "List the settings of all agents of a company",
+    ),
+    (
+        "/api/agents/{id}/configuration",
+        &["get"],
+        "Get the settings of an agent",
+    ),
+    (
+        "/api/agents/{id}/config-revisions",
+        &["get"],
+        "List changes to the settings of an agent",
+    ),
+    (
+        "/api/agents/{id}/config-revisions/{revisionId}",
+        &["get"],
+        "Get one change to the settings of an agent",
+    ),
+    (
+        "/api/agents/{id}/config-revisions/{revisionId}/rollback",
+        &["post"],
+        "Go back to earlier settings of an agent",
+    ),
+    (
+        "/api/agents/{id}/permissions",
+        &["patch"],
+        "Update what an agent is allowed",
     ),
     (
         "/api/agents/{id}/permission-grants",

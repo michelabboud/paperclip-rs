@@ -1252,7 +1252,9 @@ pub async fn run_once_with_shutdown(
     let Some(run) = store.claim_next_run(agent_id).await? else {
         return Ok(None);
     };
-    let done = one_run(store, registry, &run, run_auth, provider, host, shutdown).await;
+    // On the heap, as all that a run awaits would else be on the stack.
+    let done = one_run(store, registry, &run, run_auth, provider, host, shutdown);
+    let done = Box::pin(done).await;
     // Else whoever looks for them from time to time does it after the start.
     if let Some(task) = run.issue_id.filter(|_| !shutdown.is_cancelled()) {
         run_services::release_after(store, task).await;
@@ -1270,13 +1272,12 @@ async fn one_run(
     host: Option<&RunHost>,
     shutdown: &CancellationToken,
 ) -> Result<Option<RunOutcome>, ServiceError> {
-    match prepare_heartbeat_execution(store, registry, run, run_auth, provider, host, shutdown)
-        .await
-    {
+    let prepared =
+        prepare_heartbeat_execution(store, registry, run, run_auth, provider, host, shutdown);
+    match Box::pin(prepared).await {
         Ok(ControlFlow::Continue(prepared)) => {
-            execute_heartbeat_run(store, run, prepared, shutdown)
-                .await
-                .map(Some)
+            let done = execute_heartbeat_run(store, run, prepared, shutdown);
+            Box::pin(done).await.map(Some)
         }
         Ok(ControlFlow::Break(outcome)) => {
             unregister_cancellation(run.id);
@@ -1476,7 +1477,8 @@ async fn prepare_heartbeat_execution(
     // From here on, as a folder can take a while.
     let cancellation = shutdown.child_token();
     register_cancellation(run.id, cancellation.clone());
-    let folder = folder_of_run(store, &agent, run, issue.as_ref(), host, &cancellation).await;
+    let folder = folder_of_run(store, &agent, run, issue.as_ref(), host, &cancellation);
+    let folder = Box::pin(folder).await;
     let folder = match folder {
         Ok(folder) => folder,
         Err(err @ RunFolderError::Cancelled) => {
