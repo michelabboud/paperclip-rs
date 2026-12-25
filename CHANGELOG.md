@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Agents, projects and tasks can be brought in from a package of files as the
+  original writes it (`COMPANY.md` and what belongs to it). Agents that are
+  brought in begin with their instructions, and with their heartbeat off.
 - An agent that is made with an AI account may use it from the start. A sign-in
   that a program renewed is no longer lost when the server is killed meanwhile.
 - While the AI account of an agent is used up, its other work is not started but
