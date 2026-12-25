@@ -1605,6 +1605,7 @@ pub(crate) async fn write_gates(
 ) -> Result<WriteTrust, ApiError> {
     actor.require_company(issue.company_id)?;
     require_write_access(actor, issue)?;
+    crate::services::task_watchdogs::may_speak(state, actor, issue).await?;
     status_only_guard(state, actor).await?;
     resolve_document_write_source_trust(&state.store, &trust_ctx(issue), actor)
         .await

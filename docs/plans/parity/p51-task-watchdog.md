@@ -28,7 +28,7 @@ watched one, or its last one again, and is woken with the mandate. It has looked
 - **WD-g** An open task whose parts are all closed is an end of the tree. In TS it is none, so that its standstill is looked at only once.
 - **WD-h** Another agent or person gets a new review task, as the last one can say what only the others may read.
 - **WD-j** Every request of its run that changes a task is looked at where the run is recognised, so that no address is left out. Outside the
-  tree all of them are refused, also those for documents and files. What it says or leaves there may come later (WD-f); a comment that puts a
+  tree all of them are refused, also those for documents and files, and so is starting or changing agents and routines. What it says or leaves there may come later (WD-f); a comment that puts a
   task back to work is a change.
 - **WD-k** A review that is only "in review" once its run has ended counts as looked at. In TS it is opened again.
 - **WD-l** An agent that could not look at a private task cannot be set, instead of being silent.
