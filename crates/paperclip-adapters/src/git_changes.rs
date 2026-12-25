@@ -7,17 +7,21 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
-use crate::git_worktree::{GitError, git};
+use crate::git_worktree::{GitError, git, git_up_to};
 
 /// Somebody waits for it in front of a page.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const AT_ONCE: usize = 2;
+/// Of the names of changed files.
+const MOST_BYTES: u64 = 1024 * 1024;
 
 /// The changed and new files below `folder`, from there. It may be a part of
 /// a repository.
 pub async fn changed_files(folder: &Path) -> Result<Vec<String>, GitError> {
     static TURNS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(AT_ONCE)));
-    let _turn = TURNS.acquire().await.map_err(std::io::Error::other)?;
+    let turn = tokio::time::timeout(TIMEOUT, TURNS.acquire()).await;
+    let turn = turn.map_err(|_| GitError::Timeout)?;
+    let _turn = turn.map_err(std::io::Error::other)?;
     let above = git(folder, &["rev-parse", "--show-prefix"], TIMEOUT, &[]).await?;
     let status = [
         "--no-optional-locks",
@@ -30,7 +34,7 @@ pub async fn changed_files(folder: &Path) -> Result<Vec<String>, GitError> {
         "--",
         ".",
     ];
-    let status = git(folder, &status, TIMEOUT, &[]).await?;
+    let status = git_up_to(MOST_BYTES, folder, &status, TIMEOUT, &[]).await?;
     Ok(files_in(&status, above.trim_end_matches('\n')))
 }
 
@@ -73,5 +77,7 @@ mod tests {
         let sub = changed_files(&near.join("sub")).await.unwrap();
         assert_eq!(sub, ["deep/ü new"]);
         assert!(changed_files(Path::new("/")).await.is_err());
+        let short = git_up_to(5, &near, &["status", "--porcelain"], TIMEOUT, &[]);
+        assert!(matches!(short.await, Err(GitError::Failed(_))));
     }
 }

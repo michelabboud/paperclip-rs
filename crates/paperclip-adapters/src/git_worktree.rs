@@ -222,9 +222,13 @@ fn without_logins(text: &str) -> String {
 async fn read_all(
     from: Option<&mut (impl AsyncRead + Unpin)>,
     to: &mut Vec<u8>,
+    most: u64,
 ) -> std::io::Result<()> {
     if let Some(from) = from {
-        from.read_to_end(to).await?;
+        from.take(most.saturating_add(1)).read_to_end(to).await?;
+    }
+    if to.len() as u64 > most {
+        return Err(std::io::ErrorKind::FileTooLarge.into());
     }
     Ok(())
 }
@@ -232,6 +236,17 @@ async fn read_all(
 /// Run git in `folder`, with `more` in its environment. What it writes, or
 /// why not.
 pub(crate) async fn git(
+    folder: &Path,
+    args: &[&str],
+    timeout: Duration,
+    more: &[(&str, &str)],
+) -> Result<String, GitError> {
+    git_up_to(u64::MAX, folder, args, timeout, more).await
+}
+
+/// The same, but git is stopped when it writes more than `most` bytes.
+pub(crate) async fn git_up_to(
+    most: u64,
     folder: &Path,
     args: &[&str],
     timeout: Duration,
@@ -262,7 +277,10 @@ pub(crate) async fn git(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let no_git = |err: std::io::Error| GitError::NoGit(err.to_string());
+    let no_git = |err: std::io::Error| match err.kind() {
+        std::io::ErrorKind::FileTooLarge => GitError::Failed("it wrote too much".to_owned()),
+        _ => GitError::NoGit(err.to_string()),
+    };
     // Ends with all it started when nobody waits any more, or the server is
     // made to stop: one that is left would go on writing.
     let mut child = LocalChild::spawn(command).map_err(no_git)?;
@@ -270,8 +288,8 @@ pub(crate) async fn git(
     let done = async {
         let (mut said, mut why) = (Vec::new(), Vec::new());
         tokio::try_join!(
-            read_all(stdout.as_mut(), &mut said),
-            read_all(stderr.as_mut(), &mut why),
+            read_all(stdout.as_mut(), &mut said, most),
+            read_all(stderr.as_mut(), &mut why, most),
         )?;
         let status = child.wait().await?;
         Ok::<_, std::io::Error>((status, said, why))

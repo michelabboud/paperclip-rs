@@ -33,6 +33,9 @@ pub struct FilePlace {
     pub label: String,
     /// None when it is not on this host, or not there any more.
     pub root: Option<String>,
+    /// Whoever reads the task may look into it. That of a project, or of the
+    /// parent, is for fewer.
+    pub is_for_all: bool,
 }
 
 /// Which folders of a task are wanted.
@@ -63,6 +66,7 @@ fn project_place(row: &AnyRow, is_named: bool) -> StoreResult<FilePlace> {
         provider,
         label: text(row, "name")?,
         root,
+        is_for_all: false,
     })
 }
 
@@ -132,10 +136,10 @@ impl Store {
         let mut places = Vec::new();
         for row in &rows {
             let source = opt_text(row, "source_issue_id")?;
-            let is_own = row.try_get::<i64, _>("chosen")? != 0
-                || source == Some(task.id.to_string())
-                || !readable.is_empty();
-            if !is_own {
+            let is_own =
+                row.try_get::<i64, _>("chosen")? != 0 || source == Some(task.id.to_string());
+            let mut readable = readable.iter();
+            if !is_own && !readable.any(|parent| source == Some(parent.to_string())) {
                 continue;
             }
             let provider = text(row, "provider_type")?;
@@ -159,6 +163,7 @@ impl Store {
                 provider,
                 label: LABEL.to_owned(),
                 root: root.filter(|root| is_here && !root.is_empty()),
+                is_for_all: is_own,
             });
         }
         Ok(places)

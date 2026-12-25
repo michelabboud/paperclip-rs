@@ -5,10 +5,9 @@
 //!
 //! All of it blocks: call it with `blocking`.
 
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use axum::http::StatusCode;
 use base64::Engine;
@@ -16,10 +15,9 @@ use base64::engine::general_purpose::STANDARD;
 use paperclip_db::fmt_time;
 use paperclip_db::workspace_files::FilePlace;
 use serde_json::{Value, json};
-use time::OffsetDateTime;
 
 use crate::error::ApiError;
-use crate::services::agent_files::{FileError, Folder};
+use crate::services::agent_files::{About, FileError, Folder, MAX_FILE_BYTES};
 
 const MOST_TEXT: u64 = 512 * 1024;
 const MOST_MEDIA: u64 = 10 * 1024 * 1024;
@@ -194,25 +192,23 @@ pub(crate) struct Place {
     pub about: FilePlace,
     /// None when it is not on this host.
     pub root: Option<PathBuf>,
+    /// It should be on this host, but its folder is not there.
+    pub is_gone: bool,
 }
 
 impl Place {
-    /// Those whose folder is there. With `leave_out` the others are passed
-    /// over.
-    pub(crate) fn find(places: Vec<FilePlace>, leave_out: bool) -> Result<Vec<Self>, ApiError> {
-        let mut found = Vec::new();
-        for about in places {
-            let root = match &about.root {
-                None => None,
-                Some(root) => match std::fs::canonicalize(root) {
-                    Ok(root) => Some(root),
-                    Err(_) if leave_out => continue,
-                    Err(_) => return Err(ApiError::not_found("Workspace file not found")),
-                },
-            };
-            found.push(Self { about, root });
-        }
-        Ok(found)
+    pub(crate) fn find(places: Vec<FilePlace>) -> Vec<Self> {
+        let find = |about: FilePlace| {
+            let root = about.root.as_ref();
+            let root = root.and_then(|root| std::fs::canonicalize(root).ok());
+            let is_gone = root.is_none() && about.root.is_some();
+            Self {
+                about,
+                root,
+                is_gone,
+            }
+        };
+        places.into_iter().map(find).collect()
     }
 
     /// Of which workspace something is.
@@ -261,11 +257,8 @@ impl Place {
     /// Where a path leads, if it stays inside and may be seen there.
     fn reach(&self, path: &str) -> Result<PathBuf, ApiError> {
         require_shown(path)?;
-        let root = self
-            .root
-            .as_ref()
-            .ok_or_else(|| refused("Workspace is not locally readable", "remote_workspace"))?;
         let missing = || ApiError::not_found("Workspace file not found");
+        let root = self.root.as_ref().ok_or_else(missing)?;
         let real = std::fs::canonicalize(root.join(path)).map_err(|_| missing())?;
         let inside = real.strip_prefix(root).map_err(|_| outside())?;
         require_shown(inside.to_str().ok_or_else(missing)?)?;
@@ -335,25 +328,27 @@ impl Place {
         })
     }
 
-    fn listed_file(&self, path: &str, about: &Metadata) -> Value {
+    fn listed_file(&self, path: &str, about: &About) -> Value {
         let (content_type, preview) = kind_of(path).unwrap_or((ANY, "unsupported"));
-        let is_shown = preview != "unsupported" && about.len() <= most_of(preview);
+        // One with a second name, or that is larger, is not opened.
+        let can_open = about.names == 1 && about.size <= MAX_FILE_BYTES;
+        let is_shown = can_open && preview != "unsupported" && about.size <= most_of(preview);
         let mut shown = self.thing("file", path);
         shown["relativePath"] = json!(path);
         shown["contentType"] = json!(content_type);
-        shown["byteSize"] = json!(about.len());
-        shown["modifiedAt"] = json!(about.modified().ok().map(stamp));
+        shown["byteSize"] = json!(about.size);
+        shown["modifiedAt"] = json!(about.modified.map(fmt_time));
         shown["previewKind"] = json!(preview);
         shown["capabilities"] = json!({
-            "preview": is_shown, "download": true, "listChildren": false,
+            "preview": is_shown, "download": can_open, "listChildren": false,
         });
         shown
     }
 
-    fn listed_folder(&self, path: &str, about: &Metadata) -> Value {
+    fn listed_folder(&self, path: &str, about: &About) -> Value {
         let mut shown = self.thing("directory", path);
         shown["relativePath"] = json!(path);
-        shown["modifiedAt"] = json!(about.modified().ok().map(stamp));
+        shown["modifiedAt"] = json!(about.modified.map(fmt_time));
         shown
     }
 
@@ -372,12 +367,11 @@ impl Place {
             if hidden(&path).is_some() || !page.has(&path) || relative(&path).is_err() {
                 continue;
             }
-            // Nor through a link in one of its folders.
-            let real = root.join(&path);
-            let is_there = std::fs::canonicalize(&real).is_ok_and(|to| to == real);
-            if let Ok(about) = std::fs::symlink_metadata(&real)
-                && is_there
-                && about.is_file()
+            let (folder, name) = path.rsplit_once('/').unwrap_or(("", &path));
+            let folder = Folder::open(Path::new("/"), &root.join(folder));
+            let about = folder.ok().flatten().map(|folder| folder.about(name));
+            if let Some(Ok(Some(about))) = about
+                && !about.is_folder
             {
                 found.push(self.listed_file(&path, &about));
             }
@@ -389,21 +383,58 @@ impl Place {
         list
     }
 
+    /// The files and folders in a folder that may be seen: neither the path
+    /// they are asked for by nor the one on the disk is hidden. And how many
+    /// others there are.
+    fn entries(&self, real: &Path, path: &str) -> (Vec<(String, String, About)>, usize) {
+        let inside = self
+            .root
+            .as_ref()
+            .and_then(|root| real.strip_prefix(root).ok());
+        let Some(inside) = inside.and_then(Path::to_str) else {
+            return (Vec::new(), 0);
+        };
+        // Opened without links: it may have been put in the place of another
+        // since it was judged.
+        let entries = Folder::open(Path::new("/"), real).and_then(|folder| {
+            let entries = folder.map(|folder| folder.entries(MOST_IN_FOLDER));
+            entries.transpose()
+        });
+        let entries = entries.unwrap_or_else(|err| {
+            tracing::debug!(%err, "a folder of a workspace is not listed");
+            None
+        });
+        let entries = entries.unwrap_or_default();
+        let all = entries.len();
+        let seen = entries.into_iter().filter_map(|(name, about)| {
+            let about = about?;
+            let path = below(path, &name);
+            let is_seen = !name.contains('\\')
+                && hidden(&path).is_none()
+                && hidden(&below(inside, &name)).is_none();
+            is_seen.then_some((name, path, about))
+        });
+        let seen: Vec<_> = seen.collect();
+        let others = all - seen.len();
+        (seen, others)
+    }
+
     /// What is directly in a folder, its folders first.
     pub(crate) fn list_folder(&self, top: &Path, path: &str, page: &Page) -> List {
-        let mut entries = entries_of(top);
-        entries.sort_by_key(|(name, about)| (!about.is_dir(), by_name(name)));
-        let mut list = List::default();
+        let (mut entries, others) = self.entries(top, path);
+        entries.sort_by_key(|(name, _, about)| (!about.is_folder, by_name(name)));
+        let mut list = List {
+            looked_through: others.min(MOST_LOOKED_THROUGH),
+            ..List::default()
+        };
         let mut found = 0;
-        for (name, about) in entries {
+        for (_, path, about) in entries {
             list.looked_through += 1;
             if list.looked_through > MOST_LOOKED_THROUGH {
                 list.truncated = true;
                 break;
             }
-            let path = below(path, &name);
-            let is_listed = about.is_dir() || about.is_file();
-            if !is_listed || hidden(&path).is_some() || !page.has(&path) {
+            if !page.has(&path) {
                 continue;
             }
             found += 1;
@@ -414,7 +445,7 @@ impl Place {
                 list.truncated = true;
                 break;
             }
-            list.items.push(match about.is_dir() {
+            list.items.push(match about.is_folder {
                 true => self.listed_folder(&path, &about),
                 false => self.listed_file(&path, &about),
             });
@@ -430,24 +461,21 @@ impl Place {
         let mut folders = std::collections::VecDeque::new();
         folders.push_back((top.to_owned(), path.to_owned(), 0));
         'all: while let Some((real, path, depth)) = folders.pop_front() {
-            let mut entries = entries_of(&real);
-            entries.sort_by_key(|(name, _)| by_name(name));
-            for (name, about) in entries {
+            let (mut entries, others) = self.entries(&real, &path);
+            list.looked_through += others;
+            entries.sort_by_key(|(name, _, _)| by_name(name));
+            for (name, path, about) in entries {
                 list.looked_through += 1;
                 if list.looked_through > MOST_LOOKED_THROUGH {
                     list.truncated = true;
                     break 'all;
                 }
-                let path = below(&path, &name);
-                if hidden(&path).is_some() {
-                    continue;
-                }
-                if about.is_dir() {
+                if about.is_folder {
                     match depth < MOST_DEPTH {
                         true => folders.push_back((real.join(&name), path, depth + 1)),
                         false => list.truncated = true,
                     }
-                } else if about.is_file() && page.has(&path) {
+                } else if page.has(&path) {
                     found.push((path, about));
                     if !newest && found.len() > page.offset + page.limit {
                         break 'all;
@@ -456,8 +484,9 @@ impl Place {
             }
         }
         if newest {
-            let time = |about: &Metadata| about.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            found.sort_by(|(a, one), (b, other)| time(other).cmp(&time(one)).then(a.cmp(b)));
+            found.sort_by(|(a, one), (b, other)| {
+                other.modified.cmp(&one.modified).then_with(|| a.cmp(b))
+            });
         }
         list.truncated |= found.len() > page.offset + page.limit;
         let items = found.iter().skip(page.offset).take(page.limit);
@@ -466,10 +495,6 @@ impl Place {
             .collect();
         list
     }
-}
-
-fn stamp(at: SystemTime) -> String {
-    fmt_time(OffsetDateTime::from(at))
 }
 
 fn by_name(name: &str) -> (String, String) {
@@ -481,19 +506,6 @@ fn below(folder: &str, name: &str) -> String {
         "" => name.to_owned(),
         folder => format!("{folder}/{name}"),
     }
-}
-
-/// What is in a folder, and what each is, without following links.
-fn entries_of(folder: &Path) -> Vec<(String, Metadata)> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let entries = entries.take(MOST_IN_FOLDER).filter_map(Result::ok);
-    let entries = entries.filter_map(|entry| {
-        let name = entry.file_name().into_string().ok()?;
-        (!name.contains('\\')).then_some((name, entry.metadata().ok()?))
-    });
-    entries.collect()
 }
 
 fn unread(err: &std::io::Error) -> ApiError {
@@ -587,9 +599,9 @@ pub(crate) enum Search<T> {
     /// The task has none.
     NoPlace,
     /// None of them is on this host. The first of them.
-    NoneHere(Option<Place>),
-    /// It is in none of them.
-    Missing(ApiError),
+    NoneHere(Place),
+    /// It is in none of them. The first that is not on this host.
+    Missing(ApiError, Option<Place>),
 }
 
 /// Look for something in each place. In `any` of them the first that has it
@@ -602,22 +614,28 @@ pub(crate) fn search<T>(
     if places.is_empty() {
         return Ok(Search::NoPlace);
     }
-    let (mut elsewhere, mut missing) = (None, None);
+    let mut elsewhere = None;
+    let mut missing = ApiError::not_found("Workspace file not found");
+    let mut is_none_here = true;
     for place in places {
-        if place.root.is_none() {
+        if place.root.is_none() && !place.is_gone {
             if !any {
                 return Ok(Search::Elsewhere(place));
             }
             elsewhere.get_or_insert(place);
             continue;
         }
+        is_none_here = false;
         match look(&place) {
             Ok(found) => return Ok(Search::Found(place, found)),
-            Err(ApiError::NotFound(why)) if any => missing = Some(ApiError::NotFound(why)),
+            Err(err @ ApiError::NotFound(_)) if any => missing = err,
             Err(err) => return Err(err),
         }
     }
-    Ok(missing.map_or(Search::NoneHere(elsewhere), Search::Missing))
+    Ok(match elsewhere {
+        Some(place) if is_none_here => Search::NoneHere(place),
+        elsewhere => Search::Missing(missing, elsewhere),
+    })
 }
 
 /// Look for it in the workspaces of other projects. Only one may have it.
@@ -682,10 +700,12 @@ mod tests {
                 provider: "local_fs".to_owned(),
                 label: "Main".to_owned(),
                 root: Some(root.to_string_lossy().into_owned()),
+                is_for_all: false,
             };
             Place {
                 about,
                 root: Some(root),
+                is_gone: false,
             }
         }
     }
@@ -795,9 +815,24 @@ mod tests {
         assert_eq!(why(place.look_at_folder("out")), "outside_workspace");
         assert_eq!(why(place.look_at_folder("docs/a.md")), "not_directory");
         assert_eq!(why(place.look_at_folder("in")), "ok");
+        // A folder that was changed for a link since it was judged.
+        let list = place.list_folder(&work.join("out"), "docs", &page(None, 9, 0));
+        assert!(list.items.is_empty());
+        // Hidden by where it is, whatever it is called.
+        on.write("work/.docker/config.json", b"{}");
+        symlink(".docker", work.join("tools")).unwrap();
+        let tools = place.look_at_folder("tools").unwrap();
+        for list in [
+            place.list_folder(&tools.real, "tools", &page(None, 9, 0)),
+            place.list_all(&tools.real, "tools", false, &page(None, 9, 0)),
+        ] {
+            assert!(list.items.is_empty());
+        }
         // Links are in no list.
         let all = place.list_all(&work, "", false, &page(None, 100, 0));
         assert_eq!(paths(&all), ["hard.md", "docs/a.md"]);
+        assert_eq!(all.items[0]["capabilities"]["download"], false);
+        assert_eq!(all.items[1]["capabilities"]["download"], true);
         let named = ["out.md", "out/a.md", "in/a.md", "docs/a.md", "../a", ".env"];
         let named = named.map(str::to_owned).to_vec();
         let named = place.list_named(named, &page(None, 100, 0));
@@ -860,7 +895,7 @@ mod tests {
         assert_eq!((paths(&some), some.truncated), (vec!["c/e/f.md"], false));
 
         let file = File::options().write(true).open(top.join("c/d.md"));
-        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         file.unwrap().set_modified(later).unwrap();
         let newest = place.list_all(&top, "", true, &page(None, 1, 0));
         assert_eq!(paths(&newest), ["c/d.md"]);
@@ -889,7 +924,15 @@ mod tests {
         let mut remote = on.place("one");
         remote.root = None;
         let own = search(vec![remote.clone()], true, look("b.md")).unwrap();
-        assert!(matches!(own, Search::NoneHere(Some(_))));
+        assert!(matches!(own, Search::NoneHere(_)));
+        let both = vec![remote.clone(), on.place("one")];
+        let own = search(both, true, look("c.md")).unwrap();
+        assert!(matches!(own, Search::Missing(_, Some(_))));
+        let mut gone = remote.clone();
+        gone.is_gone = true;
+        let own = search(vec![gone.clone()], true, look("b.md")).unwrap();
+        assert!(matches!(own, Search::Missing(_, None)));
+        assert_eq!(why(search(vec![gone], false, look("b.md"))), "not_found");
         let own = search(vec![remote], false, look("b.md")).unwrap();
         assert!(matches!(own, Search::Elsewhere(_)));
     }

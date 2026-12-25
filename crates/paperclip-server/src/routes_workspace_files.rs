@@ -3,6 +3,7 @@
 //! that was refused. Plan: `docs/plans/parity/w2-10-workspace-files.md`.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,12 +26,13 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_assets::disposition;
-use crate::routes_issues::{board_user_id, load_issue_by_ref};
+use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
 use crate::services::agent_files::blocking;
-use crate::services::authorization::require_read_scope;
+use crate::services::authorization::{issue_readable, require_read_scope};
 use crate::services::workspace_files::{
-    FoundFile, List, Page, Place, Search, refused, relative, require_shown, search, search_others,
+    FoundFile, List, Page, Place, Search, hidden, refused, relative, require_shown, search,
+    search_others,
 };
 
 const MOST_QUERIES: usize = 100;
@@ -40,6 +42,8 @@ const MOST_LIMIT: usize = 100;
 const MOST_OFFSET: usize = 10_000;
 /// Letters of a path in the log.
 const MOST_LOGGED: usize = 4096;
+/// Why nothing is shown of a workspace on another host.
+const ELSEWHERE: &str = "remote_workspace";
 const MINUTE: Duration = Duration::from_secs(60);
 
 type Said = HashMap<String, String>;
@@ -228,6 +232,13 @@ fn said_path(said: &Said) -> Result<&str, ApiError> {
     }
 }
 
+/// What was found, for whoever asked, and whether everybody who reads the
+/// task could see it: they all read what is noted of it.
+struct Seen {
+    shown: Value,
+    is_for_all: bool,
+}
+
 fn no_place<T>() -> Result<T, ApiError> {
     Err(refused(
         "No workspace is available for this issue",
@@ -253,8 +264,8 @@ async fn find<T: Send + 'static>(
     let places = place.places(state, actor, task).await?;
     let known: HashSet<Uuid> = places.iter().map(|place| place.id).collect();
     let again = look.clone();
-    let found = blocking(move || search(Place::find(places, any)?, any, look)).await?;
-    if !any || !matches!(found, Search::Missing(_)) {
+    let found = blocking(move || search(Place::find(places), any, look)).await?;
+    if !any || !matches!(found, Search::Missing(..)) {
         return Ok(found);
     }
     let scope = require_read_scope(actor)?;
@@ -263,7 +274,7 @@ async fn find<T: Send + 'static>(
         .project_file_places(task.company_id, &scope, None);
     let mut others = others.await?;
     others.retain(|place| !known.contains(&place.id));
-    let other = blocking(move || search_others(Place::find(others, true)?, again)).await?;
+    let other = blocking(move || search_others(Place::find(others), again)).await?;
     Ok(other.map_or(found, |(place, one)| Search::Found(place, one)))
 }
 
@@ -272,7 +283,7 @@ async fn about(
     who: (&AppState, &Actor, &Issue),
     place: &Where,
     said: &str,
-) -> Result<Value, ApiError> {
+) -> Result<Seen, ApiError> {
     let is_folder = said.trim_end().ends_with('/');
     let path = relative(said)?;
     require_shown(&path)?;
@@ -282,11 +293,17 @@ async fn about(
         false => place.look_at_file(&asked).map(|found| found.shown),
     };
     match find(who, place, look).await? {
-        Search::Found(_, shown) => Ok(shown),
-        Search::Elsewhere(place) => Ok(place.elsewhere(&path)),
+        Search::Found(place, shown) => Ok(Seen {
+            shown,
+            is_for_all: place.about.is_for_all,
+        }),
+        Search::Elsewhere(place) => Ok(Seen {
+            shown: place.elsewhere(&path),
+            is_for_all: place.about.is_for_all,
+        }),
         Search::NoPlace => no_place(),
         Search::NoneHere(_) => none_here(),
-        Search::Missing(err) => Err(err),
+        Search::Missing(err, _) => Err(err),
     }
 }
 
@@ -301,7 +318,8 @@ fn code_of(err: &ApiError) -> String {
     }
 }
 
-/// The task, for people alone. That an agent asked is noted.
+/// The task, for people alone, also for those who may only look: nothing is
+/// changed, whatever the method. That an agent asked is noted.
 async fn task_of(
     state: &AppState,
     actor: &Actor,
@@ -314,7 +332,12 @@ async fn task_of(
         }
         return Err(err);
     }
-    load_issue_by_ref(state, actor, task).await
+    let task = state.store.get_issue_by_ref(task).await?;
+    let is_member = actor.can_access_company(task.company_id);
+    if !is_member || !issue_readable(&state.store, actor, &task).await? {
+        return Err(ApiError::resource_not_found());
+    }
+    Ok(task)
 }
 
 /// What is noted of a look.
@@ -333,10 +356,14 @@ impl Log {
         }
     }
 
-    /// Which path, as far as it can be repeated.
+    /// Which workspace was asked for. Of the path only one that is refused by
+    /// itself is told, as `../a`: another could name a file that not everybody
+    /// who reads the task may know of.
     fn path(mut self, said: &Said) -> Self {
-        let path = said.get("path");
-        let path = path.filter(|path| !has_control(path) && path.len() <= MOST_LOGGED);
+        let path = said.get("path").filter(|path| {
+            let is_refused = relative(path).map_or(true, |path| hidden(&path).is_some());
+            is_refused && !path.is_empty() && !has_control(path) && path.len() <= MOST_LOGGED
+        });
         self.about.insert("displayPath".to_owned(), json!(path));
         for name in ["projectId", "workspaceId"] {
             let id = said.get(name).and_then(|id| Uuid::parse_str(id).ok());
@@ -406,20 +433,14 @@ impl Log {
     }
 }
 
-/// Of a file, for the log.
-fn told(file: &Value) -> Value {
-    let names = [
-        "workspaceKind",
-        "workspaceId",
-        "projectId",
-        "projectName",
-        "displayPath",
-        "byteSize",
-        "contentType",
-        "denialReason",
-    ];
-    let told = names.map(|name| (name.to_owned(), file[name].clone()));
-    Value::Object(told.into_iter().collect())
+/// Of a file or folder, for the log. Whoever reads the task reads that too.
+fn told(file: &Value, is_for_all: bool) -> Value {
+    let ids = ["workspaceKind", "workspaceId", "projectId", "denialReason"];
+    let more = ["displayPath", "byteSize", "contentType"];
+    let more = more.into_iter().filter(|_| is_for_all);
+    let told = ids.into_iter().chain(more);
+    let told = told.map(|name| (name.to_owned(), file[name].clone()));
+    Value::Object(told.collect())
 }
 
 async fn resolve(
@@ -441,28 +462,29 @@ async fn resolve(
         let _turn = FILES.take(&actor, task.id)?;
         about(who, &place, path).await
     };
+    let told = |seen: &Seen| told(&seen.shown, seen.is_for_all);
     let found = log.end(who, found.await, told).await?;
-    Ok(Json(found))
+    Ok(Json(found.shown))
 }
 
-/// An open file of a workspace.
+/// An open file of a workspace, and whether its name is for all.
 async fn open(
     who: (&AppState, &Actor, &Issue),
     place: &Where,
     said: &str,
-) -> Result<FoundFile, ApiError> {
+) -> Result<(FoundFile, bool), ApiError> {
     let path = relative(said)?;
     require_shown(&path)?;
     let look = move |place: &Place| place.look_at_file(&path);
     match find(who, place, look).await? {
-        Search::Found(_, file) => Ok(file),
+        Search::Found(place, file) => Ok((file, place.about.is_for_all)),
         Search::Elsewhere(_) => Err(refused(
             "Remote workspaces cannot be read by the server",
             "remote_workspace",
         )),
         Search::NoPlace => no_place(),
         Search::NoneHere(_) => none_here(),
-        Search::Missing(err) => Err(err),
+        Search::Missing(err, _) => Err(err),
     }
 }
 
@@ -490,25 +512,30 @@ async fn content(
     let place = async {
         let place = Where::said(&said)?;
         let turn = FILES.take(&actor, task.id)?;
-        let file = open(who, &place, said_path(&said)?).await?;
-        Ok((file, turn))
+        let (file, is_for_all) = open(who, &place, said_path(&said)?).await?;
+        Ok((file, is_for_all, turn))
     };
     let opened: Result<_, ApiError> = place.await;
     if is_download {
-        let (file, turn) = log.end(who, opened, |(file, _)| told(&file.shown)).await?;
+        let told = |(file, is_for_all, _): &(FoundFile, bool, Turn)| told(&file.shown, *is_for_all);
+        let (file, _, turn) = log.end(who, opened, told).await?;
         return Ok(download_of(file, turn));
     }
     let read = match opened {
-        Ok((file, turn)) => {
-            let read = blocking(move || file.content()).await;
-            drop(turn);
-            read
+        Ok((file, is_for_all, turn)) => {
+            let read = blocking(move || {
+                let read = file.content();
+                drop(turn);
+                read
+            });
+            read.await.map(|shown| Seen { shown, is_for_all })
         }
         Err(err) => Err(err),
     };
-    let read = log.end(who, read, |read| told(&read["resource"])).await?;
+    let told = |read: &Seen| told(&read.shown["resource"], read.is_for_all);
+    let read = log.end(who, read, told).await?;
     let safe = [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")];
-    Ok((safe, Json(read)).into_response())
+    Ok((safe, Json(read.shown)).into_response())
 }
 
 fn download_of(found: FoundFile, turn: Turn) -> Response {
@@ -630,30 +657,26 @@ impl ListQuery {
     }
 
     async fn run(&self, who: (&AppState, &Actor, &Issue)) -> Result<Value, ApiError> {
-        if self.mode == Mode::Changed {
-            return self.changed(who).await;
-        }
-        if let Some(path) = &self.path {
-            require_shown(path)?;
-        }
-        let path = self.path.clone();
-        let look = move |place: &Place| match (&path, &place.root) {
-            (Some(path), _) => place.look_at_folder(path).map(|found| found.real),
-            (None, Some(root)) => Ok(root.clone()),
-            (None, None) => Err(ApiError::not_found("Workspace folder not found")),
+        let Some(path) = self.path.clone() else {
+            return self.first_there(who).await;
         };
-        let (place, top) = match find(who, &self.place, look).await? {
-            Search::Found(place, top) => (place, top),
-            Search::Elsewhere(place) => {
-                return Ok(self.answer(Some(&place), Err("remote_workspace")));
+        require_shown(&path)?;
+        let look = move |place: &Place| place.look_at_folder(&path).map(|found| found.real);
+        match find(who, &self.place, look).await? {
+            Search::Found(place, top) => self.below(place, top).await,
+            Search::Elsewhere(place) | Search::NoneHere(place) => {
+                Ok(self.answer(Some(&place), Err(ELSEWHERE)))
             }
-            Search::NoPlace => return Ok(self.answer(None, Err("no_workspace"))),
-            Search::NoneHere(None) => return Ok(self.answer(None, Err("no_local_workspace"))),
-            Search::NoneHere(Some(place)) => {
-                return Ok(self.answer(Some(&place), Err("remote_workspace")));
-            }
-            Search::Missing(err) => return Err(err),
-        };
+            Search::NoPlace => Ok(self.answer(None, Err("no_workspace"))),
+            // One was named, and it is not there.
+            Search::Missing(err, _) if !self.place.is_any() => Err(err),
+            Search::Missing(_, Some(place)) => Ok(self.answer(Some(&place), Err(ELSEWHERE))),
+            Search::Missing(_, None) => Ok(self.answer(None, Err("no_local_workspace"))),
+        }
+    }
+
+    /// What is in the folder `top` of a workspace.
+    async fn below(&self, place: Place, top: PathBuf) -> Result<Value, ApiError> {
         let (path, page) = (self.path.clone().unwrap_or_default(), self.page.clone());
         let mode = self.mode;
         let (place, list) = blocking(move || {
@@ -667,22 +690,20 @@ impl ListQuery {
         Ok(self.answer(Some(&place), Ok(list)))
     }
 
-    /// The files that git says were changed.
-    async fn changed(
+    /// What is in the first workspace that can be looked into. If one was
+    /// named, only that counts.
+    async fn first_there(
         &self,
         (state, actor, task): (&AppState, &Actor, &Issue),
     ) -> Result<Value, ApiError> {
-        let any = self.place.is_any();
         let places = self.place.places(state, actor, task).await?;
-        let places = blocking(move || Place::find(places, any)).await?;
-        if places.is_empty() {
-            return Ok(self.answer(None, Err("no_workspace")));
-        }
+        let places = blocking(move || Ok(Place::find(places))).await?;
         let mut first = None;
         for place in places {
             let why = match &place.root {
-                None => "remote_workspace",
-                Some(root) => match changed_files(root).await {
+                None if place.is_gone => "workspace_unavailable",
+                None => ELSEWHERE,
+                Some(root) if self.mode == Mode::Changed => match changed_files(root).await {
                     Ok(paths) => {
                         let page = self.page.clone();
                         let (place, list) = blocking(move || {
@@ -697,12 +718,19 @@ impl ListQuery {
                         "changed_unavailable"
                     }
                 },
+                Some(root) => {
+                    let top = root.clone();
+                    return self.below(place, top).await;
+                }
             };
             first.get_or_insert((place, why));
+            if !self.place.is_any() {
+                break;
+            }
         }
         Ok(match &first {
             Some((place, why)) => self.answer(Some(place), Err(why)),
-            None => self.answer(None, Err("no_local_workspace")),
+            None => self.answer(None, Err("no_workspace")),
         })
     }
 }
@@ -735,7 +763,6 @@ async fn list(
             "workspaceKind": place["workspaceKind"],
             "workspaceId": place["workspaceId"],
             "projectId": place["projectId"],
-            "projectName": place["projectName"],
             "resultCount": found["items"].as_array().map(Vec::len),
             "scannedCount": found["scannedCount"],
             "truncated": found["truncated"],
@@ -792,7 +819,7 @@ impl Named {
 
     async fn look(&self, who: (&AppState, &Actor, &Issue)) -> Result<Value, ApiError> {
         let (found, why) = match about(who, &self.place, &self.path).await {
-            Ok(found) => (found, None),
+            Ok(found) => (found.shown, None),
             Err(ApiError::Internal(why)) => return Err(ApiError::Internal(why)),
             Err(err) => (Value::Null, Some(code_of(&err))),
         };
@@ -841,7 +868,9 @@ async fn availability(
         let mut seen = HashSet::new();
         let mut results = Vec::new();
         for one in named {
-            if seen.insert((one.shown(), one.place.clone())) {
+            let path =
+                relative(&one.path).map_or_else(|_| one.path.trim().to_owned(), |_| one.shown());
+            if seen.insert((path, one.place.clone())) {
                 results.push(one.look(who).await?);
             }
         }
@@ -867,7 +896,6 @@ mod tests {
     use super::*;
     use crate::routes_assets::tests::told as read_answer;
     use crate::routes_summary_slots::tests::World;
-    use std::path::PathBuf;
 
     type Got = Result<Value, (u16, String)>;
 
@@ -1020,10 +1048,12 @@ mod tests {
         let noted = w.looks_noted("issue.file_resource_content_read").await;
         assert_eq!(noted.len(), 2);
         assert_eq!(noted[0]["outcome"], "success");
-        assert_eq!(noted[0]["displayPath"], "docs/a.md");
+        // Not everybody who reads the task has to see the project.
+        assert!(noted[0].get("displayPath").is_none(), "{}", noted[0]);
         let noted = w.looks_noted("issue.file_resource_content_denied").await;
         let why: Vec<&Value> = noted.iter().map(|one| &one["denialReason"]).collect();
         assert_eq!(why, ["forbidden", "denied_secret"]);
+        assert_eq!(noted[1]["displayPath"], "docs/../.env");
         assert!(!json!(noted).to_string().contains("KEY"));
         w.clean_disk().await;
     }
@@ -1063,7 +1093,7 @@ mod tests {
         let empty = w.folder_with("empty", &[]);
         w.project_folder(w.project, &empty).await;
         let vault = w.vault().await;
-        let folder = w.folder_with("vault", &[("only-here.md", "Secret")]);
+        let folder = w.folder_with("vault", &[("only-here.md", "Secret"), ("b.bin", "a\0b")]);
         let place = w.project_folder(vault, &folder).await;
         let (project, place) = (vault.to_string(), place.to_string());
         let file = ("path", "only-here.md");
@@ -1079,6 +1109,35 @@ mod tests {
         // Without a name it is not found there either.
         let got = w.looks_at(&w.ben, "resolve", task, &[file]).await;
         assert_eq!(got, no(404, "not_found"));
+
+        // Ann sees it, and Ben what was noted of the task.
+        let ann = board_user_id(&w.ann);
+        w.run(
+            "INSERT INTO project_access_members (id, company_id, project_id, subject_type, \
+               subject_id, created_at) VALUES (?, ?, ?, 'user', ?, '2026-12-25T00:00:00.000Z')",
+            &[
+                &Uuid::now_v7().to_string(),
+                &w.company.to_string(),
+                &project,
+                &ann,
+            ],
+        )
+        .await;
+        for what in ["resolve", "content"] {
+            assert!(w.looks_at(&w.ann, what, task, &named).await.is_ok());
+            assert!(w.looks_at(&w.ann, what, task, &[file]).await.is_ok());
+        }
+        assert!(w.looks_at(&w.ann, "list", task, &named[1..]).await.is_ok());
+        let binary = [("path", "b.bin")];
+        let got = w.looks_at(&w.ann, "content", task, &binary).await;
+        assert_eq!(got, no(422, "unsupported_content"));
+        let sql = "SELECT details FROM activity_log WHERE action LIKE 'issue.file_resource%'";
+        let noted = sqlx::query_scalar::<_, String>(sql);
+        let noted = noted.fetch_all(w.state.store.pool()).await.unwrap();
+        assert!(noted.len() >= 10);
+        for word in ["Vault", "only-here", "b.bin"] {
+            assert!(!noted.concat().contains(word), "{word}: {noted:?}");
+        }
 
         w.run("UPDATE projects SET visibility = 'open'", &[]).await;
         let shown = w.looks_at(&w.ben, "resolve", task, &named).await.unwrap();
@@ -1117,6 +1176,13 @@ mod tests {
         assert_eq!(shown["workspaceLabel"], "Task workspace");
         let got = w.looks_at(&w.ben, "resolve", child, &file).await;
         assert_eq!(got, no(422, "no_workspace"));
+        let noted = w.looks_noted("issue.file_resource_resolve").await;
+        assert!(noted[0].get("displayPath").is_none(), "{}", noted[0]);
+        // Of its own folder all of its readers may know.
+        w.task_folder(child, &folder).await;
+        assert!(w.looks_at(&w.ben, "resolve", child, &file).await.is_ok());
+        let noted = w.looks_noted("issue.file_resource_resolve").await;
+        assert_eq!(noted[1]["displayPath"], "a.md");
         w.clean_disk().await;
     }
 
@@ -1146,6 +1212,17 @@ mod tests {
         let list = w.looks_at(&w.ann, "list", task, &words).await.unwrap();
         assert_eq!(paths(&list), ["sub/b.md"]);
         assert_eq!(list["query"]["q"], "B.MD");
+
+        // The folder is there no more.
+        let folder_gone = [("path", "none")];
+        let list = w.looks_at(&w.ann, "list", task, &folder_gone).await;
+        assert_eq!(list.unwrap()["unavailableReason"], "no_local_workspace");
+        let named = [("path", "none"), ("workspace", "project")];
+        let got = w.looks_at(&w.ann, "list", task, &named).await;
+        assert_eq!(got, no(404, "not_found"));
+        std::fs::rename(&folder, folder.with_extension("moved")).unwrap();
+        let list = w.looks_at(&w.ann, "list", task, &[]).await.unwrap();
+        assert_eq!(list["unavailableReason"], "workspace_unavailable");
         w.clean_disk().await;
     }
 
@@ -1189,14 +1266,16 @@ mod tests {
         let ask = |queries: Value| {
             let (state, at) = (State(w.state.clone()), Path(task.to_string()));
             let body = Json(json!({ "queries": queries }));
-            availability(state, w.ben.clone(), at, body)
+            // Also who may only look, though it is a POST.
+            availability(state, w.viewer(), at, body)
         };
         let answer = ask(json!([
             { "path": "docs/a.md" },
             { "path": "./docs/a.md" },
             { "path": "docs/" },
             { "path": "none.md" },
-            { "path": "/home/someone/else.md" },
+            { "path": "/home/someone/a.md" },
+            { "path": "a.md" },
         ]));
         let answer = answer.await.unwrap().0;
         let results = answer["results"].as_array().unwrap();
@@ -1213,11 +1292,12 @@ mod tests {
                 is("docs/a.md", true, ""),
                 is("docs/", true, ""),
                 is("none.md", false, "not_found"),
-                is("else.md", false, "invalid_path"),
+                is("a.md", false, "invalid_path"),
+                is("a.md", false, "not_found"),
             ]
         );
         let noted = w.looks_noted("issue.file_resource_availability").await;
-        assert_eq!(noted[0]["requestedCount"], 5);
+        assert_eq!(noted[0]["requestedCount"], 6);
         assert_eq!(noted[0]["openableCount"], 2);
         let many = json!(vec![json!({ "path": "a" }); MOST_QUERIES + 1]);
         for wrong in [many, json!([{}]), json!("a")] {

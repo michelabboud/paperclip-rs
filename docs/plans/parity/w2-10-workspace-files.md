@@ -40,6 +40,13 @@ since the last commit, read a file and download it. A text that names many files
 - **WF-f** That an agent was refused is noted when it named the task by its id, not by its name. A task that is not found
   is noted nowhere.
 - **WF-g** Lists are in the order of the names in lower case, not of a language.
-- **WF-h** Workspaces on other hosts are described and not read, as in TS.
+- **WF-h** Workspaces on other hosts are described and not read. TS reads some of them (`createRemoteWorkspaceFiles`);
+  that is in the backlog.
+- **WF-i** Whoever reads a task reads what is noted of it. So a name, path, size or type is noted only for the folder of
+  the task itself, and a path that was refused by itself, as `../a` or `.env`. Of all else the ids are noted.
+- **WF-j** All active workspaces of a task and of its parent count, not two at most. A folder that is swapped for a link
+  while it is listed gives nothing.
+- **WF-k** What is missing or unknown in a request is always 422 with a code.
+- The folder of a workspace itself may be a link, as in TS: who may move it chooses what is shown.
 
 Tests: `routes_workspace_files.rs`, `services/workspace_files.rs`, `git_changes.rs`.
