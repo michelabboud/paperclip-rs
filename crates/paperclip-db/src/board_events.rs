@@ -188,7 +188,7 @@ impl Place {
 }
 
 /// What else than a comment itself can say what is in it.
-pub const COMMENT_WORDS: [&str; 2] = ["reason", "prUrl"];
+pub const COMMENT_WORDS: [&str; 5] = ["reason", "prUrl", "question", "prompt", "note"];
 
 /// A comment was made. It is told where the task is in a channel, or a program
 /// made it. What the server itself says is not. One that is not trusted is

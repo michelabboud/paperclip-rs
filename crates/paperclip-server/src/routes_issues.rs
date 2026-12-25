@@ -514,6 +514,9 @@ pub(crate) struct CommentBody {
     /// Said by who has the task for now, and shows it.
     #[serde(skip)]
     is_on_claim: bool,
+    /// Who is to hear of it hears of what it is said with.
+    #[serde(skip)]
+    is_quiet: bool,
 }
 
 /// What programs can say with a comment (P57).
@@ -560,6 +563,14 @@ impl CommentBody {
             program: Some(program),
             is_on_claim,
             ..Self::saying(text)
+        }
+    }
+
+    /// Wakes nobody by itself.
+    pub(crate) fn quietly(self) -> Self {
+        Self {
+            is_quiet: true,
+            ..self
         }
     }
 }
@@ -797,7 +808,7 @@ pub(crate) fn refuse_to_block() -> ApiError {
     ApiError::forbidden("A run that is not trusted cannot decide what a task waits for")
 }
 
-fn refuse_to_resume() -> ApiError {
+pub(crate) fn refuse_to_resume() -> ApiError {
     ApiError::forbidden("A run that is not trusted cannot reopen or resume tasks")
 }
 
@@ -2446,6 +2457,7 @@ pub(crate) struct ReadyComment {
     interrupt: bool,
     program: Option<ProgramComment>,
     is_on_claim: bool,
+    is_quiet: bool,
 }
 
 impl ReadyComment {
@@ -2647,6 +2659,7 @@ pub(crate) async fn ready_comment(
         interrupt: body.interrupt,
         program: body.program,
         is_on_claim,
+        is_quiet: body.is_quiet,
     })
 }
 
@@ -2695,6 +2708,7 @@ pub(crate) async fn tell_of_comment(
     outdate_questions(state, actor, issue, comment_id).await;
     // As it is now, as somebody can have closed it or handed it on since.
     match state.store.get_issue(issue.id).await {
+        Ok(_) if ready.is_quiet => {}
         Ok(now) => {
             let turn = (taken_up_from, ready.resume);
             task_wakes::commented(state, actor, &now, comment_id, turn).await;

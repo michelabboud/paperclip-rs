@@ -145,6 +145,7 @@ pub mod routes_task_claims;
 pub mod routes_task_documents;
 pub mod routes_task_handling;
 pub mod routes_task_moves;
+pub mod routes_task_questions;
 pub mod routes_task_watchdogs;
 pub mod routes_task_workspace;
 pub mod routes_tool_access_handoff;
@@ -468,6 +469,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_program_labels::routes())
         .merge(routes_task_claims::routes())
         .merge(routes_task_handling::routes())
+        .merge(routes_task_questions::routes())
         .merge(routes_program_posts::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
@@ -1822,6 +1824,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/dependencies",
         &["get", "post"],
         "Which tasks a task waits for",
+    ),
+    (
+        "/api/issues/{id}/ask",
+        &["post"],
+        "Ask something that a task waits for",
+    ),
+    (
+        "/api/issues/{id}/confirm",
+        &["post"],
+        "Ask for a yes or no that a task waits for",
+    ),
+    (
+        "/api/issues/{id}/approve",
+        &["post"],
+        "Answer a question on a task, or say yes",
+    ),
+    (
+        "/api/issues/{id}/reject",
+        &["post"],
+        "Say no to a question on a task",
     ),
     (
         "/api/issues/{id}/watchdog",

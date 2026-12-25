@@ -18,6 +18,7 @@ use super::channel_posts::{LabelFilter, label_conditions, put_in_channel_on};
 use super::channels::{ChannelUser, channel_for_post_on};
 use super::issue_privacy::share_with_assignee_on;
 use super::resource_visibility::{ReadScope, issue_read_condition};
+use super::task_questions::{NewQuestion, ask_on};
 use super::{
     IssueCreator, NewComment, Store, StoreError, StoreResult, fmt_time, int, opt_text, parse_uuid,
     text,
@@ -150,6 +151,9 @@ pub enum ClaimEnd {
         reason: String,
         requeue: bool,
     },
+    /// The task waits for the answer. A question can be asked on one that
+    /// nobody has too.
+    Ask(Box<NewQuestion>),
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +181,8 @@ pub enum ClaimEnded {
     NoChannel,
     /// By its id, what somebody has to allow first.
     WaitsForTool(Uuid),
+    /// The same was asked just now.
+    AskedAlready,
 }
 
 fn id_list<'a>(ids: impl Iterator<Item = &'a Uuid>) -> String {
@@ -325,7 +331,7 @@ async fn let_go_on(
 }
 
 /// Tell something of a task in the log.
-async fn tell_on(
+pub(crate) async fn tell_on(
     conn: &mut AnyConnection,
     (company, task): (Uuid, Uuid),
     by: &EventActor,
@@ -354,7 +360,7 @@ async fn is_ready_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<bool> 
 }
 
 /// Tell that a task can be begun, if it can.
-async fn tell_ready_on(
+pub(crate) async fn tell_ready_on(
     conn: &mut AnyConnection,
     on: (Uuid, Uuid),
     by: &EventActor,
@@ -583,7 +589,8 @@ impl Store {
             ClaimEnd::HandOff(_) if !is_open => return Ok(ClaimEnded::Finished),
             ClaimEnd::HandOff(_) if held.is_running => return Ok(ClaimEnded::Running),
             ClaimEnd::HandOff(_) => is_free,
-            ClaimEnd::Complete { .. } => is_free && is_open,
+            ClaimEnd::Ask(_) if !is_open => return Ok(ClaimEnded::Finished),
+            ClaimEnd::Complete { .. } | ClaimEnd::Ask(_) => is_free && is_open,
             _ => false,
         };
         if !(held.is_theirs() || could) {
@@ -604,6 +611,22 @@ impl Store {
             .await?;
             if let Some(id) = waits {
                 return Ok(ClaimEnded::WaitsForTool(parse_uuid("id", &id)?));
+            }
+        }
+        if let ClaimEnd::Ask(new) = end
+            && let Some(key) = &new.key
+        {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM issue_thread_interactions \
+                 WHERE company_id = ? AND issue_id = ? AND idempotency_key = ?",
+            )
+            .bind(company.to_string())
+            .bind(task.to_string())
+            .bind(key.clone())
+            .fetch_one(&mut *tx)
+            .await?;
+            if count > 0 {
+                return Ok(ClaimEnded::AskedAlready);
             }
         }
         let trust = comment.and_then(|new| new.source_trust);
@@ -694,6 +717,21 @@ impl Store {
                 };
                 let told = tell_on(&mut tx, on, by, kind, payload).await?;
                 tell_ready_on(&mut tx, on, by).await?.unwrap_or(told)
+            }
+            ClaimEnd::Ask(new) => {
+                let is_hidden = trust.is_some_and(|trust| trust["disposition"] == "quarantined");
+                let how = (comment, is_hidden, held.is_claimed);
+                ask_on(&mut tx, on, by, new, how).await?;
+                if held.is_claimed {
+                    epoch += 1;
+                    let_go_on(&mut tx, task, IssueStatus::Blocked, (1, held.attempts - 1)).await?;
+                } else if held.status != "blocked" {
+                    let stamp = fmt_time(now());
+                    let to = IssueStatus::Blocked;
+                    Self::write_issue_status(&mut *tx, task, to, None, &stamp).await?;
+                }
+                let payload = json!({ "reason": new.waits_for, "interactionId": new.id });
+                tell_on(&mut tx, on, by, "task.blocked", payload).await?
             }
             ClaimEnd::Cancel => {
                 let_go_on(&mut tx, task, IssueStatus::Cancelled, (1, held.attempts)).await?;

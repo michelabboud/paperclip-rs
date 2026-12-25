@@ -628,13 +628,14 @@ impl Ending {
                     actor: self.by.clone(),
                     ..ProgramComment::default()
                 };
-                let body = CommentBody::on_claim(text, program, is_shown);
+                let mut body = CommentBody::on_claim(text, program, is_shown);
+                if matches!(self.end, ClaimEnd::Ask(_)) {
+                    body = body.quietly();
+                }
                 Some(ready_comment(state, actor, issue, body).await?)
             }
             None => None,
         };
-        // Everyone who sees the task sees the feed.
-        let is_hidden = says.as_ref().is_some_and(ReadyComment::is_quarantined);
         let new = says.as_ref().map(|ready| ready.of(issue));
         let ended = store.end_claim(on, &self.proof, &self.by, &self.end, new.as_ref());
         let ended = ended.await.map_err(comment_refused)?;
@@ -665,13 +666,12 @@ impl Ending {
             ClaimEnd::Release(_) => "issue.claim_released",
             ClaimEnd::HandOff(_) => "issue.handed_off",
             ClaimEnd::Cancel => "issue.cancelled",
-            ClaimEnd::Complete { pull_request, .. } => {
-                if let Some(url) = pull_request.as_ref().filter(|_| !is_hidden) {
-                    details["prUrl"] = json!(url);
-                }
-                "issue.completed"
+            ClaimEnd::Ask(new) => {
+                details["interactionId"] = json!(new.id);
+                "issue.updated"
             }
-            // Why is in the comment, which can be deleted.
+            // The words are in the comment, which can be deleted.
+            ClaimEnd::Complete { .. } => "issue.completed",
             ClaimEnd::Fail { .. } => {
                 details["claimAttemptCount"] = json!(attempts);
                 details["maxAttempts"] = json!(most_attempts);
@@ -712,7 +712,7 @@ fn refused(ended: &ClaimEnded) -> ApiError {
         ),
         ClaimEnded::Finished => claim_refused(
             "task_finished",
-            "Cannot hand off a completed or cancelled task; reopen it first",
+            "The task is completed or cancelled; reopen it first",
             json!({}),
         ),
         ClaimEnded::OtherLabels(names) => claim_refused(
@@ -722,6 +722,11 @@ fn refused(ended: &ClaimEnded) -> ApiError {
         ),
         ClaimEnded::IsPrivate => ApiError::validation(
             "A task cannot be moved into or out of a private channel, as others would read it then",
+        ),
+        ClaimEnded::AskedAlready => claim_refused(
+            "asked_already",
+            "The same key was used just now; ask again to get that question",
+            json!({}),
         ),
         ClaimEnded::MadePrivate => ApiError::conflict("The task was made private meanwhile"),
         ClaimEnded::NoChannel => not_found(),

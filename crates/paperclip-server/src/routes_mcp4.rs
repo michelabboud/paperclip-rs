@@ -43,6 +43,8 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
+use paperclip_db::board_events::EventActor;
+use paperclip_db::task_questions::{Answered, NewAnswer};
 use paperclip_db::worded_answers::{AnswerAt, AnswerFacts};
 use paperclip_domain::{Issue, new_id, now};
 use serde_json::{Value, json};
@@ -53,8 +55,12 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_issues::issue_change;
+use crate::routes_privacy::note_change;
+use crate::routes_program_posts::board_event_actor;
 use crate::services::attention::{is_governed, is_set};
 use crate::services::attention_receipts::Handled;
+use crate::services::task_wakes;
 use crate::services::trust_preset::{
     Exposure, IssueTrustContext, LOW_TRUST_QUARANTINED_BODY, TrustDeny, is_low_trust_quarantined,
 };
@@ -208,7 +214,7 @@ fn authorship(actor: &Actor) -> Result<(Option<Uuid>, Option<String>), ApiError>
 /// failure is logged loudly and never converts success into an
 /// error (a retry would duplicate the write). Details carry ids
 /// only — never document bodies (contract 5.2).
-async fn log_activity_best_effort(
+pub(crate) async fn log_activity_best_effort(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -2901,7 +2907,7 @@ const CORE_KINDS: [&str; 5] = [
     "request_item_verdicts",
 ];
 
-struct InteractionRow {
+pub(crate) struct InteractionRow {
     id: Uuid,
     company_id: Uuid,
     issue_id: Uuid,
@@ -4288,7 +4294,7 @@ fn value_opt_uuid(value: &Value, field: &str) -> Result<Option<Uuid>, ApiError> 
 
 /// Convert the store `get_interaction` projection (camelCase, as in
 /// `interaction_value`) into the handler row shape.
-fn interaction_row_from_value(value: &Value) -> Result<InteractionRow, ApiError> {
+pub(crate) fn interaction_row_from_value(value: &Value) -> Result<InteractionRow, ApiError> {
     let payload = value
         .get("payload")
         .cloned()
@@ -4609,13 +4615,57 @@ fn require_issue_open_for_resolve(issue: &Issue) -> Result<(), ApiError> {
     }
 }
 
-fn resolver_stamp(actor: &Actor) -> (Option<Uuid>, Option<Uuid>, Option<String>) {
+pub(crate) fn resolver_stamp(actor: &Actor) -> (Option<Uuid>, Option<Uuid>, Option<String>) {
     let (agent, user) = authorship(actor).unwrap_or((None, None));
     let run = match actor {
         Actor::Agent { run_id, .. } => *run_id,
         _ => None,
     };
     (agent, run, user)
+}
+
+/// Who answers on the board, for the log. An agent says only that it did, as
+/// how far it is trusted is not looked at there.
+fn answered_on_board<'a>(
+    actor: &Actor,
+    by: &'a EventActor,
+    is_yes: bool,
+    note: Option<&'a str>,
+) -> Answered<'a> {
+    Answered {
+        by,
+        is_yes,
+        note: note.filter(|_| matches!(actor, Actor::Board { .. })),
+        comment: None,
+        is_hidden: false,
+        by_program: false,
+    }
+}
+
+/// A question is answered. With `goes_on`, its task waited for nothing else, and
+/// with `wakes`, its agent hears that from here.
+pub(crate) async fn went_on(
+    state: &AppState,
+    actor: &Actor,
+    before: &Issue,
+    (goes_on, wakes): (bool, bool),
+) {
+    state.log_bell.ring(before.company_id);
+    if !goes_on {
+        return;
+    }
+    // It is saved by then, whatever becomes of telling it.
+    match state.store.get_issue(before.id).await {
+        Ok(after) => {
+            let details = issue_change(before, &after);
+            let (action, entity) = ("issue.updated", ("issue", before.id));
+            note_change(state, actor, before.company_id, action, entity, &details).await;
+            if wakes {
+                task_wakes::changed(state, actor, before, &after).await;
+            }
+        }
+        Err(err) => tracing::warn!(%err, issue = %before.id, "nobody hears that a task goes on"),
+    }
 }
 
 /// Terminal-once claim via the pinned store op; `None` from the op
@@ -4625,10 +4675,30 @@ async fn claim_resolution(
     actor: &Actor,
     issue: &Issue,
     row: &InteractionRow,
-    new_status: &str,
+    new_status: &'static str,
     result: &Value,
 ) -> Result<InteractionRow, ApiError> {
     let (resolved_agent, resolved_run, resolved_user) = resolver_stamp(actor);
+    if new_status != "cancelled" {
+        let answer = NewAnswer {
+            question: row.id,
+            status: new_status,
+            result: result.clone(),
+            by: (resolved_agent, resolved_run, resolved_user),
+        };
+        let by = board_event_actor(actor);
+        let note = result["reason"].as_str();
+        let how = answered_on_board(actor, &by, new_status == "accepted", note);
+        let on = (issue.company_id, issue.id);
+        let settled = state.store.settle_question(on, &answer, None, how).await?;
+        let settled = settled.ok_or_else(|| {
+            ApiError::conflict(
+                "interaction_already_resolved: Interaction has already been resolved",
+            )
+        })?;
+        went_on(state, actor, issue, (settled.goes_on, true)).await;
+        return fetch_interaction_scoped(state, issue, row.id).await;
+    }
     let stamp = fmt_time(now());
     let claimed = state
         .store
@@ -4658,7 +4728,7 @@ async fn claim_resolution(
 /// (`wake_assignee`, or `wake_assignee_on_accept` + accepted /
 /// answered). Silent no-wake is correct; a wake failure is logged
 /// loudly and never rolls back the resolution.
-async fn wake_after_resolution(
+pub(crate) async fn wake_after_resolution(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -4831,7 +4901,7 @@ fn resolve_checkbox_selection(
         .collect())
 }
 
-async fn log_resolution(
+pub(crate) async fn log_resolution(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -5189,15 +5259,16 @@ async fn resolve_from_comment(
         rejected(&row, told.reason.as_deref())?
     };
     result["commentId"] = json!(told.comment);
-    let is_saved = state
+    let by = board_event_actor(&actor);
+    let saved = state
         .store
-        .settle_in_words(at, &facts, &question, told.status(), &result)
-        .await?;
-    if !is_saved {
+        .settle_in_words(at, &facts, &question, (told.status(), &result), &by);
+    let Some(goes_on) = saved.await? else {
         return Err(ApiError::conflict(
             "The task, its conversation or this confirmation has just changed; read them again",
         ));
-    }
+    };
+    went_on(&state, &actor, &task, (goes_on, true)).await;
     // No wake-up: the agent that records the answer is the one that waited.
     let mut details = json!({
         "interactionId": row.id,
@@ -5323,11 +5394,11 @@ pub(crate) async fn respond_interaction(
     )
     .await
     .map_err(ApiError::from)?;
-    if claimed.is_none() {
+    let Some(question) = claimed else {
         return Err(ApiError::conflict(
             "interaction_already_resolved: Interaction has already been resolved",
         ));
-    }
+    };
     paperclip_db::Store::insert_question_delivery_tx(
         &mut tx,
         issue.company_id,
@@ -5339,7 +5410,12 @@ pub(crate) async fn respond_interaction(
     )
     .await
     .map_err(ApiError::from)?;
+    let by = board_event_actor(&actor);
+    let note = result["summaryMarkdown"].as_str();
+    let how = answered_on_board(&actor, &by, true, note);
+    let (_, goes_on) = paperclip_db::Store::after_answer_on(&mut tx, &question, how).await?;
     tx.commit().await.map_err(db_err)?;
+    went_on(&state, &actor, &issue, (goes_on, true)).await;
     let updated = fetch_interaction_scoped(&state, &issue, row.id).await?;
     log_resolution(
         &state,
@@ -7817,10 +7893,16 @@ mod tests {
         let result = json!({ "outcome": "accepted" });
         let is_saved = talk
             .store
-            .settle_in_words(at, &facts, &question, "accepted", &result)
+            .settle_in_words(
+                at,
+                &facts,
+                &question,
+                ("accepted", &result),
+                &EventActor::default(),
+            )
             .await
             .expect("settle");
-        assert!(!is_saved);
+        assert_eq!(is_saved, None);
         let after = talk.store.get_interaction(at.company, at.task, card).await;
         assert_eq!(after.expect("question"), Some(question));
     }

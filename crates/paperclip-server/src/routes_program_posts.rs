@@ -163,6 +163,21 @@ impl PostBody {
     }
 }
 
+/// Who does something on the board.
+pub(crate) fn board_event_actor(actor: &Actor) -> EventActor {
+    match actor {
+        Actor::Agent { agent_id, .. } => EventActor {
+            is_agent: true,
+            id: Some(agent_id.to_string()),
+            ..EventActor::default()
+        },
+        actor => EventActor {
+            id: Some(board_user_id(actor)),
+            ..EventActor::default()
+        },
+    }
+}
+
 pub(crate) fn event_actor(caller: &Caller, program: &Program) -> EventActor {
     let profile = program.profile.clone();
     match &program.agent {
