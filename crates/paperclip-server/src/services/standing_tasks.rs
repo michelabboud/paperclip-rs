@@ -227,10 +227,13 @@ mod tests {
         assert_eq!(w.sweeps(120).await, 0);
         let first = asked().await.unwrap();
         assert_eq!(first["ownerType"], "board");
+        assert_eq!(first["attemptCount"], 5);
         let told = w.standing_as(ReadScope::System, 120).await;
         assert_eq!(told["ok"], json!({ "waiting:board_confirmation": 1 }));
         // To look at it says nothing.
-        w.ann_did(task, "issue.read_marked").await;
+        for seen in ["issue.read_marked", "issue.file_resource_availability"] {
+            w.ann_did(task, seen).await;
+        }
         assert_eq!(w.sweeps(120).await, 0);
         assert_eq!(asked().await.unwrap()["id"], first["id"]);
         w.ann_did(task, "issue.comment_added").await;
@@ -282,6 +285,142 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_somebody_was_asked_or_holds_is_left_alone() {
+        const CARD: &str = "INSERT INTO issue_thread_interactions (id, company_id, issue_id, \
+             kind, payload, created_at, updated_at) \
+             SELECT 'q', company_id, id, 'ask_user_questions', '{}', created_at, updated_at \
+             FROM issues";
+        const APPROVAL: &str = "INSERT INTO approvals (id, company_id, type, created_at, \
+             updated_at) SELECT 'a', company_id, 'manual', created_at, updated_at FROM issues";
+        const LINKED: &str = "INSERT INTO issue_approvals (issue_id, approval_id, company_id, \
+             created_at) SELECT id, 'a', company_id, created_at FROM issues";
+        const DECISION: &str = "INSERT INTO decisions (id, company_id, origin_agent_id, \
+             origin_issue_id, origin_run_id, title, body, options_json, expires_at, signed_spec, \
+             target_snapshots_json, continuation_policy, created_at, updated_at) \
+             SELECT 'd', i.company_id, r.agent_id, i.id, r.id, 'Which', '', '[]', \
+               '2999-01-01T00:00:00.000Z', '', '{}', 'wake_origin_agent', i.created_at, \
+               i.updated_at FROM issues i JOIN heartbeat_runs r ON r.issue_id = i.id";
+        const PAUSE: &str = "INSERT INTO issue_tree_holds (id, company_id, root_issue_id, mode, \
+             created_at, updated_at) SELECT '01900000-0000-7000-8000-000000000001', company_id, \
+             id, 'pause', created_at, updated_at FROM issues";
+        const LIMIT: &str = "INSERT INTO budget_policies (id, company_id, scope_type, scope_id, \
+             window_kind, amount_cents, created_at, updated_at) \
+             SELECT '01900000-0000-7000-8000-000000000002', company_id, 'agent', \
+               assignee_agent_id, 'lifetime', 1, created_at, updated_at FROM issues";
+        const SPENT: &str = "INSERT INTO cost_events (id, company_id, agent_id, provider, model, \
+             cost_status, amount_sub_cents, occurred_at, created_at) \
+             SELECT '01900000-0000-7000-8000-000000000003', company_id, assignee_agent_id, 'p', \
+               'm', 'reported', 1000000000, created_at, created_at FROM issues";
+        const HELD: &str = "UPDATE issues SET claim_token_hash = 'held'";
+        for (sqls, word) in [
+            (&[CARD][..], "waiting:question"),
+            (&[APPROVAL, LINKED], "waiting:approval"),
+            (&[DECISION], "waiting:question"),
+            (&[PAUSE], "waiting:agent_paused"),
+            (&[LIMIT, SPENT], "waiting:budget"),
+            (&[HELD], "live_run"),
+        ] {
+            let w = World::new().await;
+            let task = w.stands_still("Work", false).await;
+            w.failed_run(w.writer, Some(task)).await;
+            for sql in sqls {
+                w.run(sql, &[]).await;
+            }
+            assert_eq!(w.sweeps(20).await, 0, "{word}");
+            let told = w.standing_as(ReadScope::System, 20).await;
+            assert_eq!(told["ok"], json!({ word: 1 }), "{word}");
+        }
+        // Nobody has to answer an offer, and one that is over cannot be.
+        for (sql, change) in [
+            (
+                CARD,
+                "UPDATE issue_thread_interactions SET kind = 'suggest_routine'",
+            ),
+            (
+                DECISION,
+                "UPDATE decisions SET expires_at = '2026-01-01T00:00:00.000Z'",
+            ),
+        ] {
+            let w = World::new().await;
+            let task = w.stands_still("Work", false).await;
+            w.failed_run(w.writer, Some(task)).await;
+            w.run(sql, &[]).await;
+            w.run(change, &[]).await;
+            assert_eq!(w.sweeps(20).await, 1, "{change}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_a_person_stopped_counts_though_a_newer_one_never_began() {
+        let w = World::new().await;
+        let task = w.stands_still("Work", false).await;
+        let stopped = w.failed_run(w.writer, Some(task)).await;
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'cancelled', error = 'cancelled by board' \
+             WHERE id = ?",
+            &[&stopped],
+        )
+        .await;
+        let newer = w.failed_run(w.writer, Some(task)).await;
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'cancelled', started_at = NULL, \
+             error_code = 'queued_comment_discarded', created_at = '2026-01-02T00:00:00.000Z' \
+             WHERE id = ?",
+            &[&newer],
+        )
+        .await;
+        assert_eq!(w.sweeps(20).await, 0);
+        let told = w.standing_as(ReadScope::System, 20).await;
+        assert_eq!(told["ok"], json!({ "waiting:user_stop": 1 }));
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_is_not_to_go_on_after_all_its_turns_does_not() {
+        let w = World::new().await;
+        let task = w.stands_still("Work", false).await;
+        w.failed_run(w.writer, Some(task)).await;
+        for sql in [
+            "UPDATE heartbeat_runs SET error_code = 'max_turns_exhausted'",
+            "UPDATE agents SET runtime_config = \
+             '{\"heartbeat\":{\"maxTurnContinuation\":{\"enabled\":false}}}'",
+        ] {
+            w.run(sql, &[]).await;
+        }
+        assert_eq!(w.sweeps(20).await, 0);
+        let store = &w.state.store;
+        let asked = store.get_active_recovery_action(w.company, task).await;
+        let asked = asked.unwrap().unwrap();
+        assert_eq!(asked["attemptCount"], 0);
+        let next = asked["nextAction"].as_str().unwrap();
+        assert!(next.contains("as many turns as it may"), "{next}");
+    }
+
+    #[tokio::test]
+    async fn what_an_agent_files_changes_nothing_about_how_often_it_goes_on() {
+        let w = World::new().await;
+        let task = w.stands_still("Work", false).await;
+        let (id, nothing) = (task.to_string(), json!({}));
+        let writer = w.writer.to_string();
+        for action in ["issue.assigned_work_continued", "issue.comment_added"] {
+            for _ in 0..6 {
+                let filed = w.state.store.log_activity(
+                    w.company,
+                    "agent",
+                    &writer,
+                    action,
+                    "issue",
+                    &id,
+                    Some(w.writer),
+                    None,
+                    &nothing,
+                );
+                filed.await.unwrap();
+            }
+        }
+        assert_eq!(w.sweeps(20).await, 1);
+    }
+
+    #[tokio::test]
     async fn a_task_waits_for_its_parts_and_others() {
         let w = World::new().await;
         let whole = w.stands_still("Whole", false).await.to_string();
@@ -301,6 +440,7 @@ mod tests {
         for sql in [
             "UPDATE heartbeat_runs SET error = 'setup'",
             "UPDATE heartbeat_runs SET status = 'cancelled', error = 'agent not runnable'",
+            "UPDATE heartbeat_runs SET status = 'cancelled', error_code = 'issue_set_aside'",
         ] {
             let w = World::new().await;
             let task = w.stands_still("Work", false).await;

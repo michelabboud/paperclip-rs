@@ -28,6 +28,11 @@ Else it stands still. 90 seconds after the last thing that happened to it, its a
 - **SW-e** (differs from TS) When an agent cannot be woken, nothing is filed, and it is tried again a minute later. TS files each refusal.
 - **SW-f** `HEARTBEAT_SCHEDULER_ENABLED=false` turns it off, as with timers and monitors.
 
+- **SW-g** What a person did is a list of names of entries that count, not of those that do not: the web app files much for people who only look at something. The same list now holds where agents among themselves are stopped after so many runs.
+- **SW-h** Each time starts anew with the retries of a run that fails (the wake is a new one). So a task that fails for a passing reason can have up to five times the usual retries before a person is asked. That is meant: the reasons are over at different times, budgets hold, and the number is bounded.
+- **SW-i** An agent that is set up not to go on by itself after it took all its turns (`maxTurnContinuation.enabled: false`) does not here either: a person is asked at once.
+- **SW-j** A comment of the agent on what it waits for does not count, as nobody can tell from it. What counts are a question, an approval, a decision that wakes it, tasks that block, the status, and a check that is scheduled. The run is told so when it is woken. Offers that nobody has to answer (a routine, a bar, an automation, a change of a dashboard) do not count.
+
 **Not here.** A run that says it works though its server is gone is ended when a server starts. `agentsWithStalledSlots` is always empty and `automaticWork` always normal, as this server has neither native runs nor the brake for a whole company.
 
 **Also.** When a run asks for so many secrets that one is refused, that is filed like other refusals (from the review of P95).

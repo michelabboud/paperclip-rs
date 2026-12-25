@@ -195,7 +195,9 @@ fn meaning(reason: &str) -> Option<&'static str> {
         "task_retry" => "somebody asks you to go on from where your last run ended",
         "issue_continuation_needed" => {
             "nobody worked on this task any more, though it is open. See what of it is done and \
-             go on from there. Before you end, finish it, or say on it what or whom it waits for"
+             go on from there. Before you end, finish it, or leave it so that others can see what it \
+             waits for: ask with a question card, name the tasks that block it, set it to blocked \
+             or in review, or schedule a check. A comment alone does not count"
         }
         "issue_monitor_due" => {
             "the check that was scheduled for this task is due. It is not scheduled any more: \

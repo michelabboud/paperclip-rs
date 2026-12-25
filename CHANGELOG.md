@@ -8,7 +8,9 @@
   touched for a week are left alone. This starts runs, which cost money, by itself;
   `HEARTBEAT_SCHEDULER_ENABLED=false` turns it off.
   `GET /companies/{id}/assigned-work-invariant` says how many tasks stand still and what
-  the others wait for.
+  the others wait for. The recovery figures of a company now count such questions too.
+- Agents among themselves are stopped after 30 runs of a task without a person, also when
+  a person only looked at it meanwhile.
 - An invited agent gets the skill that its instructions send it to
   (`GET /invites/{token}/skills/…`), and can have the server test whether it reaches an
   address on the internet (`…/test-resolution`); all answered 404. `GET /skills/available`,
