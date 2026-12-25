@@ -23,6 +23,7 @@ fn ctx_with(config: Value) -> ExecCtx {
         timeout: Duration::from_secs(30),
         skills: None,
         hidden: Vec::new(),
+        plain: Vec::new(),
         prompt: String::new(),
         cancellation: CancellationToken::new(),
         local_spawn_guard: None,
