@@ -245,8 +245,7 @@ impl Folder {
         let Some((folder, name)) = self.parent(path, false)? else {
             return Ok(None);
         };
-        let flags =
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
         let file = match openat(&folder, name, flags, Mode::empty()) {
             Ok(file) => File::from(file),
             Err(Errno::ENOENT) => return Ok(None),
@@ -297,7 +296,11 @@ impl Folder {
         }
         Ok(Some(Inspected {
             size,
-            hash: digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect(),
+            hash: digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
             bytes,
             modified: about.modified().ok(),
         }))
@@ -319,11 +322,8 @@ impl Folder {
         // What is there may be a file, and nothing else.
         self.open_file(path)?;
         let new = format!(".instruction-{}.tmp", Uuid::new_v4());
-        let flags = OFlag::O_WRONLY
-            | OFlag::O_CREAT
-            | OFlag::O_EXCL
-            | OFlag::O_NOFOLLOW
-            | OFlag::O_CLOEXEC;
+        let flags =
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
         let mode = Mode::S_IRUSR | Mode::S_IWUSR;
         let mut file = File::from(openat(&folder, new.as_str(), flags, mode)?);
         let written = file
@@ -465,7 +465,14 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         assert_eq!(read.hash, hash);
-        assert!(folder.inspect("AGENTS.md", 4).unwrap().unwrap().bytes.is_none());
+        assert!(
+            folder
+                .inspect("AGENTS.md", 4)
+                .unwrap()
+                .unwrap()
+                .bytes
+                .is_none()
+        );
         assert!(folder.inspect("none/a.md", 4).unwrap().is_none());
         let all: Vec<String> = (folder.list(Leaving::Nothing).unwrap().into_iter())
             .map(|one| one.path)
@@ -496,7 +503,11 @@ mod tests {
         let kept = std::fs::read_to_string(at.join("outside/key")).unwrap();
         assert_eq!(kept, "secret");
         let listed = folder.list(Leaving::Nothing).unwrap();
-        assert_eq!(listed.len(), 1, "a twin is a file, and not read: {listed:?}");
+        assert_eq!(
+            listed.len(),
+            1,
+            "a twin is a file, and not read: {listed:?}"
+        );
         // Nor does one on the way to the folder.
         symlink(at.join("in"), at.join("alias")).unwrap();
         let through_link = Folder::open(&at, &at.join("alias"));
@@ -516,7 +527,13 @@ mod tests {
     fn what_tools_leave_behind_is_not_listed() {
         let at = place();
         let folder = Folder::make(&at, &at).unwrap();
-        for path in [".git/config", "node_modules/a.js", "b.pyc", "._x", "AGENTS.md"] {
+        for path in [
+            ".git/config",
+            "node_modules/a.js",
+            "b.pyc",
+            "._x",
+            "AGENTS.md",
+        ] {
             folder.write(path, b"x").unwrap();
         }
         assert_eq!(folder.list(Leaving::Nothing).unwrap().len(), 5);

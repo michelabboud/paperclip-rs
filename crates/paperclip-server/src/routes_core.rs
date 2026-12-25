@@ -30,7 +30,7 @@ use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
-use crate::routes_agent_instructions::{owner_of, require_host_right};
+use crate::routes_agent_instructions::{owner_of, require_host_right, settings_as_read};
 use crate::routes_agent_settings::fingerprint;
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
@@ -1526,7 +1526,11 @@ pub(crate) async fn patch_agent(
         .and_then(|fields| fields.remove("replaceAdapterConfig"));
     if let Some(sent) = body.get("adapterConfig").and_then(Value::as_object) {
         // What is not sent stays, unless they are said to be all there is.
-        let mut next = agent.adapter_config.as_object().cloned().unwrap_or_default();
+        let mut next = agent
+            .adapter_config
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
         if replaces == Some(Value::Bool(true)) {
             next.clear();
         }
@@ -1537,9 +1541,9 @@ pub(crate) async fn patch_agent(
             require_host_right(&actor, &owner, config)?;
         }
         body["adapterConfig"] = next;
-        change.from = Some(state.store.agent_settings(id).await?.settings)
-            .filter(|now| now["adapterConfig"] == agent.adapter_config)
-            .or(change.from);
+        if change.from.is_none() {
+            change.from = Some(settings_as_read(&state, &agent).await?);
+        }
     }
     let updated = save_settings(&state, &agent, &body, change).await?;
     let details = changed_keys(&body);

@@ -672,12 +672,18 @@ mod tests {
         assert_eq!(synced(&owner, &saved, &saved).unwrap(), saved);
         // Without a file they name nothing.
         let next = json!({ MODE: "managed", ROOT: "/etc", ENTRY: "passwd", "model": "n" });
-        assert_eq!(synced(&owner, &saved, &next).unwrap(), json!({ "model": "n" }));
+        assert_eq!(
+            synced(&owner, &saved, &next).unwrap(),
+            json!({ "model": "n" })
+        );
         // The file decides, whatever the rest says.
         let mut next = saved.clone();
         next[FILE] = json!("/etc/passwd");
         let next = synced(&owner, &saved, &next).unwrap();
-        assert_eq!((&next[MODE], &next[ROOT]), (&json!("external"), &json!("/etc")));
+        assert_eq!(
+            (&next[MODE], &next[ROOT]),
+            (&json!("external"), &json!("/etc"))
+        );
         assert!(reads_host(&owner, &next));
         // A way out of the own folder is one to the host.
         let out = format!("{}/../../key", own.display());
@@ -704,7 +710,10 @@ mod tests {
         assert_eq!(config[MODE], "managed");
         assert_eq!(config.get(PROMPT), None);
         let read = file(&owner, &config, "AGENTS.md").unwrap();
-        assert_eq!((&read["content"], &read["isEntryFile"]), (&json!("Be kind."), &json!(true)));
+        assert_eq!(
+            (&read["content"], &read["isEntryFile"]),
+            (&json!("Be kind."), &json!(true))
+        );
         let own = owner.make(&owner.managed_root()).unwrap();
         own.write("sub/b.bin", &[0, 1]).unwrap();
 
@@ -721,12 +730,18 @@ mod tests {
         let names: Vec<_> = all["files"].as_array().unwrap().iter().collect();
         assert_eq!(names.len(), 2);
         assert_eq!(names[1]["path"], "sub/b.bin");
-        assert_eq!((&names[1]["binary"], &names[1]["editable"]), (&json!(true), &json!(false)));
+        assert_eq!(
+            (&names[1]["binary"], &names[1]["editable"]),
+            (&json!(true), &json!(false))
+        );
         assert_eq!(all["mode"], "external");
         // What is there already stays.
         std::fs::write(work.join("AGENTS.md"), "Host").unwrap();
         let again = moved(&owner, &there, &Move::default()).unwrap();
-        assert_eq!(file(&owner, &again, "AGENTS.md").unwrap()["content"], "Host");
+        assert_eq!(
+            file(&owner, &again, "AGENTS.md").unwrap()["content"],
+            "Host"
+        );
         for root in ["work", "/", ""] {
             to.root = Some(root.to_owned());
             let refused = moved(&owner, &json!({}), &to);
@@ -746,7 +761,10 @@ mod tests {
             .write("ONLY.md", b"x")
             .unwrap();
         let all = bundle(&owner, &json!({})).unwrap();
-        assert_eq!((&all["mode"], &all["entryFile"]), (&json!("managed"), &json!("ONLY.md")));
+        assert_eq!(
+            (&all["mode"], &all["entryFile"]),
+            (&json!("managed"), &json!("ONLY.md"))
+        );
         std::fs::remove_dir_all(&owner.home).unwrap();
     }
 }
