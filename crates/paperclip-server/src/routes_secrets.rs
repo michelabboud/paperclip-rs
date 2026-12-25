@@ -1155,6 +1155,7 @@ fn removal_error(err: SecretRemovalError) -> ApiError {
     let code = match err {
         SecretRemovalError::Store(err) => return err.into(),
         SecretRemovalError::SignIn(_) => "secret_used_by_connection",
+        SecretRemovalError::ApiKey(_) => "secret_used_by_profile",
         SecretRemovalError::Changed => "secret_changed",
     };
     ApiError::detailed(StatusCode::CONFLICT, err.to_string(), code, json!({}))

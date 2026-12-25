@@ -801,8 +801,10 @@ async fn keep_members_on(
     let tasks: Vec<String> = sqlx::query_scalar(
         "SELECT i.id FROM issues i WHERE i.company_id = ? AND i.project_id = ? \
          AND i.visibility <> 'open' AND i.reads_open_only = 0 \
-         AND NOT EXISTS (SELECT 1 FROM issues p WHERE p.id = i.privacy_parent_issue_id AND p.company_id = i.company_id \
-             AND p.project_id = i.project_id AND p.visibility <> 'open')",
+         AND NOT EXISTS (SELECT 1 FROM issues p \
+           WHERE p.id = i.privacy_parent_issue_id AND p.company_id = i.company_id \
+             AND p.project_id = i.project_id AND p.visibility <> 'open' \
+             AND p.reads_open_only = 0)",
     )
     .bind(company_id.to_string())
     .bind(project_id.to_string())

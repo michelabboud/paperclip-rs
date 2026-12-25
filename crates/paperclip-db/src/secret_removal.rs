@@ -10,6 +10,7 @@ use sqlx::{AnyConnection, Row};
 use uuid::Uuid;
 
 use super::agent_settings::{SettingsChange, settings_on};
+use super::managed_agent_profiles::profile_with_secret_on;
 use super::{
     IssueCreator, SecretProposalRow, Store, StoreError, StoreResult, fmt_time, now, parse_uuid,
     routine_revisions, text,
@@ -34,6 +35,9 @@ pub enum SecretRemovalError {
          deleting its secret."
     )]
     SignIn(String),
+    /// The name of the managed agent profile.
+    #[error("This secret is the API key of the managed agent profile \"{0}\".")]
+    ApiKey(String),
     /// It is used somewhere the caller was not asked about.
     #[error("Secret changed during removal. Retry removal.")]
     Changed,
@@ -335,6 +339,10 @@ impl Store {
         let mut tx = self.begin_write().await?;
         if let Some(name) = sign_in_on(&mut tx, company_id, secret_id).await? {
             return Err(SecretRemovalError::SignIn(name));
+        }
+        let id = secret_id.to_string();
+        if let Some(name) = profile_with_secret_on(&mut tx, company_id, &id).await? {
+            return Err(SecretRemovalError::ApiKey(name));
         }
         let now_used = uses_on(&mut tx, company_id, secret_id).await?;
         if now_used.iter().any(|used| !uses.contains(used)) {

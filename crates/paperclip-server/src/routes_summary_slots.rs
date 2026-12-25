@@ -537,6 +537,30 @@ pub(crate) mod tests {
         }
     }
 
+    impl World {
+        /// Ben, when he may only look.
+        pub(crate) fn viewer(&self) -> Actor {
+            let mut ben = self.ben.clone();
+            if let Actor::Board {
+                read_only_companies,
+                ..
+            } = &mut ben
+            {
+                read_only_companies.push(self.company);
+            }
+            ben
+        }
+
+        /// Take the trust from all agents.
+        pub(crate) async fn distrust(&self) {
+            self.run(
+                "UPDATE agents SET permissions = '{\"trustPreset\":\"low_trust_review\"}'",
+                &[],
+            )
+            .await;
+        }
+    }
+
     pub(crate) fn status_of<T>(answer: Result<T, ApiError>) -> u16 {
         answer.map_or_else(|err| err.status().as_u16(), |_| 200)
     }
@@ -898,6 +922,38 @@ pub(crate) mod tests {
             let set = store.set_project_privacy(w.company, w.project, private, &by);
             set.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn members_keep_a_task_below_a_writing_task() {
+        let w = World::new().await;
+        let (task, _) = w.started_by(&w.ann).await;
+        w.end_runs().await;
+        let child = w.task("Found on the way", "todo", &w.ann, true).await;
+        w.run(
+            "UPDATE issues SET privacy_parent_issue_id = ? WHERE id = ?",
+            &[&task.to_string(), &child.to_string()],
+        )
+        .await;
+        let (store, by) = (&w.state.store, issue_creator(&w.ann));
+        let (company, project) = (w.company, w.project);
+        store
+            .set_project_privacy(company, project, true, &by)
+            .await
+            .unwrap();
+        let ben = crate::routes_cases::actor_values(&w.ben).1.unwrap();
+        store
+            .insert_project_access_member(company, project, "user", &ben)
+            .await
+            .unwrap();
+        store
+            .set_project_privacy(company, project, false, &by)
+            .await
+            .unwrap();
+        let scope = crate::services::authorization::require_read_scope(&w.ben).unwrap();
+        let both = [task, child].into();
+        let seen = store.readable_issue_ids(company, &scope, &both).await;
+        assert_eq!(seen.unwrap(), [child].into());
     }
 
     #[tokio::test]

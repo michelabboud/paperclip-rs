@@ -25,6 +25,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::routes_inbox_agent_policy::inbox_target;
 use crate::routes_privacy::note_change;
 use crate::services::authorization::{
     blank_hidden_references, blank_hidden_runs, issue_readable, read_scope,
@@ -4704,19 +4705,6 @@ fn p13_archive_body(body: Option<Value>) -> Result<Option<String>, ApiError> {
     }
 }
 
-/// Inbox target: board archives for self (body userId ignored);
-/// agents are deferred loud 403 (no `inbox:manage` decide
-/// substrate, contract T3).
-fn p13_archive_target(actor: &Actor) -> Result<String, ApiError> {
-    match actor {
-        Actor::Board { .. } => p13_presence_user(actor),
-        Actor::Agent { .. } => Err(ApiError::forbidden(
-            "inbox archive by agents is not supported",
-        )),
-        Actor::None => Err(ApiError::unauthorized("authentication required")),
-    }
-}
-
 async fn mark_issue_read(
     State(state): State<AppState>,
     actor: Actor,
@@ -4763,14 +4751,12 @@ async fn archive_issue_inbox(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
-    // Body schema validates first (upstream `validate(...)`
-    // middleware), then the target resolves; board ignores any
-    // body userId.
-    let _body_user_id = p13_archive_body(body.map(|Json(value)| value))?;
-    let user_id = p13_archive_target(&actor)?;
+    // A person always acts on their own inbox, whomever they name.
+    let named = p13_archive_body(body.map(|Json(value)| value))?;
+    let (user_id, by) = inbox_target(&state, &actor, &issue, named).await?;
     let row = state
         .store
-        .archive_inbox(issue.company_id, issue.id, &user_id, "user", None, None)
+        .archive_inbox(issue.company_id, issue.id, &user_id, &by)
         .await
         .map_err(p13_store_error)?;
     Ok(json_response(StatusCode::OK, row))
@@ -4784,11 +4770,11 @@ async fn unarchive_issue_inbox(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
-    let _body_user_id = p13_archive_body(body.map(|Json(value)| value))?;
-    let user_id = p13_archive_target(&actor)?;
+    let named = p13_archive_body(body.map(|Json(value)| value))?;
+    let (user_id, by) = inbox_target(&state, &actor, &issue, named).await?;
     let removed = state
         .store
-        .unarchive_inbox(issue.company_id, issue.id, &user_id)
+        .unarchive_inbox(issue.company_id, issue.id, &user_id, &by)
         .await
         .map_err(p13_store_error)?;
     let response = removed.unwrap_or_else(|| json!({ "ok": true, "userId": user_id }));

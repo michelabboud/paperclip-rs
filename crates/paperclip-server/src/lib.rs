@@ -54,6 +54,7 @@ pub mod routes_external_objects;
 pub mod routes_feedback_reads;
 pub mod routes_folders;
 pub mod routes_github_oauth;
+pub mod routes_inbox_agent_policy;
 pub mod routes_inbox_mine;
 pub mod routes_instance_lifecycle;
 pub mod routes_instance_server_metrics;
@@ -61,6 +62,7 @@ pub mod routes_issue_summaries;
 pub mod routes_issues;
 pub mod routes_live;
 pub mod routes_llms;
+pub mod routes_managed_agent_profiles;
 pub mod routes_mcp3;
 pub mod routes_mcp4;
 pub mod routes_mcp5;
@@ -126,6 +128,7 @@ pub mod routes_tool_stdio_templates;
 pub mod routes_tree_control;
 pub mod routes_user_profiles;
 pub mod routes_work_products;
+pub mod routes_workflows;
 pub mod routes_workspace_commands;
 pub mod routes_workspace_operations;
 pub mod routes_workspace_preferences;
@@ -452,6 +455,9 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_built_in_agents::routes())
         .merge(routes_summary_slots::routes())
         .merge(routes_status_cards::routes())
+        .merge(routes_workflows::routes())
+        .merge(routes_inbox_agent_policy::routes())
+        .merge(routes_managed_agent_profiles::routes())
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())
         .merge(routes_tool_cloud_connector::routes())
@@ -2311,6 +2317,31 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/remote-agent-profiles",
         &["get", "post"],
         "List or save remote agent profiles",
+    ),
+    (
+        "/api/companies/{cid}/managed-agent-profiles",
+        &["get", "post"],
+        "List or save Claude managed agent profiles",
+    ),
+    (
+        "/api/companies/{cid}/users/me/inbox-agent-policy",
+        &["get", "put"],
+        "Which agents may tidy the current user's inbox",
+    ),
+    (
+        "/api/companies/{cid}/users/{userId}/inbox-agent-policy",
+        &["get", "put"],
+        "Which agents may tidy the inbox of a member",
+    ),
+    (
+        "/api/companies/{cid}/workflows",
+        &["get", "post"],
+        "List or add workflow templates",
+    ),
+    (
+        "/api/workflows/{id}",
+        &["get", "patch"],
+        "Read or change a workflow template",
     ),
     (
         "/api/issues/{id}/recovery-actions",
