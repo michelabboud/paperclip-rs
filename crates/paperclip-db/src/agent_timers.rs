@@ -10,6 +10,7 @@ use sqlx::AnyConnection;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
+use super::used_up::WAITS;
 use super::{
     Store, StoreError, StoreResult, WakeAdmission, WakeupInput, fmt_time, int, json_text, now,
     parse_uuid, text,
@@ -241,12 +242,15 @@ async fn is_allowed_on(
         let runs: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
              AND started_at >= ? AND started_at < ? \
-             AND status NOT IN ('queued', 'scheduled_retry')",
+             AND status NOT IN ('queued', 'scheduled_retry') \
+             AND COALESCE(error_code, '') <> ?",
         )
         .bind(company.clone())
         .bind(agent.clone())
         .bind(from.clone())
         .bind(to.clone())
+        // Those never began.
+        .bind(WAITS)
         .fetch_one(&mut *conn)
         .await?;
         if runs >= most {

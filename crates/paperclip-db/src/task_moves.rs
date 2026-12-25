@@ -209,7 +209,8 @@ impl Store {
             // One that waits for its time does not have to.
             let waits = HeartbeatRunStatus::ScheduledRetry.as_str();
             let is_there = status != waits
-                || run_retries::begin_on(&mut tx, wanted.company, last).await? == Some(Ok(()));
+                || run_retries::begin_on(&mut tx, wanted.company, last, true).await?
+                    == Some(Ok(()));
             // It was given up, as by another that works on the task.
             let other = live.iter().find(|run| run.0 != *id && run.1 != waits);
             if !is_there && let Some((other, ..)) = other {

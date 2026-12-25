@@ -13200,8 +13200,8 @@ impl Store {
         let stamp = fmt_time(now());
         // Later runs with the same account go by that.
         let free = match result.ended {
-            Some(run_retries::Ended::UsedUp(Some(at))) if result.result.is_none() => {
-                Some(json!({ "retryNotBefore": fmt_time(at) }))
+            Some(run_retries::Ended::UsedUp(at)) if result.result.is_none() => {
+                Some(used_up::heard_on(&mut *conn, run_id, at).await?)
             }
             _ => None,
         };

@@ -25,6 +25,9 @@ same. They wait until the account is free, or until the agent works with another
 **Decisions.**
 - **AX-a** What an agent heard counts for a day. Without a time it is tried again an hour later. Both as in TS.
 - **AX-b** Waiting is not counted as trying, so that work does not end by waiting.
+- **AX-e** A run that waited goes by the rules of a first run and keeps what it was woken for: a comment on a task that is in review, set aside or blocked is
+  still heard. Tried again by hand, it is not held.
+- **AX-f** A limit that was heard without an account of the company is that of the host's sign-in for one program, and does not hold back another one.
 - **AX-c** Only runs of the same agent say something about an account. Others with the same account each hear it once themselves. TS does the same.
 - **AX-d** When it cannot be found out whether an account is used up, the run goes on: the provider says it then.
 
