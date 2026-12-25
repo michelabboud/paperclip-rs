@@ -1,0 +1,31 @@
+# P94 · Handing cases over
+
+Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p94-handing-cases-over`, from P93 · **Next** the addresses that are still missing (recovery actions, queued comments)
+
+**What it is.** The skill that comes with Paperclip tells agents to begin a case with a task, to give it to the next agent with instructions, and to close it. Those addresses answer 404 here. TS: `routes/case-handoffs.ts`, `services/case-handoffs.ts`,
+`case-handoff-delivery.ts`, `case-handoff-authority.ts`, `case-workflows.ts`, `heartbeat/case-handoff-lifecycle.ts`. Only with `enableCases`, as all of cases.
+
+**Addresses.** `POST /companies/:id/case-handoffs` (202, or 200 for the same request again), `GET /cases/:id/handoffs`, `POST /cases/:id/handoffs/:id/retry` and `/cancel`. A case also shows its main task, workflow, phase and open handoff, a task its `statusVersion`.
+
+**How.**
+1. *Schema (0181).* `cases` gets `work_issue_id`, `phase`, `workflow_id`, `handoff_version`. `issues.status_version` counts each change of status or assignee, by a trigger as in TS, so that no writer can forget it. `case_handoffs` is the record and the outbox.
+   More than one case without a key can have the same type, as in TS.
+2. *To an agent.* In one step: make the case and its main task where they are missing (with the workflow and first documents), or take the one that is named; write the instructions as a comment; save the handoff. When no run works on the task it is given over at once,
+   else it waits (`awaiting_release`) until that run is over and its folder is free.
+3. *Delivering.* Every few seconds, and at once after a request, open handoffs are looked at: given over when their run is over (all is checked anew then), then the new agent is woken. A lease keeps two servers apart; after failures it waits 5 to 60 seconds. What was overtaken by a newer decision is cancelled.
+4. *The run that handed over* must end its turn. It can no longer write to the task (409). If it does not end by itself it is stopped after a while.
+5. *Done.* A handoff to `done` waits (`awaiting_completion`) until the main task is done in the usual way, then the case is done with it.
+6. *Newer decisions.* Whoever changes the assignee, cancels or blocks the task meanwhile cancels the open handoff. Agents close or reopen a case with a main task only through these.
+
+**Threats.**
+- Somebody gives a task to an agent, or reads a case, without the right to. The same rules as for giving tasks, reading cases and projects, checked when asked and again when it is given over.
+- Private content gets into a task that more people read. The main task has to be at least as private as all that the case came from.
+- A run writes on after it handed over, or two agents work at once. See 2 and 4.
+- Text of an agent without trust becomes work of others. Refused, as in TS.
+- The same request twice makes two tasks. One key per actor; the same key with other content is refused.
+
+**Decisions.**
+- **CH-a** (differs from TS) When it is given over later, it is checked that the person or agent who asked still is there and has the rights, not that the very key or session they used is still valid.
+- **CH-b** (differs from TS) Deleting a task lets go of its case and removes its handoffs. TS refuses to delete the task.
+
+**Checks.** `routes_case_handoffs.rs`, `paperclip-db/src/case_handoffs.rs`.

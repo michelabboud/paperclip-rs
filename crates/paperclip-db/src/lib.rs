@@ -32,6 +32,7 @@ pub mod board_events;
 pub mod budgets;
 pub mod built_in_agents;
 pub mod case_attachments;
+pub mod case_handoffs;
 pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
@@ -884,6 +885,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0180_budgets_stop_work",
         include_str!("../migrations/0180_budgets_stop_work.sql"),
+    ),
+    (
+        "0181_case_handoffs",
+        include_str!("../migrations/0181_case_handoffs.sql"),
     ),
 ];
 
