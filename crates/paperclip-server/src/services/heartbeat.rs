@@ -1294,32 +1294,7 @@ async fn one_run(
     }
 }
 
-/// End a run that cannot begin, and say why.
-async fn not_prepared(
-    store: &Store,
-    run: &HeartbeatRun,
-    why: &str,
-) -> Result<ControlFlow<RunOutcome, PreparedHeartbeatExecution>, ServiceError> {
-    let status = HeartbeatRunStatus::Failed;
-    let settled = store.settle_run(
-        run.id,
-        status,
-        None,
-        None,
-        Some(why),
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
-    Ok(ControlFlow::Break(RunOutcome {
-        run: settled.await?,
-        budget_blocked: false,
-    }))
-}
-
-/// The same when it got no account to work with.
+/// End a run that got no account to work with, and say why.
 async fn not_lent(
     store: &Store,
     run: &HeartbeatRun,

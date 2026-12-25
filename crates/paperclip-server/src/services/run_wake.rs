@@ -43,7 +43,7 @@ const LONGEST_PROMPT: usize = 127 * 1024;
 
 /// Of what a wake-up carries, what the prompt says in words, and what only the
 /// server needs.
-const SAID: [&str; 34] = [
+const SAID: [&str; 35] = [
     "_paperclipWakeContext",
     "activeTreeHold",
     "blockerIssueIds",
@@ -72,6 +72,7 @@ const SAID: [&str; 34] = [
     "source",
     "sourceCommentId",
     "sourceRunId",
+    "startedByHand",
     "taskId",
     "to",
     "treeHoldInteraction",
@@ -181,6 +182,7 @@ fn meaning(reason: &str) -> Option<&'static str> {
         "server_restart_retry" => {
             "the server ended your last run. See what of it is done, then go on from there"
         }
+        "provider_limit_retry" => "it had to wait until your AI account could be used again",
         "task_retry" => "somebody asks you to go on from where your last run ended",
         "issue_monitor_due" => {
             "the check that was scheduled for this task is due. It is not scheduled any more: \

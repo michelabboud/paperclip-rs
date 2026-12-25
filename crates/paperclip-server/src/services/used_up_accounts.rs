@@ -58,12 +58,12 @@ fn words(limit: &Limit) -> String {
     let until = paperclip_db::fmt_time(limit.until);
     match limit.is_told {
         true => format!(
-            "The AI account of this agent is used up until {until}, as its provider said. The \
-             work waits until then."
+            "The AI account of this agent is used up until {until}, as its provider said. This \
+             run did not begin."
         ),
         false => format!(
             "The AI account of this agent is used up, and its provider did not say until when. \
-             The work waits, and tries again after {until}."
+             This run did not begin. It is tried again after {until}."
         ),
     }
 }
@@ -85,7 +85,9 @@ mod tests {
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::World;
     use crate::services::agent_accounts::SETTING;
-    use crate::services::run_accounts::tests::{TALKS, names, own, works_for, world};
+    use crate::services::run_accounts::tests::{
+        TALKS, names, own, runs_next, works_for, works_on, world,
+    };
 
     /// The program says so until there is a file with the name `free`.
     fn used_up(words: &str) -> String {
@@ -153,6 +155,28 @@ mod tests {
             next.expect("a run after it").0 > now()
         }
 
+        /// The limit is over, and the time of all that waits has come.
+        async fn is_free(&self) {
+            let past = fmt_time(now() - Duration::MINUTE);
+            self.run(
+                "UPDATE heartbeat_runs SET result_json = json_object('retryNotBefore', ?) \
+                 WHERE error_code = 'provider_quota'",
+                &[&past],
+            )
+            .await;
+            self.is_due().await;
+        }
+
+        async fn is_due(&self) {
+            let past = fmt_time(now() - Duration::MINUTE);
+            self.run(
+                "UPDATE heartbeat_runs SET scheduled_retry_at = ? \
+                 WHERE status = 'scheduled_retry'",
+                &[&past],
+            )
+            .await;
+        }
+
         async fn key(&self, person: &Actor, name: &str) -> Value {
             let body = json!({
                 "provider": "anthropic", "method": "api_key", "name": name,
@@ -196,22 +220,117 @@ mod tests {
         let task = w.state.store.get_issue(task).await.unwrap();
         assert_eq!(task.status, IssueStatus::Todo);
 
+        // Looked at again too early, it waits again.
+        let store = &w.state.store;
+        w.is_due().await;
+        // The one that heard it, and the one that was held.
+        assert_eq!(store.begin_due_retries(now()).await.unwrap(), 2);
+        for _ in 0..2 {
+            let again = runs_next(&w).await;
+            let row = w.row(&again).await;
+            assert_eq!(row.code.as_deref(), Some("provider_limit_wait"));
+            assert_eq!(row.next.unwrap().0, until + Duration::SECOND);
+        }
+        assert!(!given.exists());
         // It begins when that is over, and is not held again.
-        let past = fmt_time(now() - Duration::MINUTE);
-        let result = json!({ "retryNotBefore": past }).to_string();
-        let id = first.id.to_string();
-        w.run(
-            "UPDATE heartbeat_runs SET result_json = ? WHERE id = ?",
-            &[&result, &id],
+        w.is_free().await;
+        assert_eq!(store.begin_due_retries(now()).await.unwrap(), 2);
+        for _ in 0..2 {
+            let run = runs_next(&w).await;
+            assert_eq!(run.status, HeartbeatRunStatus::Succeeded, "{:?}", run.error);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_waited_is_heard_whatever_its_task_is_at() {
+        let (_, words) = later();
+        let (w, given) = world("claude_local", &used_up(&words)).await;
+        let store = &w.state.store;
+        works_for(&w, &w.ann).await;
+        std::fs::write(given.with_file_name("free"), "").unwrap();
+        let other = w.task("First", "todo", &w.ann, false).await.to_string();
+        for (status, is_blocked) in [("in_review", false), ("backlog", false), ("todo", true)] {
+            let task = w.task("Do it", status, &w.ann, false).await;
+            if is_blocked {
+                let (id, company, text) = (
+                    Uuid::now_v7().to_string(),
+                    w.company.to_string(),
+                    task.to_string(),
+                );
+                w.run(
+                    "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, \
+                     type, created_at, updated_at) VALUES (?, ?, ?, ?, 'blocks', \
+                     '2026-12-25T00:00:00.000Z', '2026-12-25T00:00:00.000Z')",
+                    &[&id, &company, &other, &text],
+                )
+                .await;
+            }
+            let why = json!({ "wakeReason": "issue_commented" });
+            let held = works_on(&w, task, &w.ann, &why).await;
+            let row = w.row(&held).await;
+            assert_eq!(row.code.as_deref(), Some("provider_limit_wait"), "{status}");
+            assert!(row.next.is_some(), "{status}");
+        }
+        w.is_free().await;
+        assert_eq!(store.begin_due_retries(now()).await.unwrap(), 4);
+        for _ in 0..4 {
+            let run = runs_next(&w).await;
+            assert_eq!(run.status, HeartbeatRunStatus::Succeeded, "{:?}", run.error);
+        }
+        // It still knows what it was woken for.
+        let reasons: Vec<String> = sqlx::query_scalar(
+            "SELECT json_extract(context_snapshot, '$.wakeReason') FROM heartbeat_runs \
+             WHERE scheduled_retry_reason = 'ai_connection_pool_wait'",
         )
-        .await;
-        let next = works_for(&w, &w.ann).await;
-        assert_eq!(
-            next.status,
-            HeartbeatRunStatus::Succeeded,
-            "{:?}",
-            next.error
-        );
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(reasons, ["issue_commented"; 3]);
+    }
+
+    #[tokio::test]
+    async fn who_does_not_want_to_wait_need_not() {
+        let (_, words) = later();
+        let (w, given) = world("claude_local", &used_up(&words)).await;
+        let store = &w.state.store;
+        works_for(&w, &w.ann).await;
+        let held = works_for(&w, &w.ann).await;
+        std::fs::write(given.with_file_name("free"), "").unwrap();
+        let begun = store.begin_retry_now(w.company, held.issue_id.unwrap());
+        assert_eq!(begun.await.unwrap().outcome, "promoted");
+        let run = runs_next(&w).await;
+        assert_eq!(run.status, HeartbeatRunStatus::Succeeded, "{:?}", run.error);
+    }
+
+    #[tokio::test]
+    async fn another_program_has_another_sign_in_on_the_host() {
+        let (_, words) = later();
+        let (w, _) = world("claude_local", &used_up(&words)).await;
+        works_for(&w, &w.ann).await;
+        let held = works_for(&w, &w.ann).await;
+        let store = &w.state.store;
+        let limit = async || store.used_up_until(&held, None, now()).await.unwrap();
+        assert!(limit().await.is_some());
+        w.run("UPDATE agents SET adapter_type = 'codex_local'", &[])
+            .await;
+        assert!(limit().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_timer_comes_again_by_itself() {
+        let (w, _) = world("claude_local", &used_up("Usage limit reached")).await;
+        works_for(&w, &w.ann).await;
+        let none = json!({});
+        let store = &w.state.store;
+        let (company, agent) = (w.company, w.writer);
+        let tick =
+            store.enqueue_wakeup(company, agent, None, "timer", None, &none, None, None, None);
+        let tick = tick.await.unwrap();
+        let held = runs_next(&w).await;
+        assert_eq!(held.id, tick.id);
+        let row = w.row(&held).await;
+        assert_eq!(row.code.as_deref(), Some("provider_limit_wait"));
+        assert!(row.next.is_none());
     }
 
     #[tokio::test]

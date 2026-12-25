@@ -845,6 +845,7 @@ pub(super) async fn news_of_task(conn: &mut AnyConnection, run: Uuid) -> StoreRe
                 | "transient_failure_retry"
                 | "max_turns_continuation_retry"
                 | "server_restart_retry"
+                | "provider_limit_retry"
         )
     );
     Ok(match is_news {

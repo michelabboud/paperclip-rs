@@ -8,7 +8,7 @@ use sqlx::AnyConnection;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::run_retries::Ended;
+use super::run_retries::{BY_HAND, Ended};
 use super::{RunSettlement, Store, StoreResult, fmt_time, json_text, opt_text, parse_time, text};
 
 /// What a run is told that ended because of it, and one that waits for it.
@@ -39,6 +39,27 @@ pub(super) enum Waiting<'a> {
     ForConnection(Uuid),
 }
 
+/// What is kept with a run that was told so: until when, and the program, as
+/// each one has its own sign-in on the host.
+pub(super) async fn heard_on(
+    conn: &mut AnyConnection,
+    run: Uuid,
+    until: Option<OffsetDateTime>,
+) -> StoreResult<Value> {
+    let adapter: Option<String> = sqlx::query_scalar(
+        "SELECT a.adapter_type FROM heartbeat_runs r JOIN agents a ON a.id = r.agent_id \
+         WHERE r.id = ?",
+    )
+    .bind(run.to_string())
+    .fetch_optional(conn)
+    .await?;
+    let mut heard = json!({ "adapterType": adapter });
+    if let Some(until) = until {
+        heard["retryNotBefore"] = json!(fmt_time(until));
+    }
+    Ok(heard)
+}
+
 impl Store {
     /// Whether it has to be looked at which account this run would work with.
     /// Not for what somebody started by hand, to see whether it works again,
@@ -46,13 +67,16 @@ impl Store {
     pub async fn could_be_used_up(&self, run: Uuid, at: OffsetDateTime) -> StoreResult<bool> {
         let found: Option<String> = sqlx::query_scalar(
             "SELECT r.id FROM heartbeat_runs r LEFT JOIN issues i ON i.id = r.issue_id \
-             WHERE r.id = ? AND i.conversation_agent_id IS NULL \
+             WHERE i.conversation_agent_id IS NULL \
                AND NOT (r.invocation_source = 'on_demand' \
                         AND COALESCE(r.trigger_detail, '') = 'manual') \
+               AND json_extract(r.context_snapshot, ?) IS NULL \
+               AND r.id = ? \
                AND EXISTS (SELECT 1 FROM heartbeat_runs o WHERE o.company_id = r.company_id \
                  AND o.agent_id = r.agent_id AND o.id <> r.id AND o.error_code = ? \
                  AND o.started_at >= ?)",
         )
+        .bind(format!("$.{BY_HAND}"))
         .bind(run.to_string())
         .bind(USED_UP)
         .bind(fmt_time(at - COUNTS))
@@ -71,6 +95,7 @@ impl Store {
     ) -> StoreResult<Option<Limit>> {
         let rows = sqlx::query(
             "SELECT id, status, result_json, context_snapshot, \
+             (SELECT adapter_type FROM agents WHERE id = heartbeat_runs.agent_id) AS program, \
              COALESCE(finished_at, updated_at) AS ended_at FROM heartbeat_runs \
              WHERE company_id = ? AND agent_id = ? AND id <> ? AND started_at >= ? \
                AND (status = 'succeeded' OR error_code = ?) \
@@ -95,6 +120,12 @@ impl Store {
                 break;
             }
             let result = json_text(row, "result_json").unwrap_or_default();
+            let program = opt_text(row, "program")?;
+            if result["adapterType"].is_string()
+                && result["adapterType"].as_str() != program.as_deref()
+            {
+                continue;
+            }
             let told = result["retryNotBefore"].as_str();
             let told = told.and_then(|until| parse_time("retryNotBefore", until).ok());
             let until = match told {
@@ -133,7 +164,6 @@ impl Store {
                 "connectionId": account.map(|(_, connection)| connection),
                 "actionUrl": format!("/agents/{}/runtime", run.agent_id),
             },
-            "retryAt": until,
         });
         let end = RunSettlement {
             error: Some(why),

@@ -266,14 +266,20 @@ pub(crate) mod tests {
             &[&person, &id],
         )
         .await;
+        let done = runs_next(w).await;
+        assert_eq!(done.id, run.id);
+        done
+    }
+
+    /// Run what is queued first.
+    pub(crate) async fn runs_next(w: &World) -> HeartbeatRun {
+        let store = &w.state.store;
         let host = RunHost::at(&w.state.config.paperclip_home);
         let provider = global_provider(&w.state.config).ok();
         let (types, on) = (Registry::new(), CancellationToken::new());
         let done =
             run_once_with_shutdown(store, &types, w.writer, None, provider, Some(&host), &on);
-        let done = done.await.unwrap().expect("one queued run");
-        assert_eq!(done.run.id, run.id);
-        done.run
+        done.await.unwrap().expect("one queued run").run
     }
 
     fn folder(w: &World, name: &str) -> PathBuf {

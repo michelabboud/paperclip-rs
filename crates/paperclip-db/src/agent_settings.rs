@@ -309,7 +309,11 @@ impl Store {
         .bind(fmt_time(now()))
         .execute(&mut *conn)
         .await?;
-        let account = |settings: &Value| settings["runtimeConfig"]["aiConnection"].clone();
+        // The sign-in of the host is another one for each program.
+        let account = |settings: &Value| {
+            let named = settings["runtimeConfig"]["aiConnection"].clone();
+            (named, settings["adapterType"].clone())
+        };
         if account(&before.settings) != account(&after.settings) {
             // What waits for the account it had goes by the new one.
             let agent = change.by.agent_id.map(|id| id.to_string());
