@@ -3,15 +3,22 @@
 //! `services/run-secret-redaction.ts`). They are kept nowhere else.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use paperclip_domain::redaction::{REDACTED, redact_text};
 use uuid::Uuid;
 
-/// The longest first, as one may be a part of another.
-static KNOWN: LazyLock<Mutex<HashMap<Uuid, Vec<String>>>> = LazyLock::new(Mutex::default);
+#[derive(Debug, Clone, Default)]
+struct Secrets {
+    /// The longest first, as one may be a part of another.
+    all: Arc<[String]>,
+    /// There are more than are kept.
+    is_full: bool,
+}
 
-fn known() -> MutexGuard<'static, HashMap<Uuid, Vec<String>>> {
+static KNOWN: LazyLock<Mutex<HashMap<Uuid, Secrets>>> = LazyLock::new(Mutex::default);
+
+fn known() -> MutexGuard<'static, HashMap<Uuid, Secrets>> {
     KNOWN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -28,28 +35,45 @@ impl Drop for Kept {
 /// Shorter ones are parts of ordinary words.
 const SHORTEST: usize = 4;
 
-fn put(secrets: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+/// So much of what a run gets or makes itself is kept, as each piece of its
+/// output is searched for all of it.
+const MOST: usize = 1024 * 1024;
+
+fn sorted(secrets: impl Iterator<Item = String>) -> Arc<[String]> {
     // Programs print them without the end of the line.
-    let more = more.into_iter().map(|secret| secret.trim().to_owned());
-    secrets.extend(more.filter(|secret| secret.len() >= SHORTEST));
+    let secrets = secrets.map(|secret| secret.trim().to_owned());
+    let mut secrets: Vec<_> = secrets.filter(|one| one.len() >= SHORTEST).collect();
     secrets.sort_by(|one, other| other.len().cmp(&one.len()).then_with(|| one.cmp(other)));
     secrets.dedup();
+    secrets.into()
 }
 
 /// Know these secrets of a run until the answer is dropped.
 #[must_use]
 pub(crate) fn keep(run: Uuid, given: Vec<String>) -> Kept {
-    let mut secrets = Vec::new();
-    put(&mut secrets, given);
-    known().insert(run, secrets);
+    let all = sorted(given.into_iter());
+    let is_full = false;
+    known().insert(run, Secrets { all, is_full });
     Kept(run)
 }
 
 /// A run that works got one more, or made it itself.
 pub(crate) fn add(run: Uuid, secret: &str) {
-    if let Some(secrets) = known().get_mut(&run) {
-        put(secrets, [secret.to_owned()]);
+    let mut known = known();
+    let Some(had) = known.get_mut(&run) else {
+        return;
+    };
+    let secret = secret.trim();
+    if had.all.iter().any(|one| one == secret) {
+        return;
     }
+    let size: usize = had.all.iter().map(String::len).sum();
+    if size + secret.len() > MOST {
+        had.is_full = true;
+        return;
+    }
+    let more = std::iter::once(secret.to_owned());
+    had.all = sorted(had.all.iter().cloned().chain(more));
 }
 
 fn replaced(secrets: &[String], text: String) -> String {
@@ -65,14 +89,18 @@ fn replaced(secrets: &[String], text: String) -> String {
 /// This text without the secrets of a run, as far as they are known.
 pub(crate) fn without(run: Uuid, text: String) -> String {
     let secrets = known().get(&run).cloned().unwrap_or_default();
-    replaced(&secrets, text)
+    replaced(&secrets.all, text)
 }
 
 /// What a run wrote, without its secrets and what looks like one. Nothing when
-/// this server does not know them, as it did not start the run.
+/// this server does not know them all, as it did not start the run or there are
+/// too many.
 pub(crate) fn hide(run: Uuid, text: &str) -> Option<String> {
     let secrets = known().get(&run).cloned()?;
-    Some(redact_text(&replaced(&secrets, text.to_owned())))
+    if secrets.is_full {
+        return None;
+    }
+    Some(redact_text(&replaced(&secrets.all, text.to_owned())))
 }
 
 #[cfg(test)]
@@ -103,5 +131,19 @@ mod tests {
         assert_eq!(without(other, said.into()), said);
         drop(kept);
         assert_eq!(hide(run, said), None);
+    }
+
+    #[test]
+    fn a_run_with_too_many_secrets_says_nothing() {
+        let run = Uuid::now_v7();
+        let _kept = keep(run, vec!["plum-tree-42".into()]);
+        let half = MOST / 2;
+        add(run, &"a".repeat(half));
+        // The same again is not more.
+        add(run, &"a".repeat(half));
+        assert!(hide(run, "Hm.").is_some());
+        add(run, &"b".repeat(half));
+        assert_eq!(hide(run, "Hm."), None);
+        assert_eq!(without(run, "plum-tree-42".into()), REDACTED);
     }
 }
