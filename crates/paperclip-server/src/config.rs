@@ -10,6 +10,13 @@ use std::path::PathBuf;
 /// In `PAPERCLIP_HIDDEN_SETTINGS`: companies do not choose the model for short
 /// acknowledgements themselves.
 pub const FAST_RESPONSES_HIDDEN: &str = "company.connections.fastResponses";
+/// There too: nothing is brought in from packages.
+pub const COMPANY_IMPORT_HIDDEN: &str = "company.import";
+/// How large a zip file with a company may be, when nobody says otherwise. A few
+/// times as much is in memory while it is read.
+const IMPORT_ZIP_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Nobody needs more, and it must not overflow when it is multiplied.
+const IMPORT_ZIP_MOST_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Deployment mode. `local_trusted` grants implicit board access on a
 /// loopback bind only; `authenticated` requires real credentials (browser
@@ -162,6 +169,9 @@ pub struct Config {
     /// `PAPERCLIP_ANNOUNCEMENTS_ENABLED`: whether the board shows news of
     /// the maker of the program. On unless it is `false`.
     pub announcements_enabled: bool,
+    /// `PAPERCLIP_IMPORT_ZIP_MAX_BYTES`: how large a zip file with a company
+    /// may be.
+    pub import_zip_max_bytes: usize,
     /// `PAPERCLIP_ANNOUNCEMENTS_FEED_URL`: where those are read.
     pub announcements_feed_url: String,
     /// `PAPERCLIP_GITHUB_WEB_BASE_URL` (W3-01), default
@@ -445,6 +455,11 @@ impl Config {
             .map(|raw| raw.trim().to_owned())
             .unwrap_or_else(|| "https://api.github.com".to_owned());
         let github_token = get("PAPERCLIP_GITHUB_TOKEN").map(|raw| raw.trim().to_owned());
+        let import_zip_max_bytes = get("PAPERCLIP_IMPORT_ZIP_MAX_BYTES")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|most| *most > 0)
+            .and_then(|most| usize::try_from(most.min(IMPORT_ZIP_MOST_BYTES)).ok())
+            .unwrap_or(IMPORT_ZIP_MAX_BYTES);
         let announcements_enabled = get("PAPERCLIP_ANNOUNCEMENTS_ENABLED")
             .is_none_or(|raw| !raw.trim().eq_ignore_ascii_case("false"));
         let announcements_feed_url = get("PAPERCLIP_ANNOUNCEMENTS_FEED_URL")
@@ -482,6 +497,7 @@ impl Config {
                             "instance.plugins" => Some("instance.plugins".to_owned()),
                             // W4-23: who runs the instance chose the model.
                             FAST_RESPONSES_HIDDEN => Some(FAST_RESPONSES_HIDDEN.to_owned()),
+                            COMPANY_IMPORT_HIDDEN => Some(COMPANY_IMPORT_HIDDEN.to_owned()),
                             _ => None,
                         })
                         .collect()
@@ -565,6 +581,7 @@ impl Config {
             github_api_base_url,
             github_token,
             announcements_enabled,
+            import_zip_max_bytes,
             announcements_feed_url,
             github_web_base_url,
             github_web_base_url_set,

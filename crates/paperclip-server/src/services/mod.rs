@@ -43,6 +43,7 @@ pub(crate) mod file_types;
 pub mod github_renewal;
 pub mod heartbeat;
 mod known_models;
+pub(crate) mod import_jobs;
 pub(crate) mod link_previews;
 pub mod live_runs;
 pub mod mcp_app_views;

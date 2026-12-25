@@ -242,6 +242,8 @@ pub struct AppState {
     /// ssrf-guarded client; tests assign a fake after
     /// `AppState::new` (skill_scan injection precedent).
     pub arcade_http: std::sync::Arc<dyn routes_tool_arcade::ArcadeHttp>,
+    /// What is brought in from packages now.
+    pub(crate) imports: std::sync::Arc<services::import_jobs::ImportJobs>,
     /// Who has the plans behind connections looked up now.
     pub plan_looks: services::subscriptions::PlanLooks,
     /// The programs with which people sign in to their plans now.
@@ -368,6 +370,7 @@ impl AppState {
             arcade_http: std::sync::Arc::new(routes_tool_arcade::SsrfArcadeHttp::new(
                 arcade_allow_private,
             )),
+            imports: Default::default(),
             plan_looks: Default::default(),
             sign_ins: Default::default(),
             plan_limits: Default::default(),
@@ -3617,6 +3620,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/exports/preview",
         &["post"],
         "Preview a company export",
+    ),
+    (
+        "/api/companies/import",
+        &["post"],
+        "Bring in a company from a package, also as a new one",
+    ),
+    (
+        "/api/companies/import/preview",
+        &["post"],
+        "Show what a package would bring in",
+    ),
+    (
+        "/api/companies/import/jobs/{jobId}",
+        &["get"],
+        "See what became of an import",
     ),
     (
         "/api/companies/{cid}/imports/preview",

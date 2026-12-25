@@ -1147,8 +1147,20 @@ fn of_kind<'p>(kind: &str, named: &'p [String], paths: &BTreeSet<&'p str>) -> BT
     all.filter(|path| is_named(path, kind)).collect()
 }
 
-/// Read what is in a package. The files have clean paths.
-pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
+/// Only these files, with the one that makes them a package.
+pub(crate) fn only(files: Map<String, Value>, chosen: &BTreeSet<String>) -> Map<String, Value> {
+    let company = company_file(&files).map(str::to_owned);
+    let is_chosen = |path: &String| chosen.contains(path) || Some(path) == company.as_ref();
+    let all = files.into_iter();
+    all.filter(|(path, _)| is_chosen(path)).collect()
+}
+
+/// Read what is in a package. The files have clean paths. Where only some were
+/// chosen, nobody is told that the others are missing.
+pub(crate) fn read(
+    files: &Map<String, Value>,
+    chosen: Option<&BTreeSet<String>>,
+) -> Result<Package, ApiError> {
     let missing = || invalid("Company package is missing COMPANY.md");
     let company_path = company_file(files).ok_or_else(missing)?;
     let said = |path: &str| files.get(path).and_then(Value::as_str);
@@ -1185,7 +1197,9 @@ pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
     });
     let folder = folder_of(company_path);
     let named = named.map(|path| clean_path(&format!("{folder}/{path}")));
-    let named: Vec<String> = named.collect();
+    let is_chosen = |path: &String| chosen.is_none_or(|chosen| chosen.contains(path));
+    let named: Vec<String> = named.filter(is_chosen).collect();
+    let has_company = is_chosen(&company_path.to_owned());
     let [agent_paths, project_paths, task_paths, skill_paths] =
         [AGENT, PROJECT, TASK, SKILL].map(|kind| of_kind(kind, &named, &paths));
 
@@ -1289,12 +1303,12 @@ pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
 
     let name = text(&head["name"]).unwrap_or_else(|| "Imported Company".to_owned());
     let consents = |key: &str| company[key].as_bool().unwrap_or(false);
-    let manifest = json!({
+    let mut manifest = json!({
         "schemaVersion": version,
         "generatedAt": OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default(),
         "source": null,
         "includes": {
-            "company": true,
+            "company": has_company,
             "agents": true,
             "projects": !project_paths.is_empty(),
             "issues": !task_paths.is_empty(),
@@ -1323,6 +1337,9 @@ pub(crate) fn read(files: &Map<String, Value>) -> Result<Package, ApiError> {
         "envInputs": once_each(inputs),
     });
     let warnings = warnings.told();
+    if !has_company {
+        manifest["company"] = Value::Null;
+    }
     Ok(Package { manifest, warnings })
 }
 
@@ -1562,7 +1579,7 @@ routines:
     fn a_package_says_what_is_in_a_company() {
         let files = whole_package();
         assert!(is_package(&files));
-        let Package { manifest, warnings } = read(&files).unwrap();
+        let Package { manifest, warnings } = read(&files, None).unwrap();
         let company = &manifest["company"];
         assert_eq!(company["name"], "Moon Shot");
         assert_eq!(company["requireBoardApprovalForNewAgents"], true);
@@ -1697,7 +1714,7 @@ routines:
 
     #[test]
     fn a_package_that_cannot_be_read_is_refused() {
-        let status = |all: &[(&str, &str)]| read(&files(all)).unwrap_err().status().as_u16();
+        let status = |all: &[(&str, &str)]| read(&files(all), None).unwrap_err().status().as_u16();
         assert_eq!(status(&[("README.md", "x")]), 422);
         let company = ("in/COMPANY.md", "x");
         assert_eq!(
@@ -1706,13 +1723,13 @@ routines:
         );
         let agent = ("in/agents/a/AGENTS.md", "x");
         let runner = "agents:\n  a:\n    adapter:\n      runner: mine";
-        let refused = read(&files(&[company, agent, (".paperclip.yaml", runner)]));
+        let refused = read(&files(&[company, agent, (".paperclip.yaml", runner)]), None);
         let refused = refused.unwrap_err();
         assert_eq!(refused.code(), Some("agent_runner_choice_invalid"));
         let bytes = json!({ "encoding": "base64", "data": "eA==" });
-        assert!(read(&Map::from_iter([(COMPANY.to_owned(), bytes)])).is_err());
+        assert!(read(&Map::from_iter([(COMPANY.to_owned(), bytes)]), None).is_err());
         // One that says nothing of its version is an older one.
-        let old = read(&files(&[company, ("in/tasks/a/TASK.md", "x")])).unwrap();
+        let old = read(&files(&[company, ("in/tasks/a/TASK.md", "x")]), None).unwrap();
         assert_eq!(old.manifest["schemaVersion"], 5);
         assert!(old.warnings[0].contains("predates label"));
     }
@@ -1721,7 +1738,7 @@ routines:
     fn little_does_not_become_too_much() {
         let company = ("COMPANY.md", "x");
         let refused = |all: &[(&str, &str)]| {
-            let err = read(&files(all)).unwrap_err();
+            let err = read(&files(all), None).unwrap_err();
             assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
             err.to_string()
         };
@@ -1745,13 +1762,13 @@ routines:
             let company = (COMPANY.to_owned(), json!("x"));
             Map::from_iter(all.chain([company]))
         };
-        assert!(read(&many(MOST_AGENTS, AGENT)).is_ok());
-        assert!(read(&many(MOST_AGENTS + 1, AGENT)).is_err());
+        assert!(read(&many(MOST_AGENTS, AGENT), None).is_ok());
+        assert!(read(&many(MOST_AGENTS + 1, AGENT), None).is_err());
         // Each skill has those that are below it too.
         let path = |at: usize| (format!("{}{SKILL}", "a/".repeat(at)), json!(""));
         let nested = (0..460).map(path);
         let nested = nested.chain([(COMPANY.to_owned(), json!("x"))]);
-        assert!(read(&Map::from_iter(nested)).is_err());
+        assert!(read(&Map::from_iter(nested), None).is_err());
 
         let keys = |count: usize| {
             let line = |at: usize| format!("        K{at}:\n");
@@ -1759,15 +1776,29 @@ routines:
             format!("agents:\n  a:\n    inputs:\n      env:\n{lines}")
         };
         let agent = ("agents/a/AGENTS.md", "x");
-        let with = |more: &str| read(&files(&[company, agent, (".paperclip.yaml", more)]));
+        let with = |more: &str| read(&files(&[company, agent, (".paperclip.yaml", more)]), None);
         assert!(with(&keys(MOST_INPUTS)).is_ok());
         assert!(with(&keys(MOST_INPUTS + 1)).is_err());
 
         let odd = "      - 1\n".repeat(MOST_WARNINGS + 7);
         let odd = format!("schemaVersion: 7\ntasks:\n  a:\n    comments:\n{odd}");
         let all = files(&[company, ("t/a/TASK.md", "x"), (".paperclip.yaml", &odd)]);
-        let warnings = read(&all).unwrap().warnings;
+        let warnings = read(&all, None).unwrap().warnings;
         assert_eq!(warnings.len(), MOST_WARNINGS + 1);
         assert_eq!(warnings[MOST_WARNINGS], "7 more warnings are left out.");
+    }
+
+    #[test]
+    fn only_what_is_chosen_is_read() {
+        let chosen = ["agents/ada/AGENTS.md", ".paperclip.yaml"];
+        let chosen = BTreeSet::from(chosen.map(str::to_owned));
+        let files = only(whole_package(), &chosen);
+        assert_eq!(files.len(), 3);
+        let Package { manifest, warnings } = read(&files, Some(&chosen)).unwrap();
+        assert_eq!(manifest["company"], Value::Null);
+        assert_eq!(manifest["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["issues"], json!([]));
+        let told = warnings.join("\n");
+        assert!(!told.contains("agent file is missing"), "{told}");
     }
 }
