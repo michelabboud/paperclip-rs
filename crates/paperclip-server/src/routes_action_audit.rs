@@ -16,7 +16,7 @@ use paperclip_db::fmt_time;
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
-use time::{Date, OffsetDateTime};
+use time::{Date, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -61,11 +61,14 @@ fn invalid(what: &str) -> ApiError {
     ApiError::bad_request(format!("Invalid agent action audit query: {what}"))
 }
 
-/// A moment, or the begin of a day.
-fn moment(text: &str) -> Option<OffsetDateTime> {
+/// A moment, or the begin of a day, as it is stored.
+fn moment(text: &str) -> Option<String> {
     let day = format_description!("[year]-[month]-[day]");
     let at = OffsetDateTime::parse(text, &Rfc3339).ok();
-    at.or_else(|| Some(Date::parse(text, &day).ok()?.midnight().assume_utc()))
+    let at = at.or_else(|| Some(Date::parse(text, &day).ok()?.midnight().assume_utc()))?;
+    // Close to the last year there may be none.
+    let at = at.checked_to_offset(UtcOffset::UTC)?;
+    (0..=9999).contains(&at.year()).then(|| fmt_time(at))
 }
 
 fn cursor(entry: &Value) -> String {
@@ -77,9 +80,8 @@ fn cursor(entry: &Value) -> String {
 fn place(cursor: &str) -> Option<(String, String)> {
     let bytes = URL_SAFE_NO_PAD.decode(cursor).ok()?;
     let place: Value = serde_json::from_slice(&bytes).ok()?;
-    let at = OffsetDateTime::parse(place["createdAt"].as_str()?, &Rfc3339).ok()?;
     let id = Uuid::parse_str(place["id"].as_str()?).ok()?;
-    Some((fmt_time(at), id.to_string()))
+    Some((moment(place["createdAt"].as_str()?)?, id.to_string()))
 }
 
 /// Which entries are wanted, and how many at once.
@@ -94,7 +96,7 @@ fn wanted(query: &Said) -> Result<(AuditFilter, usize), ApiError> {
     };
     let at = |key: &str| {
         let at = said(key)?.map(|at| moment(&at).ok_or_else(|| invalid(key)));
-        Ok::<_, ApiError>(at.transpose()?.map(fmt_time))
+        at.transpose()
     };
     let actor_type = said("actorType")?;
     let kinds = ["agent", "user", "system", "plugin"];
@@ -182,7 +184,36 @@ async fn require_right(state: &AppState, actor: &Actor, company: Uuid) -> Result
     Err(ApiError::forbidden(format!("Missing permission: {RIGHT}")))
 }
 
-/// Leave out the details that name a task which the caller may not read.
+/// The ids and the numbers of tasks and cases in a text, as they are stored.
+fn names_in(text: &str, found: &mut BTreeSet<String>) {
+    for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        if let Ok(id) = Uuid::parse_str(word) {
+            found.insert(id.to_string());
+        } else if let Some((key, number)) = word.rsplit_once('-')
+            && !key.is_empty()
+            && !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            found.insert(word.to_uppercase());
+        }
+    }
+}
+
+fn names_of(details: &Value, found: &mut BTreeSet<String>) {
+    match details {
+        Value::String(text) => names_in(text, found),
+        Value::Array(all) => all.iter().for_each(|one| names_of(one, found)),
+        Value::Object(all) => {
+            for (key, value) in all {
+                names_in(key, found);
+                names_of(value, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Leave out the details that name, wherever, what the caller may not see.
 async fn drop_hidden_details(
     state: &AppState,
     actor: &Actor,
@@ -190,18 +221,15 @@ async fn drop_hidden_details(
     entries: &mut [Value],
 ) -> Result<(), ApiError> {
     let named = |entry: &Value| {
-        let keys = ["issueId", "sourceIssueId"].iter();
-        let ids = keys.filter_map(|key| entry["details"][key].as_str());
-        ids.map(str::to_owned).collect::<Vec<_>>()
+        let mut found = BTreeSet::new();
+        names_of(&entry["details"], &mut found);
+        found
     };
-    let ids = entries.iter().flat_map(&named);
-    let ids: BTreeSet<Uuid> = ids.filter_map(|id| id.parse().ok()).collect();
+    let names: BTreeSet<String> = entries.iter().flat_map(named).collect();
     let scope = require_read_scope(actor)?;
-    let readable = state.store.readable_issue_ids(company, &scope, &ids);
-    let readable = readable.await?;
+    let hidden = state.store.hidden_names(company, &scope, &names).await?;
     for entry in entries.iter_mut() {
-        let is_open = |id: &String| id.parse().is_ok_and(|id: Uuid| readable.contains(&id));
-        if !named(entry).iter().all(is_open) {
+        if named(entry).iter().any(|name| hidden.contains(name)) {
             entry["details"] = Value::Null;
         }
     }
@@ -218,12 +246,26 @@ async fn page(
 ) -> Result<(Vec<Value>, Option<String>), ApiError> {
     let store = &state.store;
     let scope = require_read_scope(actor)?;
-    let entries = store.audit_entries(company, filter, &scope, most + 1);
-    let mut entries = entries.await?;
+    let mut entries = Vec::new();
+    let mut filter = filter.clone();
+    // Of skills that are hidden from the caller neither the length of a page
+    // nor its cursor may tell.
+    loop {
+        let read = store.audit_entries(company, &filter, &scope, most + 1);
+        let read = read.await?;
+        let is_last = read.len() <= most;
+        filter.before = read.last().and_then(|entry| place(&cursor(entry)));
+        entries.extend(keep_visible_skills(state, actor, company, read).await?);
+        if is_last || entries.len() > most {
+            break;
+        }
+        if filter.before.is_none() {
+            return Err(ApiError::internal("an entry of the audit has no place"));
+        }
+    }
     let is_more = entries.len() > most;
     entries.truncate(most);
     let next = entries.last().filter(|_| is_more).map(cursor);
-    let mut entries = keep_visible_skills(state, actor, company, entries).await?;
     drop_hidden_details(state, actor, company, &mut entries).await?;
     let entities = store.audit_entities(company, &entries).await?;
     for entry in &mut entries {
@@ -349,7 +391,10 @@ async fn export(
         if count >= MOST_ROWS {
             break true;
         }
-        filter.before = place(&next);
+        let before = place(&next);
+        // Or it would begin again.
+        let before = before.ok_or_else(|| ApiError::internal("an entry of the audit has no place"));
+        filter.before = Some(before?);
     };
     let said = |key: &str| query.get(key);
     let details = json!({
@@ -517,6 +562,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nothing_in_an_entry_names_what_is_hidden() {
+        let w = World::new().await;
+        let open = w.task("Open", "todo", &w.ann, false).await.to_string();
+        let own = w.task("Own", "todo", &w.ann, true).await;
+        let run = w.failed_run(w.writer, Some(own)).await;
+        let own = own.to_string();
+        w.run(
+            "UPDATE issues SET identifier = 'ACM-77' WHERE id = ?",
+            &[&own],
+        )
+        .await;
+        w.run("DELETE FROM activity_log", &[]).await;
+        let run_id: Uuid = run.parse().unwrap();
+        for (action, details) in [
+            ("tree.list", json!({ "cancelledIssueIds": [open, own] })),
+            ("tree.deep", json!({ "a": [{ "b": own }] })),
+            ("tree.key", json!({ (own.as_str()): 1 })),
+            ("tree.text", json!({ "note": "See acm-77." })),
+            ("tree.run", json!({ "runId": run })),
+            ("tree.open", json!({ "ids": [open], "note": "ACM-78" })),
+        ] {
+            w.noted(action, ("issue", &open), None, details).await;
+        }
+        let seen = w.audited(&w.ben, &[]).await.unwrap();
+        assert_eq!(actions(&seen).len(), 6);
+        for item in seen["items"].as_array().unwrap() {
+            let is_open = item["action"] == "tree.open";
+            assert_eq!(item["details"].is_object(), is_open, "{item}");
+        }
+        let seen = w.audited(&w.ann, &[]).await.unwrap();
+        let items = seen["items"].as_array().unwrap();
+        assert!(items.iter().all(|item| item["details"].is_object()));
+
+        // For whom a run was is told by some entries themselves.
+        let ann = board_user_id(&w.ann);
+        w.noted("file.saved", ("agent", "x"), Some(run_id), json!({}))
+            .await;
+        w.run(
+            "UPDATE activity_log SET responsible_user_id = ? WHERE action = 'file.saved'",
+            &[&ann],
+        )
+        .await;
+        let saved = ("action", "file.");
+        let seen = w.audited(&w.ben, &[saved]).await.unwrap();
+        assert_eq!(seen["items"][0]["responsibleUserId"], Value::Null);
+        let asks = [saved, ("responsibleUserId", ann.as_str())];
+        assert!(actions(&w.audited(&w.ben, &asks).await.unwrap()).is_empty());
+        let seen = w.audited(&w.ann, &asks).await.unwrap();
+        assert_eq!(seen["items"][0]["responsibleUserId"], json!(ann));
+        assert!(!w.exported(&w.ben, &[]).await.unwrap().contains(&ann));
+    }
+
+    #[tokio::test]
+    async fn deleted_words_and_hidden_skills_leave_no_trace() {
+        let w = World::new().await;
+        let task = w.task("Open", "todo", &w.ann, false).await.to_string();
+        let comment = Uuid::now_v7().to_string();
+        w.run("DELETE FROM activity_log", &[]).await;
+        w.run(
+            "INSERT INTO issue_comments (id, company_id, issue_id, author_type, body, \
+             created_at, updated_at) VALUES (?, ?, ?, 'user', 'Secret', 'x', 'x')",
+            &[&comment, &w.company.to_string(), &task],
+        )
+        .await;
+        w.noted("issue.one", ("issue", &task), None, json!({}))
+            .await;
+        // Of a skill that is not there nobody is told.
+        for _ in 0..3 {
+            let skill = Uuid::now_v7().to_string();
+            w.noted("skill.x", ("company_skill", &skill), None, json!({}))
+                .await;
+        }
+        w.noted("issue.two", ("issue_comment", &comment), None, json!({}))
+            .await;
+        let one = [("limit", "1")];
+        let first = w.audited(&w.ann, &one).await.unwrap();
+        assert_eq!(first["items"][0]["entity"]["comment"]["excerpt"], "Secret");
+        let next = first["nextCursor"].as_str().unwrap();
+        let rest = [one[0], ("cursor", next)];
+        let rest = w.audited(&w.ann, &rest).await.unwrap();
+        assert_eq!(actions(&rest), ["issue.one"]);
+        assert_eq!(rest["nextCursor"], Value::Null);
+        let skills = [one[0], ("entityType", "company_skill")];
+        let seen = w.audited(&w.ann, &skills).await.unwrap();
+        assert_eq!(
+            (actions(&seen).len(), &seen["nextCursor"]),
+            (0, &Value::Null)
+        );
+        w.run("UPDATE issue_comments SET deleted_at = 'x'", &[])
+            .await;
+        let seen = w.audited(&w.ann, &one).await.unwrap();
+        assert_eq!(seen["items"][0]["entity"]["comment"], Value::Null);
+        assert!(!w.exported(&w.ann, &[]).await.unwrap().contains("Secret"));
+    }
+
+    #[tokio::test]
     async fn entries_are_found_and_exported() {
         let w = World::new().await;
         let task = w.task("=1+1, \"all\"", "todo", &w.ann, false).await;
@@ -552,6 +693,8 @@ mod tests {
             ("actorType", "x"),
             ("actorScope", "x"),
             ("from", "soon"),
+            ("to", "9999-12-31T23:59:59-14:00"),
+            ("from", "0000-01-01T00:00:00+14:00"),
             ("action", ""),
         ] {
             let status = status_of(w.audited(&w.ann, &[said]).await);

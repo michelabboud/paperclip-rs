@@ -1,7 +1,7 @@
 //! The document of one key on many tasks at once (P32; TS
 //! `routes/issue-document-batch.ts`).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use uuid::Uuid;
 
@@ -10,16 +10,17 @@ use super::resource_visibility::{ReadScope, issue_read_condition};
 use super::{Store, StoreResult};
 
 impl Store {
-    /// Those of these tasks that are shown and that `scope` may read.
+    /// Those of these tasks that are shown and that `scope` may read, with
+    /// their projects.
     pub async fn shown_task_ids(
         &self,
         company: Uuid,
         scope: &ReadScope,
         ids: &[Uuid],
-    ) -> StoreResult<HashSet<Uuid>> {
+    ) -> StoreResult<HashMap<Uuid, Option<Uuid>>> {
         let readable = issue_read_condition("i", scope);
         let sql = format!(
-            "SELECT i.id FROM issues i WHERE i.company_id = ? AND i.hidden_at IS NULL \
+            "SELECT i.id, i.project_id FROM issues i WHERE i.company_id = ? AND i.hidden_at IS NULL \
              AND i.id IN ({}) AND {}",
             vec!["?"; ids.len()].join(", "),
             readable.sql
@@ -27,9 +28,12 @@ impl Store {
         let values = std::iter::once(company).chain(ids.iter().copied());
         let values = values.map(|id| id.to_string()).chain(readable.binds);
         let rows = ask!(sql, values).fetch_all(self.pool()).await?;
-        let mut found = HashSet::new();
+        let mut found = HashMap::new();
         for row in &rows {
-            found.insert(super::parse_uuid("id", &super::text(row, "id")?)?);
+            let id = super::parse_uuid("id", &super::text(row, "id")?)?;
+            let project = super::opt_text(row, "project_id")?;
+            let project = project.map(|id| super::parse_uuid("project_id", &id));
+            found.insert(id, project.transpose()?);
         }
         Ok(found)
     }

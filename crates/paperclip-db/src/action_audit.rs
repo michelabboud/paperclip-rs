@@ -2,17 +2,25 @@
 //! `services/agent-action-audit.ts`, `case-activity-source.ts`). Whoever
 //! reads it sees what they may read elsewhere, as in the activity feed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use paperclip_domain::redaction::redact_text;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::automation::ask;
-use super::resource_visibility::{ReadScope, activity_read_condition, shown_run_id};
+use super::resource_visibility::{
+    ReadScope, activity_read_condition, approval_read_condition, case_read_condition,
+    issue_read_condition, project_read_condition, run_read_condition, shown_run_id,
+};
 use super::{Store, StoreResult, opt_text, text};
 
 const MOST_EXCERPT: usize = 280;
+/// So many names are asked for at once.
+const MOST_NAMES: usize = 400;
+/// For whom it was, unless that was in a run which is not shown.
+const PERSON: &str = "CASE WHEN v.in_run IS NULL OR v.run_id IS NOT NULL \
+     THEN COALESCE(v.own_person, r.responsible_user_id) END";
 
 /// What happened to a case is kept with it. Of these kinds nothing is in the
 /// activity log, and of the others something is.
@@ -115,7 +123,7 @@ impl Store {
         most: usize,
     ) -> StoreResult<Vec<Value>> {
         let mut found = Vec::new();
-        // Each part is read by its own index.
+        // Each is read for itself, or the union would be sorted as a whole.
         for source in ["activity_log", EVENTS_OF_CASES] {
             let run = shown_run_id("a", scope);
             let readable = activity_read_condition("a", scope);
@@ -123,10 +131,10 @@ impl Store {
             let mut sql = format!(
                 "SELECT v.id, v.company_id, v.actor_type, v.actor_id, v.action, v.entity_type, \
                    v.entity_id, v.agent_id, v.run_id, v.details, v.created_at, \
-                   COALESCE(v.own_person, r.responsible_user_id) AS person \
+                   {PERSON} AS person \
                  FROM (SELECT a.id, a.company_id, a.actor_type, a.actor_id, a.action, \
                      a.entity_type, a.entity_id, a.agent_id, {} AS run_id, a.details, \
-                     a.created_at, a.responsible_user_id AS own_person \
+                     a.created_at, a.responsible_user_id AS own_person, a.run_id AS in_run \
                    FROM {source} a WHERE a.company_id = ?{wanted} AND {}) v \
                  LEFT JOIN heartbeat_runs r ON r.id = v.run_id AND r.company_id = v.company_id \
                  WHERE TRUE",
@@ -141,7 +149,7 @@ impl Store {
                 binds.push(run.to_string());
             }
             if let Some(person) = &filter.person {
-                sql.push_str(" AND COALESCE(v.own_person, r.responsible_user_id) = ?");
+                sql.push_str(&format!(" AND {PERSON} = ?"));
                 binds.push(person.clone());
             }
             sql.push_str(&format!(
@@ -176,6 +184,85 @@ impl Store {
         Ok(found)
     }
 
+    /// Which of these ids and numbers, as `PAP-7`, stand for something that is
+    /// there and that `scope` may not see.
+    pub async fn hidden_names(
+        &self,
+        company: Uuid,
+        scope: &ReadScope,
+        names: &BTreeSet<String>,
+    ) -> StoreResult<HashSet<String>> {
+        let kinds = [
+            (
+                "issues i",
+                "i.id",
+                "i",
+                "i.identifier",
+                issue_read_condition("i", scope),
+            ),
+            (
+                "cases c",
+                "c.id",
+                "c",
+                "c.identifier",
+                case_read_condition("c", scope),
+            ),
+            (
+                "projects p",
+                "p.id",
+                "p",
+                "NULL",
+                project_read_condition("p", scope),
+            ),
+            (
+                "heartbeat_runs hr",
+                "hr.id",
+                "hr",
+                "NULL",
+                run_read_condition("hr", scope),
+            ),
+            (
+                "approvals a",
+                "a.id",
+                "a",
+                "NULL",
+                approval_read_condition("a", scope),
+            ),
+            (
+                "issue_tree_holds h JOIN issues i ON i.id = h.root_issue_id",
+                "h.id",
+                "h",
+                "NULL",
+                issue_read_condition("i", scope),
+            ),
+        ];
+        let names: Vec<&String> = names.iter().collect();
+        let mut found = HashSet::new();
+        for names in names.chunks(MOST_NAMES) {
+            let marks = vec!["?"; names.len()].join(", ");
+            for (table, id, of, number, readable) in &kinds {
+                let mut wanted = format!("{id} IN ({marks})");
+                let mut binds = vec![company.to_string()];
+                binds.extend(names.iter().map(|name| (*name).clone()));
+                if *number != "NULL" {
+                    wanted = format!("({wanted} OR {number} IN ({marks}))");
+                    binds.extend(names.iter().map(|name| (*name).clone()));
+                }
+                binds.extend(readable.binds.iter().cloned());
+                let sql = format!(
+                    "SELECT {id} AS id, {number} AS number FROM {table} \
+                     WHERE {of}.company_id = ? AND {wanted} AND NOT COALESCE({}, FALSE)",
+                    readable.sql
+                );
+                for row in ask!(sql, binds).fetch_all(self.pool()).await? {
+                    found.insert(text(&row, "id")?);
+                    found.extend(opt_text(&row, "number")?);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Names of the tasks, comments, documents and cases that readable entries
     /// are about.
     pub async fn audit_entities(&self, company: Uuid, entries: &[Value]) -> StoreResult<Entities> {
@@ -189,7 +276,8 @@ impl Store {
             (
                 "issue_comment",
                 format!(
-                    "SELECT x.id, {task}, x.body AS said FROM issue_comments x \
+                    "SELECT x.id, {task}, CASE WHEN x.deleted_at IS NULL THEN x.body END AS said \
+                     FROM issue_comments x \
                      JOIN issues i ON i.id = x.issue_id WHERE x.id"
                 ),
             ),
@@ -237,9 +325,11 @@ impl Store {
                 let mut entity = json!({ "issue": named, "comment": null, "document": null });
                 match kind {
                     "case" => entity = json!({ "case": named }),
+                    // The words of a comment that was deleted are still there.
                     "issue_comment" => {
-                        let start = excerpt(&said.unwrap_or_default());
-                        entity["comment"] = json!({ "id": id, "excerpt": start });
+                        let start = said.map(|said| excerpt(&said));
+                        let comment = start.map(|start| json!({ "id": id, "excerpt": start }));
+                        entity["comment"] = comment.unwrap_or_default();
                     }
                     "issue_document" => entity["document"] = json!({ "id": id, "key": said }),
                     _ => {}

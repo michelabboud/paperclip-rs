@@ -16,11 +16,13 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_issue_summaries::read_agent_boundary;
 use crate::routes_issues::board_user_id;
 use crate::routes_mcp4::{normalize_key, read_documents_of, trust_forbidden};
 use crate::services::authorization::require_read_scope;
 use crate::services::trust_preset::{
-    Exposure, IssueTrustContext, is_low_trust_quarantined, reader_exposure, redact_document_value,
+    Exposure, IssueTrustContext, is_issue_within_low_trust_boundary, is_low_trust_quarantined,
+    reader_exposure, redact_document_value,
 };
 
 const MOST_TASKS: usize = 200;
@@ -134,6 +136,7 @@ async fn documents(
     }
     let company = Uuid::parse_str(&company).map_err(|_| ApiError::resource_not_found())?;
     actor.require_company(company)?;
+    let boundary = read_agent_boundary(&state.store, &actor, company).await?;
     let (key, ids, with_body) = wanted(&query)?;
     let caller = match &actor {
         Actor::Agent { agent_id, .. } => format!("agent:{agent_id}"),
@@ -149,7 +152,15 @@ async fn documents(
     let store = &state.store;
     let scope = require_read_scope(&actor)?;
     let shown = store.shown_task_ids(company, &scope, &ids).await?;
-    let ids: Vec<Uuid> = ids.into_iter().filter(|id| shown.contains(id)).collect();
+    // What is outside the boundary of an agent is not there for it.
+    let is_within = |id: &Uuid| {
+        shown.get(id).is_some_and(|project| {
+            boundary.as_ref().is_none_or(|boundary| {
+                is_issue_within_low_trust_boundary(boundary, company, *id, *project)
+            })
+        })
+    };
+    let ids: Vec<Uuid> = ids.into_iter().filter(is_within).collect();
     let mut found = HashMap::new();
     if !ids.is_empty() {
         // None of them is read before all of them fit.
@@ -271,6 +282,24 @@ mod tests {
         let (_, seen) = w.plans_of(&agent, &ids, &[]).await;
         assert!(!seen.to_string().contains("Obey me"));
         assert!(seen.to_string().contains("Do "));
+        // One kept to a task gets the documents of that task.
+        let boundary = json!({
+            "trustPreset": "low_trust_review",
+            "authorizationPolicy": { "trustBoundary": {
+                "mode": "low_trust_review", "companyId": w.company, "rootIssueId": open,
+            }},
+        });
+        w.run(
+            "UPDATE agents SET permissions = ? WHERE id = ?",
+            &[&boundary.to_string(), &w.writer.to_string()],
+        )
+        .await;
+        let (_, seen) = w.plans_of(&agent, &ids, &[]).await;
+        assert_eq!(seen["items"].as_array().unwrap().len(), 1);
+        assert_eq!(seen["items"][0]["issueId"], json!(open));
+        // One without trust that is kept to nothing gets none.
+        w.distrust().await;
+        assert_eq!(w.plans_of(&agent, &ids, &[]).await.0, 403);
         let (_, seen) = w.plans_of(&w.ann, &ids, &[("includeBody", "false")]).await;
         let document = &seen["items"][2]["document"];
         assert_eq!(document["title"], "Plan");

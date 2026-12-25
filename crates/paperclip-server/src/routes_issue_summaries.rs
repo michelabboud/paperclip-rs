@@ -816,7 +816,9 @@ fn internal_error() -> ApiError {
     ApiError::internal("internal server error")
 }
 
-async fn read_agent_boundary(
+/// The part of the company an agent is kept to, if any. One without trust
+/// that has none is refused.
+pub(crate) async fn read_agent_boundary(
     store: &Store,
     actor: &Actor,
     cid: Uuid,

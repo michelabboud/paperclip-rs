@@ -26,11 +26,13 @@ No table. TS: `routes/activity.ts`, `services/agent-action-audit.ts`, `services/
 
 - **Q-a** The original shows entries on private tasks, with title, excerpt and details, to everybody with the right,
   which each operator has. Here the audit follows the rule of the activity feed.
-- **Q-b** The details of an entry that names a task which cannot be read are left out.
+- **Q-b** The details of an entry are left out when they name, under whatever key, a task, case, project, run,
+  approval or stop of a tree that the reader may not see.
 - **Q-c** An agent gets no excerpts of comments.
 - **Q-d** The feed and the audit now also judge entries about comments, documents of tasks, routines and their runs.
   An entry about a routine that is gone is not shown.
 - **Q-e** An empty filter is an error (the original takes some as none).
+- **Q-g** Members with read-only access see neither the audit nor the feed.
 - **Q-f** That a run read the documents of its child tasks is not recorded, as nothing here uses it.
 
 Tests: `routes_action_audit.rs`, `routes_task_documents.rs`.
