@@ -1,0 +1,44 @@
+# W4-16 Status cards
+
+Status: next, written 2026-12-25. Eight writing operations, and the four reads of W4-11 and W4-12, whose briefs stay the
+contract for what they answer. TS: `routes/status-cards.ts`, `services/status-cards.ts` and
+`services/status-card-*.ts`. Follows W4-28.
+
+What it is: somebody writes in plain words what they want to follow, and gets a card with a short text on how it
+stands. The Summarizer, or an agent chosen for the card, first turns the words into saved searches and then writes the
+text. The card is written again by hand, at an interval, or when the tasks that it watches change. All of it is off
+until an administrator turns on `enableStatusCards`.
+
+## Threat sketch
+
+- A card tells people of tasks they may not read. The server looks for the tasks of a card as somebody who may read
+  only what is open to the whole company. What became private since then hides the texts that were written with it.
+- An agent makes cards without end, or changes those of others. It has at most twenty, and only its own.
+- Another agent, or an earlier run, writes the searches or the text. Only the agent of the task that the card waits for
+  may, from the run that works on it.
+- A prompt or a title gives the writing agent orders. Both are handed over marked as data, as in TS.
+- A card that writes itself again costs money. The cap on tokens per day, the most updates per hour, the wait after a
+  change and the hours of the day hold before a task is made.
+
+## Steps
+
+1. **Rules.** When a card is due, what changed, whether to patch or to write anew: functions without a database.
+2. **Cards.** Tables, making, changing, archiving and deleting one, the four reads, the trial run of the searches.
+3. **Writing.** Asking for searches and texts, saving them, and noticing a task that ended without either.
+4. **By itself.** The interval and the changes. Deep review over steps 2 to 4.
+
+## Decisions
+
+- **C-1. A card watches open tasks only.** In TS the server searches with every right, puts what it finds in a task that
+  the company can read, and hides the text later from those who may read less.
+- **C-2. Each version keeps the tasks it was written from.** It is hidden from whoever may not read one of them now. A
+  deleted one does not count, as it was open when the version was written.
+- **C-3. The task, the claim, the entry in the history and the wake-up are saved together.** TS saves them one by one
+  and cleans up after a failure. A new card without a working agent is refused, and none is left behind, as in TS.
+- **C-4. A change is noticed by looking, not by a message from each place that changes a task.** TS sends one from
+  about forty places. A reactive card is looked at when a task or a comment of the company changed since the last time,
+  at most every fifteen seconds, and every five minutes in any case, for what drops out by its age or is deleted.
+- **C-5. A task that ended is noticed when the card is read and before it is used.** TS does it where the task changes.
+- **C-6. The reason of a failure does not name the task.** In TS it has its title.
+- **C-7. The tie between a card and its task, and what the task is for, are kept in the database**, not read back from
+  the description of the task, which people can edit.
