@@ -690,16 +690,18 @@ pub(crate) mod tests {
                 decide_by: Some(Some(when.to_owned())),
                 snoozed_until: None,
             };
-            let done = store.change_decision_triage(w.company, &source(id), &patch, &by);
+            let source = source(id);
+            let done = store.change_decision_triage(w.company, &source, &patch, &by);
             done.await.unwrap();
         }
         let patch = TriagePatch {
             decide_by: None,
             snoozed_until: Some(Some(fmt_time(now() + Duration::days(1)))),
         };
-        let done = store.change_decision_triage(w.company, &source(&ids[0]), &patch, &by);
+        let (first, second) = (source(&ids[0]), source(&ids[1]));
+        let done = store.change_decision_triage(w.company, &first, &patch, &by);
         done.await.unwrap();
-        let done = store.shelve_source(w.company, &source(&ids[1]), Shelf::Archive, &by);
+        let done = store.shelve_source(w.company, &second, Shelf::Archive, &by);
         done.await.unwrap();
         let sorted = w.feed(&w.ann, &[("sort", "decide")]).await.unwrap();
         assert_eq!(titles_in(&sorted), ["5", "3", "4"]);
