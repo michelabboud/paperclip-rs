@@ -84,6 +84,42 @@ pub struct Before {
 }
 
 impl Before {
+    /// With good places for links that are put later, which may be in any order.
+    /// Those that are part of no loop lead the right way from the beginning.
+    pub fn along<T: AsRef<str>>(links: &[(T, T)]) -> Self {
+        let mut all = Self::default();
+        let mut later: Vec<Vec<usize>> = Vec::new();
+        for (first, then) in links {
+            let (first, then) = (first.as_ref(), then.as_ref());
+            let (first, then) = (all.number(first, true), all.number(then, false));
+            later.resize_with(all.places.len(), Vec::new);
+            later[first].push(then);
+        }
+        // Whatever leads nowhere new is the last of what has no place yet.
+        let mut seen = vec![false; later.len()];
+        let mut place = i64::try_from(later.len()).unwrap_or(i64::MAX);
+        all.ends = (0, place + 1);
+        for start in 0..later.len() {
+            let mut way = Vec::new();
+            if !std::mem::replace(&mut seen[start], true) {
+                way.push((start, 0));
+            }
+            while let Some((one, at)) = way.last_mut() {
+                if let Some(next) = later[*one].get(*at).copied() {
+                    *at += 1;
+                    if !std::mem::replace(&mut seen[next], true) {
+                        way.push((next, 0));
+                    }
+                } else {
+                    all.places[*one] = place;
+                    place -= 1;
+                    way.pop();
+                }
+            }
+        }
+        all
+    }
+
     /// What is new gets a place at one end. There its first link leads the right
     /// way, also when a long chain is told from its end.
     fn number(&mut self, of: &str, is_first: bool) -> usize {
@@ -221,20 +257,80 @@ mod tests {
         assert!(long.steps < 100_000);
     }
 
-    /// The same as following all links each time.
     #[test]
-    fn it_agrees_with_the_simple_way() {
+    fn the_order_of_the_links_does_not_matter() {
+        let mut any = random();
+        let mut mixed = |mut links: Vec<(String, String)>| {
+            for at in (1..links.len()).rev() {
+                links.swap(at, any(at as u64 + 1) as usize);
+            }
+            links
+        };
+        // One long chain, of which every second link is told first.
+        let name = |at: usize| {
+            format!(
+                "{}-{at}",
+                if at.is_multiple_of(2) {
+                    "design"
+                } else {
+                    "build"
+                }
+            )
+        };
+        let mut chain: Vec<_> = (0..20_000).map(|at| (name(at), name(at + 1))).collect();
+        chain.sort_by(|(_, one), (_, other)| one.cmp(other));
+        // Many layers, in which each waits for five of the layer before it.
+        let task = |layer: usize, at: usize| format!("{layer}-{}", at % 50);
+        let mut layers = Vec::new();
+        for layer in 1..200 {
+            for at in 0..50 {
+                let prior = (0..5).map(|more| task(layer - 1, at * 7 + more * 11));
+                layers.extend(prior.map(|first| (first, task(layer, at))));
+            }
+        }
+        let mut with_loop = layers.clone();
+        with_loop.push((task(150, 1), task(20, 1)));
+        let all = [
+            (chain, true),
+            (mixed(layers), true),
+            (mixed(with_loop), false),
+        ];
+        for (links, are_fine) in all {
+            let mut before = Before::along(&links);
+            let mut refused = 0;
+            for (first, then) in &links {
+                refused += usize::from(!before.put(first, then).unwrap());
+            }
+            assert_eq!(refused == 0, are_fine);
+            assert!(before.steps < 1_000_000, "{}", before.steps);
+        }
+    }
+
+    /// Numbers below one that is given, always the same ones.
+    fn random() -> impl FnMut(u64) -> u64 {
         let mut state = 7_u64;
-        let mut any = |below: u64| {
+        move |below| {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
             (state >> 33) % below
-        };
-        for _ in 0..50 {
-            let (mut before, mut simple) = (Before::default(), Vec::new());
-            for _ in 0..60 {
-                let (first, then) = (any(12), any(12));
+        }
+    }
+
+    /// The same as following all links each time.
+    #[test]
+    fn it_agrees_with_the_simple_way() {
+        let mut any = random();
+        for round in 0..100 {
+            let links: Vec<_> = (0..60).map(|_| (any(12), any(12))).collect();
+            let names = links.iter();
+            let names: Vec<_> = names
+                .map(|(one, two)| (one.to_string(), two.to_string()))
+                .collect();
+            // Also when some of them are not known from the beginning.
+            let mut before = Before::along(&names[..[0, 30, 60][round % 3]]);
+            let mut simple = Vec::new();
+            for (first, then) in links {
                 let mut open = vec![then];
                 let mut seen = HashSet::new();
                 while let Some(one) = open.pop() {
