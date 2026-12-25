@@ -816,7 +816,6 @@ fn attachment_id_of(metadata: &Value) -> Result<Uuid, ApiError> {
 /// (W2-05 step 5). Returns the attachment id when triggered.
 async fn canonicalize_attachment(
     state: &AppState,
-    actor: &Actor,
     issue: &Issue,
     fields: &mut Map<String, Value>,
     existing: Option<&Value>,
@@ -1653,7 +1652,7 @@ async fn create_work_product(
         "sourceTrust".to_owned(),
         write_trust.source_trust.clone().unwrap_or(Value::Null),
     );
-    canonicalize_attachment(&state, &actor, &issue, &mut fields, None, true).await?;
+    canonicalize_attachment(&state, &issue, &mut fields, None, true).await?;
     enrich_post_diff(
         &state,
         &issue,
@@ -1737,7 +1736,7 @@ async fn patch_work_product(
             write_trust.source_trust.clone().unwrap_or(Value::Null)
         };
     fields.insert("sourceTrust".to_owned(), effective_trust.clone());
-    canonicalize_attachment(&state, &actor, &issue, &mut fields, Some(&existing), false).await?;
+    canonicalize_attachment(&state, &issue, &mut fields, Some(&existing), false).await?;
     let touched_review = {
         let keys = ["type", "provider", "metadata", "title", "createdByRunId"];
         keys.iter().any(|key| fields.contains_key(*key)) || effective_trust != existing_trust
@@ -1830,7 +1829,7 @@ async fn review_document(
     let attachment_id = attachment_id_of(&metadata).map_err(|_| {
         ApiError::validation("Work product is not an attachment-backed Paperclip artifact")
     })?;
-    let found = find_work_product_attachment(&state, &actor, &issue, attachment_id).await?;
+    let found = find_work_product_attachment(&state, &issue, attachment_id).await?;
     let Some(found) = found else {
         return Err(ApiError::validation(
             "Work product attachment must reference an attachment on the same issue",
