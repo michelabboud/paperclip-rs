@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Programs answer on tasks, also only if nothing was said since, and change
+  labels of tasks, also only from what they expect.
 - Programs can wait for what happens in channels, or follow it as a stream, and
   go on where they were.
 - Programs and people file posts and tasks in channels, which can be closed to

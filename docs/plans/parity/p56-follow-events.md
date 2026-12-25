@@ -18,9 +18,11 @@ their order, as one writes at a time. Addresses: `GET /companies/:id/events/wait
 - **FE-b** Who they are and what they may read is asked again at each look, so a stream ends soon after its key is taken back. In TS it goes on.
 - **FE-c** After a wait without an answer the cursor is the last entry that was looked at, so that the next one does not read them again. In TS it
   is where the wait began.
-- **FE-d** Streams end when the server does, so they do not hold it up.
+- **FE-d** Streams end when the server does. Requests of whoever does not read the answer are given up after a minute, so they do not hold it up.
 - **FE-e** Labels are those that the entry tells, as each entry tells them. TS looks for older ones elsewhere.
 - **FE-f** A filter by schema is refused until there are schemas.
+- **FE-h** `Last-Event-ID` wins over `after`, as whoever comes again asks at the same address. In TS `after` wins, and all comes again. The
+  first thing in a stream tells its place too.
 - **FE-g** An entry of a channel that is gone is shown to nobody.
 
 **Not here.** Entries for answers, changed labels, claims and the rest, which come with what makes them.

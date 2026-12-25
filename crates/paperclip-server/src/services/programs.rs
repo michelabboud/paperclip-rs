@@ -20,7 +20,7 @@ use crate::routes_issues::board_user_id;
 
 /// The addresses for programs, which are the only ones that a limited key gets
 /// to. Each of them asks for a [`Caller`] and says what it does.
-const FOR_PROGRAMS: [(Method, &str); 15] = [
+const FOR_PROGRAMS: [(Method, &str); 17] = [
     (Method::GET, "/api/whoami"),
     (Method::GET, "/api/companies/resolve-default"),
     (Method::POST, "/api/companies/{}/agents/connect"),
@@ -36,6 +36,8 @@ const FOR_PROGRAMS: [(Method, &str); 15] = [
     (Method::GET, "/api/companies/{}/channels/threads"),
     (Method::GET, "/api/companies/{}/events/wait"),
     (Method::GET, "/api/companies/{}/events/stream"),
+    (Method::POST, "/api/issues/{}/comments"),
+    (Method::PATCH, "/api/issues/{}/kv-labels"),
 ];
 
 pub(crate) fn is_for_programs(method: &Method, path: &str) -> bool {
@@ -168,6 +170,13 @@ impl Program {
         self.scopes.as_ref().is_none_or(|all| all.allows(action))
     }
 
+    /// Whether it is not limited to some channels.
+    pub(crate) fn is_everywhere(&self) -> bool {
+        self.scopes
+            .as_ref()
+            .is_none_or(|all| all.channels.is_none())
+    }
+
     pub(crate) fn may_use(&self, channel: &str) -> bool {
         (self.scopes.as_ref()).is_none_or(|all| all.allows_channel(channel))
     }
@@ -217,6 +226,15 @@ pub(crate) async fn agent_named(
 }
 
 impl Caller {
+    /// Whether it says or is limited to something that only programs are.
+    pub(crate) fn is_program(&self) -> bool {
+        let limits = &self.limits;
+        self.profile.is_some()
+            || self.asks.is_some()
+            || limits.profile.is_some()
+            || limits.scopes.is_some()
+    }
+
     /// Who this is in a company, if it may do this there. None is only to be
     /// told who it is.
     pub(crate) async fn known(

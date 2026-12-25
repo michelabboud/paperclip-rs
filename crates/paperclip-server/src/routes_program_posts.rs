@@ -378,13 +378,26 @@ fn reply_view(task: &ProgramTask, reply: &Reply, last: i64) -> Value {
         "authorType": kind,
         "authorUserId": reply.author_user,
         "authorAgentId": reply.author_agent,
-        "actorProfile": null,
-        "kvLabels": {},
+        "actorProfile": reply.profile,
+        "kvLabels": reply.labels,
         "blocks": [],
-        "internal": false,
+        "internal": reply.is_internal,
         "cursor": event_cursor(task.seq.unwrap_or(last)),
         "createdAt": reply.created_at,
     })
+}
+
+/// One answer on a task, as programs see it.
+pub(crate) async fn answer_view(
+    state: &AppState,
+    company: Uuid,
+    task: Uuid,
+    id: Uuid,
+) -> Result<Value, ApiError> {
+    let reply = state.store.task_reply(task, id).await?;
+    let task = state.store.program_task(company, task).await?;
+    let last = state.store.last_event(company).await?;
+    Ok(reply_view(&task, &reply, last))
 }
 
 /// What was asked, where a name can come several times.
@@ -784,7 +797,7 @@ mod tests {
         let page = w.threads_in(&key, "channel=ab").await.1;
         assert_eq!(page["items"][0]["replyCount"], 2);
         assert_eq!(page["items"][0]["latestReply"]["body"], "Second");
-        assert_eq!(page["cursor"], "evt_5");
+        assert_eq!(page["cursor"], "evt_7");
     }
 
     #[tokio::test]

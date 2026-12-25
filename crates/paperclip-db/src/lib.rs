@@ -806,6 +806,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0166_board_events",
         include_str!("../migrations/0166_board_events.sql"),
     ),
+    (
+        "0167_program_answers",
+        include_str!("../migrations/0167_program_answers.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -1684,6 +1688,8 @@ pub struct NewComment<'a> {
     pub on_behalf_of: Option<&'a str>,
     /// Attachments of the task that belong to the comment.
     pub files: &'a [Uuid],
+    /// What a program says with it.
+    pub program: Option<&'a board_events::ProgramComment>,
 }
 
 /// Who makes a task, from verified credentials (W2-17). People act for
@@ -5441,13 +5447,21 @@ impl Store {
             (None, Some(_)) => "user",
             (None, None) => "system",
         };
+        if let Some(after) = new.program.and_then(|program| program.after) {
+            board_events::nothing_since_on(conn, new.issue, after).await?;
+        }
+        let labels = new.program.map_or_else(
+            || "{}".to_owned(),
+            |program| serde_json::json!(program.labels).to_string(),
+        );
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_user_id, \
              author_type, created_by_run_id, client_request_id, body, source_trust, \
-             on_behalf_of_user_id, conversation_session_generation, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+             on_behalf_of_user_id, conversation_session_generation, created_at, updated_at, \
+             kv_labels, actor_profile, no_sync) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(new.company.to_string())
@@ -5462,6 +5476,9 @@ impl Store {
         .bind(new.on_behalf_of)
         .bind(&stamp)
         .bind(&stamp)
+        .bind(labels)
+        .bind(new.program.and_then(|program| program.actor.profile.clone()))
+        .bind(i64::from(new.program.is_some_and(|program| program.is_internal)))
         .execute(&mut *conn)
         .await
         .map_err(|e| match e {
@@ -5478,6 +5495,7 @@ impl Store {
         };
         let place = (new.company, new.issue, id);
         attachments::give_to_comment_on(conn, place, new.files, &by).await?;
+        board_events::tell_comment_on(conn, new, id).await?;
         Ok(id)
     }
 
@@ -5552,6 +5570,7 @@ impl Store {
             source_trust,
             on_behalf_of: on_behalf_of_user_id,
             files: &[],
+            program: None,
         })
         .await
     }
@@ -17307,6 +17326,7 @@ impl Store {
         let (comment, when) = (id.to_string(), fmt_time(now()));
         decision_training::forget_comment_on(&mut tx, &company, &comment, &when).await?;
         feedback_votes::forget_comment_on(&mut tx, &company, &comment).await?;
+        board_events::retell_comment_on(&mut tx, id, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -22224,7 +22244,7 @@ impl Store {
         token_hash: &str,
     ) -> StoreResult<Option<(Uuid, User, OffsetDateTime)>> {
         let row = sqlx::query(
-            "SELECT id, user_id, expires_at FROM sessions \
+            "SELECT id, user_id, expires_at, last_used_at FROM sessions \
              WHERE token_hash = ? AND expires_at > ?",
         )
         .bind(token_hash)
@@ -22235,11 +22255,15 @@ impl Store {
         let session_id = parse_uuid("id", &text(&row, "id")?)?;
         let user_id = parse_uuid("user_id", &text(&row, "user_id")?)?;
         let expires_at = parse_time("expires_at", &text(&row, "expires_at")?)?;
-        let _ = sqlx::query("UPDATE sessions SET last_used_at = ? WHERE id = ?")
-            .bind(fmt_time(now()))
-            .bind(session_id.to_string())
-            .execute(&self.pool)
-            .await;
+        // Not each time, as who follows something is asked for often.
+        let recently = fmt_time(now() - time::Duration::minutes(1));
+        if opt_text(&row, "last_used_at")?.is_none_or(|last| last < recently) {
+            let _ = sqlx::query("UPDATE sessions SET last_used_at = ? WHERE id = ?")
+                .bind(fmt_time(now()))
+                .bind(session_id.to_string())
+                .execute(&self.pool)
+                .await;
+        }
         let user = match self.get_user(user_id).await {
             Ok(user) => user,
             Err(StoreError::NotFound(_)) => return Ok(None),

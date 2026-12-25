@@ -91,13 +91,11 @@ async fn wait(
         if let Some(first) = page.events.first() {
             return Ok(Json(event_view(company, first)).into_response());
         }
-        if !page.is_end {
-            continue;
-        }
         let is_over = tokio::select! {
             biased;
             () = ends.cancelled() => true,
             () = tokio::time::sleep_until(until) => true,
+            () = std::future::ready(()), if !page.is_end => false,
             () = follower.rung() => false,
         };
         if is_over {
@@ -122,7 +120,9 @@ impl Streamed {
     async fn next(&mut self) -> Option<Event> {
         if !self.has_begun {
             self.has_begun = true;
-            return Some(Event::default().comment("connected"));
+            // With their place, for when they come again before anything came.
+            let place = event_cursor(self.follower.seen);
+            return Some(Event::default().id(place).comment("connected"));
         }
         loop {
             if self.ends.is_cancelled() {
@@ -160,14 +160,14 @@ async fn follow(
     let company = path_uuid(&company)?;
     let mut query = asked(query);
     let (parts, _) = request.into_parts();
-    let is_said = |all: &Vec<String>| all.iter().any(|after| !after.trim().is_empty());
-    if !query.get("after").is_some_and(is_said)
-        && let Some(last) = parts.headers.get("last-event-id")
-    {
+    // Who comes again asks at the same address, but is further by now.
+    if let Some(last) = parts.headers.get("last-event-id") {
         let last = last
             .to_str()
             .map_err(|_| wrong("Last-Event-ID is not text"))?;
-        query.insert("after".to_owned(), vec![last.to_owned()]);
+        if !last.trim().is_empty() {
+            query.insert("after".to_owned(), vec![last.to_owned()]);
+        }
     }
     let ends = state.shutdown.clone();
     let streamed = Streamed {
@@ -253,7 +253,9 @@ mod tests {
             assert_eq!(answer.status(), StatusCode::OK);
             assert_eq!(answer.headers()["content-type"], "text/event-stream");
             let mut stream = answer.into_body().into_data_stream();
-            assert_eq!(next(&mut stream).await.unwrap(), ": connected\n\n");
+            let begin = next(&mut stream).await.unwrap();
+            assert!(begin.starts_with("id: evt_"), "{begin}");
+            assert!(begin.ends_with(": connected\n\n"), "{begin}");
             stream
         }
     }
@@ -338,7 +340,7 @@ mod tests {
         }
 
         // And they are woken by what comes.
-        let waits = p.waits(ann, "channel=new&timeout=20s");
+        let waits = p.waits(ann, "channel=new&after=evt_4&timeout=20s");
         let posts = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
             p.posts(json!({ "channel": "a", "title": "Not this" }))
@@ -397,7 +399,7 @@ mod tests {
         let p = Place::new().await;
         p.posts(json!({ "channel": "a", "title": "One" })).await;
         p.posts(json!({ "channel": "a", "title": "Two" })).await;
-        let mut stream = p.stream(&p.ben, "channel=a", "evt_1").await;
+        let mut stream = p.stream(&p.ben, "channel=a&after=evt_0", "evt_1").await;
         let two = next(&mut stream).await.unwrap();
         assert!(
             two.starts_with("id: evt_2\nevent: thread.posted\ndata: {"),
@@ -435,7 +437,11 @@ mod tests {
         .await;
         assert_eq!(p.first(&p.ann, "after=evt_0&mentions=x").await, 0);
         p.posts(json!({ "channel": "a", "title": "@x" })).await;
-        assert_eq!(p.first(&p.ann, "after=evt_0&mentions=x").await, 451);
+        let found = p.waits(&p.ann, "after=evt_0&mentions=x&timeout=20s").await;
+        assert_eq!(found.1["seq"], 451);
+        // Who has no time is told how far it got.
+        assert_eq!(p.first(&p.ann, "after=evt_0&mentions=x").await, 0);
+        assert_eq!(p.first(&p.ann, "after=evt_400&mentions=x").await, 451);
         let store = &p.w.state.store;
         let scope = paperclip_db::resource_visibility::ReadScope::User(Uuid::new_v4().to_string());
         let all = paperclip_db::board_events::EventQuery::default();

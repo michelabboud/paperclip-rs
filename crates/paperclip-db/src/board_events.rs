@@ -2,19 +2,25 @@
 //! `services/headless-board-events-write.ts`). An entry is saved with what it is
 //! about, so that whoever follows the numbers misses nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use paperclip_domain::now;
-use serde_json::Value;
+use paperclip_domain::redaction::{redact_text, redact_value};
+use serde_json::{Value, json};
 use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
 use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, channel_read_condition};
-use super::{Store, StoreResult, fmt_time, int, json_text, opt_text, parse_uuid, text};
+use super::{
+    NewComment, Store, StoreError, StoreResult, fmt_time, int, json_text, opt_text, parse_uuid,
+    text,
+};
 
 /// So many entries are looked at in one go.
 const ONE_LOOK: i64 = 200;
+/// So much of a text is told in the log.
+const MOST_TOLD: usize = 4000;
 
 /// Who did something, as programs are told.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -29,7 +35,7 @@ pub struct EventActor {
 
 pub(crate) struct NewEvent<'a> {
     pub kind: &'static str,
-    pub channel: (Uuid, &'a str),
+    pub channel: Option<(Uuid, &'a str)>,
     pub task: (Uuid, &'a str),
     pub payload: Value,
 }
@@ -61,8 +67,8 @@ pub(crate) async fn append_on(
     )
     .bind(company.to_string())
     .bind(event.kind)
-    .bind(event.channel.0.to_string())
-    .bind(event.channel.1.to_owned())
+    .bind(event.channel.map(|channel| channel.0.to_string()))
+    .bind(event.channel.map(|channel| channel.1.to_owned()))
     .bind(event.task.0.to_string())
     .bind(event.task.1.to_owned())
     .bind(if by.is_agent { "agent" } else { "user" })
@@ -73,6 +79,194 @@ pub(crate) async fn append_on(
     .bind(fmt_time(now()))
     .fetch_one(conn)
     .await?)
+}
+
+/// How much of a text is told, without the keys in it.
+pub(crate) fn told(text: &str) -> String {
+    redact_text(text).chars().take(MOST_TOLD).collect()
+}
+
+/// The last answer that somebody has seen, when they answer only if none came
+/// since. None is that there was none.
+pub type SeenAnswer = Option<Uuid>;
+
+/// What a program says with a comment.
+#[derive(Debug, Clone, Default)]
+pub struct ProgramComment {
+    pub actor: EventActor,
+    pub labels: BTreeMap<String, String>,
+    /// It is not to be passed on to other places.
+    pub is_internal: bool,
+    pub after: Option<SeenAnswer>,
+}
+
+/// The name of the error when an answer came since, which tells its id.
+pub const ANSWERED_SINCE: &str = "after";
+
+pub(crate) async fn nothing_since_on(
+    conn: &mut AnyConnection,
+    task: Uuid,
+    seen: SeenAnswer,
+) -> StoreResult<()> {
+    let last: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM issue_comments WHERE issue_id = ? AND deleted_at IS NULL \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(task.to_string())
+    .fetch_optional(conn)
+    .await?;
+    if last == seen.map(|id| id.to_string()) {
+        return Ok(());
+    }
+    let last = last.unwrap_or_default();
+    Err(StoreError::InvalidData(ANSWERED_SINCE.to_owned(), last))
+}
+
+/// What is told of a task with each entry about it.
+struct Place {
+    channel: Option<(Uuid, String)>,
+    identifier: String,
+    labels: Value,
+    tags: Value,
+}
+
+async fn place_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<Place> {
+    let row = sqlx::query(
+        "SELECT i.channel_id, c.path, COALESCE(i.identifier, i.id) AS identifier, i.kv_labels, \
+           (SELECT JSON_GROUP_ARRAY(t.name) FROM (SELECT l.name FROM issue_labels il \
+              JOIN labels l ON l.id = il.label_id WHERE il.issue_id = i.id ORDER BY l.name) t) \
+             AS tags \
+         FROM issues i LEFT JOIN channels c ON c.id = i.channel_id WHERE i.id = ?",
+    )
+    .bind(task.to_string())
+    .fetch_optional(conn)
+    .await?;
+    let row = row.ok_or_else(|| StoreError::NotFound(format!("issue {task}")))?;
+    let channel = opt_text(&row, "channel_id")?;
+    let channel = channel
+        .map(|id| parse_uuid("channel_id", &id))
+        .transpose()?;
+    Ok(Place {
+        channel: channel.zip(opt_text(&row, "path")?),
+        identifier: text(&row, "identifier")?,
+        labels: json_text(&row, "kv_labels")?,
+        tags: redact_value(&json_text(&row, "tags")?),
+    })
+}
+
+impl Place {
+    fn event(&self, task: Uuid, kind: &'static str, payload: Value) -> NewEvent<'_> {
+        let channel = self.channel.as_ref();
+        NewEvent {
+            kind,
+            channel: channel.map(|(id, path)| (*id, path.as_str())),
+            task: (task, self.identifier.as_str()),
+            payload,
+        }
+    }
+}
+
+/// A comment was made. It is told where the task is in a channel, or a program
+/// made it. What the server itself says is not.
+pub(crate) async fn tell_comment_on(
+    conn: &mut AnyConnection,
+    new: &NewComment<'_>,
+    id: Uuid,
+) -> StoreResult<()> {
+    if new.agent.is_none() && new.user.is_none() {
+        return Ok(());
+    }
+    let place = place_on(conn, new.issue).await?;
+    if place.channel.is_none() && new.program.is_none() {
+        return Ok(());
+    }
+    let by = match (new.program, new.agent) {
+        (Some(program), _) => program.actor.clone(),
+        (None, Some(agent)) => EventActor {
+            is_agent: true,
+            id: Some(agent.to_string()),
+            name: sqlx::query_scalar("SELECT name FROM agents WHERE id = ?")
+                .bind(agent.to_string())
+                .fetch_optional(&mut *conn)
+                .await?,
+            profile: None,
+        },
+        (None, None) => EventActor {
+            id: new.user.map(str::to_owned),
+            ..EventActor::default()
+        },
+    };
+    let labels = new.program.map(|program| program.labels.clone());
+    let payload = json!({
+        "commentId": id,
+        "body": told(new.body),
+        "blocks": [],
+        "labels": redact_value(&json!(labels.unwrap_or_default())),
+        "kvLabels": redact_value(&place.labels),
+        "tagLabels": place.tags,
+        "internal": new.program.is_some_and(|program| program.is_internal),
+    });
+    let event = place.event(new.issue, "comment.posted", payload);
+    append_on(conn, new.company, &by, event).await?;
+    if let Some((channel, _)) = &place.channel {
+        sqlx::query("UPDATE channels SET last_activity_at = ? WHERE id = ?")
+            .bind(fmt_time(now()))
+            .bind(channel.to_string())
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A comment says something else now, or was taken back.
+pub(crate) async fn retell_comment_on(
+    conn: &mut AnyConnection,
+    comment: Uuid,
+    body: Option<&str>,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE board_events SET payload = JSON_SET(payload, '$.body', ?) \
+         WHERE event_type = 'comment.posted' \
+           AND issue_id = (SELECT issue_id FROM issue_comments WHERE id = ?) \
+           AND JSON_EXTRACT(payload, '$.commentId') = ?",
+    )
+    .bind(body.map(told).unwrap_or_default())
+    .bind(comment.to_string())
+    .bind(comment.to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// How the labels of a task are to change.
+#[derive(Debug, Clone, Default)]
+pub struct LabelChange {
+    pub set: BTreeMap<String, String>,
+    pub unset: Vec<String>,
+    /// Only if they are so now, where None is that there is no such label.
+    pub only_if: BTreeMap<String, Option<String>>,
+    /// A task can have so many.
+    pub most: usize,
+}
+
+type Labels = BTreeMap<String, String>;
+
+#[derive(Debug, Clone)]
+pub enum LabelsDone {
+    /// With what there was before and the place in the log.
+    Changed {
+        before: Labels,
+        now: Labels,
+        seq: i64,
+    },
+    /// They are so already.
+    Same(Labels),
+    /// These are not as they were to be.
+    Conflict {
+        names: Vec<String>,
+        now: Labels,
+    },
+    TooMany,
 }
 
 /// An entry of the log.
@@ -231,6 +425,62 @@ impl Store {
         }
         let found: Vec<String> = query.fetch_all(self.pool()).await?;
         found.iter().map(|id| parse_uuid("id", id)).collect()
+    }
+
+    pub async fn change_labels(
+        &self,
+        company: Uuid,
+        task: Uuid,
+        by: &EventActor,
+        change: &LabelChange,
+    ) -> StoreResult<LabelsDone> {
+        let mut tx = self.begin_write().await?;
+        let place = place_on(&mut tx, task).await?;
+        let before: Labels = serde_json::from_value(place.labels.clone())
+            .map_err(|err| StoreError::InvalidData("kv_labels".to_owned(), err.to_string()))?;
+        let others = change
+            .only_if
+            .iter()
+            .filter(|(name, value)| before.get(*name) != (*value).as_ref());
+        let names: Vec<String> = others.map(|(name, _)| name.clone()).collect();
+        if !names.is_empty() {
+            return Ok(LabelsDone::Conflict { names, now: before });
+        }
+        let mut now = before.clone();
+        now.retain(|name, _| !change.unset.contains(name));
+        now.extend(change.set.clone());
+        if now == before {
+            return Ok(LabelsDone::Same(now));
+        }
+        if now.len() > change.most.max(before.len()) {
+            return Ok(LabelsDone::TooMany);
+        }
+        let stamp = fmt_time(super::now());
+        sqlx::query(
+            "UPDATE issues SET kv_labels = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .bind(json!(now).to_string())
+        .bind(stamp.clone())
+        .bind(task.to_string())
+        .bind(company.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let payload = json!({
+            "previous": redact_value(&json!(before)),
+            "current": redact_value(&json!(now)),
+            "tagLabels": place.tags,
+        });
+        let event = place.event(task, "labels.changed", payload);
+        let seq = append_on(&mut tx, company, by, event).await?;
+        if let Some((channel, _)) = &place.channel {
+            sqlx::query("UPDATE channels SET last_activity_at = ? WHERE id = ?")
+                .bind(stamp)
+                .bind(channel.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(LabelsDone::Changed { before, now, seq })
     }
 
     /// The number of the last entry of a company, 0 when there is none.

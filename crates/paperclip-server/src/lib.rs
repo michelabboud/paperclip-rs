@@ -104,6 +104,7 @@ pub mod routes_privacy;
 pub mod routes_program_channels;
 pub mod routes_program_events;
 pub mod routes_program_identity;
+pub mod routes_program_labels;
 pub mod routes_program_posts;
 pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
@@ -462,6 +463,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_program_channels::routes())
         .merge(routes_program_identity::routes())
         .merge(routes_program_events::routes())
+        .merge(routes_program_labels::routes())
         .merge(routes_program_posts::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
@@ -1769,6 +1771,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/events/stream",
         &["get"],
         "Follow what happens in channels",
+    ),
+    (
+        "/api/issues/{id}/kv-labels",
+        &["patch"],
+        "Change the labels of a task that have values",
     ),
     (
         "/api/issues/{id}/watchdog",

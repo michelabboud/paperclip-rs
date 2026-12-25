@@ -11,7 +11,7 @@ use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
 use uuid::Uuid;
 
-use super::board_events::{EventActor, NewEvent, append_on};
+use super::board_events::{EventActor, NewEvent, append_on, told};
 use super::channels::{ChannelRefused, ChannelUser, channel_for_post_on};
 use super::issue_privacy::{private_by_channel_on, subject_scope};
 use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
@@ -20,8 +20,6 @@ use super::{
     parse_uuid, text,
 };
 
-/// So much of a text is told in the log of events.
-const MOST_TOLD: usize = 4000;
 /// A label that is made by using it.
 const LABEL_COLOR: &str = "#64748b";
 
@@ -131,8 +129,7 @@ pub(crate) async fn file_on(
         "tagLabels": tags,
     });
     if let Some(description) = &new.description {
-        let told: String = redact_text(description).chars().take(MOST_TOLD).collect();
-        payload["description"] = json!(told);
+        payload["description"] = json!(told(description));
     }
     if is_ready {
         payload["ready"] = json!(true);
@@ -142,7 +139,7 @@ pub(crate) async fn file_on(
     } else {
         "thread.posted"
     };
-    let (channel, task) = ((channel.id, channel.path.as_str()), (id, identifier));
+    let (channel, task) = (Some((channel.id, channel.path.as_str())), (id, identifier));
     let event = NewEvent {
         kind,
         channel,
@@ -220,7 +217,7 @@ pub enum ThreadsAfter {
     Event(i64),
     /// They were filed after this one.
     Task(Uuid),
-    /// They were changed after this time.
+    /// They were changed after this time, or somebody answered.
     Time(String),
 }
 
@@ -267,7 +264,29 @@ pub struct Reply {
     pub author_type: Option<String>,
     pub author_agent: Option<Uuid>,
     pub author_user: Option<String>,
+    /// The name by which a program made it.
+    pub profile: Option<String>,
+    pub labels: Value,
+    pub is_internal: bool,
     pub created_at: String,
+}
+
+const REPLY: &str = "SELECT m.issue_id AS task, m.id, m.body, m.author_type, m.author_agent_id, \
+     m.author_user_id, m.actor_profile, m.kv_labels, m.no_sync, m.created_at \
+     FROM issue_comments m";
+
+fn reply(row: &AnyRow) -> StoreResult<Reply> {
+    Ok(Reply {
+        id: parse_uuid("id", &text(row, "id")?)?,
+        body: text(row, "body")?,
+        author_type: opt_text(row, "author_type")?,
+        author_agent: opt_uuid(row, "author_agent_id")?,
+        author_user: opt_text(row, "author_user_id")?,
+        profile: opt_text(row, "actor_profile")?,
+        labels: json_text(row, "kv_labels")?,
+        is_internal: int(row, "no_sync")? != 0,
+        created_at: text(row, "created_at")?,
+    })
 }
 
 fn opt_uuid(row: &AnyRow, column: &str) -> StoreResult<Option<Uuid>> {
@@ -374,8 +393,9 @@ impl Store {
         }
         let trust = creator.trust.as_ref();
         Self::create_issue_in_tx(&mut tx, company, id, new, creator, trust).await?;
+        let task = Self::get_issue_on(&mut *tx, id).await?;
         tx.commit().await?;
-        Ok(Posted::New(self.get_issue(id).await?))
+        Ok(Posted::New(task))
     }
 
     /// The tasks filed in these channels that one may read, the newest first.
@@ -439,8 +459,11 @@ impl Store {
                 binds.push(task.to_string());
             }
             Some(ThreadsAfter::Time(time)) => {
-                sql.push_str(" AND i.updated_at > ?");
-                binds.push(time.clone());
+                sql.push_str(
+                    " AND (i.updated_at > ? OR EXISTS (SELECT 1 FROM issue_comments n \
+                     WHERE n.issue_id = i.id AND n.deleted_at IS NULL AND n.created_at > ?))",
+                );
+                binds.extend([time.clone(), time.clone()]);
             }
         }
         let readable = issue_read_condition("i", scope);
@@ -459,6 +482,40 @@ impl Store {
         let mut all = self.program_tasks(sql, binds).await?;
         all.pop()
             .ok_or_else(|| StoreError::NotFound(format!("issue {task}")))
+    }
+
+    /// One answer on a task, as programs see it.
+    pub async fn task_reply(&self, task: Uuid, id: Uuid) -> StoreResult<Reply> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{REPLY} WHERE m.issue_id = ? AND m.id = ? AND m.deleted_at IS NULL"
+        )))
+        .bind(task.to_string())
+        .bind(id.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        let row = row.ok_or_else(|| StoreError::NotFound(format!("comment {id}")))?;
+        reply(&row)
+    }
+
+    /// What this agent or person said there before with a key of their own.
+    pub async fn said_before(
+        &self,
+        task: Uuid,
+        (agent, user): (Option<Uuid>, Option<&str>),
+        key: &str,
+    ) -> StoreResult<Option<Uuid>> {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM issue_comments WHERE issue_id = ? AND client_request_id = ? \
+             AND COALESCE(author_agent_id, '') = ? AND COALESCE(author_user_id, '') = ? \
+             AND deleted_at IS NULL LIMIT 1",
+        )
+        .bind(task.to_string())
+        .bind(key.to_owned())
+        .bind(agent.map(|id| id.to_string()).unwrap_or_default())
+        .bind(user.unwrap_or_default().to_owned())
+        .fetch_optional(self.pool())
+        .await?;
+        id.map(|id| parse_uuid("id", &id)).transpose()
     }
 
     async fn program_tasks(
@@ -511,22 +568,13 @@ impl Store {
             }
         }
         let replies = format!(
-            "SELECT m.issue_id AS task, m.id, m.body, m.author_type, m.author_agent_id, \
-             m.author_user_id, m.created_at FROM issue_comments m \
-             WHERE m.issue_id IN ({marks}) AND m.id = (SELECT x.id FROM issue_comments x \
+            "{REPLY} WHERE m.issue_id IN ({marks}) AND m.id = (SELECT x.id FROM issue_comments x \
                WHERE x.issue_id = m.issue_id AND x.deleted_at IS NULL \
                ORDER BY x.created_at DESC, x.id DESC LIMIT 1)"
         );
         for row in all(replies).await? {
             if let Some(at) = at.get(&text(&row, "task")?) {
-                tasks[*at].last_reply = Some(Reply {
-                    id: parse_uuid("id", &text(&row, "id")?)?,
-                    body: text(&row, "body")?,
-                    author_type: opt_text(&row, "author_type")?,
-                    author_agent: opt_uuid(&row, "author_agent_id")?,
-                    author_user: opt_text(&row, "author_user_id")?,
-                    created_at: text(&row, "created_at")?,
-                });
+                tasks[*at].last_reply = Some(reply(&row)?);
             }
         }
         Ok(tasks)

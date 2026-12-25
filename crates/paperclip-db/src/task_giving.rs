@@ -132,7 +132,8 @@ impl Store {
         const OTHERS: &str = "SELECT COUNT(*) FROM activity_log a \
              LEFT JOIN issues i ON i.id = a.entity_id \
              WHERE a.company_id = ? AND a.entity_type = 'issue' \
-             AND a.action IN ('issue.updated', 'issue.comment_added', 'issue.blockers_updated')";
+             AND a.action IN ('issue.updated', 'issue.comment_added', 'issue.blockers_updated', \
+               'issue.kv_labels_updated')";
         const MADE: &str = "SELECT COUNT(*) FROM activity_log a WHERE a.company_id = ? \
              AND a.entity_type = 'issue' AND a.action IN";
         let (whose, not_own) = match run {

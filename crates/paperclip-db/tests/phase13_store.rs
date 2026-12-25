@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 166);
+        assert_eq!(versions.len(), 167);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -412,6 +412,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[163], "0164_agent_identity_policy");
         assert_eq!(versions[164], "0165_channels");
         assert_eq!(versions[165], "0166_board_events");
+        assert_eq!(versions[166], "0167_program_answers");
     });
 }
 

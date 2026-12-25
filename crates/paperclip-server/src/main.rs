@@ -355,8 +355,19 @@ async fn main() -> Result<()> {
         listener,
         app(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-    .await;
+    .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+    // Somebody who does not read what they asked for would hold it up for ever.
+    let is_late = async {
+        shutdown.cancelled().await;
+        tokio::time::sleep(REQUEST_DRAIN_TIMEOUT).await;
+    };
+    let served = tokio::select! {
+        served = served.into_future() => served,
+        () = is_late => {
+            tracing::warn!("requests did not end in time");
+            Ok(())
+        }
+    };
     shutdown.cancel();
     ticker.abort();
     skill_source_ticker.abort();
@@ -381,6 +392,8 @@ async fn main() -> Result<()> {
     served.context("serve http")
 }
 
+/// How long requests can go on when the server is to end.
+const REQUEST_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 /// The grace a stopped job has, and time to file its end.
 const WORKSPACE_JOB_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 

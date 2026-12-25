@@ -101,7 +101,13 @@ impl Wanted {
             return Err(wrong(&format!("Invalid board event type \"{kind}\"")));
         }
         let labels = asked.get("label").into_iter().flatten();
+        if kinds.is_empty() && one("event").is_some() {
+            return Err(wrong("event names no kind of event"));
+        }
         let mentions = one("mentions").map(|name| name.trim_start_matches('@').to_lowercase());
+        if mentions.as_ref().is_some_and(String::is_empty) {
+            return Err(wrong("mentions names nobody"));
+        }
         Ok(Self {
             query: EventQuery {
                 kinds,
@@ -112,7 +118,7 @@ impl Wanted {
                 .filter(|label| !label.trim().is_empty())
                 .map(|label| program_labels::filter(label))
                 .collect::<Result<_, _>>()?,
-            mentions: mentions.filter(|name| !name.is_empty()),
+            mentions,
         })
     }
 
@@ -242,7 +248,7 @@ impl Follower {
             let may_use = match &event.channel {
                 Some(channel) => program.may_use(channel),
                 // A key that is limited to channels is for those only.
-                None => (program.scopes.as_ref()).is_none_or(|all| all.channels.is_none()),
+                None => program.is_everywhere(),
             };
             may_use && self.wanted.is(event)
         });
@@ -302,6 +308,8 @@ mod tests {
         assert_eq!(of("mentions", "@Bo").unwrap().mentions.unwrap(), "bo");
         for (name, value) in [
             ("event", "task.none"),
+            ("event", ","),
+            ("mentions", "@"),
             ("label", "A"),
             ("channel", "a//b"),
             ("schema", "note"),

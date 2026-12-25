@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::error::ApiError;
 
 /// A task can have so many.
-const MOST_LABELS: usize = 64;
+pub(crate) const MOST_LABELS: usize = 64;
 const LONGEST_NAME: usize = 64;
 const LONGEST_VALUE: usize = 256;
 /// Only the server puts these on.
