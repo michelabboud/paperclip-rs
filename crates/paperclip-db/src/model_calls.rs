@@ -81,6 +81,32 @@ pub struct Opened<'a> {
     pub is_operator: bool,
 }
 
+/// Whether a connection is given to all agents, or to this one. Always so
+/// when no agent has a part in it.
+pub(super) async fn is_given_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    connection: &str,
+    agent: Option<Uuid>,
+) -> StoreResult<bool> {
+    let Some(agent) = agent else {
+        return Ok(true);
+    };
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tool_connection_installs \
+         WHERE company_id = ? AND connection_id = ? \
+           AND ((target_type = 'company' AND target_id = ?) \
+             OR (target_type = 'agent' AND target_id = ?))",
+    )
+    .bind(company.to_string())
+    .bind(connection.to_owned())
+    .bind(company.to_string())
+    .bind(agent.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(count > 0)
+}
+
 /// Whether all that is still so. `table` has the choice of each company.
 pub(super) async fn is_same_on(
     conn: &mut AnyConnection,

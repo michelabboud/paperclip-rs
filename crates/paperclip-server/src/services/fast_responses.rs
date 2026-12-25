@@ -168,9 +168,11 @@ struct Chosen {
     route: Route,
 }
 
+/// `agent` is in whose name something is written, if any.
 async fn chosen(
     state: &AppState,
     (company, person): (Uuid, &str),
+    agent: Option<Uuid>,
 ) -> Result<Result<Chosen, &'static str>, ApiError> {
     if !experimental_setting(state, FEATURE).await {
         return Ok(Err(DISABLED));
@@ -181,6 +183,12 @@ async fn chosen(
     else {
         return Ok(Err(DISABLED));
     };
+    if let Some(agent) = agent {
+        let given = state.store.list_installs_for_agent_scope(company, agent);
+        if !given.await?.iter().any(|one| one.connection_id == pair.0) {
+            return Ok(Err(NO_CONNECTION));
+        }
+    }
     let found = usable(&state.store, (company, person), pair).await?;
     Ok(match found {
         Ok((account, route)) => Ok(Chosen {
@@ -197,7 +205,7 @@ pub(crate) async fn availability(
     state: &AppState,
     whose: (Uuid, &str),
 ) -> Result<Option<&'static str>, ApiError> {
-    Ok(chosen(state, whose).await?.err())
+    Ok(chosen(state, whose, None).await?.err())
 }
 
 /// How one ended.
@@ -226,13 +234,15 @@ async fn prompt_for(store: &Store, request: &FastRequest) -> Result<Option<Strin
         redact_text(said["body"].as_str().unwrap_or_default())
     };
     let recent: Vec<_> = context.recent.iter().map(clean).collect();
+    let attachments = context.attachments.iter().map(|name| redact_text(name));
+    let attachments: Vec<_> = attachments.collect();
     Ok(Some(prompt(&Message {
         agent: &context.agent,
         text: &clean(&context.message),
-        title: &redact_text(&context.title),
+        title: &clean(&context.title),
         is_queued: context.is_queued,
         recent: &recent,
-        attachments: &context.attachments,
+        attachments: &attachments,
     })))
 }
 
@@ -249,20 +259,24 @@ async fn respond(
         store.skip_fast(request, why).await?;
         Ok::<_, ApiError>(Ended::Skipped(why))
     };
-    let chosen = match chosen(state, (company, person)).await? {
+    let chosen = match chosen(state, (company, person), request.agent).await? {
         Ok(chosen) => chosen,
         Err(why) => return skipped(why).await,
     };
     let Some(prompt) = prompt_for(store, request).await? else {
         return skipped(NOT_ADMITTED).await;
     };
-    let account = &chosen.account;
-    let Some((secret, key)) = opened(state, actor, (company, person), account).await else {
+    let Chosen {
+        settings,
+        account,
+        route,
+    } = chosen;
+    let Some((secret, key)) = opened(state, actor, (company, person), &account).await else {
         return skipped(NO_CONNECTION).await;
     };
     let opened = Opened {
-        chosen_at: &chosen.settings.updated_at,
-        account,
+        chosen_at: &settings.updated_at,
+        account: &account,
         secret,
         person,
         is_operator: person == LOCAL_BOARD,
@@ -271,14 +285,15 @@ async fn respond(
     if !experimental_setting(state, FEATURE).await {
         return skipped(DISABLED).await;
     }
-    let label = chosen.route.label();
-    let run = store.admit_fast(request, &chosen.settings, &opened, label);
+    let run = store.admit_fast(request, &settings, &opened, route.label());
     let Some(run) = run.await? else {
         return skipped(NOT_ADMITTED).await;
     };
-    let (store, http, route) = (store.clone(), state.model_http.clone(), chosen.route);
+    let (state, person) = (state.clone(), person.to_owned());
+    let jobs = state.workspace_jobs.clone();
     // It goes on when the caller hangs up.
-    let job = state.workspace_jobs.spawn(async move {
+    let job = jobs.spawn(async move {
+        let (store, http) = (&state.store, state.model_http.clone());
         let left = run.request.expires_at - paperclip_domain::now();
         let ask = TextRequest {
             model: &run.model,
@@ -289,8 +304,17 @@ async fn respond(
         };
         let outcome = write(http, &route, key, &ask, is_brief).await;
         let id = run.request.id;
+        let opened = Opened {
+            chosen_at: &settings.updated_at,
+            account: &account,
+            secret,
+            person: &person,
+            is_operator: person == LOCAL_BOARD,
+        };
+        // It can be turned off meanwhile.
         if let Some(text) = &outcome.text
-            && let Err(err) = store.show_fast(&run, &redact_text(text)).await
+            && experimental_setting(&state, FEATURE).await
+            && let Err(err) = store.show_fast(&run, &opened, &redact_text(text)).await
         {
             tracing::warn!(%id, %err, "a fast response is not shown");
         }
@@ -363,9 +387,17 @@ pub(crate) fn acknowledge(state: &AppState, actor: &Actor, turn: FastTurn) {
     });
 }
 
-/// What the agent of a task is told, when something was said in its name.
-pub(crate) async fn guidance(store: &Store, issue: Uuid) -> Result<Option<String>, StoreError> {
-    let is_told = store.has_fast_response(issue).await?;
+/// What the agent of a task is told, when something was said in its name or
+/// can be while it already works.
+pub(crate) async fn guidance(
+    store: &Store,
+    company: Uuid,
+    issue: Uuid,
+) -> Result<Option<String>, StoreError> {
+    let settings = store.fast_settings(company).await?;
+    let is_on = settings.is_some_and(|settings| settings.enabled)
+        && store.get_instance_settings().await?["experimental"][FEATURE] == true;
+    let is_told = is_on || store.has_fast_response(issue).await?;
     Ok(is_told.then(|| GUIDANCE.to_owned()))
 }
 

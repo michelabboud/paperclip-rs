@@ -29,8 +29,10 @@ Part 1: `GET` and `PUT /companies/:companyId/fast-response`, `GET …/models`, `
   Nothing is sent twice, no redirect is followed. A text with links, questions, mentions of all, code or thoughts is
   dropped. What a provider says when it fails is neither stored nor shown.
 - The words of a task go only to the connection that the company chose for this, and only while that person and that agent
-  may both read the task. Credentials and what is in quarantine are taken out first. What comes back is as little trusted
-  as the comment that it answers.
+  may both read the task, and only when the connection is given to that agent or to all. Credentials and what is in
+  quarantine, also of the task itself, are taken out first. What comes back is as little trusted as what it answers.
+- An acknowledgement does not count as somebody else's word on a task that a routine made, so the task keeps the secrets of
+  the person it works for.
 - Left as in TS: a gateway may have any address over HTTPS, and one on this machine over HTTP. Only a manager of connections
   can save such an address.
 

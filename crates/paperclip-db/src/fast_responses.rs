@@ -12,7 +12,8 @@ use uuid::Uuid;
 use super::agent_timers::spent_on;
 use super::decision_model::LAST_DAY;
 use super::model_calls::{
-    Booking, INTERRUPTED, Kind, Opened, Receipt, Settled, book_on, is_same_on, reserve_on, took,
+    Booking, INTERRUPTED, Kind, Opened, Receipt, Settled, book_on, is_given_on, is_same_on,
+    reserve_on, took,
 };
 use super::resource_visibility::{ReadScope, issue_read_condition};
 use super::tree_control::active_pause;
@@ -95,7 +96,7 @@ pub struct Said {
 #[derive(Debug, Clone)]
 pub struct FastContext {
     pub agent: String,
-    pub title: String,
+    pub title: Said,
     pub message: Said,
     /// What was said last before, the oldest first.
     pub recent: Vec<Said>,
@@ -275,7 +276,7 @@ impl Store {
         };
         let company = request.company.to_string();
         let task = sqlx::query(
-            "SELECT i.title, i.description, a.name FROM issues i \
+            "SELECT i.title, i.description, i.source_trust, a.name FROM issues i \
              JOIN agents a ON a.id = ? AND a.company_id = i.company_id \
              WHERE i.id = ? AND i.company_id = ?",
         )
@@ -287,7 +288,7 @@ impl Store {
         let Some(task) = task else {
             return Ok(None);
         };
-        let title = text(&task, "title")?;
+        let title = said_in(&task, text(&task, "title")?)?;
         let (mut before, mut attachments) = (fmt_time(request.accepted_at), Vec::new());
         let message = if let Some(comment) = request.comment {
             let row = sqlx::query(
@@ -318,14 +319,11 @@ impl Store {
                 let name = name.unwrap_or_else(|| "file".to_owned());
                 attachments.push(format!("{name} ({})", text(file, "content_type")?));
             }
-            said_in(&row)?
+            said_in(&row, text(&row, "body")?)?
         } else {
             let described = opt_text(&task, "description")?;
             let described = described.filter(|text| !text.trim().is_empty());
-            Said {
-                body: described.unwrap_or_else(|| title.clone()),
-                trust: None,
-            }
+            described.map_or_else(|| Ok(title.clone()), |text| said_in(&task, text))?
         };
         let rows = sqlx::query(
             "SELECT body, source_trust FROM issue_comments \
@@ -338,7 +336,8 @@ impl Store {
         .bind(before)
         .fetch_all(self.pool())
         .await?;
-        let mut recent = rows.iter().map(said_in).collect::<StoreResult<Vec<_>>>()?;
+        let said = rows.iter().map(|row| said_in(row, text(row, "body")?));
+        let mut recent = said.collect::<StoreResult<Vec<_>>>()?;
         recent.reverse();
         let waits: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? \
@@ -360,9 +359,15 @@ impl Store {
         }))
     }
 
-    /// Show the text on the task, when it is still of use. It is shown before
-    /// its cost is booked, as it is late soon.
-    pub async fn show_fast(&self, run: &FastRun, body: &str) -> StoreResult<bool> {
+    /// Show the text on the task, when it is still of use and the company
+    /// still has it so. It is shown before its cost is booked, as it is late
+    /// soon.
+    pub async fn show_fast(
+        &self,
+        run: &FastRun,
+        opened: &Opened<'_>,
+        body: &str,
+    ) -> StoreResult<bool> {
         let request = &run.request;
         let (Some(issue), Some(agent)) = (request.issue, request.agent) else {
             return Ok(false);
@@ -370,7 +375,7 @@ impl Store {
         let company = request.company.to_string();
         let mut tx = self.begin_tree_write(request.company).await?;
         let at = now();
-        if at >= request.expires_at || !is_current_on(&mut tx, request).await? {
+        if at >= request.expires_at || !may_go_on(&mut tx, request, opened).await? {
             return Ok(false);
         }
         let comment = new_id();
@@ -387,11 +392,15 @@ impl Store {
             return Ok(false);
         }
         // It is as little trusted as what it answers.
+        let source = request.comment.map(|id| id.to_string()).unwrap_or_default();
         sqlx::query(
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_type, \
                origin, fast_response_request_id, body, source_trust, created_at, updated_at) \
              VALUES (?, ?, ?, ?, 'agent', 'fast_response', ?, ?, \
-               (SELECT source_trust FROM issue_comments WHERE id = ? AND company_id = ?), ?, ?)",
+               CASE WHEN ? = '' \
+                 THEN (SELECT source_trust FROM issues WHERE id = ? AND company_id = ?) \
+                 ELSE (SELECT source_trust FROM issue_comments WHERE id = ? AND company_id = ?) \
+               END, ?, ?)",
         )
         .bind(comment.to_string())
         .bind(company.clone())
@@ -399,7 +408,10 @@ impl Store {
         .bind(agent.to_string())
         .bind(request.id.to_string())
         .bind(body.to_owned())
-        .bind(request.comment.map(|id| id.to_string()))
+        .bind(source.clone())
+        .bind(issue.to_string())
+        .bind(company.clone())
+        .bind(source)
         .bind(company)
         .bind(fmt_time(at))
         .bind(fmt_time(at))
@@ -474,8 +486,7 @@ impl Store {
         };
         if status.as_deref() != Some("active")
             || started_at >= request.expires_at
-            || !is_current_on(&mut tx, request).await?
-            || !is_same_on(&mut tx, TABLE, request.company, opened).await?
+            || !may_go_on(&mut tx, request, opened).await?
         {
             return Ok(None);
         }
@@ -658,13 +669,30 @@ impl Store {
     }
 }
 
-fn said_in(row: &AnyRow) -> StoreResult<Said> {
+/// The text, or nothing when it cannot be read whether to trust it.
+fn said_in(row: &AnyRow, body: String) -> StoreResult<Said> {
     let trust = opt_text(row, "source_trust")?;
-    Ok(Said {
-        body: text(row, "body")?,
-        // What cannot be read is not trusted either.
-        trust: trust.map(|trust| serde_json::from_str(&trust).unwrap_or(Value::Null)),
+    let trust = trust.map(|trust| serde_json::from_str(&trust)).transpose();
+    Ok(match trust {
+        Ok(trust) => Said { body, trust },
+        Err(_) => Said {
+            body: String::new(),
+            trust: None,
+        },
     })
+}
+
+/// Whether what is acknowledged still waits, and the company still lets this
+/// agent and this person use what was opened for it.
+async fn may_go_on(
+    conn: &mut AnyConnection,
+    request: &FastRequest,
+    opened: &Opened<'_>,
+) -> StoreResult<bool> {
+    let (company, connection) = (request.company, &opened.account.connection_id);
+    Ok(is_current_on(&mut *conn, request).await?
+        && is_same_on(&mut *conn, TABLE, company, opened).await?
+        && is_given_on(&mut *conn, company, connection, request.agent).await?)
 }
 
 /// Whether what is acknowledged still waits for its agent: the task and the
@@ -695,7 +723,7 @@ async fn is_current_on(conn: &mut AnyConnection, request: &FastRequest) -> Store
            AND (? = '' OR EXISTS (SELECT 1 FROM issue_comments s \
              WHERE s.id = ? AND s.company_id = i.company_id AND s.issue_id = i.id \
                AND s.origin = 'comment' AND s.deleted_at IS NULL AND s.updated_at <= ? \
-               AND LTRIM(s.body) NOT LIKE '/%'))",
+               AND LTRIM(s.body, ' \t\r\n') NOT LIKE '/%'))",
     )
     .bind(run.to_string())
     .bind(issue.to_string())

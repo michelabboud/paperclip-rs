@@ -306,7 +306,9 @@ mod tests {
             state.model_http = fake.clone();
             let owner = person(&state, company, "o@example.com", "owner").await;
             let owner = session_board(owner, company);
-            let saved = post(&state, owner.clone(), company, shared("sk-shared")).await;
+            let mut body = shared("sk-shared");
+            body["allAgents"] = json!(true);
+            let saved = post(&state, owner.clone(), company, body).await;
             let saved = saved.unwrap();
             let id = |name: &str| saved[name].as_str().unwrap().to_owned();
             let office = Self {
@@ -430,6 +432,11 @@ mod tests {
             jobs.close();
             jobs.wait().await;
             jobs.reopen();
+        }
+
+        async fn is_told(&self, task: Uuid) -> bool {
+            let found = fast::guidance(&self.state.store, self.company, task).await;
+            found.unwrap().is_some()
         }
 
         /// What stands on the task, by its origin.
@@ -647,13 +654,17 @@ mod tests {
     #[tokio::test]
     async fn a_comment_is_acknowledged_once_in_the_name_of_the_agent() {
         let o = Office::new(says(ACK)).await;
-        o.set(&o.owner, o.chosen(true)).await.unwrap();
         let (agent, task) = o.task().await;
+        assert!(!o.is_told(task).await);
+        o.set(&o.owner, o.chosen(true)).await.unwrap();
+        // One can come while the agent already works.
+        assert!(o.is_told(task).await);
         o.said(task, "It is about the settings").await;
+        o.sql("UPDATE issue_comments SET created_at = '2020-01-01T00:00:00.000Z'")
+            .await;
         let said = o
             .said(task, "Fix it with password=hunter2hunter2 please")
             .await;
-        assert_eq!(fast::guidance(&o.state.store, task).await.unwrap(), None);
         let wake = json!({ "issueId": task, "commentId": said });
         o.wake(agent, wake.clone()).await;
 
@@ -662,12 +673,6 @@ mod tests {
         assert_eq!(shown[0]["body"], ACK);
         assert_eq!(shown[0]["authorAgentId"], json!(agent));
         assert_eq!(shown[0]["fastResponseSourceCommentId"], json!(said));
-        assert!(
-            fast::guidance(&o.state.store, task)
-                .await
-                .unwrap()
-                .is_some()
-        );
         {
             let seen = o.fake.seen.lock().unwrap();
             let sent = seen[0].body["input"][1]["content"][0]["text"].as_str();
@@ -691,6 +696,60 @@ mod tests {
 
         o.wake(agent, wake).await;
         assert_eq!(o.fake.count(), 1);
+        o.flag(false).await;
+        assert!(o.is_told(task).await);
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_only_used_for_agents_that_have_it() {
+        let o = Office::new(says(ACK)).await;
+        o.set(&o.owner, o.chosen(true)).await.unwrap();
+        let (agent, task) = o.task().await;
+        o.sql(
+            "UPDATE tool_connection_installs SET target_type = 'agent', \
+               target_id = '00000000-0000-7000-8000-000000000000'",
+        )
+        .await;
+        let said = o.said(task, "Go on").await;
+        o.wake(agent, json!({ "issueId": task, "commentId": said }))
+            .await;
+        assert_eq!(o.fake.count(), 0);
+        assert_eq!(o.past().await[0]["errorCode"], "connection_unavailable");
+        o.sql("UPDATE heartbeat_runs SET status = 'succeeded'")
+            .await;
+        o.sql("UPDATE tool_connection_installs SET target_id = (SELECT id FROM agents)")
+            .await;
+        let said = o.said(task, "And now").await;
+        o.wake(agent, json!({ "issueId": task, "commentId": said }))
+            .await;
+        assert_eq!(o.stands(task, "fast_response").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_is_in_quarantine_is_not_sent_and_marks_the_text() {
+        let trust = r#"{"preset":"low_trust_review","disposition":"quarantined"}"#;
+        let o = Office::new(says(ACK)).await;
+        o.set(&o.owner, o.chosen(true)).await.unwrap();
+        let (agent, task) = o.task().await;
+        let pool = o.state.store.pool();
+        let marked = sqlx::query("UPDATE issues SET source_trust = ?").bind(trust);
+        marked.execute(pool).await.unwrap();
+        o.wake(agent, json!({ "issueId": task })).await;
+        {
+            let seen = o.fake.seen.lock().unwrap();
+            let sent = seen[0].body["input"][1]["content"][0]["text"].as_str();
+            let sent: Value = serde_json::from_str(sent.unwrap()).unwrap();
+            for name in ["title", "message"] {
+                let text = sent[name].as_str().unwrap();
+                assert!(text.starts_with("[Quarantined"), "{text}");
+                assert!(
+                    !text.contains("border") && !text.contains("Settings"),
+                    "{text}"
+                );
+            }
+        }
+        let mark = o.one("SELECT source_trust FROM issue_comments").await;
+        assert_eq!(mark, trust);
     }
 
     #[tokio::test]
@@ -712,6 +771,7 @@ mod tests {
     async fn some_things_are_not_acknowledged() {
         for (text, meanwhile) in [
             ("/clear", "SELECT 1"),
+            (" \n/clear", "SELECT 1"),
             ("Go on", "UPDATE company_fast_responses SET enabled = 0"),
             (
                 "Go on",
@@ -749,6 +809,9 @@ mod tests {
             "UPDATE issues SET status = 'done'",
             "UPDATE heartbeat_runs SET status = 'cancelled'",
             "UPDATE agents SET status = 'paused'",
+            "UPDATE company_fast_responses SET enabled = 0",
+            "UPDATE instance_settings SET experimental_json = '{}'",
+            "DELETE FROM tool_connection_installs",
             "UPDATE issue_comments SET deleted_at = '2026-01-01T00:00:00.000Z'",
             "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_type, \
                body, created_at, updated_at) \

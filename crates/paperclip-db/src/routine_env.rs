@@ -182,7 +182,8 @@ pub(crate) async fn words_mark_on(conn: &mut AnyConnection, issue_id: Uuid) -> S
 /// comment, a question or its answer, a decision, or an approval. Also when
 /// it is deleted since. The task's agent may, where it is known to have
 /// worked for this person then. For approvals that is not recorded; they
-/// start no run.
+/// start no run. An acknowledgement in its name does not count: a model
+/// without tools wrote it, from comments that are counted here themselves.
 async fn others_spoke_on(
     conn: &mut AnyConnection,
     issue: &Issue,
@@ -192,7 +193,7 @@ async fn others_spoke_on(
     let found: Option<i64> = sqlx::query_scalar(
         "WITH said (person, agent, works_for, run) AS ( \
            SELECT author_user_id, author_agent_id, on_behalf_of_user_id, created_by_run_id \
-             FROM issue_comments WHERE issue_id = ?1 \
+             FROM issue_comments WHERE issue_id = ?1 AND origin <> 'fast_response' \
            UNION ALL SELECT created_by_user_id, created_by_agent_id, NULL, source_run_id \
              FROM issue_thread_interactions WHERE company_id = ?4 AND issue_id = ?1 \
            UNION ALL SELECT resolved_by_user_id, resolved_by_agent_id, NULL, resolved_by_run_id \

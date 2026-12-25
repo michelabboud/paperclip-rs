@@ -4148,6 +4148,22 @@ async fn a_routines_run_finds_its_environment() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let why = work().await.unwrap_err();
     assert!(why.contains("own secrets"), "{why}");
+    // An acknowledgement in the name of the agent is no say.
+    let issue = start(&one, STRANGER).await;
+    w.exec(
+        "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, author_type, \
+         origin, body, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, 'agent', 'fast_response', 'I will look at it.', ?5, ?5)",
+        &[
+            &Uuid::now_v7().to_string(),
+            &w.company.to_string(),
+            &issue,
+            &w.agent.to_string(),
+            STAMP,
+        ],
+    )
+    .await;
+    work().await.unwrap();
     // What counts is what the run is told, not what the task says later.
     let issue: Uuid = start(&one, STRANGER).await.parse().unwrap();
     let mut told = w.store.get_issue(issue).await.unwrap();
