@@ -124,6 +124,7 @@ macro_rules! ask {
         query
     }};
 }
+pub(super) use ask;
 
 impl Store {
     /// What is under the active responsibilities of a person, as this reader

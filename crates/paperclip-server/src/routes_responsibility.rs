@@ -10,8 +10,7 @@
 //! it`; a requested `ownerUserId` mismatch answers 404. An agent
 //! reads and changes the dashboard of the person who directed its
 //! run ([`dashboard_owner`]), and records the reading of a bar it
-//! works under ([`load_to_report`]). Deferred loud with no
-//! route: overview totals/loose, detail embeds, rollups.
+//! works under ([`load_to_report`]).
 //!
 //! What an agent changes is saved as a version (W4-22):
 //! `routes_responsibility_versions`.
@@ -23,10 +22,12 @@
 //! Shapes (S1.3): rows are the store's camelCase rows with the
 //! effective metric kind resolved plus additive `health` +
 //! `attainment` (computed by the pure `responsibility_bars`
-//! port); list is `{ownerUserId, areas, responsibilities,
-//! proposed}` with the upstream split (non-proposed vs
-//! proposed); detail adds `area:{id,title,status}|null` and
-//! `links`, no embeds. Area rows drop `ownerUserId`
+//! port) and `rollup`, how it stands with the work under it
+//! (W4-32); list is `{ownerUserId, areas, responsibilities,
+//! proposed, totals, loose}` with the upstream split
+//! (non-proposed vs proposed); detail adds
+//! `area:{id,title,status}|null`, `links` and that work, but no
+//! skills or artifacts yet. Area rows drop `ownerUserId`
 //! (upstream `toResponsibilityArea` parity).
 //!
 //! Data layer: L-DB pinned ops (contract S1.4). One direct pool
@@ -43,10 +44,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use paperclip_db::StoreError;
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::responsibility_metrics::ReadBy;
+use paperclip_db::responsibility_rollup::Under;
 use paperclip_db::responsibility_versions::{Change, NewArea};
 use paperclip_db::workspace_repositories::LOCAL_BOARD;
+use paperclip_db::{Store, StoreError};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -59,12 +62,17 @@ use crate::services::authorization::{
     agent_person, blank_hidden_references, names_readable_project, readable_projects,
     require_read_scope,
 };
+use crate::services::responsibility_rollup::{
+    HEALTHS, LATELY_DAYS, project_json, rollup_json, routine_json, task_totals,
+};
 use crate::services::skill_access::assert_skill_visible;
 use crate::services::trust_preset::agent_has_standard_trust;
 
 const OWNER_WRITE_MESSAGE: &str = "Only the person who owns this responsibility can change it";
 const MAX_LONG_TEXT_CHARS: usize = 10_000;
 const MAX_TITLE_CHARS: usize = 200;
+/// So many tasks are named in the detail.
+const MOST_TASKS: usize = 200;
 const MAX_METRIC_VALUE: f64 = 1e15;
 
 pub fn routes() -> axum::Router<AppState> {
@@ -1542,24 +1550,128 @@ async fn list_responsibilities(
         .store
         .list_responsibilities(company_id, &owner, include_let_go)
         .await?;
-    let areas = state
-        .store
-        .list_responsibility_areas(company_id, &owner, false)
+    let overview = overview_of(&state, &actor, (company_id, &owner), &rows).await?;
+    json_response(StatusCode::OK, overview)
+}
+
+/// What a person is responsible for, how it stands, and the work that is
+/// under none of it, as this caller may see it.
+async fn overview_of(
+    state: &AppState,
+    actor: &Actor,
+    (company, owner): (Uuid, &str),
+    rows: &[Value],
+) -> Result<Value, ApiError> {
+    let (store, scope) = (&state.store, require_read_scope(actor)?);
+    let all = with_rollups(store, company, rows, &scope).await?;
+    let mut by_health = no_healths();
+    let mut in_areas: HashMap<&str, (i64, Value)> = HashMap::new();
+    let mut active = Vec::new();
+    for row in all.iter().filter(|row| row["status"] == "active") {
+        active.push(id_of(row)?);
+        let health = row["rollup"]["health"].as_str().unwrap_or_default();
+        count_health(&mut by_health, health);
+        if let Some(area) = row["areaId"].as_str() {
+            let found = in_areas.entry(area).or_insert_with(|| (0, no_healths()));
+            found.0 += 1;
+            count_health(&mut found.1, health);
+        }
+    }
+    let today = paperclip_db::fmt_time(paperclip_domain::now());
+    let under = store.totals_under(company, &active, &today[..10], &scope);
+    let under = under.await?;
+    let mut totals = json!({
+        "byHealth": by_health,
+        "projects": under.projects,
+        "lateProjects": under.late_projects,
+    });
+    for (name, count) in task_totals(&under.tasks) {
+        totals[name] = json!(count);
+    }
+    let mut loose = store.loose_work(company, owner, &scope).await?;
+    if let Some(tasks) = loose["tasks"].as_array_mut() {
+        blank_hidden_references(store, actor, company, tasks, &[], &["projectId"]).await?;
+    }
+    // An area that is not active is shown for what is filed there.
+    let areas = store
+        .list_responsibility_areas(company, owner, true)
         .await?;
-    let shaped: Vec<Value> = rows.iter().map(responsibility_json).collect();
-    let (responsibilities, proposed): (Vec<Value>, Vec<Value>) = shaped
+    let is_shown = |area: &&Value| {
+        area["status"] == "active" || all.iter().any(|row| row["areaId"] == area["id"])
+    };
+    let areas = areas.iter().filter(is_shown).map(|area| {
+        let id = area["id"].as_str().unwrap_or_default();
+        let (count, healths) = in_areas.remove(id).unwrap_or_else(|| (0, no_healths()));
+        let mut area = area_json(area);
+        area["activeResponsibilities"] = json!(count);
+        area["byHealth"] = healths;
+        area
+    });
+    let areas: Vec<_> = areas.collect();
+    let (proposed, others): (Vec<_>, Vec<_>) =
+        all.iter().partition(|row| row["status"] == "proposed");
+    Ok(json!({
+        "ownerUserId": owner,
+        "areas": areas,
+        "responsibilities": others,
+        "proposed": proposed,
+        "totals": totals,
+        "loose": loose,
+    }))
+}
+
+fn no_healths() -> Value {
+    HEALTHS
         .iter()
-        .cloned()
-        .partition(|row| row_str(row, "status").as_deref() != Some("proposed"));
-    json_response(
-        StatusCode::OK,
-        json!({
-            "ownerUserId": owner,
-            "areas": areas.iter().map(area_json).collect::<Vec<Value>>(),
-            "responsibilities": responsibilities,
-            "proposed": proposed,
-        }),
-    )
+        .map(|name| ((*name).to_owned(), json!(0)))
+        .collect()
+}
+
+fn count_health(counts: &mut Value, health: &str) {
+    counts[health] = json!(counts[health].as_i64().unwrap_or_default() + 1);
+}
+
+/// The work under these, as somebody may see it.
+async fn work_of(
+    store: &Store,
+    company: Uuid,
+    ids: &[Uuid],
+    scope: &ReadScope,
+) -> Result<HashMap<String, Under>, ApiError> {
+    let since = paperclip_domain::now() - time::Duration::days(LATELY_DAYS);
+    let since = paperclip_db::fmt_time(since);
+    Ok(store.work_under(company, ids, &since, scope).await?)
+}
+
+/// These rows as they are shown, each with how it stands.
+async fn with_rollups(
+    store: &Store,
+    company: Uuid,
+    rows: &[Value],
+    scope: &ReadScope,
+) -> Result<Vec<Value>, ApiError> {
+    let ids = rows.iter().map(id_of).collect::<Result<Vec<_>, _>>()?;
+    let under = work_of(store, company, &ids, scope).await?;
+    let (now, nothing) = (paperclip_domain::now(), Under::default());
+    let shown = rows.iter().zip(ids).map(|(row, id)| {
+        let under = under.get(&id.to_string()).unwrap_or(&nothing);
+        let mut shown = responsibility_json(row);
+        shown["rollup"] = rollup_json(row, under, now);
+        shown
+    });
+    Ok(shown.collect())
+}
+
+/// One that was made or changed, as it is shown.
+async fn with_rollup(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    row: &Value,
+) -> Result<Value, ApiError> {
+    let (scope, rows) = (require_read_scope(actor)?, std::slice::from_ref(row));
+    let mut shown = with_rollups(&state.store, company, rows, &scope).await?;
+    Ok(shown.swap_remove(0))
 }
 
 pub(crate) async fn create_responsibility(
@@ -1621,7 +1733,8 @@ pub(crate) async fn create_responsibility(
     } else {
         StatusCode::OK
     };
-    let answer = json_response(status, responsibility_json(&row))?;
+    let shown = with_rollup(&state, &actor, company_id, &row).await?;
+    let answer = json_response(status, shown)?;
     Ok(with_version(answer, saved, &owner))
 }
 
@@ -1657,11 +1770,27 @@ pub(crate) async fn detail_of(
             }),
         None => None,
     };
+    shaped["area"] = area.unwrap_or(Value::Null);
     let links = readable_links(state, actor, loaded.company_id, resp_id).await?;
-    if let Some(obj) = shaped.as_object_mut() {
-        obj.insert("area".to_owned(), area.unwrap_or(Value::Null));
-        obj.insert("links".to_owned(), Value::Array(links));
-    }
+    shaped["links"] = Value::Array(links);
+
+    let (store, company) = (&state.store, loaded.company_id);
+    let scope = require_read_scope(actor)?;
+    let mut under = work_of(store, company, &[resp_id], &scope).await?;
+    let under = under.remove(&resp_id.to_string()).unwrap_or_default();
+    shaped["rollup"] = rollup_json(&loaded.row, &under, paperclip_domain::now());
+    let progress = store.progress_under(company, resp_id, &scope).await?;
+    let projects = under.projects.iter();
+    let projects = projects.map(|one| project_json(one, progress.get(&one.id)));
+    shaped["projects"] = projects.collect();
+    shaped["routines"] = under.routines.iter().map(routine_json).collect();
+    let tasks = store.tasks_under(company, resp_id, MOST_TASKS + 1, &scope);
+    let mut tasks = tasks.await?;
+    shaped["tasksTruncated"] = json!(tasks.len() > MOST_TASKS);
+    tasks.truncate(MOST_TASKS);
+    // Who may read a task may not always know its project.
+    blank_hidden_references(store, actor, company, &mut tasks, &[], &["projectId"]).await?;
+    shaped["tasks"] = Value::Array(tasks);
     Ok(shaped)
 }
 
@@ -2073,7 +2202,8 @@ pub(crate) async fn patch_responsibility(
         let shown = keys.map(|key| (key.to_owned(), updated[key].clone()));
         return json_response(StatusCode::OK, Value::Object(shown.into_iter().collect()));
     }
-    let answer = json_response(StatusCode::OK, responsibility_json(&updated))?;
+    let shown = with_rollup(&state, &actor, company_id, &updated).await?;
+    let answer = json_response(StatusCode::OK, shown)?;
     Ok(with_version(answer, saved, owner))
 }
 
@@ -3243,5 +3373,249 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body["error"], json!("Responsibilities are not enabled"));
+    }
+}
+
+#[cfg(test)]
+mod rollup_tests {
+    use super::*;
+    use crate::routes_issues::board_user_id;
+    use crate::routes_summary_slots::tests::{World, id_in};
+
+    async fn body_of(answer: HandlerResult) -> Value {
+        let body = answer.unwrap().into_body();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    impl World {
+        async fn dashboard(&self, of: &Actor) -> Value {
+            let (state, company) = (State(self.state.clone()), Path(self.company.to_string()));
+            body_of(list_responsibilities(state, of.clone(), company, Query(HashMap::new())).await)
+                .await
+        }
+
+        async fn whole(&self, duty: Uuid) -> Value {
+            let (state, id) = (State(self.state.clone()), Path(duty.to_string()));
+            body_of(get_responsibility(state, self.ann.clone(), id).await).await
+        }
+
+        async fn files(&self, duty: Uuid, kind: &str, id: Uuid) {
+            let body = json!({ "items": [{ "kind": kind, "id": id }] });
+            let _ = self.put_under(&self.ann, duty, body).await.unwrap();
+        }
+    }
+
+    /// Two that are active and one that is proposed, all of Ann, with three
+    /// tasks and a routine that she sees under them.
+    async fn office() -> (World, [Uuid; 3], [Uuid; 3]) {
+        let w = World::new().await;
+        w.duties_on().await;
+        let one = w.duty(&w.ann, "Ship", "active").await;
+        let two = w.duty(&w.ann, "Answer", "active").await;
+        let later = w.duty(&w.ann, "Later", "proposed").await;
+        let given = w.task("Given", "todo", &w.ann, false).await;
+        let stuck = w.task("Stuck", "blocked", &w.ann, false).await;
+        let done = w.task("Done", "done", &w.ann, false).await;
+        let _ = w.task("Secret", "todo", &w.ben, true).await;
+        let (writer, id) = (w.writer.to_string(), given.to_string());
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&writer, &id],
+        )
+        .await;
+        let now = paperclip_db::fmt_time(paperclip_domain::now());
+        w.run(
+            "UPDATE issues SET completed_at = ? WHERE status = 'done'",
+            &[&now],
+        )
+        .await;
+        w.run("UPDATE projects SET target_date = '2020-01-01'", &[])
+            .await;
+        let (routine, project) = (w.routine().await.to_string(), w.project.to_string());
+        w.run(
+            "UPDATE routines SET project_id = ? WHERE id = ?",
+            &[&project, &routine],
+        )
+        .await;
+        for (id, status, at) in [
+            ("a", "completed", "2026-01-01T09:00:00.000Z"),
+            ("b", "skipped", "2026-01-02T09:00:00.000Z"),
+        ] {
+            w.run(
+                "INSERT INTO routine_runs (id, company_id, routine_id, source, status, \
+                   triggered_at, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'manual', ?4, ?5, ?5, ?5)",
+                &[id, &w.company.to_string(), &routine, status, at],
+            )
+            .await;
+        }
+        w.files(one, "project", w.project).await;
+        w.files(two, "task", given).await;
+        (w, [one, two, later], [given, stuck, done])
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_says_how_each_stands_and_what_is_loose() {
+        let (w, [one, two, _], _) = office().await;
+        let loose = w.task("Loose", "todo", &w.ann, false).await;
+        let id = loose.to_string();
+        w.run("UPDATE issues SET project_id = NULL WHERE id = ?", &[&id])
+            .await;
+        let _ = w.routine().await;
+        let store = &w.state.store;
+        let side = store.create_project(w.company, None, "Side", None);
+        side.await.unwrap();
+
+        let shown = w.dashboard(&w.ann).await;
+        let row = |duty: Uuid| {
+            let mut rows = shown["responsibilities"].as_array().unwrap().iter();
+            rows.find(|row| id_in(&row["id"]) == duty).unwrap()["rollup"].clone()
+        };
+        let first = row(one);
+        for (name, count) in [
+            ("openTasks", 2),
+            ("agentTasks", 1),
+            ("userTasks", 1),
+            ("blockedTasks", 1),
+            ("doneTasks", 1),
+            ("projects", 1),
+            ("routines", 1),
+        ] {
+            assert_eq!(first[name], count, "{name}");
+        }
+        assert_eq!(first["overdueProjects"][0]["name"], "Rocket");
+        let kinds = first["workSummary"].as_array().unwrap().iter();
+        let kinds: Vec<_> = kinds.map(|one| one["kind"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "project_late",
+                "task_blocked",
+                "tasks_open_agent",
+                "tasks_open_unassigned",
+                "tasks_completed_recently",
+                "routine_active",
+            ]
+        );
+        let says = |at: usize| first["workSummary"][at]["text"].as_str().unwrap();
+        assert_eq!(says(2), "1 open task with Summarizer");
+        assert_eq!(
+            says(5),
+            "Weekly is active, last run was skipped on 2026-01-02"
+        );
+        assert_eq!(row(two)["openTasks"], 1);
+        assert_eq!(shown["proposed"][0]["rollup"]["openTasks"], 0);
+
+        // The task that is under both counts once.
+        let totals = &shown["totals"];
+        for (name, count) in [
+            ("openTasks", 2),
+            ("agentTasks", 1),
+            ("userTasks", 1),
+            ("blockedTasks", 1),
+            ("projects", 1),
+            ("lateProjects", 1),
+        ] {
+            assert_eq!(totals[name], count, "{name}");
+        }
+        let healths = json!({ "behind": 0, "at_risk": 0, "on_track": 0, "not_measured": 2 });
+        assert_eq!(totals["byHealth"], healths);
+
+        let left = &shown["loose"];
+        assert_eq!(left["openTaskCount"], 1);
+        assert_eq!(left["tasks"][0]["id"], json!(loose));
+        assert_eq!(left["projectCount"], 1);
+        assert_eq!(left["projects"][0]["name"], "Side");
+        assert_eq!(left["routineCount"], 1);
+        // Ben is responsible for nothing, and sees his own task too.
+        let shown = w.dashboard(&w.ben).await;
+        assert_eq!(shown["responsibilities"], json!([]));
+        assert_eq!(shown["loose"]["openTaskCount"], 4);
+        assert_eq!(shown["loose"]["projectCount"], 2);
+        assert_eq!(shown["loose"]["routineCount"], 2);
+    }
+
+    #[tokio::test]
+    async fn the_work_under_one_is_listed() {
+        let (w, [one, two, _], [given, _, done]) = office().await;
+        let shown = w.whole(one).await;
+        let tasks = shown["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 3);
+        // Open ones come first.
+        assert_eq!(tasks[2]["id"], json!(done));
+        assert_eq!(tasks[0]["membership"], "project");
+        assert_eq!(tasks[0]["linkId"], Value::Null);
+        assert_eq!(shown["tasksTruncated"], false);
+        let project = &shown["projects"][0];
+        assert_eq!(project["targetDate"], "2020-01-01");
+        assert_eq!(project["progress"], json!({ "done": 1, "total": 3 }));
+        assert_eq!(project["linkId"], shown["links"][0]["id"]);
+        let routine = &shown["routines"][0];
+        assert_eq!(routine["membership"], "project");
+        // What was skipped never ran.
+        let ran = json!({ "outcome": "succeeded", "at": "2026-01-01T09:00:00.000Z" });
+        assert_eq!(routine["lastRun"], ran);
+        assert_eq!(shown["rollup"]["openTasks"], 2);
+
+        let shown = w.whole(two).await;
+        assert_eq!(shown["tasks"][0]["id"], json!(given));
+        assert_eq!(shown["tasks"][0]["membership"], "direct");
+        assert_eq!(shown["tasks"][0]["linkId"], shown["links"][0]["id"]);
+        assert_eq!(shown["projects"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn what_somebody_cannot_open_is_neither_named_nor_counted() {
+        let (w, [one, _, _], _) = office().await;
+        w.run("UPDATE projects SET visibility = 'private'", &[])
+            .await;
+        w.run("DELETE FROM project_access_members", &[]).await;
+        let shown = w.whole(one).await;
+        assert_eq!(shown["projects"], json!([]));
+        assert_eq!(shown["routines"], json!([]));
+        assert_eq!(shown["rollup"]["projects"], 0);
+        assert_eq!(shown["rollup"]["routines"], 0);
+        assert_eq!(shown["rollup"]["overdueProjects"], json!([]));
+        for task in shown["tasks"].as_array().unwrap() {
+            assert_eq!(task["projectId"], Value::Null);
+            assert_ne!(task["title"], "Secret");
+        }
+        let shown = w.dashboard(&w.ann).await;
+        assert_eq!(shown["totals"]["projects"], 0);
+        assert_eq!(shown["loose"]["projectCount"], 0);
+        assert_eq!(shown["loose"]["routineCount"], 0);
+    }
+
+    #[tokio::test]
+    async fn an_area_is_shown_while_it_is_used() {
+        let (w, [one, _, _], _) = office().await;
+        let (owner, company) = (board_user_id(&w.ann), w.company.to_string());
+        for (id, status) in [
+            ("00000000-0000-7000-8000-00000000000a", "active"),
+            ("00000000-0000-7000-8000-00000000000b", "archived"),
+            ("00000000-0000-7000-8000-00000000000c", "proposed"),
+        ] {
+            w.run(
+                "INSERT INTO responsibility_areas (id, company_id, owner_user_id, title, status, \
+                   created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4, '2026-01-01', '2026-01-01')",
+                &[id, &company, &owner, status],
+            )
+            .await;
+        }
+        let id = one.to_string();
+        w.run(
+            "UPDATE responsibilities SET health_override = 'behind', \
+               area_id = '00000000-0000-7000-8000-00000000000b' WHERE id = ?",
+            &[&id],
+        )
+        .await;
+        let shown = w.dashboard(&w.ann).await;
+        let areas = shown["areas"].as_array().unwrap();
+        let titles: Vec<_> = areas.iter().map(|area| area["title"].clone()).collect();
+        assert_eq!(titles, ["active", "archived"]);
+        assert_eq!(areas[0]["activeResponsibilities"], 0);
+        assert_eq!(areas[1]["activeResponsibilities"], 1);
+        assert_eq!(areas[1]["byHealth"]["behind"], 1);
     }
 }

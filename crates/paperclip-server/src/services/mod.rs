@@ -38,6 +38,7 @@ pub(crate) mod model_prices;
 pub mod project_checkout;
 pub mod public_mcp_oauth;
 pub mod repository_catalog;
+pub(crate) mod responsibility_rollup;
 pub(crate) mod routine_env;
 pub mod routines;
 pub mod run_folder;

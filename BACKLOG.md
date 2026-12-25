@@ -149,3 +149,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Automation · The overview asks for the trust of each agent one after the other, which is slow with many agents. Source: review of W4-21 part 3. Status: open.
 - 2026-12-25 · Responsibilities · Reading one responsibility loads all the work of its owner, to say what share runs on routines (as in TS). Source: review of W4-21. Status: open.
 - 2026-12-25 · Interactions · A card that waits on a task stays `pending` in the store when the task is cancelled by hand, and waits again when that is reopened. TS expires it for good (`expirePendingInteractionsForTerminalIssue`). Source: review of W4-29. Status: open.
+- 2026-12-25 · Responsibilities · The page of one responsibility does not list its skills (those that its agents hold, `skillsFor`) and its artifacts (`artifactsFor`) as TS does. Source: W4-32. Status: open.

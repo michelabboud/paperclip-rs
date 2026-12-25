@@ -44,6 +44,7 @@ pub mod project_workspaces;
 pub mod queued_comments;
 pub mod resource_visibility;
 pub mod responsibility_metrics;
+pub mod responsibility_rollup;
 pub mod responsibility_versions;
 pub mod responsibility_work;
 pub mod routine_changes;
