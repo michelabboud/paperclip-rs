@@ -47,6 +47,7 @@ pub mod routes_company_overview;
 pub mod routes_company_search;
 pub mod routes_connection_intents;
 pub mod routes_core;
+pub mod routes_bar_talks;
 pub mod routes_dashboard_talks;
 pub mod routes_decision_queues;
 pub mod routes_decision_training;
@@ -437,6 +438,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
         .merge(routes_responsibility_metrics::routes())
+        .merge(routes_bar_talks::routes())
         .merge(routes_dashboard_talks::routes())
         .merge(routes_responsibility_versions::routes())
         .merge(routes_responsibility_work::routes())

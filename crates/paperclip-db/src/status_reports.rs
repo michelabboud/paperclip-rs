@@ -285,6 +285,25 @@ impl Store {
         agent.map(|(id, _)| parse_uuid("id", &id)).transpose()
     }
 
+    /// The agent that a new conversation about a responsibility is with: who
+    /// runs it, when that takes work, else as for a dashboard.
+    pub async fn bar_talk_agent(
+        &self,
+        company: Uuid,
+        runs_it: Option<Uuid>,
+    ) -> StoreResult<Option<Uuid>> {
+        let workers = self.workers(company).await?;
+        let runs_it = runs_it.filter(|id| {
+            let id = id.to_string();
+            workers.iter().any(|worker| worker.id == id)
+        });
+        if runs_it.is_some() {
+            return Ok(runs_it);
+        }
+        let agent = reporter(&[], &workers);
+        agent.map(|(id, _)| parse_uuid("id", &id)).transpose()
+    }
+
     /// How responsibilities of a person stand, in their order.
     pub async fn standings(
         &self,

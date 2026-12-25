@@ -1632,7 +1632,16 @@ async fn get_responsibility(
 ) -> HandlerResult {
     assert_enabled(&state).await?;
     let loaded = load_responsibility(&state, &actor, &id, false).await?;
-    let resp_id = parse_uuid(&id, "Responsibility")?;
+    json_response(StatusCode::OK, detail_of(&state, &actor, &loaded).await?)
+}
+
+/// A responsibility with its area and the work under it.
+pub(crate) async fn detail_of(
+    state: &AppState,
+    actor: &Actor,
+    loaded: &LoadedResponsibility,
+) -> Result<Value, ApiError> {
+    let resp_id = id_of(&loaded.row)?;
     let mut shaped = responsibility_json(&loaded.row);
     let area = match row_str(&loaded.row, "areaId").and_then(|s| Uuid::parse_str(&s).ok()) {
         Some(area_id) => state
@@ -1648,12 +1657,12 @@ async fn get_responsibility(
             }),
         None => None,
     };
-    let links = readable_links(&state, &actor, loaded.company_id, resp_id).await?;
+    let links = readable_links(state, actor, loaded.company_id, resp_id).await?;
     if let Some(obj) = shaped.as_object_mut() {
         obj.insert("area".to_owned(), area.unwrap_or(Value::Null));
         obj.insert("links".to_owned(), Value::Array(links));
     }
-    json_response(StatusCode::OK, shaped)
+    Ok(shaped)
 }
 
 /// Link lookup read (Phase 11 S7-F2 funded subset): the proposed

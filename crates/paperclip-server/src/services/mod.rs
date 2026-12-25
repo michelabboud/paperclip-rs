@@ -19,6 +19,7 @@ pub mod built_in_setup;
 pub mod content_deletion_worker;
 pub mod cron;
 pub(crate) mod dashboard_changes;
+pub(crate) mod bar_guidance;
 pub(crate) mod dashboard_guidance;
 pub(crate) mod decision_history;
 pub mod decision_signing;

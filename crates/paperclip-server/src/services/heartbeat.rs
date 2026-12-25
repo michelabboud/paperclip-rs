@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
 use crate::services::agent_file_copies;
+use crate::services::bar_guidance;
 use crate::services::dashboard_guidance;
 use crate::services::project_checkout::RunHost;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
@@ -1845,7 +1846,10 @@ async fn execute_heartbeat_run(
         // Written anew for each run, as the dashboard changes in between.
         if let Some(issue) = &issue {
             let guidance = match dashboard_guidance::for_run(store, run.agent_id, issue.id).await {
-                Ok(None) => status_guidance::for_run(store, run, issue).await,
+                Ok(None) => match bar_guidance::for_run(store, run.agent_id, issue.id).await {
+                    Ok(None) => status_guidance::for_run(store, run, issue).await,
+                    told => told,
+                },
                 told => told,
             };
             match guidance {

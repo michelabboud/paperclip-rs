@@ -265,15 +265,25 @@ async fn talk_on(conn: &mut AnyConnection, issue: Uuid) -> StoreResult<Option<Ta
     row.as_ref().map(talk_from).transpose()
 }
 
-/// The newest proposal in a conversation, and how it stands.
 async fn proposal_on(conn: &mut AnyConnection, talk: &Talk) -> StoreResult<Option<(Uuid, String)>> {
+    newest_on(conn, talk.company, talk.id, PROPOSAL).await
+}
+
+/// The newest card of a kind on a task, and how it stands.
+pub(super) async fn newest_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    issue: Uuid,
+    kind: &str,
+) -> StoreResult<Option<(Uuid, String)>> {
     let row = sqlx::query(
         "SELECT id, status FROM issue_thread_interactions \
-         WHERE company_id = ? AND issue_id = ? AND kind = 'propose_dashboard_changes' \
+         WHERE company_id = ? AND issue_id = ? AND kind = ? \
          ORDER BY created_at DESC, id DESC LIMIT 1",
     )
-    .bind(talk.company.to_string())
-    .bind(talk.id.to_string())
+    .bind(company.to_string())
+    .bind(issue.to_string())
+    .bind(kind.to_owned())
     .fetch_optional(&mut *conn)
     .await?;
     row.map(|row| {
@@ -328,7 +338,103 @@ async fn card_on(conn: &mut AnyConnection, card: &Card<'_>) -> StoreResult<Uuid>
     Ok(id)
 }
 
-async fn touch_on(conn: &mut AnyConnection, issue: Uuid) -> StoreResult<()> {
+/// What an agent proposes to a person on a task.
+pub(super) struct Offer<'a> {
+    pub company: Uuid,
+    pub issue: Uuid,
+    pub kind: &'a str,
+    pub title: &'a str,
+    pub summary: Option<&'a str>,
+    pub by: (Uuid, Option<Uuid>),
+    pub payload: &'a Value,
+}
+
+/// Put a proposal on a task, in place of one that waits. Returns the card and
+/// those that it replaces.
+pub(super) async fn offer_on(
+    conn: &mut AnyConnection,
+    offer: &Offer<'_>,
+) -> StoreResult<(Uuid, Vec<String>)> {
+    let (agent, run) = offer.by;
+    let its_run: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM heartbeat_runs WHERE id = ? AND company_id = ? AND agent_id = ?",
+    )
+    .bind(run.map(|id| id.to_string()))
+    .bind(offer.company.to_string())
+    .bind(agent.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let card = Card {
+        talk: offer.issue,
+        company: offer.company,
+        kind: offer.kind,
+        continuation: "none",
+        policy: ("human_only", "explicit"),
+        key: None,
+        run: run.filter(|_| its_run.is_some()),
+        title: Some(offer.title),
+        summary: offer.summary,
+        agent,
+        payload: offer.payload,
+    };
+    let id = card_on(conn, &card).await?;
+    let at = fmt_time(now());
+    let result = json!({
+        "version": 1, "outcome": "replaced", "replacedByInteractionId": id,
+    });
+    let replaced: Vec<String> = sqlx::query_scalar(
+        "UPDATE issue_thread_interactions SET status = 'expired', result = ?, \
+         resolved_at = ?, updated_at = ? \
+         WHERE company_id = ? AND issue_id = ? AND kind = ? \
+           AND status = 'pending' AND id <> ? RETURNING id",
+    )
+    .bind(result.to_string())
+    .bind(at.clone())
+    .bind(at)
+    .bind(offer.company.to_string())
+    .bind(offer.issue.to_string())
+    .bind(offer.kind.to_owned())
+    .bind(id.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    touch_on(conn, offer.issue).await?;
+    Ok((id, replaced))
+}
+
+/// What a card that waits for its person proposes, and who made it.
+pub(super) async fn waiting_card_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    issue: Uuid,
+    (card, kind): (Uuid, &str),
+) -> StoreResult<Result<(Value, Option<Uuid>), Refusal>> {
+    let row = sqlx::query(
+        "SELECT status, payload, created_by_agent_id FROM issue_thread_interactions \
+         WHERE id = ? AND company_id = ? AND issue_id = ? AND kind = ?",
+    )
+    .bind(card.to_string())
+    .bind(company.to_string())
+    .bind(issue.to_string())
+    .bind(kind.to_owned())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(Err(Refusal::Missing));
+    };
+    if text(&row, "status")? != "pending" {
+        return Ok(Err(Refusal::Settled));
+    }
+    let payload: Value = serde_json::from_str(&text(&row, "payload")?).map_err(bad_payload)?;
+    let agent = opt_text(&row, "created_by_agent_id")?;
+    let agent = agent.map(|id| parse_uuid("created_by_agent_id", &id));
+    Ok(Ok((payload, agent.transpose()?)))
+}
+
+pub(super) fn bad_payload(err: serde_json::Error) -> StoreError {
+    StoreError::InvalidData("payload".to_owned(), err.to_string())
+}
+
+pub(super) async fn touch_on(conn: &mut AnyConnection, issue: Uuid) -> StoreResult<()> {
     sqlx::query("UPDATE issues SET updated_at = ? WHERE id = ?")
         .bind(fmt_time(now()))
         .bind(issue.to_string())
@@ -370,13 +476,31 @@ impl Store {
         talk: &Talk,
         most: i64,
     ) -> StoreResult<Vec<(usize, String, Value)>> {
+        let cards = self.last_cards(talk.company, talk.id, PROPOSAL, most);
+        let told = cards.await?.into_iter().map(|(payload, status, result)| {
+            let changes = payload["changes"].as_array().map_or(0, Vec::len);
+            (changes, status, result)
+        });
+        Ok(told.collect())
+    }
+
+    /// The last cards of a kind on a task, the newest first: what each says,
+    /// how it stands, and its result.
+    pub(super) async fn last_cards(
+        &self,
+        company: Uuid,
+        issue: Uuid,
+        kind: &str,
+        most: i64,
+    ) -> StoreResult<Vec<(Value, String, Value)>> {
         let rows = sqlx::query(
             "SELECT status, payload, result FROM issue_thread_interactions \
-             WHERE company_id = ? AND issue_id = ? AND kind = 'propose_dashboard_changes' \
+             WHERE company_id = ? AND issue_id = ? AND kind = ? \
              ORDER BY created_at DESC, id DESC LIMIT ?",
         )
-        .bind(talk.company.to_string())
-        .bind(talk.id.to_string())
+        .bind(company.to_string())
+        .bind(issue.to_string())
+        .bind(kind.to_owned())
         .bind(most)
         .fetch_all(self.pool())
         .await?;
@@ -385,10 +509,8 @@ impl Store {
                 .unwrap_or_default()
         };
         let told = rows.iter().map(|row| {
-            let payload = parsed(opt_text(row, "payload")?);
-            let changes = payload["changes"].as_array().map_or(0, Vec::len);
             Ok((
-                changes,
+                parsed(opt_text(row, "payload")?),
                 text(row, "status")?,
                 parsed(opt_text(row, "result")?),
             ))
@@ -560,8 +682,7 @@ impl Store {
         (agent, run): (Uuid, Option<Uuid>),
         proposal: &Proposal,
     ) -> StoreResult<Result<(Uuid, Vec<String>), Refusal>> {
-        let payload = serde_json::to_value(proposal)
-            .map_err(|err| StoreError::InvalidData("payload".to_owned(), err.to_string()))?;
+        let payload = serde_json::to_value(proposal).map_err(bad_payload)?;
         let Some(company) = self.dashboard_talk(issue).await?.map(|talk| talk.company) else {
             return Ok(Err(Refusal::Missing));
         };
@@ -576,47 +697,16 @@ impl Store {
         if talk.agent != Some(agent) {
             return Ok(Err(Refusal::NotYours));
         }
-        let its_run: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM heartbeat_runs WHERE id = ? AND company_id = ? AND agent_id = ?",
-        )
-        .bind(run.map(|id| id.to_string()))
-        .bind(company.to_string())
-        .bind(agent.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let card = Card {
-            talk: issue,
+        let offer = Offer {
             company,
+            issue,
             kind: PROPOSAL,
-            continuation: "none",
-            policy: ("human_only", "explicit"),
-            key: None,
-            run: run.filter(|_| its_run.is_some()),
-            title: Some("Proposed dashboard changes"),
+            title: "Proposed dashboard changes",
             summary: proposal.message.as_deref(),
-            agent,
+            by: (agent, run),
             payload: &payload,
         };
-        let id = card_on(&mut tx, &card).await?;
-        let at = fmt_time(now());
-        let result = json!({
-            "version": 1, "outcome": "replaced", "replacedByInteractionId": id,
-        });
-        let replaced: Vec<String> = sqlx::query_scalar(
-            "UPDATE issue_thread_interactions SET status = 'expired', result = ?, \
-             resolved_at = ?, updated_at = ? \
-             WHERE company_id = ? AND issue_id = ? AND kind = 'propose_dashboard_changes' \
-               AND status = 'pending' AND id <> ? RETURNING id",
-        )
-        .bind(result.to_string())
-        .bind(at.clone())
-        .bind(at)
-        .bind(company.to_string())
-        .bind(issue.to_string())
-        .bind(id.to_string())
-        .fetch_all(&mut *tx)
-        .await?;
-        touch_on(&mut tx, issue).await?;
+        let (id, replaced) = offer_on(&mut tx, &offer).await?;
         tx.commit().await?;
         Ok(Ok((id, replaced)))
     }
@@ -737,36 +827,23 @@ async fn waiting_on(conn: &mut AnyConnection, talk: &Talk, card: Uuid) -> StoreR
     let Some(now) = talk_on(conn, talk.id).await? else {
         return Ok(Err(Refusal::Missing));
     };
-    let row = sqlx::query(
-        "SELECT status, payload, created_by_agent_id FROM issue_thread_interactions \
-         WHERE id = ? AND company_id = ? AND issue_id = ? AND kind = 'propose_dashboard_changes'",
-    )
-    .bind(card.to_string())
-    .bind(talk.company.to_string())
-    .bind(talk.id.to_string())
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some(row) = row else {
-        return Ok(Err(Refusal::Missing));
+    let found = waiting_card_on(conn, talk.company, talk.id, (card, PROPOSAL)).await?;
+    let (payload, agent) = match found {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Err(refusal)),
     };
-    if text(&row, "status")? != "pending" {
-        return Ok(Err(Refusal::Settled));
-    }
     if now.status == "cancelled" {
         return Ok(Err(Refusal::Cancelled));
     }
-    let proposal: Proposal = serde_json::from_str(&text(&row, "payload")?)
-        .map_err(|err| StoreError::InvalidData("payload".to_owned(), err.to_string()))?;
+    let proposal: Proposal = serde_json::from_value(payload).map_err(bad_payload)?;
     if now.owner != talk.owner || proposal.owner_user_id != talk.owner {
         return Ok(Err(Refusal::Missing));
     }
-    let agent = opt_text(&row, "created_by_agent_id")?;
-    let agent = agent.map(|id| parse_uuid("created_by_agent_id", &id));
-    Ok(Ok((proposal, agent.transpose()?)))
+    Ok(Ok((proposal, agent)))
 }
 
 /// Whether the card still waited.
-async fn settle_on(
+pub(super) async fn settle_on(
     conn: &mut AnyConnection,
     card: Uuid,
     status: &str,

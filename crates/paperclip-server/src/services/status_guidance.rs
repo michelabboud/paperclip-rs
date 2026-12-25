@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::responsibility_bars as bars;
 use crate::routes_status_reports::{FRESH, MOST_DETAIL, MOST_MESSAGE};
 use crate::services::authorization::agent_person;
+use crate::services::dashboard_guidance::person_name;
 
 const ORIGIN: &str = "responsibility_status_update";
 const RECENTLY: Duration = Duration::days(14);
@@ -68,14 +69,7 @@ async fn asked(
         agent_id: agent,
         on_behalf_of: person.map(|id| id.to_string()),
     };
-    let name = match person {
-        None => None,
-        Some(person) => match store.get_user(person).await {
-            Ok(user) => Some(user.name.trim().to_owned()).filter(|name| !name.is_empty()),
-            Err(StoreError::NotFound(_)) => None,
-            Err(err) => return Err(err),
-        },
-    };
+    let name = person_name(store, reader).await?;
     let company = row["companyId"].as_str().and_then(|id| id.parse().ok());
     let company =
         company.ok_or_else(|| StoreError::InvalidData("company_id".to_owned(), String::new()))?;
