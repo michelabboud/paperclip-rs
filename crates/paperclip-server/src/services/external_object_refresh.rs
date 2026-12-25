@@ -649,17 +649,53 @@ async fn resolve_inner<T: ExternalTransport + ?Sized>(
             DEFAULT_RETRY_SECS,
         );
     };
-    let token = match resolve_github_credential(state, cid).await {
-        CredentialResolution::Token(token) => Some(token),
-        CredentialResolution::Anonymous => None,
-        CredentialResolution::Unavailable => {
-            return failed(
-                "auth_required",
-                "github_token_unavailable",
-                "Configured GitHub credentials could not be resolved.",
-                DEFAULT_RETRY_SECS,
-            );
-        }
+    ask_github(state, cid, &identity, Login::OfCompany, transport).await
+}
+
+/// With what GitHub is asked.
+pub(crate) enum Login {
+    None,
+    /// The token that the company keeps for that, if it has one.
+    OfCompany,
+    Token(String),
+}
+
+/// What GitHub says of a pull request, named as `owner/repo#pull/1`.
+pub(crate) async fn resolve_pull_request<T: ExternalTransport + ?Sized>(
+    state: &AppState,
+    cid: Uuid,
+    external_id: &str,
+    login: Login,
+    transport: &T,
+) -> ExternalRefreshOutcome {
+    match parse_github_identity(external_id, "pull_request") {
+        Some(identity) => ask_github(state, cid, &identity, login, transport).await,
+        None => ExternalRefreshOutcome::NoResolver,
+    }
+}
+
+async fn ask_github<T: ExternalTransport + ?Sized>(
+    state: &AppState,
+    cid: Uuid,
+    identity: &GithubIdentity,
+    login: Login,
+    transport: &T,
+) -> ExternalRefreshOutcome {
+    let token = match login {
+        Login::None => None,
+        Login::Token(token) => Some(token),
+        Login::OfCompany => match resolve_github_credential(state, cid).await {
+            CredentialResolution::Token(token) => Some(token),
+            CredentialResolution::Anonymous => None,
+            CredentialResolution::Unavailable => {
+                return failed(
+                    "auth_required",
+                    "github_token_unavailable",
+                    "Configured GitHub credentials could not be resolved.",
+                    DEFAULT_RETRY_SECS,
+                );
+            }
+        },
     };
     let token_ref = token.as_deref();
     let mut headers: Vec<(String, String)> = vec![
@@ -676,7 +712,7 @@ async fn resolve_inner<T: ExternalTransport + ?Sized>(
     if let Some(token) = &token {
         headers.push(("authorization".to_owned(), format!("Bearer {token}")));
     }
-    let Some(url) = build_github_url(&identity, false) else {
+    let Some(url) = build_github_url(identity, false) else {
         return failed(
             "unreachable",
             "github_fetch_failed",
@@ -722,9 +758,9 @@ async fn resolve_inner<T: ExternalTransport + ?Sized>(
                 }
             };
             let mut snapshot = if identity.kind == "pull" {
-                pull_request_snapshot(&parsed, &identity, token_ref)
+                pull_request_snapshot(&parsed, identity, token_ref)
             } else {
-                issue_snapshot(&parsed, &identity, token_ref)
+                issue_snapshot(&parsed, identity, token_ref)
             };
             snapshot["etag"] = match etag {
                 Some(text) => Value::String(text),
@@ -732,7 +768,7 @@ async fn resolve_inner<T: ExternalTransport + ?Sized>(
             };
             ExternalRefreshOutcome::Resolved(snapshot)
         }
-        404 => probe_after_404(transport, &identity, &headers, token_ref).await,
+        404 => probe_after_404(transport, identity, &headers, token_ref).await,
         401 => failed(
             "auth_required",
             "github_auth_required",
@@ -791,14 +827,18 @@ pub(crate) async fn resolve_external_object_with<T: ExternalTransport + ?Sized>(
     }
 }
 
+/// The shared hardened client.
+pub(crate) fn transport_of(state: &AppState) -> ReqwestTransport {
+    ReqwestTransport {
+        client: state.skill_scan_shared.client.clone(),
+    }
+}
+
 /// Production entry point over the shared hardened client.
 pub(crate) async fn resolve_external_object(
     state: &AppState,
     cid: Uuid,
     object: &Value,
 ) -> ExternalRefreshOutcome {
-    let transport = ReqwestTransport {
-        client: state.skill_scan_shared.client.clone(),
-    };
-    resolve_external_object_with(state, cid, object, &transport).await
+    resolve_external_object_with(state, cid, object, &transport_of(state)).await
 }

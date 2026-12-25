@@ -974,6 +974,16 @@ async fn access_of(
     Ok(access)
 }
 
+/// Whether this person may use credentials that are kept here at all.
+pub(crate) async fn may_use_credentials(
+    store: &Store,
+    company_id: Uuid,
+    person: &Person,
+) -> Result<bool, ScanError> {
+    let access = access_of(store, company_id, person).await?;
+    Ok(access.can_use_credentials)
+}
+
 async fn load_board_access(
     store: &Store,
     caller: &SkillScanCaller,

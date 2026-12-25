@@ -77,6 +77,7 @@ pub mod routes_instance_lifecycle;
 pub mod routes_instance_server_metrics;
 pub mod routes_issue_summaries;
 pub mod routes_issues;
+pub mod routes_link_previews;
 pub mod routes_live;
 pub mod routes_live_runs;
 pub mod routes_llms;
@@ -466,6 +467,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_workspace_files::routes())
         .merge(routes_task_workspace::routes())
         .merge(routes_org_chart::routes())
+        .merge(routes_link_previews::routes())
         .merge(routes_plugins::routes())
         .merge(routes_plugin_registry::routes())
         .merge(routes_plugin_tools::routes())
@@ -1136,6 +1138,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/org",
         &["get"],
         "Company org chart as a tree of agents",
+    ),
+    (
+        "/api/companies/{cid}/link-preview",
+        &["get"],
+        "Title and state of a linked pull request",
+    ),
+    (
+        "/api/companies/{cid}/link-previews/cached",
+        &["get"],
+        "What is known already of up to 50 links",
     ),
     (
         "/api/companies/{cid}/org.svg",

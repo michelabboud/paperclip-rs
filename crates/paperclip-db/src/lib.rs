@@ -41,6 +41,7 @@ pub mod fast_responses;
 pub mod grant_renewal;
 pub mod inbox_agents;
 pub mod issue_privacy;
+pub mod link_previews;
 pub mod live_runs;
 pub mod managed_agent_profiles;
 pub mod model_calls;
@@ -745,6 +746,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0155_agent_appearance",
         include_str!("../migrations/0155_agent_appearance.sql"),
+    ),
+    (
+        "0156_link_previews",
+        include_str!("../migrations/0156_link_previews.sql"),
     ),
 ];
 

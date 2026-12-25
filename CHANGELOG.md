@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A link to a pull request at GitHub can be shown with its title and state,
+  as far as the reader may see it there.
 - The org chart of a company can be had as a picture, in five styles.
 - Each agent has a drawn character in colors of its own, and a picture can be
   uploaded instead.
