@@ -374,10 +374,22 @@ pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> Read
         };
     }
     let issue = issue_read_condition("i", scope);
+    let mut condition = company_run_condition(alias, scope);
+    condition.binds.extend(issue.binds);
+    condition.sql = format!(
+        "({} OR EXISTS (SELECT 1 FROM issues i \
+         WHERE i.id = {alias}.issue_id AND i.company_id = {alias}.company_id AND {}))",
+        condition.sql, issue.sql
+    );
+    condition
+}
+
+/// The run in `alias` has no task, and is readable.
+fn company_run_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     // Never null, as this is asked with NOT too.
     let person =
         format!("({alias}.responsible_user_id IS NOT NULL AND {alias}.responsible_user_id = ?)");
-    let (own, mut binds) = match scope {
+    let (own, binds) = match scope {
         ReadScope::System | ReadScope::Admin(_) => ("TRUE".to_owned(), Vec::new()),
         ReadScope::User(id) => (person, vec![id.clone()]),
         ReadScope::Agent {
@@ -395,14 +407,10 @@ pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> Read
             }
         }
     };
-    binds.extend(issue.binds);
     ReadCondition {
         sql: format!(
-            "(({alias}.scope_kind = 'company' \
-               AND ({alias}.invocation_source <> 'timer' OR {own})) \
-             OR EXISTS (SELECT 1 FROM issues i \
-             WHERE i.id = {alias}.issue_id AND i.company_id = {alias}.company_id AND {}))",
-            issue.sql
+            "({alias}.scope_kind = 'company' \
+             AND ({alias}.invocation_source <> 'timer' OR {own}))"
         ),
         binds,
     }
@@ -412,7 +420,7 @@ pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> Read
 /// task, and of a run without one whoever may read that. Nobody, when the task
 /// is gone. `alias` is an `agent_commentary` row.
 pub(crate) fn commentary_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
-    let run = run_read_condition("hr", scope);
+    let run = company_run_condition("hr", scope);
     let issue = issue_read_condition("i", scope);
     let mut binds = run.binds;
     binds.extend(issue.binds);

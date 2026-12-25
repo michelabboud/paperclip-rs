@@ -1898,8 +1898,6 @@ async fn attempt(
     shutdown: &CancellationToken,
 ) -> Attempt {
     let run_id = ctx.run_id;
-    // What it writes for others shows them no more than its output does.
-    let _kept = run_secrets::keep(run_id, ctx.secret_values());
     let (tx, mut rx) = mpsc::channel::<AdapterEvent>(EVENT_CHANNEL_CAPACITY);
     let last_usage: Arc<StdMutex<Option<Value>>> = Arc::default();
     let last_session: Arc<StdMutex<Option<String>>> = Arc::default();
@@ -1909,6 +1907,7 @@ async fn attempt(
         while let Some(event) = rx.recv().await {
             let (event_type, payload) = match event {
                 AdapterEvent::Log { stream, chunk } => {
+                    let chunk = run_secrets::without(run_id, chunk);
                     for piece in pieces(&chunk) {
                         let filed = pump_store.append_run_event(
                             run_id,
@@ -2123,6 +2122,8 @@ async fn execute_heartbeat_run(
     // Complete a durable check before polling any adapter. Local commands
     // also recheck just before launch and see stops committed during launch.
     let run_id = run.id;
+    // Until it is settled, as it can write for others so long.
+    let _kept = run_secrets::keep(run_id, ctx.secret_values());
     let done = CancellationToken::new();
     let stop_watching = done.clone().drop_guard();
     let (first_read, verified) = oneshot::channel();
@@ -2225,8 +2226,8 @@ async fn execute_heartbeat_run(
     }
     let (stdout_excerpt, stderr_excerpt) = match &executed {
         Ok(result) => (
-            Some(result.stdout_tail.clone()),
-            Some(result.stderr_tail.clone()),
+            Some(run_secrets::without(run_id, result.stdout_tail.clone())),
+            Some(run_secrets::without(run_id, result.stderr_tail.clone())),
         ),
         Err(_) => (None, None),
     };
@@ -2260,6 +2261,7 @@ async fn execute_heartbeat_run(
             Err(e) => (HeartbeatRunStatus::Failed, None, None, Some(e.to_string())),
         }
     };
+    let error = error.map(|error| run_secrets::without(run_id, error));
     let error = if interrupted_by_shutdown && status == HeartbeatRunStatus::Cancelled {
         Some(SERVER_SHUTDOWN_ERROR.to_owned())
     } else {

@@ -96,24 +96,52 @@ impl Store {
             new.run.to_string(),
         );
         let mut tx = self.begin_write().await?;
-        let found = sqlx::query(
-            "SELECT r.issue_id FROM heartbeat_runs r \
-             JOIN agents a ON a.id = r.agent_id AND a.company_id = r.company_id \
-             LEFT JOIN issues i ON i.id = r.issue_id AND i.company_id = r.company_id \
-             WHERE r.id = ? AND r.company_id = ? AND r.agent_id = ? AND r.status = 'running' \
-               AND a.status NOT IN ('paused', 'terminated', 'pending_approval', 'error') \
-               AND (r.scope_kind = 'company' OR i.id IS NOT NULL) \
-               AND (i.execution_run_id IS NULL OR i.execution_run_id = r.id)",
+        // The task before the run, as everything else that takes both does.
+        let (lock, lock_run) = if self.sqlite {
+            ("", "")
+        } else {
+            (" FOR UPDATE", " FOR UPDATE OF r")
+        };
+        let task: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT issue_id FROM heartbeat_runs WHERE id = ? AND company_id = ? AND agent_id = ?",
         )
         .bind(run.clone())
         .bind(company.clone())
         .bind(agent.clone())
         .fetch_optional(&mut *tx)
         .await?;
+        let Some(task) = task else {
+            return Ok(Filed::NotNow);
+        };
+        if let Some(task) = &task {
+            let sql = format!("SELECT id FROM issues WHERE id = ? AND company_id = ?{lock}");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(task.clone())
+                .bind(company.clone())
+                .fetch_optional(&mut *tx)
+                .await?;
+        }
+        let may = format!(
+            "SELECT r.issue_id FROM heartbeat_runs r \
+             JOIN agents a ON a.id = r.agent_id AND a.company_id = r.company_id \
+             LEFT JOIN issues i ON i.id = r.issue_id AND i.company_id = r.company_id \
+             WHERE r.id = ? AND r.company_id = ? AND r.agent_id = ? AND r.status = 'running' \
+               AND a.status NOT IN ('paused', 'terminated', 'pending_approval', 'error') \
+               AND (r.scope_kind = 'company' OR i.id IS NOT NULL) \
+               AND (i.execution_run_id IS NULL OR i.execution_run_id = r.id){lock_run}"
+        );
+        let found = sqlx::query(sqlx::AssertSqlSafe(may))
+            .bind(run.clone())
+            .bind(company.clone())
+            .bind(agent.clone())
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(found) = found else {
             return Ok(Filed::NotNow);
         };
-        let task = opt_text(&found, "issue_id")?;
+        if opt_text(&found, "issue_id")? != task {
+            return Ok(Filed::NotNow);
+        }
         let before = sqlx::query(
             "SELECT id, kind, created_at, payload_hash FROM agent_commentary \
              WHERE company_id = ? AND run_id = ? AND idempotency_key = ?",
@@ -187,8 +215,11 @@ impl Store {
             values.push(kind.clone());
         }
         if let Some(words) = &filter.words {
-            wanted.push_str(" AND LOWER(ac.body) LIKE ? ESCAPE '\\'");
+            // SQLite knows the small letters of ASCII only.
+            wanted
+                .push_str(" AND (LOWER(ac.body) LIKE ? ESCAPE '\\' OR ac.body LIKE ? ESCAPE '\\')");
             values.push(format!("%{}%", like_escape(&words.to_lowercase())));
+            values.push(format!("%{}%", like_escape(words)));
         }
         let count = format!("SELECT COUNT(*) AS total {wanted}");
         let total = ask!(count, values.clone()).fetch_one(self.pool()).await?;

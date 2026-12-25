@@ -25,22 +25,54 @@ impl Drop for Kept {
     }
 }
 
+/// Shorter ones are parts of ordinary words.
+const SHORTEST: usize = 4;
+
+fn put(secrets: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+    // Programs print them without the end of the line.
+    let more = more.into_iter().map(|secret| secret.trim().to_owned());
+    secrets.extend(more.filter(|secret| secret.len() >= SHORTEST));
+    secrets.sort_by(|one, other| other.len().cmp(&one.len()).then_with(|| one.cmp(other)));
+    secrets.dedup();
+}
+
 /// Know these secrets of a run until the answer is dropped.
 #[must_use]
-pub(crate) fn keep(run: Uuid, mut secrets: Vec<String>) -> Kept {
-    secrets.retain(|secret| !secret.is_empty());
-    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+pub(crate) fn keep(run: Uuid, given: Vec<String>) -> Kept {
+    let mut secrets = Vec::new();
+    put(&mut secrets, given);
     known().insert(run, secrets);
     Kept(run)
 }
 
-/// What a run wrote, without its secrets and what looks like one.
-pub(crate) fn hide(run: Uuid, text: &str) -> String {
+/// A run that works got one more, or made it itself.
+pub(crate) fn add(run: Uuid, secret: &str) {
+    if let Some(secrets) = known().get_mut(&run) {
+        put(secrets, [secret.to_owned()]);
+    }
+}
+
+fn replaced(secrets: &[String], text: String) -> String {
+    secrets.iter().fold(text, |text, secret| {
+        if text.contains(secret.as_str()) {
+            text.replace(secret.as_str(), REDACTED)
+        } else {
+            text
+        }
+    })
+}
+
+/// This text without the secrets of a run, as far as they are known.
+pub(crate) fn without(run: Uuid, text: String) -> String {
     let secrets = known().get(&run).cloned().unwrap_or_default();
-    let text = secrets.iter().fold(text.to_owned(), |text, secret| {
-        text.replace(secret.as_str(), REDACTED)
-    });
-    redact_text(&text)
+    replaced(&secrets, text)
+}
+
+/// What a run wrote, without its secrets and what looks like one. Nothing when
+/// this server does not know them, as it did not start the run.
+pub(crate) fn hide(run: Uuid, text: &str) -> Option<String> {
+    let secrets = known().get(&run).cloned()?;
+    Some(redact_text(&replaced(&secrets, text.to_owned())))
 }
 
 #[cfg(test)]
@@ -53,17 +85,23 @@ mod tests {
         let said = "It said plum-tree-42, then plum, and ghp_abcdefghijkl1234.";
         let kept = keep(
             run,
-            vec!["plum".into(), String::new(), "plum-tree-42".into()],
+            vec!["plum".into(), "id".into(), "plum-tree-42\n".into()],
         );
-        let shown = hide(run, said);
+        let shown = hide(run, said).unwrap();
         assert_eq!(
             shown,
             format!("It said {REDACTED}, then {REDACTED}, and {REDACTED}.")
         );
-        // Of another run only what looks like one.
-        assert!(hide(other, said).contains("plum-tree-42"));
-        assert!(!hide(other, said).contains("ghp_"));
+        add(run, "pear-tree-7");
+        assert_eq!(
+            without(run, "A pear-tree-7".into()),
+            format!("A {REDACTED}")
+        );
+        // Nobody knows what another one was given.
+        add(other, "plum-tree-42");
+        assert_eq!(hide(other, said), None);
+        assert_eq!(without(other, said.into()), said);
         drop(kept);
-        assert!(!known().contains_key(&run));
+        assert_eq!(hide(run, said), None);
     }
 }

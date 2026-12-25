@@ -105,7 +105,11 @@ async fn file(
     };
     let digest = Sha256::digest(json!([kind, text]).to_string().as_bytes());
     let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    let shown = run_secrets::hide(run, text);
+    // Else a secret could be shown to all who read here.
+    let Some(shown) = run_secrets::hide(run, text) else {
+        tracing::warn!(%run, "what an agent said is not kept, as the secrets of its run are not known");
+        return Err(not_stored());
+    };
     let new = NewCommentary {
         company,
         agent,
@@ -131,14 +135,18 @@ async fn file(
         )),
         Err(error) => {
             tracing::warn!(%run, %error, "could not keep what an agent said about its work");
-            Err(ApiError::detailed(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Feedback could not be stored. Continue the primary task without retrying.",
-                "commentary_not_stored",
-                json!({}),
-            ))
+            Err(not_stored())
         }
     }
+}
+
+fn not_stored() -> ApiError {
+    ApiError::detailed(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Feedback could not be stored. Continue the primary task without retrying.",
+        "commentary_not_stored",
+        json!({}),
+    )
 }
 
 fn invalid(what: &str) -> ApiError {
@@ -265,11 +273,14 @@ mod tests {
 
     use super::*;
     use crate::routes_issues::board_user_id;
+    use crate::routes_secrets::{agent_me_secret_value, create_agent_proposal};
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
+    use crate::services::run_secrets::Kept;
+    use crate::services::secrets::global_provider;
 
     impl World {
         /// The first agent in a run of its own, for this person.
-        async fn at_work(&self, on: Option<Uuid>, by: &Actor) -> (Actor, String) {
+        async fn in_a_run(&self, on: Option<Uuid>, by: &Actor) -> (Actor, String, Kept) {
             let run = self.failed_run(self.writer, on).await;
             let person = board_user_id(by);
             self.run(
@@ -285,16 +296,21 @@ mod tests {
                 run_id: Some(run.parse().unwrap()),
                 relayed_human_user_id: None,
             };
-            (agent, run)
+            let kept = run_secrets::keep(run.parse().unwrap(), Vec::new());
+            (agent, run, kept)
         }
 
-        async fn says(&self, by: &Actor, body: Value) -> Result<(u16, Value), ApiError> {
+        async fn gives_feedback(&self, by: &Actor, body: Value) -> Result<(u16, Value), ApiError> {
             let (state, at) = (State(self.state.clone()), Path(self.company.to_string()));
             let (status, told) = submit(state, by.clone(), at, Json(body)).await?;
             Ok((status.as_u16(), told.0))
         }
 
-        async fn hears(&self, by: &Actor, query: &[(&str, &str)]) -> Result<Value, ApiError> {
+        async fn finds_feedback(
+            &self,
+            by: &Actor,
+            query: &[(&str, &str)],
+        ) -> Result<Value, ApiError> {
             let query = query.iter().map(|(key, value)| (*key, *value));
             let query = query.map(|(key, value)| (key.to_owned(), value.to_owned()));
             let (state, at) = (State(self.state.clone()), Path(self.company.to_string()));
@@ -302,7 +318,7 @@ mod tests {
             Ok(shown.0)
         }
 
-        async fn hears_one(&self, by: &Actor, id: &Value) -> Result<Value, ApiError> {
+        async fn reads_feedback(&self, by: &Actor, id: &Value) -> Result<Value, ApiError> {
             let at = (self.company.to_string(), id_in(id).to_string());
             let shown = read(State(self.state.clone()), by.clone(), Path(at)).await?;
             Ok(shown.0)
@@ -341,19 +357,18 @@ mod tests {
     async fn an_agent_says_something_once_and_without_its_secrets() {
         let w = World::new().await;
         let task = w.task("Open", "in_progress", &w.ann, false).await;
-        let (agent, run) = w.at_work(Some(task), &w.ann).await;
-        let kept = run_secrets::keep(run.parse().unwrap(), vec!["plum-tree-42".to_owned()]);
+        let (agent, run, kept) = w.in_a_run(Some(task), &w.ann).await;
+        run_secrets::add(run.parse().unwrap(), "plum-tree-42");
         let said = feedback("one", "Plum-tree-42 is not plum-tree-42.");
-        let (status, told) = w.says(&agent, said.clone()).await.unwrap();
+        let (status, told) = w.gives_feedback(&agent, said.clone()).await.unwrap();
         assert_eq!((status, &told["replayed"]), (201, &json!(false)));
-        drop(kept);
-        let (status, again) = w.says(&agent, said).await.unwrap();
+        let (status, again) = w.gives_feedback(&agent, said).await.unwrap();
         assert_eq!((status, &again["replayed"]), (200, &json!(true)));
         assert_eq!(again["id"], told["id"]);
-        let other = w.says(&agent, feedback("one", "Else.")).await;
+        let other = w.gives_feedback(&agent, feedback("one", "Else.")).await;
         assert_eq!(other.unwrap_err().status().as_u16(), 409);
 
-        let one = w.hears_one(&w.ben, &told["id"]).await.unwrap();
+        let one = w.reads_feedback(&w.ben, &told["id"]).await.unwrap();
         assert_eq!(one["body"], "Plum-tree-42 is not ***REDACTED***.");
         assert_eq!(one["task"]["title"], "Open");
         assert_eq!(one["runId"], json!(run));
@@ -364,34 +379,98 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(log, r#"{"kind":"complaint"}"#);
+        // This server knows no longer what must not be shown.
+        drop(kept);
+        let late = w.gives_feedback(&agent, feedback("two", "Hm.")).await;
+        assert_eq!(status_of(late), 503);
+    }
+
+    #[tokio::test]
+    async fn what_an_agent_fetches_or_proposes_is_not_shown() {
+        let w = World::new().await;
+        let task = w.task("Open", "in_progress", &w.ann, false).await;
+        let (agent, _, _kept) = w.in_a_run(Some(task), &w.ann).await;
+        let provider = global_provider(&w.state.config).unwrap();
+        let company = w.company.to_string();
+        let sealed = provider.encrypt(&company, "pear-tree-7").unwrap();
+        let secret = w.state.store.create_secret_wide(paperclip_db::NewSecret {
+            company_id: w.company,
+            name: "KEY".to_owned(),
+            key: Some("KEY".to_owned()),
+            scope: "company".to_owned(),
+            ciphertext: sealed,
+            created_by_user_id: None,
+            provider: Some("local_encrypted".to_owned()),
+            description: None,
+            external_ref: None,
+            provider_config_id: None,
+            owner_user_id: None,
+            user_secret_definition_id: None,
+            owner_agent_id: None,
+            owner_project_id: None,
+            owner_plugin_id: None,
+            value_sha256: String::new(),
+            fingerprint_sha256: String::new(),
+        });
+        let secret = secret.await.unwrap().id.to_string();
+        w.run(
+            "INSERT INTO company_secret_bindings (id, company_id, secret_id, target_type, \
+               target_id, config_path, created_at, updated_at) \
+             VALUES ('b', ?, ?, 'agent', ?, 'access.KEY', '2026-01-01', '2026-01-01')",
+            &[&company, &secret, &w.writer.to_string()],
+        )
+        .await;
+        let state = || State(w.state.clone());
+        let fetched = agent_me_secret_value(state(), agent.clone(), Path("KEY".to_owned()));
+        assert_eq!(fetched.await.unwrap().status(), StatusCode::OK);
+        let proposal = json!({
+            "kind": "secret", "name": "other", "justification": "Found it", "value": "fig-tree-9",
+        });
+        let made = create_agent_proposal(state(), agent.clone(), Json(proposal)).await;
+        assert_eq!(made.unwrap().status(), StatusCode::CREATED);
+        let said = feedback("one", "Neither pear-tree-7 nor fig-tree-9 works.");
+        let told = w.gives_feedback(&agent, said).await.unwrap().1;
+        let one = w.reads_feedback(&w.ann, &told["id"]).await.unwrap();
+        assert_eq!(
+            one["body"],
+            "Neither ***REDACTED*** nor ***REDACTED*** works."
+        );
     }
 
     #[tokio::test]
     async fn only_a_run_that_works_says_something() {
         let w = World::new().await;
         let task = w.task("Open", "in_progress", &w.ann, false).await;
-        let (agent, run) = w.at_work(Some(task), &w.ann).await;
+        let (agent, run, _kept) = w.in_a_run(Some(task), &w.ann).await;
         let refused = |answer: Result<(u16, Value), ApiError>| status_of(answer) == 403;
-        assert!(refused(w.says(&w.ann, feedback("a", "Hm.")).await));
+        assert!(refused(
+            w.gives_feedback(&w.ann, feedback("a", "Hm.")).await
+        ));
         let mut without = agent.clone();
         if let Actor::Agent { run_id, .. } = &mut without {
             *run_id = None;
         }
-        assert!(refused(w.says(&without, feedback("a", "Hm.")).await));
-        let empty = w.says(&agent, feedback("a", " ")).await;
+        assert!(refused(
+            w.gives_feedback(&without, feedback("a", "Hm.")).await
+        ));
+        let empty = w.gives_feedback(&agent, feedback("a", " ")).await;
         assert_eq!(status_of(empty), 400);
         // Another run has the task.
         let next = w.failed_run(w.writer, Some(task)).await;
         w.run("UPDATE issues SET execution_run_id = ?", &[&next])
             .await;
-        assert!(refused(w.says(&agent, feedback("a", "Hm.")).await));
+        assert!(refused(
+            w.gives_feedback(&agent, feedback("a", "Hm.")).await
+        ));
         w.run("UPDATE issues SET execution_run_id = ?", &[&run])
             .await;
-        assert!(w.says(&agent, feedback("a", "Hm.")).await.is_ok());
+        assert!(w.gives_feedback(&agent, feedback("a", "Hm.")).await.is_ok());
         w.run("UPDATE heartbeat_runs SET status = 'cancelled'", &[])
             .await;
         // Also not the same again.
-        assert!(refused(w.says(&agent, feedback("a", "Hm.")).await));
+        assert!(refused(
+            w.gives_feedback(&agent, feedback("a", "Hm.")).await
+        ));
     }
 
     #[tokio::test]
@@ -401,51 +480,79 @@ mod tests {
         let own = w.task("Own", "in_progress", &w.ann, true).await;
         let mut ids = Vec::new();
         for (key, on) in [("open", Some(open)), ("own", Some(own)), ("none", None)] {
-            let (agent, _) = w.at_work(on, &w.ann).await;
-            let said = feedback(key, &format!("100% {key}"));
-            ids.push(w.says(&agent, said).await.unwrap().1["id"].clone());
+            let (agent, _, _kept) = w.in_a_run(on, &w.ann).await;
+            let said = feedback(key, &format!("100% {key} Ärger"));
+            ids.push(w.gives_feedback(&agent, said).await.unwrap().1["id"].clone());
         }
         let total = |page: Result<Value, ApiError>| page.unwrap()["total"].clone();
-        assert_eq!(total(w.hears(&w.ann, &[]).await), 3);
+        assert_eq!(total(w.finds_feedback(&w.ann, &[]).await), 3);
         // A private task, and the timer of an agent that works for Ann.
-        assert_eq!(total(w.hears(&w.ben, &[]).await), 1);
+        assert_eq!(total(w.finds_feedback(&w.ben, &[]).await), 1);
         w.run(
             "UPDATE company_memberships SET membership_role = 'viewer' WHERE principal_id = ?",
             &[&board_user_id(&w.ben)],
         )
         .await;
-        assert_eq!(total(w.hears(&w.ben, &[]).await), 1);
+        assert_eq!(total(w.finds_feedback(&w.ben, &[]).await), 1);
+        // The log says no more.
+        let logged = async |by: &Actor| {
+            let scope = require_read_scope(by).unwrap();
+            let log = w.state.store.list_activity(w.company, &scope, 50).await;
+            let log = log.unwrap();
+            log.iter()
+                .filter(|one| ids.contains(&one["entityId"]))
+                .count()
+        };
+        assert_eq!((logged(&w.ann).await, logged(&w.ben).await), (3, 1));
         for id in &ids[1..] {
-            assert_eq!(status_of(w.hears_one(&w.ben, id).await), 404);
+            assert_eq!(status_of(w.reads_feedback(&w.ben, id).await), 404);
         }
-        let page = w.hears(&w.ann, &[("limit", "1"), ("offset", "1")]).await;
+        let page = w
+            .finds_feedback(&w.ann, &[("limit", "1"), ("offset", "1")])
+            .await;
         let page = page.unwrap();
         assert_eq!(page["items"].as_array().unwrap().len(), 1);
         assert_eq!((&page["total"], &page["offset"]), (&json!(3), &json!(1)));
-        assert_eq!(total(w.hears(&w.ann, &[("q", " 100% O")]).await), 2);
-        assert_eq!(total(w.hears(&w.ann, &[("q", "1_0")]).await), 0);
-        assert_eq!(total(w.hears(&w.ann, &[("kind", "suggestion")]).await), 0);
+        assert_eq!(
+            total(w.finds_feedback(&w.ann, &[("q", " 100% O")]).await),
+            2
+        );
+        assert_eq!(total(w.finds_feedback(&w.ann, &[("q", "Ärger")]).await), 3);
+        assert_eq!(total(w.finds_feedback(&w.ann, &[("q", "1_0")]).await), 0);
+        assert_eq!(
+            total(w.finds_feedback(&w.ann, &[("kind", "suggestion")]).await),
+            0
+        );
         for bad in [
             ("limit", "0"),
             ("offset", "-1"),
             ("kind", "x"),
             ("agentId", "x"),
         ] {
-            assert_eq!(status_of(w.hears(&w.ann, &[bad]).await), 400, "{bad:?}");
+            assert_eq!(
+                status_of(w.finds_feedback(&w.ann, &[bad]).await),
+                400,
+                "{bad:?}"
+            );
         }
         // Without its task nobody reads it any more.
         w.run("DELETE FROM issues WHERE id = ?", &[&own.to_string()])
             .await;
-        assert_eq!(total(w.hears(&w.ann, &[]).await), 2);
-        assert_eq!(status_of(w.hears_one(&w.ann, &ids[1]).await), 404);
+        assert_eq!(total(w.finds_feedback(&w.ann, &[]).await), 2);
+        assert_eq!(status_of(w.reads_feedback(&w.ann, &ids[1]).await), 404);
+        assert_eq!(logged(&w.ann).await, 2);
     }
 
     #[tokio::test]
     async fn an_agent_reads_its_own_and_with_the_right_all() {
         let w = World::new().await;
         let task = w.task("Open", "in_progress", &w.ann, false).await;
-        let (agent, _) = w.at_work(Some(task), &w.ann).await;
-        let told = w.says(&agent, feedback("one", "Hm.")).await.unwrap().1;
+        let (agent, _, _kept) = w.in_a_run(Some(task), &w.ann).await;
+        let told = w
+            .gives_feedback(&agent, feedback("one", "Hm."))
+            .await
+            .unwrap()
+            .1;
         let kind = "claude_local".parse().unwrap();
         let other = w.state.store.create_agent(
             w.company,
@@ -465,14 +572,17 @@ mod tests {
         };
         let writer = w.writer.to_string();
         let of_writer = [("agentId", writer.as_str())];
-        assert_eq!(status_of(w.hears(&agent, &[]).await), 403);
-        assert_eq!(w.hears(&agent, &of_writer).await.unwrap()["total"], 1);
-        assert!(w.hears_one(&agent, &told["id"]).await.is_ok());
-        let refused = w.hears(&other, &of_writer).await.unwrap_err();
+        assert_eq!(status_of(w.finds_feedback(&agent, &[]).await), 403);
+        assert_eq!(
+            w.finds_feedback(&agent, &of_writer).await.unwrap()["total"],
+            1
+        );
+        assert!(w.reads_feedback(&agent, &told["id"]).await.is_ok());
+        let refused = w.finds_feedback(&other, &of_writer).await.unwrap_err();
         assert_eq!(refused.status().as_u16(), 403);
         // It is not told whether there is one.
         for id in [told["id"].clone(), json!(Uuid::now_v7())] {
-            assert_eq!(status_of(w.hears_one(&other, &id).await), 403);
+            assert_eq!(status_of(w.reads_feedback(&other, &id).await), 403);
         }
         let Actor::Agent { agent_id, .. } = &other else {
             unreachable!()
@@ -484,9 +594,9 @@ mod tests {
             &[&w.company.to_string(), &agent_id.to_string()],
         )
         .await;
-        assert_eq!(w.hears(&other, &[]).await.unwrap()["total"], 1);
-        assert!(w.hears_one(&other, &told["id"]).await.is_ok());
-        let missing = w.hears_one(&other, &json!(Uuid::now_v7())).await;
+        assert_eq!(w.finds_feedback(&other, &[]).await.unwrap()["total"], 1);
+        assert!(w.reads_feedback(&other, &told["id"]).await.is_ok());
+        let missing = w.reads_feedback(&other, &json!(Uuid::now_v7())).await;
         assert_eq!(status_of(missing), 404);
     }
 }

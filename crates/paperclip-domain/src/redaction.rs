@@ -263,6 +263,11 @@ fn is_whitespace_byte(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
+/// The quotes around the header of a token, as in JSON, are not a part of it.
+fn ends_token(byte: u8) -> bool {
+    is_whitespace_byte(byte) || matches!(byte, b'"' | b'\'' | b'\\')
+}
+
 /// Replace every `Bearer <token>` span with `Bearer ***REDACTED***`.
 fn redact_bearer_tokens(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -280,7 +285,7 @@ fn redact_bearer_tokens(text: &str) -> String {
             }
             if token_start > i + 6 && token_start < bytes.len() {
                 let mut token_end = token_start;
-                while token_end < bytes.len() && !is_whitespace_byte(bytes[token_end]) {
+                while token_end < bytes.len() && !ends_token(bytes[token_end]) {
                     token_end += 1;
                 }
                 if token_end > token_start {
@@ -317,7 +322,7 @@ fn redact_basic_tokens(text: &str) -> String {
             }
             if token_start > i + 5 && token_start < bytes.len() {
                 let mut token_end = token_start;
-                while token_end < bytes.len() && !is_whitespace_byte(bytes[token_end]) {
+                while token_end < bytes.len() && !ends_token(bytes[token_end]) {
                     token_end += 1;
                 }
                 if text[token_start..token_end].chars().count() >= 8 {
@@ -336,9 +341,37 @@ fn redact_basic_tokens(text: &str) -> String {
     out
 }
 
+/// The quote at `at` with the backslashes before it: the quote, how many
+/// backslashes, and where what follows begins.
+fn quote_at(bytes: &[u8], at: usize) -> Option<(u8, usize, usize)> {
+    let slashes = bytes[at..].iter().take_while(|&&b| b == b'\\').count();
+    let quote = *bytes.get(at + slashes)?;
+    matches!(quote, b'"' | b'\'').then_some((quote, slashes, at + slashes + 1))
+}
+
+/// Where the text ends that a quote after so many backslashes opened: at the
+/// backslashes of the quote that closes it. JSON in a string of JSON has one
+/// backslash before its quotes, in another string three, and a quote inside of
+/// such a text has more of them.
+fn quoted_end(bytes: &[u8], from: usize, quote: u8, slashes: usize) -> Option<usize> {
+    let mut before = 0usize;
+    for (i, &byte) in bytes.iter().enumerate().skip(from) {
+        match byte {
+            b'\n' | b'\r' => return None,
+            b'\\' => before += 1,
+            _ if byte == quote && before % (2 * (slashes + 1)) == slashes => {
+                return Some(i - slashes);
+            }
+            _ => before = 0,
+        }
+    }
+    None
+}
+
 /// Replace the value of every credential-shaped `key=value` /
 /// `key: value` pair (value at least 4 characters) with the marker,
-/// preserving the key, delimiter, and spacing verbatim.
+/// preserving the key, delimiter, and spacing verbatim. A value in quotes is
+/// replaced whole and keeps them, also in JSON.
 fn redact_key_values(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -354,7 +387,8 @@ fn redact_key_values(text: &str) -> String {
             i += 1;
         }
         let key_end = i;
-        let mut pos = key_end;
+        let closed = quote_at(bytes, key_end);
+        let mut pos = closed.map_or(key_end, |(_, _, after)| after);
         while pos < bytes.len() && is_inline_space(bytes[pos]) {
             pos += 1;
         }
@@ -364,6 +398,30 @@ fn redact_key_values(text: &str) -> String {
         pos += 1;
         while pos < bytes.len() && is_inline_space(bytes[pos]) {
             pos += 1;
+        }
+        if let Some((quote, slashes, start)) = quote_at(bytes, pos) {
+            let end = quoted_end(bytes, start, quote, slashes).or_else(|| {
+                // Cut off. What is left of the line belongs to it.
+                let rest = &bytes[start..];
+                let line = rest.iter().take_while(|&&b| b != b'\n' && b != b'\r');
+                closed.map(|_| start + line.count())
+            });
+            if let Some(end) = end {
+                if end > start && is_text_credential_key(&text[key_start..key_end]) {
+                    out.push_str(&text[last..start]);
+                    out.push_str(REDACTED);
+                    last = end;
+                    i = end;
+                } else {
+                    i = start;
+                }
+                continue;
+            }
+        }
+        if closed.is_some() {
+            // A number, or not a value.
+            i = pos;
+            continue;
         }
         let value_start = pos;
         let mut value_end = value_start;
@@ -573,6 +631,49 @@ mod tests {
             redact_text("client_secret=shhh42, ok"),
             "client_secret=***REDACTED***, ok"
         );
+    }
+
+    #[test]
+    fn a_credential_in_quotes_is_redacted_whole() {
+        for (said, shown) in [
+            (
+                r#"{"password": "hunter 2", "a": "b"}"#,
+                r#"{"password": "***REDACTED***", "a": "b"}"#,
+            ),
+            (
+                r#"{"token":"a\"b\\","n":1}"#,
+                r#"{"token":"***REDACTED***","n":1}"#,
+            ),
+            (
+                r#"{"said":"{\"api_key\":\"x\\\"y\",\"n\":1}"}"#,
+                r#"{"said":"{\"api_key\":\"***REDACTED***\",\"n\":1}"}"#,
+            ),
+            (
+                "password='my dog' and token=\"t\";",
+                "password='***REDACTED***' and token=\"***REDACTED***\";",
+            ),
+            // Cut off.
+            (
+                "{\"secret\": \"so it be\nnext",
+                "{\"secret\": \"***REDACTED***\nnext",
+            ),
+            (
+                r#"{"headers":["Bearer abc.def","Basic dXNlcjpwYXNz"],"n":1}"#,
+                r#"{"headers":["Bearer ***REDACTED***","Basic ***REDACTED***"],"n":1}"#,
+            ),
+            (
+                r#"{"authorization":"Bearer abc.def","n":1}"#,
+                r#"{"authorization":"***REDACTED***","n":1}"#,
+            ),
+        ] {
+            assert_eq!(redact_text(said), shown);
+        }
+        for plain in [
+            r#"{"input_tokens":1234,"token":"","name":"x"}"#,
+            r#"the "session" is: over"#,
+        ] {
+            assert_eq!(redact_text(plain), plain);
+        }
     }
 
     #[test]
