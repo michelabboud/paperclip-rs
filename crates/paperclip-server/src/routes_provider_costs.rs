@@ -121,7 +121,8 @@ async fn import(
 
 #[cfg(test)]
 mod tests {
-    use time::Duration;
+    use paperclip_db::provider_costs::{DailyCost, Revisions};
+    use time::{Date, Duration};
 
     use super::*;
     use crate::routes_program_identity::tests::asks;
@@ -133,6 +134,8 @@ mod tests {
         w: World,
         ann: String,
         secret: Value,
+        /// Yesterday, also when a day ends meanwhile.
+        day: Date,
     }
 
     impl Bills {
@@ -145,6 +148,7 @@ mod tests {
                 w,
                 ann,
                 secret: Value::Null,
+                day: now().date() - Duration::days(1),
             };
             let what = json!({ "provider": "openai", "accountId": "org-1" });
             bills.secret = bills
@@ -163,14 +167,13 @@ mod tests {
 
         /// Import yesterday, when it cost so many dollars.
         async fn imports(&mut self, dollars: f64, change: Value) -> (u16, Value) {
-            let today = now().date();
-            let day = today - Duration::days(1);
-            let day_of = openai_day(day, &[(Some("proj_a"), dollars)]);
+            let day_of = openai_day(self.day, &[(Some("proj_a"), dollars)]);
             self.w.state.cost_reports =
                 Answers::of(vec![json!({ "data": [day_of], "has_more": false })]);
             let mut body = json!({
                 "provider": "openai", "secretId": self.secret, "accountId": "org-1",
-                "scopeIds": ["proj_a"], "from": written(day), "to": written(today),
+                "scopeIds": ["proj_a"], "from": written(self.day),
+                "to": written(self.day + Duration::days(1)),
             });
             for (key, value) in change.as_object().unwrap() {
                 body[key] = value.clone();
@@ -221,14 +224,14 @@ mod tests {
             provider: "openai",
             account: "org-1",
         };
-        let day = written(now().date() - Duration::days(1));
-        let days = [paperclip_db::provider_costs::DailyCost {
-            day,
+        let days = [DailyCost {
+            day: written(b.day),
             scope: "proj_a".to_owned(),
             sub_cents: 1,
         }];
-        let late = store.apply_provider_costs(of, &days, &Default::default());
-        assert!(matches!(late.await, Err(StoreError::InvalidData(..))));
+        let seen = Revisions::default();
+        let late = store.apply_provider_costs(of, &days, &seen).await;
+        assert!(matches!(late, Err(StoreError::InvalidData(..))));
         assert_eq!(b.events().await.len(), 1);
     }
 
@@ -247,9 +250,14 @@ mod tests {
             let told = b.imports(1.0, bad.clone()).await;
             assert_eq!(told.0, 403, "{bad}: {}", told.1);
         }
-        b.w.run("UPDATE company_secrets SET status = 'disabled'", &[])
-            .await;
-        assert_eq!(b.imports(1.0, json!({})).await.0, 403);
+        for spoil in [
+            "UPDATE company_secrets SET status = 'disabled'",
+            "UPDATE company_secrets SET status = 'active', scope = 'user'",
+            "UPDATE company_secrets SET scope = 'company', deleted_at = updated_at",
+        ] {
+            b.w.run(spoil, &[]).await;
+            assert_eq!(b.imports(1.0, json!({})).await.0, 403, "{spoil}");
+        }
         assert!(b.events().await.is_empty());
     }
 
@@ -266,8 +274,17 @@ mod tests {
             run_id: None,
             relayed_human_user_id: None,
         };
-        let refused = may_import(&b.w.state, &agent, b.w.company).await;
-        assert_eq!(refused.unwrap_err().status(), 403);
+        let mut limited = b.w.ann.clone();
+        if let Actor::Board { restricted_key, .. } = &mut limited {
+            *restricted_key = true;
+        }
+        let admin = "UPDATE company_memberships SET membership_role = 'admin'";
+        b.w.run(admin, &[]).await;
+        for actor in [agent, limited] {
+            let refused = may_import(&b.w.state, &actor, b.w.company).await;
+            assert_eq!(refused.unwrap_err().status(), 403);
+        }
+        assert!(may_import(&b.w.state, &b.w.ann, b.w.company).await.is_ok());
     }
 
     #[tokio::test]

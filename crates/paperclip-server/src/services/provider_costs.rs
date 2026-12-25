@@ -179,6 +179,8 @@ type Headers = Vec<(&'static str, String)>;
 /// Why nothing could be read. What the provider said is not told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
+    /// The key is not good for this.
+    Refused,
     Unavailable,
     TooLarge,
 }
@@ -212,8 +214,10 @@ async fn fetch(address: Url, headers: Headers) -> Result<Value, Failure> {
         .send()
         .await
         .map_err(away)?;
-    if !answer.status().is_success() {
-        return Err(Failure::Unavailable);
+    match answer.status().as_u16() {
+        200..=299 => {}
+        401 | 403 | 404 => return Err(Failure::Refused),
+        _ => return Err(Failure::Unavailable),
     }
     let mut body = Vec::new();
     while let Some(part) = answer.chunk().await.map_err(away)? {
@@ -369,6 +373,9 @@ pub async fn daily(
 fn told(failure: Failure) -> ApiError {
     refused(match failure {
         Failure::Unavailable => {
+            "Provider billing is unavailable. Try again later, or choose fewer days."
+        }
+        Failure::Refused => {
             "Provider billing is unavailable. Check the admin credential and selected account."
         }
         Failure::TooLarge => "Provider billing response is too large; use a shorter period.",
@@ -553,6 +560,31 @@ pub(crate) mod tests {
         );
         let read = reads(one, vec![me, day(json!("-1"))]).await;
         assert!(read.unwrap_err().contains("invalid billing amount"));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_nothing_however_it_is_written() {
+        let mut first = openai_day(FIRST, &[(None, 1.0)]);
+        first["results"][0]["amount"]["value"] = json!("0E-6176");
+        let page = json!({ "data": [first, openai_day(SECOND, &[])], "has_more": false });
+        let read = reads(json!({}), vec![page]).await.unwrap();
+        assert!(read.iter().all(|cost| cost.sub_cents == 0));
+    }
+
+    #[tokio::test]
+    async fn each_provider_gets_its_key_as_it_wants_it() {
+        for (provider, name, value) in [
+            ("openai", "authorization", "Bearer key"),
+            ("anthropic", "x-api-key", "key"),
+        ] {
+            let wanted = wants(json!({ "provider": provider })).unwrap();
+            let headers = wanted.headers("key");
+            assert!(headers.contains(&(name, value.to_owned())), "{provider}");
+            let address = wanted.address();
+            let query = address.query().unwrap();
+            assert!(query.contains("bucket_width=1d"), "{query}");
+            assert!(query.contains("group_by%5B%5D="), "{query}");
+        }
     }
 
     #[tokio::test]

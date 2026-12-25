@@ -20,6 +20,6 @@ time (`provider_cost_snapshots`), as money spent or given back.
 - **PC-c** At most a million dollars for one project on one day. TS takes more.
 - **PC-d** The import is told in the feed under the name of who asked. TS tells only each event.
 - **PC-e** By hand nobody can book under the keys of these events, as a later correction could not be booked then.
-- **PC-f** Bad requests and bad reports are 422.
+- **PC-f** Bad requests and bad reports are 422. What a secret is for has at most 4096 characters.
 
 **Checks.** Tests in `services/provider_costs.rs` and `routes_provider_costs.rs`. Nothing was asked of a real provider: that needs an admin key.

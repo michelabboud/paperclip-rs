@@ -19,6 +19,8 @@ pub(super) const SOURCE: &str = "provider_cost_report";
 pub(super) const KEYS: &str = "provider-report:";
 /// A million dollars on one day of one project. Sums still have to fit.
 const MOST_SUB_CENTS: i64 = 1_000_000_000_000_000;
+/// So much of a project's id is in the words of an event.
+const LONGEST_SHOWN: usize = 100;
 const NEWER: &str = "A newer provider report was imported. Fetch the report again.";
 
 /// Whose costs are read.
@@ -43,6 +45,13 @@ pub type Revisions = BTreeMap<(String, String), i64>;
 
 /// Dollars in sub-cents, when they can be true.
 pub fn from_dollars(value: &Value) -> Option<i64> {
+    // OpenAI wrote nothing as "0E-6176" for a while.
+    let said = value
+        .as_str()
+        .and_then(|said| said.trim().parse::<f64>().ok());
+    if said == Some(0.0) {
+        return Some(0);
+    }
     let sum = Store::receipt_usd_sub_cents(value);
     sum.filter(|sum| (0..=MOST_SUB_CENTS).contains(sum))
 }
@@ -145,6 +154,7 @@ impl Store {
                 continue;
             }
             let (provider, scope, day) = (of.provider, &cost.scope, &cost.day);
+            let short: String = scope.chars().take(LONGEST_SHOWN).collect();
             let again = if revision > 1 { " (correction)" } else { "" };
             let event = json!({
                 "idempotencyKey": format!("{KEYS}{id}:{revision}"),
@@ -154,7 +164,7 @@ impl Store {
                 "currency": "USD",
                 "amountCents": cost_exact_cents(change.abs()),
                 "occurredAt": format!("{day}T00:00:00.000Z"),
-                "description": format!("{provider} cost report · {scope} · {day}{again}"),
+                "description": format!("{provider} cost report · {short} · {day}{again}"),
                 "metadataJson": {
                     "source": SOURCE,
                     "accountId": of.account,

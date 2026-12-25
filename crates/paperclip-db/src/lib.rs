@@ -849,10 +849,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0174_cost_adjustments",
         include_str!("../migrations/0174_cost_adjustments.sql"),
-        (
-            "0175_provider_costs",
-            include_str!("../migrations/0175_provider_costs.sql"),
-        ),
+    ),
+    (
+        "0175_provider_costs",
+        include_str!("../migrations/0175_provider_costs.sql"),
     ),
 ];
 

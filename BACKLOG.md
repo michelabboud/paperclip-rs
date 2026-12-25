@@ -211,3 +211,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Costs · Runs without a price could be estimated from lists of prices, as TS does for Claude and Codex (`anthropic-pricing.ts`, `codex-pricing.ts`). Source: P70. Status: open.
 - 2026-12-25 · Costs · No money is held back while a run works, so that several runs at once can go over a budget. TS has reservations for runs. Source: P70. Status: open.
 - 2026-12-25 · Costs · What Claude says it cost when it runs over ACP is not read (`usage_event` puts it under `cost`), so such a run is booked without a price. Source: P70 review. Status: open.
+- 2026-12-25 · Costs · Anthropic calls the address its costs are read from an old one and has `/v1/organizations/analytics/cost` for new programs. Source: P72 review. Status: open.
+- 2026-12-25 · Secrets · Two changes of a secret at the same time can bring back what the first one took away, as all of it is read and written again (`update_secret_metadata`). Source: P72 review. Status: open.
