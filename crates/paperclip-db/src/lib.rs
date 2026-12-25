@@ -12815,9 +12815,9 @@ impl Store {
                 // Nor do two runs work on one task: this one is next.
                 let held: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM issues i JOIN heartbeat_runs r \
-                       ON r.id IN (i.execution_run_id, i.checkout_run_id) \
-                     WHERE i.company_id = ? AND i.id = ? AND r.id <> ? \
-                       AND r.status = 'running' AND r.company_id = i.company_id",
+                       ON r.company_id = i.company_id AND r.status = 'running' \
+                       AND (r.issue_id = i.id OR r.id IN (i.execution_run_id, i.checkout_run_id)) \
+                     WHERE i.company_id = ? AND i.id = ? AND r.id <> ?",
                 )
                 .bind(company_id.to_string())
                 .bind(issue_id.to_string())

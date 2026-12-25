@@ -243,7 +243,7 @@ async fn create_issue_identifier_and_get_by_ref() {
     let (status, list) = send(
         router(state.clone()),
         "GET",
-        &format!("/api/companies/{company_id}/issues?status=backlog"),
+        &format!("/api/companies/{company_id}/issues?status=todo"),
         Some("agent-key"),
         None,
     )
@@ -466,7 +466,7 @@ async fn cost_summary_and_dashboard_counts() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{dash}");
-    assert_eq!(dash["issueCounts"]["backlog"], 1);
+    assert_eq!(dash["issueCounts"]["todo"], 1);
     assert_eq!(dash["agentCounts"]["idle"], 1);
     assert_eq!(dash["spentThisMonthSubCents"], 5_000_000);
     assert_eq!(dash["company"]["id"], company_id.to_string());

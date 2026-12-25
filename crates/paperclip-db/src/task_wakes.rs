@@ -23,18 +23,25 @@ impl FreedTask {
     /// end at once wake its agent once. Another one after it was blocked
     /// again, for which `blocked_at` says when.
     pub fn key(&self, blocked_at: Option<&str>) -> String {
-        let mut digest = Sha256::new();
-        for blocker in &self.blockers {
-            digest.update(blocker.as_bytes());
-        }
-        digest.update(self.since.as_bytes());
-        digest.update(blocked_at.unwrap_or_default().as_bytes());
-        let digest: String = digest.finalize()[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let since = [self.since.as_str(), blocked_at.unwrap_or_default()];
+        let digest = digest(&self.blockers, since);
         format!("issue_blockers_resolved:{}:{digest}", self.id)
     }
+}
+
+fn digest(tasks: &[Uuid], since: [&str; 2]) -> String {
+    let mut digest = Sha256::new();
+    for task in tasks {
+        digest.update(task.as_bytes());
+    }
+    for at in since {
+        digest.update(at.as_bytes());
+    }
+    let digest = digest.finalize();
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The parts of a task, all of them closed.
@@ -43,6 +50,16 @@ pub struct ClosedParts {
     /// Who works on the task they are parts of.
     pub agent: Uuid,
     pub parts: Vec<Uuid>,
+    /// When the last of them was closed.
+    since: String,
+}
+
+impl ClosedParts {
+    /// The same until one of them is opened again, for `task` above them.
+    pub fn key(&self, task: Uuid) -> String {
+        let digest = digest(&self.parts, [self.since.as_str(), ""]);
+        format!("issue_children_completed:{task}:{digest}")
+    }
 }
 
 /// Tasks of agents that wait for others, all of which are done. A cancelled
@@ -143,22 +160,28 @@ impl Store {
             return Ok(None);
         };
         let rows = sqlx::query(
-            "SELECT id, status FROM issues WHERE company_id = ? AND parent_id = ? \
+            "SELECT id, status, COALESCE(completed_at, cancelled_at, '') AS at FROM issues \
+             WHERE company_id = ? AND parent_id = ? \
              ORDER BY issue_number, id",
         )
         .bind(company.to_string())
         .bind(task.to_string())
         .fetch_all(self.pool())
         .await?;
-        let mut parts = Vec::with_capacity(rows.len());
+        let (mut parts, mut since) = (Vec::with_capacity(rows.len()), String::new());
         for row in &rows {
             if !["done", "cancelled"].contains(&text(row, "status")?.as_str()) {
                 return Ok(None);
             }
             parts.push(parse_uuid("id", &text(row, "id")?)?);
+            since = since.max(text(row, "at")?);
         }
         let agent = parse_uuid("assignee_agent_id", &agent)?;
-        Ok((!parts.is_empty()).then_some(ClosedParts { agent, parts }))
+        Ok((!parts.is_empty()).then_some(ClosedParts {
+            agent,
+            parts,
+            since,
+        }))
     }
 
     /// The run of an agent for this task that has not begun, which will see

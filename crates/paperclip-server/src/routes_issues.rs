@@ -803,8 +803,11 @@ async fn create_issue(
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
-    let issue = create_issue_inner(&state, &actor, cid, None, body).await?;
-    issue_response(&state, &actor, StatusCode::CREATED, &issue).await
+    to_the_end(async move {
+        let issue = create_issue_inner(&state, &actor, cid, None, body).await?;
+        issue_response(&state, &actor, StatusCode::CREATED, &issue).await
+    })
+    .await
 }
 
 async fn get_issue(
@@ -821,6 +824,16 @@ async fn patch_issue(
     actor: Actor,
     Path(id): Path<String>,
     Json(body): Json<PatchIssueBody>,
+) -> HandlerResult {
+    // Else a task could be changed and nobody told of it.
+    to_the_end(change_issue(state, actor, id, body)).await
+}
+
+async fn change_issue(
+    state: AppState,
+    actor: Actor,
+    id: String,
+    body: PatchIssueBody,
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
@@ -1196,8 +1209,11 @@ async fn create_child_issue(
 ) -> HandlerResult {
     let id = path_uuid(&id)?;
     let parent = load_issue(&state, &actor, id).await?;
-    let issue = create_issue_inner(&state, &actor, parent.company_id, Some(id), body).await?;
-    issue_response(&state, &actor, StatusCode::CREATED, &issue).await
+    to_the_end(async move {
+        let issue = create_issue_inner(&state, &actor, parent.company_id, Some(id), body).await?;
+        issue_response(&state, &actor, StatusCode::CREATED, &issue).await
+    })
+    .await
 }
 
 // -- checkout / release ------------------------------------------------------
@@ -1557,7 +1573,14 @@ async fn takes_up_again(
         if resume && !is_chat {
             may_resume(state, issue, waits, true).await?;
         }
-        return Ok(rests && !waits && (is_asked || issue.assignee_agent_id.is_some() && !is_chat));
+        if !rests || waits || is_asked {
+            return Ok(rests && !waits);
+        }
+        // Else it would be open with nobody at it.
+        let Some(agent) = issue.assignee_agent_id.filter(|_| !is_chat) else {
+            return Ok(false);
+        };
+        return Ok(task_wakes::may_speak_for(state, actor, issue, agent).await);
     };
     if !is_asked {
         return Ok(false);
@@ -1646,6 +1669,10 @@ async fn create_comment(
     Path(id): Path<String>,
     Json(body): Json<CommentBody>,
 ) -> HandlerResult {
+    to_the_end(say(state, actor, id, body)).await
+}
+
+async fn say(state: AppState, actor: Actor, id: String, body: CommentBody) -> HandlerResult {
     let id = path_uuid(&id)?;
     let issue = load_issue(&state, &actor, id).await?;
     let text = body.body.unwrap_or_default();
@@ -1813,7 +1840,8 @@ async fn create_comment(
     // As it is now, as somebody can have closed it or handed it on since.
     match state.store.get_issue(issue.id).await {
         Ok(now) => {
-            task_wakes::commented(&state, &actor, &now, comment_id, taken_up_from).await;
+            let turn = (taken_up_from, body.resume);
+            task_wakes::commented(&state, &actor, &now, comment_id, turn).await;
         }
         Err(err) => tracing::warn!(%err, issue = %issue.id, "nobody was woken for a comment"),
     }
@@ -5254,11 +5282,73 @@ pub(crate) mod tests {
         }
         w.speaks(&agent, mine, said("resume")).await.unwrap();
         assert_eq!(w.status_now(mine).await, IssueStatus::Todo);
+        // It works on it already, so it does not start itself again and again.
+        assert!(w.awaits(mine).await.is_empty());
+        w.alters(&agent, mine, json!({ "status": "done" })).await;
+        w.end_runs().await;
+        w.speaks(&agent, mine, said("resume")).await.unwrap();
+        assert_eq!(w.awaits(mine).await, ["issue_reopened_via_comment"]);
 
         let other = json!({ "title": "Not mine", "status": "done" });
         let other = w.files_task(&w.ann, other).await;
         let refused = w.speaks(&agent, other, said("resume")).await;
         assert_eq!(status_of(refused), 409);
+    }
+
+    #[tokio::test]
+    async fn a_run_speaks_for_who_wants_it_and_not_for_whose_task_it_is() {
+        let w = World::new().await;
+        let whole = w.files_task(&w.ann, json!({ "title": "Ann's" })).await;
+        let part = json!({ "title": "Tell me", "parentId": whole, "assigneeAgentId": w.writer });
+        let part = w.files_task(&w.ben, part).await;
+        let speaks_for = async |task: Uuid| -> Option<String> {
+            sqlx::query_scalar(
+                "SELECT responsible_user_id FROM heartbeat_runs WHERE issue_id = ? \
+                 AND status = 'queued'",
+            )
+            .bind(task.to_string())
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap()
+        };
+        assert_eq!(speaks_for(part).await, Some(board_user_id(&w.ben)));
+        w.end_runs().await;
+        w.alters(&w.ben, whole, json!({ "assigneeAgentId": w.writer }))
+            .await;
+        assert!(w.awaits(whole).await.is_empty());
+        w.alters(&w.ben, whole, json!({ "status": "todo" })).await;
+        assert_eq!(speaks_for(whole).await, Some(board_user_id(&w.ben)));
+        w.end_runs().await;
+        // Nobody wants that one: it goes on for whose task it is.
+        w.alters(&w.ben, part, json!({ "status": "done" })).await;
+        assert_eq!(w.awaits(whole).await, ["issue_children_completed"]);
+        assert_eq!(speaks_for(whole).await, Some(board_user_id(&w.ann)));
+    }
+
+    #[tokio::test]
+    async fn agents_that_talk_do_not_pile_up_runs() {
+        let w = World::new().await;
+        let mine = json!({ "title": "Mine", "assigneeAgentId": w.writer });
+        let mine = w.files_task(&w.ann, mine).await;
+        let agent = w.works_for_ann(mine).await;
+        let kind = "claude_local".parse().unwrap();
+        let (role, none) = (paperclip_domain::AgentRole::General, json!({}));
+        let other = w
+            .state
+            .store
+            .create_agent(w.company, "Bo", role, &kind, &none, None, false);
+        let agent_id = other.await.unwrap().id;
+        let theirs = w.files_task(&w.ann, json!({ "title": "Theirs" })).await;
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ?, status = 'todo' WHERE id = ?",
+            &[&agent_id.to_string(), &theirs.to_string()],
+        )
+        .await;
+        for body in ["One.", "Two.", "Three."] {
+            let body = json!({ "body": body });
+            w.speaks(&agent, theirs, body).await.unwrap();
+        }
+        assert_eq!(w.awaits(theirs).await, ["issue_commented"]);
     }
 
     #[tokio::test]

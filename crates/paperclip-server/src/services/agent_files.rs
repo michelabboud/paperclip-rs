@@ -85,7 +85,7 @@ pub(crate) async fn to_the_end<T: Send + 'static>(
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
     let done = tokio::spawn(work).await;
-    done.map_err(|_| ApiError::internal("The files of the agent cannot be changed"))?
+    done.map_err(|_| ApiError::internal("The change could not be finished"))?
 }
 
 /// Do what blocks, away from the work of others.
