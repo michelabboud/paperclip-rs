@@ -301,7 +301,7 @@ async fn begin(state: &AppState, wanted: &Wanted, restart: bool) -> Result<Begun
             TIMED_OUT
         };
         let is_ended = give_up(state, waits.id, how).await?;
-        replaced = Some(waits).filter(|_| is_ended && how == CANCELLED);
+        replaced = (is_ended && how == CANCELLED).then_some(waits);
     }
     let id = Uuid::new_v4();
     let folder = folder_of(&state.config, id);
@@ -375,7 +375,7 @@ async fn run(state: &AppState, of: &PlanSignIn, program: &Program) -> Result<(),
     let live = Live {
         person: of.person.clone(),
         shown: Mutex::default(),
-        code: Mutex::new(Some(sender).filter(|_| of.provider == "anthropic")),
+        code: Mutex::new((of.provider == "anthropic").then_some(sender)),
         stop: state.shutdown.child_token(),
         gone: CancellationToken::new(),
     };
