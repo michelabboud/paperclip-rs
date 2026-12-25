@@ -112,6 +112,9 @@ pub const WORKSPACE_ENV: [&str; 10] = [
 /// The folder of an agent's own files. Not hidden either.
 pub const AGENT_HOME_ENV: &str = "AGENT_HOME";
 
+/// Where a run reaches the server.
+pub const API_URL_ENV: &str = "PAPERCLIP_API_URL";
+
 /// Everything an adapter needs for one execution.
 #[derive(Debug, Clone)]
 pub struct ExecCtx {
@@ -176,7 +179,7 @@ impl ExecCtx {
 
     /// Values that must never appear in log output or result tails:
     /// every ctx env value of at least 4 bytes but the server's own word on
-    /// where the run works ([`WORKSPACE_ENV`]), plus secret-ish values
+    /// where the run works ([`WORKSPACE_ENV`]) and its address, plus secret-ish values
     /// found in `ctx.config` (header values, values under secret-ish
     /// keys, and argv values following secret-ish flags), longest first
     /// so longer secrets are replaced before their prefixes can match.
@@ -186,7 +189,8 @@ impl ExecCtx {
             .iter()
             .filter(|(key, v)| {
                 let key = key.as_str();
-                v.len() >= 4 && key != AGENT_HOME_ENV && !WORKSPACE_ENV.contains(&key)
+                let known = [AGENT_HOME_ENV, API_URL_ENV].contains(&key);
+                v.len() >= 4 && !known && !WORKSPACE_ENV.contains(&key)
             })
             .map(|(_, v)| v.clone())
             .collect();

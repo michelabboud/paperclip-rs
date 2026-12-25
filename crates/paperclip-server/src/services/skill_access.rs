@@ -25,14 +25,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::Actor;
+use crate::auth::{Actor, EVERYBODY};
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::routes_skills::{
     absolute_lexical, derive_repo_name_from_repo_url, managed_project_folder, managed_skills_root,
 };
 use crate::services::authorization::{
-    DecideResource, decide_reads, http_actor, require_read_scope,
+    DecideResource, decide_reads, http_actor, read_scope, require_read_scope,
 };
 
 /// Visibility verdict for one company (E35-4): the Rust
@@ -72,8 +72,8 @@ fn principal(actor: &Actor) -> Option<(&'static str, String, Option<String>)> {
         } => {
             let trimmed = responsible_user_id.trim();
             // Run-identity step 1 (D1): `"unknown"` is not a person.
-            let responsible =
-                (!trimmed.is_empty() && trimmed != "unknown").then(|| trimmed.to_owned());
+            let nobody = ["", "unknown", EVERYBODY].contains(&trimmed);
+            let responsible = (!nobody).then(|| trimmed.to_owned());
             Some(("agent", agent_id.to_string(), responsible))
         }
         Actor::None => None,
@@ -100,6 +100,19 @@ pub async fn readable_project_ids(
     }
     if distinct.is_empty() {
         return Ok(HashSet::new());
+    }
+    if let Actor::Agent {
+        responsible_user_id,
+        ..
+    } = actor
+        && responsible_user_id == EVERYBODY
+    {
+        let (ids, scope) = (distinct.into_iter().collect(), read_scope(actor));
+        let Some(scope) = scope else {
+            return Ok(HashSet::new());
+        };
+        let readable = store.readable_project_ids(company_id, &scope, &ids).await?;
+        return Ok(readable.into_iter().collect());
     }
     let Some((principal_type, principal_id, responsible)) = principal(actor) else {
         return Ok(HashSet::new());

@@ -29,7 +29,8 @@ on `enableSummaries`.
 - **S-1. A version keeps the private tasks its writer could read, and all it was told about.** Whoever may not read one
   of them now sees no text. TS shows every summary to the whole company. So that this does not hide the summaries of open
   places too, as the Summarizer can be a member of private projects, a run on such a task gets the rights of nobody in
-  particular: it reads what is open to everybody.
+  particular: it reads what is open to everybody. Changes that such a run, or one about a private place, makes in the
+  files of its agent are not saved, as the next one may write for others.
 - **S-2. A place and its task are tied in the database.** TS reads the tie from a JSON block in the description of the
   task. The block stays, as the skill of the agent uses it, but nothing is decided by it.
 - **S-3. A place waits for its task only while a run is on it or to come.** Else the summary is shown as failed, and the

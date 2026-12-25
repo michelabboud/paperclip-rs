@@ -509,6 +509,7 @@ mod tests {
 
     use crate::auth::BoardSource;
     use crate::services::run_token::{mint_run_token, token_hash};
+    use crate::services::skill_access::readable_project_ids;
 
     const SECRET: &str = "summary-test-secret-0123456789";
 
@@ -701,8 +702,8 @@ mod tests {
                 .await;
         }
 
-        async fn join(&self, kind: &str, id: Uuid) {
-            let ids = [Uuid::now_v7(), self.company, self.project, id].map(|id| id.to_string());
+        async fn join(&self, project: Uuid, kind: &str, id: Uuid) {
+            let ids = [Uuid::now_v7(), self.company, project, id].map(|id| id.to_string());
             self.run(
                 "INSERT INTO project_access_members (id, company_id, project_id, subject_type, \
                  subject_id, created_at) VALUES (?, ?, ?, ?, ?, '2026-12-25T00:00:00.000Z')",
@@ -928,6 +929,20 @@ mod tests {
         let ids = [secret, engine, task].into();
         let readable = store.readable_issue_ids(w.company, &scope, &ids).await;
         assert_eq!(readable.unwrap(), [engine, task].into());
+        // Nor a private project that the agent is a member of, though it
+        // works for nobody in particular.
+        let hidden = store.create_project(w.company, None, "Hidden", None);
+        let hidden = hidden.await.unwrap().id;
+        store
+            .set_project_privacy(w.company, hidden, true, &by)
+            .await
+            .unwrap();
+        w.join(hidden, "agent", w.writer).await;
+        let ids = [w.project, hidden];
+        let readable = readable_project_ids(store, &works, w.company, &ids).await;
+        assert_eq!(readable.unwrap(), [w.project].into());
+        let rules = store.rules_of_run(works.run_id().unwrap()).await.unwrap();
+        assert!(rules.reads_open_only && !rules.keeps_agent_files);
         let _ = w.write_as(&works, task, json!({})).await.unwrap();
         assert_eq!(w.read_as(&w.ben).await["document"]["body"], "Merge it.");
 
@@ -961,7 +976,7 @@ mod tests {
         assert_eq!(status_of(w.generate_as(&w.ben).await), 404);
         // The Summarizer is no member yet.
         assert_eq!(status_of(w.generate_as(&w.ann).await), 422);
-        w.join("agent", w.writer).await;
+        w.join(w.project, "agent", w.writer).await;
         let (task, works) = w.started_by(&w.ann).await;
         let saved = store.get_issue(task).await.unwrap();
         assert_eq!(saved.visibility, "private");
@@ -971,7 +986,7 @@ mod tests {
         let Actor::Board { user_id: ben, .. } = w.ben else {
             unreachable!()
         };
-        w.join("user", ben).await;
+        w.join(w.project, "user", ben).await;
         assert_eq!(w.read_as(&w.ben).await["document"]["body"], "Merge it.");
 
         // For Ann it can also read something that Ben may not.

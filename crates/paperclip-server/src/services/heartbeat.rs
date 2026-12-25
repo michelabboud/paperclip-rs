@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use paperclip_adapters::{
-    AGENT_HOME_ENV, Adapter, AdapterError, AdapterEvent, ExecCtx, LocalChild, LocalChildSpawn,
-    LocalSpawnGuard, Registry, terminate_group,
+    AGENT_HOME_ENV, API_URL_ENV, Adapter, AdapterError, AdapterEvent, ExecCtx, LocalChild,
+    LocalChildSpawn, LocalSpawnGuard, Registry, terminate_group,
 };
 use paperclip_db::tree_control::{EXECUTION_LEASE_DURATION, VerifiedComment};
 use paperclip_db::{NewSecretAccessEvent, RunSettlement, Store, StoreError};
@@ -1718,6 +1718,10 @@ async fn prepare_heartbeat_execution(
             .insert("PAPERCLIP_RUN_TOKEN".to_owned(), token.clone());
         ctx.env
             .insert("PAPERCLIP_RUN_ID".to_owned(), run.id.to_string());
+        // A key of the agent would get past what its task lets it read.
+        if store.rules_of_run(run.id).await?.reads_open_only {
+            ctx.env.remove("PAPERCLIP_API_KEY");
+        }
         // Under the names that skills use, unless the settings of the agent
         // say otherwise.
         let mut default = |key: &str, value: &String| {
@@ -1726,7 +1730,7 @@ async fn prepare_heartbeat_execution(
         };
         default("PAPERCLIP_API_KEY", token);
         if let Some(url) = run_auth.as_ref().and_then(|auth| auth.api_url.as_ref()) {
-            default("PAPERCLIP_API_URL", url);
+            default(API_URL_ENV, url);
         }
     }
     ctx.timeout = config_timeout(&agent.adapter_config);
