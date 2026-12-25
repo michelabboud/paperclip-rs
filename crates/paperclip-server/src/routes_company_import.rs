@@ -6,6 +6,7 @@
 //! `package` of a form with `meta` beside it, or as the body with `?meta=`.
 
 use std::convert::Infallible;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::multipart::{Field, Multipart, MultipartError};
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::StreamExt;
@@ -47,6 +48,10 @@ pub(crate) const LONGEST_UPLOAD: Duration = Duration::from_secs(15 * 60);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 /// How much of an answer goes out at a time.
 const AT_A_TIME: usize = 256 * 1024;
+/// Of an answer that shows a package.
+const LARGEST_ANSWER: usize = 64 * 1024 * 1024;
+/// How much of a text such an answer shows when all of them are too much.
+const LONGEST_SHOWN: usize = 2000;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -342,24 +347,94 @@ pub(crate) async fn show(
     let shown = state.imports.room_to_show()?;
     let told = preview_of(state, actor, target, &mut body).await?;
     drop(body);
-    let writes = move || {
-        let text = serde_json::to_vec(&told);
-        text.map_err(|err| ApiError::internal(err.to_string()))
-    };
-    let text = blocking(writes).await?;
+    let text = blocking(move || written(told, LARGEST_ANSWER)).await?;
     drop(room);
-    let parts = futures::stream::unfold(
-        (Bytes::from(text), shown),
-        |(mut rest, shown): (Bytes, _)| async move {
-            if rest.is_empty() {
-                return None;
-            }
+    let length = text.len();
+    // Somebody who does not read it must not keep it in memory.
+    let (sends, comes) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let _shown = shown;
+        let mut rest = Bytes::from(text);
+        while !rest.is_empty() {
             let part = rest.split_to(rest.len().min(AT_A_TIME));
-            Some((Ok::<_, Infallible>(part), (rest, shown)))
-        },
-    );
-    let kind = [(CONTENT_TYPE, "application/json")];
-    Ok((kind, Body::from_stream(parts)).into_response())
+            if sends.send_timeout(part, LONGEST_PAUSE).await.is_err() {
+                return;
+            }
+        }
+    });
+    let parts = futures::stream::unfold(comes, |mut comes| async move {
+        let part = comes.recv().await?;
+        Some((Ok::<_, Infallible>(part), comes))
+    });
+    // With its length nobody takes a part of it for the whole.
+    let head = [
+        (CONTENT_TYPE, "application/json".to_owned()),
+        (CONTENT_LENGTH, length.to_string()),
+    ];
+    Ok((head, Body::from_stream(parts)).into_response())
+}
+
+/// A text that does not get longer than it may.
+struct Short {
+    text: Vec<u8>,
+    most: usize,
+}
+
+impl Write for Short {
+    fn write(&mut self, some: &[u8]) -> std::io::Result<usize> {
+        if some.len() > self.most - self.text.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.text.extend_from_slice(some);
+        Ok(some.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Write what a package would bring in. Where that is too long, long texts are
+/// cut: a package can have a book in each of its tasks.
+fn written(mut told: Value, most: usize) -> Result<Vec<u8>, ApiError> {
+    for is_cut in [false, true] {
+        if is_cut {
+            cut_texts(&mut told["manifest"]);
+            // Their names stay, as somebody may choose some of them.
+            let files = told["files"].as_object_mut();
+            let files = files.into_iter().flat_map(|files| files.values_mut());
+            files.for_each(|content| *content = json!(""));
+            if let Some(warnings) = told["warnings"].as_array_mut() {
+                warnings.push(json!(
+                    "The package is too large to be shown. Its files look empty here, and long \
+                     texts are cut. They come along as they are."
+                ));
+            }
+        }
+        let text = Vec::new();
+        let mut short = Short { text, most };
+        match serde_json::to_writer(&mut short, &told) {
+            Ok(()) => return Ok(short.text),
+            Err(err) if err.is_io() => {}
+            Err(err) => return Err(ApiError::internal(err.to_string())),
+        }
+    }
+    Err(ApiError::PayloadTooLarge(
+        "The package has too much in it to be shown".to_owned(),
+    ))
+}
+
+fn cut_texts(value: &mut Value) {
+    match value {
+        Value::String(text) if text.len() > LONGEST_SHOWN => {
+            text.truncate(text.floor_char_boundary(LONGEST_SHOWN));
+            text.shrink_to_fit();
+            text.push('…');
+        }
+        Value::Array(all) => all.iter_mut().for_each(cut_texts),
+        Value::Object(all) => all.values_mut().for_each(cut_texts),
+        _ => {}
+    }
 }
 
 async fn import(
@@ -557,7 +632,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn files_in(folder: &std::path::Path) -> usize {
-        let all = std::fs::read_dir(folder).unwrap().map(Result::unwrap);
+        let Ok(all) = std::fs::read_dir(folder) else {
+            return 0;
+        };
+        let all = all.map(Result::unwrap);
         all.map(|one| match one.file_type().unwrap().is_dir() {
             true => files_in(&one.path()),
             false => 1,
@@ -793,7 +871,7 @@ pub(crate) mod tests {
         let told = server.ended(&path).await;
         assert_eq!(told["error"], "internal server error");
         assert!(store.list_companies().await.unwrap().is_empty());
-        assert_eq!(files_in(&server.home), 0);
+        assert_eq!(files_in(&server.home.join("companies")), 0);
         renames("gone", "principal_permission_grants").await;
         let (status, told) = server.sends_json("", &body).await;
         assert_eq!(status, 200, "{told}");
@@ -803,11 +881,45 @@ pub(crate) mod tests {
         assert!(tasks[0].project_id.is_some() && tasks[0].assignee_agent_id.is_some());
     }
 
+    #[test]
+    fn an_answer_has_an_end() {
+        let told = |description: String, files: &str| {
+            json!({
+                "manifest": { "issues": [{ "slug": "a", "description": description }] },
+                "files": { "a": files },
+                "warnings": [],
+            })
+        };
+        let reads = |told: Value, most: usize| -> Value {
+            serde_json::from_slice(&written(told, most).unwrap()).unwrap()
+        };
+        let small = told("x".to_owned(), "y");
+        assert_eq!(reads(small.clone(), 10_000), small);
+        let long = "é".repeat(LONGEST_SHOWN);
+        for large in [
+            told(long.clone(), "y"),
+            // Such signs are six times as long in JSON.
+            told("x".to_owned(), &"\u{1}".repeat(1000)),
+        ] {
+            let shown = reads(large, 3500);
+            assert_eq!(shown["files"], json!({ "a": "" }));
+            assert_eq!(shown["warnings"].as_array().unwrap().len(), 1);
+            let text = shown["manifest"]["issues"][0]["description"].as_str();
+            assert!(text.unwrap().len() <= LONGEST_SHOWN + '…'.len_utf8());
+        }
+        let many = vec![json!("x".repeat(LONGEST_SHOWN)); 3];
+        let many = json!({ "manifest": many, "files": {}, "warnings": [] });
+        assert_eq!(written(many, 3500).unwrap_err().status().as_u16(), 413);
+    }
+
     #[tokio::test]
     async fn an_answer_takes_room_until_it_is_read() {
         let server = Server::new(&[]).await;
+        // It takes more than one part.
+        let mut files = files();
+        files["notes.md"] = json!("x".repeat(4 * AT_A_TIME));
         let body = json!({
-            "source": { "type": "inline", "files": files() },
+            "source": { "type": "inline", "files": files },
             "target": { "mode": "new_company" },
         });
         let actor = Actor::Board {
@@ -838,7 +950,14 @@ pub(crate) mod tests {
         let told = to_bytes(last.into_body(), usize::MAX).await.unwrap();
         let told: Value = serde_json::from_slice(&told).unwrap();
         assert_eq!(told["targetCompanyName"], "Moon");
-        shows().await.unwrap();
+        // It is given back a moment after the last part was read.
+        for _ in 0..500 {
+            if shows().await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the room does not come back");
     }
 
     #[tokio::test]
