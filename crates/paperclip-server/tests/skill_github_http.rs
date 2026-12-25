@@ -12,7 +12,7 @@ use paperclip_server::services::skill_github_http::{
     GITHUB_API_BODY_CAP, HttpGitHubRead, SharedGitHubDeps, production_skill_scan_readers,
 };
 use paperclip_server::services::skill_scan::{
-    GitHubRead, OpenSnapshotInput, ScanError, ScannedSkillSource, SnapshotOptions,
+    AccountList, GitHubRead, OpenSnapshotInput, ScanError, ScannedSkillSource, SnapshotOptions,
     encode_uri_component,
 };
 use serde_json::json;
@@ -224,6 +224,34 @@ async fn path_segments_percent_encoded_per_segment() {
         "/api/v3/repos/o/r/commits/feat%2Fx%20y%3F"
     );
     assert_eq!(recorded[1].path, "/api/v3/repos/o/r/commits/a%20b%3Fc");
+}
+
+/// A list has pages, and GitHub says when another follows.
+#[tokio::test]
+async fn the_page_of_a_list_is_asked_for() {
+    let next =
+        "<https://api.test/x?page=2>; rel=\"next\", <https://api.test/x?page=9>; rel=\"last\"";
+    for (link, more) in [
+        (Some(next), true),
+        (Some("<https://api.test/x?page=1>; rel=\"prev\""), false),
+        (None, false),
+    ] {
+        let headers = link.map(|link| ("link".to_owned(), link.to_owned()));
+        let answer = fixed(200, headers.into_iter().collect(), "[]");
+        let (base, recorded) = spawn_stub(answer).await;
+        let reader = HttpGitHubRead::new(format!("{base}/api/v3"), None);
+        let branches = "/repos/o/r/branches?per_page=100&page=1";
+        reader.api_path(branches, &cancel()).await.unwrap();
+        let list = AccountList::OfInstallation(7);
+        let page = reader.account_page(list, 3, &cancel()).await.unwrap();
+        assert_eq!(page, (json!([]), more));
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded[0].path, format!("/api/v3{branches}"));
+        assert_eq!(
+            recorded[1].path,
+            "/api/v3/user/installations/7/repositories?per_page=100&page=3"
+        );
+    }
 }
 
 #[tokio::test]

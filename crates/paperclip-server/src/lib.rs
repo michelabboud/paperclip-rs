@@ -71,6 +71,7 @@ pub mod routes_plugins;
 pub mod routes_portability;
 pub mod routes_primary_agent;
 pub mod routes_privacy;
+pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
 pub mod routes_project_workspaces;
 pub mod routes_prompt_injection_prevention;
@@ -401,6 +402,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_recent_tasks::routes())
         .merge(routes_resource_memberships::routes())
         .merge(routes_privacy::routes())
+        .merge(routes_project_repositories::routes())
         .merge(routes_project_workspaces::routes())
         .merge(routes_execution_workspaces::routes())
         .merge(routes_execution_workspace_branch::routes())
@@ -1214,6 +1216,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/projects/{id}/access-members/{memberId}",
         &["delete"],
         "Remove a member of a private project",
+    ),
+    (
+        "/api/companies/{companyId}/project-repositories",
+        &["get"],
+        "List the GitHub repositories somebody can choose for a project",
+    ),
+    (
+        "/api/projects/{id}/repositories",
+        &["put"],
+        "Choose the GitHub repositories of a project",
+    ),
+    (
+        "/api/projects/{id}/git-authorization",
+        &["get", "put"],
+        "Get or set whose GitHub sign-in a project may use",
     ),
     (
         "/api/projects/{id}/workspaces",

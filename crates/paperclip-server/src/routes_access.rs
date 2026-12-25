@@ -2929,6 +2929,29 @@ async fn patch_member_permissions(
     ))
 }
 
+/// Do a removal from the company, with which their own GitHub sign-ins end,
+/// there as well.
+async fn leave_company<T: Send + 'static>(
+    state: &AppState,
+    company_id: Uuid,
+    person: &str,
+    removal: impl Future<Output = Result<T, paperclip_db::StoreError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    let connections = state.store.list_tool_connections(company_id).await?;
+    let person = person.to_owned();
+    let own = move |grant: &paperclip_db::ConnectionGrantRow| {
+        grant.subject_user_id.as_deref() == Some(person.as_str())
+    };
+    let removed = crate::routes_github_oauth::remove_with_sign_ins(
+        state,
+        company_id,
+        connections,
+        own,
+        removal,
+    );
+    Ok(removed.await?.0)
+}
+
 pub(crate) async fn archive_member(
     State(state): State<AppState>,
     actor: Actor,
@@ -3032,39 +3055,28 @@ pub(crate) async fn archive_member(
             }
         }
     }
-    // Their own GitHub sign-ins end with it, there as well.
-    let connections = state.store.list_tool_connections(company_id).await?;
-    let own = |grant: &paperclip_db::ConnectionGrantRow| {
-        grant.subject_user_id.as_deref() == Some(principal_id.as_str())
+    let details = json!({
+        "principalId": principal_id,
+        "reassignedIssueCount": reassigned,
+        "reassignment": map.get("reassignment").cloned().unwrap_or(Value::Null),
+    });
+    // It is filed also when whoever asked does not wait.
+    let (filing, by) = (state.clone(), actor.clone());
+    let removal = async move {
+        let archived = filing
+            .store
+            .archive_member_tx(company_id, member_uuid)
+            .await?;
+        let (action, id) = ("company_member.archived", member_uuid.to_string());
+        let on = "company_membership";
+        log_activity_best_effort(&filing, company_id, &by, action, on, &id, details).await;
+        Ok(archived)
     };
-    let leaving = crate::routes_github_oauth::Leaving::of(&state, company_id, &connections, own);
-    let leaving = leaving.await?;
-    let archived = state.store.archive_member_tx(company_id, member_uuid).await;
-    let archived = match archived {
-        Ok(archived) => archived,
-        Err(err) => {
-            leaving.let_go(&state).await;
-            return Err(match err {
-                paperclip_db::StoreError::NotFound(_) => ApiError::not_found("Member not found"),
-                other => ApiError::from(other),
-            });
-        }
-    };
-    leaving.end(&state).await;
-    log_activity_best_effort(
-        &state,
-        company_id,
-        &actor,
-        "company_member.archived",
-        "company_membership",
-        &member_uuid.to_string(),
-        json!({
-            "principalId": principal_id,
-            "reassignedIssueCount": reassigned,
-            "reassignment": map.get("reassignment").cloned().unwrap_or(Value::Null),
-        }),
-    )
-    .await;
+    let archived = leave_company(&state, company_id, &principal_id, removal).await;
+    let archived = archived.map_err(|err| match err {
+        ApiError::NotFound(_) => ApiError::not_found("Member not found"),
+        other => other,
+    })?;
     let member_out = member_json(
         &state, &actor, company_id, &archived, "archive", None, false,
     )
@@ -3312,10 +3324,13 @@ async fn put_user_company_access(
         }
     }
     for cid in &to_archive {
-        state
-            .store
-            .set_user_company_access_tx(target, *cid, false)
-            .await?;
+        let (store, company) = (state.store.clone(), *cid);
+        let removal = async move {
+            store
+                .set_user_company_access_tx(target, company, false)
+                .await
+        };
+        leave_company(&state, company, &target.to_string(), removal).await?;
     }
     for cid in &wanted {
         if !active.contains(cid) {

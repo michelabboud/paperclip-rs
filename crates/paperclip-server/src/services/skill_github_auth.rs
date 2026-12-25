@@ -47,7 +47,9 @@ use super::skill_github_http::{
     ActiveScanGuard, HttpGitHubRead, MSG_DENIED, MSG_PROVIDER_FAILED, SharedGitHubDeps,
 };
 use super::skill_scan::{GitHubRead, ScanError, ScannedSkillSource};
+use super::trust_preset::agent_has_standard_trust;
 use crate::auth::Actor;
+use crate::error::ApiError;
 
 /// E41-8 exhaustion message (upstream `:90` verbatim).
 pub const RECONNECT_MESSAGE: &str =
@@ -361,6 +363,7 @@ struct BoardAccess {
     can_use_credentials: bool,
     acting_user: Option<String>,
     active_member: bool,
+    by_agent: bool,
 }
 
 /// Grant-arm access event (E43-6 audit pin): scope from
@@ -396,11 +399,18 @@ fn grant_access_event(
     )
 }
 
+/// Where everybody signs in for themselves, one for all does not count.
+fn fits_policy(grant: &ConnectionGrantRow, row: &ToolConnectionRow) -> bool {
+    grant.kind != "organization"
+        || !matches!(row.credential_policy.as_str(), "per_user" | "per_agent")
+}
+
 /// Whether they are among those a sign-in is for.
 fn may_use(grant: &ConnectionGrantRow, audience: &[String], board: &BoardAccess) -> bool {
     match grant.kind.as_str() {
         "user" => {
-            board.acting_user.is_some()
+            !board.by_agent
+                && board.acting_user.is_some()
                 && board.active_member
                 && grant.subject_user_id == board.acting_user
         }
@@ -465,9 +475,7 @@ async fn resolve_grant_reader(
     // Step 3: kind/policy compatibility (upstream
     // candidate filter, `tool-access.ts:725-727`): only
     // org grants exclude under per-user/per-agent policies.
-    if grant.kind == "organization"
-        && (row.credential_policy == "per_user" || row.credential_policy == "per_agent")
-    {
+    if !fits_policy(&grant, row) {
         return Ok(None);
     }
     // Step 4: audience (`canBrowseProjectRepositoryGrant`
@@ -858,59 +866,173 @@ fn rotate_matching_candidate(
     }
 }
 
+/// On whose behalf saved credentials are used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Person {
+    pub user: Option<String>,
+    /// The board of a local installation, which needs no membership.
+    pub trusted: bool,
+    /// It is an agent that asks for them. Nobody let it use what is theirs
+    /// alone.
+    pub by_agent: bool,
+}
+
+impl Person {
+    fn on_board(actor: &Actor) -> Self {
+        let Actor::Board {
+            user_id, source, ..
+        } = actor
+        else {
+            return Self {
+                user: None,
+                trusted: false,
+                by_agent: false,
+            };
+        };
+        Self {
+            user: (!user_id.is_nil()).then(|| user_id.to_string()),
+            trusted: matches!(source, crate::auth::BoardSource::LocalImplicit),
+            by_agent: false,
+        }
+    }
+
+    /// Whoever asks, or whom an agent works for in its run.
+    pub(crate) async fn behind(
+        store: &Store,
+        actor: &Actor,
+        company_id: Uuid,
+    ) -> Result<Self, ApiError> {
+        let Actor::Agent {
+            agent_id,
+            run_id,
+            responsible_user_id,
+            ..
+        } = actor
+        else {
+            actor.require_board()?;
+            return Ok(Self::on_board(actor));
+        };
+        // A run without a task works for the owner, whoever caused it.
+        let run = match run_id {
+            Some(id) => store.get_run_context(company_id, *id).await?,
+            None => None,
+        };
+        let on_task = run.is_some_and(|run| run.issue_id.is_some() && run.agent_id == *agent_id);
+        let standard = agent_has_standard_trust(store, company_id, *agent_id, *run_id);
+        if !on_task || !standard.await? {
+            return Err(ApiError::forbidden(
+                "Repositories are for agents with standard trust, while they work on a task",
+            ));
+        }
+        let user = responsible_user_id.trim();
+        if matches!(user, "" | "unknown") {
+            return Err(ApiError::forbidden(
+                "Repository access requires a responsible user",
+            ));
+        }
+        let trusted = user == "local-board";
+        Ok(Self {
+            user: (!trusted).then(|| user.to_owned()),
+            trusted,
+            by_agent: true,
+        })
+    }
+}
+
 /// Upstream `tool-access.ts:721-722` requires active non-viewer
 /// membership for saved credentials, instance administrators included: only
 /// the trusted local board is exempt.
+async fn access_of(
+    store: &Store,
+    company_id: Uuid,
+    person: &Person,
+) -> Result<BoardAccess, ScanError> {
+    let mut access = BoardAccess {
+        can_use_credentials: person.trusted,
+        acting_user: person.user.clone(),
+        active_member: person.trusted,
+        by_agent: person.by_agent,
+    };
+    if let (false, Some(user)) = (person.trusted, &person.user) {
+        let membership = store
+            .load_authorization_inputs(company_id, "user", user, None, None)
+            .await
+            .map_err(|_| provider_abort())?
+            .membership;
+        if let Some(membership) = membership.filter(|one| one.status == "active") {
+            access.active_member = true;
+            access.can_use_credentials = membership.role.as_deref() != Some("viewer");
+        }
+    }
+    Ok(access)
+}
+
 async fn load_board_access(
     store: &Store,
     caller: &SkillScanCaller,
     actor: &Actor,
 ) -> Result<BoardAccess, ScanError> {
-    match actor {
-        Actor::Board {
-            source: crate::auth::BoardSource::LocalImplicit,
-            user_id,
-            ..
-        } => Ok(BoardAccess {
-            can_use_credentials: true,
-            acting_user: (!user_id.is_nil()).then(|| user_id.to_string()),
-            active_member: true,
-        }),
-        Actor::Board { user_id, .. } if user_id.is_nil() => Ok(BoardAccess {
-            can_use_credentials: false,
-            acting_user: None,
-            active_member: false,
-        }),
-        Actor::Board { user_id, .. } => {
-            let inputs = store
-                .load_authorization_inputs(
-                    caller.company_id,
-                    "user",
-                    &user_id.to_string(),
-                    None,
-                    None,
-                )
-                .await
-                .map_err(|_| provider_abort())?;
-            let membership = inputs.membership;
-            let active_member = membership
-                .as_ref()
-                .is_some_and(|membership| membership.status == "active");
-            let can_use_credentials = membership.as_ref().is_some_and(|membership| {
-                membership.status == "active" && membership.role.as_deref() != Some("viewer")
-            });
-            Ok(BoardAccess {
-                can_use_credentials,
-                acting_user: Some(user_id.to_string()),
-                active_member,
-            })
-        }
-        _ => Ok(BoardAccess {
-            can_use_credentials: false,
-            acting_user: None,
-            active_member: false,
-        }),
+    access_of(store, caller.company_id, &Person::on_board(actor)).await
+}
+
+/// A GitHub connection, and with which of its sign-ins somebody may use it.
+/// `None` stands for the one credential that all share.
+pub(crate) struct Reachable {
+    pub connection: ToolConnectionRow,
+    pub grants: Vec<Option<String>>,
+}
+
+/// What this person may use GitHub with. Nothing is decrypted.
+pub(crate) async fn reachable(
+    store: &Store,
+    company_id: Uuid,
+    person: &Person,
+) -> Result<Vec<Reachable>, ScanError> {
+    let access = access_of(store, company_id, person).await?;
+    if !access.can_use_credentials {
+        return Ok(Vec::new());
     }
+    let failed = |_| provider_abort();
+    let mut found = Vec::new();
+    let connections = store.list_tool_connections(company_id).await;
+    for connection in connections.map_err(failed)? {
+        if !passes_github_gate(&connection) {
+            continue;
+        }
+        let grants = store.list_tool_connection_grants(company_id, connection.id);
+        let grants = grants.await.map_err(failed)?;
+        let ids: Vec<String> = grants.iter().map(|grant| grant.id.clone()).collect();
+        let members = store.list_connection_grant_members(company_id, &ids);
+        let members = members.await.map_err(failed)?;
+        let audience = |grant: &ConnectionGrantRow| -> Vec<String> {
+            let own = members.iter().filter(|one| one.grant_id == grant.id);
+            own.map(|one| one.subject_id.clone()).collect()
+        };
+        // Once there are sign-ins, whatever became of them, nobody uses the
+        // credential that was there before.
+        let shared = grants.is_empty()
+            && connection.credential_policy == "shared"
+            && connection.auth_kind != "oauth";
+        let mut usable: Vec<Option<String>> = grants
+            .iter()
+            .filter(|grant| {
+                grant.status == "active"
+                    && fits_policy(grant, &connection)
+                    && may_use(grant, &audience(grant), &access)
+            })
+            .map(|grant| Some(grant.id.clone()))
+            .collect();
+        if shared {
+            usable.push(None);
+        }
+        if !usable.is_empty() {
+            found.push(Reachable {
+                connection,
+                grants: usable,
+            });
+        }
+    }
+    Ok(found)
 }
 
 fn check_caller(caller: &SkillScanCaller, actor: &Actor) -> Result<(), ScanError> {
@@ -1154,6 +1276,42 @@ pub struct SkillScanFallback<'a> {
 }
 
 impl SkillScanFallback<'_> {
+    /// For everything that is read within it.
+    pub(crate) fn admit(&self) -> Result<ActiveScanGuard, ScanError> {
+        check_caller(self.caller, self.actor)?;
+        ActiveScanGuard::acquire(
+            &self.shared.limiter,
+            &self.caller.company_id.to_string(),
+            &self.caller.caller_id,
+            false,
+        )
+    }
+
+    /// With one of what [`reachable`] found, when this person still may.
+    pub(crate) async fn reader_for(
+        &self,
+        person: &Person,
+        connection_id: Uuid,
+        grant_id: Option<&str>,
+    ) -> Result<Option<ResolvedReader>, ScanError> {
+        let access = access_of(self.store, self.caller.company_id, person).await?;
+        if !access.can_use_credentials {
+            return Ok(None);
+        }
+        resolve_connection_reader(
+            self.store,
+            self.provider,
+            self.shared,
+            self.base_url,
+            self.caller,
+            self.actor,
+            connection_id,
+            grant_id,
+            &access,
+        )
+        .await
+    }
+
     /// Reserve before credential resolution, including for API probes
     /// (upstream applies the limiter only around scans and snapshots).
     /// Admission errors abort the operation. Resolution errors can fall

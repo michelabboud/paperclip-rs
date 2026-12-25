@@ -152,6 +152,36 @@ pub struct SnapshotOptions {
     pub on_download: Option<Arc<dyn Fn(DownloadProgress) + Send + Sync>>,
 }
 
+/// The lists GitHub keeps for whoever signed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountList {
+    /// What a personal token reaches.
+    Repositories,
+    /// Where the app of a sign-in is installed.
+    Installations,
+    /// What a sign-in reaches of one installation.
+    OfInstallation(u64),
+}
+
+impl AccountList {
+    pub fn path(self) -> String {
+        match self {
+            Self::Repositories => "/user/repos".to_owned(),
+            Self::Installations => "/user/installations".to_owned(),
+            Self::OfInstallation(id) => format!("/user/installations/{id}/repositories"),
+        }
+    }
+
+    /// Where the rows are, when they are not the whole answer.
+    pub fn rows(self) -> Option<&'static str> {
+        match self {
+            Self::Repositories => None,
+            Self::Installations => Some("installations"),
+            Self::OfInstallation(_) => Some("repositories"),
+        }
+    }
+}
+
 /// `GitHubRead` seam (`github-skill-source.ts:13-19`):
 /// a callable apiPath reader plus snapshot opening.
 /// `grant_id` is carried, never read by scan.
@@ -164,6 +194,18 @@ pub trait GitHubRead: Send + Sync {
         api_path: &str,
         cancel: &CancellationToken,
     ) -> Result<Value, ScanError>;
+    /// One page of what a sign-in reaches, and whether another follows.
+    async fn account_page(
+        &self,
+        list: AccountList,
+        page: u32,
+        cancel: &CancellationToken,
+    ) -> Result<(Value, bool), ScanError> {
+        let path = format!("{}?per_page=100&page={page}", list.path());
+        let value = self.api_path(&path, cancel).await?;
+        let next = value.as_array().is_some_and(|rows| rows.len() >= 100);
+        Ok((value, next))
+    }
     async fn open_snapshot(
         &self,
         input: OpenSnapshotInput,

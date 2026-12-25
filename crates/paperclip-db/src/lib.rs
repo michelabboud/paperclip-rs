@@ -20,6 +20,8 @@ pub mod execution_workspaces;
 pub mod external_objects;
 pub mod grant_renewal;
 pub mod issue_privacy;
+pub mod project_git_authorization;
+pub mod project_repositories;
 pub mod project_workspaces;
 pub mod queued_comments;
 pub mod resource_visibility;
@@ -594,6 +596,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0128_workspace_repositories",
         include_str!("../migrations/0128_workspace_repositories.sql"),
+    ),
+    (
+        "0129_project_git_authorization",
+        include_str!("../migrations/0129_project_git_authorization.sql"),
     ),
 ];
 
@@ -25577,6 +25583,10 @@ impl Store {
         let tenant_text = tenant.to_string();
 
         let grant_id = if let Some(grant) = &existing_grant {
+            if grant.status == "revoked" {
+                project_git_authorization::forget_consent_on(&mut tx, company_id, &grant.id)
+                    .await?;
+            }
             sqlx::query(
                 "UPDATE connection_grants SET status = 'active', revoked_at = NULL, \
                  revoked_by_agent_id = NULL, revoked_by_user_id = NULL, \

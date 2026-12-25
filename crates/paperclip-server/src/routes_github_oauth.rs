@@ -2003,30 +2003,33 @@ pub(crate) async fn decrypt_grant_access_token(
 
 /// Sign-ins that are about to be removed here, to be ended at GitHub after
 /// that. Until then nobody renews them.
-pub(crate) struct Leaving {
+struct Leaving {
     company_id: Uuid,
     lease: String,
-    grants: Vec<String>,
+    /// And whether somebody was renewing it.
+    held: Vec<(String, bool)>,
+    /// How many tokens there are to be ended.
+    wanted: usize,
     /// The id and secret of the app, and the tokens it gave.
     apps: Vec<(String, String, Vec<String>)>,
 }
 
 impl Leaving {
-    /// Those of these connections that `which` says.
-    pub(crate) async fn of(
+    async fn of(
         state: &AppState,
         company_id: Uuid,
         connections: &[paperclip_db::ToolConnectionRow],
-        which: impl Fn(&paperclip_db::ConnectionGrantRow) -> bool,
+        which: &(impl Fn(&paperclip_db::ConnectionGrantRow) -> bool + Sync),
     ) -> Result<Self, ApiError> {
         let mut all = Self {
             company_id,
             lease: Uuid::new_v4().to_string(),
-            grants: Vec::new(),
+            held: Vec::new(),
+            wanted: 0,
             apps: Vec::new(),
         };
         for row in connections {
-            if let Err(err) = all.add(state, row, &which).await {
+            if let Err(err) = all.add(state, row, which).await {
                 all.let_go(state).await;
                 return Err(err);
             }
@@ -2038,14 +2041,13 @@ impl Leaving {
         &mut self,
         state: &AppState,
         row: &paperclip_db::ToolConnectionRow,
-        which: impl Fn(&paperclip_db::ConnectionGrantRow) -> bool,
+        which: &(impl Fn(&paperclip_db::ConnectionGrantRow) -> bool + Sync),
     ) -> Result<(), ApiError> {
         if row.company_id != self.company_id || !is_github_connection_row(state, row).await {
             return Ok(());
         }
         let store = &state.store;
         let until = rfc3339_plus_minutes(2);
-        let mut held: Vec<String> = Vec::new();
         for grant in store
             .list_tool_connection_grants(row.company_id, row.id)
             .await?
@@ -2053,9 +2055,9 @@ impl Leaving {
             if grant.status == "active" && which(&grant) {
                 let hold =
                     store.hold_grant_for_removal(row.company_id, &grant.id, &self.lease, &until);
-                if hold.await? {
-                    self.grants.push(grant.id.clone());
-                    held.push(grant.id);
+                if let Some(renewed) = hold.await? {
+                    self.held.push((grant.id, renewed));
+                    self.wanted += 1;
                 }
             }
         }
@@ -2064,25 +2066,37 @@ impl Leaving {
             return Ok(());
         };
         let mut tokens = Vec::new();
-        // As they are now that nobody renews them.
+        // As they are now that nobody renews them. One whose person has to
+        // sign in again can still be good.
         for grant in store
             .list_tool_connection_grants(row.company_id, row.id)
             .await?
         {
-            if held.contains(&grant.id) {
-                tokens.extend(decrypt_grant_access_token(state, row.company_id, &grant).await);
+            let held = self.held.iter().any(|(id, _)| *id == grant.id);
+            let stale = grant.status == "needs_reauthorization" && which(&grant);
+            if held || stale {
+                let token = decrypt_grant_access_token(state, row.company_id, &grant).await;
+                self.wanted += usize::from(stale && token.is_some());
+                tokens.extend(token);
             }
         }
         self.apps.push((id, secret, tokens));
         Ok(())
     }
 
-    /// They stay after all.
-    pub(crate) async fn let_go(self, state: &AppState) {
-        for grant in &self.grants {
-            let store = &state.store;
-            let done = store.drop_renewal_lease(self.company_id, grant, &self.lease);
-            if let Err(err) = done.await {
+    /// They stay after all. Where somebody was renewing, the refresh token
+    /// may be spent.
+    async fn let_go(self, state: &AppState) {
+        let (store, company, lease) = (&state.store, self.company_id, &self.lease);
+        for (grant, renewed) in &self.held {
+            let done = if *renewed {
+                let holder = paperclip_db::grant_renewal::Ending::Holder(lease);
+                let ended = store.end_grant_sign_in(company, grant, holder, false);
+                ended.await.map(|_| ())
+            } else {
+                store.drop_renewal_lease(company, grant, lease).await
+            };
+            if let Err(err) = done {
                 tracing::error!(
                     ?err,
                     grant,
@@ -2093,7 +2107,7 @@ impl Leaving {
     }
 
     /// They are gone here. Whether GitHub ended them all, and there was one.
-    pub(crate) async fn end(self, state: &AppState) -> bool {
+    async fn end(self, state: &AppState) -> bool {
         let Some(api_base) = validate_github_base(&state.config.github_api_base_url) else {
             return false;
         };
@@ -2106,8 +2120,39 @@ impl Leaving {
                 }
             }
         }
-        ended > 0 && ended == self.grants.len()
+        ended > 0 && ended == self.wanted
     }
+}
+
+/// Do a removal that takes GitHub sign-ins along, those of these connections
+/// that `which` says, and have them ended at GitHub. That comes after it, and
+/// says whether it was done; nobody has to wait for it.
+pub(crate) async fn remove_with_sign_ins<T: Send + 'static>(
+    state: &AppState,
+    company_id: Uuid,
+    connections: Vec<paperclip_db::ToolConnectionRow>,
+    which: impl Fn(&paperclip_db::ConnectionGrantRow) -> bool + Send + Sync + 'static,
+    removal: impl Future<Output = Result<T, paperclip_db::StoreError>> + Send + 'static,
+) -> Result<(T, tokio::task::JoinHandle<bool>), ApiError> {
+    use crate::services::github_renewal::on_its_own;
+    let state = state.clone();
+    let done = on_its_own(async move {
+        let leaving = Leaving::of(&state, company_id, &connections, &which).await?;
+        match removal.await {
+            Ok(done) => {
+                let ending = on_its_own(async move { leaving.end(&state).await });
+                Ok((done, ending))
+            }
+            Err(err) => {
+                leaving.let_go(&state).await;
+                Err(ApiError::from(err))
+            }
+        }
+    });
+    done.await.map_err(|err| {
+        tracing::error!(?err, "a removal with its GitHub sign-ins broke off");
+        ApiError::internal("The removal broke off")
+    })?
 }
 
 /// Route F: `DELETE /api/tool-connections/{id}/grants/{grantId}`.
@@ -2134,26 +2179,19 @@ async fn delete_grant_handler(
     if !own && !creator && !admin {
         return Err(ApiError::forbidden("Company administrator access required"));
     }
-    // The transaction deletes the token that GitHub is told to end.
-    let of = std::slice::from_ref(&row);
-    let leaving = Leaving::of(&state, company_id, of, |one| one.id == grant_id).await?;
-    let updated = state
-        .store
-        .revoke_github_connection_grant(company_id, &grant_id, &viewer_text, &rfc3339_now())
-        .await;
-    let updated = match updated {
-        Ok(updated) => updated,
-        Err(error) => {
-            leaving.let_go(&state).await;
-            return Err(match error {
-                paperclip_db::StoreError::NotFound(_) => {
-                    ApiError::not_found("Connection grant not found")
-                }
-                other => ApiError::from(other),
-            });
-        }
+    let (store, id, by) = (state.store.clone(), grant_id.clone(), viewer_text.clone());
+    let removal = async move {
+        store
+            .revoke_github_connection_grant(company_id, &id, &by, &rfc3339_now())
+            .await
     };
-    let github_revoked = leaving.end(&state).await;
+    let which = move |one: &paperclip_db::ConnectionGrantRow| one.id == grant_id;
+    let removed = remove_with_sign_ins(&state, company_id, vec![row], which, removal).await;
+    let (updated, ending) = removed.map_err(|error| match error {
+        ApiError::NotFound(_) => ApiError::not_found("Connection grant not found"),
+        other => other,
+    })?;
+    let github_revoked = ending.await.unwrap_or(false);
     Ok(Json(json!({
         "grant": grant_projection(&updated, &viewer_text, admin),
         "githubRevoked": github_revoked,
@@ -4416,7 +4454,7 @@ mod tests {
         let until = rfc3339_plus_seconds(120);
         let store = &state.store;
         let held = store.hold_grant_for_removal(cid, &grant, "removal", &until);
-        assert!(held.await.expect("held"));
+        assert_eq!(held.await.expect("held"), Some(true));
         go.send(()).expect("answer");
         let kept = waits.await.expect("task").expect("kept");
         assert_eq!(kept, SignIn::Ended);
@@ -4428,6 +4466,58 @@ mod tests {
         assert_eq!(now.refresh_lease_id.as_deref(), Some("removal"));
         let token = decrypt_grant_access_token(&state, cid, &now).await;
         assert_eq!(token.as_deref(), Some("ghu_old"));
+    }
+
+    /// A removal that fails leaves the sign-in, unless its refresh token may
+    /// be spent by now.
+    #[tokio::test]
+    async fn a_sign_in_outlasts_a_removal_that_fails() {
+        for (at, (renewed, status)) in [(false, "active"), (true, "needs_reauthorization")]
+            .into_iter()
+            .enumerate()
+        {
+            let (state, cid, conn, grant) =
+                signed_in("http://127.0.0.1:9", &format!("W301AF{at}"), Some(3600)).await;
+            let store = &state.store;
+            if renewed {
+                let found = store.grant_to_renew(cid, &grant).await.expect("read");
+                let found = found.expect("there");
+                let later = rfc3339_plus_seconds(120);
+                let taken = store.take_renewal_lease(cid, &found, "renewal", &later);
+                assert!(taken.await.expect("taken"));
+            }
+            let row = store.get_tool_connection_in_company(cid, conn).await;
+            let row = row.expect("read").expect("there");
+            let failing = async {
+                let why = "not this time".to_owned();
+                Err::<(), _>(paperclip_db::StoreError::Conflict(why))
+            };
+            let removed = remove_with_sign_ins(&state, cid, vec![row], |_| true, failing).await;
+            assert!(removed.is_err());
+            let now = grant_now(&state, cid, conn).await;
+            assert_eq!(now.status, status);
+            assert_eq!(now.refresh_lease_id, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_that_was_just_renewed_is_not_renewed_for_a_refusal() {
+        use crate::services::github_renewal::SignIn;
+        let (state, cid, conn, grant) = signed_in("http://127.0.0.1:9", "W301AG", Some(3600)).await;
+        let just = rfc3339_now();
+        sqlx::query("UPDATE connection_grants SET refreshed_at = ? WHERE id = ?")
+            .bind(&just)
+            .bind(&grant)
+            .execute(state.store.pool())
+            .await
+            .expect("just now");
+        let renewal = renewal(&state);
+        renewal.refused.note(&grant, Some(&just));
+        // Nobody is at that address, so asking would not make it usable.
+        let kept = renewal.keep_usable(cid, &grant).await.expect("kept");
+        assert_eq!(kept, SignIn::Usable);
+        let refreshed = grant_now(&state, cid, conn).await.refreshed_at;
+        assert_eq!(refreshed, Some(just));
     }
 
     #[tokio::test]
@@ -4446,16 +4536,19 @@ mod tests {
     #[tokio::test]
     async fn two_servers_renew_a_sign_in_once() {
         use crate::services::github_renewal::SignIn;
-        let (base, server) = serve_scripted(vec![exchange_ok_body()]).await;
         let folder = std::env::temp_dir().join(format!("paperclip-renewal-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&folder).expect("folder");
         let url = format!("sqlite://{}/one.db?mode=rwc", folder.display());
+        // Before GitHub begins to wait for them, as this takes a while.
+        let first = Store::connect(&url).await.expect("first");
+        let second = Store::connect(&url).await.expect("second");
+        let (base, server) = serve_scripted(vec![exchange_ok_body()]).await;
         let mut state = github_config_state(&base, &base).await;
-        state.store = Store::connect(&url).await.expect("first");
+        state.store = first;
         let (state, cid, conn, grant) = signed_in_on(state, "W301AB", Some(-60)).await;
         let one = renewal(&state);
         let two = crate::services::github_renewal::Renewal {
-            store: Store::connect(&url).await.expect("second"),
+            store: second,
             refused: Default::default(),
             ..one.clone()
         };
