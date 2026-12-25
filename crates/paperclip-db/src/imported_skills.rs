@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use super::{StoreError, StoreResult, constraint_conflict, new_id};
 
-/// Write each one with its first version. They have ids and keys already.
+/// Write each one with its first version. They have ids and keys already, and
+/// their files are JSON.
 pub(crate) async fn put_skills_on(
     conn: &mut AnyConnection,
     company: Uuid,
@@ -53,7 +54,7 @@ pub(crate) async fn put_skills_on(
         .bind(version.clone())
         .bind(company.to_string())
         .bind(id.clone())
-        .bind(skill["files"].to_string())
+        .bind(needs("files")?)
         .bind(stamp.to_owned())
         .execute(&mut *conn)
         .await?;

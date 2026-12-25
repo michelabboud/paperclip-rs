@@ -60,13 +60,14 @@ use crate::services::agent_accounts::{self, Named};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::Owner;
-use crate::services::authorization::{assert_skill_import_authorized, issue_creator};
+use crate::services::authorization::{issue_creator, skill_rules};
 use crate::services::built_in_skills;
 use crate::services::company_package::{self, MOST_WARNINGS, clean_path};
 use crate::services::imported_files::{ImportedFiles, take_back, wrong_blobs};
 use crate::services::imported_skills::{self, Has, ImportedSkills, Library};
 use crate::services::imported_tasks::{Reads, Rules, colors, repeats};
 use crate::services::skill_access::{skill_visibility, skill_visible};
+use crate::services::skill_policy::SkillPolicyPrincipal;
 use crate::services::skill_publish::normalize_agent_url_key;
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -2389,7 +2390,7 @@ async fn plan_skills(
         return Ok(());
     }
     let company = target.id();
-    let (mut has, mut denied) = (Vec::new(), HashSet::new());
+    let (mut has, mut rules) = (Vec::new(), None);
     if matches!(target, Target::Existing(_)) {
         let visible = skill_visibility(&state.store, Some(actor), company).await?;
         for skill in state.store.list_company_skills(company, None).await? {
@@ -2401,23 +2402,14 @@ async fn plan_skills(
                 is_seen: skill_visible(&visible, &skill),
             });
         }
-        for origin in imported_skills::origins(&validation.manifest) {
-            let asked = imported_skills::asked(&origin);
-            let may = assert_skill_import_authorized(
-                &state.store,
-                actor,
-                company,
-                "skills.import",
-                &asked,
-            );
-            match may.await {
-                Ok(()) => {}
-                Err(ApiError::Forbidden(_)) => {
-                    denied.insert(origin);
-                }
-                Err(err) => return Err(err),
+        rules = match skill_rules(&state.store, actor, company).await {
+            Ok(rules) => Some(rules),
+            Err(ApiError::Forbidden(_)) => {
+                let none = json!({ "materialized": true, "defaultEffect": "deny", "rules": [] });
+                Some((none, SkillPolicyPrincipal::board("")))
             }
-        }
+            Err(err) => return Err(err),
+        };
     }
     let keys: HashSet<String> = has.iter().map(|one| one.key.clone()).collect();
     has.extend(imported_skills::built_in().filter(|one| !keys.contains(&one.key)));
@@ -2430,7 +2422,7 @@ async fn plan_skills(
             company,
             has: &has,
             skips,
-            denied: &denied,
+            rules: rules.as_ref(),
         };
         let mut plan = ImportedSkills::plan(&manifest, &files, &library);
         let agents = manifest["agents"].as_array().into_iter().flatten();
@@ -2443,7 +2435,8 @@ async fn plan_skills(
     validation.manifest = manifest;
     validation.files = files;
     validation.errors.append(&mut plan.errors);
-    validation.warnings.append(&mut plan.warnings);
+    let warnings = std::mem::take(&mut plan.warnings);
+    validation.warnings.extend(warnings.told());
     validation.skills = plan;
     Ok(())
 }
@@ -3468,7 +3461,15 @@ async fn prepare_import(
         // Accepted-edge state mirroring the store passes
         // (listed order; edges that would close a cycle
         // through already-accepted edges warn-and-skip).
-        let (mut above, mut before) = (Above::default(), Before::default());
+        let slugs: Vec<_> = manifest_issues.iter().map(manifest_issue_slug).collect();
+        let mut blocks: Vec<(&str, &str)> = Vec::new();
+        for (entry, slug) in manifest_issues.iter().zip(&slugs) {
+            let blockers = entry["blockedBy"].as_array().into_iter().flatten();
+            let blockers = blockers.filter_map(Value::as_str).map(str::trim);
+            let blockers = blockers.filter(|blocker| batch_issue_slugs.contains(*blocker));
+            blocks.extend(blockers.map(|blocker| (blocker, slug.as_str())));
+        }
+        let (mut above, mut before) = (Above::default(), Before::along(&blocks));
         let mut reads = Reads::from(files, own);
         for (plan, rules) in issue_plans.iter().zip(issue_rules) {
             let slug = plan

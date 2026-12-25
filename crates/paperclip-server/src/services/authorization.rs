@@ -1264,23 +1264,13 @@ pub fn issue_creator(actor: &Actor) -> IssueCreator {
     }
 }
 
-/// Skill-import authorize glue (E39-7, route layer,
-/// pre-publish): mirrors upstream
-/// `assertCanMutateCompanySkills` in order — (1) platform
-/// `skill_config:update` decide, where a deny whose reason
-/// is outside the fatal-except set
-/// `{deny_no_grant, deny_missing_consent, deny_missing_grant}`
-/// answers `forbidden(decision.explanation)` verbatim;
-/// (2) company skill-policy `evaluate`, where a denial
-/// answers the pinned verbatim 403. Callers run this
-/// BEFORE the publish tx, so a deny writes nothing.
-pub async fn assert_skill_import_authorized(
+/// The rules of a company for its skills and for whom they are asked, when that
+/// one may change skills at all.
+pub async fn skill_rules(
     store: &Store,
     actor: &Actor,
     company_id: Uuid,
-    action: &str,
-    resource: &Value,
-) -> Result<(), ApiError> {
+) -> Result<(Value, SkillPolicyPrincipal), ApiError> {
     // Principal identity shared by both stages (upstream
     // `:192-200`): board id uses the `local-board` form for
     // the nil-UUID implicit board (`routes_skill_sources`
@@ -1343,6 +1333,27 @@ pub async fn assert_skill_import_authorized(
     } else {
         SkillPolicyPrincipal::board(principal_id)
     };
+    Ok((policy, principal))
+}
+
+/// Skill-import authorize glue (E39-7, route layer,
+/// pre-publish): mirrors upstream
+/// `assertCanMutateCompanySkills` in order — (1) platform
+/// `skill_config:update` decide, where a deny whose reason
+/// is outside the fatal-except set
+/// `{deny_no_grant, deny_missing_consent, deny_missing_grant}`
+/// answers `forbidden(decision.explanation)` verbatim;
+/// (2) company skill-policy `evaluate`, where a denial
+/// answers the pinned verbatim 403. Callers run this
+/// BEFORE the publish tx, so a deny writes nothing.
+pub async fn assert_skill_import_authorized(
+    store: &Store,
+    actor: &Actor,
+    company_id: Uuid,
+    action: &str,
+    resource: &Value,
+) -> Result<(), ApiError> {
+    let (policy, principal) = skill_rules(store, actor, company_id).await?;
     let verdict = evaluate(&policy, &principal, action, resource);
     if verdict.get("allowed").and_then(Value::as_bool) == Some(true) {
         Ok(())

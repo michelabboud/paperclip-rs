@@ -29,7 +29,7 @@ const ANY_BYTES: &str = "application/octet-stream";
 const DEEPEST: usize = 64;
 /// How long a name that others refer to may be. It is said again and again.
 const LONGEST_SLUG: usize = 200;
-const LONGEST_PATH: usize = 1000;
+pub(crate) const LONGEST_PATH: usize = 1000;
 /// How many agents one import makes at most. Each has files of its own.
 const MOST_AGENTS: usize = 1000;
 /// The same of projects, and of goals.
@@ -48,7 +48,7 @@ const LARGEST_HEAD: usize = 256 * 1024;
 const LARGEST_INLINE: usize = 1024 * 1024;
 const MOST_INPUTS: usize = 10_000;
 /// All files of all skills. One is of each skill that it is below.
-const MOST_SKILL_FILES: usize = 100_000;
+pub(crate) const MOST_SKILL_FILES: usize = 100_000;
 /// How many files the company may name. Each is looked for.
 const MOST_INCLUDES: usize = 10_000;
 pub(crate) const MOST_WARNINGS: usize = 500;
@@ -74,13 +74,13 @@ fn invalid(message: impl Into<String>) -> ApiError {
 
 /// What is odd about a package, up to a number of it.
 #[derive(Debug, Default)]
-struct Warnings {
-    all: Vec<String>,
+pub(crate) struct Warnings {
+    pub all: Vec<String>,
     left_out: usize,
 }
 
 impl Warnings {
-    fn push(&mut self, warning: String) {
+    pub(crate) fn push(&mut self, warning: String) {
         if self.all.len() < MOST_WARNINGS {
             self.all.push(warning);
         } else {
@@ -88,7 +88,7 @@ impl Warnings {
         }
     }
 
-    fn told(mut self) -> Vec<String> {
+    pub(crate) fn told(mut self) -> Vec<String> {
         if self.left_out > 0 {
             self.all
                 .push(format!("{} more warnings are left out.", self.left_out));
