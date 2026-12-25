@@ -34,5 +34,9 @@ unasked.
 - **O-f** The new routine goes under those responsibilities of the person that the task or its project is under.
 - **O-g** Tasks of routines, onboarding, and of the conversations about a dashboard, a bar, an automation or a status are
   refused, also when a task above is one.
+- **O-h** A task counts as private when not everybody in the company can read it, for whatever reason. TS looks at the task
+  and its project only.
+- **O-i** The codes of refusals are those of TS, some words and the order of the checks are not. Entries of the activity
+  log say what happened to a card, not by which rules it could be answered.
 
 Tests: `routes_routine_offers.rs`.
