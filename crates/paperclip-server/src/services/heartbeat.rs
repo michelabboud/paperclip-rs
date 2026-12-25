@@ -2224,7 +2224,13 @@ async fn execute_heartbeat_run(
     let mut usage = usage;
     if let Some(usage) = &mut usage {
         let resumed = ctx.config[SESSION].as_str();
-        run_costs::only_of_this(store, (run.agent_id, run_id), resumed, usage).await;
+        run_costs::only_of_this(
+            store,
+            (run.company_id, run.agent_id, run_id),
+            resumed,
+            usage,
+        )
+        .await;
     }
     let usage = usage.map(|mut usage| {
         run_accounts::bill(account.as_ref(), &mut usage);

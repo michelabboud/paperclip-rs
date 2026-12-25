@@ -769,7 +769,7 @@ impl ClaudeParser {
     /// What the messages say, when the end does not.
     fn observed_usage(&self, mut fields: UsageFields) -> Value {
         let only = self.models.first().filter(|_| self.models.len() == 1);
-        fields.model = only.cloned().or_else(|| self.usage_model());
+        fields.model = self.usage_model().or_else(|| only.cloned());
         fields.input_tokens = Some(self.observed.0);
         fields.cache_read_input_tokens = Some(self.observed.1);
         fields.output_tokens = Some(self.observed.2);
