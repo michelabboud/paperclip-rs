@@ -369,8 +369,9 @@ mod tests {
             ("score@3", 404),
             ("score", 400),
         ] {
-            let told = l.asks(&l.ann, "GET", &format!("schemas/{named}"), json!({}));
-            assert_eq!(told.await.0, status, "{named}");
+            let at = format!("schemas/{named}");
+            let told = l.asks(&l.ann, "GET", &at, json!({})).await;
+            assert_eq!(told.0, status, "{named}");
         }
         for (body, status) in [
             (json!({ "jsonSchema": {} }), 400),
