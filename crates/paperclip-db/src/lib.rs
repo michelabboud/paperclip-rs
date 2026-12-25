@@ -35,6 +35,7 @@ pub mod project_repositories;
 pub mod project_workspaces;
 pub mod queued_comments;
 pub mod resource_visibility;
+pub mod responsibility_metrics;
 pub mod responsibility_work;
 pub mod routine_changes;
 pub mod routine_dispatch;
@@ -659,6 +660,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0140_decision_training",
         include_str!("../migrations/0140_decision_training.sql"),
     ),
+    (
+        "0141_responsibility_metrics",
+        include_str!("../migrations/0141_responsibility_metrics.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -800,7 +805,8 @@ fn ai_connection_row_from(row: &sqlx::any::AnyRow) -> StoreResult<AiConnectionRo
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
-fn fmt_time(value: OffsetDateTime) -> String {
+/// How the store writes a time.
+pub fn fmt_time(value: OffsetDateTime) -> String {
     // Canonical form: UTC, fixed millisecond width, trailing Z. Lexical
     // order then equals chronological order on both engines, which the
     // due-trigger scan and month windows rely on.
@@ -45206,6 +45212,12 @@ fn responsibility_area_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     }))
 }
 
+const RESPONSIBILITY: &str = "id, company_id, owner_user_id, area_id, title, description, standard, \
+     metric_kind, metric_name, metric_unit, metric_target, metric_low, metric_high, \
+     metric_current, metric_direction, metric_updated_at, run_by_agent_id, status, source, \
+     evidence, health_override, health_note, sort_order, proposed_by_agent_id, confirmed_at, \
+     created_at, updated_at";
+
 fn responsibility_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
     let metric_kind_raw = opt_text(row, "metric_kind")?;
     let metric_unit = opt_text(row, "metric_unit")?;
@@ -47767,7 +47779,7 @@ impl Store {
     }
 
     async fn responsibility_area_owner_check(
-        &self,
+        conn: &mut sqlx::AnyConnection,
         company_id: Uuid,
         owner_user_id: &str,
         area_id: Uuid,
@@ -47775,7 +47787,7 @@ impl Store {
         let row =
             sqlx::query("SELECT company_id, owner_user_id FROM responsibility_areas WHERE id = ?")
                 .bind(area_id.to_string())
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await?;
         let Some(row) = row else {
             return Err(StoreError::Conflict(format!(
@@ -47801,10 +47813,10 @@ impl Store {
             return Err(p10_invalid("responsibility", "must be a JSON object"));
         }
         let title = p10_req_str(input, "title")?;
+        let mut tx = self.begin_write().await?;
         let area_id = p10_uuid(input, "areaId")?;
         if let Some(area) = area_id {
-            self.responsibility_area_owner_check(company_id, owner_user_id, area)
-                .await?;
+            Self::responsibility_area_owner_check(&mut tx, company_id, owner_user_id, area).await?;
         }
         let description = p10_str(input, "description")?.map(str::to_owned);
         let standard = p10_str(input, "standard")?.map(str::to_owned);
@@ -47824,11 +47836,6 @@ impl Store {
                 "must be at_least or at_most",
             ));
         }
-        let metric_updated_at = if metric_current.is_some() {
-            Some(fmt_time(now()))
-        } else {
-            None
-        };
         let run_by_agent_id = p10_uuid(input, "runByAgentId")?;
         let status = p10_str(input, "status")?.unwrap_or("proposed").to_owned();
         if !matches!(
@@ -47852,6 +47859,7 @@ impl Store {
         let sort_order = p10_i64(input, "sortOrder")?.unwrap_or(0);
         let proposed_by_agent_id = p10_uuid(input, "proposedByAgentId")?;
         let stamp = fmt_time(now());
+        let metric_updated_at = metric_current.map(|_| stamp.clone());
         let confirmed_at = if status == "active" {
             Some(stamp.clone())
         } else {
@@ -47893,9 +47901,23 @@ impl Store {
         .bind(&confirmed_at)
         .bind(&stamp)
         .bind(&stamp)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| constraint_conflict(e, "responsibility reference does not exist".to_owned()))?;
+        // The first reading starts the history.
+        if let Some(value) = metric_current {
+            let made = responsibility_metrics::responsibility_on(&mut tx, company_id, id).await?;
+            let by = responsibility_metrics::ReadBy {
+                agent: proposed_by_agent_id,
+                user: proposed_by_agent_id
+                    .is_none()
+                    .then(|| owner_user_id.to_owned()),
+                ..Default::default()
+            };
+            responsibility_metrics::keep_reading(&mut tx, company_id, &made, value, &stamp, &by)
+                .await?;
+        }
+        tx.commit().await?;
         self.get_responsibility(id).await
     }
 
@@ -47904,10 +47926,12 @@ impl Store {
         company_id: Uuid,
         id: Uuid,
         set: &Value,
+        by: &responsibility_metrics::ReadBy,
     ) -> StoreResult<Value> {
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query("SELECT id,company_id,owner_user_id,area_id,title,description,standard,metric_kind,metric_name,metric_unit,metric_target,metric_low,metric_high,metric_current,metric_direction,metric_updated_at,run_by_agent_id,status,source,evidence,health_override,health_note,sort_order,proposed_by_agent_id,confirmed_at,created_at,updated_at FROM responsibilities WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("responsibility {id}")))?;
         if parse_uuid("company_id", &text(&row, "company_id")?)? != company_id {
@@ -47923,7 +47947,7 @@ impl Store {
         if has("areaId")
             && let Some(area) = new_area_id
         {
-            self.responsibility_area_owner_check(company_id, &owner_user_id, area)
+            Self::responsibility_area_owner_check(&mut tx, company_id, &owner_user_id, area)
                 .await?;
         }
         let pick_str = |key: &str, column: &str| -> StoreResult<Option<String>> {
@@ -47952,7 +47976,22 @@ impl Store {
         let metric_target = pick_f64("metricTarget", "metric_target")?;
         let metric_low = pick_f64("metricLow", "metric_low")?;
         let metric_high = pick_f64("metricHigh", "metric_high")?;
-        let metric_current = pick_f64("metricCurrent", "metric_current")?;
+        let was = responsibility_from(&row)?;
+        let stamp = fmt_time(now());
+        let read_at = by.at.map_or_else(|| stamp.clone(), fmt_time);
+        let reading = p10_f64(set, "metricCurrent")?;
+        // A reading that comes alone does not replace a newer one.
+        let is_past = reading.is_some()
+            && set.as_object().is_some_and(|set| {
+                set.keys()
+                    .all(|key| key == "metricCurrent" || key == "metricUpdatedAt")
+            })
+            && responsibility_metrics::reads_newer(&was, &read_at);
+        let metric_current = if is_past {
+            p10_opt_f64(&row, "metric_current")?
+        } else {
+            pick_f64("metricCurrent", "metric_current")?
+        };
         let metric_direction = match pick_str("metricDirection", "metric_direction")? {
             Some(d) => {
                 if d != "at_least" && d != "at_most" {
@@ -47965,9 +48004,8 @@ impl Store {
             }
             None => return Err(p10_invalid("metricDirection", "must not be null")),
         };
-        let stamp = fmt_time(now());
-        let metric_updated_at = if has("metricCurrent") {
-            Some(stamp.clone())
+        let metric_updated_at = if has("metricCurrent") && !is_past {
+            reading.map(|_| read_at.clone())
         } else {
             opt_text(&row, "metric_updated_at")?
         };
@@ -48050,12 +48088,26 @@ impl Store {
         .bind(&confirmed_at)
         .bind(&stamp)
         .bind(id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             constraint_conflict(e, "responsibility reference does not exist".to_owned())
         })?;
-        self.get_responsibility(id).await
+        let is_now = responsibility_metrics::responsibility_on(&mut tx, company_id, id).await?;
+        let (had, has) = (
+            responsibility_metrics::Bar::of(&was),
+            responsibility_metrics::Bar::of(&is_now),
+        );
+        // It measures something else, or nothing: its history starts again.
+        if had.map(|bar| bar.kind) != has.map(|bar| bar.kind) {
+            responsibility_metrics::end_history(&mut tx, &id.to_string()).await?;
+        }
+        if let Some(value) = reading {
+            responsibility_metrics::keep_reading(&mut tx, company_id, &is_now, value, &read_at, by)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(is_now)
     }
 
     pub async fn remove_responsibility(

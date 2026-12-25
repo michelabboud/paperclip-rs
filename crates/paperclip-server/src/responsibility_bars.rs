@@ -149,24 +149,7 @@ pub fn is_metric_kind(value: Option<&str>) -> bool {
     value.is_some_and(|v| METRIC_KINDS.contains(&v))
 }
 
-/// The template a stored row follows (bars.ts:160-163): no kind
-/// reads as percentage when the unit is "%", otherwise volume.
-pub fn resolve_metric_kind(kind: Option<&str>, unit: Option<&str>) -> &'static str {
-    if let Some(kind) = kind.filter(|k| is_metric_kind(Some(k))) {
-        // Template kinds are the METRIC_KINDS literals.
-        return match kind {
-            "volume" => "volume",
-            "percentage" => "percentage",
-            "yes_no" => "yes_no",
-            _ => "range",
-        };
-    }
-    if unit.is_some_and(|u| u.trim() == "%") {
-        "percentage"
-    } else {
-        "volume"
-    }
-}
+pub use paperclip_db::responsibility_metrics::metric_kind as resolve_metric_kind;
 
 /// A metric reading as sent: a number, or true/false for yes_no.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -431,6 +414,105 @@ pub fn health_from_attainment(attainment: Option<f64>) -> &'static str {
         Some(v) if v >= 1.0 => "on_track",
         Some(v) if v >= AT_RISK_THRESHOLD => "at_risk",
         Some(_) => "behind",
+    }
+}
+
+/// Rounded to two places, with commas (TS `Intl.NumberFormat("en-US")`). Halves
+/// go up by how the number is written, not by how it is stored.
+fn plain_number(value: f64) -> String {
+    let written = value.abs().to_string();
+    let (whole, part) = written.split_once('.').unwrap_or((written.as_str(), ""));
+    let part = format!("{part:0<3}");
+    let digits = format!("{whole}{}", &part[..2]);
+    let mut hundredths: u128 = digits.parse().unwrap_or_default();
+    if part.as_bytes()[2] >= b'5' {
+        hundredths += 1;
+    }
+    let whole = (hundredths / 100).to_string();
+    let mut text = String::new();
+    if value < 0.0 && hundredths > 0 {
+        text.push('-');
+    }
+    for (at, digit) in whole.chars().enumerate() {
+        if at > 0 && (whole.len() - at).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    let part = format!(".{:02}", hundredths % 100);
+    text.push_str(part.trim_end_matches('0').trim_end_matches('.'));
+    text
+}
+
+/// A value with its unit: "60%", "$1,200", "3 days" (TS
+/// `formatResponsibilityMetricValue`).
+fn with_unit(value: f64, unit: Option<&str>, says_word: bool) -> String {
+    let text = plain_number(value);
+    match unit {
+        None => text,
+        Some("%") => format!("{text}%"),
+        Some(unit) if !unit.contains(|one: char| one.is_ascii_alphabetic()) => {
+            match text.strip_prefix('-') {
+                Some(text) => format!("-{unit}{text}"),
+                None => format!("{unit}{text}"),
+            }
+        }
+        Some(unit) if says_word => format!("{text} {unit}"),
+        Some(_) => text,
+    }
+}
+
+/// How the status is read off this bar. `None` while it is incomplete (TS
+/// `responsibilityStatusRule`).
+pub fn status_rule(metric: &BarMetric) -> Option<String> {
+    const NEARLY: f64 = 1e-9;
+    let unit = metric.unit.as_deref();
+    let name = metric.name.to_lowercase();
+    let says_word = unit.is_some_and(|unit| !name.contains(&unit.to_lowercase()));
+    let say = |value: f64| with_unit(value, unit, says_word);
+    let is_whole = metric.kind == "percentage";
+    match metric.kind {
+        "yes_no" => Some("On track when the answer is yes; behind when it is no".to_owned()),
+        "range" => {
+            let (low, high) = (metric.low?, metric.high?);
+            if low >= high {
+                return None;
+            }
+            let band = (high - low) * (1.0 - AT_RISK_THRESHOLD);
+            Some(format!(
+                "On track between {} and {}; at risk up to {} outside it; behind further out",
+                with_unit(low, unit, false),
+                say(high),
+                say(band)
+            ))
+        }
+        _ => {
+            let target = metric.target?;
+            let goal = say(target);
+            Some(if metric.direction.as_deref() == Some("at_most") {
+                if target <= 0.0 {
+                    return Some(format!("On track at {goal} or less; behind above that"));
+                }
+                let limit = target / AT_RISK_THRESHOLD;
+                let limit = if is_whole {
+                    (limit + NEARLY).floor()
+                } else {
+                    limit
+                };
+                format!("On track at {goal} or less; at risk up to {}", say(limit))
+            } else {
+                if target <= 0.0 {
+                    return Some(format!("On track at {goal} or more; behind below that"));
+                }
+                let floor = target * AT_RISK_THRESHOLD;
+                let floor = if is_whole {
+                    (floor - NEARLY).ceil()
+                } else {
+                    floor
+                };
+                format!("On track at {goal} or more; at risk from {}", say(floor))
+            })
+        }
     }
 }
 

@@ -449,6 +449,7 @@ fn responsibilities_area_owner_and_crud() {
                 company.id,
                 resp_id,
                 &json!({ "status": "active", "metricCurrent": 100.0 }),
+                &Default::default(),
             )
             .await
             .expect("update responsibility");
@@ -457,7 +458,12 @@ fn responsibilities_area_owner_and_crud() {
         assert_eq!(updated["metricCurrent"], 100.0);
         // List excludes let_go unless included.
         store
-            .update_responsibility(company.id, resp_id, &json!({ "status": "let_go" }))
+            .update_responsibility(
+                company.id,
+                resp_id,
+                &json!({ "status": "let_go" }),
+                &Default::default(),
+            )
             .await
             .expect("let go");
         let listed = store

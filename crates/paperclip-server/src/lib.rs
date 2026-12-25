@@ -94,6 +94,7 @@ pub mod routes_recovery_observability;
 pub mod routes_remote_agent_profiles;
 pub mod routes_resource_memberships;
 pub mod routes_responsibility;
+pub mod routes_responsibility_metrics;
 pub mod routes_responsibility_work;
 pub mod routes_routine_annotations;
 pub mod routes_routines;
@@ -432,6 +433,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_plugin_tools::routes())
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
+        .merge(routes_responsibility_metrics::routes())
         .merge(routes_responsibility_work::routes())
         .merge(routes_decisions::routes())
         .merge(routes_cases::routes())
@@ -2797,6 +2799,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/responsibilities/{id}/runs",
         &["get"],
         "Recent runs under a responsibility",
+    ),
+    (
+        "/api/responsibilities/{id}/metrics",
+        &["get", "put"],
+        "What a responsibility is measured by",
+    ),
+    (
+        "/api/responsibilities/{id}/metrics/{metric}",
+        &["patch", "delete"],
+        "Draw a metric in another way, or take it away",
+    ),
+    (
+        "/api/responsibilities/{id}/metrics/{metric}/readings",
+        &["post"],
+        "Record or correct a reading of a metric",
     ),
     (
         "/api/companies/{cid}/decisions",
