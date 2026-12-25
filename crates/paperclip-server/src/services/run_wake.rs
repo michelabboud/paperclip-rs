@@ -166,6 +166,15 @@ fn meaning(reason: &str) -> Option<&'static str> {
         "issue_reopened_via_comment" => "a comment took the task up again",
         "issue_blockers_resolved" => "this task does not have to wait for others any more",
         "issue_children_completed" => "every part of this task is closed",
+        "issue_monitor_due" => {
+            "the check that was scheduled for this task is due. It is not scheduled any more: \
+             look at what the task waits for, then finish it or schedule the next check"
+        }
+        "issue_monitor_recovery" => {
+            "the checks that were scheduled for this task reached their limit. Look a last time, \
+             then finish the task or say what it needs"
+        }
+        "issue_monitor_recovery_issue" => "the checks of the task above this one reached a limit",
         _ => return None,
     })
 }

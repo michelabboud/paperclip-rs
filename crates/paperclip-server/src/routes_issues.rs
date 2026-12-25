@@ -41,7 +41,7 @@ use crate::services::trust_preset::{
     IssueTrustContext, WriteTrust, resolve_document_write_source_trust,
 };
 use crate::services::workspace_policy::{self, SentWorkspace, task_workspace_change};
-use crate::services::{heartbeat, task_giving, task_wakes};
+use crate::services::{heartbeat, task_giving, task_monitors, task_wakes};
 
 type HandlerResult = Result<Response, ApiError>;
 
@@ -56,6 +56,7 @@ pub fn routes() -> axum::Router<AppState> {
             get(get_issue).patch(patch_issue).delete(delete_issue),
         )
         .route("/api/issues/{id}/title", put(put_issue_title))
+        .route("/api/issues/{id}/monitor/check-now", post(check_monitor))
         .route("/api/issues/{id}/children", post(create_child_issue))
         .route("/api/issues/{id}/checkout", post(checkout_issue))
         .route("/api/issues/{id}/release", post(release_issue))
@@ -200,6 +201,8 @@ async fn issue_value(state: &AppState, actor: &Actor, issue: &Issue) -> Result<V
         .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
     let workspace = state.store.task_workspace(issue.id).await?;
     workspace_policy::show_on(&mut value, &workspace);
+    let monitor = state.store.task_monitor(issue.id).await?;
+    task_monitors::show_on(&mut value, monitor.as_ref());
     redact_issue_references(
         &state.store,
         actor,
@@ -953,15 +956,20 @@ async fn change_issue(
     }
     // sourceTrust writer gate (Phase 11 S1.5, D2 board-only):
     // an agent presenting `executionPolicy` (any value incl.
-    // null) answers 403 before the assignee gate; board values
-    // validate the trust subtree (stages/monitor stay opaque).
+    // null) answers 403 before the assignee gate, unless it is
+    // only about the monitor (P41); board values
+    // validate the trust subtree (stages stay opaque).
     // Null clears via the widened setter (S1.6.2).
-    if body.execution_policy.is_some() {
+    let mut monitor = None;
+    if let Some(policy) = &body.execution_policy {
         if matches!(actor, Actor::Agent { .. }) {
-            return Err(ApiError::forbidden(
-                "executionPolicy can only be set by board users",
-            ));
+            let saved = state.store.get_issue_execution_policy(id).await?;
+            task_monitors::refuse_more(saved.as_ref(), policy.as_ref().unwrap_or(&Value::Null))?;
         }
+        monitor = match policy {
+            Some(policy) => task_monitors::asked(policy, &actor)?,
+            None => Some(task_monitors::Wanted::Clear),
+        };
         if let Some(Some(value)) = &body.execution_policy {
             if !value.is_object() {
                 return Err(validation(
@@ -970,6 +978,13 @@ async fn change_issue(
             }
             crate::services::trust_preset::validate_trust_policy(value)
                 .map_err(|reason| validation(format!("invalid executionPolicy: {reason}")))?;
+        }
+    }
+    // It has a place of its own, and the rest is not for agents to change.
+    if let Some(Some(Value::Object(policy))) = &mut body.execution_policy {
+        let had_monitor = policy.remove("monitor").is_some();
+        if matches!(actor, Actor::Agent { .. }) || (had_monitor && policy.is_empty()) {
+            body.execution_policy = None;
         }
     }
     let agent_value = match &body.assignee_agent_id {
@@ -1104,6 +1119,10 @@ async fn change_issue(
             may_resume(&state, &issue, is_blocked && is_waiting, false).await?;
         }
     }
+    if let Some(wanted) = &monitor {
+        let then = (&issue, &aim, status.unwrap_or(issue.status));
+        task_monitors::may_change(&state, &actor, then, wanted).await?;
+    }
     let said = match comment {
         Some(comment) => {
             let ready = ready_comment(&state, &actor, &issue, comment).await?;
@@ -1224,6 +1243,9 @@ async fn change_issue(
                 .await
                 .map_err(ApiError::from)?;
         }
+        if let Some(wanted) = &monitor {
+            task_monitors::change(&state, &actor, &issue, wanted).await?;
+        }
         Ok::<(), ApiError>(())
     }
     .await;
@@ -1256,6 +1278,7 @@ async fn change_issue(
                 &details,
             )
             .await;
+            task_monitors::settle(&state, &updated).await;
             task_wakes::changed(&state, &actor, &issue, &updated).await;
         }
         return Err(err);
@@ -1293,6 +1316,7 @@ async fn change_issue(
     .await;
     // RS1: re-sync title + description references after update.
     let synced = sync_issue_title_description(&state, &updated).await;
+    task_monitors::settle(&state, &updated).await;
     task_wakes::changed(&state, &actor, &issue, &updated).await;
     if was_waiting && !is_waiting && status != Some(IssueStatus::Blocked) {
         task_wakes::let_go(&state, &actor, &updated).await;
@@ -1313,11 +1337,28 @@ async fn change_issue(
     if body.execution_policy.is_some() {
         let policy = state.store.get_issue_execution_policy(id).await?;
         value["executionPolicy"] = policy.unwrap_or(Value::Null);
+        let monitor = state.store.task_monitor(id).await?;
+        task_monitors::show_on(&mut value, monitor.as_ref());
     }
     if let Some(said) = said {
         value["comment"] = said;
     }
     Ok(json_response(StatusCode::OK, value))
+}
+
+async fn check_monitor(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> HandlerResult {
+    // Else its agent could look and nobody know that it does.
+    to_the_end(async move {
+        let issue = load_issue(&state, &actor, path_uuid(&id)?).await?;
+        actor.require_company(issue.company_id)?;
+        task_monitors::check_now(&state, &actor, &issue).await?;
+        Ok(json_response(StatusCode::OK, json!({ "ok": true })))
+    })
+    .await
 }
 
 /// Stop the run that is at work on a task, so that what is said now is heard at
@@ -5860,6 +5901,178 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(w.awaits(given).await, ["issue_commented"]);
+    }
+
+    /// A monitor for in so many minutes, with these fields as well.
+    fn looks_in(minutes: i64, more: Value) -> Value {
+        let at = paperclip_domain::now() + time::Duration::minutes(minutes);
+        let mut monitor = json!({ "nextCheckAt": paperclip_db::fmt_time(at) });
+        for (name, value) in more.as_object().unwrap() {
+            monitor[name] = value.clone();
+        }
+        json!({ "status": "in_progress", "executionPolicy": { "monitor": monitor } })
+    }
+
+    #[tokio::test]
+    async fn an_agent_looks_again_later() {
+        let w = World::new().await;
+        let given = json!({ "title": "Release", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let agent = w.works_for_ann(task).await;
+        let store = &w.state.store;
+        let looks = looks_in(
+            60,
+            json!({ "notes": "Is the build green?", "externalRef": "x" }),
+        );
+        w.alters(&agent, task, looks).await;
+        let issue = store.get_issue(task).await.unwrap();
+        let shown = issue_value(&w.state, &w.ann, &issue).await.unwrap();
+        assert!(shown["monitorNextCheckAt"].is_string());
+        let monitor = &shown["executionPolicy"]["monitor"];
+        assert_eq!(monitor["notes"], "Is the build green?");
+        assert_eq!(monitor["externalRef"], "[redacted]");
+        assert_eq!(monitor["scheduledBy"], "assignee");
+
+        let later = |minutes| paperclip_domain::now() + time::Duration::minutes(minutes);
+        let due = |minutes| task_monitors::check_due(&w.state, later(minutes));
+        assert_eq!(due(30).await.unwrap(), 0);
+        assert!(w.awaits(task).await.is_empty());
+        assert_eq!(due(61).await.unwrap(), 1);
+        assert_eq!(due(61).await.unwrap(), 0);
+        assert_eq!(w.awaits(task).await, ["issue_monitor_due"]);
+        let had = store.task_monitor(task).await.unwrap().unwrap();
+        assert_eq!((had.status.as_str(), had.attempt_count), ("triggered", 1));
+
+        // A task that is closed waits for nothing.
+        w.alters(&agent, task, looks_in(60, json!({}))).await;
+        w.alters(&agent, task, json!({ "status": "done" })).await;
+        let had = store.task_monitor(task).await.unwrap().unwrap();
+        assert_eq!(had.clear_reason.as_deref(), Some("done"));
+        assert_eq!(due(61).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_monitor_is_all_an_agent_sets_of_the_policy() {
+        let w = World::new().await;
+        let given = json!({ "title": "Release", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given.clone()).await;
+        let agent = w.works_for_ann(task).await;
+        let store = &w.state.store;
+        let saved = json!({ "maxReviewRounds": 2 });
+        let policy = json!({ "executionPolicy": saved });
+        w.alters(&w.ann, task, policy).await;
+        let with = |name: &str, value: Value| {
+            let mut looks = looks_in(60, json!({}));
+            looks["executionPolicy"][name] = value;
+            looks
+        };
+        for (name, value) in [
+            ("maxReviewRounds", json!(3)),
+            ("authorizationPolicy", json!({})),
+            ("stages", json!([{ "id": "a" }])),
+        ] {
+            let status = status_of(w.tries(&agent, task, with(name, value)).await);
+            assert_eq!(status, 403, "{name}");
+        }
+        w.alters(&agent, task, with("maxReviewRounds", json!(2)))
+            .await;
+        let clear = json!({ "executionPolicy": { "monitor": null } });
+        w.alters(&agent, task, clear).await;
+        assert_eq!(
+            store.get_issue_execution_policy(task).await.unwrap(),
+            Some(saved)
+        );
+        let had = store.task_monitor(task).await.unwrap().unwrap();
+        assert_eq!(had.clear_reason.as_deref(), Some("manual"));
+
+        // What is not one, or not for this task.
+        let mut waits = looks_in(60, json!({}));
+        waits["status"] = json!("todo");
+        for wrong in [
+            waits,
+            looks_in(-1, json!({})),
+            looks_in(60, json!({ "maxAttempts": 0 })),
+            looks_in(60, json!({ "recoveryPolicy": "none" })),
+            looks_in(60, json!({ "serviceName": "AI provider quota" })),
+            json!({ "executionPolicy": { "monitor": {} } }),
+        ] {
+            let status = status_of(w.tries(&agent, task, wrong.clone()).await);
+            assert_eq!(status, 422, "{wrong}");
+        }
+        let other = w.files_task(&w.ann, json!({ "title": "Other" })).await;
+        let status = status_of(w.tries(&agent, other, looks_in(60, json!({}))).await);
+        assert_eq!(status, 403);
+
+        // A run without trust has nobody else look.
+        let bounded = json!({ "authorizationPolicy": {
+            "trustPreset": "low_trust_review",
+            "trustBoundary": { "companyId": w.company, "issueIds": [task] },
+        } });
+        w.run("UPDATE agents SET permissions = ?", &[&bounded.to_string()])
+            .await;
+        let tells = looks_in(60, json!({ "recoveryPolicy": "escalate_to_board" }));
+        assert_eq!(status_of(w.tries(&agent, task, tells).await), 403);
+        w.alters(&agent, task, looks_in(60, json!({}))).await;
+    }
+
+    #[tokio::test]
+    async fn a_monitor_ends_at_its_limits() {
+        let w = World::new().await;
+        let given = json!({ "title": "Release", "assigneeAgentId": w.writer });
+        let store = &w.state.store;
+        let later = paperclip_domain::now() + time::Duration::minutes(90);
+        for (policy, wakes) in [
+            (Value::Null, true),
+            (json!("escalate_to_board"), false),
+            (json!("create_recovery_issue"), false),
+        ] {
+            let task = w.files_task(&w.ann, given.clone()).await;
+            let timeout = paperclip_domain::now() + time::Duration::minutes(70);
+            let timeout = paperclip_db::fmt_time(timeout);
+            let looks = json!({ "timeoutAt": timeout, "recoveryPolicy": policy });
+            w.alters(&w.ann, task, looks_in(60, looks)).await;
+            assert_eq!(task_monitors::check_due(&w.state, later).await.unwrap(), 0);
+            let had = store.task_monitor(task).await.unwrap().unwrap();
+            assert_eq!(had.clear_reason.as_deref(), Some("timeout_exceeded"));
+            let woken = w
+                .awaits(task)
+                .await
+                .contains(&"issue_monitor_recovery".to_owned());
+            assert_eq!(woken, wakes, "{policy}");
+            let told = w.words(task).await.len();
+            assert_eq!(told, usize::from(policy == "escalate_to_board"), "{policy}");
+            let parts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE parent_id = ?")
+                .bind(task.to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                parts,
+                i64::from(policy == "create_recovery_issue"),
+                "{policy}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn somebody_can_have_an_agent_look_now() {
+        let w = World::new().await;
+        let given = json!({ "title": "Release", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let agent = w.works_for_ann(task).await;
+        let look =
+            |by: &Actor| check_monitor(State(w.state.clone()), by.clone(), Path(task.to_string()));
+        assert_eq!(status_of(look(&w.ann).await), 409);
+        w.alters(&agent, task, looks_in(60, json!({ "maxAttempts": 1 })))
+            .await;
+        assert_eq!(status_of(look(&w.ann).await), 200);
+        assert_eq!(w.awaits(task).await, ["issue_monitor_due"]);
+        assert_eq!(status_of(look(&w.ann).await), 409);
+        // That was the only time it wanted to look.
+        let again = looks_in(60, json!({ "maxAttempts": 1 }));
+        assert_eq!(status_of(w.tries(&agent, task, again).await), 422);
+        w.alters(&agent, task, looks_in(60, json!({ "maxAttempts": 2 })))
+            .await;
     }
 
     fn run_of(agent: &Actor) -> Uuid {

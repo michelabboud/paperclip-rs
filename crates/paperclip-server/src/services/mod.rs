@@ -78,6 +78,7 @@ pub(crate) mod summary_text;
 pub(crate) mod svg;
 pub(crate) mod task_blockers;
 pub(crate) mod task_giving;
+pub mod task_monitors;
 pub(crate) mod task_sessions;
 pub(crate) mod task_wakes;
 pub mod task_worktree;

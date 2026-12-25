@@ -4844,8 +4844,10 @@ mod tests {
         .await;
         let uri = format!("/mcp/gateways/{}", gateway.gateway_public_id);
 
-        // sessionSetup: 30/min per token over initialize.
-        for attempt in 1..=30 {
+        // sessionSetup: 30/min per token over initialize. The count begins anew
+        // with each minute, which can happen once on the way.
+        let mut allowed = 0;
+        let body = loop {
             let (status, body) = send(
                 router.clone(),
                 bearer_request(
@@ -4856,19 +4858,14 @@ mod tests {
                 ),
             )
             .await;
-            assert_eq!(status, StatusCode::OK, "attempt {attempt}: {body}");
-        }
-        let (status, body) = send(
-            router.clone(),
-            bearer_request(
-                Method::POST,
-                &uri,
-                Some(rpc("initialize", None)),
-                Some(&token),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                break body;
+            }
+            assert_eq!(status, StatusCode::OK, "attempt {allowed}: {body}");
+            allowed += 1;
+            assert!(allowed <= 60, "{body}");
+        };
+        assert!(allowed >= 30, "{allowed}");
         assert_eq!(body["error"]["data"]["reasonCode"], "gateway_rate_limited");
         assert_eq!(body["error"]["data"]["limiterKeyClass"], "token");
 

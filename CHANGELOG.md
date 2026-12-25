@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An agent can have itself woken later to look at something outside that its
+  task waits for (`executionPolicy.monitor`), and people can have it look now.
 - Agents can make tasks for other agents, and give away and change the tasks of
   the person they work for. A run does so only so many times, and after 30 runs
   without a person agents no longer start each other on a task.

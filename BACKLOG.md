@@ -174,3 +174,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Heartbeats · No pause between runs on one task that change nothing (TS `issue-rewake-throttle.ts`). Source: P37. Status: open.
 - 2026-12-25 · Tasks · A decision that creates a task or sets its status, and the handover when a member leaves, wake nobody. Source: review of P37. Status: open.
 - 2026-12-25 · Tasks · A decision can give a task to an agent that is gone or waits for its approval; it checks only that the agent exists. Source: review of P40. Status: open.
+- 2026-12-25 · Tasks · A task cannot be made with a monitor, and `monitor/check-now` does not start a run that waits to be tried again. Source: P41. Status: open.

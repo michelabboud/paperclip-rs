@@ -266,6 +266,17 @@ pub(crate) async fn may_give(
     if is_new && to_agent.is_some() && matches!(person_of(actor), Person::Everybody) {
         return Err(refuse_to_act_for_another());
     }
+    // Its next run would find somebody to speak for there.
+    if let Given::New {
+        parent: Some(parent),
+        ..
+    } = given
+        && to_agent.is_some()
+        && matches!(person_of(actor), Person::Nobody)
+        && store.task_people(company, parent).await? != Default::default()
+    {
+        return Err(refuse_to_act_for_another());
+    }
     if to_agent == Some(*agent_id) || (to_agent.is_none() && to_person.is_none()) {
         return Ok(());
     }
