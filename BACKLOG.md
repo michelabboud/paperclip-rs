@@ -129,3 +129,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · W4-17 · open · Companies and projects have no decision owner and no owner of the budget yet, so cards without a person go to nobody (`defaultDecisionOwnerUserId`, `budgetOwnerUserId`, `decisionOwnerUserId` of TS).
 - 2026-12-25 · W4-17 · open · A blocked task cannot name who has to unblock it (`unblockDescriptor`, `blockedTransitionAt` of TS), and a review has no stages (`executionState`). The attention feed leaves out what depends on them.
 - 2026-12-25 · W4-17 · open · Reading the attention feed asks once for each task whether a chat elsewhere goes on (`read_summary_signals`). One query for all would cost less.
+- 2026-12-25 · W4-18 · The note that a person writes when approving or rejecting an approval (`decisionNote`) is not read by our routes; only taking one back from the attention feed keeps its reason. Source: building W4-18. Status: open.

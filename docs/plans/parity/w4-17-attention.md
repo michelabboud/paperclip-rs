@@ -13,7 +13,10 @@ what can be done.
 - Who: a member or viewer of the company; an agent; somebody from another company.
 - What they want: to read titles and texts of private tasks, what somebody else was asked by name, who wants to join.
 - Way in: the feed, its numbers, its tasks, the texts beside a card, the number of tasks that a blocked one holds up.
-- Answer: every source is read with the read condition of its task, run, approval or decision. What one person was
+- Second way in: take, close or give away a card one may not see, or give it to somebody who may not read the task,
+  so that they learn of it. Answer: the task or the source is read as the person first (404), and again for who gets
+  the card; the change itself holds only if the card is still for whom it was.
+- Answer to the first: every source is read with the read condition of its task, run, approval or decision. What one person was
   asked by name is shown to nobody else. Those who want to join are shown to who may admit them. The feed is for
   people, not for agents.
 
@@ -21,8 +24,9 @@ what can be done.
 
 1. **A-1, the feed, its numbers and tasks** (`services/attention*.rs`, `routes_attention.rs`), queues that fill
    themselves, and laying aside after 90 days. Built.
-2. **A-2, claim, close and transfer.**
-3. **A-3, what was decided before** (`history`), and what others did with a card that was for me.
+2. **A-2, claim, close and transfer** (`routes_attention_actions.rs`), and what others did with a card that was for me
+   (`services/attention_receipts.rs`). Built.
+3. **A-3, what was decided before** (`history`).
 
 ## Decisions
 
@@ -39,3 +43,11 @@ what can be done.
   the budget (steps 5 of TS), named owners of a blocked task (`unblockDescriptor`), stages of a review
   (`executionState`), and waits for the limits of a provider as cards.
 - **A-h** The agent that asked is remembered on the row of the shelf until it was woken. TS has a table for that.
+- **A-i** Titles are not written into the activity log with what others did. They are read again from the source, for
+  who may read it then. TS keeps them in the log.
+- **A-j** Who the card was for is told, also when it had waited so long that it was shown to the company. What the
+  request itself says about being taken back is the only entry with that word; TS writes it a second time.
+- **A-k** Closing a card that is on no task is logged with the approval, so that only its readers see the reason.
+- **A-l** Giving a card to somebody asks for membership and a role that may work, as well as for access to the task.
+  "Whoever sent it for review may not decide" is not asked here, as answering does not ask it either yet.
+- **A-m** No word yet about budget cards (they have no owner yet) and about tools that were allowed.
