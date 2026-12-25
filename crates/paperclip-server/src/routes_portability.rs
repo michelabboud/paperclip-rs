@@ -156,17 +156,24 @@ pub(crate) fn slugify(input: &str) -> String {
 }
 
 /// Upstream `uniqueProjectName` (company-portability.ts:1904):
-/// `Name`, else `Name 2`, `Name 3`, ... until the slug is free.
-fn unique_project_name(base_name: &str, taken_slugs: &mut HashSet<String>) -> String {
-    if !taken_slugs.contains(&slugify(base_name)) {
-        taken_slugs.insert(slugify(base_name));
+/// `Name`, else `Name 2`, `Name 3`, ... until the slug is free. A name of which
+/// nothing is left in a slug goes by the one that the package has for it.
+fn unique_project_name(base_name: &str, own: &str, taken_slugs: &mut HashSet<String>) -> String {
+    let mut is_free = |name: &str| {
+        let slug = slugify(name);
+        taken_slugs.insert(if slug.is_empty() {
+            own.to_owned()
+        } else {
+            slug
+        })
+    };
+    if is_free(base_name) {
         return base_name.to_owned();
     }
     let mut idx = 2;
     loop {
         let candidate = format!("{base_name} {idx}");
-        if !taken_slugs.contains(&slugify(&candidate)) {
-            taken_slugs.insert(slugify(&candidate));
+        if is_free(&candidate) {
             return candidate;
         }
         idx += 1;
@@ -1904,7 +1911,7 @@ async fn validate_import(
                         json!("Existing slug matched; skip strategy."),
                     ),
                     Some((existing_id, _existing_name)) => {
-                        let renamed = unique_project_name(&name, &mut taken_slugs);
+                        let renamed = unique_project_name(&name, &slug, &mut taken_slugs);
                         (
                             "create",
                             renamed,
@@ -1915,7 +1922,7 @@ async fn validate_import(
                     // Nothing keeps two projects of a company from having one name.
                     None if taken_slugs.contains(&collision_slug) => (
                         "create",
-                        unique_project_name(&name, &mut taken_slugs),
+                        unique_project_name(&name, &slug, &mut taken_slugs),
                         Value::Null,
                         json!("Another project of the package has this name."),
                     ),
@@ -2030,7 +2037,7 @@ async fn validate_import(
                         json!("Existing slug matched; skip strategy."),
                     ),
                     Some((existing_id, _existing_title)) => {
-                        let renamed = unique_project_name(&title, &mut taken_goal_slugs);
+                        let renamed = unique_project_name(&title, &slug, &mut taken_goal_slugs);
                         (
                             "create",
                             renamed,
