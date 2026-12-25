@@ -181,3 +181,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Tasks · An agent can ask a question with `connectionAuthorization`, which nobody can accept or reject. Source: review of P42. Status: open.
 - 2026-12-25 · Tasks · Releasing a task leaves its monitor scheduled; it is cleared only when it falls due. Source: review of P43. Status: open.
 - 2026-12-25 · Agents · The test of an agent's settings does not call webhooks, gateways or Cursor's cloud; it only reads their settings. TS asks them. Source: P45. Status: open.
+- 2026-12-25 · Agents · An agent that joins by an invitation with a company secret among its variables gets no binding to it, so its runs fail until somebody saves its settings. Source: review of P46. Status: open.
+- 2026-12-25 · Agents · The test of a saved agent with low trust uses secrets that its runs may not, so it can pass where they fail. Source: review of P46. Status: open.
+- 2026-12-25 · Secrets · Whether a binding may use a class 3 lease is checked when it is saved, not on each use as in TS. Source: review of P46. Status: open.
+- 2026-12-25 · Agents · Signing in to a program from the browser (P22 `login-sessions`, P23 setup token) needs a sandbox that a plugin provides. Source: P47. Status: open, waits for sandboxes.

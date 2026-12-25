@@ -357,7 +357,11 @@ async fn look(
         settings_of(trial),
         cwd,
     );
-    ctx.env = variables(state, trial, report).await;
+    ctx.env = match known {
+        Some(_) => variables(state, trial, report).await,
+        // Nothing is started, so no secret is used.
+        None => config_env(&trial.config),
+    };
     ctx.cancellation = stop;
     HELLO.clone_into(&mut ctx.prompt);
 
@@ -378,8 +382,9 @@ async fn look(
         skip(usual, report);
         return;
     }
-    let Ok(_turn) = TURNS.acquire().await else {
-        return;
+    let _turn = match known {
+        Some(_) => TURNS.acquire().await.ok(),
+        None => None,
     };
     match adapter.probe(&ctx).await {
         Ok(found) => {
@@ -445,13 +450,16 @@ fn settings_of(trial: &Trial) -> Value {
         let seconds = seconds.unwrap_or(HELLO_TIMEOUT).clamp(1.0, LONGEST_HELLO);
         config.insert("timeoutSec".to_owned(), json!(seconds));
         // Nor does it hold up others for long when it does not stop.
-        for grace in ["graceSec", "acpCancelGraceSec"] {
-            if let Some(set) = config.get_mut(grace)
-                && let Some(seconds) = set.as_f64()
-                && seconds > LONGEST_GRACE
-                // More than that is no valid setting for ACP.
-                && (grace == "graceSec" || seconds <= 120.0)
-            {
+        let graces: &[&str] = match program(trial.kind) {
+            Some(_) => &["graceSec", "acpCancelGraceSec"],
+            None => &[],
+        };
+        for grace in graces {
+            let set = config.entry(*grace).or_insert_with(|| json!(LONGEST_GRACE));
+            // More than that is no valid setting for ACP, which is told.
+            let is_valid = |seconds: f64| *grace == "graceSec" || seconds <= 120.0;
+            let is_long = |seconds: f64| seconds > LONGEST_GRACE && is_valid(seconds);
+            if set.is_null() || set.as_f64().is_some_and(is_long) {
                 *set = json!(LONGEST_GRACE);
             }
         }

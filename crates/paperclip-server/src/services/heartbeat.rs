@@ -46,7 +46,7 @@ use crate::services::bar_guidance;
 use crate::services::dashboard_guidance;
 use crate::services::fast_responses;
 use crate::services::project_checkout::RunHost;
-use crate::services::routine_env::{SecretUser, add_agent_secrets, add_routine_env};
+use crate::services::routine_env::{SecretUser, add_agent_secrets, add_routine_env, refuse_shown};
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
 use crate::services::run_services;
@@ -776,6 +776,7 @@ pub(crate) async fn resolve_user_secret_env_for(
         if binding.get("type").and_then(Value::as_str) != Some("user_secret_ref") {
             continue;
         }
+        refuse_shown(env_key)?;
         let config_path = format!("env.{env_key}");
         // Parse: a malformed user_secret_ref counts as a required
         // failure (fatal), code `binding_invalid` — never a silent

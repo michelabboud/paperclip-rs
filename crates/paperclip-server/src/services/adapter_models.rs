@@ -282,7 +282,8 @@ impl AdapterModels {
         model_of_hermes(&tokio::fs::read_to_string(path).await.ok()?)
     }
 
-    fn home(&self) -> Option<PathBuf> {
+    /// The home of the one who runs the server.
+    pub(crate) fn home(&self) -> Option<PathBuf> {
         let home = PathBuf::from(self.set("HOME")?);
         home.is_absolute().then_some(home)
     }

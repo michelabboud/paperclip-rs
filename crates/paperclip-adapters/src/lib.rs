@@ -122,6 +122,14 @@ pub const WAKE_ENV: [&str; 7] = [
     "PAPERCLIP_LINKED_ISSUE_IDS",
 ];
 
+/// Whether the value of this variable stays in what a run writes. The server
+/// sets these itself.
+pub fn is_shown(name: &str) -> bool {
+    [AGENT_HOME_ENV, API_URL_ENV].contains(&name)
+        || WORKSPACE_ENV.contains(&name)
+        || WAKE_ENV.contains(&name)
+}
+
 /// The folder of an agent's own files. Not hidden either.
 pub const AGENT_HOME_ENV: &str = "AGENT_HOME";
 
@@ -204,13 +212,7 @@ impl ExecCtx {
         let mut secrets: Vec<String> = self
             .env
             .iter()
-            .filter(|(key, v)| {
-                let key = key.as_str();
-                let known = [AGENT_HOME_ENV, API_URL_ENV].contains(&key)
-                    || WORKSPACE_ENV.contains(&key)
-                    || WAKE_ENV.contains(&key);
-                v.len() >= 4 && !known
-            })
+            .filter(|(key, v)| v.len() >= 4 && !is_shown(key))
             .map(|(_, v)| v.clone())
             .collect();
         collect_config_secrets(&self.config, &mut secrets);

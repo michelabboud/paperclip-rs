@@ -7,7 +7,7 @@ Status: running. Written 2026-12-25. Mode: production. TS: `POST /companies/:com
 
 **Threat sketch.** Who may make agents makes the server start a program with settings of their choice. They could do the same by making the
 agent and giving it a task, and need the same rights here: `agents:create`, for a saved agent `agents:configure` too, and administrators for
-settings that read files of the host, saved or sent. A test uses only the secrets of who runs it. What was masked is put back only for the same
+settings that read files of the host, saved or sent. Of personal secrets a test uses only those of who runs it, and of the company's only those bound to the agent. What was masked is put back only for the same
 agent and the same type. The answer tells an error in at most 300 characters, without secrets. Each test is filed before it begins. At most four programs answer at a time.
 
 **The answer** is `{ adapterType, status, checks, testedAt }`, `status` being the worst of the checks: `pass`, `warn` or `fail`. For programs

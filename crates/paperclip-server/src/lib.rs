@@ -124,6 +124,7 @@ pub mod routes_secret_addresses;
 pub mod routes_secrets;
 pub mod routes_setup_progress_read;
 pub mod routes_sidebar_counts;
+pub mod routes_sign_in;
 pub mod routes_skill_policy;
 pub mod routes_skill_sources;
 pub mod routes_skill_test_fixtures;
@@ -444,6 +445,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_routine_annotations::routes())
         .merge(routes_auth::routes())
         .merge(routes_adapters::routes())
+        .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
         .merge(routes_secret_addresses::routes())
         .merge(routes_secrets::routes())

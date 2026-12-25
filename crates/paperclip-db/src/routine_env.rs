@@ -232,6 +232,13 @@ async fn others_spoke_on(
     Ok(found.is_some())
 }
 
+/// The number of a version, however it was written.
+fn version_in(said: &Value) -> Option<i64> {
+    let whole = |number: f64| (number.fract() == 0.0).then_some(number as i64);
+    let number = said.as_i64().or_else(|| said.as_f64().and_then(whole));
+    number.or_else(|| said.as_str()?.parse().ok())
+}
+
 impl Store {
     /// The environment for a run on this task, when a routine made it: as
     /// it was when the routine fired. For a secret that is deleted since, it
@@ -367,10 +374,14 @@ impl Store {
             provider: secret.provider,
             ciphertext: secret.ciphertext,
         };
-        let wanted = &binding["version"];
-        let wanted = wanted
-            .as_i64()
-            .or(wanted.as_str().and_then(|one| one.parse().ok()));
+        let wanted = match &binding["version"] {
+            Value::Null => None,
+            Value::String(newest) if newest == "latest" => None,
+            said => match version_in(said) {
+                Some(wanted) => Some(wanted),
+                None => return Ok(Err(SecretRefused::NoSuchVersion)),
+            },
+        };
         if let Some(wanted) = wanted.filter(|wanted| *wanted != found.version) {
             let material: Option<String> = sqlx::query_scalar(
                 "SELECT material FROM company_secret_versions WHERE secret_id = ? \

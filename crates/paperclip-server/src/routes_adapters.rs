@@ -145,7 +145,7 @@ fn catalog_entry(type_id: &str, models: &AdapterModels) -> Value {
 }
 
 /// The type that is meant, when an agent can have it.
-fn concrete(type_id: &str) -> Result<&'static str, ApiError> {
+pub(crate) fn concrete(type_id: &str) -> Result<&'static str, ApiError> {
     let wanted = type_id.trim();
     let known = CONCRETE_TYPES.iter().find(|&&one| one == wanted);
     known

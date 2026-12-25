@@ -2,8 +2,12 @@
 
 ## Unreleased
 
+- Whether Claude or Codex is signed in is told where an agent is set up, and an
+  administrator can start the sign-in of Claude Code on the server's machine.
 - A company secret among the variables of an agent reaches its runs. Before, it
-  was saved and nothing else.
+  was saved and nothing else. An agent that got its settings otherwise than by
+  saving them, such as one that joined by an invitation, fails until they are
+  saved again.
 - The settings of an agent can be tested before it is saved: its program is asked
   to say hello, and what is wrong is told.
 - The models that an agent can be set to are listed for each kind of agent:

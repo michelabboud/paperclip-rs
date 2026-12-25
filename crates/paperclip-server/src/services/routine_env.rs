@@ -325,6 +325,16 @@ pub(crate) async fn company_secret(
     Err(format!("The secret for {name} {why}"))
 }
 
+/// A secret under a name that is not masked would be seen in the log.
+pub(crate) fn refuse_shown(name: &str) -> Result<(), String> {
+    match paperclip_adapters::is_shown(name) {
+        true => Err(format!(
+            "{name} is set by the server and cannot hold a secret"
+        )),
+        false => Ok(()),
+    }
+}
+
 /// Add the company secrets among the variables of an agent. An error fails the
 /// run, as with those of a routine.
 pub(crate) async fn add_agent_secrets(
@@ -336,6 +346,7 @@ pub(crate) async fn add_agent_secrets(
 ) -> Result<(), String> {
     for (name, binding) in env.as_object().into_iter().flatten() {
         if binding["type"] == "secret_ref" && !env_key_skipped(name) {
+            refuse_shown(name)?;
             let value = company_secret(store, provider, user, (name, binding)).await?;
             out.insert(name.clone(), value);
         }
@@ -346,6 +357,14 @@ pub(crate) async fn add_agent_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_secret_is_under_a_name_that_is_shown() {
+        for name in ["PAPERCLIP_API_URL", "AGENT_HOME", "PAPERCLIP_TASK_ID"] {
+            assert!(refuse_shown(name).is_err(), "{name}");
+        }
+        assert!(refuse_shown("GH_TOKEN").is_ok());
+    }
 
     #[test]
     fn an_environment_is_saved_in_one_form() {
