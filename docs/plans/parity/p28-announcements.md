@@ -1,6 +1,6 @@
 # P28 News on the board
 
-Status: running, written 2026-12-25. TS: `routes/announcements.ts`, `services/announcement-feed.ts`,
+Status: landed 2026-12-25 (b42bf85), written 2026-12-25. TS: `routes/announcements.ts`, `services/announcement-feed.ts`,
 `services/announcement-animation.ts`, `services/announcements.ts`, `packages/shared/src/announcements.ts`,
 `doc/ANNOUNCEMENTS.md`.
 

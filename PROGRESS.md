@@ -764,3 +764,6 @@
   migrations 0150 to 0154): logs and sessions of runs, silent runs, files of
   tasks, cases and workspaces, logos. Each accepted in review. All tests pass
   but the 7 old ledger pins.
+- 2026-12-25 — P31, P24, P30 and P28 landed (b42bf85; migrations 0155 to 0157):
+  pictures of agents and of the org chart, link previews, announcements. Each
+  accepted in review. All tests pass but the 7 old ledger pins.

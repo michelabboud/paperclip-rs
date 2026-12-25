@@ -20,10 +20,10 @@
 | [docs/plans/parity/w2-09-case-attachments.md](docs/plans/parity/w2-09-case-attachments.md) | Files of cases | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w2-10-workspace-files.md](docs/plans/parity/w2-10-workspace-files.md) | Looking at the files of a workspace | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p17-p18-run-log-and-sessions.md](docs/plans/parity/p17-p18-run-log-and-sessions.md) | Part of the parity program: the log of a run, and sessions that agents go on with from run to run | landed 2026-12-25 (written 2026-12-25) |
-| [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | running (written 2026-12-25) |
-| [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | running (written 2026-12-25) |
-| [docs/plans/parity/p30-link-previews.md](docs/plans/parity/p30-link-previews.md) | Previews of linked pull requests | running (written 2026-12-25) |
-| [docs/plans/parity/p28-announcements.md](docs/plans/parity/p28-announcements.md) | News on the board | running (written 2026-12-25) |
+| [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p30-link-previews.md](docs/plans/parity/p30-link-previews.md) | Previews of linked pull requests | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p28-announcements.md](docs/plans/parity/p28-announcements.md) | News on the board | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-20-decision-training.md](docs/plans/parity/w4-20-decision-training.md) | Part of the parity program: decisions kept as examples to learn from | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-17-attention.md](docs/plans/parity/w4-17-attention.md) | Part of the parity program: one list of what waits for a person, and what can be done with it | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w4-36-templates-inbox-profiles.md](docs/plans/parity/w4-36-templates-inbox-profiles.md) | Part of the parity program: templates for work on cases, inbox rules for agents, managed agent profiles | landed 2026-12-25 (written 2026-12-25) |

@@ -1,6 +1,6 @@
 # P30 Previews of linked pull requests
 
-Status: running, written 2026-12-25. TS: `routes/link-previews.ts`, `services/link-previews.ts`,
+Status: landed 2026-12-25 (b42bf85), written 2026-12-25. TS: `routes/link-previews.ts`, `services/link-previews.ts`,
 `services/link-preview-store.ts`, `services/github-link-preview.ts`, `packages/shared/src/link-preview.ts`.
 
 ## Goal

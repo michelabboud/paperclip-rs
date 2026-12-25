@@ -1,6 +1,6 @@
 # P31 Pictures of agents
 
-Status: running, written 2026-12-25. Follows W2-10; needs W2-06 (files). TS: `routes/agent-avatars.ts`,
+Status: landed 2026-12-25 (b42bf85), written 2026-12-25. Follows W2-10; needs W2-06 (files). TS: `routes/agent-avatars.ts`,
 `routes/agent-profile-avatar.ts`, `services/agent-avatars.ts`, `services/agent-profile-avatar.ts`,
 `packages/shared/src/agent-appearance.ts`.
 
