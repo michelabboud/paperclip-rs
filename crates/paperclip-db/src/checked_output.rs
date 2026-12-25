@@ -121,7 +121,8 @@ async fn release_files_on(
         Made::Comment => "f.issue_comment_id = ?",
         Made::WorkProduct => {
             "f.id = (SELECT JSON_EXTRACT(p.metadata, '$.attachmentId') \
-               FROM issue_work_products p WHERE p.id = ?)"
+               FROM issue_work_products p WHERE p.id = ? \
+                 AND p.type = 'artifact' AND p.provider = 'paperclip')"
         }
         Made::Document | Made::Task => return Ok(()),
     };

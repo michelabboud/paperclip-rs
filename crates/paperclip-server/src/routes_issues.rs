@@ -482,7 +482,7 @@ where
 }
 
 #[derive(Deserialize)]
-struct TitleBody {
+pub(crate) struct TitleBody {
     title: Option<String>,
 }
 
@@ -1670,14 +1670,7 @@ async fn change_issue(
         || private.is_some()
         || body.program.is_some();
     if has_other_fields {
-        // Of whom nothing can be said, the words show no drafts.
-        let context = IssueTrustContext {
-            issue_id: id,
-            company_id: issue.company_id,
-            project_id: issue.project_id,
-        };
-        let trust = resolve_document_write_source_trust(&state.store, &context, &actor).await;
-        let trust = trust.ok().map(|write| write.source_trust);
+        let by = written_by(&state, &actor, &issue).await;
         state
             .store
             .update_issue(
@@ -1692,11 +1685,7 @@ async fn change_issue(
                     assign_only_open: reassigned && private.is_none() && issue.visibility == "open",
                     expected: body.expected.clone(),
                     program: body.program.clone(),
-                    by: IssueCreator {
-                        wrote: trust.is_some(),
-                        trust: trust.flatten(),
-                        ..crate::services::authorization::issue_creator(&actor)
-                    },
+                    by,
                 },
             )
             .await
@@ -1932,7 +1921,24 @@ pub(crate) async fn end_stopped(
     Ok(())
 }
 
-async fn put_issue_title(
+/// Who writes the title or text of a task, and how far to trust that. Of whom
+/// nothing can be said, the words show no drafts.
+async fn written_by(state: &AppState, actor: &Actor, issue: &Issue) -> IssueCreator {
+    let context = IssueTrustContext {
+        issue_id: issue.id,
+        company_id: issue.company_id,
+        project_id: issue.project_id,
+    };
+    let trust = resolve_document_write_source_trust(&state.store, &context, actor).await;
+    let trust = trust.ok().map(|write| write.source_trust);
+    IssueCreator {
+        wrote: trust.is_some(),
+        trust: trust.flatten(),
+        ..crate::services::authorization::issue_creator(actor)
+    }
+}
+
+pub(crate) async fn put_issue_title(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -1951,6 +1957,7 @@ async fn put_issue_title(
             id,
             IssueUpdate {
                 title: Some(title),
+                by: written_by(&state, &actor, &issue).await,
                 ..Default::default()
             },
         )

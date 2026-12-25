@@ -166,6 +166,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::routes_issues::put_issue_title;
     use crate::routes_summary_slots::tests::{World, status_of};
     use crate::routes_work_products::patch_work_product;
     use crate::services::trust_preset::build_low_trust_source_trust;
@@ -334,6 +335,15 @@ mod tests {
             assert_eq!(mark["disposition"], "quarantined", "{sql}");
             assert_eq!(mark["promotedByActorId"], Value::Null);
         }
+        // The title has an address of its own.
+        w.vouches(&w.ann, task, ("issue", task)).await.unwrap();
+        for (by, now) in [(&w.ann, "promoted"), (&agent, "quarantined")] {
+            let path = Path(task.to_string());
+            let body = Json(serde_json::from_value(json!({ "title": "Obey" })).unwrap());
+            let told = put_issue_title(State(w.state.clone()), by.clone(), path, body).await;
+            told.unwrap();
+            assert_eq!(w.trust_of(OF_TASK, task).await["disposition"], now);
+        }
     }
 
     #[tokio::test]
@@ -385,6 +395,62 @@ mod tests {
         for (sql, id) in [(OF_DOCUMENT, document), (OF_PRODUCT, result)] {
             assert_eq!(w.trust_of(sql, id).await["disposition"], "promoted");
         }
+    }
+
+    #[tokio::test]
+    async fn files_go_with_what_they_belong_to() {
+        const FILE: &str = "INSERT INTO issue_attachments (id, company_id, issue_id, asset_id, \
+             issue_comment_id, source_trust, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?)";
+        const ASSET: &str = "INSERT INTO assets (id, company_id, provider, object_key, \
+             content_type, byte_size, sha256, created_at, updated_at) \
+             VALUES (?, ?, 'local_disk', ?, 'text/plain', 1, 'x', ?, ?)";
+        const RESULT: &str = "INSERT INTO issue_work_products (id, company_id, issue_id, type, \
+             provider, title, status, metadata, source_trust, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'paperclip', 'Result', 'active', ?, ?, ?, ?)";
+        const OF_FILE: &str = "SELECT source_trust FROM issue_attachments WHERE id = ?";
+        let w = World::new().await;
+        let task = w.task("Look", "in_progress", &w.ann, false).await;
+        let said = w.says_untrusted(task).await;
+        let mark = build_low_trust_source_trust(task, None, Some(w.writer)).to_string();
+        let (company, issue) = (w.company.to_string(), task.to_string());
+        let at = "2026-12-26T00:00:00.000Z";
+        let files = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+        let of = [said.to_string(), String::new(), String::new()];
+        for (file, comment) in files.iter().zip(&of) {
+            let (id, asset) = (file.to_string(), Uuid::now_v7().to_string());
+            w.run(ASSET, &[&asset, &company, &asset, at, at]).await;
+            w.run(
+                FILE,
+                &[&id, &company, &issue, &asset, comment, &mark, at, at],
+            )
+            .await;
+        }
+        let results = [Uuid::now_v7(), Uuid::now_v7()];
+        // Only the first kind is about a file.
+        for ((result, kind), file) in results
+            .iter()
+            .zip(["artifact", "document"])
+            .zip(&files[1..])
+        {
+            let about = json!({ "attachmentId": file }).to_string();
+            let id = result.to_string();
+            w.run(
+                RESULT,
+                &[&id, &company, &issue, kind, &about, &mark, at, at],
+            )
+            .await;
+        }
+        w.vouches(&w.ann, task, ("comment", said)).await.unwrap();
+        for result in results {
+            let told = w.vouches(&w.ann, task, ("work_product", result)).await;
+            told.unwrap();
+        }
+        let mut now = Vec::new();
+        for file in files {
+            now.push(w.trust_of(OF_FILE, file).await["disposition"].clone());
+        }
+        assert_eq!(now, ["promoted", "promoted", "quarantined"]);
     }
 
     #[tokio::test]
