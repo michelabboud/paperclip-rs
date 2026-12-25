@@ -29,10 +29,12 @@ same step that ends the attempt. Then its folder goes. An attempt lasts half an 
 - **PS-b** Only addresses of the provider are shown. What else is on the screen may change: the programs were tried as they are in December 2026 (Claude Code
   2.1.358, Codex 0.180.0, Grok with its menu), up to the link.
 - **PS-c** The programs get the few variables that say how to run on this machine. TS gives them all of the server's, with the known keys left empty.
-- **PS-d** At most eight at once. TS has no limit.
+- **PS-d** At most eight at once, and three of one person. TS has no limit.
 - **PS-e** An attempt whose time is up does not stand in the way of a new one.
 - **PS-f** Servers that are open to the internet do not offer it, unless they have a trusted host for programs, as in TS. `/api/health` says so.
-- **PS-g** The provider is asked once about the same sign-in, not each time somebody looks.
+- **PS-g** The provider is asked once about the same sign-in, not each time somebody looks. After it refused one, it is asked again only after some seconds.
+- **PS-h** Starting, saving and calling off go on to their end when whoever asked for it goes away. What an attempt had goes when it has ended, at the latest a
+  minute later.
 
 **Known limits.** Google (Antigravity) is not here. Sign-ins of other machines (sandboxes) neither. A plan of Claude cannot be verified, as its token may
 only be used for answers.

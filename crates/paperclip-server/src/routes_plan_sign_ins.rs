@@ -134,13 +134,20 @@ async fn start(
         Some(_) => return Err(ApiError::validation("Invalid restart")),
     };
     let wish = wish(&state, &actor, &company, &body).await?;
-    let of = (
-        wish.company,
-        wish.who.person.as_str(),
-        wish.account.provider.as_str(),
-    );
-    let begun = attempts::start(&state, of, &wish.intent, restart).await?;
-    note(&state, &actor, &begun, "started").await;
+    let wanted = attempts::Wanted {
+        company: wish.company,
+        person: wish.who.person.clone(),
+        provider: wish.account.provider.clone(),
+        intent: wish.intent,
+    };
+    let begun = attempts::start(&state, wanted, restart).await?;
+    if let Some(replaced) = &begun.replaced {
+        note(&state, &actor, replaced, "cancelled").await;
+    }
+    if begun.is_new {
+        note(&state, &actor, &begun.attempt, "started").await;
+    }
+    let begun = begun.attempt;
     let mut told = json!({ "sessionId": begun.id, "expiresAt": fmt_time(begun.expires_at) });
     if matches!(actor, Actor::Agent { .. }) {
         let company = state.store.get_company(wish.company).await?;
@@ -220,7 +227,18 @@ async fn complete(
     if !found.is_open() {
         return Err(attempts::over());
     }
-    let credential = attempts::verified(&state, &found).await?;
+    let credential = match attempts::verified(&state, &found).await {
+        Ok(credential) => credential,
+        Err(err) => {
+            // Asked twice at once, the other one can have saved it by now.
+            let found = state
+                .store
+                .plan_sign_in(found.company, &found.person, found.id)
+                .await?;
+            let saved = found.and_then(|found| found.saved).ok_or(err)?;
+            return Ok(no_store_json(StatusCode::CREATED, saved_json(saved)));
+        }
+    };
     let credential = encrypted(&state, wanted.company, &credential)?;
     // The provider may take seconds; authority must still hold.
     let wanted = wish(&state, &actor, &company, &body).await?;
@@ -231,9 +249,8 @@ async fn complete(
         found.created_at,
     );
     account.is_signed_in_apart = true;
-    let saved = state.store.save_plan_sign_in(found.id, &account).await?;
+    let saved = attempts::save(&state, found.id, account).await?;
     let saved = crate::routes_ai_connections::outcome(saved.ok_or_else(attempts::over)?)?;
-    attempts::finish(&state, found.id).await;
     Ok(no_store_json(StatusCode::CREATED, saved_json(saved)))
 }
 
@@ -341,7 +358,9 @@ mod tests {
     use crate::routes_ai_connections::tests::{accept_all, stored_key};
     use crate::routes_summary_slots::tests::World;
     use crate::services::adapter_models::AdapterModels;
-    use crate::services::plan_sign_ins::tests::{has_folder, time_is_up};
+    use crate::services::plan_sign_ins::tests::{
+        at_work, has_folder, look_again, put_folder, time_is_up,
+    };
 
     const TOKEN: &str = "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -594,6 +613,81 @@ mod tests {
         assert!(!has_folder(&w.state, id));
         let body = with(mine("openai"), "localSessionId", third.clone());
         assert_eq!(w.is_saved(&w.ann, body).await.unwrap_err().status(), 422);
+    }
+
+    /// Whoever asked for it is gone before it is done.
+    #[tokio::test]
+    async fn an_attempt_goes_on_when_nobody_waits_for_the_answer() {
+        let w = world("codex", "echo waits; exec sleep 60").await;
+        for polls in 1..12 {
+            let mut asked = Box::pin(w.begins(&w.ann, mine("openai")));
+            for _ in 0..polls {
+                let one = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(asked.as_mut().poll(cx).is_ready())
+                });
+                if one.await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+            drop(asked);
+            let id = w.begins(&w.ann, mine("openai")).await.unwrap()["sessionId"].clone();
+            let body = with(mine("openai"), "localSessionId", id.clone());
+            let told = w.checks(&w.ann, body).await.unwrap();
+            assert!(told.get("error").is_none(), "{told}");
+            // Only the program is left of all that was asked for.
+            for _ in 0..400 {
+                if w.state.workspace_jobs.len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            w.calls_off(&w.ann, &id).await.unwrap();
+            assert_eq!(at_work(&w.state), 0);
+            assert!(!has_folder(&w.state, id.as_str().unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn two_at_once_get_the_same_attempt() {
+        let w = world("codex", "echo waits; exec sleep 60").await;
+        let (one, two) = tokio::join!(
+            w.begins(&w.ann, mine("openai")),
+            w.begins(&w.ann, mine("openai"))
+        );
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_eq!(one["sessionId"], two["sessionId"]);
+        assert_eq!(at_work(&w.state), 1);
+        let count = "SELECT COUNT(*) FROM activity_log WHERE action = \
+                     'ai_connection.local_login_started'";
+        let started: i64 = sqlx::query_scalar(count)
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(started, 1);
+        w.calls_off(&w.ann, &one["sessionId"]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_an_attempt_had_goes_also_later() {
+        let w = world("claude", CLAUDE).await;
+        let id = w.begins(&w.ann, mine("anthropic")).await.unwrap()["sessionId"].clone();
+        let body = with(mine("anthropic"), "localSessionId", id.clone());
+        w.waits_for(&body, |told| told["authorizationUrl"].is_string())
+            .await;
+        w.types(&w.ann, &id, "good#st").await.unwrap();
+        w.waits_for(&body, |told| told["status"] == "ready").await;
+        let (one, two) = tokio::join!(
+            w.is_saved(&w.ann, body.clone()),
+            w.is_saved(&w.ann, body.clone())
+        );
+        assert_eq!(one.unwrap(), two.unwrap());
+        assert_eq!(at_work(&w.state), 0);
+        // As when the server ended in between.
+        let id = id.as_str().unwrap();
+        put_folder(&w.state, id);
+        look_again(&w.state).await;
+        assert!(!has_folder(&w.state, id));
     }
 
     #[tokio::test]

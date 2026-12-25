@@ -314,6 +314,8 @@ jobs:
         run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib service_process
       - name: Git worktree tests
         run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib git_
+      - name: Terminal tests
+        run: cargo test --no-fail-fast -j 8 -p paperclip-adapters --lib terminal
       - name: Domain tests
         run: cargo test --no-fail-fast -j 8 -p paperclip-domain
       - name: Remaining server unit tests

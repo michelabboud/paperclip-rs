@@ -32,7 +32,9 @@ fn plain(screen: &str) -> String {
     let text = LINK.replace_all(screen, "$1");
     let text = TITLE.replace_all(&text, "");
     let text = TO_THE_RIGHT.replace_all(&text, " ");
-    OTHER.replace_all(&text, "").replace('\r', "")
+    // Some only go back to the start of the line, where a new one is meant.
+    let text = OTHER.replace_all(&text, "").replace("\r\n", "\n");
+    text.replace('\r', "\n")
 }
 
 /// The address when it is one of the provider, with nothing in it that could
@@ -99,7 +101,9 @@ pub(super) fn token_of_claude(screen: &str) -> Option<String> {
     // It can draw all of it again.
     let last = BEFORE.find_iter(&text).last()?.end();
     let (between, _) = text[last..].split_once(AFTER)?;
-    let token: String = between.split_whitespace().collect();
+    // A long one is cut into lines, which have nothing else in them.
+    let lines = between.lines().map(str::trim);
+    let token: String = lines.collect();
     WHOLE.is_match(&token).then_some(token)
 }
 
@@ -263,9 +267,24 @@ mod tests {
         let whole =
             format!("{screen}Store this token securely. You won't be able to see it again.");
         assert_eq!(token_of_claude(&whole).as_deref(), Some(token.as_str()));
-        assert_eq!(token_of_claude(&format!("{whole}\r\n{whole}")), Some(token));
-        let other = format!("{before}something else\r\nStore this token securely.");
-        assert_eq!(token_of_claude(&other), None);
+        let twice = format!("{whole}\r\n{whole}");
+        assert_eq!(token_of_claude(&twice).as_deref(), Some(token.as_str()));
+        for between in [
+            "something else".to_owned(),
+            format!("{token} keep this secret"),
+            format!("{one}\r\na note\r\n{two}"),
+        ] {
+            let other = format!("{before}{between}\r\nStore this token securely.");
+            assert_eq!(token_of_claude(&other), None, "{between}");
+        }
+        // It can go back to the start of the line instead of to the next one.
+        for between in [token.clone(), format!("{one}\r{two}")] {
+            let screen = format!(
+                "Your OAuth token (valid for 1 year):\r{between}\rStore this token securely. You \
+                 won't be able to see it again."
+            );
+            assert_eq!(token_of_claude(&screen).as_deref(), Some(token.as_str()));
+        }
         assert!(is_refused_by_claude(
             "\x1b[31mOAuth\x1b[8Gerror: Invalid code\r\n"
         ));

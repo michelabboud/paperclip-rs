@@ -175,15 +175,14 @@ impl Store {
         ids.iter().map(|id| parse_uuid("id", id)).collect()
     }
 
-    /// Whether what belongs to this one can still be of use.
-    pub async fn is_plan_sign_in_waiting(&self, id: Uuid) -> StoreResult<bool> {
-        let found: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM plan_sign_ins WHERE id = ? AND status = 'waiting_for_user'",
-        )
-        .bind(id.to_string())
-        .fetch_optional(self.pool())
-        .await?;
-        Ok(found.is_some())
+    /// Whether this one has not ended yet. None when it is not known.
+    pub async fn plan_sign_in_waits(&self, id: Uuid) -> StoreResult<Option<bool>> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM plan_sign_ins WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(self.pool())
+                .await?;
+        Ok(status.map(|status| status == WAITING))
     }
 
     /// Save the account that somebody signed in to, and end the attempt with
