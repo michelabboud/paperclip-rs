@@ -524,6 +524,26 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
         ));
         binds.extend(condition.binds);
     }
+    // An example is a copy of what these rules are about.
+    kinds.push("'decision_training_example', 'decision_training_export'".to_owned());
+    let issue = issue_read_condition("i", scope);
+    let approval = approval_read_condition("ap", scope);
+    sql.push_str(&format!(
+        " OR ({alias}.entity_type = 'decision_training_example' AND EXISTS (SELECT 1 \
+           FROM decision_training_examples te JOIN issues i ON i.id = te.issue_id \
+             AND i.company_id = te.company_id \
+           WHERE te.id = {alias}.entity_id AND te.company_id = {alias}.company_id AND {} \
+             AND (te.source_kind <> 'approval' OR EXISTS (SELECT 1 FROM approvals ap \
+               WHERE ap.id = te.source_id AND ap.company_id = te.company_id AND {}))))",
+        issue.sql, approval.sql
+    ));
+    binds.extend(issue.binds);
+    binds.extend(approval.binds);
+    if matches!(scope, ReadScope::Admin(_)) {
+        sql.push_str(&format!(
+            " OR {alias}.entity_type = 'decision_training_export'"
+        ));
+    }
     // What waits for somebody is named by its kind and its id.
     kinds.push("'attention_source'".to_owned());
     let reader = SourceReader {

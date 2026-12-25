@@ -21,10 +21,16 @@ out as one file, to teach a model with.
 ## Decisions
 
 - **T-a** The copy of a run has what a reader of the run can see. Its context, its session and the notes that one run
-  leaves the next are not in it; only the commit is taken from there. TS copies the whole row.
+  leaves the next are not in it; only the commit is taken from there. Its raw output is not either, and what looks like
+  a key is left out of its result and its error. TS copies the whole row.
 - **T-b** Whether a run got something from Google is asked again on every reading. TS asks again only when taking out.
 - **T-c** Changing the notes needs the right to read the task, since the answer holds the whole copy. Deleting does
   not. TS asks for neither.
 - **T-d** Of comments that were deleted before the copy is made only the place is kept. A repository's address is kept
   without a name or key in it.
+- **T-f** Whoever may read the task but not its project, its parent or the workspace gets the example without what tells
+  of them, on every reading. TS shows the copy as it was made.
+- **T-g** Deleting the content of any connection takes it out of the copied question too. TS does so for runs alone.
+- **T-h** The activity feed shows entries about an example to its readers, and about exports to administrators.
+- **T-i** Runs are found by the task they are bound to, not by one that their context names.
 - **T-e** Decisions in the stages of a review (`execution_decision`) are not there yet, so they answer 404.
