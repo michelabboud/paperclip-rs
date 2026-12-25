@@ -3124,18 +3124,21 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
         });
         let (store, company, agent) = seeded_typed("grok_local", config).await;
         let task = store.create_issue(company, issue_for(agent)).await.unwrap();
+        for person in ["ann", "ben"] {
+            let joins = store.ensure_membership(company, "user", person, Some("operator"));
+            joins.await.unwrap();
+        }
         let start = async |payload: Value, task: Option<Uuid>, person: Option<&str>| {
             let woken = wake(
                 &store, company, agent, task, "test", &payload, None, None, None,
             );
             let run = woken.await.unwrap();
-            if let Some(person) = person {
-                sqlx::query("UPDATE heartbeat_runs SET responsible_user_id = ? WHERE id = ?")
-                    .bind(person.to_owned())
-                    .bind(run.id.to_string())
-                    .execute(store.pool())
-                    .await
-                    .unwrap();
+            if person.is_some() {
+                let (id, about) = (run.id.to_string(), "dispatch");
+                let whose = store.insert_run_identity_context(
+                    company, &id, person, None, None, about, about, "accepted", None,
+                );
+                whose.await.unwrap();
             }
             let types = Registry::new();
             let done = run_once(&store, &types, agent, None, None);

@@ -353,7 +353,10 @@ mod tests {
             file["contentPath"],
             format!("/api/attachments/{id}/content")
         );
-        assert_eq!(w.files_of(&w.ann, task).await.unwrap(), [file.clone()]);
+        assert_eq!(
+            w.files_of(&w.ann, task).await.unwrap(),
+            std::slice::from_ref(&file)
+        );
         let (headers, bytes) = w.opens(&w.ann, &file, &[]).await.unwrap();
         assert_eq!(bytes, PNG);
         assert_eq!(headers["content-disposition"], "inline; filename=\"a.png\"");
@@ -658,7 +661,10 @@ mod tests {
             .shown();
         let agent = w.agent_in(None);
         assert_eq!(w.files_of(&w.ann, task).await.unwrap().len(), 2);
-        assert_eq!(w.files_of(&agent, task).await.unwrap(), [file.clone()]);
+        assert_eq!(
+            w.files_of(&agent, task).await.unwrap(),
+            std::slice::from_ref(&file)
+        );
         assert!(w.opens(&agent, &file, &[]).await.is_ok());
         assert!(w.opens(&w.ann, &marked, &[]).await.is_ok());
         assert_eq!(status_of(w.opens(&agent, &marked, &[]).await), 404);
@@ -687,7 +693,7 @@ mod tests {
         assert!([200, 201].contains(&status), "{document}");
         assert_eq!(document["body"], "# Note");
         // The result can still be put away when its file is gone.
-        w.drops(&w.ann, &file).await.unwrap();
+        let _ = w.drops(&w.ann, &file).await.unwrap();
         let path = format!("/api/work-products/{id}");
         let (status, shown) = w
             .sits("PATCH", &path, json!({ "status": "archived" }))
