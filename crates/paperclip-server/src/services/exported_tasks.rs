@@ -200,13 +200,17 @@ pub(super) async fn plan(
 fn names_place(value: &Value) -> bool {
     match value {
         Value::String(text) => {
-            let between = |sign: char| sign.is_whitespace() || "\"'=;(".contains(sign);
+            let between = |sign: char| sign.is_whitespace() || "\"'=;(<>|&,`{}".contains(sign);
             let mut parts = text.split(between);
             // `PATH=$PATH:/opt/bin`, but not `https://`.
             parts.any(|part| {
                 let mut each = part.split(':');
+                // `-I/usr/include`
+                let option = part.strip_prefix('-').unwrap_or_default();
+                let option = option.trim_start_matches(|sign: char| sign.is_ascii_alphabetic());
                 is_absolute_command(part)
-                    || each.any(|one| one.starts_with('/') && !one.starts_with("//"))
+                    || option.starts_with('/')
+                    || each.any(|one| is_absolute_command(one) && !one.starts_with("//"))
             })
         }
         Value::Array(all) => all.iter().any(names_place),
@@ -314,8 +318,12 @@ fn places_of(
         kept["repoUrl"] = json!(shown_address(&address));
         kept["isPrimary"] = json!((place["isPrimary"] == true).then_some(true));
         // How its services run stays here.
-        if let Some(metadata) = kept["metadata"].as_object_mut() {
-            metadata.remove("runtimeConfig");
+        let metadata = kept["metadata"].as_object_mut();
+        let services = metadata.and_then(|metadata| metadata.remove("runtimeConfig"));
+        if services.is_some_and(|services| !services.is_null()) {
+            warnings.push(format!(
+                "How the services of project {slug} workspace {key} run was omitted from export."
+            ));
         }
         for part in ["setupCommand", "cleanupCommand", "metadata"] {
             if !is_portable(&kept[part]) {
@@ -384,6 +392,9 @@ fn put_projects(
         // Signs that cannot be seen take more room when they are written.
         if file(&head).len() > LARGEST_HEAD {
             head["description"] = Value::Null;
+            out.warn(format!(
+                "The description of project {slug} was left out, as it is too long when written."
+            ));
         }
         out.put(project_file(slug), Value::String(markdown(&head, words)))?;
         let mut more = json!({
@@ -840,6 +851,10 @@ mod tests {
             (json!("cd docs/a && make"), false),
             (json!("PATH=/opt/x make"), true),
             (json!("PATH=$PATH:/opt/x make"), true),
+            (json!("PATH=$PATH:~/bin make"), true),
+            (json!("cc -I/usr/x a.c"), true),
+            (json!("make >/srv/log"), true),
+            (json!("npm run a-b/c"), false),
             (json!("curl https://example.com/x"), false),
             (json!({ "a": ["~/work"] }), true),
             (json!("C:\\work\\run"), true),
@@ -1202,8 +1217,14 @@ embeddedAssets:
         .await
         .unwrap();
         let id = Uuid::parse_str(company.as_str().unwrap()).unwrap();
-        store
-            .create_project(id, None, "Rocket!", None)
+        // One of the others has the name in the package that this one has here.
+        for name in ["Rocket!", "月", "Project"] {
+            store.create_project(id, None, name, None).await.unwrap();
+        }
+        let services = json!({ "runtimeConfig": { "workspaceRuntime": { "services": [] } } });
+        sqlx::query("UPDATE project_workspaces SET metadata = ?")
+            .bind(services.to_string())
+            .execute(store.pool())
             .await
             .unwrap();
         let all = || json!({ "include": { "projects": true, "issues": true } });
@@ -1226,7 +1247,8 @@ embeddedAssets:
             .iter()
             .map(|one| one["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(names.len(), 4, "{names:?}");
+        assert!(warnings.contains("How the services of project rocket"));
         let first = projects
             .iter()
             .find(|one| one["targetDate"] == "2027-01-01")
