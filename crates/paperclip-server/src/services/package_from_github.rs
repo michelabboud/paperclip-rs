@@ -164,6 +164,9 @@ fn belongs(path: &str) -> bool {
         || SETTINGS.contains(&path)
 }
 
+/// Files by their paths in the package.
+type InPackage<'e> = Vec<(String, &'e TreeEntry)>;
+
 struct Opened {
     snapshot: Arc<dyn GitSkillSnapshot>,
     cancel: CancellationToken,
@@ -253,7 +256,7 @@ async fn open(
 fn wanted<'e>(
     all: &HashMap<&str, &'e TreeEntry>,
     warnings: &mut Vec<String>,
-) -> Result<(Vec<(String, &'e TreeEntry)>, u64), ApiError> {
+) -> Result<(InPackage<'e>, u64), ApiError> {
     let (mut wanted, mut left) = (Vec::new(), LARGEST);
     let mut too_large: Vec<&str> = Vec::new();
     for (path, one) in all.iter().filter(|(path, _)| belongs(path)) {
