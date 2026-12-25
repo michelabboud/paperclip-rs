@@ -32,10 +32,12 @@ pub mod decision_training;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
+pub mod fast_responses;
 pub mod grant_renewal;
 pub mod inbox_agents;
 pub mod issue_privacy;
 pub mod managed_agent_profiles;
+pub mod model_calls;
 pub mod project_git_authorization;
 pub mod project_repositories;
 pub mod project_workspaces;
@@ -693,6 +695,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0146_decision_model",
         include_str!("../migrations/0146_decision_model.sql"),
+    ),
+    (
+        "0147_fast_responses",
+        include_str!("../migrations/0147_fast_responses.sql"),
     ),
 ];
 

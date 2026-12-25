@@ -21,10 +21,9 @@ use crate::routes_ai_connections::{
 use crate::routes_issues::{parse_cost_limit, parse_cost_report_range};
 use crate::routes_privacy::note_change;
 use crate::services::authorization::require_read_scope;
-use crate::services::decision_model::{
-    TEST_FEATURE, TEST_REQUEST, Unavailable, availability, decide, refused, usable,
-};
+use crate::services::decision_model::{TEST_FEATURE, TEST_REQUEST, availability, decide, usable};
 use crate::services::decision_provider::DecisionProvider;
+use crate::services::shared_account::{Unavailable, refused};
 use crate::services::trust_preset::agent_has_standard_trust;
 
 type Answer = Result<Json<Value>, ApiError>;
@@ -39,7 +38,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// A person of the company, never an agent.
-async fn person_of(
+pub(crate) async fn person_of(
     state: &AppState,
     actor: &Actor,
     company: &str,
@@ -52,7 +51,7 @@ async fn person_of(
 }
 
 /// A person who may manage connections. Asking costs the company money.
-async fn manager_of(
+pub(crate) async fn manager_of(
     state: &AppState,
     actor: &Actor,
     company: &str,
@@ -166,7 +165,7 @@ async fn configure(
     if !is_off {
         let model = match wanted.account {
             Some(account) => {
-                let (_, provider) = usable(store, company, account, &person)
+                let (_, provider) = usable(store, (company, &person), account)
                     .await?
                     .map_err(refused)?;
                 Some((provider.id(), provider.model()))
@@ -286,37 +285,67 @@ async fn test(State(state): State<AppState>, actor: Actor, Path(company): Path<S
     done.await.map(Json)
 }
 
-async fn history(
-    State(state): State<AppState>,
-    actor: Actor,
-    Path(company): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Answer {
-    let company = match &actor {
+/// Which part of a history is asked for, and who asks.
+pub(crate) struct Past {
+    pub(crate) company: Uuid,
+    from: Option<String>,
+    to: Option<String>,
+    pub(crate) limit: usize,
+    pub(crate) scope: ReadScope,
+}
+
+impl Past {
+    pub(crate) fn range(&self) -> (Option<&str>, Option<&str>) {
+        (self.from.as_deref(), self.to.as_deref())
+    }
+}
+
+/// People of the company may see what was asked, and agents that it trusts.
+pub(crate) async fn past(
+    state: &AppState,
+    actor: &Actor,
+    company: &str,
+    query: &HashMap<String, String>,
+) -> Result<Past, ApiError> {
+    let company = match actor {
         Actor::Agent {
             agent_id, run_id, ..
         } => {
-            let company = company_path_uuid(&company)?;
+            let company = company_path_uuid(company)?;
             actor.require_company(company)?;
             if !agent_has_standard_trust(&state.store, company, *agent_id, *run_id).await? {
                 return Err(ApiError::forbidden("Forbidden"));
             }
             company
         }
-        _ => person_of(&state, &actor, &company).await?.0,
+        _ => person_of(state, actor, company).await?.0,
     };
     // Unlike in the reports of costs, no bounds are all that there is, as in TS.
     let is_bound = ["period", "from", "to"]
         .iter()
         .any(|key| query.contains_key(*key));
     let (from, to) = match is_bound {
-        true => parse_cost_report_range(&query, paperclip_domain::now())?,
+        true => parse_cost_report_range(query, paperclip_domain::now())?,
         false => (None, None),
     };
-    let limit = parse_cost_limit(&query)?;
-    let scope = require_read_scope(&actor)?;
-    let range = (from.as_deref(), to.as_deref());
-    let found = state.store.decision_history(company, range, limit, &scope);
+    Ok(Past {
+        company,
+        from,
+        to,
+        limit: parse_cost_limit(query)?,
+        scope: require_read_scope(actor)?,
+    })
+}
+
+async fn history(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(company): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Answer {
+    let past = past(&state, &actor, &company, &query).await?;
+    let store = &state.store;
+    let found = store.decision_history(past.company, past.range(), past.limit, &past.scope);
     Ok(Json(json!(found.await?)))
 }
 
@@ -326,28 +355,13 @@ mod tests {
     use crate::routes_ai_connections::tests::{create_state, person, post, session_board, shared};
     use crate::services::decision_model::close_forgotten;
     use crate::services::decision_provider::tests::from_openai;
-    use crate::services::decision_provider::{
-        DecisionCall, DecisionFuture, DecisionHttp, Lost, Reply,
-    };
-    use std::sync::{Arc, Mutex};
-
-    /// Answers each question the same way, and keeps what was sent.
-    struct Fake {
-        reply: Result<Reply, Lost>,
-        seen: Mutex<Vec<(String, Value)>>,
-    }
-
-    impl DecisionHttp for Fake {
-        fn send(self: Arc<Self>, call: DecisionCall) -> DecisionFuture {
-            self.seen.lock().unwrap().push((call.key, call.body));
-            let reply = self.reply.clone();
-            Box::pin(async move { reply })
-        }
-    }
+    use crate::services::model_http::tests::Canned;
+    use crate::services::model_http::{Lost, Reply};
+    use std::sync::Arc;
 
     struct Office {
         state: AppState,
-        fake: Arc<Fake>,
+        fake: Arc<Canned>,
         company: Uuid,
         owner: Actor,
         connection: String,
@@ -357,11 +371,8 @@ mod tests {
     impl Office {
         async fn new(reply: Result<Reply, Lost>) -> Self {
             let (mut state, _keys, company) = create_state(Ok(())).await;
-            let fake = Arc::new(Fake {
-                reply,
-                seen: Mutex::default(),
-            });
-            state.decision_http = fake.clone();
+            let fake = Canned::new(reply);
+            state.model_http = fake.clone();
             let owner = person(&state, company, "o@example.com", "owner").await;
             let owner = session_board(owner, company);
             let saved = post(&state, owner.clone(), company, shared("sk-shared")).await;
@@ -424,7 +435,7 @@ mod tests {
         }
 
         fn sent(&self) -> usize {
-            self.fake.seen.lock().unwrap().len()
+            self.fake.count()
         }
     }
 
@@ -464,7 +475,8 @@ mod tests {
         assert_eq!(done["status"], "succeeded");
         assert_eq!(done["answers"]["team"]["choice"], "billing");
         assert_eq!(done["usage"]["costCents"], "0.0012300");
-        assert_eq!(o.fake.seen.lock().unwrap()[0].0, "sk-shared");
+        let sent = o.fake.seen.lock().unwrap()[0].credential.clone();
+        assert_eq!(sent, Some(("authorization", "Bearer sk-shared".to_owned())));
 
         let past = o.past().await;
         assert_eq!(past.len(), 1);

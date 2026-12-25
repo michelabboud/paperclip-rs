@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 146);
+        assert_eq!(versions.len(), 147);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -392,6 +392,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[143], "0144_dashboard_talks");
         assert_eq!(versions[144], "0145_status_reports");
         assert_eq!(versions[145], "0146_decision_model");
+        assert_eq!(versions[146], "0147_fast_responses");
     });
 }
 

@@ -353,7 +353,7 @@ fn parse_finish_body(body: &Value) -> Result<FinishInput, ApiError> {
 // Setup policy + catalog helpers
 // ----------------------------------------------------------------
 
-async fn experimental_setting(state: &AppState, key: &str) -> bool {
+pub(crate) async fn experimental_setting(state: &AppState, key: &str) -> bool {
     let Ok(settings) = state.store.get_instance_settings().await else {
         return false;
     };

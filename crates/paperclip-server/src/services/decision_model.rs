@@ -4,10 +4,8 @@
 
 use std::time::Duration;
 
-use axum::http::StatusCode;
-use paperclip_db::decision_model::{
-    Admitted, DecisionAsked, DecisionSettings, INTERRUPTED, Invocation, Receipt, Settled,
-};
+use paperclip_db::decision_model::{Admitted, DecisionAsked, DecisionSettings};
+use paperclip_db::model_calls::{INTERRUPTED, Opened, Receipt, Settled};
 use paperclip_db::{AiConnectionRow, Store, StoreError};
 use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
@@ -15,21 +13,16 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::decision_provider::{Ask, DecisionProvider, DecisionRequest, Outcome, Question, ask};
+use super::shared_account::{self, Fits, NotUsable, Unavailable, booked, opened, usage_json};
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_ai_connections::{
-    LOCAL_BOARD, account_secret, active_role, ai_metadata, can_use, grant_audiences,
-    open_credential,
-};
+use crate::routes_ai_connections::LOCAL_BOARD;
 
 /// How often to look for questions that nobody waits for any more.
 const LOOK: Duration = Duration::from_secs(60);
 /// Longer than a provider may take.
 const FORGOTTEN: time::Duration = time::Duration::seconds(120);
-/// So often a cost is booked again when that fails.
-const TRIES: u32 = 3;
-const WAIT: Duration = Duration::from_millis(200);
 
 /// What the test in the settings asks, and what its cost is booked for.
 pub const TEST_FEATURE: &str = "settings.test";
@@ -61,82 +54,18 @@ pub static TEST_REQUEST: DecisionRequest = DecisionRequest {
     ],
 };
 
-/// Why it cannot be used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Unavailable {
-    NotConfigured,
-    Disabled,
-    NoConnection,
-    IncompatibleConnection,
-    AccessDenied,
-    ResponsibleUserMissing,
-    BudgetBlocked,
-}
+const FITS: Fits<DecisionProvider> = (
+    DecisionProvider::of,
+    "Connection does not support decisions",
+);
 
-impl Unavailable {
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Self::NotConfigured => "not_configured",
-            Self::Disabled => "disabled",
-            Self::NoConnection => "connection_unavailable",
-            Self::IncompatibleConnection => "incompatible_connection",
-            Self::AccessDenied => "access_denied",
-            Self::ResponsibleUserMissing => "responsible_user_missing",
-            Self::BudgetBlocked => "budget_blocked",
-        }
-    }
-}
-
-/// Why a connection cannot be chosen, also in words.
-pub(crate) type NotUsable = (Unavailable, &'static str);
-
-/// The answer when somebody chooses such a connection.
-pub(crate) fn refused((why, words): NotUsable) -> ApiError {
-    if why == Unavailable::AccessDenied {
-        return ApiError::forbidden(words);
-    }
-    let details = json!({ "code": why.code() });
-    ApiError::detailed(StatusCode::UNPROCESSABLE_ENTITY, words, why.code(), details)
-}
-
-/// The account, when this person may ask with it (TS `selectDecision`).
+/// The account, when this person may ask with it.
 pub(crate) async fn usable(
     store: &Store,
-    company: Uuid,
-    (connection, grant): (Uuid, Uuid),
-    person: &str,
+    whose: (Uuid, &str),
+    account: (Uuid, Uuid),
 ) -> Result<Result<(AiConnectionRow, DecisionProvider), NotUsable>, ApiError> {
-    let (connection, grant) = (connection.to_string(), grant.to_string());
-    let rows = store.list_ai_connection_rows(company).await?;
-    let mut rows = rows.into_iter();
-    let row = rows.find(|row| {
-        row.connection_id == connection && row.grant_id == grant && row.grant_kind == "organization"
-    });
-    let gone = Unavailable::NoConnection;
-    let Some(row) = row else {
-        return Ok(Err((gone, "Shared AI connection unavailable")));
-    };
-    let provider = ai_metadata(&row.config_json).and_then(|(provider, method, routing)| {
-        DecisionProvider::of(&provider, &method, routing.as_ref())
-    });
-    let Some(provider) = provider else {
-        let why = Unavailable::IncompatibleConnection;
-        return Ok(Err((why, "Connection does not support decisions")));
-    };
-    let is_well = row.enabled && row.status == "active" && row.health_status == "ok";
-    if !is_well || row.grant_status != "active" {
-        return Ok(Err((gone, "Reconnect or enable this connection")));
-    }
-    let denied = Unavailable::AccessDenied;
-    if person != LOCAL_BOARD && active_role(store, company, person).await?.is_none() {
-        return Ok(Err((denied, "Active responsible user required")));
-    }
-    let audiences = grant_audiences(store, company).await?;
-    let audience = audiences.get(&row.grant_id).map_or(&[][..], Vec::as_slice);
-    if !can_use(&row.grant_kind, None, person, audience) {
-        return Ok(Err((denied, "Connection is not shared with this user")));
-    }
-    Ok(Ok((row, provider)))
+    shared_account::usable(store, whose, account, FITS).await
 }
 
 struct Chosen {
@@ -158,7 +87,7 @@ async fn chosen(
     if !settings.enabled {
         return Ok(Err(Unavailable::Disabled));
     }
-    let (account, provider) = match usable(store, company, pair, person).await? {
+    let (account, provider) = match usable(store, (company, person), pair).await? {
         Ok(found) => found,
         Err((why, _)) => return Ok(Err(why)),
     };
@@ -200,28 +129,21 @@ pub(crate) async fn decide(
     };
     let account = &chosen.account;
     let gone = Unavailable::NoConnection;
-    let opened = async {
-        // The version first: when it changes after this, nothing is sent.
-        let secret = account_secret(store, company, account).await?;
-        let key = open_credential(state, actor, company, person, account).await?;
-        Ok::<_, ApiError>(((secret.id, secret.version), key))
-    };
-    let (secret, key) = match opened.await {
-        Ok(opened) => opened,
-        Err(err) => {
-            tracing::warn!(%company, ?err, "the credential for decisions cannot be opened");
-            return Ok(unavailable(gone));
-        }
+    let Some((secret, key)) = opened(state, actor, (company, person), account).await else {
+        return Ok(unavailable(gone));
     };
     let kinds: Vec<_> = request.questions.iter().map(|one| one.ask.kind()).collect();
     let asked = DecisionAsked {
         company,
         feature,
-        person,
-        is_operator: person == LOCAL_BOARD,
         settings: &chosen.settings,
-        account,
-        secret,
+        opened: Opened {
+            chosen_at: &chosen.settings.updated_at,
+            account,
+            secret,
+            person,
+            is_operator: person == LOCAL_BOARD,
+        },
         question_types: &kinds,
     };
     let invocation = match store.admit_decision(&asked).await? {
@@ -229,49 +151,25 @@ pub(crate) async fn decide(
         Admitted::Changed => return Ok(unavailable(gone)),
         Admitted::Blocked => return Ok(unavailable(Unavailable::BudgetBlocked)),
     };
-    let (store, http, provider) = (store.clone(), state.decision_http.clone(), chosen.provider);
+    let (store, http, provider) = (store.clone(), state.model_http.clone(), chosen.provider);
     // It goes on when the caller hangs up.
     let job = state.workspace_jobs.spawn(async move {
         let outcome = ask(http, provider, key, request).await;
-        book(&store, &invocation, &outcome).await?;
+        let end = Settled {
+            is_answered: outcome.answers.is_some(),
+            error: outcome.error,
+            is_free: outcome.is_free,
+            receipt: &outcome.receipt,
+        };
+        booked(invocation.id, || store.settle_decision(&invocation, &end)).await?;
         Ok::<_, StoreError>(result_json(invocation.id, outcome))
     });
     let done = job.await;
     Ok(done.map_err(|err| ApiError::internal(err.to_string()))??)
 }
 
-/// When this fails too, the question is found later as a forgotten one.
-async fn book(store: &Store, invocation: &Invocation, outcome: &Outcome) -> Result<(), StoreError> {
-    let end = Settled {
-        is_answered: outcome.answers.is_some(),
-        error: outcome.error,
-        is_free: outcome.is_free,
-        receipt: &outcome.receipt,
-    };
-    let mut tried = 1;
-    loop {
-        match store.settle_decision(invocation, &end).await {
-            Err(err) if tried < TRIES => {
-                tracing::warn!(id = %invocation.id, %err, "the cost of a decision is not booked yet");
-                tokio::time::sleep(WAIT * tried).await;
-                tried += 1;
-            }
-            done => return done,
-        }
-    }
-}
-
 fn result_json(id: Uuid, outcome: Outcome) -> Value {
-    let receipt = &outcome.receipt;
-    let mut found = json!({
-        "invocationId": id,
-        "usage": {
-            "inputTokens": receipt.input_tokens,
-            "outputTokens": receipt.output_tokens,
-            "costCents": receipt.cents(),
-            "costStatus": receipt.status(),
-        },
-    });
+    let mut found = json!({ "invocationId": id, "usage": usage_json(&outcome.receipt) });
     match outcome.answers {
         Some(answers) => {
             found["status"] = json!("succeeded");

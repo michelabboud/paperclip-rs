@@ -7,6 +7,10 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 
+/// In `PAPERCLIP_HIDDEN_SETTINGS`: companies do not choose the model for short
+/// acknowledgements themselves.
+pub const FAST_RESPONSES_HIDDEN: &str = "company.connections.fastResponses";
+
 /// Deployment mode. `local_trusted` grants implicit board access on a
 /// loopback bind only; `authenticated` requires real credentials (browser
 /// sessions land in Phase 1.5, agent API keys work in both modes now).
@@ -416,7 +420,7 @@ impl Config {
 
         // W2-14 operator inputs for instance general settings. The
         // hidden-settings list is comma-separated and trimmed; only
-        // the three recognized `instance.general.*` field keys are
+        // the recognized field keys below are
         // collected here, everything else is ignored. Setting
         // defaults must be a JSON object; unknown keys are ignored
         // and a bad known value fails boot closed.
@@ -438,6 +442,8 @@ impl Config {
                             // W3-36: plugin management visibility (TS
                             // `instance.plugins` hidden section).
                             "instance.plugins" => Some("instance.plugins".to_owned()),
+                            // W4-23: who runs the instance chose the model.
+                            FAST_RESPONSES_HIDDEN => Some(FAST_RESPONSES_HIDDEN.to_owned()),
                             _ => None,
                         })
                         .collect()
