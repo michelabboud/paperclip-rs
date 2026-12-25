@@ -5605,7 +5605,8 @@ pub(crate) mod tests {
         let next = store.claim_next_run(w.writer).await.unwrap().unwrap();
         assert_eq!(next.id, two);
         let decided = store.list_run_identity_contexts(w.company, &id).await;
-        assert_eq!(decided.unwrap().len(), 1);
+        // One of its own, and one for each thing that was said.
+        assert_eq!(decided.unwrap().len(), 3);
         let told = store.claimed_queued_comments(w.company, task, two).await;
         let told: Vec<_> = told.unwrap().into_iter().map(|one| one.body).collect();
         assert_eq!(told, ["Blue, please.", "Two coats."]);
