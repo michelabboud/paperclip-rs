@@ -185,3 +185,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Agents · The test of a saved agent with low trust uses secrets that its runs may not, so it can pass where they fail. Source: review of P46. Status: open.
 - 2026-12-25 · Secrets · Whether a binding may use a class 3 lease is checked when it is saved, not on each use as in TS. Source: review of P46. Status: open.
 - 2026-12-25 · Agents · Signing in to a program from the browser (P22 `login-sessions`, P23 setup token) needs a sandbox that a plugin provides. Source: P47. Status: open, waits for sandboxes.
+- 2026-12-25 · Tasks · An agent to which a person gave `tasks:retry` cannot retry a task yet (TS `services/agent-task-retry.ts`: at most 3 a day for each task). Source: P49. Status: open.
+- 2026-12-25 · Runs · The server does not schedule a retry of a failed run itself, so `POST /api/issues/{id}/scheduled-retry/retry-now` is missing with it (TS `scheduleBoundedRetry`). Source: P49. Status: open.

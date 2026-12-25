@@ -75,6 +75,7 @@ pub mod task_blockers;
 pub mod task_documents;
 pub mod task_giving;
 pub mod task_monitors;
+pub mod task_moves;
 pub mod task_sessions;
 pub mod task_wakes;
 pub mod task_workspace;

@@ -198,7 +198,11 @@ async fn issue_response(
     ))
 }
 
-async fn issue_value(state: &AppState, actor: &Actor, issue: &Issue) -> Result<Value, ApiError> {
+pub(crate) async fn issue_value(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+) -> Result<Value, ApiError> {
     let mut value = serde_json::to_value(issue)
         .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
     let workspace = state.store.task_workspace(issue.id).await?;
@@ -465,9 +469,9 @@ struct ReleaseBody {
     run_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CommentBody {
+pub(crate) struct CommentBody {
     body: Option<String>,
     attachment_ids: Option<Vec<String>>,
     client_request_id: Option<String>,
@@ -482,6 +486,15 @@ struct CommentBody {
     /// Stop what its agent does now, so that it hears this at once.
     #[serde(default)]
     interrupt: bool,
+}
+
+impl CommentBody {
+    pub(crate) fn saying(text: String) -> Self {
+        Self {
+            body: Some(text),
+            ..Self::default()
+        }
+    }
 }
 
 impl PatchIssueBody {
@@ -2146,8 +2159,18 @@ fn comment_refused(err: StoreError) -> ApiError {
     }
 }
 
+/// Whether a comment that may be made can be saved.
+pub(crate) async fn check_ready_comment(
+    state: &AppState,
+    issue: &Issue,
+    ready: &ReadyComment,
+) -> Result<(), ApiError> {
+    let could = state.store.check_comment(&ready.of(issue)).await;
+    could.map_err(comment_refused)
+}
+
 /// A comment that may be made, with who makes it.
-struct ReadyComment {
+pub(crate) struct ReadyComment {
     agent: Option<Uuid>,
     user: Option<String>,
     /// The person an agent speaks for.
@@ -2197,7 +2220,7 @@ impl ReadyComment {
 }
 
 /// Everything about a comment that can be refused, before anything is saved.
-async fn ready_comment(
+pub(crate) async fn ready_comment(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -2344,7 +2367,7 @@ async fn ready_comment(
 
 /// Save a comment and have who is to hear it do so. `takes_up` says whether it
 /// puts the task back to work. Returns it as it is shown.
-async fn file_comment(
+pub(crate) async fn file_comment(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,

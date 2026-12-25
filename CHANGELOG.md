@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- You can have the agent of a task go on from its last run with one press, and
+  approve, send back or ask for changes on a review that nobody looks at. A
+  review with a scheduled check is not shown as stalled any more.
 - An agent makes the tasks of an accepted plan in one call, and none of them
   twice. A task below another takes over its project and goal, and can have
   acceptance criteria and hold up the one above.

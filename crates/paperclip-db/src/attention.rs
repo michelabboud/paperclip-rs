@@ -302,17 +302,6 @@ impl Store {
         self.records(sql, vec![company.to_string()], columns).await
     }
 
-    /// The tasks that somebody mends, whoever it is.
-    pub async fn tasks_in_recovery(&self, company: Uuid) -> StoreResult<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT DISTINCT source_issue_id FROM issue_recovery_actions \
-             WHERE company_id = ? AND status IN ('active', 'escalated')",
-        )
-        .bind(company.to_string())
-        .fetch_all(self.pool())
-        .await?)
-    }
-
     pub async fn open_decisions(
         &self,
         company: Uuid,

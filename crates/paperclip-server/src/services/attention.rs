@@ -755,8 +755,8 @@ impl Desk<'_> {
             .map(|task| word(task, "id").to_owned())
             .collect();
         let going_on = tasks_going_on(store, self.company, &uuids(&ids)).await?;
-        let mended: HashSet<_> = store
-            .tasks_in_recovery(self.company)
+        let looked_after: HashSet<_> = store
+            .tasks_looked_after(self.company)
             .await?
             .into_iter()
             .collect();
@@ -765,7 +765,7 @@ impl Desk<'_> {
             let approval = approvals.get(id);
             let is_assigned = row["assignee_user_id"].is_string();
             let is_live = id.parse().is_ok_and(|id| going_on.contains(&id));
-            let is_stalled = !is_assigned && !is_live && !mended.contains(id);
+            let is_stalled = !is_assigned && !is_live && !looked_after.contains(id);
             if !is_stalled && !is_assigned && approval.is_none() {
                 continue;
             }

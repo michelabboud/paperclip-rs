@@ -17,7 +17,8 @@ use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_core::path_uuid;
 use crate::routes_issues::{
-    CreateIssueBody, MOST_CHILDREN, check_ready_issues, load_issue, ready_issue, save_issue,
+    CreateIssueBody, MOST_CHILDREN, ReadyIssue, check_ready_issues, load_issue, ready_issue,
+    save_issue,
 };
 use crate::routes_privacy::note_change;
 use crate::services::agent_files::to_the_end;
@@ -113,6 +114,8 @@ fn cannot_make(at: usize, why: ApiError) -> ApiError {
     match why {
         ApiError::Validation(why) => ApiError::validation(format!("children[{at}]: {why}")),
         ApiError::Conflict(why) => ApiError::conflict(format!("children[{at}]: {why}")),
+        ApiError::NotFound(why) => ApiError::not_found(format!("children[{at}]: {why}")),
+        ApiError::Forbidden(why) => ApiError::forbidden(format!("children[{at}]: {why}")),
         why => why,
     }
 }
@@ -159,6 +162,45 @@ async fn still_runs(state: &AppState, actor: &Actor) -> Result<(), ApiError> {
     }
 }
 
+/// Make the tasks of a plan that are missing, `from` that place on.
+async fn make_rest(
+    state: &AppState,
+    actor: &Actor,
+    wanted: &WantedSplit,
+    (from, ready): (usize, Vec<ReadyIssue>),
+    split: &mut PlanSplit,
+    new: &mut Vec<Uuid>,
+) -> Result<(), ApiError> {
+    let fingerprint = wanted.fingerprint();
+    for (at, ready) in (from..).zip(ready) {
+        if split.fingerprint != fingerprint {
+            return Err(refused(SplitRefused::OtherTasks));
+        }
+        // Somebody else who asked for the same made it meanwhile.
+        if split.children.len() > at {
+            continue;
+        }
+        still_runs(state, actor).await?;
+        let part = PlanPart {
+            split: split.id,
+            fingerprint: fingerprint.clone(),
+            at,
+        };
+        let saved = save_issue(state, actor, ready.part_of(part)).await;
+        if let Ok(child) = &saved {
+            new.push(child.id);
+        }
+        let now = state.store.plan_split(wanted).await?.map_err(refused)?;
+        *split = now.ok_or_else(|| ApiError::conflict("The plan is gone"))?;
+        if let Err(why) = saved
+            && !(split.fingerprint == fingerprint && split.children.len() > at)
+        {
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
 async fn make(
     state: &AppState,
     actor: &Actor,
@@ -168,6 +210,7 @@ async fn make(
     let store = &state.store;
     let there = store.plan_split(wanted).await?.map_err(refused)?;
     let mut new = Vec::new();
+    let mut ended = Ok(());
     let made = there.as_ref().map_or(0, |there| there.children.len());
     let split = match there {
         Some(there) if there.is_done => there,
@@ -185,37 +228,15 @@ async fn make(
                 let body = CreateIssueBody::deserialize(child).map_err(|err| {
                     ApiError::validation(format!("children[{}]: {err}", made + at))
                 })?;
-                ready.push(ready_issue(state, actor, task.company_id, Some(task.id), body).await?);
+                let one = ready_issue(state, actor, task.company_id, Some(task.id), body).await;
+                ready.push(one.map_err(|err| cannot_make(made + at, err))?);
             }
             let could = check_ready_issues(state, task.company_id, &ready).await?;
             could.map_err(|(at, err)| cannot_make(made + at, err))?;
             let by = issue_creator(actor);
-            let fingerprint = wanted.fingerprint();
             let begun = store.begin_plan_split(wanted, &by).await?;
             let mut split = begun.map_err(refused)?;
-            for (at, ready) in (made..).zip(ready) {
-                if split.fingerprint != fingerprint {
-                    return Err(refused(SplitRefused::OtherTasks));
-                }
-                // Somebody else who asked for the same made it meanwhile.
-                if split.children.len() > at {
-                    continue;
-                }
-                still_runs(state, actor).await?;
-                let part = PlanPart {
-                    split: split.id,
-                    fingerprint: fingerprint.clone(),
-                    at,
-                };
-                let saved = save_issue(state, actor, ready.part_of(part)).await;
-                let now = store.plan_split(wanted).await?.map_err(refused)?;
-                split = now.ok_or_else(|| ApiError::conflict("The plan is gone"))?;
-                match saved {
-                    Ok(child) => new.push(child.id),
-                    Err(_) if split.fingerprint == fingerprint && split.children.len() > at => {}
-                    Err(why) => return Err(why),
-                }
-            }
+            ended = make_rest(state, actor, wanted, (made, ready), &mut split, &mut new).await;
             split
         }
     };
@@ -235,6 +256,7 @@ async fn make(
         let entity = ("issue", task.id);
         note_change(state, actor, task.company_id, action, entity, &details).await;
     }
+    ended?;
     Ok(Json(json!({
         "decomposition": value,
         "childIssueIds": ids,
