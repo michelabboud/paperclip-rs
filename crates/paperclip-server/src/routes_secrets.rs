@@ -3789,8 +3789,8 @@ async fn delete_my_secret(
 // mediated since Phase 21: proposer-keyed declaration
 // fallback at create, store definition-active gate at
 // approve); and
-// `proposedBy`/`target` project `{id, name}` only (Y17-6 — the
-// Rust agent row carries no icon/appearance).
+// `proposedBy`/`target` project the id, the name and the look
+// (Y17-6).
 
 const PROPOSAL_MAX_PENDING: i64 = 20;
 const PROPOSAL_MAX_PER_MINUTE: i64 = 20;

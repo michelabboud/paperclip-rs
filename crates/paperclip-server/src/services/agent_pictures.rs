@@ -112,6 +112,12 @@ impl Character {
         Self { is_dark, ..self }
     }
 
+    /// Whether it is one of the few that `Appearance::avatar_url` names.
+    pub fn is_usual(self) -> bool {
+        let is_plain = !self.is_portrait && !self.is_dark;
+        self.pose == 0 && self.size == 512 && self.scale == 1 && is_plain
+    }
+
     /// As a PNG.
     pub fn draw(self) -> Option<Vec<u8>> {
         let class = CLASSES.iter().position(|most| self.size <= *most)?;

@@ -657,7 +657,7 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             }
             // The drawn characters of agents (P31), which are the same
             // everywhere and say nothing of anybody.
-            if *method == Method::GET
+            if matches!(*method, Method::GET | Method::HEAD)
                 && let Some(rest) = path.strip_prefix("/api/agent-avatars/")
             {
                 let parts: Vec<&str> = rest.split('/').collect();
@@ -4469,6 +4469,7 @@ mod tests {
     fn drawn_characters_are_for_anybody() {
         let path = "/api/agent-avatars/cap-v1/deep-tide/rest.png";
         assert!(is_auth_exempt(&Method::GET, path));
+        assert!(is_auth_exempt(&Method::HEAD, path));
         assert!(!is_auth_exempt(&Method::PUT, path));
         for other in [
             "/api/agent-avatars/",
