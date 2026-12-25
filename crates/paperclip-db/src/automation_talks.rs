@@ -287,7 +287,7 @@ impl Store {
     }
 
     /// The responsibilities of a person that a task is under.
-    pub async fn duties_over(
+    pub async fn duties_with_task(
         &self,
         company: Uuid,
         person: &str,

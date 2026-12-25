@@ -16119,11 +16119,11 @@ impl Store {
     }
 
     /// Add what was sent to the runs that still name their task, for those
-    /// who may read it. A very long one is only said to be there.
+    /// who may read it, and what each standing check found. A very long one is only said to be there.
     pub async fn add_routine_payloads(&self, runs: &mut [Value]) -> StoreResult<()> {
         for run in runs
             .iter_mut()
-            .filter(|run| run["linkedIssueId"].is_string())
+            .filter(|run| run["linkedIssueId"].is_string() || run["source"] == "heartbeat")
         {
             let row = sqlx::query(
                 "SELECT CASE WHEN LENGTH(trigger_payload) <= ? THEN trigger_payload END AS sent, \
@@ -16791,16 +16791,21 @@ impl Store {
         Ok(out)
     }
 
-    /// Distinct agents with at least one queued run (dispatcher input).
-    pub async fn agents_with_queued_runs(&self) -> StoreResult<Vec<Uuid>> {
+    /// The agents that a run waits for, each with whether all of its runs are
+    /// by its timer. Those come last, and who waits longest comes first.
+    pub async fn agents_with_queued_runs(&self) -> StoreResult<Vec<(Uuid, bool)>> {
         let rows = sqlx::query(
-            "SELECT DISTINCT agent_id FROM heartbeat_runs WHERE status = 'queued' ORDER BY agent_id",
+            "SELECT agent_id, CAST(MIN(CASE WHEN invocation_source = 'timer' THEN 1 ELSE 0 END) \
+               AS BIGINT) AS is_timer, MIN(created_at) AS since \
+             FROM heartbeat_runs WHERE status = 'queued' \
+             GROUP BY agent_id ORDER BY is_timer, since, agent_id",
         )
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            out.push(parse_uuid("agent_id", &text(row, "agent_id")?)?);
+            let agent = parse_uuid("agent_id", &text(row, "agent_id")?)?;
+            out.push((agent, int(row, "is_timer")? > 0));
         }
         Ok(out)
     }

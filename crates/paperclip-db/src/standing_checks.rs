@@ -12,6 +12,7 @@ use sqlx::any::AnyRow;
 use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
+use super::routine_offers::is_open_on;
 use super::{Store, StoreResult, fmt_time, new_id, now, opt_text, text};
 
 /// The kind of the trigger, and the source of the runs.
@@ -94,14 +95,14 @@ impl Store {
         for ids in routines.chunks(CHUNK) {
             let marks = vec!["?"; ids.len()].join(", ");
             let sql = format!(
-                "SELECT rr.routine_id, rr.triggered_at, rr.trigger_payload, \
+                "SELECT rr.routine_id, rr.triggered_at, rr.trigger_payload, rr.linked_issue_id, \
                    i.id AS issue_id, i.identifier, i.title \
                  FROM routine_runs rr LEFT JOIN issues i ON i.id = rr.linked_issue_id \
                    AND i.company_id = rr.company_id AND i.hidden_at IS NULL AND {} \
                  WHERE rr.id IN (SELECT (SELECT l.id FROM routine_runs l \
                      WHERE l.routine_id = ro.id AND l.company_id = ro.company_id \
                        AND l.source = 'heartbeat' \
-                     ORDER BY l.triggered_at DESC, l.id DESC LIMIT 1) \
+                     ORDER BY l.created_at DESC, l.id DESC LIMIT 1) \
                    FROM routines ro WHERE ro.company_id = ? AND ro.id IN ({marks}))",
                 readable.sql
             );
@@ -118,6 +119,8 @@ impl Store {
                 let payload: Value = serde_json::from_str(&payload).unwrap_or_default();
                 let acted = payload["outcome"] == "acted";
                 let issue = opt_text(&row, "issue_id")?;
+                // What it says of a task is for who may read that.
+                let is_hidden = issue.is_none() && opt_text(&row, "linked_issue_id")?.is_some();
                 let task = json!({
                     "id": issue,
                     "identifier": opt_text(&row, "identifier")?,
@@ -126,7 +129,7 @@ impl Store {
                 let last = json!({
                     "checkedAt": text(&row, "triggered_at")?,
                     "outcome": if acted { "acted" } else { "nothing_needed" },
-                    "note": payload["note"].as_str(),
+                    "note": payload["note"].as_str().filter(|_| !is_hidden),
                     "issue": issue.is_some().then_some(task),
                 });
                 found.insert(text(&row, "routine_id")?, last);
@@ -207,8 +210,14 @@ impl Store {
         .bind(at.clone())
         .execute(&mut *tx)
         .await?;
+        // Everybody in the company reads this at the routine.
+        let is_open = match report.issue {
+            Some(issue) => is_open_on(&mut tx, company, issue).await?,
+            None => true,
+        };
         let result = match (report.acted, report.note) {
-            (true, note) => format!("Acted: {}", note.unwrap_or_default()),
+            (true, Some(note)) if is_open => format!("Acted: {note}"),
+            (true, _) => "Acted".to_owned(),
             (false, _) => "Nothing needed".to_owned(),
         };
         sqlx::query(

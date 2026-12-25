@@ -11,7 +11,7 @@ use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use super::{
-    Store, StoreError, StoreResult, WakeAdmission, WakeupInput, fmt_time, json_text, now,
+    Store, StoreError, StoreResult, WakeAdmission, WakeupInput, fmt_time, int, json_text, now,
     parse_uuid, text,
 };
 
@@ -39,6 +39,15 @@ pub struct AgentTimer {
     pub company: Uuid,
     pub agent: Uuid,
     pub policy: TimerPolicy,
+    /// Its last heartbeat, else when it was made.
+    since: String,
+}
+
+impl AgentTimer {
+    /// Whether its interval is over. It is looked at again when it wakes.
+    pub fn is_due(&self, at: OffsetDateTime) -> bool {
+        self.since <= fmt_time(at - self.policy.interval)
+    }
 }
 
 /// The first of these settings that is there, under any of its names.
@@ -91,12 +100,71 @@ pub fn timer_policy(adapter: &str, settings: &Value) -> Option<TimerPolicy> {
     (!is_off).then_some(policy)
 }
 
-/// Whether the day still allows a run, and there is something to do.
+/// Whether an agent spent what it may in this month: its own limit, or one of
+/// its company, that stops it.
+async fn is_spent_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    agent: Uuid,
+    at: OffsetDateTime,
+) -> StoreResult<bool> {
+    let day = at
+        .to_offset(UtcOffset::UTC)
+        .replace_time(time::Time::MIDNIGHT);
+    let month = day - Duration::days(i64::from(day.day()) - 1);
+    // An agent has a limit of its own without a policy only from before those.
+    let limits = sqlx::query(
+        "SELECT p.scope_type, p.amount_cents FROM budget_policies p \
+         WHERE p.company_id = ? AND p.metric = 'billed_cents' AND p.window_kind = 'month' \
+           AND p.is_active = 1 AND p.hard_stop_enabled = 1 AND p.amount_cents > 0 \
+           AND ((p.scope_type = 'agent' AND p.scope_id = ?) \
+             OR (p.scope_type = 'company' AND p.scope_id = p.company_id)) \
+         UNION ALL SELECT 'agent', a.budget_monthly_cents FROM agents a \
+         WHERE a.id = ? AND a.budget_monthly_cents > 0 AND NOT EXISTS ( \
+           SELECT 1 FROM budget_policies o WHERE o.company_id = a.company_id \
+             AND o.scope_type = 'agent' AND o.scope_id = a.id \
+             AND o.metric = 'billed_cents' AND o.window_kind = 'month') \
+         UNION ALL SELECT 'company', c.budget_monthly_cents FROM companies c \
+         WHERE c.id = ? AND c.budget_monthly_cents > 0",
+    )
+    .bind(company.to_string())
+    .bind(agent.to_string())
+    .bind(agent.to_string())
+    .bind(company.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    for limit in &limits {
+        let sql = "SELECT CAST(COALESCE(SUM(amount_sub_cents), 0) AS BIGINT) FROM cost_events \
+             WHERE company_id = ? AND occurred_at >= ?";
+        let own = format!("{sql} AND agent_id = ?");
+        let is_own = text(limit, "scope_type")? == "agent";
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(if is_own {
+            own
+        } else {
+            sql.to_owned()
+        }))
+        .bind(company.to_string())
+        .bind(fmt_time(month));
+        if is_own {
+            query = query.bind(agent.to_string());
+        }
+        let spent: i64 = query.fetch_one(&mut *conn).await?;
+        if spent >= int(limit, "amount_cents")?.saturating_mul(SUB_CENTS_PER_CENT) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the budgets still allow a run, and there is something to do.
 async fn is_allowed_on(
     conn: &mut AnyConnection,
     timer: &AgentTimer,
     at: OffsetDateTime,
 ) -> StoreResult<bool> {
+    if is_spent_on(conn, timer.company, timer.agent, at).await? {
+        return Ok(false);
+    }
     let (company, agent) = (timer.company.to_string(), timer.agent.to_string());
     let day = at
         .to_offset(UtcOffset::UTC)
@@ -151,6 +219,12 @@ async fn is_allowed_on(
 }
 
 impl Store {
+    /// Whether an agent spent what it may in this month.
+    pub async fn agent_is_spent(&self, company: Uuid, agent: Uuid) -> StoreResult<bool> {
+        let mut conn = self.pool().acquire().await?;
+        is_spent_on(&mut conn, company, agent, now()).await
+    }
+
     /// The agents that wake up by themselves and take work, whether or not it
     /// is time.
     pub async fn agent_timers(&self) -> StoreResult<Vec<AgentTimer>> {
@@ -173,7 +247,8 @@ impl Store {
     async fn timers_in(&self, only: Option<Uuid>) -> StoreResult<Vec<AgentTimer>> {
         // Most agents have no timer, so the others are not looked at.
         let rows = sqlx::query(
-            "SELECT a.id, a.company_id, a.adapter_type, a.runtime_config FROM agents a \
+            "SELECT a.id, a.company_id, a.adapter_type, a.runtime_config, \
+               COALESCE(a.last_heartbeat_at, a.created_at) AS since FROM agents a \
              JOIN companies c ON c.id = a.company_id \
              WHERE c.status = 'active' AND a.lifecycle_state = 'ready' \
              AND a.runtime_config LIKE '%intervalSec%' AND a.company_id = COALESCE(?, a.company_id) \
@@ -194,11 +269,20 @@ impl Store {
                 company,
                 agent: parse_uuid("id", &text(row, "id")?)?,
                 policy,
+                since: text(row, "since")?,
             });
         }
         let mut found = Vec::new();
         for (company, timers) in by_company {
-            let working = self.working_agents(company).await?;
+            let working = match self.working_agents(company).await {
+                Ok(working) => working,
+                // The agents of other companies are not to wait for these.
+                Err(err) if only.is_none() => {
+                    tracing::error!(%company, %err, "could not look who takes work");
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let working = timers
                 .into_iter()
                 .filter(|timer| working.contains(&timer.agent));
@@ -223,7 +307,11 @@ impl Store {
         }
         let claimed = sqlx::query(
             "UPDATE agents SET last_heartbeat_at = ?, updated_at = ? \
-             WHERE id = ? AND company_id = ? AND COALESCE(last_heartbeat_at, created_at) <= ?",
+             WHERE id = ? AND company_id = ? AND COALESCE(last_heartbeat_at, created_at) <= ? \
+               AND lifecycle_state = 'ready' \
+               AND status NOT IN ('paused', 'terminated', 'pending_approval') \
+               AND EXISTS (SELECT 1 FROM companies c WHERE c.id = agents.company_id \
+                 AND c.status = 'active')",
         )
         .bind(fmt_time(at))
         .bind(fmt_time(at))

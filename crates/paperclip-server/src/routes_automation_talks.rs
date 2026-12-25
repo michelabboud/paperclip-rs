@@ -478,7 +478,9 @@ async fn propose(
         assignee_agent_id: *agent_id,
         agent_name: name,
         project_id: task.project,
-        filed_under: store.duties_over(company, &talk.person, talk.task).await?,
+        filed_under: store
+            .duties_with_task(company, &talk.person, talk.task)
+            .await?,
     };
     let made = store.propose_automation(&talk, (*agent_id, *run_id), &proposal);
     let (card, replaced) = made.await?.map_err(halted)?;

@@ -1133,7 +1133,7 @@ pub(crate) async fn create_trigger(
     }
 }
 
-async fn list_runs(
+pub(crate) async fn list_runs(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -1150,10 +1150,11 @@ async fn list_runs(
         .iter()
         .map(|run| run["linkedIssueId"].is_string())
         .collect();
+    let is_check = |run: &Value| run["source"] == STANDING_CHECK;
     let mut runs = shown(&state, &actor, company_id, runs).await?;
     // How its task goes is for readers of that, like what was sent into it.
-    for (run, named) in runs.iter_mut().zip(named) {
-        if named && run["linkedIssueId"].is_null() {
+    for (run, named) in runs.iter_mut().zip(&named) {
+        if *named && run["linkedIssueId"].is_null() && !is_check(run) {
             run["failureReason"] = Value::Null;
             if matches!(run["status"].as_str(), Some("completed" | "failed")) {
                 run["status"] = json!("issue_created");
@@ -1162,6 +1163,12 @@ async fn list_runs(
         }
     }
     state.store.add_routine_payloads(&mut runs).await?;
+    // That a check found something is for all, what it says of a task is not.
+    for (run, named) in runs.iter_mut().zip(named) {
+        if named && run["linkedIssueId"].is_null() && run["triggerPayload"].is_object() {
+            run["triggerPayload"]["note"] = Value::Null;
+        }
+    }
     Ok(Json(json!(runs)))
 }
 

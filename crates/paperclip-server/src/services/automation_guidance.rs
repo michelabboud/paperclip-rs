@@ -48,7 +48,9 @@ pub(crate) async fn for_run(
     let Some(name) = store.agent_name(&agent.to_string()).await? else {
         return Ok(None);
     };
-    let under = store.duties_over(company, &talk.person, talk.task).await?;
+    let under = store
+        .duties_with_task(company, &talk.person, talk.task)
+        .await?;
     let cards = store.automation_proposals(&talk, PROPOSALS).await?;
     let about = About {
         task: &task,

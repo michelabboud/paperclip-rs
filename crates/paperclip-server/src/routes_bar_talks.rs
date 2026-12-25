@@ -821,11 +821,15 @@ mod tests {
             assert_eq!(metric.by_agent, Some(w.writer.to_string()));
             assert_eq!(readings[0]["recordedByAgentId"], json!(w.writer));
         }
-        let notes = metrics.iter().map(|(_, readings)| &readings[0]["note"]);
-        assert_eq!(
-            notes.collect::<Vec<_>>(),
-            [&json!("Counted 50 mails"), &json!("Counted")]
-        );
+        // How each was read is kept with it.
+        let notes: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT note FROM responsibility_metric_readings WHERE note IS NOT NULL \
+             ORDER BY note",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(notes, ["Counted", "Counted 50 mails"]);
         let entries = w.entries("responsibility.bar_updated").await;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["interactionId"], json!(second));
