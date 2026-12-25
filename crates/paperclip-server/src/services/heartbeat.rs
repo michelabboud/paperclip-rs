@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
+use crate::routes_routine_offers;
 use crate::services::agent_file_copies;
 use crate::services::bar_guidance;
 use crate::services::dashboard_guidance;
@@ -1855,14 +1856,17 @@ async fn execute_heartbeat_run(
                 },
                 told => told,
             };
-            match guidance {
-                Ok(Some(guidance)) => {
-                    ctx.prompt.push_str("\n\n");
-                    ctx.prompt.push_str(&guidance);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::error!(run_id = %run.id, %err, "a run without the guidance for its task");
+            let offer = routes_routine_offers::guidance(store, run.agent_id, issue).await;
+            for guidance in [guidance, offer] {
+                match guidance {
+                    Ok(Some(guidance)) => {
+                        ctx.prompt.push_str("\n\n");
+                        ctx.prompt.push_str(&guidance);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::error!(run_id = %run.id, %err, "a run without the guidance for its task");
+                    }
                 }
             }
         }

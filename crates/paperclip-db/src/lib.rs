@@ -44,6 +44,7 @@ pub mod routine_changes;
 pub mod routine_dispatch;
 pub mod routine_env;
 pub mod routine_gates;
+pub mod routine_offers;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod secret_removal;

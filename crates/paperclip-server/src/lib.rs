@@ -100,6 +100,7 @@ pub mod routes_responsibility_metrics;
 pub mod routes_responsibility_versions;
 pub mod routes_responsibility_work;
 pub mod routes_routine_annotations;
+pub mod routes_routine_offers;
 pub mod routes_routines;
 pub mod routes_runner;
 pub mod routes_scheduler_heartbeats;
@@ -396,6 +397,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tree_control::routes())
         .merge(routes_live::routes())
         .merge(routes_runner::routes())
+        .merge(routes_routine_offers::routes())
         .merge(routes_routines::routes())
         .merge(routes_routine_annotations::routes())
         .merge(routes_auth::routes())
@@ -2837,6 +2839,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/responsibility-dashboard-versions/{id}/restore",
         &["post"],
         "Put a person's dashboard back to a saved version",
+    ),
+    (
+        "/api/issues/{id}/routine-suggestions",
+        &["post"],
+        "Offer to repeat a finished task as a routine (its agent)",
+    ),
+    (
+        "/api/issues/{id}/routine-suggestions/{interactionId}/accept",
+        &["post"],
+        "Make the routine that the agent of a task offered",
+    ),
+    (
+        "/api/issues/{id}/routine-suggestions/{interactionId}/decline",
+        &["post"],
+        "Say that a task is not to be repeated",
+    ),
+    (
+        "/api/issues/{id}/repeat-as-routine",
+        &["post"],
+        "Make a routine of a task",
     ),
     (
         "/api/responsibilities/{id}/file",

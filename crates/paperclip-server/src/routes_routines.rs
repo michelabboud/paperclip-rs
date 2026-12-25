@@ -172,7 +172,7 @@ fn routine_company(routine: &Value) -> Result<Uuid, ApiError> {
 }
 
 /// What the store names as missing is told by that name.
-fn named_missing(err: paperclip_db::StoreError) -> ApiError {
+pub(crate) fn named_missing(err: paperclip_db::StoreError) -> ApiError {
     match err {
         paperclip_db::StoreError::NotFound(what) => ApiError::not_found(what),
         other => ApiError::from(other),
@@ -586,7 +586,7 @@ fn patched_uuid(value: &Patched<String>, field: &str) -> Result<Patched<Uuid>, A
 }
 
 /// A zone as the system knows it.
-fn checked_zone(zone: &str) -> Result<String, ApiError> {
+pub(crate) fn checked_zone(zone: &str) -> Result<String, ApiError> {
     let zone = zone.trim();
     if zone.is_empty() {
         return Err(ApiError::validation("timezone must not be empty"));
@@ -1464,7 +1464,7 @@ async fn rotate_trigger_secret(
 
 /// File something done to a trigger. Changing one is filed with its
 /// routine, making, deleting or rotating one with the trigger (as in TS).
-async fn log_trigger(
+pub(crate) async fn log_trigger(
     state: &AppState,
     actor: &Actor,
     trigger: &RoutineTrigger,
@@ -1493,7 +1493,7 @@ async fn log_trigger(
     crate::routes_privacy::log_change(state, actor, company_id, action, entity, &details).await
 }
 
-async fn log_routine(
+pub(crate) async fn log_routine(
     state: &AppState,
     actor: &Actor,
     routine: &Value,
@@ -1509,7 +1509,7 @@ async fn log_routine(
 
 /// File a new revision in the company's feed (TS
 /// `logRoutineRevisionCreated`): that there is one, not what is in it.
-async fn log_revision(
+pub(crate) async fn log_revision(
     state: &AppState,
     actor: &Actor,
     routine: &Value,
@@ -1562,7 +1562,7 @@ async fn move_notes(
 /// Whether a routine may be given to this agent (TS
 /// `assertAssignableAgent`): one that takes work, under managers who are
 /// all still there.
-async fn check_assignee(
+pub(crate) async fn check_assignee(
     state: &AppState,
     company_id: Uuid,
     agent_id: Uuid,

@@ -507,6 +507,81 @@ pub(crate) async fn append_on(
         .ok_or_else(|| StoreError::NotFound(format!("routine revision {id}")))
 }
 
+/// Add a trigger to a routine. Returns it and the revision.
+pub(crate) async fn add_trigger_on(
+    conn: &mut AnyConnection,
+    company_id: Uuid,
+    routine_id: Uuid,
+    new: &NewRoutineTrigger<'_>,
+    by: &IssueCreator,
+) -> StoreResult<(RoutineTrigger, Value)> {
+    let id = new_id();
+    let stamp = fmt_time(now());
+    let person = by.user_id.clone().filter(|id| identity_stampable(id));
+    let agent = by.agent_id.map(|id| id.to_string());
+    let (company_secret, own_secret) = match &new.secret {
+        TriggerSecret::None => (None, None),
+        TriggerSecret::Company(id) => (Some(id.to_string()), None),
+        TriggerSecret::Own(secret) => (None, Some(secret.0.clone())),
+    };
+    if let Some(secret) = &company_secret {
+        // It may have gone since the caller looked.
+        let there: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM company_secrets WHERE id = ? AND company_id = ? \
+             AND scope = 'company' AND status = 'active' AND deleted_at IS NULL",
+        )
+        .bind(secret.clone())
+        .bind(company_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if there.is_none() {
+            return Err(StoreError::NotFound(format!("secret {secret}")));
+        }
+    }
+    sqlx::query(
+        "INSERT INTO routine_triggers (id, company_id, routine_id, kind, label, enabled, \
+         cron_expression, timezone, next_run_at, public_id, secret_id, \
+         own_secret_ciphertext, replay_window_sec, signing_mode, setup_pending, created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
+         created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(company_id.to_string())
+    .bind(routine_id.to_string())
+    .bind(new.kind.to_owned())
+    .bind(new.label.map(str::to_owned))
+    .bind(i64::from(!new.disabled))
+    .bind(new.cron_expression.map(str::to_owned))
+    .bind(new.timezone.map(str::to_owned))
+    .bind(new.next_run_at.map(fmt_time))
+    .bind(new.public_id.map(str::to_owned))
+    .bind(company_secret)
+    .bind(own_secret)
+    .bind(new.replay_window_sec)
+    .bind(new.signing_mode.map(str::to_owned))
+    .bind(i64::from(new.setup_pending))
+    .bind(agent.clone())
+    .bind(person.clone())
+    .bind(agent)
+    .bind(person)
+    .bind(&stamp)
+    .bind(&stamp)
+    .execute(&mut *conn)
+    .await
+    .map_err(|err| match err {
+        sqlx::Error::Database(ref db) if db.is_unique_violation() => {
+            StoreError::Conflict("public_id already exists".to_owned())
+        }
+        other => StoreError::Database(other),
+    })?;
+    let summary = format!("Created {} trigger", new.kind);
+    let revision = append_on(conn, routine_id, by, &summary).await?;
+    let trigger = trigger_on(conn, id)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("routine trigger {id}")))?;
+    Ok((trigger, revision))
+}
+
 impl Store {
     /// The newest revisions of a routine, newest first.
     pub async fn list_routine_revisions(
@@ -560,73 +635,10 @@ impl Store {
         new: &NewRoutineTrigger<'_>,
         by: &IssueCreator,
     ) -> StoreResult<(RoutineTrigger, Value)> {
-        let id = new_id();
-        let stamp = fmt_time(now());
-        let person = by.user_id.clone().filter(|id| identity_stampable(id));
-        let agent = by.agent_id.map(|id| id.to_string());
         let mut tx = self.begin_write().await?;
-        let (company_secret, own_secret) = match &new.secret {
-            TriggerSecret::None => (None, None),
-            TriggerSecret::Company(id) => (Some(id.to_string()), None),
-            TriggerSecret::Own(secret) => (None, Some(secret.0.clone())),
-        };
-        if let Some(secret) = &company_secret {
-            // It may have gone since the caller looked.
-            let there: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM company_secrets WHERE id = ? AND company_id = ? \
-                 AND scope = 'company' AND status = 'active' AND deleted_at IS NULL",
-            )
-            .bind(secret.clone())
-            .bind(company_id.to_string())
-            .fetch_optional(&mut *tx)
-            .await?;
-            if there.is_none() {
-                return Err(StoreError::NotFound(format!("secret {secret}")));
-            }
-        }
-        sqlx::query(
-            "INSERT INTO routine_triggers (id, company_id, routine_id, kind, label, enabled, \
-             cron_expression, timezone, next_run_at, public_id, secret_id, \
-             own_secret_ciphertext, replay_window_sec, signing_mode, setup_pending, created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id, \
-             created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(routine_id.to_string())
-        .bind(new.kind.to_owned())
-        .bind(new.label.map(str::to_owned))
-        .bind(i64::from(!new.disabled))
-        .bind(new.cron_expression.map(str::to_owned))
-        .bind(new.timezone.map(str::to_owned))
-        .bind(new.next_run_at.map(fmt_time))
-        .bind(new.public_id.map(str::to_owned))
-        .bind(company_secret)
-        .bind(own_secret)
-        .bind(new.replay_window_sec)
-        .bind(new.signing_mode.map(str::to_owned))
-        .bind(i64::from(new.setup_pending))
-        .bind(agent.clone())
-        .bind(person.clone())
-        .bind(agent)
-        .bind(person)
-        .bind(&stamp)
-        .bind(&stamp)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| match err {
-            sqlx::Error::Database(ref db) if db.is_unique_violation() => {
-                StoreError::Conflict("public_id already exists".to_owned())
-            }
-            other => StoreError::Database(other),
-        })?;
-        let summary = format!("Created {} trigger", new.kind);
-        let revision = append_on(&mut tx, routine_id, by, &summary).await?;
-        let trigger = trigger_on(&mut tx, id)
-            .await?
-            .ok_or_else(|| StoreError::NotFound(format!("routine trigger {id}")))?;
+        let added = add_trigger_on(&mut tx, company_id, routine_id, new, by).await?;
         tx.commit().await?;
-        Ok((trigger, revision))
+        Ok(added)
     }
 
     pub async fn get_routine_trigger(&self, id: Uuid) -> StoreResult<Option<RoutineTrigger>> {

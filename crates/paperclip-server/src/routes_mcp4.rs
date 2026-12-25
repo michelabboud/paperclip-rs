@@ -3934,11 +3934,20 @@ async fn read_interactions_for(
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         let row = interaction_from_row(row)?;
+        // To repeat a task is offered once it is done.
+        if row.kind == paperclip_db::routine_offers::OFFER
+            && row.status == "pending"
+            && !issue.status.is_terminal()
+        {
+            continue;
+        }
         // A proposal waits on when its conversation is done.
         let stays = issue.status == paperclip_domain::IssueStatus::Done
             && matches!(
                 row.kind.as_str(),
-                paperclip_db::dashboard_talks::PROPOSAL | paperclip_db::bar_talks::PROPOSAL
+                paperclip_db::dashboard_talks::PROPOSAL
+                    | paperclip_db::bar_talks::PROPOSAL
+                    | paperclip_db::routine_offers::OFFER
             );
         out.push(row.to_value(terminal_presentation && !stays));
     }
