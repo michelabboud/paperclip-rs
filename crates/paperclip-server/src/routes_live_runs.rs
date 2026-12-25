@@ -20,6 +20,7 @@ use crate::routes_core::path_uuid;
 use crate::routes_issues::{board_user_id, load_issue_by_ref};
 use crate::services::authorization::{require_read_scope, require_readable_run};
 use crate::services::live_runs::{active, execution, listed, locked, on_task};
+use crate::services::standing_tasks::report;
 use crate::services::trust_preset::agent_has_standard_trust;
 
 const MOST_RUNS: i64 = 50;
@@ -36,6 +37,10 @@ type Answer = Result<Json<Value>, ApiError>;
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/api/companies/{cid}/live-runs", get(of_company))
+        .route(
+            "/api/companies/{cid}/assigned-work-invariant",
+            get(standing_still),
+        )
         .route("/api/issues/{ref}/live-runs", get(of_task))
         .route("/api/issues/{ref}/active-run", get(active_of_task))
         .route("/api/issues/{ref}/execution", get(standing))
@@ -109,6 +114,20 @@ async fn of_company(
         }
     });
     Ok(Json(rows.collect()))
+}
+
+/// How many open tasks of agents nobody works on, of those the reader sees.
+async fn standing_still(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(company): Path<String>,
+) -> Answer {
+    actor.require_board()?;
+    let company = Uuid::parse_str(&company).map_err(|_| ApiError::resource_not_found())?;
+    actor.require_company(company)?;
+    let scope = require_read_scope(&actor)?;
+    let now = paperclip_domain::now();
+    Ok(Json(report(&state, company, &scope, now).await?))
 }
 
 async fn of_task(State(state): State<AppState>, actor: Actor, Path(task): Path<String>) -> Answer {
@@ -519,5 +538,27 @@ mod tests {
             let (state, at) = (State(w.state.clone()), Path(key.clone()));
             assert_eq!(status_of(standing(state, by.clone(), at).await), 404);
         }
+    }
+
+    #[tokio::test]
+    async fn only_people_see_how_many_tasks_stand_still() {
+        let w = World::new().await;
+        let ask = async |by: Actor, company: String| {
+            standing_still(State(w.state.clone()), by, Path(company)).await
+        };
+        let company = w.company.to_string();
+        let shown = ask(w.ann.clone(), company.clone()).await.unwrap().0;
+        assert_eq!(shown["openTasks"], 0);
+        let helper = Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: board_user_id(&w.ann),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        assert_eq!(status_of(ask(helper, company.clone()).await), 403);
+        assert_eq!(status_of(ask(Actor::None, company).await), 401);
+        let other = ask(w.ann.clone(), Uuid::now_v7().to_string()).await;
+        assert_eq!(status_of(other), 404);
     }
 }

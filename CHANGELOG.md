@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- An open task that nobody works on any more goes on: when nothing runs, is planned or
+  waits for somebody, its agent is woken again, up to five times with longer and longer
+  waits. After that a person is asked, among what waits for people. Tasks that nobody
+  touched for a week are left alone. This starts runs, which cost money, by itself;
+  `HEARTBEAT_SCHEDULER_ENABLED=false` turns it off.
+  `GET /companies/{id}/assigned-work-invariant` says how many tasks stand still and what
+  the others wait for.
 - An invited agent gets the skill that its instructions send it to
   (`GET /invites/{token}/skills/…`), and can have the server test whether it reaches an
   address on the internet (`…/test-resolution`); all answered 404. `GET /skills/available`,

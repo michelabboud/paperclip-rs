@@ -193,6 +193,10 @@ fn meaning(reason: &str) -> Option<&'static str> {
         }
         "budget_wait_retry" => "it had to wait for money that other runs held of the budget",
         "task_retry" => "somebody asks you to go on from where your last run ended",
+        "issue_continuation_needed" => {
+            "nobody worked on this task any more, though it is open. See what of it is done and \
+             go on from there. Before you end, finish it, or say on it what or whom it waits for"
+        }
         "issue_monitor_due" => {
             "the check that was scheduled for this task is due. It is not scheduled any more: \
              look at what the task waits for, then finish it or schedule the next check"

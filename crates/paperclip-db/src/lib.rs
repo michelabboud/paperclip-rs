@@ -93,6 +93,7 @@ pub mod scheduled_posts;
 pub mod secret_removal;
 pub mod sidebar_counts;
 pub mod standing_checks;
+pub mod standing_tasks;
 pub mod status_cards;
 pub mod status_reports;
 pub mod subscriptions;

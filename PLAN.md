@@ -75,6 +75,7 @@
 | [docs/plans/parity/p94-handing-cases-over.md](docs/plans/parity/p94-handing-cases-over.md) | Cases begin with a task and go with it from agent to agent until both are done | running (written 2026-12-26) |
 | [docs/plans/parity/p95-agent-commentary.md](docs/plans/parity/p95-agent-commentary.md) | Agents say what hinders them and what could be better, and people read it | running (written 2026-12-26) |
 | [docs/plans/parity/p97-skills-of-invitations.md](docs/plans/parity/p97-skills-of-invitations.md) | Part of the parity program: what an invited agent reads before it joins | running (written 2026-12-26) |
+| [docs/plans/parity/p98-tasks-that-stand-still.md](docs/plans/parity/p98-tasks-that-stand-still.md) | Part of the parity program: agents go on with open tasks that nobody works on any more, and a person is asked when that does not help | running (written 2026-12-26) |
 | [docs/plans/parity/p96-messages-at-once.md](docs/plans/parity/p96-messages-at-once.md) | A person has the waiting messages heard at once by stopping the run before them | running (written 2026-12-26) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |

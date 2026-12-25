@@ -1726,7 +1726,30 @@ pub(crate) async fn agent_me_secret_value(
             return Err(ApiError::internal(err.to_string()));
         }
     };
-    run_secrets::add(ctx.actor.run_id, &value)?;
+    if let Err(err) = run_secrets::add(ctx.actor.run_id, &value) {
+        event_failure(&mut event, "too_many_secrets");
+        record_secret_access_event(&state.store, event).await;
+        let details = json!({
+            "configPath": entry.config_path,
+            "outcome": "failure",
+            "errorCode": "too_many_secrets",
+        });
+        let filed = state.store.log_activity(
+            ctx.actor.company_id,
+            "agent",
+            &agent_id_text,
+            "secret.value.read",
+            "secret",
+            &entry.secret.id.to_string(),
+            Some(ctx.actor.agent_id),
+            Some(ctx.actor.run_id),
+            &details,
+        );
+        if let Err(err) = filed.await {
+            tracing::error!(%err, "a refused look at a secret was not filed");
+        }
+        return Err(err);
+    }
     record_secret_access_event(&state.store, event).await;
     state
         .store

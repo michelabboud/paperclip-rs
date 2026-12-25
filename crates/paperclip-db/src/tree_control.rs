@@ -837,6 +837,7 @@ pub(super) async fn news_of_task(conn: &mut AnyConnection, run: Uuid) -> StoreRe
                 | "issue_status_changed"
                 | "issue_blockers_resolved"
                 | "issue_children_completed"
+                | "issue_continuation_needed"
                 | "issue_monitor_due"
                 | "issue_monitor_recovery"
                 | "issue_monitor_recovery_issue"

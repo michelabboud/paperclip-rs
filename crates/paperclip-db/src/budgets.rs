@@ -416,8 +416,19 @@ pub(super) async fn block_on(
     agent: Option<Uuid>,
     at: OffsetDateTime,
 ) -> StoreResult<Option<Block>> {
-    let (company, agent) = (company.to_string(), agent.map(|id| id.to_string()));
-    let budgets = of_work_on(conn, &company, (agent.as_deref(), None), at).await?;
+    block_of_work_on(conn, company, (agent, None), at).await
+}
+
+/// The same for what is part of a project.
+pub(super) async fn block_of_work_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    (agent, project): (Option<Uuid>, Option<Uuid>),
+    at: OffsetDateTime,
+) -> StoreResult<Option<Block>> {
+    let [agent, project] = [agent, project].map(|id| id.map(|id| id.to_string()));
+    let whose = (agent.as_deref(), project.as_deref());
+    let budgets = of_work_on(conn, &company.to_string(), whose, at).await?;
     let over = budgets.iter().find(|(budget, used)| budget.is_over(used));
     Ok(over.map(|(budget, used)| budget.block(used)))
 }
