@@ -10,7 +10,7 @@ there is none. Until now `backupRetention` was a setting that did nothing.
 They must not read a copy, learn where it is, fill the disk so that the database stops, or lose a file that is no copy.
 
 **How.** `VACUUM INTO` writes a copy of one moment while others go on. It is checked (`PRAGMA quick_check`), compressed beside its place, saved to the disk,
-and then gets its name by a hard link, which takes no other's place. `docs/guides/database-backups.md` tells how to go back to one.
+and read once more. An empty file takes its name before it does, so that it never takes the place of another. `docs/guides/database-backups.md` tells how to go back to one.
 
 **Decisions.**
 - **BK-a** Copies end in `.sqlite.gz`, and only those are removed. The original's end in `.sql.gz` and can be in the same folder.
