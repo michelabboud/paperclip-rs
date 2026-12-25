@@ -58,7 +58,8 @@
 - Somebody can add a private repository to a single task, chosen from the
   list of those they reach at GitHub. It is fetched with their sign-in.
 - A project can be given repositories of GitHub from a list of those that
-  somebody's own sign-ins reach. The same list is there for skills, where it
+  somebody's own sign-ins reach, also when it is created, and then by their
+  addresses too. The same list is there for skills, where it
   never worked, and neither did the list of branches.
 - Somebody can let a project use their own GitHub sign-in, and take it back.
   A workspace that names a repository of GitHub and no folder is fetched by

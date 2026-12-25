@@ -30,6 +30,7 @@ use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_privacy::note_change;
+use crate::routes_project_repositories::FirstRepositories;
 use crate::services::agent_config::{masked, unmasked};
 use crate::services::authorization::{
     issue_readable, read_scope, redact_issue_references, require_readable_approval,
@@ -2064,6 +2065,7 @@ async fn create_project(
     let lead_agent_id = opt_uuid(&body, "leadAgentId")?;
     let description = opt_str(&body, "description")?;
     let policy = sent_policy(&state, &actor, cid, &body, &Value::Null).await?;
+    let repositories = FirstRepositories::sent(&state, &actor, cid, &body).await?;
     let by = IssueCreator {
         private: body_private(&body)? == Some(true),
         ..crate::services::authorization::issue_creator(&actor)
@@ -2072,6 +2074,13 @@ async fn create_project(
         .store
         .create_project_by(cid, goal_id, &name, lead_agent_id, &by)
         .await?;
+    // Here already: it stays also when one of the next steps fails.
+    let mut details = json!({ "goalId": project.goal_id });
+    if let Some(repositories) = &repositories {
+        details["repositories"] = repositories.told();
+    }
+    let entity = ("project", project.id);
+    note_change(&state, &actor, cid, "project.created", entity, &details).await;
     let project = match description {
         Some(text) => {
             state
@@ -2094,10 +2103,14 @@ async fn create_project(
             .replace_project_policy(cid, project.id, &Value::Null, policy, *agreed)
             .await?;
     }
-    let details = json!({ "goalId": project.goal_id });
-    let entity = ("project", project.id);
-    note_change(&state, &actor, cid, "project.created", entity, &details).await;
+    let workspaces = match &repositories {
+        Some(repositories) => Some(repositories.give(&state, cid, project.id).await?),
+        None => None,
+    };
     let mut value = to_json(&project)?;
+    if let Some(workspaces) = workspaces {
+        value["workspaces"] = json!(workspaces);
+    }
     if policy.is_some() {
         value["executionWorkspacePolicy"] =
             workspace_policy::shown(policy.as_ref().map(|(policy, _)| policy));
