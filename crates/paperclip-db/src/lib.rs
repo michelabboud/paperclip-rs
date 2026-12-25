@@ -36,8 +36,11 @@ pub mod routine_gates;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod secret_removal;
+pub mod inbox_agents;
+pub mod managed_agent_profiles;
 pub mod status_cards;
 pub mod summary_slots;
+pub mod workflows;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
@@ -630,6 +633,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0135_status_cards",
         include_str!("../migrations/0135_status_cards.sql"),
+    ),
+    (
+        "0136_workflows",
+        include_str!("../migrations/0136_workflows.sql"),
+    ),
+    (
+        "0137_user_inbox_agent_policies",
+        include_str!("../migrations/0137_user_inbox_agent_policies.sql"),
+    ),
+    (
+        "0138_managed_agent_profiles",
+        include_str!("../migrations/0138_managed_agent_profiles.sql"),
     ),
 ];
 
@@ -25853,6 +25868,10 @@ impl Store {
                 return Ok(true);
             }
         }
+        let profile = managed_agent_profiles::profile_with_secret_on(conn, company_id, secret_id);
+        if profile.await?.is_some() {
+            return Ok(true);
+        }
         let binding = match exclude_connection_id {
             Some(excluded) => {
                 sqlx::query_scalar::<_, i64>(
@@ -28431,10 +28450,9 @@ impl Store {
     /// (cancel classify exclusivity leg): secret bindings from
     /// other targets, other connections' / other connections'
     /// grants' credential refs, routine triggers, and secret
-    /// proposals. A refs JSON that fails to parse marks every
-    /// candidate referenced (fail retained). Rust has no
-    /// `managed_agent_profiles` table, so that TS consumer is
-    /// not consulted.
+    /// proposals, and managed agent profiles. A refs JSON that
+    /// fails to parse marks every candidate referenced (fail
+    /// retained).
     pub async fn secret_ids_referenced_elsewhere(
         &self,
         company_id: Uuid,
@@ -28484,6 +28502,13 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
             if proposals.unwrap_or(0) > 0 {
+                referenced.insert(secret_id.clone());
+            }
+            let mut conn = self.pool.acquire().await?;
+            let profile = managed_agent_profiles::profile_with_secret_on(
+                &mut conn, company_id, secret_id,
+            );
+            if profile.await?.is_some() {
                 referenced.insert(secret_id.clone());
             }
         }
@@ -32066,20 +32091,9 @@ impl Store {
         company_id: Uuid,
         issue_id: Uuid,
         user_id: &str,
-        actor_type: &str,
-        actor_agent_id: Option<Uuid>,
-        actor_run_id: Option<Uuid>,
+        by: &inbox_agents::InboxKeeper,
     ) -> StoreResult<Value> {
-        match actor_type {
-            "user" if actor_agent_id.is_none() && actor_run_id.is_none() => {}
-            "agent" if actor_agent_id.is_some() && actor_run_id.is_some() => {}
-            _ => {
-                return Err(p13_invalid(
-                    "archivedByActorType",
-                    "user archives carry no agent/run ids; agent archives require both",
-                ));
-            }
-        }
+        let actor_type = if by.agent.is_some() { "agent" } else { "user" };
         self.p13_require_issue_company(company_id, issue_id).await?;
         let stamp = fmt_time(now());
         let mut tx = self.begin_write().await?;
@@ -32101,8 +32115,8 @@ impl Store {
         .bind(issue_id.to_string())
         .bind(user_id)
         .bind(actor_type)
-        .bind(actor_agent_id.map(|u| u.to_string()))
-        .bind(actor_run_id.map(|u| u.to_string()))
+        .bind(by.agent.map(|u| u.to_string()))
+        .bind(by.run.map(|u| u.to_string()))
         .bind(&stamp)
         .bind(&stamp)
         .bind(&stamp)
@@ -32120,19 +32134,8 @@ impl Store {
         .await?
         .ok_or_else(|| StoreError::NotFound("inbox archive vanished".to_owned()))?;
         let value = inbox_archive_from(&row)?;
-        Self::p13_log_presence(
-            conn,
-            company_id,
-            user_id,
-            "issue.inbox_archived",
-            issue_id,
-            &serde_json::json!({
-                "userId": user_id,
-                "archivedByActorType": actor_type,
-            }),
-            &stamp,
-        )
-        .await?;
+        self.log_inbox_on(conn, company_id, user_id, by, "issue.inbox_archived", issue_id)
+            .await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -32145,6 +32148,7 @@ impl Store {
         company_id: Uuid,
         issue_id: Uuid,
         user_id: &str,
+        by: &inbox_agents::InboxKeeper,
     ) -> StoreResult<Option<Value>> {
         let mut tx = self.begin_write().await?;
         let conn = &mut *tx;
@@ -32170,17 +32174,8 @@ impl Store {
         .bind(user_id)
         .execute(&mut *conn)
         .await?;
-        let stamp = fmt_time(now());
-        Self::p13_log_presence(
-            conn,
-            company_id,
-            user_id,
-            "issue.inbox_unarchived",
-            issue_id,
-            &serde_json::json!({ "userId": user_id }),
-            &stamp,
-        )
-        .await?;
+        self.log_inbox_on(conn, company_id, user_id, by, "issue.inbox_unarchived", issue_id)
+            .await?;
         tx.commit().await?;
         Ok(Some(value))
     }

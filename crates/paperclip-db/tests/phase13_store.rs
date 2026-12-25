@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 135);
+        assert_eq!(versions.len(), 138);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -381,6 +381,9 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[132], "0133_built_in_agents");
         assert_eq!(versions[133], "0134_summary_slots");
         assert_eq!(versions[134], "0135_status_cards");
+        assert_eq!(versions[135], "0136_workflows");
+        assert_eq!(versions[136], "0137_user_inbox_agent_policies");
+        assert_eq!(versions[137], "0138_managed_agent_profiles");
     });
 }
 
@@ -989,37 +992,21 @@ fn issue_presence_read_monotonic_and_inbox_archive_shapes() {
                 .is_none()
         );
         // Archive actor shapes.
-        let bad_actor = store
-            .archive_inbox(
-                company.id,
-                issue.id,
-                "user-1",
-                "agent",
-                Some(agent.id),
-                None,
-            )
-            .await
-            .expect_err("agent archive without run");
-        assert!(
-            matches!(bad_actor, StoreError::InvalidData(_, _)),
-            "{bad_actor:?}"
-        );
+        let person = paperclip_db::inbox_agents::InboxKeeper::default();
         let archived = store
-            .archive_inbox(company.id, issue.id, "user-1", "user", None, None)
+            .archive_inbox(company.id, issue.id, "user-1", &person)
             .await
             .expect("archive user");
         assert_eq!(archived["archivedByActorType"], json!("user"));
         assert_eq!(archived["archivedByAgentId"], Value::Null);
         let run_id = seed_run(&store, company.id, agent.id, Some(issue.id), STAMP).await;
+        let helper = paperclip_db::inbox_agents::InboxKeeper {
+            agent: Some(agent.id),
+            run: Some(run_id),
+            allowed_by: Some("open".to_owned()),
+        };
         let rearchived = store
-            .archive_inbox(
-                company.id,
-                issue.id,
-                "user-1",
-                "agent",
-                Some(agent.id),
-                Some(run_id),
-            )
+            .archive_inbox(company.id, issue.id, "user-1", &helper)
             .await
             .expect("re-archive agent");
         assert_eq!(rearchived["id"], archived["id"]);
@@ -1027,14 +1014,14 @@ fn issue_presence_read_monotonic_and_inbox_archive_shapes() {
         assert_eq!(rearchived["archivedByAgentId"], json!(agent.id.to_string()));
         assert_eq!(rearchived["archivedByRunId"], json!(run_id.to_string()));
         let unarchived = store
-            .unarchive_inbox(company.id, issue.id, "user-1")
+            .unarchive_inbox(company.id, issue.id, "user-1", &person)
             .await
             .expect("unarchive")
             .expect("row");
         assert_eq!(unarchived["id"], archived["id"]);
         assert!(
             store
-                .unarchive_inbox(company.id, issue.id, "user-1")
+                .unarchive_inbox(company.id, issue.id, "user-1", &person)
                 .await
                 .expect("unarchive again")
                 .is_none()

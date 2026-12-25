@@ -58,7 +58,7 @@ fn validation(message: &str) -> ApiError {
 /// Company fence first (404 for bad, missing or inaccessible
 /// companies), then board admission; writes also run the viewer
 /// read-only check.
-async fn gate(state: &AppState, actor: &Actor, cid: &str, write: bool) -> Result<Uuid, ApiError> {
+pub(crate) async fn gate(state: &AppState, actor: &Actor, cid: &str, write: bool) -> Result<Uuid, ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
@@ -147,7 +147,7 @@ async fn save_profile(
 /// True when the text carries credential-shaped material: the
 /// redactor would change it, or it matches a known secret-token
 /// shape. The fixed public model literal is exempt.
-fn has_credential_shape(value: &str) -> bool {
+pub(crate) fn has_credential_shape(value: &str) -> bool {
     if value == "global.anthropic.claude-sonnet-4-6" {
         return false;
     }
@@ -206,7 +206,7 @@ fn run_after(value: &str, prefix: &str, min: usize, accept: impl Fn(char) -> boo
 
 // -- input validation ----------------------------------------------------------
 
-fn name_field(object: &Map<String, Value>, key: &str, label: &str) -> Result<String, ApiError> {
+pub(crate) fn name_field(object: &Map<String, Value>, key: &str, label: &str) -> Result<String, ApiError> {
     let Some(Value::String(text)) = object.get(key) else {
         return Err(validation(label));
     };
@@ -422,7 +422,7 @@ fn qualification_revision(input: &PutRemoteAgentProfile) -> Result<Option<String
     Ok(Some(format!("sha256:{}", crate::auth::sha256_hex(&text))))
 }
 
-fn sort_value(value: &Value) -> Value {
+pub(crate) fn sort_value(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
