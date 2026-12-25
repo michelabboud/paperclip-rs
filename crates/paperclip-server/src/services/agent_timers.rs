@@ -237,9 +237,9 @@ mod tests {
         let store = &w.state.store;
         let at = paperclip_db::fmt_time(now());
         w.run(
-            "INSERT INTO cost_events (id, company_id, provider, model, amount_sub_cents, \
-             occurred_at, created_at) VALUES ('c', ?, 'p', 'm', 10000000, ?, ?)",
-            &[&w.company.to_string(), &at, &at],
+            "INSERT INTO cost_events (id, company_id, agent_id, provider, model, \
+             amount_sub_cents, occurred_at, created_at) VALUES ('c', ?, ?, 'p', 'm', 10000000, ?, ?)",
+            &[&w.company.to_string(), &w.writer.to_string(), &at, &at],
         )
         .await;
         let limit = json!({ "scopeType": "company", "scopeId": w.company, "amountCents": 1 });
@@ -316,6 +316,11 @@ mod tests {
         w.set_timer(TEN_MINUTES).await;
         assert_eq!(w.woken().await, 1);
         let task = w.task("Sort", "todo", &w.ann, false).await;
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&w.writer.to_string(), &task.to_string()],
+        )
+        .await;
         let (source, more) = ("on_demand", json!({}));
         let asked = store.enqueue_wakeup(
             w.company,
