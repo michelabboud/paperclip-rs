@@ -74,7 +74,9 @@ impl Above {
 #[derive(Debug, Default)]
 pub struct Before {
     known: HashMap<String, usize>,
-    places: Vec<usize>,
+    places: Vec<i64>,
+    /// The first and the last place that is taken.
+    ends: (i64, i64),
     later: Vec<Vec<usize>>,
     earlier: Vec<Vec<usize>>,
     links: HashSet<(usize, usize)>,
@@ -82,13 +84,22 @@ pub struct Before {
 }
 
 impl Before {
-    fn number(&mut self, of: &str) -> usize {
+    /// What is new gets a place at one end. There its first link leads the right
+    /// way, also when a long chain is told from its end.
+    fn number(&mut self, of: &str, is_first: bool) -> usize {
         if let Some(number) = self.known.get(of) {
             return *number;
         }
         let number = self.places.len();
         self.known.insert(of.to_owned(), number);
-        self.places.push(number);
+        let place = if is_first {
+            self.ends.0 -= 1;
+            self.ends.0
+        } else {
+            self.ends.1 += 1;
+            self.ends.1
+        };
+        self.places.push(place);
         self.later.push(Vec::new());
         self.earlier.push(Vec::new());
         number
@@ -100,7 +111,7 @@ impl Before {
         &self,
         from: usize,
         links: &[Vec<usize>],
-        fits: impl Fn(usize) -> bool,
+        fits: impl Fn(i64) -> bool,
         steps: &mut usize,
     ) -> StoreResult<Vec<usize>> {
         let mut seen = HashSet::from([from]);
@@ -128,7 +139,7 @@ impl Before {
     /// Say that one comes before another. False when the other already comes
     /// before it.
     pub fn put(&mut self, first: &str, then: &str) -> StoreResult<bool> {
-        let (first, then) = (self.number(first), self.number(then));
+        let (first, then) = (self.number(first, true), self.number(then, false));
         if first == then {
             return Ok(false);
         }
@@ -202,6 +213,12 @@ mod tests {
             assert!(long.put(&at.to_string(), &(at + 1).to_string()).unwrap());
         }
         assert!(!long.put("20000", "0").unwrap());
+        let mut long = Before::default();
+        for at in 0..20_000 {
+            assert!(long.put(&at.to_string(), &(at + 1).to_string()).unwrap());
+        }
+        assert!(!long.put("20000", "0").unwrap());
+        assert!(long.steps < 100_000);
     }
 
     /// The same as following all links each time.
