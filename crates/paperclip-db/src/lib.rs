@@ -35,6 +35,7 @@ pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
 mod cost_corrections;
+mod cost_reports;
 pub mod dashboard_talks;
 pub mod database_copies;
 pub mod decision_history;
@@ -13470,35 +13471,6 @@ impl Store {
         Ok(event.id)
     }
 
-    pub async fn cost_summary(&self, company_id: Uuid) -> StoreResult<Value> {
-        let total_row = sqlx::query(
-            "SELECT COALESCE(SUM(amount_sub_cents), 0) AS total FROM cost_events WHERE company_id = ?",
-        )
-        .bind(company_id.to_string())
-        .fetch_one(&self.pool)
-        .await?;
-        let total = int(&total_row, "total")?;
-        let by_agent = sqlx::query(
-            "SELECT agent_id, COALESCE(SUM(amount_sub_cents), 0) AS total FROM cost_events \
-             WHERE company_id = ? GROUP BY agent_id ORDER BY total DESC",
-        )
-        .bind(company_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-        let mut agents = Vec::new();
-        for row in &by_agent {
-            agents.push(serde_json::json!({
-                "agentId": opt_text(row, "agent_id")?,
-                "amountSubCents": int(row, "total")?,
-            }));
-        }
-        Ok(serde_json::json!({
-            "companyId": company_id.to_string(),
-            "totalAmountSubCents": total,
-            "byAgent": agents,
-        }))
-    }
-
     pub async fn spent_this_month(&self, company_id: Uuid) -> StoreResult<i64> {
         let stamp = now();
         let month_start = format!(
@@ -13518,8 +13490,7 @@ impl Store {
 
     // -- budget breakdowns Tier B1 (Phase 9 contract section 8.3) ---------
     //
-    // Additive reads over `cost_events`; the legacy `cost_summary`
-    // shape above is unchanged. Money rows carry the i64 sub-cent
+    // Reads over `cost_events`; more are in `cost_reports`. Money rows carry the i64 sub-cent
     // sum plus the pinned exact rendering (`spendCentsExact`, 7
     // fractional digits) and its f64 display parse (`spendCents`).
     // Range bounds arrive as RFC3339 strings (route layer owns the
@@ -13581,119 +13552,8 @@ impl Store {
                 "cachedInputTokens": int(row, "cached_tokens")?,
                 "outputTokens": int(row, "output_tokens")?,
                 "amountSubCents": amount,
-                "spendCentsExact": cost_exact_cents(amount),
-                "spendCents": cost_spend_cents(amount),
-            }));
-        }
-        Ok(out)
-    }
-
-    pub async fn costs_by_provider(
-        &self,
-        company_id: Uuid,
-        from: Option<&str>,
-        to: Option<&str>,
-    ) -> StoreResult<Vec<Value>> {
-        let (from, to) = cost_range_bounds(from, to)?;
-        let rows = sqlx::query(
-            "SELECT ce.provider AS provider, ce.biller AS biller, ce.billing_type AS billing_type, ce.model AS model, \
-             COUNT(*) AS event_count, \
-             COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
-             COALESCE(SUM(CASE WHEN ce.cost_status = 'unpriced' AND ce.billing_type <> 'subscription_included' THEN 1 ELSE 0 END), 0) AS unpriced_count, \
-             COALESCE(SUM(CASE WHEN ce.receipt_hash IS NULL AND ce.provider = 'openai' \
-             AND ce.model NOT LIKE 'openai/_%' \
-             THEN CASE WHEN ce.input_tokens - ce.cached_input_tokens < 0 THEN 0 \
-             ELSE ce.input_tokens - ce.cached_input_tokens END ELSE ce.input_tokens END), 0) AS input_tokens, \
-             COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_tokens, \
-             COALESCE(SUM(ce.output_tokens), 0) AS output_tokens, \
-             COUNT(DISTINCT CASE WHEN ce.billing_type = 'metered_api' THEN ce.heartbeat_run_id END) AS api_runs, \
-             COUNT(DISTINCT CASE WHEN ce.billing_type IN ('subscription_included', 'subscription_overage') THEN ce.heartbeat_run_id END) AS sub_runs, \
-             COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
-             FROM cost_events ce \
-             WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
-             GROUP BY ce.provider, ce.biller, ce.billing_type, ce.model \
-             ORDER BY amount DESC, ce.provider ASC, ce.biller ASC, ce.billing_type ASC, ce.model ASC",
-        )
-        .bind(company_id.to_string())
-        .bind(from.clone())
-        .bind(from)
-        .bind(to.clone())
-        .bind(to)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let amount = int(row, "amount")?;
-            out.push(serde_json::json!({
-                "provider": text(row, "provider")?,
-                "biller": text(row, "biller")?,
-                "billingType": text(row, "billing_type")?,
-                "model": text(row, "model")?,
-                "eventCount": int(row, "event_count")?,
-                "estimatedEventCount": int(row, "estimated_count")?,
-                "unpricedEventCount": int(row, "unpriced_count")?,
-                "inputTokens": int(row, "input_tokens")?,
-                "cachedInputTokens": int(row, "cached_tokens")?,
-                "outputTokens": int(row, "output_tokens")?,
-                "apiRunCount": int(row, "api_runs")?,
-                "subscriptionRunCount": int(row, "sub_runs")?,
-                "amountSubCents": amount,
-                "spendCentsExact": cost_exact_cents(amount),
-                "spendCents": cost_spend_cents(amount),
-            }));
-        }
-        Ok(out)
-    }
-
-    pub async fn costs_by_biller(
-        &self,
-        company_id: Uuid,
-        from: Option<&str>,
-        to: Option<&str>,
-    ) -> StoreResult<Vec<Value>> {
-        let (from, to) = cost_range_bounds(from, to)?;
-        let rows = sqlx::query(
-            "SELECT ce.biller AS biller, COUNT(*) AS event_count, \
-             COALESCE(SUM(CASE WHEN ce.cost_status = 'estimated' THEN 1 ELSE 0 END), 0) AS estimated_count, \
-             COALESCE(SUM(CASE WHEN ce.cost_status = 'unpriced' AND ce.billing_type <> 'subscription_included' THEN 1 ELSE 0 END), 0) AS unpriced_count, \
-             COALESCE(SUM(CASE WHEN ce.receipt_hash IS NULL AND ce.provider = 'openai' \
-             AND ce.model NOT LIKE 'openai/_%' \
-             THEN CASE WHEN ce.input_tokens - ce.cached_input_tokens < 0 THEN 0 \
-             ELSE ce.input_tokens - ce.cached_input_tokens END ELSE ce.input_tokens END), 0) AS input_tokens, \
-             COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_tokens, \
-             COALESCE(SUM(ce.output_tokens), 0) AS output_tokens, \
-             COUNT(DISTINCT CASE WHEN ce.billing_type = 'metered_api' THEN ce.heartbeat_run_id END) AS api_runs, \
-             COUNT(DISTINCT CASE WHEN ce.billing_type IN ('subscription_included', 'subscription_overage') THEN ce.heartbeat_run_id END) AS sub_runs, \
-             COUNT(DISTINCT ce.provider) AS provider_count, \
-             COUNT(DISTINCT ce.model) AS model_count, \
-             COALESCE(SUM(ce.amount_sub_cents), 0) AS amount \
-             FROM cost_events ce \
-             WHERE ce.company_id = ? AND (? IS NULL OR ce.occurred_at >= ?) AND (? IS NULL OR ce.occurred_at <= ?) \
-             GROUP BY ce.biller ORDER BY amount DESC, ce.biller ASC",
-        )
-        .bind(company_id.to_string())
-        .bind(from.clone())
-        .bind(from)
-        .bind(to.clone())
-        .bind(to)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let amount = int(row, "amount")?;
-            out.push(serde_json::json!({
-                "biller": text(row, "biller")?,
-                "eventCount": int(row, "event_count")?,
-                "estimatedEventCount": int(row, "estimated_count")?,
-                "unpricedEventCount": int(row, "unpriced_count")?,
-                "inputTokens": int(row, "input_tokens")?,
-                "cachedInputTokens": int(row, "cached_tokens")?,
-                "outputTokens": int(row, "output_tokens")?,
-                "apiRunCount": int(row, "api_runs")?,
-                "subscriptionRunCount": int(row, "sub_runs")?,
-                "providerCount": int(row, "provider_count")?,
-                "modelCount": int(row, "model_count")?,
-                "amountSubCents": amount,
+                "costCents": cost_spend_cents(amount),
+                "costCentsExact": cost_exact_cents(amount),
                 "spendCentsExact": cost_exact_cents(amount),
                 "spendCents": cost_spend_cents(amount),
             }));
@@ -13753,6 +13613,8 @@ impl Store {
                 "cachedInputTokens": int(row, "cached_tokens")?,
                 "outputTokens": int(row, "output_tokens")?,
                 "amountSubCents": amount,
+                "costCents": cost_spend_cents(amount),
+                "costCentsExact": cost_exact_cents(amount),
                 "spendCentsExact": cost_exact_cents(amount),
                 "spendCents": cost_spend_cents(amount),
             }));
@@ -13799,6 +13661,8 @@ impl Store {
                     "cachedInputTokens": int(row, "cached_tokens")?,
                     "outputTokens": int(row, "output_tokens")?,
                     "amountSubCents": amount,
+                    "costCents": cost_spend_cents(amount),
+                    "costCentsExact": cost_exact_cents(amount),
                     "spendCentsExact": cost_exact_cents(amount),
                     "spendCents": cost_spend_cents(amount),
                 }));
@@ -13836,6 +13700,8 @@ impl Store {
             "cachedInputTokens": int(&row, "cached_tokens")?,
             "outputTokens": int(&row, "output_tokens")?,
             "amountSubCents": amount,
+            "costCents": cost_spend_cents(amount),
+            "costCentsExact": cost_exact_cents(amount),
             "spendCentsExact": cost_exact_cents(amount),
             "spendCents": cost_spend_cents(amount),
         }))

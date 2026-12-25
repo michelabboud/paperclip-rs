@@ -3163,14 +3163,13 @@ async fn cost_summary(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
-    let summary = state
-        .store
-        .cost_summary(cid)
-        .await
-        .map_err(ApiError::from)?;
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let period = (from.as_deref(), to.as_deref());
+    let summary = state.store.cost_summary(cid, period).await?;
     Ok(json_response(StatusCode::OK, summary))
 }
 
@@ -3178,22 +3177,14 @@ async fn costs_by_agent(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
-    let summary = state
-        .store
-        .cost_summary(cid)
-        .await
-        .map_err(ApiError::from)?;
-    let by_agent = summary
-        .get("byAgent")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    Ok(json_response(
-        StatusCode::OK,
-        json!({ "byAgent": by_agent }),
-    ))
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let period = (from.as_deref(), to.as_deref());
+    let rows = state.store.costs_by_agent(cid, period).await?;
+    Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
 async fn patch_company_budget(
@@ -3483,6 +3474,17 @@ pub(crate) fn parse_cost_limit(query: &HashMap<String, String>) -> Result<usize,
     }
 }
 
+/// How many rows of a report of costs are told: all, unless less is asked for.
+/// Those that are left out would be missing from its sums.
+fn most_costs(query: &HashMap<String, String>) -> Result<usize, ApiError> {
+    let is_said = query.get("limit").is_some_and(|raw| !raw.trim().is_empty());
+    if is_said {
+        parse_cost_limit(query)
+    } else {
+        Ok(usize::MAX)
+    }
+}
+
 /// Date bound for cost reports (W2-26): a calendar date lands at
 /// UTC midnight on either side; anything else must be RFC 3339
 /// with an offset. Failures are 400 `invalid '<field>' date`
@@ -3767,14 +3769,14 @@ async fn costs_by_agent_model(
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     require_board_company(&actor, cid)?;
-    let (from, to) = parse_cost_range(&query)?;
-    let limit = parse_cost_limit(&query)?;
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let most = most_costs(&query)?;
     let mut rows = state
         .store
         .costs_by_agent_model(cid, from.as_deref(), to.as_deref())
         .await
         .map_err(ApiError::from)?;
-    rows.truncate(limit);
+    rows.truncate(most);
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
@@ -3786,14 +3788,14 @@ async fn costs_by_provider(
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     require_board_company(&actor, cid)?;
-    let (from, to) = parse_cost_range(&query)?;
-    let limit = parse_cost_limit(&query)?;
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let most = most_costs(&query)?;
     let mut rows = state
         .store
-        .costs_by_provider(cid, from.as_deref(), to.as_deref())
+        .costs_by_provider(cid, (from.as_deref(), to.as_deref()))
         .await
         .map_err(ApiError::from)?;
-    rows.truncate(limit);
+    rows.truncate(most);
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
@@ -3805,14 +3807,14 @@ async fn costs_by_biller(
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     require_board_company(&actor, cid)?;
-    let (from, to) = parse_cost_range(&query)?;
-    let limit = parse_cost_limit(&query)?;
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let most = most_costs(&query)?;
     let mut rows = state
         .store
-        .costs_by_biller(cid, from.as_deref(), to.as_deref())
+        .costs_by_biller(cid, (from.as_deref(), to.as_deref()))
         .await
         .map_err(ApiError::from)?;
-    rows.truncate(limit);
+    rows.truncate(most);
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
@@ -3824,8 +3826,8 @@ async fn costs_by_project(
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
     require_board_company(&actor, cid)?;
-    let (from, to) = parse_cost_range(&query)?;
-    let limit = parse_cost_limit(&query)?;
+    let (from, to) = parse_cost_report_range(&query, paperclip_domain::now())?;
+    let most = most_costs(&query)?;
     let scope =
         read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
     let mut rows = state
@@ -3833,7 +3835,7 @@ async fn costs_by_project(
         .costs_by_project(cid, &scope, from.as_deref(), to.as_deref())
         .await
         .map_err(ApiError::from)?;
-    rows.truncate(limit);
+    rows.truncate(most);
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 

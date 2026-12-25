@@ -13,6 +13,9 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::model_prices::{PRICES_OF, price};
+use super::text_provider::Used;
+
 /// How often it is looked for runs that could not be booked, or were left so by
 /// a server that stopped.
 const EVERY: Duration = Duration::from_secs(60);
@@ -189,6 +192,50 @@ fn in_books(said: &str) -> &'static str {
     }
 }
 
+/// What the list prices of its maker come to for a run whose program did not say
+/// what it cost (TS `priceCodexReceipt`, `priceAnthropicReceipt`,
+/// `estimateLostReceipt`). Of one that was stopped it is the least it can be.
+/// Only for what the maker bills for by use: others have prices of their own.
+fn estimate(usage: &Value) -> Option<i64> {
+    let provider = usage["provider"].as_str()?;
+    let is_one_model = usage["usageByModel"].as_array().is_none_or(Vec::is_empty);
+    if usage["billingType"] != METERED || usage["biller"] != provider || !is_one_model {
+        return None;
+    }
+    let count = |key: &str| usage[key].as_i64().filter(|count| *count >= 0);
+    let (cached, written) = (
+        count("cachedInputTokens"),
+        count("cacheCreationInputTokens"),
+    );
+    // What is written to its cache costs twice as much, so that it has to be known.
+    if provider == "anthropic" && (cached.is_none() || written.is_none()) {
+        return None;
+    }
+    let (input, output) = (count("inputTokens")?, count("outputTokens")?);
+    let from_cache = cached.unwrap_or(0);
+    let all = input.checked_add(from_cache)?;
+    if all == 0 && output == 0 {
+        return None;
+    }
+    let used = Used {
+        input: Some(all),
+        output: Some(output),
+        from_cache,
+        to_cache: written.unwrap_or(0),
+    };
+    let sum = price(provider, usage["model"].as_str()?, used)?;
+    match usage["serviceTier"].as_str() {
+        None | Some("standard" | "default") => Some(sum),
+        Some("fast" | "priority") if provider == "openai" => sum.checked_mul(2),
+        Some(_) => None,
+    }
+}
+
+fn dollars(sub_cents: i64) -> String {
+    let (dollars, rest) = (sub_cents / 1_000_000_000, sub_cents % 1_000_000_000);
+    format!("{dollars}.{rest:09}")
+}
+
 /// Add to what an adapter reported who is billed for it and where it worked.
 pub(crate) fn complete(
     mut usage: Value,
@@ -221,8 +268,22 @@ pub(crate) fn complete(
         && usage["costUsdExact"].is_null()
         && let Some(sum) = reported_sub_cents(&usage)
     {
-        let (dollars, rest) = (sum / 1_000_000_000, sum % 1_000_000_000);
-        usage["costUsdExact"] = json!(format!("{dollars}.{rest:09}"));
+        usage["costUsdExact"] = json!(dollars(sum));
+    }
+    // Only the server says these.
+    usage["costStatus"] = Value::Null;
+    usage["pricingProvenance"] = Value::Null;
+    let said = ["costUsd", "costUsdExact", "amountSubCents", "costCents"];
+    if said.iter().all(|key| usage[*key].is_null())
+        && let Some(sum) = estimate(&usage)
+    {
+        usage["costUsdExact"] = json!(dollars(sum));
+        usage["costStatus"] = json!("estimated");
+        usage["pricingProvenance"] = json!({
+            "source": "rate_card",
+            "version": PRICES_OF,
+            "evidence": "The list prices of the provider for standard use; not an invoice",
+        });
     }
     usage["ledgerScope"] = json!({
         "issueId": issue.map(|issue| issue.id),
@@ -431,6 +492,51 @@ mod tests {
         let said = json!({ "provider": "anthropic", "costUsd": 1, "apiKeySource": "apiKeyHelper" });
         let told = complete(said, ("claude_local", &env(&[])), None);
         assert_eq!(told["billingType"], METERED);
+    }
+
+    #[test]
+    fn what_nobody_priced_is_estimated_when_its_maker_bills_for_it() {
+        let paid = env(&[("OPENAI_API_KEY", "x"), ("ANTHROPIC_API_KEY", "x")]);
+        let codex = |model: &str| {
+            json!({
+                "provider": "openai", "model": model, "inputTokens": 1_000,
+                "cachedInputTokens": 200, "outputTokens": 100, "costUsd": null,
+            })
+        };
+        let told = complete(codex("gpt-6-sol"), ("codex_local", &paid), None);
+        // 1,000 x $2, 200 x $0.2 and 100 x $10, each for a million.
+        assert_eq!(told["costUsdExact"], "0.003040000", "{told}");
+        assert_eq!(told["costStatus"], "estimated");
+        let mut fast = codex("gpt-6-sol");
+        fast["serviceTier"] = json!("fast");
+        let told = complete(fast, ("codex_local", &paid), None);
+        assert_eq!(told["costUsdExact"], "0.006080000", "{told}");
+        // A plan, a model without a price, and somebody between.
+        let other = env(&[("OPENAI_API_KEY", "x"), ("OPENAI_BASE_URL", "http://mine")]);
+        for (model, env) in [
+            ("gpt-6-sol", &env(&[])),
+            ("gpt-9", &paid),
+            ("gpt-6-sol", &other),
+        ] {
+            let told = complete(codex(model), ("codex_local", env), None);
+            assert!(told["costUsdExact"].is_null(), "{told}");
+            assert!(told["costStatus"].is_null(), "{told}");
+        }
+        // Claude says it itself, unless it was stopped.
+        let mut stopped = json!({
+            "provider": "anthropic", "model": "claude-opus-5-5", "inputTokens": 700,
+            "cacheReadInputTokens": 200, "outputTokens": 100, "costUsd": null,
+        });
+        let told = complete(stopped.clone(), ("claude_local", &paid), None);
+        assert!(told["costUsdExact"].is_null(), "{told}");
+        stopped["cacheCreationInputTokens"] = json!(300);
+        let told = complete(stopped.clone(), ("claude_local", &paid), None);
+        // 400 x $4, 200 x $0.2, 300 x $8 and 100 x $20.
+        assert_eq!(told["costUsdExact"], "0.006040000", "{told}");
+        stopped["costUsd"] = json!(1);
+        stopped["costStatus"] = json!("estimated");
+        let told = complete(stopped, ("claude_local", &paid), None);
+        assert!(told["costStatus"].is_null() && told["costUsdExact"].is_null());
     }
 
     #[test]

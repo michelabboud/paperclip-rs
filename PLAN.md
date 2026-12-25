@@ -68,6 +68,7 @@
 | [docs/plans/parity/p87-packages-from-github.md](docs/plans/parity/p87-packages-from-github.md) | Bringing in a package that is on GitHub | running (written 2026-12-25) |
 | [docs/plans/parity/p88-renewed-sign-ins.md](docs/plans/parity/p88-renewed-sign-ins.md) | Sign-ins to ChatGPT that ran out are renewed for the limits of plans | running (written 2026-12-25) |
 | [docs/plans/parity/p89-shared-accounts-in-tests.md](docs/plans/parity/p89-shared-accounts-in-tests.md) | A new agent can be tested with an account of the company | running (written 2026-12-25) |
+| [docs/plans/parity/p90-cost-reports.md](docs/plans/parity/p90-cost-reports.md) | Reports of costs say all that the pages read, and runs get list prices | running (written 2026-12-25) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |

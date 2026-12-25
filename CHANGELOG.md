@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The pages of costs show all they are made for: money, budget and tokens of each
+  agent, model and provider, for a period. Without one, a report is of this month.
+  `GET …/costs/by-agent` answers a list.
+- Runs of Codex that are paid by use, and those of Claude that were stopped, are
+  booked with an estimate from the list prices, so that budgets count them.
+- A key of a person that is only for some things tests no agent with an AI account.
 - A new agent can be tested with an AI account of the company before it is made, by
   whoever may give it that account.
 - The limits of a ChatGPT plan are shown also when no agent used it for days: the

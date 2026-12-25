@@ -649,7 +649,10 @@ fn costs_are_idempotent_by_key_and_counted_once() {
         assert_eq!(retry_id, event_id);
 
         // Summary counts the charge exactly once.
-        let summary = store.cost_summary(company.id).await.expect("cost summary");
+        let summary = store
+            .cost_summary(company.id, (None, None))
+            .await
+            .expect("cost summary");
         assert_eq!(summary["totalAmountSubCents"], json!(AMOUNT));
 
         // The charge occurred now, so it is inside this month's spend.
@@ -1782,7 +1785,7 @@ fn cost_breakdowns_group_range_and_money_pin() {
         assert_eq!(ranged_openai["spendCentsExact"], json!("1.5000000"));
 
         let by_biller = store
-            .costs_by_biller(company.id, None, None)
+            .costs_by_biller(company.id, (None, None))
             .await
             .expect("by biller");
         let acme = by_biller
@@ -1791,6 +1794,26 @@ fn cost_breakdowns_group_range_and_money_pin() {
             .expect("acme row");
         assert_eq!(acme["providerCount"], json!(2));
         assert_eq!(acme["modelCount"], json!(2));
+        assert_eq!(acme["costCents"], json!(2.7));
+        assert_eq!(acme["subscriptionInputTokens"], json!(50));
+        assert_eq!(acme["subscriptionOutputTokens"], json!(5));
+
+        // Each report comes to the same sum.
+        let whole = store.cost_summary(company.id, (None, None)).await;
+        let whole = whole.expect("summary");
+        assert_eq!(whole["spendCentsExact"], json!("3.6000000"));
+        assert_eq!(whole["eventCount"], json!(4));
+        assert_eq!(whole["estimatedEventCount"], json!(1));
+        assert_eq!(whole["pricingComplete"], json!(true));
+        let by_agent = store.costs_by_agent(company.id, (None, None)).await;
+        let by_agent = by_agent.expect("by agent");
+        assert_eq!(by_agent.len(), 1);
+        assert_eq!(by_agent[0]["agentName"], json!("Spender"));
+        assert_eq!(by_agent[0]["costCents"], whole["spendCents"]);
+        assert_eq!(by_agent[0]["inputTokens"], json!(120));
+        assert_eq!(by_agent[0]["subscriptionInputTokens"], json!(50));
+        let recent = store.costs_by_agent(company.id, (Some(&since), None)).await;
+        assert_eq!(recent.expect("ranged")[0]["costCents"], json!(2.0));
 
         let by_project = store
             .costs_by_project(

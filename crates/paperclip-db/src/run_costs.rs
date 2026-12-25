@@ -145,7 +145,11 @@ fn bill(usage: &Value, is_model: bool) -> Bill {
         biller: word(&usage["biller"]).unwrap_or_else(|| provider.clone()),
         provider,
         billing,
-        status: if is_unpriced { "unpriced" } else { "reported" },
+        status: match usage["costStatus"].as_str() {
+            _ if is_unpriced => "unpriced",
+            Some("estimated") => "estimated",
+            _ => "reported",
+        },
         parts,
     }
 }
@@ -220,6 +224,8 @@ impl Store {
             _ => opt_text(&row, "issue_id")?,
         };
         let project = word(&scope["projectId"]);
+        let pricing = usage["pricingProvenance"].as_object();
+        let pricing = pricing.map(|pricing| json!(pricing).to_string());
         let mut spent = 0_i64;
         for (key, part) in &bill.parts {
             let key = format!("heartbeat:{run}:{key}");
@@ -233,10 +239,10 @@ impl Store {
                    heartbeat_run_id, idempotency_key, receipt_hash, provider, biller, billing_type, \
                    cost_status, model, input_tokens, cached_input_tokens, output_tokens, \
                    amount_sub_cents, reported_amount_sub_cents, provider_request_id, occurred_at, \
-                   created_at, subscription_id) \
+                   created_at, pricing_json, subscription_id) \
                  VALUES (?, ?, ?, (SELECT id FROM issues WHERE id = ? AND company_id = ?), \
                    (SELECT id FROM projects WHERE id = ? AND company_id = ?), \
-                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
                    (SELECT id FROM ai_subscriptions WHERE id = ? AND company_id = ?)) \
                  ON CONFLICT (company_id, idempotency_key) DO NOTHING",
             )
@@ -263,6 +269,7 @@ impl Store {
             .bind(word(&usage["providerRequestId"]))
             .bind(at.clone())
             .bind(fmt_time(now()))
+            .bind(pricing.clone())
             .bind(word(&usage["subscriptionId"]))
             .bind(company.clone())
             .execute(&mut *tx)

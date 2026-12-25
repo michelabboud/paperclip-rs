@@ -455,7 +455,7 @@ async fn cost_summary_and_dashboard_counts() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{by_agent}");
-    assert_eq!(by_agent["byAgent"][0]["amountSubCents"], 5_000_000);
+    assert_eq!(by_agent[0]["amountSubCents"], 5_000_000);
 
     let (status, dash) = send(
         router(state),
@@ -738,6 +738,30 @@ async fn budget_breakdowns_board_only_with_exact_money() {
     .await;
     assert_eq!(status, StatusCode::OK, "{by_biller}");
     assert_eq!(by_biller[0]["biller"], "openai-billing");
+    assert_eq!(by_biller[0]["costCents"], 2.0);
+
+    // The pages read these names, and a period.
+    let read = async |at: &str| {
+        let at = format!("/api/companies/{company_id}/costs/{at}");
+        let (status, told) = send(router(board_state.clone()), "GET", &at, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{at} {told}");
+        told
+    };
+    let summary = read("summary?period=all").await;
+    assert_eq!(summary["spendCents"], 2.0, "{summary}");
+    assert_eq!(summary["eventCount"], 2, "{summary}");
+    assert_eq!(summary["budgetCents"], 0, "{summary}");
+    let by_agent = read("by-agent").await;
+    assert_eq!(by_agent[0]["agentId"], agent_id.to_string(), "{by_agent}");
+    assert_eq!(by_agent[0]["agentName"], agent.name, "{by_agent}");
+    assert_eq!(by_agent[0]["agentAppearance"], json!(agent.appearance));
+    assert_eq!(by_agent[0]["costCentsExact"], "2.0000000", "{by_agent}");
+    for report in ["by-agent", "by-agent-model", "by-provider", "by-project"] {
+        let all = read(report).await;
+        assert_eq!(all[0]["costCents"], 2.0, "{report} {all}");
+        let before = read(&format!("{report}?to=2020-01-01")).await;
+        assert_eq!(before, json!([]), "{report}");
+    }
 
     // Range validation: invalid period/limit fail; all+from fails.
     let (status, _) = send(
@@ -748,7 +772,7 @@ async fn budget_breakdowns_board_only_with_exact_money() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = send(
         router(board_state.clone()),
         "GET",
@@ -757,7 +781,7 @@ async fn budget_breakdowns_board_only_with_exact_money() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = send(
         router(board_state.clone()),
         "GET",

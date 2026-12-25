@@ -558,10 +558,11 @@ struct ClaudeParser {
     session_id: Option<String>,
     init_model: Option<String>,
     key_source: Option<&'static str>,
-    /// Per `message.id` max usage `(input, cached, output)` (upstream
+    /// Per `message.id` max usage `(input, cached, output, written)`, where what
+    /// was written to the cache is part of the input (upstream
     /// dedupes repeated assistant events for the same message by max).
-    message_usage: HashMap<String, (u64, u64, u64)>,
-    observed: (u64, u64, u64),
+    message_usage: HashMap<String, (u64, u64, u64, u64)>,
+    observed: (u64, u64, u64, u64),
     anonymous: u64,
     final_result: Option<FinalResultSummary>,
     final_text_seen: bool,
@@ -583,7 +584,7 @@ impl ClaudeParser {
             init_model: None,
             key_source: None,
             message_usage: HashMap::new(),
-            observed: (0, 0, 0),
+            observed: (0, 0, 0, 0),
             anonymous: 0,
             final_result: None,
             final_text_seen: false,
@@ -632,6 +633,7 @@ impl LineParser for ClaudeParser {
                         tok(usage, "input_tokens") + tok(usage, "cache_creation_input_tokens"),
                         tok(usage, "cache_read_input_tokens"),
                         tok(usage, "output_tokens"),
+                        tok(usage, "cache_creation_input_tokens"),
                     );
                     let id = {
                         let raw = str_field(message, "id").trim();
@@ -643,11 +645,17 @@ impl LineParser for ClaudeParser {
                             raw.to_owned()
                         }
                     };
-                    let prev = self.message_usage.get(&id).copied().unwrap_or((0, 0, 0));
-                    let merged = (prev.0.max(next.0), prev.1.max(next.1), prev.2.max(next.2));
+                    let prev = self.message_usage.get(&id).copied().unwrap_or_default();
+                    let merged = (
+                        prev.0.max(next.0),
+                        prev.1.max(next.1),
+                        prev.2.max(next.2),
+                        prev.3.max(next.3),
+                    );
                     self.observed.0 += merged.0.saturating_sub(prev.0);
                     self.observed.1 += merged.1.saturating_sub(prev.1);
                     self.observed.2 += merged.2.saturating_sub(prev.2);
+                    self.observed.3 += merged.3.saturating_sub(prev.3);
                     self.message_usage.insert(id, merged);
                 }
                 if let Some(Value::Array(content)) = message.get("content") {
@@ -758,6 +766,7 @@ impl ClaudeParser {
         fields.input_tokens = Some(self.observed.0);
         fields.cache_read_input_tokens = Some(self.observed.1);
         fields.output_tokens = Some(self.observed.2);
+        fields.cache_creation_input_tokens = Some(self.observed.3);
     }
 }
 
@@ -1068,6 +1077,7 @@ mod tests {
         let usage = out.usage.unwrap();
         // m1 max-dedupe (17,2,9) + m2 (1,0,2).
         assert_eq!(usage["inputTokens"], json!(18));
+        assert_eq!(usage["cacheCreationInputTokens"], json!(5));
         assert_eq!(usage["cacheReadInputTokens"], json!(2));
         assert_eq!(usage["outputTokens"], json!(11));
         assert_eq!(usage["costUsd"], Value::Null);

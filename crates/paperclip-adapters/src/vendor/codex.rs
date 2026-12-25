@@ -485,6 +485,12 @@ impl Adapter for CodexAdapter {
         {
             run.parse.error = Some(message);
         }
+        // That costs more.
+        if cfg.fast_mode_applied()
+            && let Some(usage) = &mut run.parse.usage
+        {
+            usage["serviceTier"] = json!("fast");
+        }
         if let Some(meta) = &run.parse.meta {
             let _ = events.send(AdapterEvent::Meta(meta.clone())).await;
         }

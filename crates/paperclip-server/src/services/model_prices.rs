@@ -7,6 +7,9 @@
 
 use super::text_provider::Used;
 
+/// When these were the prices.
+pub const PRICES_OF: &str = "openai-2026-09-30, anthropic-2026-12-03";
+
 /// For each token, in the smallest unit of money here: reading, reading from
 /// the cache, writing to the cache, writing. A dollar for a million tokens is
 /// 1,000 of these for one.

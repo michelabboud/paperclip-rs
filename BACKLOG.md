@@ -162,7 +162,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Activity log · The rule who may read it uses `INSTR`, which PostgreSQL does not have (`resource_visibility.rs`). Source: review of W2-07. Status: open.
 - 2026-12-25 · Workspace files · Read the files of workspaces on other hosts and of saved ones (TS `createRemoteWorkspaceFiles`); they are only described now. Source: review of W2-10. Status: open.
 - 2026-12-25 · Workspace files · `availability` looks the workspaces of the task up again for each path. Source: review of W2-10. Status: open.
-- 2026-12-25 · Costs · `GET /companies/:id/costs/by-agent` answers only the id and the sum of each agent, as `{ byAgent }`. TS answers a list with names, looks, token counts and run counts, and takes a period. Source: review of P31. Status: open.
 - 2026-12-25 · Link previews · A GitHub sign-in that GitHub ended before its time is not renewed when a link preview is refused, as the list of repositories does (`github_renewal::Refused`). Source: review of P30. Status: open.
 - 2026-12-25 · Skills · The skills that come with Paperclip (`skills/` in TS: how to use the server, hiring, planning and others) are not put in the library of a company, so agents do not have them. Source: P17 b. Status: next.
 - 2026-12-25 · Skills · Runs do not have the approved skills of connected apps (`applyMcpConnectionSkills`), those that a task or comment names, nor those of connectors. Source: P17 b. Status: open.
@@ -208,7 +207,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Programs from outside · Changes at the addresses of the board do not tell under which name a program works, as only who it is gets that far. Source: review of P66. Status: open.
 - 2026-12-25 · Channels · That a channel was made is not told in the feed when a task is moved into a new one, or made for a part of a plan. Source: review of P66. Status: open.
 - 2026-12-25 · Backups · A server that stops while it compresses a copy ends only when that step is done, which can take longer than a supervisor waits. Source: P68 review. Status: open.
-- 2026-12-25 · Costs · Runs without a price could be estimated from lists of prices, as TS does for Claude and Codex (`anthropic-pricing.ts`, `codex-pricing.ts`). Source: P70. Status: open.
 - 2026-12-25 · Costs · No money is held back while a run works, so that several runs at once can go over a budget. TS has reservations for runs. Source: P70. Status: open.
 - 2026-12-25 · Costs · What Claude says it cost when it runs over ACP is not read (`usage_event` puts it under `cost`), so such a run is booked without a price. Source: P70 review. Status: open.
 - 2026-12-25 · Costs · Anthropic calls the address its costs are read from an old one and has `/v1/organizations/analytics/cost` for new programs. Source: P72 review. Status: open.
@@ -225,3 +223,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Import · An import into a company that is there does not change its name, description or rules, and does not replace what is in it. The preview does not say yet that agents with a program of their own (`process`, `http`) will be refused; only the import does. Source: P80. Status: open.
 - 2026-12-25 · Imports · On PostgreSQL, two requests that declare the same upload at once can have one of them fail, and different ones can leave a person with a fourth open upload. SQLite does one after the other. Source: review of P81. Status: open.
 - 2026-12-25 · Imports · When several servers share one database, the hourly look of one gives back an upload that another is just bringing in, so that this import fails and has to be tried again. Nothing comes in twice. The claim needs to say which server holds it. Source: review of P81. Status: open.
+- 2026-12-25 · AI accounts · While an agent fails again and again for another reason, the page does not renew its sign-in to ChatGPT, as each run that broke off may have left a newer one for ten minutes. Looking for its folder would be exact. Source: review of P88. Status: open.

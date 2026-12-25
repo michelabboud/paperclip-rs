@@ -720,7 +720,7 @@ async fn readable_answers_do_not_name_hidden_work() {
             ("/feedback-traces", true),
             ("/search?q=Shared", true),
             ("/inbox/mine", key == OWNER),
-            ("/costs/by-project", false),
+            ("/costs/by-project?period=all", false),
         ] {
             let (status, body) = w.send("GET", &format!("{company}{list}"), key, None).await;
             assert_eq!(status, StatusCode::OK, "{key} {list} {body}");
@@ -743,12 +743,22 @@ async fn readable_answers_do_not_name_hidden_work() {
         }
     }
     let (_, costs) = w
-        .send("GET", &format!("{company}/costs/by-project"), OWNER, None)
+        .send(
+            "GET",
+            &format!("{company}/costs/by-project?period=all"),
+            OWNER,
+            None,
+        )
         .await;
     assert_eq!(costs[0]["projectId"], Value::Null, "{costs}");
     assert_eq!(costs[0]["amountSubCents"], 500, "{costs}");
     let (_, costs) = w
-        .send("GET", &format!("{company}/costs/by-project"), ADMIN, None)
+        .send(
+            "GET",
+            &format!("{company}/costs/by-project?period=all"),
+            ADMIN,
+            None,
+        )
         .await;
     assert_eq!(costs[0]["projectName"], "Vault", "{costs}");
     // Read before the edits: a new title drops the title's mentions.

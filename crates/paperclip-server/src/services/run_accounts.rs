@@ -241,6 +241,14 @@ pub(crate) mod tests {
         person: &crate::auth::Actor,
         why: &Value,
     ) -> HeartbeatRun {
+        let run = waits_for(w, task, person, why).await;
+        let done = runs_next(w).await;
+        assert_eq!(done.id, run);
+        done
+    }
+
+    /// Have a run on this task wait to begin.
+    async fn waits_for(w: &World, task: Uuid, person: &crate::auth::Actor, why: &Value) -> Uuid {
         let (agent, text) = (w.writer.to_string(), task.to_string());
         w.run(
             "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
@@ -267,19 +275,20 @@ pub(crate) mod tests {
             &[&person, &id],
         )
         .await;
-        let done = runs_next(w).await;
-        assert_eq!(done.id, run.id);
-        done
+        run.id
     }
 
     /// Run what is queued first.
     pub(crate) async fn runs_next(w: &World) -> HeartbeatRun {
+        runs_until(w, &CancellationToken::new()).await
+    }
+
+    async fn runs_until(w: &World, on: &CancellationToken) -> HeartbeatRun {
         let store = &w.state.store;
         let host = RunHost::at(&w.state.config.paperclip_home);
         let provider = global_provider(&w.state.config).ok();
-        let (types, on) = (Registry::new(), CancellationToken::new());
-        let done =
-            run_once_with_shutdown(store, &types, w.writer, None, provider, Some(&host), &on);
+        let types = Registry::new();
+        let done = run_once_with_shutdown(store, &types, w.writer, None, provider, Some(&host), on);
         done.await.unwrap().expect("one queued run").run
     }
 
@@ -356,6 +365,41 @@ pub(crate) mod tests {
         let why = run.error.unwrap();
         assert!(why.contains("choose your personal default"), "{why}");
         assert!(!told.exists());
+    }
+
+    #[tokio::test]
+    async fn a_run_that_is_called_off_before_it_has_its_account_starts_nothing() {
+        let (w, told) = world("claude_local", TALKS).await;
+        names(&w, own("anthropic")).await;
+        let body = json!({
+            "provider": "anthropic", "method": "api_key", "name": "Mine",
+            "ownership": "personal", "apiKey": "key-of-ann", "agentIds": [w.writer],
+        });
+        let saved = post(&w.state, w.ann.clone(), w.company, body);
+        let saved = saved.await.unwrap();
+        let task = w.task("Do it", "todo", &w.ann, false).await;
+        let run = waits_for(&w, task, &w.ann, &json!({})).await;
+        // Its sign-in is just renewed.
+        let grant = saved["grantId"].as_str().unwrap();
+        let turn = super::super::plan_renewal::turn_of(grant).await;
+        let on = CancellationToken::new();
+        let owner = Owner::new(&w.state.config.paperclip_home, w.company, w.writer);
+        let folder = owner.account_of(run);
+        let stops = async {
+            let waits = async {
+                while !folder.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(20), waits);
+            waited.await.expect("it should get as far as its account");
+            on.cancel();
+        };
+        let (done, ()) = tokio::join!(runs_until(&w, &on), stops);
+        drop(turn);
+        assert_eq!(done.id, run);
+        assert_ne!(done.status, HeartbeatRunStatus::Succeeded);
+        assert!(!told.exists() && !folder.exists());
     }
 
     #[tokio::test]
@@ -679,6 +723,18 @@ pub(crate) mod tests {
         let body = json!({ "aiConnection": own("anthropic") });
         let refused = w.tests(&key, "claude_local", body).await.unwrap_err();
         assert_eq!(refused.status(), 403);
+        // Nor that of an agent that has one.
+        let body = json!({ "agentId": first });
+        let refused = w.tests(&key, "claude_local", body).await.unwrap_err();
+        assert!(refused.to_string().contains("Scoped"), "{refused}");
+        // One that is there has to have the account, also for who could give it.
+        let without = hires(&w.ann, Value::Null).await.unwrap();
+        let body = json!({ "agentId": without, "aiConnection": one(&shared, "shared") });
+        let told = w.tests(&w.ann, "claude_local", body).await.unwrap();
+        assert!(
+            told.to_string().contains("ai_connection_unavailable"),
+            "{told}"
+        );
         hires(&key, Value::Null).await.unwrap();
     }
 
