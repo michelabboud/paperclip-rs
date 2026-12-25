@@ -137,7 +137,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · W4-22 · open · When a card can be accepted by an answer in a chat, that path has to set `resolved_at`, else such a confirmation of a deletion is refused (`deletion_confirmed_by`). Source: review of W4-22.
 - 2026-12-25 · W4-22 · open · A cancelled conversation about a dashboard that is opened again gets its card back, which then can be accepted. Source: review of W4-22.
 - 2026-12-25 · W4-22 · open · An agent may take back its card on a closed task; in TS only a person may. Source: review of W4-22.
-- 2026-12-25 · W4-22 · open · A reply that a person types does not close a question card that waits (`supersedeOnUserComment`), and wakes the agent only by the separate call.
 - 2026-12-25 · W4-22 · open · A proposal can hold changes that never can all be accepted together, such as a responsibility reworded and removed. Source: review of W4-22.
 - 2026-12-25 · W4-27 · open · An agent without standard trust can be the one that reports on a responsibility. It cannot write a status, so a request to it is never answered. Source: review of W4-27.
 - 2026-12-25 · W4-27 · open · The reminder to write a status asks the store three times for each responsibility over a task. Source: review of W4-27.

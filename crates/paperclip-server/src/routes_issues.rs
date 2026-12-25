@@ -2238,7 +2238,12 @@ async fn file_comment(
 
 /// Ends the questions that were not to outlast a comment of a person. The
 /// comment is saved by then, so that a failure does not undo it.
-async fn outdate_questions(state: &AppState, actor: &Actor, issue: &Issue, comment: Uuid) {
+pub(crate) async fn outdate_questions(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    comment: Uuid,
+) {
     if !matches!(actor, Actor::Board { .. }) {
         return;
     }

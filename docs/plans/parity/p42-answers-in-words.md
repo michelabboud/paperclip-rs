@@ -23,7 +23,8 @@ as the answer, so the question does not stay open.
 **Decisions.**
 - **AW-a** The number of a conversation's session is not known of a run here. The run, the question and the answer have to be from after
   the conversation began anew.
-- **AW-b** No review of quality is bound to a question here yet (`qualityReview`). A question that has one is refused.
+- **AW-b** No review of quality is bound to a question here yet (`qualityReview`). One that has it and that only people may answer is
+  refused. Any other the agent may answer itself, so it may as well pass on what a person said.
 
 **Checks.** Tests in `routes_mcp4.rs`: a yes, whose words count, what stays on the card, options, a newer comment while it is saved. In
 `routes_issues.rs`: which questions a comment ends.
