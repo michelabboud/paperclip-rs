@@ -3393,10 +3393,6 @@ async fn prepare_import(
         // Accepted-edge state mirroring the store passes
         // (listed order; edges that would close a cycle
         // through already-accepted edges warn-and-skip).
-<<<<<<< HEAD
-        let (mut above, mut before) = (Above::default(), Before::default());
-        let mut reads = Reads::from(files, own);
-=======
         let slugs: Vec<_> = manifest_issues.iter().map(manifest_issue_slug).collect();
         let mut blocks: Vec<(&str, &str)> = Vec::new();
         for (entry, slug) in manifest_issues.iter().zip(&slugs) {
@@ -3406,8 +3402,7 @@ async fn prepare_import(
             blocks.extend(blockers.map(|blocker| (blocker, slug.as_str())));
         }
         let (mut above, mut before) = (Above::default(), Before::along(&blocks));
-        let mut reads = Reads::from(files);
->>>>>>> lane/p82-tasks-with-all-they-have
+        let mut reads = Reads::from(files, own);
         for (plan, rules) in issue_plans.iter().zip(issue_rules) {
             let slug = plan
                 .get("slug")
