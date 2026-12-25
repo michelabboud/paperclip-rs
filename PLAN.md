@@ -20,26 +20,26 @@
 | [docs/plans/parity/w2-09-case-attachments.md](docs/plans/parity/w2-09-case-attachments.md) | Files of cases | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/w2-10-workspace-files.md](docs/plans/parity/w2-10-workspace-files.md) | Looking at the files of a workspace | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p17-p18-run-log-and-sessions.md](docs/plans/parity/p17-p18-run-log-and-sessions.md) | Part of the parity program: the log of a run, and sessions that agents go on with from run to run | landed 2026-12-25 (written 2026-12-25) |
-| [docs/plans/parity/p17b-agent-skills.md](docs/plans/parity/p17b-agent-skills.md) | The skills of an agent, and giving them to its runs | running (written 2026-12-25) |
-| [docs/plans/parity/p17c-built-in-skills.md](docs/plans/parity/p17c-built-in-skills.md) | Part of the parity program: the skills that come with Paperclip in each company | running (written 2026-12-25) |
-| [docs/plans/parity/p37-task-wakes.md](docs/plans/parity/p37-task-wakes.md) | Part of the parity program: what happens to a task wakes its agent | running (written 2026-12-25) |
-| [docs/plans/parity/p38-run-prompt.md](docs/plans/parity/p38-run-prompt.md) | Part of the parity program: a run is told why it runs, what was said and what for | running (written 2026-12-25) |
-| [docs/plans/parity/p39-task-changes.md](docs/plans/parity/p39-task-changes.md) | Part of the parity program: changing a task and commenting in one call, interrupting a run, and tasks that wait for others | running (written 2026-12-25) |
-| [docs/plans/parity/p40-agents-give-work.md](docs/plans/parity/p40-agents-give-work.md) | Part of the parity program: agents make tasks for other agents and change what they handed out | running (written 2026-12-25) |
-| [docs/plans/parity/p41-task-monitors.md](docs/plans/parity/p41-task-monitors.md) | Part of the parity program: agents that look again later at what a task waits for | running (written 2026-12-25) |
-| [docs/plans/parity/p42-answers-in-words.md](docs/plans/parity/p42-answers-in-words.md) | Part of the parity program: a person answers a confirmation in a comment | running (written 2026-12-25) |
-| [docs/plans/parity/p50-runs-try-again.md](docs/plans/parity/p50-runs-try-again.md) | Part of the parity program: runs that are tried again by themselves | running (written 2026-12-25) |
-| [docs/plans/parity/p51-task-watchdog.md](docs/plans/parity/p51-task-watchdog.md) | Part of the parity program: an agent that watches a task and looks once nothing goes on there | running (written 2026-12-25) |
-| [docs/plans/parity/p52-votes.md](docs/plans/parity/p52-votes.md) | Part of the parity program: a thumb up or down on what an agent wrote | running (written 2026-12-25) |
+| [docs/plans/parity/p17b-agent-skills.md](docs/plans/parity/p17b-agent-skills.md) | The skills of an agent, and giving them to its runs | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p17c-built-in-skills.md](docs/plans/parity/p17c-built-in-skills.md) | Part of the parity program: the skills that come with Paperclip in each company | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p37-task-wakes.md](docs/plans/parity/p37-task-wakes.md) | Part of the parity program: what happens to a task wakes its agent | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p38-run-prompt.md](docs/plans/parity/p38-run-prompt.md) | Part of the parity program: a run is told why it runs, what was said and what for | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p39-task-changes.md](docs/plans/parity/p39-task-changes.md) | Part of the parity program: changing a task and commenting in one call, interrupting a run, and tasks that wait for others | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p40-agents-give-work.md](docs/plans/parity/p40-agents-give-work.md) | Part of the parity program: agents make tasks for other agents and change what they handed out | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p41-task-monitors.md](docs/plans/parity/p41-task-monitors.md) | Part of the parity program: agents that look again later at what a task waits for | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p42-answers-in-words.md](docs/plans/parity/p42-answers-in-words.md) | Part of the parity program: a person answers a confirmation in a comment | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p50-runs-try-again.md](docs/plans/parity/p50-runs-try-again.md) | Part of the parity program: runs that are tried again by themselves | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p51-task-watchdog.md](docs/plans/parity/p51-task-watchdog.md) | Part of the parity program: an agent that watches a task and looks once nothing goes on there | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p52-votes.md](docs/plans/parity/p52-votes.md) | Part of the parity program: a thumb up or down on what an agent wrote | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p53-programs-identity.md](docs/plans/parity/p53-programs-identity.md) | Programs from outside: who they are, and their keys | running (written 2026-12-25) |
 | [docs/plans/parity/p54-channels.md](docs/plans/parity/p54-channels.md) | Channels, open and private, and their members | running (written 2026-12-25) |
-| [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | running (written 2026-12-25) |
-| [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | running (written 2026-12-25) |
-| [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | running (written 2026-12-25) |
-| [docs/plans/parity/p46-agent-secrets.md](docs/plans/parity/p46-agent-secrets.md) | Part of the parity program: company secrets among the variables of an agent | running (written 2026-12-25) |
-| [docs/plans/parity/p45-setup-test.md](docs/plans/parity/p45-setup-test.md) | Part of the parity program: testing whether an agent with certain settings could work | running (written 2026-12-25) |
-| [docs/plans/parity/p44-model-lists.md](docs/plans/parity/p44-model-lists.md) | Part of the parity program: lists of the models each kind of agent can work with, and the one a local program is set to | running (written 2026-12-25) |
-| [docs/plans/parity/p43-tasks-in-progress.md](docs/plans/parity/p43-tasks-in-progress.md) | Part of the parity program: a task is in progress while an agent works on it | running (written 2026-12-25) |
+| [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p46-agent-secrets.md](docs/plans/parity/p46-agent-secrets.md) | Part of the parity program: company secrets among the variables of an agent | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p45-setup-test.md](docs/plans/parity/p45-setup-test.md) | Part of the parity program: testing whether an agent with certain settings could work | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p44-model-lists.md](docs/plans/parity/p44-model-lists.md) | Part of the parity program: lists of the models each kind of agent can work with, and the one a local program is set to | landed 2026-12-25 (written 2026-12-25) |
+| [docs/plans/parity/p43-tasks-in-progress.md](docs/plans/parity/p43-tasks-in-progress.md) | Part of the parity program: a task is in progress while an agent works on it | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p31-agent-avatars.md](docs/plans/parity/p31-agent-avatars.md) | Pictures of agents | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p24-org-chart-pictures.md](docs/plans/parity/p24-org-chart-pictures.md) | The org chart as a picture | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p30-link-previews.md](docs/plans/parity/p30-link-previews.md) | Previews of linked pull requests | landed 2026-12-25 (written 2026-12-25) |

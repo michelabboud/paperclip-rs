@@ -1,6 +1,6 @@
 # P47 · Whether programs are signed in here
 
-Status: running. Written 2026-12-25. Mode: production. TS: `GET /companies/:companyId/adapters/:type/auth-signal`,
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. TS: `GET /companies/:companyId/adapters/:type/auth-signal`,
 `GET /companies/:companyId/claude-oauth-token-status` and `POST /agents/:id/claude-login` in `routes/agents.ts`. It is the part of the
 sign-in to programs (P22) that works on the machine of the server.
 

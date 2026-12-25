@@ -1,6 +1,6 @@
 # P52 · A thumb up or down on what an agent wrote
 
-Status: running. Written 2026-12-25. Mode: production. Part of slice W2-15. TS: `POST /issues/:id/feedback-votes`, `services/feedback.ts`.
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production. Part of slice W2-15. TS: `POST /issues/:id/feedback-votes`, `services/feedback.ts`.
 
 **Goal.** People say whether a comment or a version of a document by an agent was good, and why not. What was saved could already be read (W2-16),
 but nobody could vote.

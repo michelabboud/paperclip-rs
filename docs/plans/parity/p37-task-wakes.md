@@ -1,6 +1,6 @@
 # P37 · A task wakes its agent
 
-Status: running. Written 2026-12-25. Mode: production.
+Status: landed 2026-12-25 (867f8a2). Written 2026-12-25. Mode: production.
 
 **Goal.** What happens to a task starts the agent that works on it, as in the original: nobody has to wake it by hand.
 
