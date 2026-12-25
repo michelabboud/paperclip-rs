@@ -19,6 +19,7 @@ pub mod agent_file_history;
 pub mod agent_settings;
 pub mod ai_connections;
 pub mod built_in_agents;
+pub mod decision_queues;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
@@ -645,6 +646,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0138_managed_agent_profiles",
         include_str!("../migrations/0138_managed_agent_profiles.sql"),
+    ),
+    (
+        "0139_decision_queues",
+        include_str!("../migrations/0139_decision_queues.sql"),
     ),
 ];
 
