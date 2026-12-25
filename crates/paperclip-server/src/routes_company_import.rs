@@ -23,7 +23,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::OwnedSemaphorePermit;
-use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
@@ -32,7 +31,7 @@ use crate::error::ApiError;
 use crate::routes_issues::board_user_id;
 use crate::routes_portability::{Target, bring_in, preview_of, refused, target_of};
 use crate::services::agent_files::{blocking, to_the_end};
-use crate::services::import_transfers;
+use crate::services::import_transfers::{self, Applying};
 use crate::services::package_zip::{Limits, unpack};
 
 /// Of a package that is sent as JSON, as in TS.
@@ -105,7 +104,7 @@ pub(crate) struct Sent {
     pub signature: String,
     pub room: OwnedSemaphorePermit,
     /// When it came in parts. Whoever has this holds it for the import.
-    pub transfer: Option<Uuid>,
+    pub transfer: Option<Applying>,
 }
 
 pub(crate) fn hex(digest: &[u8]) -> String {
@@ -167,7 +166,7 @@ pub(crate) async fn next<T>(comes: impl Future<Output = T>) -> Result<T, ApiErro
 }
 
 /// All that is sent, unless it is too much.
-async fn read_body(body: Body, most: usize) -> Result<Option<Vec<u8>>, ApiError> {
+pub(crate) async fn read_body(body: Body, most: usize) -> Result<Option<Vec<u8>>, ApiError> {
     let (mut all, mut comes) = (Vec::new(), body.into_data_stream());
     while let Some(some) = next(comes.next()).await? {
         let some = some.map_err(|_| ApiError::bad_request("The upload is not complete"))?;
@@ -474,7 +473,7 @@ pub(crate) async fn go_on(
         Err(told) => {
             if let Some(transfer) = sent.transfer {
                 let why = "another import of the same person was running";
-                state.store.release_import_transfer(transfer, why).await?;
+                import_transfers::settle(&state, transfer.id, Some(why)).await;
             }
             return Ok((StatusCode::CONFLICT, Json(told)).into_response());
         }
@@ -498,7 +497,9 @@ async fn bring_in_all(
     target: Target,
     sent: Sent,
 ) -> Result<Result<Value, Vec<String>>, ApiError> {
-    let transfer = sent.transfer;
+    let mut sent = sent;
+    let transfer = sent.transfer.take();
+    let id = transfer.as_ref().map(|transfer| transfer.id);
     let with = state.clone();
     let brings = async move {
         let Sent {
@@ -506,7 +507,7 @@ async fn bring_in_all(
             room: _room,
             ..
         } = sent;
-        bring_in(&with, &actor, target, &mut body, transfer).await
+        bring_in(&with, &actor, target, &mut body, id).await
     };
     let ended = to_the_end(brings).await;
     if let Some(transfer) = transfer {
@@ -515,7 +516,7 @@ async fn bring_in_all(
             Ok(Err(errors)) => Some(errors.join("; ")),
             Err(err) => Some(err.told()),
         };
-        import_transfers::settle(&state, transfer, why.as_deref()).await;
+        import_transfers::settle(&state, transfer.id, why.as_deref()).await;
     }
     ended
 }
@@ -541,6 +542,7 @@ pub(crate) mod tests {
     use axum::http::Request;
     use paperclip_domain::AgentStatus;
     use tower::ServiceExt;
+    use uuid::Uuid;
 
     use super::*;
     use crate::auth::BoardSource;

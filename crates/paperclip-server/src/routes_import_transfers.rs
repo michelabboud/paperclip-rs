@@ -3,7 +3,7 @@
 //! `routes/companies.ts`.
 
 use axum::Json;
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -21,13 +21,15 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_company_import::{
-    Asked, LARGEST_META, LONGEST_UPLOAD, Sent, go_on, hex, may_import, said_beside, show,
-    too_large, with_zip,
+    Asked, LARGEST_META, LONGEST_UPLOAD, Sent, go_on, hex, may_import, read_body, said_beside,
+    show, too_large, with_zip,
 };
 use crate::routes_issues::board_user_id;
 use crate::routes_portability::{Target, target_of};
 use crate::services::agent_files::{blocking, to_the_end};
-use crate::services::import_transfers::{expired, missing, remove, remove_part, whole, write_part};
+use crate::services::import_transfers::{
+    expired, missing, pass_over, remove, remove_part, settle, whole, write_part,
+};
 
 const MOST_PARTS: usize = 4096;
 const LARGEST_PART: i64 = 64 * 1024 * 1024;
@@ -244,15 +246,30 @@ async fn take_part(
     };
     let home = &state.config.paperclip_home;
     if !missing(home, &transfer).await?.contains(&position) {
+        let reads = tokio::time::timeout(LONGEST_UPLOAD, pass_over(part, body)).await;
+        reads.map_err(|_| ApiError::bad_request("The upload took too long"))??;
         return Ok(taken(true));
     }
     // One that failed takes parts again once it is declared again.
     if transfer.status == FAILED || !state.store.touch_import_transfer(transfer.id).await? {
         return Err(expired());
     }
+    let person = board_user_id(&actor);
+    let uploads = &state.imports.uploads;
+    let writing = uploads.write(&person, (transfer.id, position))?;
     let writes = write_part(home, transfer.id, (position, part), body);
-    let written = tokio::time::timeout(LONGEST_UPLOAD, writes).await;
-    written.map_err(|_| ApiError::bad_request("The upload took too long"))??;
+    let written = tokio::select! {
+        written = tokio::time::timeout(LONGEST_UPLOAD, writes) => written,
+        () = writing.stopped() => {
+            return Err(ApiError::conflict("The same part is being sent once more"));
+        }
+    };
+    let written = written.map_err(|_| ApiError::bad_request("The upload took too long"));
+    if let Err(err) = written.flatten() {
+        // The files go when an upload ends.
+        require_open_transfer(&own(&state, &actor, &id).await?)?;
+        return Err(err);
+    }
     let number = i64::try_from(position).unwrap_or(i64::MAX);
     if !state.store.part_of_import_came(transfer.id, number).await? {
         let now = own(&state, &actor, &id).await?;
@@ -272,11 +289,18 @@ fn lacks(missing: &[usize]) -> Response {
     (StatusCode::CONFLICT, Json(told)).into_response()
 }
 
+/// What is said beside an upload. It is only read once there is room for it.
+async fn said_in(body: Body) -> Result<Vec<u8>, ApiError> {
+    let read = tokio::time::timeout(LONGEST_UPLOAD, read_body(body, LARGEST_META)).await;
+    let read = read.map_err(|_| ApiError::bad_request("The request took too long"))??;
+    read.ok_or_else(|| ApiError::PayloadTooLarge("The request is too large".to_owned()))
+}
+
 /// What was uploaded, as if it had been sent at once.
 async fn open(
     state: &AppState,
     transfer: &ImportTransfer,
-    said: Bytes,
+    said: Vec<u8>,
     room: OwnedSemaphorePermit,
 ) -> Result<Sent, ApiError> {
     let home = &state.config.paperclip_home;
@@ -308,7 +332,7 @@ async fn preview(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
-    said: Bytes,
+    body: Body,
 ) -> Result<Response, ApiError> {
     may_import(&state, &actor)?;
     let transfer = own(&state, &actor, &id).await?;
@@ -318,6 +342,7 @@ async fn preview(
         return Ok(lacks(&missing));
     }
     let room = state.imports.room()?;
+    let said = said_in(body).await?;
     // The room stays taken for as long as something is done, also when whoever
     // asked is gone.
     let shows = async move {
@@ -333,7 +358,7 @@ async fn apply(
     actor: Actor,
     Path(id): Path<String>,
     Query(asked): Query<Asked>,
-    said: Bytes,
+    body: Body,
 ) -> Result<Response, ApiError> {
     may_import(&state, &actor)?;
     let transfer = own(&state, &actor, &id).await?;
@@ -343,24 +368,23 @@ async fn apply(
         return Ok(lacks(&missing));
     }
     let room = state.imports.room()?;
+    let said = said_in(body).await?;
     // Whoever asked may go away, and it is still given back.
     let works = async move {
+        let held = || ApiError::conflict("Import transfer apply is already in progress");
+        let applying = state.imports.uploads.apply(transfer.id).ok_or_else(held)?;
         if !state.store.claim_import_transfer(transfer.id).await? {
-            return Err(ApiError::conflict(
-                "Import transfer apply is already in progress",
-            ));
+            return Err(held());
         }
-        let (target, sent) = match prepare(&state, &actor, &transfer, said, room).await {
+        let prepared = prepare(&state, &actor, &transfer, said, room).await;
+        let (target, mut sent) = match prepared {
             Ok(prepared) => prepared,
             Err(err) => {
-                let why = err.told();
-                state
-                    .store
-                    .release_import_transfer(transfer.id, &why)
-                    .await?;
+                settle(&state, transfer.id, Some(&err.told())).await;
                 return Err(err);
             }
         };
+        sent.transfer = Some(applying);
         go_on(state, actor, target, sent, asked.is_later()).await
     };
     to_the_end(works).await
@@ -371,17 +395,18 @@ async fn prepare(
     state: &AppState,
     actor: &Actor,
     transfer: &ImportTransfer,
-    said: Bytes,
+    said: Vec<u8>,
     room: OwnedSemaphorePermit,
 ) -> Result<(Target, Sent), ApiError> {
     let mut sent = open(state, transfer, said, room).await?;
     let target = target_of(state, actor, &mut sent.body, true).await?;
-    sent.transfer = Some(transfer.id);
     Ok((target, sent))
 }
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
+
     use super::*;
     use crate::auth::BoardSource;
     use crate::routes_company_import::tests::{Server, files_in, zipped};
@@ -478,6 +503,66 @@ mod tests {
         assert_eq!(store.list_companies().await.unwrap().len(), 1);
     }
 
+    fn person(user_id: Uuid) -> Actor {
+        Actor::Board {
+            user_id,
+            source: BoardSource::Session,
+            company_scope: None,
+            instance_admin: true,
+            memberships: vec![],
+            read_only_companies: vec![],
+            read_only: false,
+            restricted_key: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn who_sends_a_part_again_stops_the_first() {
+        let server = Server::new(&[]).await;
+        let zip = zipped();
+        let (_, told) = server.sends_json("/transfers", &declaration(&zip)).await;
+        let id = told["transferId"].as_str().unwrap();
+        let begins = futures::stream::iter([Ok::<_, std::io::Error>(zip[..9].to_vec())]);
+        let body = Body::from_stream(begins.chain(futures::stream::pending()));
+        let at = Path((id.to_owned(), "0".to_owned()));
+        let first = take_part(State(server.state.clone()), person(Uuid::nil()), at, body);
+        let first = tokio::spawn(first);
+        let folder = server.home.join("import-transfers").join(id);
+        while !folder.exists() || files_in(&folder) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(puts(&server, id, 0, &zip[..SIZE]).await.0, 200);
+        let stopped = first.await.unwrap();
+        assert_eq!(stopped.unwrap_err().status().as_u16(), 409);
+        assert_eq!(files_in(&folder), 1);
+    }
+
+    #[tokio::test]
+    async fn a_large_part_comes_and_an_ended_upload_says_so() {
+        let server = Server::new(&[]).await;
+        // More than a request may have elsewhere here.
+        let large = vec![7; LARGEST_META + 1];
+        let mut ids = Vec::new();
+        for less in 0..=MOST_OPEN {
+            let part = &large[less..];
+            let said = json!({
+                "totalBytes": part.len(), "zipSha256": hash(part), "partSizeBytes": LARGEST_PART,
+                "parts": [{ "index": 0, "byteSize": part.len(), "sha256": hash(part) }],
+            });
+            let (status, told) = server.sends_json("/transfers", &said).await;
+            assert_eq!(status, 200, "{told}");
+            ids.push(told["transferId"].as_str().unwrap().to_owned());
+            // So that the first is the oldest.
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(puts(&server, &ids[1], 0, &large[1..]).await.0, 200);
+        assert_eq!(puts(&server, &ids[0], 0, &large).await.0, 410);
+        let told = server.asks("GET", &format!("/transfers/{}", ids[0]), "", "");
+        let told = told.await.1;
+        assert_eq!(told["status"], "cancelled");
+        assert_eq!(told["missingParts"], json!([0]));
+    }
+
     #[tokio::test]
     async fn it_can_go_on_after_the_request() {
         let server = Server::new(&[]).await;
@@ -501,16 +586,6 @@ mod tests {
     async fn only_whoever_began_it_finds_it() {
         let server = Server::new(&[]).await;
         let id = uploads(&server, &zipped()).await;
-        let person = |user_id: Uuid| Actor::Board {
-            user_id,
-            source: BoardSource::Session,
-            company_scope: None,
-            instance_admin: true,
-            memberships: vec![],
-            read_only_companies: vec![],
-            read_only: false,
-            restricted_key: false,
-        };
         assert!(own(&server.state, &person(Uuid::nil()), &id).await.is_ok());
         let other = own(&server.state, &person(Uuid::new_v4()), &id).await;
         assert_eq!(other.unwrap_err().status().as_u16(), 404);

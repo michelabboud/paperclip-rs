@@ -12,6 +12,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::error::ApiError;
+use crate::services::import_transfers::Uploads;
 
 /// Somebody may only come back later to see what became of it.
 const KEPT_FOR: Duration = Duration::HOUR;
@@ -38,6 +39,7 @@ pub(crate) struct ImportJobs {
     jobs: Mutex<HashMap<String, Job>>,
     room: Arc<Semaphore>,
     shown: Arc<Semaphore>,
+    pub(crate) uploads: Arc<Uploads>,
 }
 
 impl Default for ImportJobs {
@@ -46,6 +48,7 @@ impl Default for ImportJobs {
             jobs: Mutex::default(),
             room: Arc::new(Semaphore::new(AT_ONCE)),
             shown: Arc::new(Semaphore::new(SHOWN_AT_ONCE)),
+            uploads: Arc::default(),
         }
     }
 }

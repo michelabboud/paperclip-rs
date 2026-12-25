@@ -322,17 +322,46 @@ impl Store {
         Ok(())
     }
 
-    /// Give back what an import held that ended with the server. It brought
-    /// nothing in, or it would be completed. Only for the start, when none runs.
-    pub async fn release_import_transfers(&self) -> StoreResult<u64> {
+    /// Those that an import holds, or held when it ended all at once, and since
+    /// when.
+    pub async fn applying_import_transfers(&self) -> StoreResult<Vec<(Uuid, String)>> {
+        let rows =
+            sqlx::query("SELECT id, updated_at FROM import_transfers WHERE status = 'applying'")
+                .fetch_all(self.pool())
+                .await?;
+        let read = |row: &AnyRow| {
+            Ok((
+                parse_uuid("id", &text(row, "id")?)?,
+                text(row, "updated_at")?,
+            ))
+        };
+        rows.iter().map(read).collect()
+    }
+
+    /// Give back one whose import is gone. Not when another took it since then.
+    pub async fn release_left_import_transfer(&self, id: Uuid, since: &str) -> StoreResult<bool> {
         let released = sqlx::query(
             "UPDATE import_transfers SET status = 'failed', updated_at = ?, \
-             error = 'the server ended while it was brought in' WHERE status = 'applying'",
+             error = 'the import ended before it was done' \
+             WHERE id = ? AND status = 'applying' AND updated_at = ?",
         )
         .bind(fmt_time(now()))
+        .bind(id.to_string())
+        .bind(since.to_owned())
         .execute(self.pool())
         .await?;
-        Ok(released.rows_affected())
+        Ok(released.rows_affected() == 1)
+    }
+
+    /// Forget those that ended before then without bringing anything in.
+    pub async fn forget_import_transfers(&self, before: OffsetDateTime) -> StoreResult<u64> {
+        let gone = sqlx::query(
+            "DELETE FROM import_transfers WHERE status = 'cancelled' AND updated_at < ?",
+        )
+        .bind(fmt_time(before))
+        .execute(self.pool())
+        .await?;
+        Ok(gone.rows_affected())
     }
 
     /// End those that nobody went on with since then.
@@ -415,18 +444,26 @@ mod tests {
         assert!(found.parts[100].is_here);
 
         // A third one takes the place of the one that is longest untouched.
-        begins(&store, "ann", "two").await;
+        let (two, _) = begins(&store, "ann", "two").await;
+        sqlx::query("UPDATE import_transfers SET updated_at = ? WHERE id = ?")
+            .bind(fmt_time(now() - time::Duration::minutes(1)))
+            .bind(two.to_string())
+            .execute(store.pool())
+            .await
+            .unwrap();
         assert!(store.touch_import_transfer(id).await.unwrap());
         let (_, gone) = begins(&store, "ann", "three").await;
-        assert_eq!(gone.len(), 1);
-        assert_ne!(gone[0], id);
+        assert_eq!(gone, [two]);
         assert_eq!(status(&store, gone[0]).await, CANCELLED);
         assert!(!store.part_of_import_came(gone[0], 0).await.unwrap());
 
         let later = now() + time::Duration::minutes(1);
         assert_eq!(store.cancel_idle_import_transfers(later).await.unwrap(), 3);
         assert!(store.open_import_transfers().await.unwrap().is_empty());
-        assert_ne!(begins(&store, "ann", "one").await.0, id);
+        let (new, _) = begins(&store, "ann", "one").await;
+        assert_ne!(new, id);
+        assert_eq!(store.forget_import_transfers(later).await.unwrap(), 4);
+        assert_eq!(store.open_import_transfers().await.unwrap(), [new]);
     }
 
     #[test]
@@ -467,8 +504,13 @@ mod tests {
         assert!(!store.touch_import_transfer(id).await.unwrap());
         let later = now() + time::Duration::minutes(1);
         assert_eq!(store.cancel_idle_import_transfers(later).await.unwrap(), 0);
-        // The server ends, and begins again.
-        assert_eq!(store.release_import_transfers().await.unwrap(), 1);
+        // Its import ends without a word.
+        let left = store.applying_import_transfers().await.unwrap();
+        assert_eq!((left.len(), left[0].0), (1, id));
+        let release = async |since: &str| store.release_left_import_transfer(id, since).await;
+        assert!(!release("before").await.unwrap());
+        assert!(release(&left[0].1).await.unwrap());
+        assert!(store.applying_import_transfers().await.unwrap().is_empty());
         assert_eq!(status(&store, id).await, FAILED);
         assert!(store.claim_import_transfer(id).await.unwrap());
         let company = brings().await.unwrap();
