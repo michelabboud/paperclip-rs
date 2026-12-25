@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use paperclip_db::channel_posts::{NewPost, Posted};
+use paperclip_db::program_changes::ProgramChange;
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_batches::{BatchMade, BatchOnce, BatchTasks};
 use paperclip_db::task_blockers::TaskStop;
@@ -30,12 +31,13 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
-use crate::routes_agent_instructions::said;
+use crate::routes_agent_instructions::{parsed, said};
 use crate::routes_attachments::{files_in, forget_files};
 use crate::routes_inbox_agent_policy::inbox_target;
 use crate::routes_privacy::note_change;
 use crate::routes_program_posts::{answer_view, event_actor};
 use crate::routes_program_tasks;
+use crate::routes_task_handling;
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{
     blank_hidden_references, blank_hidden_runs, issue_readable, read_scope,
@@ -435,6 +437,9 @@ struct PatchIssueBody {
     /// Only if nobody took the task since its claims counted so many.
     #[serde(skip)]
     claims: Option<i64>,
+    /// What only programs change.
+    #[serde(skip)]
+    program: Option<ProgramChange>,
 }
 
 /// Present-null → `Some(None)`; present value → `Some(Some(v))`;
@@ -625,6 +630,7 @@ impl PatchIssueBody {
             && self.visibility.is_none()
             && self.blocked_by_issue_ids.is_none()
             && self.execution_policy.is_none()
+            && self.program.is_none()
             && !self.changes_workspace()
     }
 
@@ -1171,12 +1177,14 @@ pub(crate) async fn save_new_issues(
         let synced = async {
             let known = named_tasks(state, company).await?;
             for issue in issues {
-                sync_words_of(state, issue, &known).await?;
+                if let Err(err) = sync_words_of(state, issue, &known).await {
+                    tracing::error!(%err, issue = %issue.id, "which tasks it names is not known");
+                }
             }
             Ok::<_, ApiError>(())
         };
         if let Err(err) = synced.await {
-            tracing::error!(%err, "which tasks new ones name is not all known");
+            tracing::error!(%err, "which tasks new ones name is not known");
         }
     }
     Ok(made)
@@ -1303,12 +1311,17 @@ async fn get_issue(
 
 async fn patch_issue(
     State(state): State<AppState>,
-    actor: Actor,
+    caller: Caller,
     Path(id): Path<String>,
-    Json(body): Json<PatchIssueBody>,
+    Json(body): Json<Value>,
 ) -> HandlerResult {
+    if routes_task_handling::is_for_a_program(&caller, &body) {
+        let told = routes_task_handling::change(state, caller, &id, body).await?;
+        return Ok(json_response(StatusCode::OK, told));
+    }
+    let body: PatchIssueBody = parsed(body)?;
     // Else a task could be changed and nobody told of it.
-    to_the_end(change_issue(state, actor, id, body)).await
+    to_the_end(change_issue(state, caller.actor, id, body)).await
 }
 
 /// The same for others that change a task, who say it as people do.
@@ -1318,10 +1331,12 @@ pub(crate) async fn change_task(
     id: Uuid,
     change: Value,
     claims: Option<i64>,
+    program: Option<ProgramChange>,
 ) -> Result<(), ApiError> {
     let change = serde_json::from_value::<PatchIssueBody>(change);
     let mut change = change.map_err(|err| ApiError::internal(err.to_string()))?;
     change.claims = claims;
+    change.program = program;
     change_issue(state.clone(), actor.clone(), id.to_string(), change)
         .await
         .map(|_| ())
@@ -1542,7 +1557,8 @@ async fn change_issue(
         || priority.is_some()
         || assignee_agent_id.is_some()
         || assignee_user_id.is_some()
-        || private.is_some();
+        || private.is_some()
+        || body.program.is_some();
     if has_other_fields {
         // Of whom nothing can be said, the words show no drafts.
         let context = IssueTrustContext {
@@ -1565,6 +1581,7 @@ async fn change_issue(
                     private,
                     assign_only_open: reassigned && private.is_none() && issue.visibility == "open",
                     claims: body.claims,
+                    program: body.program.clone(),
                     by: IssueCreator {
                         wrote: trust.is_some(),
                         trust: trust.flatten(),
@@ -1702,6 +1719,9 @@ async fn change_issue(
     let changed = workspace.changed(&saved);
     if !changed.is_empty() {
         details["changedWorkspace"] = json!(changed);
+    }
+    if let Some(program) = &body.program {
+        details["changedFields"] = json!(program.fields());
     }
     let entity = ("issue", id);
     let company_id = issue.company_id;
@@ -6137,12 +6157,8 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn tries(&self, by: &Actor, task: Uuid, body: Value) -> HandlerResult {
-            let (task, body) = (
-                Path(task.to_string()),
-                serde_json::from_value(body).unwrap(),
-            );
-            let state = State(self.state.clone());
-            patch_issue(state, by.clone(), task, Json(body)).await
+            let (state, task) = (State(self.state.clone()), Path(task.to_string()));
+            patch_issue(state, plain(by), task, Json(body)).await
         }
 
         /// What was said on a task, the oldest first.

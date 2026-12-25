@@ -126,6 +126,26 @@ pub struct NewDemand {
     pub only_if_none: bool,
 }
 
+/// False is that something else is asked for already.
+pub(crate) async fn save_demand_on(
+    conn: &mut AnyConnection,
+    task: Uuid,
+    demand: &NewDemand,
+) -> StoreResult<bool> {
+    let done = sqlx::query(
+        "UPDATE issues SET result_schema_ref = ? WHERE id = ? \
+         AND (? = 0 OR COALESCE(result_schema_ref, ?) = ?)",
+    )
+    .bind(demand.schema.clone())
+    .bind(task.to_string())
+    .bind(i64::from(demand.only_if_none))
+    .bind(demand.schema.clone().unwrap_or_default())
+    .bind(demand.schema.clone().unwrap_or_default())
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Where a task goes from here.
 #[derive(Debug, Clone)]
 pub struct Moving {
@@ -727,21 +747,10 @@ impl Store {
                         .execute(&mut *tx)
                         .await?;
                 }
-                if let Some(demand) = &moving.result_schema {
-                    let done = sqlx::query(
-                        "UPDATE issues SET result_schema_ref = ? WHERE id = ? \
-                         AND (? = 0 OR COALESCE(result_schema_ref, ?) = ?)",
-                    )
-                    .bind(demand.schema.clone())
-                    .bind(task.to_string())
-                    .bind(i64::from(demand.only_if_none))
-                    .bind(demand.schema.clone().unwrap_or_default())
-                    .bind(demand.schema.clone().unwrap_or_default())
-                    .execute(&mut *tx)
-                    .await?;
-                    if done.rows_affected() == 0 {
-                        return Ok(ClaimEnded::OtherDemand);
-                    }
+                if let Some(demand) = &moving.result_schema
+                    && !save_demand_on(&mut tx, task, demand).await?
+                {
+                    return Ok(ClaimEnded::OtherDemand);
                 }
                 if let Some(channel) = &moving.channel
                     && let Err(why) = move_on(&mut tx, on, channel).await?

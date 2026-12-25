@@ -654,12 +654,7 @@ impl Ending {
         } = ended
         else {
             if let (ClaimEnd::HandOff(_), ClaimEnded::OtherDemand) = (&self.end, &ended) {
-                return Err(ApiError::detailed(
-                    StatusCode::FORBIDDEN,
-                    "Only people can change or take away what the result of a task has to be like",
-                    "result_schema_ref_immutable_for_agent",
-                    json!({}),
-                ));
+                return Err(other_demand());
             }
             return Err(refused(&ended));
         };
@@ -913,8 +908,17 @@ async fn fail(
     Ok(Json(view))
 }
 
+pub(crate) fn other_demand() -> ApiError {
+    ApiError::detailed(
+        StatusCode::FORBIDDEN,
+        "Only people can change or take away what the result of a task has to be like",
+        "result_schema_ref_immutable_for_agent",
+        json!({}),
+    )
+}
+
 /// The labels of a task from here on, if they are as somebody thinks.
-fn label_change(
+pub(crate) fn label_change(
     set: BTreeMap<String, String>,
     unset: Vec<String>,
     only_if: BTreeMap<String, Option<String>>,

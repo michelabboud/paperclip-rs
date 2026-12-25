@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Programs make a task of what was said in a channel, and change labels, agent,
+  project and what the result of a task has to be like.
 - Programs list the tasks they may read by channel, state, labels, project and
   who has them, and read one with all that was said and asked on it.
 - Programs make many tasks at once that wait for each other, all or none.

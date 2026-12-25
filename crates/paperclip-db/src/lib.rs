@@ -53,6 +53,7 @@ pub mod model_calls;
 pub mod outside_agents;
 pub mod plan_splits;
 pub mod post_schemas;
+pub mod program_changes;
 pub mod project_git_authorization;
 pub mod project_repositories;
 pub mod project_workspaces;
@@ -16786,6 +16787,8 @@ pub struct IssueUpdate {
     pub assign_only_open: bool,
     /// Refuse it if somebody took the task since its claims counted so many.
     pub claims: Option<i64>,
+    /// What a program changes besides.
+    pub program: Option<program_changes::ProgramChange>,
     /// Who changes it.
     pub by: IssueCreator,
 }
@@ -17303,6 +17306,9 @@ impl Store {
         }
         if reassigned {
             issue_privacy::share_with_assignee_on(&mut tx, id, &upd.by).await?;
+        }
+        if let Some(change) = &upd.program {
+            program_changes::save_program_change_on(&mut tx, (company_id, id), change).await?;
         }
         tx.commit().await?;
         self.get_issue(id).await
