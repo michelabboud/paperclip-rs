@@ -66,7 +66,7 @@ pub static TEST_REQUEST: DecisionRequest = DecisionRequest {
 pub(crate) enum Unavailable {
     NotConfigured,
     Disabled,
-    ConnectionUnavailable,
+    NoConnection,
     IncompatibleConnection,
     AccessDenied,
     ResponsibleUserMissing,
@@ -78,7 +78,7 @@ impl Unavailable {
         match self {
             Self::NotConfigured => "not_configured",
             Self::Disabled => "disabled",
-            Self::ConnectionUnavailable => "connection_unavailable",
+            Self::NoConnection => "connection_unavailable",
             Self::IncompatibleConnection => "incompatible_connection",
             Self::AccessDenied => "access_denied",
             Self::ResponsibleUserMissing => "responsible_user_missing",
@@ -112,7 +112,7 @@ pub(crate) async fn usable(
     let row = rows.find(|row| {
         row.connection_id == connection && row.grant_id == grant && row.grant_kind == "organization"
     });
-    let gone = Unavailable::ConnectionUnavailable;
+    let gone = Unavailable::NoConnection;
     let Some(row) = row else {
         return Ok(Err((gone, "Shared AI connection unavailable")));
     };
@@ -199,7 +199,7 @@ pub(crate) async fn decide(
         Err(why) => return Ok(unavailable(why)),
     };
     let account = &chosen.account;
-    let gone = Unavailable::ConnectionUnavailable;
+    let gone = Unavailable::NoConnection;
     let opened = async {
         // The version first: when it changes after this, nothing is sent.
         let secret = account_secret(store, company, account).await?;
