@@ -293,6 +293,7 @@ async fn is_readable(state: &AppState, actor: &Actor, asset: &Asset) -> Result<b
     parts.next_if_eq(&"assets");
     let (space, about) = (parts.next(), parts.next().unwrap_or_default());
     let mut tasks = store.tasks_with_asset(asset).await?;
+    let mut cases = store.cases_with_asset(asset).await?;
     match (space, about) {
         (Some("issues"), "drafts") => {
             let is_own = match actor {
@@ -332,16 +333,18 @@ async fn is_readable(state: &AppState, actor: &Actor, asset: &Asset) -> Result<b
             let Ok(case) = Uuid::parse_str(case) else {
                 return Ok(false);
             };
-            if !store.case_readable(company, &scope, case).await? {
-                return Ok(false);
-            }
+            cases.insert(case);
         }
         // Answers of this server to a run, which it keeps for that run alone.
         (Some("runner-api") | None, _) => return Ok(false),
         _ => {}
     }
     let readable = store.readable_issue_ids(company, &scope, &tasks).await?;
-    Ok(readable.len() == tasks.len())
+    if readable.len() != tasks.len() {
+        return Ok(false);
+    }
+    let readable = store.readable_case_ids(company, &scope, &cases).await?;
+    Ok(readable.len() == cases.len())
 }
 
 async fn readable_asset(state: &AppState, actor: &Actor, id: Uuid) -> Result<Asset, ApiError> {
@@ -684,7 +687,7 @@ pub(crate) mod tests {
             Ok(serde_json::from_slice(&body).unwrap())
         }
 
-        async fn fetches(
+        pub(crate) async fn fetches(
             &self,
             by: &Actor,
             asset: &Value,

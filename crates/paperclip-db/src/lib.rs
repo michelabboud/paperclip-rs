@@ -27,6 +27,7 @@ pub mod automation;
 pub mod automation_talks;
 pub mod bar_talks;
 pub mod built_in_agents;
+pub mod case_attachments;
 pub mod dashboard_talks;
 pub mod decision_history;
 pub mod decision_model;
@@ -729,6 +730,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0152_company_logos",
         include_str!("../migrations/0152_company_logos.sql"),
+    ),
+    (
+        "0153_case_attachments",
+        include_str!("../migrations/0153_case_attachments.sql"),
     ),
 ];
 

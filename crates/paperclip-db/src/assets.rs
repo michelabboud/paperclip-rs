@@ -99,10 +99,14 @@ async fn asset_on(conn: &mut AnyConnection, id: &str) -> StoreResult<Option<Asse
 }
 
 async fn is_attached_on(conn: &mut AnyConnection, id: &str) -> StoreResult<bool> {
-    let found = sqlx::query("SELECT id FROM issue_attachments WHERE asset_id = ? LIMIT 1")
-        .bind(id.to_owned())
-        .fetch_optional(&mut *conn)
-        .await?;
+    let found = sqlx::query(
+        "SELECT id FROM issue_attachments WHERE asset_id = ? \
+         UNION ALL SELECT id FROM case_attachments WHERE asset_id = ?",
+    )
+    .bind(id.to_owned())
+    .bind(id.to_owned())
+    .fetch_optional(&mut *conn)
+    .await?;
     Ok(found.is_some())
 }
 

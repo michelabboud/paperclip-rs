@@ -293,7 +293,7 @@ mod tests {
             Ok(files.0.as_array().unwrap().clone())
         }
 
-        fn agent_in(&self, run: Option<Uuid>) -> Actor {
+        pub(crate) fn agent_in(&self, run: Option<Uuid>) -> Actor {
             Actor::Agent {
                 agent_id: self.writer,
                 company_id: self.company,
@@ -308,7 +308,7 @@ mod tests {
             folder.join(file["objectKey"].as_str().unwrap()).exists()
         }
 
-        async fn clean_disk(self) {
+        pub(crate) async fn clean_disk(self) {
             let _ = std::fs::remove_dir_all(&self.state.config.paperclip_home);
         }
     }

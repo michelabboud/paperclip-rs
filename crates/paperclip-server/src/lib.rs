@@ -43,6 +43,7 @@ pub mod routes_bar_talks;
 pub mod routes_billing_invoices;
 pub mod routes_built_in_agents;
 pub mod routes_case_annotations;
+mod routes_case_attachments;
 pub mod routes_case_documents;
 pub mod routes_cases;
 pub mod routes_catalog;
@@ -479,6 +480,9 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_responsibility_work::routes())
         .merge(routes_decisions::routes())
         .merge(routes_cases::routes())
+        .merge(routes_case_attachments::routes(
+            state.config.attachment_max_bytes,
+        ))
         .merge(routes_case_documents::routes())
         .merge(routes_case_annotations::routes())
         .merge(routes_portability::routes())

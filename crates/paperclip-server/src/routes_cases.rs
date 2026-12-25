@@ -19,7 +19,7 @@
 //! `routes_case_documents.rs`, behind the same flag + S1 trust
 //! gate) and labels (ungated company routes below; PATCH labelIds
 //! set semantics atomic in the store). Detail embeds real
-//! `documents`/`labels`; `attachments` stays empty and
+//! `documents`/`labels`/`attachments`;
 //! `workIssue`, `workflow`, `pendingHandoff`, `taskRollup` null,
 //! plus `parent` and `links`. Links have no pinned store op, so
 //! one direct pool read shapes them (precedent:
@@ -217,9 +217,8 @@ pub(crate) fn parse_include_document_bodies(
 }
 
 /// Detail shape: the row plus document/label embeds (Phase 11
-/// S2), deferred embeds absent/null (`attachments` empty;
-/// `workIssue`, `workflow`, `pendingHandoff`, `taskRollup`
-/// null), `parent` summary, and issue links.
+/// S2) and files, deferred embeds null (`workIssue`,
+/// `workflow`, `pendingHandoff`, `taskRollup`), `parent` summary, and issue links.
 async fn case_detail(
     state: &AppState,
     actor: &Actor,
@@ -232,7 +231,11 @@ async fn case_detail(
         .list_case_documents(loaded.company_id, loaded.case_id, include_document_bodies)
         .await?;
     obj.insert("documents".to_owned(), Value::Array(documents));
-    obj.insert("attachments".to_owned(), json!([]));
+    let store = &state.store;
+    let files = store.case_files(loaded.company_id, loaded.case_id).await?;
+    let files = files.iter().map(|file| file.shown());
+    let files = files.collect::<Result<Vec<_>, _>>()?;
+    obj.insert("attachments".to_owned(), Value::Array(files));
     let labels = state
         .store
         .list_case_labels(loaded.company_id, loaded.case_id)
