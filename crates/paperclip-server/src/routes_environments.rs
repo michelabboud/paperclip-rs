@@ -1027,13 +1027,14 @@ async fn patch_instance_experimental(
     // multi-key widening. Each key is a bool when present, at
     // least one key must be present, unknown keys stay 422.
     // `set_instance_experimental` merges supplied keys only.
-    const ALLOWED: [&str; 6] = [
+    const ALLOWED: [&str; 7] = [
         "enableIsolatedWorkspaces",
         "enableIsolatedWorkspacesByDefault",
         "enableManagedSandboxOnly",
         "enableResponsibilities",
         "enableCases",
         "enableExternalObjects",
+        "enableBuiltInAgents",
     ];
     reject_only_keys(&body, &ALLOWED)?;
     let mut patch = serde_json::Map::new();

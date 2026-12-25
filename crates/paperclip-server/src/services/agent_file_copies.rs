@@ -605,6 +605,7 @@ async fn note(store: &Store, copy: &FileCopy, works_for: &str, done: &[Done]) {
         user_id: None,
         run_id: Some(copy.run_id),
         responsible_user_id: agent_person(works_for),
+        is_server: false,
     };
     let is_entry = |one: &&Done| one.path == copy.entry_file;
     let first = done.iter().filter(is_entry);

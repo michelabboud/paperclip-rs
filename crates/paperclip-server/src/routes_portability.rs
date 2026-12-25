@@ -38,7 +38,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use base64::Engine;
-use paperclip_domain::{Agent, AgentRole, Company};
+use paperclip_domain::{Agent, AgentRole, AgentStatus, Company};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -879,11 +879,23 @@ async fn build_export(
     request: &ExportRequest,
 ) -> Result<Value, ApiError> {
     let mut warnings: Vec<String> = Vec::new();
-    let all_agents = state
+    let mut all_agents = state
         .store
         .list_agents(company.id)
         .await
         .map_err(ApiError::from)?;
+    // Every installation brings its own.
+    let built_in = state.store.built_in_agent_ids(company.id).await?;
+    let left_out = all_agents
+        .extract_if(.., |agent| built_in.contains(&agent.id))
+        .filter(|agent| agent.status != AgentStatus::Terminated)
+        .count();
+    if request.include_agents && left_out > 0 {
+        let s = if left_out == 1 { "" } else { "s" };
+        warnings.push(format!(
+            "Skipped {left_out} built-in managed agent{s} from export."
+        ));
+    }
     let id_to_slug: HashMap<Uuid, String> = all_agents
         .iter()
         .map(|agent| (agent.id, agent_slug(agent)))
@@ -3764,6 +3776,30 @@ mod tests {
             json!("extension"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn export_leaves_built_in_agents_out() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACM").await.expect("company");
+        let role = || AgentRole::General;
+        seed_agent(&store, company.id, "Ada", role(), "key-a", json!({})).await;
+        let own = seed_agent(&store, company.id, "Coach", role(), "key-b", json!({})).await;
+        let marker = json!({ "paperclipBuiltInAgent": { "key": "reflection-coach" } });
+        sqlx::query("UPDATE agents SET metadata = ? WHERE id = ?")
+            .bind(marker.to_string())
+            .bind(own.to_string())
+            .execute(store.pool())
+            .await
+            .expect("marked");
+        let uri = format!("/api/companies/{}/export", company.id);
+        let (status, body) = send(router, board_request(Method::POST, &uri, json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let agents = body["manifest"]["agents"].as_array().expect("agents");
+        assert_eq!(agents.len(), 1, "{body}");
+        assert_eq!(agents[0]["name"], json!("Ada"));
+        let warnings = body["warnings"].to_string();
+        assert!(warnings.contains("Skipped 1 built-in managed agent from export."));
     }
 
     #[tokio::test]

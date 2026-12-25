@@ -297,6 +297,20 @@ pub(crate) fn is_named(config: &Value) -> bool {
         .any(|key| text(config, key).is_some())
 }
 
+/// New settings that say where instructions are as the saved ones do, when
+/// they say nothing of it themselves.
+pub(crate) fn with_place_of(saved: &Value, next: &Value) -> Value {
+    let mut all = object(next);
+    if !is_named(next) {
+        for key in [MODE, ROOT, ENTRY, FILE] {
+            if let Some(said) = saved.get(key) {
+                all.insert(key.to_owned(), said.clone());
+            }
+        }
+    }
+    Value::Object(all)
+}
+
 /// Whether these settings read files of the host.
 pub(crate) fn reads_host(owner: &Owner, config: &Value) -> bool {
     Place::of(owner, config).is_external(owner)

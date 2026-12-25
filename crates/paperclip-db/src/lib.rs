@@ -18,6 +18,7 @@ pub mod agent_file_copies;
 pub mod agent_file_history;
 pub mod agent_settings;
 pub mod ai_connections;
+pub mod built_in_agents;
 pub mod execution_workspace_close;
 pub mod execution_workspaces;
 pub mod external_objects;
@@ -615,6 +616,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0132_agent_file_copies",
         include_str!("../migrations/0132_agent_file_copies.sql"),
+    ),
+    (
+        "0133_built_in_agents",
+        include_str!("../migrations/0133_built_in_agents.sql"),
     ),
 ];
 
@@ -2111,6 +2116,7 @@ impl Store {
             org_update,
             plain_refs,
             user_refs,
+            None,
         )
         .await
     }
@@ -2132,6 +2138,7 @@ impl Store {
         org_update: Option<AgentUpdate>,
         plain_refs: &[SecretRef],
         user_refs: &[UserSecretDeclarationRef],
+        built_in: Option<&built_in_agents::NewBuiltIn>,
     ) -> StoreResult<Agent> {
         for reference in user_refs {
             if reference.config_path.trim().is_empty() {
@@ -2165,6 +2172,9 @@ impl Store {
                 .await?;
         }
         let target_id = id.to_string();
+        if let Some(new) = built_in {
+            built_in_agents::require_none_on(&mut tx, company_id, new).await?;
+        }
         Self::create_agent_on(
             &mut tx,
             id,
@@ -2173,10 +2183,14 @@ impl Store {
             &role,
             adapter_type,
             adapter_config,
-            created_by_user_id,
+            // Nobody's own agent is a built-in one.
+            created_by_user_id.filter(|_| built_in.is_none()),
             pending_approval,
         )
         .await?;
+        if let Some(new) = built_in {
+            built_in_agents::mark_on(&mut tx, id, new, created_by_user_id).await?;
+        }
         Self::sync_secret_refs_on(&mut tx, company_id, "agent", &target_id, plain_refs, true)
             .await?;
         Self::sync_user_secret_declarations_on(
@@ -16306,8 +16320,18 @@ pub struct AgentUpdate {
     pub adapter_config: Option<Value>,
     pub runtime_config: Option<Value>,
     pub budget_monthly_cents: Option<i64>,
+    /// What no request can say.
+    pub by_server: ByServer,
     /// How it goes into the history of the settings.
     pub change: agent_settings::SettingsChange,
+}
+
+/// What only the server changes of an agent.
+#[derive(Default)]
+pub struct ByServer {
+    pub adapter_type: Option<AdapterType>,
+    pub icon: Option<Option<String>>,
+    pub metadata: Option<Value>,
 }
 
 /// Fields an issue update may change.
@@ -16511,7 +16535,9 @@ impl Store {
             "UPDATE agents SET name = ?, title = ?, role = ?, status = COALESCE(?, status),
              pause_reason = CASE WHEN ? <> status THEN NULL ELSE pause_reason END,
              paused_at = CASE WHEN ? <> status THEN NULL ELSE paused_at END,
-             reports_to = ?, capabilities = ?, adapter_config = ?, runtime_config = ?, budget_monthly_cents = ?, updated_at = ? WHERE id = ?",
+             reports_to = ?, capabilities = ?, adapter_config = ?, runtime_config = ?, budget_monthly_cents = ?, \
+             adapter_type = COALESCE(?, adapter_type), icon = CASE WHEN ? = 1 THEN ? ELSE icon END, \
+             metadata = COALESCE(?, metadata), updated_at = ? WHERE id = ?",
         )
         .bind(upd.name.unwrap_or(cur.name.clone()))
         .bind(upd.title.unwrap_or(cur.title.clone()))
@@ -16524,6 +16550,10 @@ impl Store {
         .bind(upd.adapter_config.unwrap_or(cur.adapter_config.clone()).to_string())
         .bind(upd.runtime_config.unwrap_or(cur.runtime_config.clone()).to_string())
         .bind(upd.budget_monthly_cents.unwrap_or(cur.budget_monthly_cents))
+        .bind(upd.by_server.adapter_type.map(|kind| kind.as_str().to_owned()))
+        .bind(i64::from(upd.by_server.icon.is_some()))
+        .bind(upd.by_server.icon.flatten())
+        .bind(upd.by_server.metadata.map(|metadata| metadata.to_string()))
         .bind(fmt_time(now()))
         .bind(id.to_string())
         .execute(&mut *conn)

@@ -717,6 +717,27 @@ async fn patch_routine(
     shown_one(&state, &actor, updated).await
 }
 
+/// Turn a routine on or off together with one of its schedules, as a person
+/// does it one after the other.
+pub(crate) async fn switch_schedule(
+    state: &AppState,
+    actor: &Actor,
+    routine: Uuid,
+    trigger: Uuid,
+    on: bool,
+) -> Result<(), ApiError> {
+    let unread = |_| ApiError::internal("The routine cannot be turned on or off");
+    let status = if on { "active" } else { "paused" };
+    let of_routine = serde_json::from_value(json!({ "status": status })).map_err(unread)?;
+    let of_trigger = serde_json::from_value(json!({ "enabled": on })).map_err(unread)?;
+    let at = |id: Uuid| (State(state.clone()), actor.clone(), Path(id.to_string()));
+    let (to, by, path) = at(routine);
+    let _ = Box::pin(patch_routine(to, by, path, Json(of_routine))).await?;
+    let (to, by, path) = at(trigger);
+    let _ = Box::pin(patch_trigger(to, by, path, Json(of_trigger))).await?;
+    Ok(())
+}
+
 /// Whom a run started by hand is by: whoever starts it. Its task is theirs
 /// to read, so someone who cannot open the project or parent task starts it
 /// as the schedule does, for the routine's person.
@@ -803,13 +824,13 @@ fn run_body(headers: &HeaderMap, body: &Bytes) -> Result<RunRoutineBody, ApiErro
     Ok(sent)
 }
 
-async fn run_routine(
+pub(crate) async fn run_routine(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let id = path_uuid(&id)?;
     let routine = load_routine(&state, &actor, id).await?;
     require_manager(&state, &actor, &routine).await?;

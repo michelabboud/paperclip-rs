@@ -36,6 +36,8 @@ pub struct FileWriter {
     pub run_id: Option<Uuid>,
     /// Whom the agent worked for.
     pub responsible_user_id: Option<String>,
+    /// The server by itself.
+    pub is_server: bool,
 }
 
 /// A saved version, as it is shown.
@@ -108,6 +110,7 @@ impl Store {
             }
         }
         let (kind, actor) = match (&by.agent_id, &by.user_id) {
+            _ if by.is_server => ("system", "built-in-agents".to_owned()),
             (Some(agent), _) => ("agent", agent.to_string()),
             (None, Some(user)) => ("user", user.clone()),
             (None, None) => ("user", "local-board".to_owned()),
