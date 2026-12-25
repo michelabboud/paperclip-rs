@@ -8,8 +8,9 @@ It is the first part of the adapter checks (P21); the test of an environment com
 
 **Threat sketch.** Anybody in the company, and any agent, can make the server ask Anthropic with its own key, or start `agent models`,
 `opencode models` or `pi --list-models`. The words of these commands are fixed; no shell reads them. Each is asked at most once a minute, also
-when it failed, and one at a time. The programs get neither the settings nor the secrets of the server. They run in the home folder of the one
-who runs it, not where others could leave settings. Only the names of models are told, no error of a program and no key.
+when it failed or nobody waited for the answer, and one at a time; Anthropic every five seconds if a new list is wanted. Of the variables of
+the server the programs get those of the machine and of the makers of models, and no others. They run in the home folder of the one who runs
+it, not where others could leave settings. Only the names of models are told, no error of a program and no key.
 
 **`GET /companies/:id/adapters/:type/models`** gives `[{ id, label }]`:
 1. what `PAPERCLIP_ADAPTER_MODELS` says for the type (`{"claude_local":[{"id":"…","label":"…"}]}`; one mistake, and all of it is ignored);
