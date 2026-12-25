@@ -1,6 +1,6 @@
 # P74 · Agents work with the company's AI accounts
 
-Status: running. Written 2026-12-25. Mode: production. TS: `services/ai-connection-runtime.ts`, `select` of `services/ai-connections.ts`,
+Status: landed 2026-12-25 (75c387d). Written 2026-12-25. Mode: production. TS: `services/ai-connection-runtime.ts`, `select` of `services/ai-connections.ts`,
 `services/ai-provider-routing.ts`, `services/heartbeat/execution-configuration.ts`.
 
 **Goal.** The settings of an agent name an AI connection (`runtimeConfig.aiConnection`): the one that whoever it works for chose, one of the company, or one

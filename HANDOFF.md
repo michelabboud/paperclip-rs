@@ -92,9 +92,11 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   subscriptions): landed 2026-12-25 (70e308b). Migrations 0171 to 0176. The
   server copies its database every hour unless
   PAPERCLIP_DB_BACKUP_ENABLED=false.
-- Waiting, each on top of the one before: lane/p74-accounts-of-runs and
-  p75-sign-in-to-plans (0177), both accepted in review and in their tests;
-  p76-accounts-that-stop-working, in review; p77-used-up-accounts, begun.
+- P74 agents work with the AI accounts of the company: landed 2026-12-25
+  (75c387d).
+- Waiting, each on top of the one before: lane/p75-sign-in-to-plans (0177),
+  accepted in review; p76-accounts-that-stop-working, in review;
+  p77-used-up-accounts, its tests are written.
 - The latest migration here is 0176.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.

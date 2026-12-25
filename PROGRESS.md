@@ -790,3 +790,5 @@
   update, and costs are booked once, corrected with a reason, read from providers
   and told apart by subscription. Each accepted in review. All tests pass but the 7
   old ledger pins.
+- 2026-12-25 — P74 landed (75c387d): agents work with the AI accounts of the
+  company, each run with the one of whoever it works for or a shared one.
