@@ -64,7 +64,13 @@ fn in_line(value: &Value, depth: usize) -> Option<String> {
         }
         _ => true,
     };
-    fits.then(|| value.to_string())
+    // With an exponent it would be read as a text.
+    let number = value.as_f64().filter(|_| value.is_number());
+    let said = value.to_string();
+    match number {
+        Some(number) if said.contains(['e', 'E']) => Some(number.to_string()),
+        _ => fits.then_some(said),
+    }
 }
 
 fn write(value: &Value, depth: usize, out: &mut String) {
@@ -154,7 +160,7 @@ mod tests {
             deep = json!({ "a": [deep] });
         }
         let settings = json!({
-            "name": "It's: \"so\"\n- # new", "title": "", "count": 7, "part": -1.5,
+            "name": "It's: \"so\"\n- # new", "title": "", "count": 7, "part": -1.5, "small": 1e-7,
             "is": true, "number": "7", "word": "null", "none": [], "nothing": {},
             "list": ["a: b", "- x", 1, null, false, [], [1, ["x"]], { "k": "v", "m": { "n": 1 } }],
             "odd": { "a: b": 1, "ok": 2 }, "more": { "-x": { "y": [1] } },

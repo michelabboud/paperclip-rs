@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use paperclip_db::StoreError;
 use paperclip_domain::{Agent, AgentStatus, Company};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -23,11 +24,13 @@ use crate::routes_org_chart::drawn;
 use crate::routes_portability::{
     drop_top_level_adapter_keys, extract_env_inputs, scrub_value, slugify,
 };
-use crate::services::agent_files::{Leaving, MAX_FILE_BYTES, blocking};
+use crate::services::agent_files::{FileError, Leaving, MAX_FILE_BYTES, blocking, file_path};
 use crate::services::agent_instructions::{Owner, Place, text as setting};
 use crate::services::agent_skills;
 use crate::services::built_in_skills;
-use crate::services::company_package::{self, LONGEST_PATH, settings_of, text, text_below};
+use crate::services::company_package::{
+    self, LARGEST_HEAD, LONGEST_PATH, settings_of, text, text_below,
+};
 use crate::services::imported_files::asset_ids;
 use crate::services::imported_skills::is_commit;
 use crate::services::package_yaml::{file, markdown, without_empty};
@@ -44,6 +47,13 @@ const SKILL: &str = "SKILL.md";
 const VERSION: i64 = 7;
 /// Of all files together. They are one answer, and in memory until it is sent.
 const LARGEST: usize = 256 * 1024 * 1024;
+/// Of the answer that has them.
+pub(crate) const LARGEST_ANSWER: usize = 384 * 1024 * 1024;
+/// Each one is asked for by itself.
+const MOST_PICTURES: usize = 5000;
+/// Of a name that becomes a folder.
+const LONGEST_NAME: usize = 100;
+const LONGEST_FOLDER: usize = 500;
 /// Files that begin something else when they are in a package.
 const BEGINNINGS: [&str; 7] = [
     COMPANY,
@@ -90,8 +100,11 @@ pub(crate) struct Asked {
     pub sidebar: Value,
 }
 
+#[derive(Default)]
 struct Export {
     files: Map<String, Value>,
+    /// Only these are wanted, besides what goes with them.
+    chosen: Option<BTreeSet<String>>,
     size: usize,
     warnings: Vec<String>,
 }
@@ -109,7 +122,20 @@ fn entry_of(bytes: Vec<u8>) -> Value {
 }
 
 impl Export {
+    /// Add a file, if somebody wants it. The company is always there, as nobody
+    /// could read the package without it.
     fn put(&mut self, path: String, entry: Value) -> Result<(), ApiError> {
+        match path == COMPANY || self.wants(&path) {
+            true => self.add(path, entry),
+            false => Ok(()),
+        }
+    }
+
+    fn wants(&self, path: &str) -> bool {
+        self.chosen.as_ref().is_none_or(|all| all.contains(path))
+    }
+
+    fn add(&mut self, path: String, entry: Value) -> Result<(), ApiError> {
         let size = entry.as_str().or_else(|| entry["data"].as_str());
         self.size += size.map_or(0, str::len);
         if self.size > LARGEST {
@@ -129,6 +155,10 @@ impl Export {
     /// One of the other files of an agent or a skill.
     fn put_below(&mut self, folder: &str, name: &str, entry: Value) -> Result<(), ApiError> {
         let path = format!("{folder}/{name}");
+        if file_path(name).is_err() {
+            self.warn(format!("Skipped a file of {folder} with an odd name."));
+            return Ok(());
+        }
         let last = name.rsplit('/').next().unwrap_or(name);
         if BEGINNINGS.contains(&last) {
             self.warn(format!(
@@ -192,7 +222,8 @@ async fn agents_of(
     let mut taken = HashSet::new();
     let named = all.into_iter().map(|agent| {
         let slug = slugify(&agent.name);
-        let slug = if slug.is_empty() { "agent" } else { &slug };
+        let slug = slug[..slug.len().min(LONGEST_NAME)].trim_end_matches('-');
+        let slug = if slug.is_empty() { "agent" } else { slug };
         let slug = unique(slug, &mut taken);
         (agent, slug)
     });
@@ -220,57 +251,81 @@ struct Instructions {
     warnings: Vec<String>,
 }
 
-/// It blocks.
-fn instructions_of(owner: &Owner, config: &Value, slug: &str) -> Result<Instructions, ApiError> {
+/// What is in the folder of an agent: its entry file by its name, and the others.
+#[derive(Default)]
+struct Read {
+    entry: Option<String>,
+    more: Vec<(String, Value)>,
+    warnings: Vec<String>,
+    is_too_large: bool,
+}
+
+fn read_folder(owner: &Owner, config: &Value, slug: &str) -> Result<Read, FileError> {
     let place = Place::of(owner, config).found(owner, config)?;
     let leaving = match place.is_external(owner) {
         true => Leaving::Clutter,
         false => Leaving::Nothing,
     };
+    let mut all = Read {
+        warnings: place.warnings,
+        ..Read::default()
+    };
     let folder = match &place.root {
         Some(root) => owner.open(root)?,
         None => None,
     };
-    let mut warnings = place.warnings;
-    let (mut entry, mut more, mut size) = (None, Vec::new(), 0);
-    if let Some(folder) = folder {
-        for listed in folder.list(leaving)? {
-            size += usize::try_from(listed.size).unwrap_or(usize::MAX);
-            if size > LARGEST {
-                return Err(ApiError::payload_too_large(format!(
-                    "The instructions of agent {slug} are too large to be exported"
-                )));
-            }
-            let read = folder.inspect(&listed.path, MAX_FILE_BYTES);
-            let Some(bytes) = read.ok().flatten().and_then(|read| read.bytes) else {
-                warnings.push(format!(
-                    "Agent {slug} file {} could not be read and was skipped.",
-                    listed.path
-                ));
-                continue;
-            };
-            let content = entry_of(bytes);
-            if listed.path == place.entry && content.is_string() {
-                entry = content.as_str().map(str::to_owned);
-            } else {
-                more.push((listed.path, content));
-            }
+    let Some(folder) = folder else {
+        return Ok(all);
+    };
+    let mut size = 0_usize;
+    for listed in folder.list(leaving)? {
+        size = size.saturating_add(usize::try_from(listed.size).unwrap_or(usize::MAX));
+        if size > LARGEST {
+            all.is_too_large = true;
+            break;
+        }
+        let read = folder.inspect(&listed.path, MAX_FILE_BYTES);
+        let Some(bytes) = read.ok().flatten().and_then(|read| read.bytes) else {
+            all.warnings.push(format!(
+                "Agent {slug} file {} could not be read and was skipped.",
+                listed.path
+            ));
+            continue;
+        };
+        match entry_of(bytes) {
+            Value::String(text) if listed.path == place.entry => all.entry = Some(text),
+            content => all.more.push((listed.path, content)),
         }
     }
-    let prompt = || setting(config, "promptTemplate").map(str::to_owned);
-    let entry = entry.or_else(prompt);
     // Whoever reads the package looks for the agent in a file of this name.
-    if more.iter().any(|(path, _)| path == AGENT) {
-        more.retain(|(path, _)| path != AGENT);
-        warnings.push(format!(
+    let count = all.more.len();
+    all.more.retain(|(path, _)| path != AGENT);
+    if all.more.len() < count {
+        all.warnings.push(format!(
             "Agent {slug} begins with {}, which takes the place of its other {AGENT}.",
             place.entry
         ));
     }
+    Ok(all)
+}
+
+/// It blocks. Of an agent whose folder cannot be read the rest still comes along.
+fn instructions_of(owner: &Owner, config: &Value, slug: &str) -> Result<Instructions, ApiError> {
+    let read = read_folder(owner, config, slug).unwrap_or_else(|err| Read {
+        warnings: vec![format!("The files of agent {slug} were skipped: {err}")],
+        ..Read::default()
+    });
+    if read.is_too_large {
+        return Err(ApiError::payload_too_large(format!(
+            "The files of agent {slug} are too large to be exported"
+        )));
+    }
+    let prompt = || setting(config, "promptTemplate").map(str::to_owned);
+    let entry = read.entry.or_else(prompt);
     Ok(Instructions {
         entry: entry.unwrap_or_else(|| NO_INSTRUCTIONS.to_owned()),
-        more,
-        warnings,
+        more: read.more,
+        warnings: read.warnings,
     })
 }
 
@@ -385,6 +440,11 @@ impl Export {
             "key": skill["key"], "slug": slug, "name": skill["name"],
             "description": skill["description"],
         });
+        if kind == "local_path" && files.is_empty() {
+            self.warn(format!(
+                "Skill {slug} is from a folder of the host, so only its {SKILL} comes along."
+            ));
+        }
         if !source.is_null() && (is_ours || !expands) {
             head["metadata"] = json!({ "sources": [without_empty(source)] });
             let content = Value::String(markdown(&head, ""));
@@ -418,10 +478,18 @@ impl Export {
             }
             metadata["paperclip"]["catalog"] = json!(catalog);
         }
-        if let (Some(whole), Some(head)) = (whole.as_object_mut(), head.as_object_mut()) {
-            whole.append(head);
+        head["metadata"] = without_empty(metadata).unwrap_or_default();
+        if let (Some(whole), Some(head)) = (whole.as_object_mut(), head.as_object()) {
+            whole.extend(head.clone());
         }
-        whole["metadata"] = without_empty(metadata).unwrap_or_default();
+        // It may be longer than what somebody wrote, and then nobody reads it.
+        if file(&whole).len() > LARGEST_HEAD {
+            self.warn(format!(
+                "Skill {slug} has too many settings, so only its name and origin come along."
+            ));
+            head["metadata"] = json!({ "skillKey": skill["key"] });
+            whole = head;
+        }
         let content = Value::String(markdown(&whole, &text_below(main)));
         self.put(format!("{folder}/{SKILL}"), content)?;
         for file in files.iter().filter(|file| file["path"] != SKILL) {
@@ -449,7 +517,8 @@ fn folders_of(skills: &[Value], company: Uuid, prefix: &str) -> Vec<String> {
     let folders = skills.iter().map(|skill| {
         let key = skill["key"].as_str().unwrap_or_default();
         let slug = skill["slug"].as_str().and_then(url_key);
-        let slug = slug.unwrap_or_else(|| "skill".to_owned());
+        let mut slug = slug.unwrap_or_else(|| "skill".to_owned());
+        slug.truncate(slug.floor_char_boundary(LONGEST_NAME));
         let parts: Vec<_> = match key.strip_prefix(&own) {
             Some(_) => vec!["company".to_owned(), prefix.to_lowercase(), slug.clone()],
             None => key.split('/').filter_map(url_key).collect(),
@@ -458,6 +527,7 @@ fn folders_of(skills: &[Value], company: Uuid, prefix: &str) -> Vec<String> {
         let below = format!("{folder}/");
         let mut above = folder.match_indices('/').map(|(at, _)| &folder[..at]);
         let is_free = !parts.is_empty()
+            && folder.len() <= LONGEST_FOLDER
             && !taken.contains(&folder)
             && !above.any(|above| taken.contains(above))
             && taken
@@ -527,7 +597,11 @@ async fn put_skills(
         let version = match (id("id"), id("currentVersionId")) {
             (Some(own), Some(version)) => {
                 let version = state.store.get_skill_version(company.id, own, version);
-                version.await?
+                match version.await {
+                    Ok(version) => version,
+                    Err(StoreError::NotFound(_)) => Value::Null,
+                    Err(err) => return Err(err.into()),
+                }
             }
             _ => Value::Null,
         };
@@ -555,9 +629,16 @@ fn in_order(agents: &[(Agent, String)]) -> Vec<&str> {
     all
 }
 
-/// A file of the company, when it can be read.
-async fn bytes_of(state: &AppState, asset: &paperclip_db::assets::Asset) -> Option<Vec<u8>> {
+/// A file of the company, when it can be read and there is room for it.
+async fn bytes_of(
+    state: &AppState,
+    asset: &paperclip_db::assets::Asset,
+    export: &Export,
+) -> Option<Vec<u8>> {
     let size = u64::try_from(asset.byte_size).ok()?;
+    if size > LARGEST.saturating_sub(export.size) as u64 {
+        return None;
+    }
     let storage = Storage::of(&state.config).ok()?;
     let file = storage.read(asset.company_id, &asset.object_key, 0, size);
     let mut bytes = Vec::new();
@@ -583,8 +664,11 @@ async fn put_logo(
     let Some(logo) = state.store.company_logo(company).await? else {
         return Ok(None);
     };
-    let Some(bytes) = bytes_of(state, &logo).await else {
-        export.warn("Skipped company logo from export because it could not be read.".to_owned());
+    let Some(bytes) = bytes_of(state, &logo, export).await else {
+        export.warn(
+            "Skipped company logo from export because it is too large or could not be read."
+                .to_owned(),
+        );
         return Ok(None);
     };
     let path = format!("images/company-logo{}", ending_of(&logo.content_type));
@@ -600,6 +684,7 @@ async fn put_pictures(
     export: &mut Export,
 ) -> Result<Vec<Value>, ApiError> {
     let mut owners: BTreeMap<Uuid, BTreeSet<&str>> = BTreeMap::new();
+    let mut missing = 0;
     for (path, content) in &export.files {
         let owner = match path.split_once('/').map(|(first, _)| first) {
             Some("agents") => "agents",
@@ -607,14 +692,18 @@ async fn put_pictures(
             _ => "always",
         };
         for id in asset_ids(content.as_str().unwrap_or_default()) {
-            owners.entry(id).or_default().insert(owner);
+            if owners.len() < MOST_PICTURES || owners.contains_key(&id) {
+                owners.entry(id).or_default().insert(owner);
+            } else {
+                missing += 1;
+            }
         }
     }
     let owners: Vec<(Uuid, Value)> = owners
         .into_iter()
         .map(|(id, owners)| (id, json!(owners)))
         .collect();
-    let (mut all, mut missing) = (Vec::new(), 0);
+    let mut all = Vec::new();
     for (id, owners) in owners {
         // Whoever writes the address of a file does not get to see it by that.
         let asset = match readable_asset(state, actor, id).await {
@@ -623,7 +712,7 @@ async fn put_pictures(
             Err(err) => return Err(err),
         };
         let bytes = match &asset {
-            Some(asset) => bytes_of(state, asset).await,
+            Some(asset) => bytes_of(state, asset, export).await,
             None => None,
         };
         let (Some(asset), Some(bytes)) = (asset, bytes) else {
@@ -633,7 +722,7 @@ async fn put_pictures(
         let sha256 = hex(&Sha256::digest(&bytes));
         let path = format!("blobs/{sha256}");
         if !export.files.contains_key(&path) {
-            export.put(path, binary(&bytes, ANY_BYTES))?;
+            export.add(path, binary(&bytes, ANY_BYTES))?;
         }
         all.push(json!({
             "assetId": id, "sha256": sha256, "contentType": asset.content_type,
@@ -642,7 +731,7 @@ async fn put_pictures(
     }
     if missing > 0 {
         export.warn(format!(
-            "{missing} embedded image reference{} not exported, as the file is missing or not yours to see.",
+            "{missing} embedded image reference{} not exported, as the file is missing, too large or not yours to see.",
             if missing == 1 { " was" } else { "s were" }
         ));
     }
@@ -749,10 +838,8 @@ fn readme(manifest: &Value, company: &Company, has_chart: bool, day: &str) -> St
     lines.join("\n")
 }
 
-/// Leave out what was not chosen, also of what the settings say. The company
-/// itself is always there, as nobody could read the package without it.
-fn choose(files: &mut Map<String, Value>, more: &mut Value, chosen: &BTreeSet<String>) {
-    files.retain(|path, _| path == COMPANY || chosen.contains(path));
+/// Leave out what the settings say of what was not chosen.
+fn choose(files: &Map<String, Value>, more: &mut Value) {
     let has = |slug: &str| files.contains_key(&format!("agents/{slug}/{AGENT}"));
     if let Some(agents) = more["agents"].as_object_mut() {
         agents.retain(|slug, _| has(slug));
@@ -775,9 +862,8 @@ pub(crate) async fn export(
     is_preview: bool,
 ) -> Result<Value, ApiError> {
     let mut out = Export {
-        files: Map::new(),
-        size: 0,
-        warnings: Vec::new(),
+        chosen: asked.files.clone(),
+        ..Export::default()
     };
     let agents = agents_of(state, company.id, asked, &mut out.warnings).await?;
     let slugs: HashMap<Uuid, &String> = agents.iter().map(|(one, slug)| (one.id, slug)).collect();
@@ -805,9 +891,8 @@ pub(crate) async fn export(
             .reports_to
             .and_then(|above| slugs.get(&above).copied());
         let mut more = out.put_agent(one, manager, read, &mut inputs, &permissions)?;
-        let grants = state
-            .store
-            .list_principal_grants(company.id, "agent", &agent.id.to_string());
+        let id = agent.id.to_string();
+        let grants = state.store.list_principal_grants(company.id, "agent", &id);
         let grants = grants.await?;
         let grants = grants.iter().filter_map(|one| {
             let key = one["permissionKey"].as_str()?;
@@ -835,24 +920,16 @@ pub(crate) async fn export(
         "sidebar": sidebar,
         "agents": said,
     });
-    if let Some(chosen) = &asked.files {
-        choose(&mut out.files, &mut more, chosen);
+    if asked.files.is_some() {
+        choose(&out.files, &mut more);
         inputs.retain(|input| {
             let slug = input["agentSlug"].as_str().unwrap_or_default();
             out.files.contains_key(&format!("agents/{slug}/{AGENT}"))
         });
     }
     more["embeddedAssets"] = json!(put_pictures(state, actor, company.id, &mut out).await?);
-    let is_wanted = |path: &str| {
-        asked
-            .files
-            .as_ref()
-            .is_none_or(|files| files.contains(path))
-    };
-    if is_wanted(SETTINGS) {
-        let more = without_empty(more).unwrap_or_default();
-        out.put(SETTINGS.to_owned(), Value::String(file(&more)))?;
-    }
+    let more = without_empty(more).unwrap_or_default();
+    out.put(SETTINGS.to_owned(), Value::String(file(&more)))?;
 
     // What the package says is what somebody else will read in it.
     let (mut out, package) = blocking(move || {
@@ -876,18 +953,22 @@ pub(crate) async fn export(
     out.warnings.extend(package.warnings);
 
     let mut has_chart = false;
-    if !is_preview && !agents.is_empty() && is_wanted(CHART) {
-        let shown: Vec<_> = agents.iter().map(|(agent, _)| agent.clone()).collect();
-        // The package is as good without it.
+    // Of those that come along. The package is as good without it.
+    let shown = agents.iter().filter(|(_, slug)| {
+        let path = format!("agents/{slug}/{AGENT}");
+        out.files.contains_key(&path)
+    });
+    let shown: Vec<_> = shown.map(|(agent, _)| agent.clone()).collect();
+    if !is_preview && !shown.is_empty() {
         match drawn(&shown, None).await {
             Ok(Some(png)) => {
-                out.put(CHART.to_owned(), binary(&png, "image/png"))?;
+                out.add(CHART.to_owned(), binary(&png, "image/png"))?;
                 has_chart = true;
             }
             _ => out.warn("The picture of the agents could not be drawn.".to_owned()),
         }
     }
-    if is_wanted(README) {
+    if out.wants(README) {
         let day = manifest["generatedAt"].as_str().and_then(|at| at.get(..10));
         let text = readme(&manifest, company, has_chart, day.unwrap_or_default());
         out.put(README.to_owned(), Value::String(text))?;
@@ -1062,7 +1143,7 @@ mod tests {
         });
         let told = exported(&server, &company, "export", asked).await;
         let paths: Vec<_> = told["files"].as_object().unwrap().keys().collect();
-        assert_eq!(paths, [SETTINGS, COMPANY, "agents/bob/AGENTS.md"]);
+        assert_eq!(paths, [SETTINGS, COMPANY, "agents/bob/AGENTS.md", CHART]);
         assert_eq!(told["manifest"]["sidebar"]["agents"], json!(["bob"]));
         assert_eq!(told["manifest"]["company"]["logoPath"], Value::Null);
         let settings = told["files"][SETTINGS].as_str().unwrap();
@@ -1076,6 +1157,138 @@ mod tests {
         assert_eq!(told["manifest"]["agents"].as_array().unwrap().len(), 1);
         let warnings = told["warnings"].to_string();
         assert!(warnings.contains("\\\"eve\\\" was not found"), "{warnings}");
+    }
+
+    #[tokio::test]
+    async fn an_agent_with_many_files_comes_back_with_all_of_them() {
+        let server = Server::new(&[]).await;
+        let company = imported(&server, &package()).await;
+        let id = Uuid::parse_str(company.as_str().unwrap()).unwrap();
+        let agents = server.state.store.list_agents(id).await.unwrap();
+        let root = |company: Uuid, agents: &[Agent]| {
+            let bob = agents.iter().find(|agent| agent.name == "Bob").unwrap();
+            Owner::new(&server.home, company, bob.id).managed_root()
+        };
+        let own = root(id, &agents);
+        std::fs::create_dir_all(own.join("memory")).unwrap();
+        for day in 0..600 {
+            std::fs::write(own.join(format!("memory/{day}.md")), "A day.").unwrap();
+        }
+        std::fs::write(own.join("long.md"), "x".repeat(1024 * 1024 + 1)).unwrap();
+        std::fs::write(own.join("wing.bin"), [0, 255]).unwrap();
+        std::fs::write(own.join("memory/AGENTS.md"), "Not me.").unwrap();
+        let told = exported(&server, &company, "export", json!({})).await;
+        let warnings = told["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0]
+                .as_str()
+                .unwrap()
+                .contains("agents/bob/memory/AGENTS.md")
+        );
+
+        let second = imported(&server, &told["files"]).await;
+        let id = Uuid::parse_str(second.as_str().unwrap()).unwrap();
+        let agents = server.state.store.list_agents(id).await.unwrap();
+        let other = root(id, &agents);
+        let count = std::fs::read_dir(other.join("memory")).unwrap().count();
+        assert_eq!(count, 600);
+        assert_eq!(std::fs::read(other.join("wing.bin")).unwrap(), [0, 255]);
+        let long = std::fs::metadata(other.join("long.md")).unwrap();
+        assert_eq!(long.len(), 1024 * 1024 + 1);
+    }
+
+    #[tokio::test]
+    async fn what_is_not_theirs_stays() {
+        let server = Server::new(&[]).await;
+        let other = imported(&server, &package()).await;
+        let company = imported(&server, &package()).await;
+        let id = |of: &Value| Uuid::parse_str(of.as_str().unwrap()).unwrap();
+        let store = &server.state.store;
+        let logo = store.company_logo(id(&other)).await.unwrap().unwrap().id;
+        let agents = store.list_agents(id(&company)).await.unwrap();
+        let named = |name: &str| agents.iter().find(|agent| agent.name == name).unwrap();
+        // Bob names a picture of another company, and has the name of Ada.
+        let bob = Owner::new(&server.home, id(&company), named("Bob").id).managed_root();
+        let text = format!("![x](/api/assets/{logo}/content)");
+        std::fs::write(bob.join("AGENTS.md"), text).unwrap();
+        let long = "Ada ".repeat(200);
+        for (agent, name) in [("Bob", "Ada"), ("Ada", long.as_str())] {
+            sqlx::query("UPDATE agents SET name = ? WHERE id = ?")
+                .bind(name)
+                .bind(named(agent).id.to_string())
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        let told = exported(&server, &company, "export", json!({})).await;
+        assert_eq!(told["manifest"]["agents"].as_array().unwrap().len(), 2);
+        let warnings = told["warnings"].to_string();
+        assert!(
+            warnings.contains("1 embedded image reference was not"),
+            "{warnings}"
+        );
+        let held = hex(&Sha256::digest("logo"));
+        assert!(told["files"].get(format!("blobs/{held}")).is_none());
+
+        // Files of the host are for administrators.
+        let config = json!({ "instructionsFilePath": "/etc/hosts" });
+        sqlx::query("UPDATE agents SET adapter_config = ? WHERE id = ?")
+            .bind(config.to_string())
+            .bind(named("Bob").id.to_string())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let whole = store.get_company(id(&company)).await.unwrap();
+        let asked = Asked {
+            agents: true,
+            ..Asked::default()
+        };
+        let agent = Actor::Agent {
+            agent_id: named("Ada").id,
+            company_id: id(&company),
+            responsible_user_id: String::new(),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let refused = export(&server.state, &agent, &whole, &asked, true).await;
+        assert!(matches!(refused, Err(ApiError::Forbidden(_))));
+        // One that is gone does not come along.
+        sqlx::query("UPDATE agents SET status = 'terminated' WHERE id = ?")
+            .bind(named("Bob").id.to_string())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let told = export(&server.state, &agent, &whole, &asked, true)
+            .await
+            .unwrap();
+        assert_eq!(told["manifest"]["agents"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_skill_from_elsewhere_says_where_or_what_it_is() {
+        let mut skill = json!({
+            "key": "o/r/fly", "slug": "fly", "name": "Fly", "sourceType": "github",
+            "sourceLocator": "https://github.com/o/r", "markdown": "---\nname: X\n---\nFlap.",
+            "metadata": { "owner": "o", "repo": "r", "repoSkillDir": "fly", "ref": OUR_COMMIT },
+        });
+        let write = |skill: &Value, expands: bool| {
+            let mut out = Export::default();
+            out.put_skill(skill, "skills/fly", &[], expands).unwrap();
+            let text = out.files["skills/fly/SKILL.md"].as_str().unwrap();
+            (settings_of(text), text_below(text))
+        };
+        let (head, body) = write(&skill, false);
+        assert_eq!(head["metadata"]["sources"][0]["commit"], OUR_COMMIT);
+        assert_eq!(body, "");
+        let (head, body) = write(&skill, true);
+        assert_eq!(head["metadata"]["sources"][0]["repo"], "o/r");
+        assert_eq!((&head["name"], body.as_str()), (&json!("Fly"), "Flap."));
+        // Of one that may change nobody can say more than what it is now.
+        skill["metadata"]["ref"] = json!("main");
+        let (head, body) = write(&skill, false);
+        assert!(head["metadata"].get("sources").is_none());
+        assert_eq!(body, "Flap.");
     }
 
     #[test]
