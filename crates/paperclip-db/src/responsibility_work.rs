@@ -46,7 +46,7 @@ pub enum WorkKind {
 }
 
 impl WorkKind {
-    fn column(self) -> &'static str {
+    pub(crate) fn column(self) -> &'static str {
         match self {
             Self::Project => "project_id",
             Self::Task => "issue_id",
@@ -62,6 +62,21 @@ impl WorkKind {
             Self::Task => "issue",
             Self::Routine => "routine",
             Self::Skill => "skill",
+        }
+    }
+
+    /// By the name that [`Self::as_str`] gives it.
+    pub fn named(name: &str) -> Option<Self> {
+        let kinds = [Self::Project, Self::Task, Self::Routine, Self::Skill];
+        kinds.into_iter().find(|kind| kind.as_str() == name)
+    }
+
+    pub(crate) fn table(self) -> &'static str {
+        match self {
+            Self::Project => "projects",
+            Self::Task => "issues",
+            Self::Routine => "routines",
+            Self::Skill => "company_skills",
         }
     }
 
@@ -106,67 +121,6 @@ pub struct Delegation<'a> {
 }
 
 impl Store {
-    /// File work under a responsibility, and with `from` take it out there.
-    /// Nothing changes when `scope` may not read one of the things.
-    pub async fn file_responsibility_work(
-        &self,
-        company: Uuid,
-        responsibility: Uuid,
-        work: &[(WorkKind, Uuid)],
-        from: MoveFrom,
-        scope: &ReadScope,
-    ) -> StoreResult<Filed> {
-        let mut tx = self.begin_write().await?;
-        let mut done = Filed::default();
-        for (kind, id) in work {
-            assert_readable_on(&mut tx, company, *kind, *id, scope).await?;
-            let link = link_on(&mut tx, company, responsibility, *kind, *id).await?;
-            done.filed.push(link);
-        }
-        let sources = match from {
-            MoveFrom::Nowhere => Vec::new(),
-            MoveFrom::One(id) => vec![id.to_string()],
-            MoveFrom::All => {
-                sqlx::query_scalar(
-                    "SELECT o.id FROM responsibilities r JOIN responsibilities o \
-                       ON o.company_id = r.company_id AND o.owner_user_id = r.owner_user_id \
-                     WHERE r.id = ? AND r.company_id = ? AND o.id <> r.id \
-                       AND o.status IN ('proposed', 'active') ORDER BY o.id",
-                )
-                .bind(responsibility.to_string())
-                .bind(company.to_string())
-                .fetch_all(&mut *tx)
-                .await?
-            }
-        };
-        let own = responsibility.to_string();
-        for source in sources.iter().filter(|id| **id != own) {
-            for (kind, id) in work {
-                let gone = unlink_on(&mut tx, company, source, *kind, *id).await?;
-                done.unfiled.extend(gone);
-            }
-        }
-        tx.commit().await?;
-        Ok(done)
-    }
-
-    /// Take work out of a responsibility. What is not filed there is skipped.
-    pub async fn unfile_responsibility_work(
-        &self,
-        company: Uuid,
-        responsibility: Uuid,
-        work: &[(WorkKind, Uuid)],
-    ) -> StoreResult<Vec<Value>> {
-        let source = responsibility.to_string();
-        let mut tx = self.begin_write().await?;
-        let mut unfiled = Vec::new();
-        for (kind, id) in work {
-            unfiled.extend(unlink_on(&mut tx, company, &source, *kind, *id).await?);
-        }
-        tx.commit().await?;
-        Ok(unfiled)
-    }
-
     /// Make a task for an agent and file it, in one step. Returns it with the
     /// link. The responsibility has to be active still.
     pub async fn delegate_responsibility(
@@ -284,34 +238,85 @@ impl Store {
     }
 }
 
-async fn assert_readable_on(
+/// File work under a responsibility, and with `from` take it out there.
+/// Nothing changes when `scope` may not read one of the things.
+pub(crate) async fn file_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    responsibility: Uuid,
+    work: &[(WorkKind, Uuid)],
+    from: MoveFrom,
+    scope: &ReadScope,
+) -> StoreResult<Filed> {
+    let mut done = Filed::default();
+    for (kind, id) in work {
+        assert_readable_on(conn, company, *kind, *id, scope).await?;
+        let link = link_on(conn, company, responsibility, *kind, *id).await?;
+        done.filed.push(link);
+    }
+    let sources = match from {
+        MoveFrom::Nowhere => Vec::new(),
+        MoveFrom::One(id) => vec![id.to_string()],
+        MoveFrom::All => {
+            sqlx::query_scalar(
+                "SELECT o.id FROM responsibilities r JOIN responsibilities o \
+                   ON o.company_id = r.company_id AND o.owner_user_id = r.owner_user_id \
+                 WHERE r.id = ? AND r.company_id = ? AND o.id <> r.id \
+                   AND o.status IN ('proposed', 'active') ORDER BY o.id",
+            )
+            .bind(responsibility.to_string())
+            .bind(company.to_string())
+            .fetch_all(&mut *conn)
+            .await?
+        }
+    };
+    let own = responsibility.to_string();
+    for source in sources.iter().filter(|id| **id != own) {
+        let gone = unfile_on(conn, company, source, work).await?;
+        done.unfiled.extend(gone);
+    }
+    Ok(done)
+}
+
+/// Take work out of a responsibility. What is not filed there is skipped.
+pub(crate) async fn unfile_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    responsibility: &str,
+    work: &[(WorkKind, Uuid)],
+) -> StoreResult<Vec<Value>> {
+    let mut unfiled = Vec::new();
+    for (kind, id) in work {
+        unfiled.extend(unlink_on(conn, company, responsibility, *kind, *id).await?);
+    }
+    Ok(unfiled)
+}
+
+pub(crate) async fn assert_readable_on(
     conn: &mut AnyConnection,
     company: Uuid,
     kind: WorkKind,
     id: Uuid,
     scope: &ReadScope,
 ) -> StoreResult<()> {
-    let (from, readable) = match kind {
-        WorkKind::Project => ("projects x", project_read_condition("x", scope)),
+    let readable = match kind {
+        WorkKind::Project => project_read_condition("x", scope),
         WorkKind::Task => {
             let readable = issue_read_condition("x", scope);
             let sql = format!("x.hidden_at IS NULL AND {}", readable.sql);
             let binds = readable.binds;
-            ("issues x", ReadCondition { sql, binds })
+            ReadCondition { sql, binds }
         }
         // Everybody in the company sees its routines. Who sees a skill is for
         // the caller to say.
-        WorkKind::Routine | WorkKind::Skill => {
-            let (sql, binds) = ("TRUE".to_owned(), Vec::new());
-            let from = match kind {
-                WorkKind::Skill => "company_skills x",
-                _ => "routines x",
-            };
-            (from, ReadCondition { sql, binds })
-        }
+        WorkKind::Routine | WorkKind::Skill => ReadCondition {
+            sql: "TRUE".to_owned(),
+            binds: Vec::new(),
+        },
     };
     let sql = format!(
-        "SELECT x.id FROM {from} WHERE x.id = ? AND x.company_id = ? AND {}",
+        "SELECT x.id FROM {} x WHERE x.id = ? AND x.company_id = ? AND {}",
+        kind.table(),
         readable.sql
     );
     let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
@@ -327,7 +332,7 @@ async fn assert_readable_on(
 }
 
 /// The link, and whether it is new.
-async fn link_on(
+pub(crate) async fn link_on(
     conn: &mut AnyConnection,
     company: Uuid,
     responsibility: Uuid,
