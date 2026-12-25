@@ -405,3 +405,22 @@ impl Store {
         Ok(Ok(found))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_is_a_whole_number() {
+        for (said, version) in [
+            (json!(2), Some(2)),
+            (json!(2.0), Some(2)),
+            (json!("2"), Some(2)),
+            (json!(2.5), None),
+            (json!("newest"), None),
+            (json!(true), None),
+        ] {
+            assert_eq!(version_in(&said), version, "{said}");
+        }
+    }
+}

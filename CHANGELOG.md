@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- Whether Claude or Codex is signed in is told where an agent is set up, and an
-  administrator can start the sign-in of Claude Code on the server's machine.
+- Where an agent is set up it is told whether Codex is signed in on the server's
+  machine, and whether you saved a sign-in to Claude. An administrator can start
+  the sign-in of Claude Code on that machine.
 - A company secret among the variables of an agent reaches its runs. Before, it
   was saved and nothing else. An agent that got its settings otherwise than by
   saving them, such as one that joined by an invitation, fails until they are

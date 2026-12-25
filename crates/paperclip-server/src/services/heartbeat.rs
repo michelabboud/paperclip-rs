@@ -1108,7 +1108,13 @@ pub(crate) async fn resolve_user_secret_env_for(
     Ok(())
 }
 
-/// Insert the server `HOME` into a grok child's environment when the
+/// Whether the program of this type looks for its sign-in below `HOME`, so
+/// that it has to be the one of the server's user.
+pub(crate) fn signs_in_at_home(adapter_type: &str) -> bool {
+    matches!(adapter_type, "claude_local" | "codex_local" | "grok_local")
+}
+
+/// Insert the server `HOME` into a child's environment when the
 /// agent config did not set a non-empty one (phase 8 contract
 /// section 8). Grok locates `~/.grok/auth.json` through `HOME`, and
 /// every spawn path clears the environment and applies only
@@ -1805,7 +1811,7 @@ async fn prepare_heartbeat_execution(
     }
     ensure_home_env(
         &mut ctx.env,
-        agent.adapter_type.as_str() == "grok_local",
+        signs_in_at_home(agent.adapter_type.as_str()),
         std::env::var("HOME").ok(),
     );
     for (key, value) in folder.variables() {

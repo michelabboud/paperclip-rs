@@ -1086,6 +1086,17 @@ mod tests {
         w.makes_managers().await;
         let told = w.tests(&w.ann, "http", nothing).await.unwrap();
         assert_eq!(codes(&told).last(), Some(&"http_config_invalid"));
+        // A key may be sent along for the test, or be a secret of the agent.
+        let told = w.tests(&w.ann, "cursor_cloud", json!({})).await.unwrap();
+        assert_eq!(codes(&told).last(), Some(&"cursor_cloud_config_invalid"));
+        let bound = json!({ "type": "secret_ref", "secretId": Uuid::new_v4() });
+        for sent in [
+            json!({ "testCredentials": { "CURSOR_API_KEY": "key-of-a-test" } }),
+            json!({ "adapterConfig": { "env": { "CURSOR_API_KEY": bound } } }),
+        ] {
+            let told = w.tests(&w.ann, "cursor_cloud", sent).await.unwrap();
+            assert_eq!(told["status"], "pass", "{told}");
+        }
         let url = json!({ "adapterConfig": { "url": "https://example.test/hook" } });
         let told = w.tests(&w.ann, "http", url).await.unwrap();
         assert_eq!(told["status"], "pass", "{told}");

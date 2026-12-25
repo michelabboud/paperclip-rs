@@ -5,9 +5,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
-use paperclip_adapters::{Adapter, AdapterError, ExecCtx, ExecResult, Registry};
+use paperclip_adapters::{AdapterError, ExecCtx, ExecResult, Registry};
 use paperclip_db::fmt_time;
 use paperclip_domain::now;
 use paperclip_domain::redaction::redact_text;
@@ -17,7 +16,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::heartbeat::{config_env, ensure_home_env, resolve_user_secret_env_for};
+use super::heartbeat::{
+    config_env, ensure_home_env, env_key_skipped, resolve_user_secret_env_for, signs_in_at_home,
+};
 use super::routine_env::{SecretUser, add_agent_secrets};
 use super::secrets::{SecretProvider, global_provider};
 use crate::AppState;
@@ -214,6 +215,20 @@ fn short(text: &str) -> String {
     }
 }
 
+/// The variables where nothing is started, and only their form is looked at.
+/// So no secret is read, but something stands where it would be.
+fn form_of_variables(trial: &Trial) -> BTreeMap<String, String> {
+    let mut env = config_env(&trial.config);
+    for (name, binding) in trial.config["env"].as_object().into_iter().flatten() {
+        let is_secret = binding["type"] == "secret_ref" || binding["type"] == "user_secret_ref";
+        if is_secret && !env_key_skipped(name) {
+            env.insert(name.clone(), "secret".to_owned());
+        }
+    }
+    env.extend(trial.keys.clone());
+    env
+}
+
 /// The variables that a run would get, and what is missing from them.
 async fn variables(
     state: &AppState,
@@ -252,7 +267,7 @@ async fn variables(
     }
     env.extend(trial.keys.clone());
     let home = std::env::var("HOME").ok();
-    ensure_home_env(&mut env, trial.kind == "grok_local", home);
+    ensure_home_env(&mut env, signs_in_at_home(trial.kind), home);
     env
 }
 
@@ -359,8 +374,7 @@ async fn look(
     );
     ctx.env = match known {
         Some(_) => variables(state, trial, report).await,
-        // Nothing is started, so no secret is used.
-        None => config_env(&trial.config),
+        None => form_of_variables(trial),
     };
     ctx.cancellation = stop;
     HELLO.clone_into(&mut ctx.prompt);
@@ -456,10 +470,12 @@ fn settings_of(trial: &Trial) -> Value {
         };
         for grace in graces {
             let set = config.entry(*grace).or_insert_with(|| json!(LONGEST_GRACE));
-            // More than that is no valid setting for ACP, which is told.
-            let is_valid = |seconds: f64| *grace == "graceSec" || seconds <= 120.0;
-            let is_long = |seconds: f64| seconds > LONGEST_GRACE && is_valid(seconds);
-            if set.is_null() || set.as_f64().is_some_and(is_long) {
+            let is_short = set.as_f64().is_some_and(|seconds| seconds <= LONGEST_GRACE);
+            // What is no valid setting for ACP is told.
+            let is_wrong = *grace == "acpCancelGraceSec"
+                && !set.is_null()
+                && set.as_f64().is_none_or(|seconds| seconds > 120.0);
+            if !is_short && !is_wrong {
                 *set = json!(LONGEST_GRACE);
             }
         }
@@ -585,6 +601,33 @@ mod tests {
         assert!(!says_hello(
             "{\"type\":\"user\",\"message\":\"say hello\"}\nRespond with hello.\nNo."
         ));
+    }
+
+    #[test]
+    fn a_program_that_does_not_stop_is_stopped_soon() {
+        let graces = |config: Value| {
+            let trial = Trial {
+                company: Uuid::nil(),
+                kind: "claude_local",
+                config,
+                agent: None,
+                person: String::new(),
+                keys: BTreeMap::new(),
+            };
+            let config = settings_of(&trial);
+            (
+                config["graceSec"].clone(),
+                config["acpCancelGraceSec"].clone(),
+            )
+        };
+        let short = json!(LONGEST_GRACE);
+        assert_eq!(graces(json!({})), (short.clone(), short.clone()));
+        let long = json!({ "graceSec": 600, "acpCancelGraceSec": 90 });
+        assert_eq!(graces(long), (short.clone(), short.clone()));
+        let odd = json!({ "graceSec": "100", "acpCancelGraceSec": 500 });
+        assert_eq!(graces(odd), (short, json!(500)));
+        let less = json!({ "graceSec": 1, "acpCancelGraceSec": 2 });
+        assert_eq!(graces(less), (json!(1), json!(2)));
     }
 
     #[test]
