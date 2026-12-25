@@ -291,9 +291,8 @@ fn look(owner: &Owner, copy: &FileCopy) -> Result<Left, ApiError> {
     for path in copy.base.keys().filter(|path| !found.contains(*path)) {
         // One that is there as something else, or cannot be reached, was not
         // removed.
-        match folder.open_file(path) {
-            Ok(None) => left.removed.push(path.clone()),
-            Ok(Some(_)) | Err(_) => {}
+        if let Ok(None) = folder.open_file(path) {
+            left.removed.push(path.clone());
         }
     }
     Ok(left)
