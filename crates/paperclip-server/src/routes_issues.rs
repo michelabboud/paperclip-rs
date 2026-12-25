@@ -5661,7 +5661,7 @@ pub(crate) mod tests {
         let stays = json!({ "supersedeOnUserComment": false });
         let tool =
             json!({ "supersedeOnUserComment": true, "toolAction": { "actionRequestId": "x" } });
-        let later = fmt_time(now() + time::Duration::hours(1));
+        let later = paperclip_db::fmt_time(now() + time::Duration::hours(1));
         let mut asked = Vec::new();
         for (kind, payload, at) in [
             ("request_confirmation", &ends, None),
