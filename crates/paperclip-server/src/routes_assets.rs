@@ -371,7 +371,11 @@ async fn is_readable(state: &AppState, actor: &Actor, asset: &Asset) -> Result<b
     Ok(true)
 }
 
-async fn readable_asset(state: &AppState, actor: &Actor, id: Uuid) -> Result<Asset, ApiError> {
+pub(crate) async fn readable_asset(
+    state: &AppState,
+    actor: &Actor,
+    id: Uuid,
+) -> Result<Asset, ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }

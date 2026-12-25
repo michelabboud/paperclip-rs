@@ -16,7 +16,8 @@
 //! on the same routes (`issues[]` manifest entries, preview
 //! `issuePlans` unconditional create, single-tx apply via
 //! `import_apply_atomic` issue inputs; export issues stays
-//! deferred loud). P82 adds what tasks have besides their texts,
+//! deferred loud). P85 exports the company, its agents and its skills
+//! as a package (`services/company_export.rs`). P82 adds what tasks have besides their texts,
 //! and routines for those that repeat (`services/imported_tasks.rs`).
 //!
 //! Gate for every route: board (after `require_company`) or a
@@ -44,7 +45,7 @@ use paperclip_db::imported_tasks::TaskParts;
 use paperclip_db::loops::{Above, Before};
 use paperclip_db::new_companies::{Brought, NewCompany};
 use paperclip_domain::appearance::Appearance;
-use paperclip_domain::{Agent, AgentRole, AgentStatus, Company, new_id};
+use paperclip_domain::{Agent, AgentRole, Company, new_id};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
@@ -62,6 +63,7 @@ use crate::services::agent_first_files::FirstFiles;
 use crate::services::agent_instructions::Owner;
 use crate::services::authorization::{issue_creator, skill_rules};
 use crate::services::built_in_skills;
+use crate::services::company_export::{self, Asked};
 use crate::services::company_package::{self, MOST_WARNINGS, clean_path};
 use crate::services::imported_files::{ImportedFiles, take_back, wrong_blobs};
 use crate::services::imported_skills::{self, Has, ImportedSkills, Library};
@@ -133,7 +135,7 @@ fn now_rfc3339() -> String {
 /// Slug for manifest agent paths: lowercase, collapse every run of
 /// non-alphanumerics to one dash (upstream `normalizeAgentUrlKey`
 /// shape; Rust agents carry no slug column).
-fn slugify(input: &str) -> String {
+pub(crate) fn slugify(input: &str) -> String {
     let mut slug = String::with_capacity(input.len());
     let mut last_was_dash = true;
     for ch in input.trim().chars() {
@@ -572,7 +574,7 @@ fn is_absolute_command(value: &str) -> bool {
 /// (upstream `extractPortableScopedEnvInputs` shape). Sensitive
 /// values never travel: the input records kind=secret with an empty
 /// default. The env object itself is dropped whole by the caller.
-fn extract_env_inputs(
+pub(crate) fn extract_env_inputs(
     env_value: Option<&Value>,
     slug: &str,
     warnings: &mut Vec<String>,
@@ -796,23 +798,29 @@ async fn get_export_fidelity(
 
 // -- export -------------------------------------------------------------------
 
-struct ExportRequest {
-    include_company: bool,
-    include_agents: bool,
-    agent_selection: Option<Vec<String>>,
-    sidebar_order: Value,
+/// A list of names. None when it is empty, which is no choice.
+fn names_of(body: &Value, key: &str) -> Result<Option<Vec<String>>, ApiError> {
+    let wrong = || ApiError::validation(format!("{key} must be an array of texts"));
+    let all = match &body[key] {
+        Value::Null => return Ok(None),
+        Value::Array(all) => all.iter().map(Value::as_str),
+        _ => return Err(wrong()),
+    };
+    let all: Option<Vec<_>> = all
+        .map(|one| one.filter(|one| !one.is_empty()).map(str::to_owned))
+        .collect();
+    all.map(|all| (!all.is_empty()).then_some(all))
+        .ok_or_else(wrong)
 }
 
-/// Parse the bounded export body (upstream
-/// `companyPortabilityExportSchema` subset). Deferred selections
-/// (`projects`/`issues`/`skills` true, non-empty selection arrays
-/// for them, `selectedFiles`, `expandReferencedSkills`) answer a
-/// loud 422 — never a silent-empty bundle (contract S4.1).
-fn parse_export_request(body: &Value) -> Result<ExportRequest, ApiError> {
+/// What somebody wants of the company (TS `companyPortabilityExportSchema`).
+/// Projects, goals and tasks are not exported yet, which is said instead of
+/// leaving them out.
+fn parse_export_request(body: &Value) -> Result<Asked, ApiError> {
     let Some(object) = body.as_object() else {
         return Err(ApiError::validation("export body must be an object"));
     };
-    const KNOWN: &[&str] = &[
+    const KNOWN: [&str; 10] = [
         "include",
         "agents",
         "skills",
@@ -824,282 +832,78 @@ fn parse_export_request(body: &Value) -> Result<ExportRequest, ApiError> {
         "expandReferencedSkills",
         "sidebarOrder",
     ];
-    for key in object.keys() {
-        if !KNOWN.contains(&key.as_str()) {
-            return Err(ApiError::validation(format!(
-                "unknown export field \"{key}\""
-            )));
+    if let Some(key) = object.keys().find(|key| !KNOWN.contains(&key.as_str())) {
+        return Err(ApiError::validation(format!(
+            "unknown export field \"{key}\""
+        )));
+    }
+    let deferred = |key: &str| {
+        ApiError::validation(format!(
+            "include.{key} export is deferred in the bounded portability slice"
+        ))
+    };
+    for (key, kind) in [
+        ("projects", "projects"),
+        ("goals", "goals"),
+        ("issues", "issues"),
+        ("projectIssues", "issues"),
+    ] {
+        if names_of(body, key)?.is_some() {
+            return Err(deferred(kind));
         }
     }
-    for key in ["projects", "goals", "issues", "skills"] {
-        if object
-            .get(key)
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty())
-        {
-            return Err(ApiError::validation(format!(
-                "include.{key} export is deferred in the bounded portability slice"
-            )));
-        }
-    }
-    if object
-        .get("projectIssues")
-        .and_then(Value::as_array)
-        .is_some_and(|items| !items.is_empty())
-    {
-        return Err(ApiError::validation(
-            "include.issues export is deferred in the bounded portability slice",
-        ));
-    }
-    if object
-        .get("selectedFiles")
-        .and_then(Value::as_array)
-        .is_some_and(|items| !items.is_empty())
-    {
-        return Err(ApiError::validation(
-            "selectedFiles export is deferred in the bounded portability slice",
-        ));
-    }
-    if object
-        .get("expandReferencedSkills")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return Err(ApiError::validation(
-            "expandReferencedSkills export is deferred in the bounded portability slice",
-        ));
-    }
-    let mut include_company = true;
-    let mut include_agents = true;
-    if let Some(include) = object.get("include") {
-        let Some(include) = include.as_object() else {
-            return Err(ApiError::validation("include must be an object"));
-        };
-        for (key, value) in include {
-            let flag = value
-                .as_bool()
-                .ok_or_else(|| ApiError::validation(format!("include.{key} must be a boolean")))?;
-            match key.as_str() {
-                "company" => include_company = flag,
-                "agents" => include_agents = flag,
-                "projects" | "goals" | "issues" | "skills" => {
-                    if flag {
-                        return Err(ApiError::validation(format!(
-                            "include.{key} export is deferred in the bounded portability slice"
-                        )));
-                    }
-                }
-                other => {
-                    return Err(ApiError::validation(format!(
-                        "unknown include field \"{other}\""
-                    )));
-                }
+    let mut asked = Asked {
+        company: true,
+        agents: true,
+        those_agents: names_of(body, "agents")?,
+        those_skills: names_of(body, "skills")?.unwrap_or_default(),
+        files: names_of(body, "selectedFiles")?.map(|all| all.into_iter().collect()),
+        ..Asked::default()
+    };
+    let include = match &body["include"] {
+        Value::Null => None,
+        Value::Object(include) => Some(include),
+        _ => return Err(ApiError::validation("include must be an object")),
+    };
+    for (key, value) in include.into_iter().flatten() {
+        let flag = value
+            .as_bool()
+            .ok_or_else(|| ApiError::validation(format!("include.{key} must be a boolean")))?;
+        match key.as_str() {
+            "company" => asked.company = flag,
+            "agents" => asked.agents = flag,
+            "skills" => asked.skills = flag,
+            "projects" | "goals" | "issues" if flag => return Err(deferred(key)),
+            "projects" | "goals" | "issues" => {}
+            other => {
+                return Err(ApiError::validation(format!(
+                    "unknown include field \"{other}\""
+                )));
             }
         }
     }
-    let agent_selection = match object.get("agents") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(items)) => {
-            let mut slugs = Vec::new();
-            for item in items {
-                let Some(text) = item.as_str() else {
-                    return Err(ApiError::validation("agents selection must contain slugs"));
-                };
-                slugs.push(text.to_owned());
-            }
-            Some(slugs)
-        }
-        Some(_) => {
+    // Whoever names some of them wants them.
+    asked.agents |= asked.those_agents.is_some();
+    asked.skills |= !asked.those_skills.is_empty();
+    asked.expands = match &body["expandReferencedSkills"] {
+        Value::Null => false,
+        Value::Bool(expands) => *expands,
+        _ => {
             return Err(ApiError::validation(
-                "agents selection must be an array of slugs",
+                "expandReferencedSkills must be a boolean",
             ));
         }
     };
-    let sidebar_order = match object.get("sidebarOrder") {
-        None | Some(Value::Null) => Value::Null,
-        Some(value) => value.clone(),
-    };
-    Ok(ExportRequest {
-        include_company,
-        include_agents,
-        agent_selection,
-        sidebar_order,
-    })
-}
-
-/// Build the bounded export bundle (contract S4.1): company+agents
-/// manifest subset (schemaVersion 7), `{.paperclip.yaml, README.md}`
-/// files, scrubbed configs, extracted env inputs. No instruction
-/// bodies, org-chart PNG, labels, blobs, projects, issues, or
-/// skills travel — Rust has no such substrate to read them from.
-async fn build_export(
-    state: &AppState,
-    company: &Company,
-    request: &ExportRequest,
-) -> Result<Value, ApiError> {
-    let mut warnings: Vec<String> = Vec::new();
-    let mut all_agents = state
-        .store
-        .list_agents(company.id)
-        .await
-        .map_err(ApiError::from)?;
-    // Every installation brings its own.
-    let built_in = state.store.built_in_agent_ids(company.id).await?;
-    let left_out = all_agents
-        .extract_if(.., |agent| built_in.contains(&agent.id))
-        .filter(|agent| agent.status != AgentStatus::Terminated)
-        .count();
-    if request.include_agents && left_out > 0 {
-        let s = if left_out == 1 { "" } else { "s" };
-        warnings.push(format!(
-            "Skipped {left_out} built-in managed agent{s} from export."
-        ));
+    let order = &body["sidebarOrder"];
+    if !order.is_null() {
+        if !order.is_object() {
+            return Err(ApiError::validation("sidebarOrder must be an object"));
+        }
+        let agents = names_of(order, "agents")?.unwrap_or_default();
+        let projects = names_of(order, "projects")?.unwrap_or_default();
+        asked.sidebar = json!({ "agents": agents, "projects": projects });
     }
-    let id_to_slug: HashMap<Uuid, String> = all_agents
-        .iter()
-        .map(|agent| (agent.id, agent_slug(agent)))
-        .collect();
-    let selected: Vec<&Agent> = if !request.include_agents {
-        Vec::new()
-    } else {
-        match &request.agent_selection {
-            None => all_agents.iter().collect(),
-            Some(slugs) => all_agents
-                .iter()
-                .filter(|agent| {
-                    slugs
-                        .iter()
-                        .any(|want| want == &agent_slug(agent) || want == &agent.id.to_string())
-                })
-                .collect(),
-        }
-    };
-    let mut env_inputs: Vec<Value> = Vec::new();
-    let mut manifest_agents: Vec<Value> = Vec::new();
-    for agent in &selected {
-        let slug = agent_slug(agent);
-        let scope = format!("Agent {slug}");
-        env_inputs.extend(extract_env_inputs(
-            agent.adapter_config.get("env"),
-            &slug,
-            &mut warnings,
-        ));
-        let dropped = drop_top_level_adapter_keys(&agent.adapter_config, &slug, &mut warnings);
-        let adapter_config =
-            scrub_value(&dropped, &format!("{scope} adapterConfig"), &mut warnings);
-        let runtime_config = scrub_value(
-            &agent.runtime_config,
-            &format!("{scope} runtimeConfig"),
-            &mut warnings,
-        );
-        let permissions_raw = state
-            .store
-            .get_agent_permissions(agent.id)
-            .await
-            .map_err(ApiError::from)?;
-        let permissions = scrub_value(
-            &permissions_raw,
-            &format!("{scope} permissions"),
-            &mut warnings,
-        );
-        let reports_to_slug = agent
-            .reports_to
-            .and_then(|manager| id_to_slug.get(&manager))
-            .cloned();
-        if agent.appearance.custom_avatar_asset_id.is_some() {
-            warnings.push(format!(
-                "Agent {slug} has an uploaded avatar, which is not exported; its character is."
-            ));
-        }
-        manifest_agents.push(json!({
-            "slug": slug,
-            "name": agent.name,
-            "path": format!("agents/{slug}/AGENTS.md"),
-            "skills": [],
-            "role": enum_string(&agent.role),
-            "title": agent.title,
-            "icon": null,
-            "appearance": agent.appearance.character(),
-            "capabilities": agent.capabilities,
-            "reportsToSlug": reports_to_slug,
-            "reportsToExistingAgentId": null,
-            "reportsToExistingAgentSlug": null,
-            "adapterType": enum_string(&agent.adapter_type),
-            "adapterConfig": adapter_config,
-            "runtimeConfig": runtime_config,
-            "permissions": permissions,
-            "permissionGrants": [],
-            "budgetMonthlyCents": agent.budget_monthly_cents,
-            "metadata": null,
-        }));
-    }
-    let company_entry = if request.include_company {
-        json!({
-            "path": "COMPANY.md",
-            "name": company.name,
-            "description": company.description,
-            "logoPath": null,
-            "requireBoardApprovalForNewAgents": company.require_board_approval_for_new_agents,
-            "feedbackDataSharingEnabled": false,
-            "feedbackDataSharingConsentAt": null,
-            "feedbackDataSharingConsentByUserId": null,
-            "feedbackDataSharingTermsVersion": null,
-        })
-    } else {
-        Value::Null
-    };
-    let root_path = {
-        let slug = slugify(&company.name);
-        if slug.is_empty() {
-            "company".to_owned()
-        } else {
-            slug
-        }
-    };
-    let manifest = json!({
-        "schemaVersion": 7,
-        "generatedAt": now_rfc3339(),
-        "source": {
-            "companyId": company.id.to_string(),
-            "companyName": company.name,
-        },
-        "includes": {
-            "company": request.include_company,
-            "agents": request.include_agents,
-            "projects": false,
-            "issues": false,
-            "skills": false,
-        },
-        "company": company_entry,
-        "sidebar": request.sidebar_order,
-        "agents": manifest_agents,
-        "skills": [],
-        "projects": [],
-        "issues": [],
-        "envInputs": env_inputs,
-    });
-    let mut files = Map::new();
-    files.insert(
-        ".paperclip.yaml".to_owned(),
-        Value::String(format!(
-            "schemaVersion: 7\nsourceCompanyId: {}\n",
-            company.id
-        )),
-    );
-    files.insert(
-        "README.md".to_owned(),
-        Value::String(format!(
-            "# {}\n\nExported by Paperclip (bounded company+agents export).\n",
-            company.name.replace('\n', " ")
-        )),
-    );
-    Ok(json!({
-        "rootPath": root_path,
-        "manifest": manifest,
-        "files": Value::Object(files),
-        "warnings": warnings,
-        "paperclipExtensionPath": ".paperclip.yaml",
-    }))
+    Ok(asked)
 }
 
 async fn post_export(
@@ -1112,12 +916,13 @@ async fn post_export(
     let company =
         require_board_or_company_ceo(&state, &actor, company_id, "company exports").await?;
     let request = parse_export_request(&body)?;
-    let result = build_export(&state, &company, &request).await?;
-    ok(result)
+    ok(company_export::export(&state, &actor, &company, &request, false).await?)
 }
 
 fn classify_portable_file(path: &str) -> &'static str {
-    if path == ".paperclip.yaml" {
+    if path == "COMPANY.md" {
+        "company"
+    } else if path == company_export::SETTINGS {
         "extension"
     } else if path == "README.md" {
         "readme"
@@ -1127,6 +932,8 @@ fn classify_portable_file(path: &str) -> &'static str {
         "skill"
     } else if path.starts_with("projects/") {
         "project"
+    } else if path.starts_with("tasks/") {
+        "issue"
     } else {
         "other"
     }
@@ -1142,7 +949,7 @@ async fn post_export_preview(
     let company =
         require_board_or_company_ceo(&state, &actor, company_id, "company exports").await?;
     let request = parse_export_request(&body)?;
-    let mut result = build_export(&state, &company, &request).await?;
+    let mut result = company_export::export(&state, &actor, &company, &request, true).await?;
     let mut inventory: Vec<Value> = Vec::new();
     let mut counts = json!({
         "files": 0,
@@ -1159,12 +966,9 @@ async fn post_export_preview(
         }
         counts["files"] = json!(files.len());
     }
-    if let Some(agents) = result
-        .get("manifest")
-        .and_then(|m| m.get("agents"))
-        .and_then(Value::as_array)
-    {
-        counts["agents"] = json!(agents.len());
+    for kind in ["agents", "skills", "projects", "issues"] {
+        let all = result["manifest"][kind].as_array();
+        counts[kind] = json!(all.map_or(0, Vec::len));
     }
     if let Some(object) = result.as_object_mut() {
         object.insert("fileInventory".to_owned(), Value::Array(inventory));
@@ -4238,7 +4042,6 @@ mod tests {
             "separate-secret-value",
             "header-secret-value",
             "separate-pw-value",
-            "template-body",
             "/usr/bin/agent-binary",
             "/work/agent",
         ] {
@@ -4322,11 +4125,21 @@ mod tests {
                 .any(|w| w.as_str().is_some_and(|text| text.contains("PATH"))),
             "{warnings:?}"
         );
-        // Bounded files only.
         let files = body["files"].as_object().expect("files");
-        assert_eq!(files.len(), 2);
-        assert!(files.contains_key(".paperclip.yaml"));
-        assert!(files.contains_key("README.md"));
+        let paths: Vec<_> = files.keys().map(String::as_str).collect();
+        assert_eq!(
+            paths,
+            [
+                ".paperclip.yaml",
+                "COMPANY.md",
+                "README.md",
+                "agents/chief-exec/AGENTS.md",
+                "images/org-chart.png",
+            ]
+        );
+        // An agent without files begins with its prompt.
+        let begins = files["agents/chief-exec/AGENTS.md"].as_str().unwrap();
+        assert!(begins.ends_with("---\n\ntemplate-body\n"), "{begins}");
     }
 
     #[tokio::test]
@@ -4336,8 +4149,12 @@ mod tests {
         for body in [
             json!({ "include": { "projects": true } }),
             json!({ "include": { "issues": true } }),
-            json!({ "include": { "skills": true } }),
-            json!({ "skills": ["some-skill"] }),
+            json!({ "include": { "goals": true } }),
+            json!({ "projects": ["some-project"] }),
+            json!({ "projectIssues": ["some-project"] }),
+            json!({ "skills": "some-skill" }),
+            json!({ "agents": [1] }),
+            json!({ "sidebarOrder": [] }),
             json!({ "unknownField": true }),
         ] {
             let (status, response) = send(
@@ -4366,7 +4183,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["counts"]["files"], json!(2));
+        assert_eq!(body["counts"]["files"], json!(3));
         assert_eq!(
             body["fileInventory"][0]["kind"],
             json!("extension"),

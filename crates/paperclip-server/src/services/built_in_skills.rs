@@ -236,7 +236,7 @@ async fn is_current(
 }
 
 /// Bring the skills of a company up to those of this server. How many came.
-async fn give(state: &AppState, company: Uuid) -> Result<usize, ApiError> {
+pub(crate) async fn give(state: &AppState, company: Uuid) -> Result<usize, ApiError> {
     let store = &state.store;
     let mut came = 0;
     for skill in ALL.iter() {

@@ -94,12 +94,20 @@ fn logo_kind(path: &str, entry: &Value) -> Option<String> {
     Some(kind.to_owned())
 }
 
+/// Where a text shows a file of the company.
+static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    let address = r"(?i)/api/assets/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/content";
+    Regex::new(address).expect("it is always the same")
+});
+
+/// The files that a text shows.
+pub(crate) fn asset_ids(text: &str) -> impl Iterator<Item = Uuid> {
+    let all = ADDRESS.captures_iter(text);
+    all.filter_map(|found| Uuid::parse_str(&found[1]).ok())
+}
+
 /// Give the pictures in a text the ids that they get here.
 fn renamed(text: &str, ids: &HashMap<String, Uuid>) -> Option<String> {
-    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
-        let address = r"(?i)/api/assets/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/content";
-        Regex::new(address).expect("it is always the same")
-    });
     if !ADDRESS.is_match(text) {
         return None;
     }

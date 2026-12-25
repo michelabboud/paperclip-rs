@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use paperclip_domain::{Agent, AgentRole, AgentStatus, Company};
+use paperclip_domain::{Agent, AgentStatus, Company};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -15,9 +15,11 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_access::PERMISSION_KEYS;
 use crate::routes_agent_instructions::{owner_of, require_host_right};
 use crate::routes_assets::readable_asset;
 use crate::routes_company_import::hex;
+use crate::routes_org_chart::drawn;
 use crate::routes_portability::{
     drop_top_level_adapter_keys, extract_env_inputs, scrub_value, slugify,
 };
@@ -25,10 +27,9 @@ use crate::services::agent_files::{Leaving, MAX_FILE_BYTES, blocking};
 use crate::services::agent_instructions::{Owner, Place, text as setting};
 use crate::services::agent_skills;
 use crate::services::built_in_skills;
-use crate::services::company_package::{self, settings_of, text, text_below};
+use crate::services::company_package::{self, LONGEST_PATH, settings_of, text, text_below};
 use crate::services::imported_files::asset_ids;
-use crate::services::imported_skills::{OF_CATALOG, is_commit};
-use crate::services::org_picture::{Style, chart_png, chart_svg};
+use crate::services::imported_skills::is_commit;
 use crate::services::package_yaml::{file, markdown, without_empty};
 use crate::services::skill_access::{skill_visibility, skill_visible};
 use crate::services::skill_publish::normalize_agent_url_key as url_key;
@@ -37,11 +38,36 @@ use crate::services::storage::Storage;
 pub(crate) const SETTINGS: &str = ".paperclip.yaml";
 const COMPANY: &str = "COMPANY.md";
 const README: &str = "README.md";
+const CHART: &str = "images/org-chart.png";
 const AGENT: &str = "AGENTS.md";
 const SKILL: &str = "SKILL.md";
 const VERSION: i64 = 7;
 /// Of all files together. They are one answer, and in memory until it is sent.
 const LARGEST: usize = 256 * 1024 * 1024;
+/// Files that begin something else when they are in a package.
+const BEGINNINGS: [&str; 7] = [
+    COMPANY,
+    AGENT,
+    SKILL,
+    "PROJECT.md",
+    "TASK.md",
+    SETTINGS,
+    ".paperclip.yml",
+];
+/// What is told of a skill of the catalog.
+const OF_CATALOG: [&str; 11] = [
+    "originHash",
+    "catalogId",
+    "catalogKey",
+    "catalogKind",
+    "catalogCategory",
+    "catalogPath",
+    "packageName",
+    "packageVersion",
+    "originVersion",
+    "installedHash",
+    "userModifiedAt",
+];
 const ANY_BYTES: &str = "application/octet-stream";
 const NO_INSTRUCTIONS: &str = "_No AGENTS instructions were resolved from current agent config._";
 /// Where the skills that come with this server are from.
@@ -98,6 +124,25 @@ impl Export {
 
     fn warn(&mut self, warning: String) {
         self.warnings.push(warning);
+    }
+
+    /// One of the other files of an agent or a skill.
+    fn put_below(&mut self, folder: &str, name: &str, entry: Value) -> Result<(), ApiError> {
+        let path = format!("{folder}/{name}");
+        let last = name.rsplit('/').next().unwrap_or(name);
+        if BEGINNINGS.contains(&last) {
+            self.warn(format!(
+                "Skipped {path}, as it would be read as something of its own."
+            ));
+            return Ok(());
+        }
+        if path.len() > LONGEST_PATH {
+            self.warn(format!(
+                "Skipped a file of {folder}, as its path is too long."
+            ));
+            return Ok(());
+        }
+        self.put(path, entry)
     }
 }
 
@@ -283,7 +328,7 @@ impl Export {
             Value::String(markdown(&head, &read.entry)),
         )?;
         for (path, content) in read.more {
-            self.put(format!("agents/{slug}/{path}"), content)?;
+            self.put_below(&format!("agents/{slug}"), &path, content)?;
         }
         let budget = agent.budget_monthly_cents;
         let mut more = json!({
@@ -390,7 +435,7 @@ impl Export {
                 }
                 _ => json!(content),
             };
-            self.put(format!("{folder}/{path}"), content)?;
+            self.put_below(folder, path, content)?;
         }
         Ok(())
     }
@@ -398,19 +443,15 @@ impl Export {
 
 /// Where each skill is in the package. None is below another one, as all below
 /// a skill belongs to it.
-fn folders_of(skills: &[Value], company: &Company) -> Vec<String> {
-    let own = format!("company/{}/", company.id);
+fn folders_of(skills: &[Value], company: Uuid, prefix: &str) -> Vec<String> {
+    let own = format!("company/{company}/");
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let folders = skills.iter().map(|skill| {
         let key = skill["key"].as_str().unwrap_or_default();
         let slug = skill["slug"].as_str().and_then(url_key);
         let slug = slug.unwrap_or_else(|| "skill".to_owned());
         let parts: Vec<_> = match key.strip_prefix(&own) {
-            Some(_) => vec![
-                "company".to_owned(),
-                company.issue_prefix.to_lowercase(),
-                slug.clone(),
-            ],
+            Some(_) => vec!["company".to_owned(), prefix.to_lowercase(), slug.clone()],
             None => key.split('/').filter_map(url_key).collect(),
         };
         let folder = format!("skills/{}", parts.join("/"));
@@ -459,9 +500,9 @@ async fn put_skills(
     if !asked.those_skills.is_empty() {
         let is_it = |skill: &Value, want: &str| {
             let key = url_key(want);
-            ["id", "key", "slug", "name"]
-                .iter()
-                .any(|of| skill[*of] == want || (key.is_some() && skill[*of].as_str() == key.as_deref()))
+            ["id", "key", "slug", "name"].iter().any(|of| {
+                skill[*of] == want || (key.is_some() && skill[*of].as_str() == key.as_deref())
+            })
         };
         for want in &asked.those_skills {
             if !all.iter().any(|skill| is_it(skill, want.trim())) {
@@ -470,10 +511,18 @@ async fn put_skills(
                 ));
             }
         }
-        all.retain(|skill| asked.those_skills.iter().any(|want| is_it(skill, want.trim())));
+        all.retain(|skill| {
+            asked
+                .those_skills
+                .iter()
+                .any(|want| is_it(skill, want.trim()))
+        });
     }
     all.sort_by_key(|skill| skill["key"].as_str().unwrap_or_default().to_owned());
-    for (skill, folder) in all.iter().zip(folders_of(&all, company)) {
+    for (skill, folder) in all
+        .iter()
+        .zip(folders_of(&all, company.id, &company.issue_prefix))
+    {
         let id = |key: &str| skill[key].as_str().and_then(|id| Uuid::parse_str(id).ok());
         let version = match (id("id"), id("currentVersionId")) {
             (Some(own), Some(version)) => {
@@ -634,7 +683,7 @@ fn readme(manifest: &Value, company: &Company, has_chart: bool, day: &str) -> St
         add(&[format!("> {}", cell(description))]);
     }
     if has_chart {
-        add(&["![Org Chart](images/org-chart.png)".to_owned()]);
+        add(&[format!("![Org Chart]({CHART})")]);
     }
     add(&["## What's Inside".to_owned()]);
     add(&[
@@ -645,7 +694,10 @@ fn readme(manifest: &Value, company: &Company, has_chart: bool, day: &str) -> St
     let counts = [("Agents", "agents"), ("Skills", "skills")];
     let counts = counts.map(|(name, kind)| (name, list(kind).len()));
     let counts = counts.iter().filter(|(_, count)| *count > 0);
-    let mut table = vec!["| Content | Count |".to_owned(), "|---------|-------|".to_owned()];
+    let mut table = vec![
+        "| Content | Count |".to_owned(),
+        "|---------|-------|".to_owned(),
+    ];
     table.extend(counts.map(|(name, count)| format!("| {name} | {count} |")));
     if table.len() > 2 {
         add(&table);
@@ -658,7 +710,11 @@ fn readme(manifest: &Value, company: &Company, has_chart: bool, day: &str) -> St
         ];
         table.extend(list("agents").iter().map(|one| {
             let role = role_name(one["role"].as_str().unwrap_or_default());
-            format!("| {} | {role} | {} |", said(one, "name"), said(one, "reportsToSlug"))
+            format!(
+                "| {} | {role} | {} |",
+                said(one, "name"),
+                said(one, "reportsToSlug")
+            )
         }));
         add(&table);
     }
@@ -745,8 +801,23 @@ pub(crate) async fn export(
         let (config, name) = (agent.adapter_config.clone(), slug.clone());
         let read = blocking(move || instructions_of(&owner, &config, &name)).await?;
         let permissions = state.store.get_agent_permissions(agent.id).await?;
-        let manager = agent.reports_to.and_then(|above| slugs.get(&above).copied());
-        let more = out.put_agent(one, manager, read, &mut inputs, &permissions)?;
+        let manager = agent
+            .reports_to
+            .and_then(|above| slugs.get(&above).copied());
+        let mut more = out.put_agent(one, manager, read, &mut inputs, &permissions)?;
+        let grants = state
+            .store
+            .list_principal_grants(company.id, "agent", &agent.id.to_string());
+        let grants = grants.await?;
+        let grants = grants.iter().filter_map(|one| {
+            let key = one["permissionKey"].as_str()?;
+            let is_known = PERMISSION_KEYS.contains(&key);
+            is_known.then(|| json!({ "permissionKey": key, "scope": one["scope"] }))
+        });
+        let grants: Vec<_> = grants.collect();
+        if !grants.is_empty() {
+            more["permissionGrants"] = json!(grants);
+        }
         said.insert(slug.clone(), more);
     }
     let sidebar = match &asked.sidebar {
@@ -772,20 +843,23 @@ pub(crate) async fn export(
         });
     }
     more["embeddedAssets"] = json!(put_pictures(state, actor, company.id, &mut out).await?);
-    let is_wanted = |path: &str| asked.files.as_ref().is_none_or(|files| files.contains(path));
+    let is_wanted = |path: &str| {
+        asked
+            .files
+            .as_ref()
+            .is_none_or(|files| files.contains(path))
+    };
     if is_wanted(SETTINGS) {
         let more = without_empty(more).unwrap_or_default();
         out.put(SETTINGS.to_owned(), Value::String(file(&more)))?;
     }
 
     // What the package says is what somebody else will read in it.
-    let (files, package) = blocking(move || {
+    let (mut out, package) = blocking(move || {
         let package = company_package::read(&out.files, None)?;
         Ok((out, package))
     })
-    .await
-    .map(|(out, package)| (out, package))?;
-    let mut out = files;
+    .await?;
     let mut manifest = package.manifest;
     if !asked.company {
         manifest["company"] = Value::Null;
@@ -802,13 +876,15 @@ pub(crate) async fn export(
     out.warnings.extend(package.warnings);
 
     let mut has_chart = false;
-    if !is_preview && !agents.is_empty() {
-        let shown = agents.iter().map(|(agent, _)| agent.clone());
-        let svg = chart_svg(&shown.collect::<Vec<_>>(), Style::named(None));
-        let png = blocking(move || Ok(chart_png(&svg))).await?;
-        if let Some(png) = png {
-            out.put("images/org-chart.png".to_owned(), binary(&png, "image/png"))?;
-            has_chart = true;
+    if !is_preview && !agents.is_empty() && is_wanted(CHART) {
+        let shown: Vec<_> = agents.iter().map(|(agent, _)| agent.clone()).collect();
+        // The package is as good without it.
+        match drawn(&shown, None).await {
+            Ok(Some(png)) => {
+                out.put(CHART.to_owned(), binary(&png, "image/png"))?;
+                has_chart = true;
+            }
+            _ => out.warn("The picture of the agents could not be drawn.".to_owned()),
         }
     }
     if is_wanted(README) {
@@ -823,4 +899,206 @@ pub(crate) async fn export(
     told["manifest"] = manifest;
     told["files"] = Value::Object(out.files);
     Ok(told)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::body::{Body, to_bytes};
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::routes_company_import::tests::Server;
+
+    const OLD: &str = "0190a000-0000-7000-8000-000000000001";
+
+    async fn exported(server: &Server, company: &Value, path: &str, body: Value) -> Value {
+        let company = company.as_str().unwrap();
+        let request = Request::post(format!("/api/companies/{company}/{path}"));
+        let request = request.header("host", "localhost");
+        let request = request.header("content-type", "application/json");
+        let mut request = request.body(Body::from(body.to_string())).unwrap();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 49152));
+        request.extensions_mut().insert(ConnectInfo(peer));
+        let router = crate::routes_portability::routes().with_state(server.state.clone());
+        let answer = router.oneshot(request).await.unwrap();
+        let status = answer.status();
+        let told = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        let told: Value = serde_json::from_slice(&told).unwrap();
+        assert_eq!(status, 200, "{told}");
+        told
+    }
+
+    /// A company with two agents, a skill and pictures.
+    fn package() -> Value {
+        let picture = hex(&Sha256::digest("picture"));
+        let more = format!(
+            "schema: paperclip/v1\ncompany:\n  logoPath: images/logo.png\nagents:\n  ada:\n    \
+             role: ceo\n    capabilities: \"Leads: all\"\n    adapter:\n      type: claude_local\n      \
+             config:\n        model: opus\n    budgetMonthlyCents: 700\n  bob:\n    adapter:\n      \
+             type: claude_local\nembeddedAssets:\n  - assetId: {OLD}\n    sha256: {picture}\n    \
+             contentType: image/png\n"
+        );
+        let mut files = json!({
+            "COMPANY.md": "---\nname: Moon\ndescription: Up\n---\n",
+            ".paperclip.yaml": more,
+            "images/logo.png": {
+                "encoding": "base64", "data": "bG9nbw==", "contentType": "image/png",
+            },
+            "agents/ada/AGENTS.md":
+                format!("---\nname: Ada\nskills:\n  - fly\n---\nBe kind. ![x](/api/assets/{OLD}/content)"),
+            "agents/ada/docs/how.md": "Slowly.",
+            "agents/bob/AGENTS.md": "---\nname: Bob\nreportsTo: ada\n---\nHelp.",
+            "skills/fly/SKILL.md": "---\nname: Fly\ndescription: How\ntags:\n  - Air\n---\nFlap.",
+            "skills/fly/scripts/flap.sh": "flap",
+            "skills/fly/wing.bin": { "encoding": "base64", "data": "AP8=" },
+        });
+        files[format!("blobs/{picture}")] = json!("picture");
+        files
+    }
+
+    async fn imported(server: &Server, files: &Value) -> Value {
+        let sent = json!({
+            "source": { "type": "inline", "files": files }, "target": { "mode": "new_company" },
+        });
+        let (status, told) = server.sends_json("", &sent).await;
+        assert_eq!(status, 200, "{told}");
+        told["companyId"].clone()
+    }
+
+    #[tokio::test]
+    async fn what_is_exported_can_be_imported() {
+        let server = Server::new(&[]).await;
+        let first = imported(&server, &package()).await;
+        let asked = || json!({ "include": { "skills": true }, "skills": ["fly"] });
+        let told = exported(&server, &first, "export", asked()).await;
+        assert_eq!(told["warnings"], json!([]), "{told}");
+        let files = &told["files"];
+        let folder = files.as_object().unwrap().keys();
+        let folder: Vec<_> = folder.filter(|path| path.ends_with(SKILL)).collect();
+        let folder = folder[0].strip_suffix("/SKILL.md").unwrap();
+        assert!(folder.starts_with("skills/company/") && folder.ends_with("/fly"));
+        assert_eq!(files[format!("{folder}/scripts/flap.sh")], "flap");
+        assert_eq!(files[format!("{folder}/wing.bin")]["data"], "AP8=");
+        assert_eq!(files["agents/ada/docs/how.md"], "Slowly.");
+        assert_eq!(files["images/company-logo.png"]["data"], "bG9nbw==");
+        assert!(files[CHART]["data"].is_string());
+        let readme = files[README].as_str().unwrap();
+        for line in [
+            "| Agents | 2 |",
+            "| Ada | CEO | — |",
+            "| Bob | General | ada |",
+        ] {
+            assert!(readme.contains(line), "{readme}");
+        }
+
+        // A second company is the same, but for ids.
+        let second = imported(&server, files).await;
+        let id = Uuid::parse_str(second.as_str().unwrap()).unwrap();
+        built_in_skills::give(&server.state, id).await.unwrap();
+        let again = exported(
+            &server,
+            &second,
+            "export",
+            json!({ "include": { "skills": true } }),
+        );
+        let again = again.await;
+        let agents = |told: &Value| {
+            let all = told["manifest"]["agents"].as_array().unwrap().iter();
+            let all = all.map(|one| {
+                [
+                    "slug",
+                    "name",
+                    "role",
+                    "capabilities",
+                    "reportsToSlug",
+                    "adapterType",
+                    "adapterConfig",
+                    "budgetMonthlyCents",
+                    "skills",
+                ]
+                .map(|key| one[key].clone())
+            });
+            all.collect::<Vec<_>>()
+        };
+        assert_eq!(agents(&told), agents(&again));
+        assert_eq!(agents(&told)[0][3], "Leads: all");
+        for path in ["agents/bob/AGENTS.md", "agents/ada/docs/how.md", COMPANY] {
+            assert_eq!(files[path], again["files"][path]);
+        }
+        let pictures = |told: &Value| told["files"][AGENT_OF_ADA].as_str().unwrap().to_owned();
+        assert_ne!(pictures(&told), pictures(&again));
+        assert!(!pictures(&told).contains(OLD));
+        let hash = format!("blobs/{}", hex(&Sha256::digest("picture")));
+        assert!(again["files"][hash]["data"].is_string());
+        let skills = again["manifest"]["skills"].as_array().unwrap();
+        let fly = skills.iter().find(|one| one["slug"] == "fly").unwrap();
+        assert_eq!(fly["description"], "How");
+        assert_eq!(fly["key"], agents(&again)[0][8][0]);
+        // Those of Paperclip only say where they are from.
+        let ours = skills.iter().find(|one| {
+            let key = one["key"].as_str().unwrap();
+            key.starts_with("paperclipai/paperclip/")
+        });
+        assert_eq!(ours.unwrap()["sourceRef"], OUR_COMMIT);
+    }
+
+    const AGENT_OF_ADA: &str = "agents/ada/AGENTS.md";
+
+    #[tokio::test]
+    async fn only_what_is_chosen_is_exported() {
+        let server = Server::new(&[]).await;
+        let company = imported(&server, &package()).await;
+        let told = exported(&server, &company, "exports/preview", json!({})).await;
+        assert_eq!(told["counts"]["agents"], 2, "{told}");
+        assert_eq!(told["counts"]["skills"], 0);
+        assert!(told["files"].get(CHART).is_none());
+        let files = [SETTINGS, "agents/bob/AGENTS.md"];
+        let asked = json!({
+            "selectedFiles": files, "sidebarOrder": { "agents": ["bob", "ada"] },
+        });
+        let told = exported(&server, &company, "export", asked).await;
+        let paths: Vec<_> = told["files"].as_object().unwrap().keys().collect();
+        assert_eq!(paths, [SETTINGS, COMPANY, "agents/bob/AGENTS.md"]);
+        assert_eq!(told["manifest"]["sidebar"]["agents"], json!(["bob"]));
+        assert_eq!(told["manifest"]["company"]["logoPath"], Value::Null);
+        let settings = told["files"][SETTINGS].as_str().unwrap();
+        assert!(
+            !settings.contains("ada:") && !settings.contains("\"ada\""),
+            "{settings}"
+        );
+        // By name, and one that is not there.
+        let asked = json!({ "agents": ["Bob", "eve"] });
+        let told = exported(&server, &company, "export", asked).await;
+        assert_eq!(told["manifest"]["agents"].as_array().unwrap().len(), 1);
+        let warnings = told["warnings"].to_string();
+        assert!(warnings.contains("\\\"eve\\\" was not found"), "{warnings}");
+    }
+
+    #[test]
+    fn no_skill_is_below_another() {
+        let company = Uuid::nil();
+        let skill = |key: &str| json!({ "key": key, "slug": "fly" });
+        let all = [
+            skill(&format!("company/{company}/fly")),
+            skill("acme/fly"),
+            skill("acme/fly/high"),
+            skill("acme"),
+            skill("acme/../fly"),
+            skill(""),
+        ];
+        let folders = folders_of(&all, company, "ACM");
+        assert_eq!(folders[..2], ["skills/company/acm/fly", "skills/acme/fly"]);
+        for (at, folder) in folders.iter().enumerate() {
+            assert!(folder.starts_with("skills/"), "{folder}");
+            for other in folders.iter().skip(at + 1) {
+                let is_below =
+                    |one: &str, other: &str| format!("{one}/").starts_with(&format!("{other}/"));
+                assert!(!is_below(folder, other) && !is_below(other, folder));
+            }
+        }
+    }
 }

@@ -69,7 +69,7 @@ fn in_line(value: &Value, depth: usize) -> Option<String> {
 
 fn write(value: &Value, depth: usize, out: &mut String) {
     let indent = "  ".repeat(depth);
-    let mut line = |out: &mut String, begin: &str, value: &Value| {
+    let line = |out: &mut String, begin: &str, value: &Value| {
         out.push_str(&indent);
         out.push_str(begin);
         match in_line(value, depth + 1) {
@@ -177,7 +177,10 @@ mod tests {
             "name: \"A\"\nskills:\n  - \"b\"\nalpha:\n  x: []\ntasks:\n  -\n    title: \"T\"\n    \
              body: \"B\"\nzeta: 1\n"
         );
-        assert_eq!(markdown(&json!({ "a": null, "b": 1 }), ""), "---\nb: 1\n---\n\n");
+        assert_eq!(
+            markdown(&json!({ "a": null, "b": 1 }), ""),
+            "---\nb: 1\n---\n\n"
+        );
     }
 
     #[test]
