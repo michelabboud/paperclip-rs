@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Where nobody has to sign in (`local_trusted`), programs of agents that send no token are
+  not taken for the person at the computer any more. They get 401.
 - Secrets are hidden in the output of runs also where that is cut into pieces while it is
   written; before, one could show in two halves.
 - Each agent has a key pair of its own (Ed25519) and its program can sign with it

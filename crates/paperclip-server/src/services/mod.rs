@@ -55,6 +55,7 @@ pub(crate) mod imported_tasks;
 mod known_models;
 pub(crate) mod link_previews;
 pub mod live_runs;
+pub mod local_callers;
 pub mod mcp_app_views;
 pub mod mcp_skills;
 pub mod model_http;

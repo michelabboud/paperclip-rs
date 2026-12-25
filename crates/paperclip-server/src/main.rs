@@ -1,11 +1,11 @@
 //! `paperclip-server` binary: tracing → config → connect → serve, with
 //! graceful shutdown on Ctrl-C and SIGTERM.
 
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use paperclip_server::config::Config;
+use paperclip_server::services::local_callers::with_connections;
 use paperclip_server::services::project_checkout::{GitHubAccess, RunHost};
 use paperclip_server::{AppState, app};
 use tokio::task::JoinSet;
@@ -392,11 +392,8 @@ async fn main() -> Result<()> {
     });
 
     let signals = tokio::spawn(handle_shutdown_signals(shutdown.clone()));
-    let served = axum::serve(
-        listener,
-        app(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+    let served = axum::serve(listener, with_connections(app(state)))
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned());
     // Somebody who does not read what they asked for would hold it up for ever.
     let is_late = async {
         shutdown.cancelled().await;
