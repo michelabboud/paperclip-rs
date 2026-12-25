@@ -56,6 +56,7 @@ pub mod routes_catalog;
 pub mod routes_chat;
 pub mod routes_chat_bootstrap;
 pub mod routes_chat_reads;
+pub mod routes_checked_output;
 pub mod routes_cimd;
 pub mod routes_company_artifacts_feedback;
 pub mod routes_company_import;
@@ -533,6 +534,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_mcp3::routes())
         .merge(routes_mcp4::routes())
         .merge(routes_work_products::routes())
+        .merge(routes_checked_output::routes())
         .merge(routes_mcp5::routes())
         .merge(routes_workspace_preferences::routes())
         .merge(routes_recovery_observability::routes())
@@ -2617,6 +2619,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/work-products",
         &["get", "post"],
         "List or create issue work products",
+    ),
+    (
+        "/api/issues/{id}/low-trust/promotions",
+        &["post"],
+        "Let agents read what one without trust made and a person checked",
     ),
     (
         "/api/work-products/{id}",

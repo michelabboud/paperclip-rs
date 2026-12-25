@@ -1,0 +1,287 @@
+//! What an agent without trust made is kept from other agents until a person
+//! checked it (P100; TS `low-trust/promotions`). Plan:
+//! `docs/plans/parity/p100-output-that-was-checked.md`.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::post;
+use axum::{Json, Router};
+use paperclip_db::checked_output::{Checked, Made, Promoted};
+use paperclip_domain::Issue;
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::Actor;
+use crate::error::ApiError;
+use crate::routes_issues::{board_user_id, load_issue};
+use crate::routes_privacy::note_change;
+use crate::routes_task_moves::moved_by;
+use crate::routes_work_products::{product_response, write_gates};
+use crate::services::agent_files::to_the_end;
+
+const LONGEST_TITLE: usize = 200;
+const LONGEST_SUMMARY: usize = 8_000;
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/issues/{id}/low-trust/promotions", post(promote))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Comment,
+    Document,
+    WorkProduct,
+    Issue,
+}
+
+impl Kind {
+    fn made(self) -> Made {
+        match self {
+            Self::Comment => Made::Comment,
+            Self::Document => Made::Document,
+            Self::WorkProduct => Made::WorkProduct,
+            Self::Issue => Made::Task,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromoteBody {
+    source_artifact_kind: Kind,
+    source_artifact_id: Uuid,
+    title: String,
+    summary: String,
+}
+
+fn within<'a>(name: &str, said: &'a str, most: usize) -> Result<&'a str, ApiError> {
+    let said = said.trim();
+    if said.is_empty() || said.chars().count() > most {
+        return Err(ApiError::validation(format!(
+            "{name} must have between 1 and {most} characters"
+        )));
+    }
+    Ok(said)
+}
+
+fn not_there() -> ApiError {
+    ApiError::not_found("Low-trust source artifact not found")
+}
+
+/// Say that something was checked, so that agents may read it.
+async fn promote(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<PromoteBody>,
+) -> Result<Response, ApiError> {
+    // Agents are shown a placeholder, and would vouch for what they cannot see.
+    let task = moved_by(&state, &actor, &id).await?;
+    write_gates(&state, &actor, &task).await?;
+    let is_part = body.source_artifact_kind == Kind::Issue && body.source_artifact_id != task.id;
+    if is_part {
+        // Nor can people vouch for a part that they may not open.
+        let part = load_issue(&state, &actor, body.source_artifact_id).await;
+        part.map_err(|err| match err.status() {
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => not_there(),
+            _ => err,
+        })?;
+    }
+    to_the_end(async move { settle(&state, &actor, &task, &body).await }).await
+}
+
+async fn settle(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+    body: &PromoteBody,
+) -> Result<Response, ApiError> {
+    let person = board_user_id(actor);
+    let made = body.source_artifact_kind.made();
+    let checked = Checked {
+        company: task.company_id,
+        task: task.id,
+        project: task.project_id,
+        made,
+        id: body.source_artifact_id,
+        title: within("title", &body.title, LONGEST_TITLE)?,
+        summary: within("summary", &body.summary, LONGEST_SUMMARY)?,
+        person: &person,
+    };
+    let id = match state.store.promote_output(&checked).await? {
+        Promoted::Yes(id) => id,
+        Promoted::NotFound => return Err(not_there()),
+        Promoted::NotHidden => {
+            return Err(ApiError::validation(
+                "Source artifact is not quarantined low-trust output",
+            ));
+        }
+    };
+    let details = json!({
+        "sourceArtifacts": [{ "artifactKind": made.name(), "artifactId": checked.id }],
+        "reviewerPrincipal": { "actorType": "user", "actorId": person, "agentId": null },
+        "targetIssueId": task.id,
+        "promotedWorkProductId": id,
+        "decision": "promoted",
+    });
+    let (action, entity) = ("issue.low_trust_output_promoted", ("issue", task.id));
+    note_change(state, actor, task.company_id, action, entity, &details).await;
+    let product = state.store.get_issue_work_product(id).await?;
+    let product = product.ok_or_else(|| ApiError::not_found("Work product not found"))?;
+    product_response(state, actor, task, StatusCode::CREATED, &product).await
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+    use crate::routes_summary_slots::tests::{World, status_of};
+    use crate::services::trust_preset::build_low_trust_source_trust;
+
+    impl World {
+        /// What stands on a task by an agent without trust.
+        async fn says_untrusted(&self, task: Uuid) -> Uuid {
+            let id = Uuid::now_v7();
+            let mark = build_low_trust_source_trust(task, None, Some(self.writer)).to_string();
+            let ids = [id, self.company, task, self.writer].map(|id| id.to_string());
+            self.run(
+                "INSERT INTO issue_comments (id, company_id, issue_id, author_agent_id, body, \
+                 source_trust, created_at, updated_at) VALUES (?, ?, ?, ?, 'Found it', ?, \
+                 '2026-12-26T00:00:00.000Z', '2026-12-26T00:00:00.000Z')",
+                &[&ids[0], &ids[1], &ids[2], &ids[3], &mark],
+            )
+            .await;
+            id
+        }
+
+        async fn vouches(
+            &self,
+            by: &Actor,
+            task: Uuid,
+            (kind, id): (&str, Uuid),
+        ) -> Result<Value, ApiError> {
+            let body = json!({
+                "sourceArtifactKind": kind,
+                "sourceArtifactId": id,
+                "title": " Checked ",
+                "summary": "It is right",
+            });
+            let (state, at) = (State(self.state.clone()), Path(task.to_string()));
+            let body = Json(serde_json::from_value(body).unwrap());
+            let told = promote(state, by.clone(), at, body).await?;
+            assert_eq!(told.status(), StatusCode::CREATED);
+            let told = axum::body::to_bytes(told.into_body(), usize::MAX).await;
+            Ok(serde_json::from_slice(&told.unwrap()).unwrap())
+        }
+
+        async fn trust_of(&self, sql: &'static str, id: Uuid) -> Value {
+            let mark: Option<String> = sqlx::query_scalar(sql)
+                .bind(id.to_string())
+                .fetch_one(self.state.store.pool())
+                .await
+                .unwrap();
+            mark.map_or(Value::Null, |mark| serde_json::from_str(&mark).unwrap())
+        }
+    }
+
+    const OF_COMMENT: &str = "SELECT source_trust FROM issue_comments WHERE id = ?";
+    const OF_TASK: &str = "SELECT source_trust FROM issues WHERE id = ?";
+
+    #[tokio::test]
+    async fn a_person_vouches_once_for_what_an_agent_said() {
+        let w = World::new().await;
+        let task = w.task("Look", "in_progress", &w.ann, false).await;
+        let said = w.says_untrusted(task).await;
+        let product = w.vouches(&w.ann, task, ("comment", said)).await.unwrap();
+        assert_eq!(product["title"], "Checked");
+        assert_eq!(product["summary"], "It is right");
+        assert_eq!(product["status"], "approved");
+        assert_eq!(product["externalId"], json!(said));
+        let mark = w.trust_of(OF_COMMENT, said).await;
+        assert_eq!(mark["disposition"], "promoted");
+        assert_eq!(mark["sourceAgentId"], json!(w.writer));
+        assert_eq!(mark["promotedByActorId"], json!(board_user_id(&w.ann)));
+        assert_eq!(product["sourceTrust"], mark);
+        let again = w.vouches(&w.ann, task, ("comment", said)).await;
+        assert_eq!(status_of(again), 422);
+        let filed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_log WHERE action = 'issue.low_trust_output_promoted'",
+        )
+        .fetch_one(w.state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(filed, 1);
+    }
+
+    #[tokio::test]
+    async fn only_people_vouch_and_only_for_what_is_of_the_task() {
+        let w = World::new().await;
+        let task = w.task("Look", "in_progress", &w.ann, false).await;
+        let other = w.task("Other", "in_progress", &w.ann, false).await;
+        let said = w.says_untrusted(task).await;
+        let agent = Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: board_user_id(&w.ann),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        let told = w.vouches(&agent, task, ("comment", said)).await;
+        assert_eq!(status_of(told), 403);
+        for (at, kind, id) in [
+            (other, "comment", said),
+            (task, "document", said),
+            (task, "work_product", said),
+            (task, "issue", other),
+            (task, "comment", Uuid::now_v7()),
+        ] {
+            let told = w.vouches(&w.ann, at, (kind, id)).await;
+            assert_eq!(status_of(told), 404, "{kind}");
+        }
+        // Nothing about the task itself is kept from agents.
+        let told = w.vouches(&w.ann, task, ("issue", task)).await;
+        assert_eq!(status_of(told), 422);
+        w.run(
+            "UPDATE issue_comments SET deleted_at = '2026-12-26T00:00:00.000Z'",
+            &[],
+        )
+        .await;
+        let told = w.vouches(&w.ann, task, ("comment", said)).await;
+        assert_eq!(status_of(told), 404);
+        let mark = w.trust_of(OF_COMMENT, said).await;
+        assert_eq!(mark["disposition"], "quarantined");
+    }
+
+    #[tokio::test]
+    async fn a_part_is_vouched_for_by_who_may_open_it() {
+        let w = World::new().await;
+        let whole = w.task("Whole", "in_progress", &w.ann, false).await;
+        let part = w.task("Part", "todo", &w.ann, true).await;
+        let mark = build_low_trust_source_trust(whole, None, Some(w.writer)).to_string();
+        w.run(
+            "UPDATE issues SET parent_id = ?, source_trust = ? WHERE id = ?",
+            &[&whole.to_string(), &mark, &part.to_string()],
+        )
+        .await;
+        let told = w.vouches(&w.ben, whole, ("issue", part)).await;
+        assert_eq!(status_of(told), 404);
+        assert_eq!(
+            w.trust_of(OF_TASK, part).await["disposition"],
+            "quarantined"
+        );
+        w.vouches(&w.ann, whole, ("issue", part)).await.unwrap();
+        assert_eq!(w.trust_of(OF_TASK, part).await["disposition"], "promoted");
+    }
+
+    #[test]
+    fn what_is_said_has_a_length() {
+        assert_eq!(within("title", " a ", 1).unwrap(), "a");
+        assert_eq!(status_of(within("title", "  ", 5)), 422);
+        assert_eq!(status_of(within("title", "abc", 2)), 422);
+    }
+}

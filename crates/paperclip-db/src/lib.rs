@@ -37,6 +37,7 @@ pub mod case_handoffs;
 pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
+pub mod checked_output;
 mod cost_corrections;
 mod cost_reports;
 pub mod dashboard_talks;

@@ -208,7 +208,7 @@ async fn redact_product_references(
 }
 
 /// One written product as its writer may see it.
-async fn product_response(
+pub(crate) async fn product_response(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
