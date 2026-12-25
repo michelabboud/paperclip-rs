@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use paperclip_adapters::{AdapterError, ExecCtx, ExecResult, Registry};
+use paperclip_adapters::{Adapter, AdapterError, ExecCtx, ExecResult, Registry};
 use paperclip_db::fmt_time;
 use paperclip_domain::now;
 use paperclip_domain::redaction::redact_text;
@@ -224,6 +224,7 @@ async fn variables(
         }
         Some(agent) => {
             let provider = global_provider(&state.config).ok();
+            let own = Value::Object(own);
             let resolved = resolve_user_secret_env_for(
                 &state.store,
                 provider.as_ref(),
@@ -233,7 +234,7 @@ async fn variables(
                 None,
                 Some(&trial.person),
                 None,
-                &Value::Object(own),
+                &own,
                 &mut env,
             );
             if let Err(why) = resolved.await {

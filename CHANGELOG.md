@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The settings of an agent can be tested before it is saved: its program is asked
+  to say hello, and what is wrong is told.
 - The models that an agent can be set to are listed for each kind of agent:
   the known ones, what Anthropic or OpenRouter offers, and what Cursor, OpenCode
   or Pi on the machine of the server can use.

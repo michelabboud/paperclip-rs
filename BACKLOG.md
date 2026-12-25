@@ -180,3 +180,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Tasks · Whether a task is still open is checked before an answer is saved, not while it is. Source: review of P42. Status: open.
 - 2026-12-25 · Tasks · An agent can ask a question with `connectionAuthorization`, which nobody can accept or reject. Source: review of P42. Status: open.
 - 2026-12-25 · Tasks · Releasing a task leaves its monitor scheduled; it is cleared only when it falls due. Source: review of P43. Status: open.
+- 2026-12-25 · Agents · The test of an agent's settings does not call webhooks, gateways or Cursor's cloud; it only reads their settings. TS asks them. Source: P45. Status: open.
