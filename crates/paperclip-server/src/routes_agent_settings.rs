@@ -197,7 +197,7 @@ pub(crate) async fn settings_as_read(state: &AppState, agent: &Agent) -> Result<
 /// Give an agent the settings it had after a change. A secret in them is
 /// not kept in history, so the one that is there now stays, and the answer
 /// says where: a whole command or address with a secret in it is one.
-async fn roll_back(
+pub(crate) async fn roll_back(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, revision)): Path<(String, String)>,

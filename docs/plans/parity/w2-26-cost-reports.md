@@ -102,7 +102,7 @@ Check: `cargo test -j 8 -p paperclip-server --test routes_issues`, then format a
 ## Differences from the original
 
 - The finance alias keeps the existing Rust wire shape, board gate and date/limit rules. Company and issue reads use the port's tenant and private-resource 404 conventions. The legacy issue route retains direct totals by default for existing consumers.
-- The original joins `agents.appearance` and native finalization evidence for data quality, and filters harness issues in the tree. The Rust schema lacks those fields and finalization table. Return null appearance, use verified receipt flags, and use `issues.hidden_at` and existing issue readability for the tree.
+- The original joins `agents.appearance` and native finalization evidence for data quality, and filters harness issues in the tree. The Rust schema lacks those fields and finalization table. The appearance came with [P31](p31-agent-avatars.md). Use verified receipt flags, and use `issues.hidden_at` and existing issue readability for the tree.
 - Include the port's direct `heartbeat_runs.issue_id` association alongside the original context/activity associations because the Rust writer records it. Exact money follows the port's integer storage scale.
 
 Coordinator sources: wave split W2-26; route-gap section 2, `routes/costs.ts` lines 100, 233, 243 and 314; original `services/costs.ts`, `cost-date-range.ts`, `cost-data-quality.ts` and `finance.ts`, `__tests__/costs-service.test.ts`, `cost-data-quality.test.ts` and `cost-data-quality-routes.test.ts`.

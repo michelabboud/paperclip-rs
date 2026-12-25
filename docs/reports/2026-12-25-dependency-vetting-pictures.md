@@ -14,6 +14,8 @@ New in the lock file besides the two: `arrayref`, `arrayvec`, `bytemuck`, `byteo
 `tiny-skia-path` 0.12.0, `zune-core`, `zune-jpeg` 0.5.19. OSV was asked for all 17 at the
 versions in the lock file and knows no advisory.
 
-Uploads are limited before they are decoded: 512 KB, 16 megapixels, 256 MB of memory, two at once.
+Uploads are limited before they are decoded: 512 KB, 16 megapixels, 16,384 pixels on a side, two at once. The memory
+limit of `image` (256 MB) does not reach its WebP decoder, which makes a frame before it compares the frame with the
+picture, so `agent_pictures.rs` reads the sizes of the frames itself.
 
 Read live on 2026-12-25 from `crates.io` and `api.osv.dev`.

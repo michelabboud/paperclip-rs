@@ -655,6 +655,14 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
             if *method == Method::GET && is_live_events_path(path) {
                 return true;
             }
+            // The drawn characters of agents (P31), which are the same
+            // everywhere and say nothing of anybody.
+            if *method == Method::GET
+                && let Some(rest) = path.strip_prefix("/api/agent-avatars/")
+            {
+                let parts: Vec<&str> = rest.split('/').collect();
+                return parts.len() == 3 && parts.iter().all(|part| !part.is_empty());
+            }
             // CIMD document (Phase 11 S7-F1): public,
             // unauthenticated, server-to-server fetch by
             // authorization servers; contains only this
@@ -4446,6 +4454,22 @@ async fn auth_me(actor: Actor) -> Result<Json<Value>, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawn_characters_are_for_anybody() {
+        let path = "/api/agent-avatars/cap-v1/deep-tide/rest.png";
+        assert!(is_auth_exempt(&Method::GET, path));
+        assert!(!is_auth_exempt(&Method::PUT, path));
+        for other in [
+            "/api/agent-avatars/",
+            "/api/agent-avatars/cap-v1/rest.png",
+            "/api/agent-avatars/cap-v1//rest.png",
+            "/api/agent-avatars/cap-v1/deep-tide/rest.png/more",
+            "/api/companies/a/agents/b/avatar",
+        ] {
+            assert!(!is_auth_exempt(&Method::GET, other), "{other}");
+        }
+    }
 
     // Phase 13 exemption shapes (Lane A/T4 pin): onboarding token
     // GETs, CLI-auth create/poll/cancel public; approve and
