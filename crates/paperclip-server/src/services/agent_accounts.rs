@@ -22,7 +22,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::agent_files::blocking;
-use super::plan_renewal::turn_of;
+use super::plan_renewal::{Lent, turn_of};
 use super::secrets::{SecretProvider, SecretResult};
 use super::subscriptions::plan_connection;
 use crate::AppState;
@@ -803,6 +803,8 @@ pub(crate) struct Ready {
     credential: String,
     /// Which secret it is of, and the version that was lent.
     secret: Option<(Uuid, i64)>,
+    /// Nobody else renews it meanwhile.
+    _lent: Lent,
 }
 
 /// Where the parts of an account go.
@@ -831,14 +833,16 @@ pub(crate) async fn get_ready(
         .routing
         .as_ref()
         .is_some_and(|routing| routing["auth"] == "none");
-    let (credential, secret) = if is_open {
-        (String::new(), None)
+    let grant = &chosen.row.grant_id;
+    let (credential, secret, lent) = if is_open {
+        (String::new(), None, Lent::of(grant))
     } else {
         // A sign-in that is renewed just now does not work any more soon.
-        let _turn = turn_of(&chosen.row.grant_id).await;
+        let _turn = turn_of(grant).await;
+        let lent = Lent::of(grant);
         let opened = open_for(store, provider, who, company, &chosen.person, &chosen.row);
         let (credential, secret) = opened.await?;
-        (credential, Some(secret))
+        (credential, Some(secret), lent)
     };
     let plan = if chosen.method == SUBSCRIPTION {
         let of = plan_connection(company, &chosen.row, &chosen.provider, &credential);
@@ -861,6 +865,7 @@ pub(crate) async fn get_ready(
         credential,
         secret,
         chosen,
+        _lent: lent,
     };
     ready
         .fill(adapter, model, places)
@@ -1690,6 +1695,7 @@ mod tests {
             model: None,
             credential: "the-key".to_owned(),
             secret: None,
+            _lent: Lent::of("tried"),
         };
         let places = Places {
             home: &home,
@@ -1885,6 +1891,7 @@ mod tests {
             model: None,
             credential,
             secret: None,
+            _lent: Lent::of("tried"),
         };
         assert!(
             ready(chosen("openai", Value::Null), token.clone())

@@ -18,11 +18,16 @@ use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::routes_ai_connections::{Opener, open_for, opener_of, plan_accounts};
 use crate::services::ai_account_probe::ProbeFailure;
+use crate::services::github_renewal::on_its_own;
 use crate::services::secrets::global_provider;
 
 /// So often it is saved, when that fails.
 const TRIES: u32 = 3;
 const WAIT: Duration = Duration::from_millis(200);
+
+/// So long after a run broke off, its sign-in may still have to be saved: they
+/// are looked for every five minutes.
+const LEFT_FOR: Duration = Duration::from_secs(10 * 60);
 
 type Turns = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 static TURNS: LazyLock<Turns> = LazyLock::new(Turns::default);
@@ -36,6 +41,42 @@ pub(super) async fn turn_of(grant: &str) -> OwnedMutexGuard<()> {
     };
     turn.lock_owned().await
 }
+
+/// How often each account is lent now, also to a run that was called off and has
+/// not ended, or to a test of settings.
+static LENT: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+
+/// An account is lent until this is dropped. It is taken in its turn.
+#[derive(Debug)]
+pub(crate) struct Lent(String);
+
+impl Lent {
+    pub(crate) fn of(grant: &str) -> Self {
+        let mut lent = LENT.lock().unwrap_or_else(PoisonError::into_inner);
+        *lent.entry(grant.to_owned()).or_default() += 1;
+        Self(grant.to_owned())
+    }
+
+    fn is_out(grant: &str) -> bool {
+        let lent = LENT.lock().unwrap_or_else(PoisonError::into_inner);
+        lent.contains_key(grant)
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let mut lent = LENT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(times) = lent.get_mut(&self.0) {
+            *times -= 1;
+            if *times == 0 {
+                lent.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// A sign-in, with its secret and version.
+pub(super) type SignIn = (String, (Uuid, i64));
 
 fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())
@@ -83,24 +124,26 @@ impl Renewal {
         Ok((account.row, value, seen))
     }
 
-    async fn run(self) -> Result<String, ProbeFailure> {
+    async fn run(self) -> Result<SignIn, ProbeFailure> {
         let later = ProbeFailure::ProviderUnavailable;
         let _turn = turn_of(&self.row.grant_id).await;
         let (row, current, seen) = self.current().await?;
         if current != self.refused {
             // Somebody else renewed it, or signed in again.
-            return Ok(current);
+            return Ok((current, seen));
         }
         let store = &self.state.store;
         // A program renews its sign-in itself, and saves it when it ends.
-        let is_lent = store.may_be_lent(self.company, &row.grant_id).await;
-        if is_lent.map_err(|_| later)? {
+        let is_lent = store
+            .may_be_lent(self.company, &row.grant_id, now() - LEFT_FOR)
+            .await;
+        if Lent::is_out(&row.grant_id) || is_lent.map_err(|_| later)? {
             return Err(later);
         }
         let refused = ProbeFailure::AuthenticationRequired;
         let old: Value = serde_json::from_str(&current).map_err(|_| refused)?;
         let token = text(&old["tokens"]["refresh_token"]).ok_or(refused)?;
-        // The server does not end before this is saved.
+        // Nor is it begun when all is to rest.
         let _under_way = self.state.drain.planned().ok_or(later)?;
         let reader = self.state.ai_account_reader.clone();
         let given = reader.renew(token.to_owned()).await?;
@@ -114,7 +157,7 @@ impl Renewal {
         row: &AiConnectionRow,
         seen: (Uuid, i64),
         new: String,
-    ) -> Result<String, ProbeFailure> {
+    ) -> Result<SignIn, ProbeFailure> {
         let (store, company) = (&self.state.store, self.company);
         for tried in 1..=TRIES {
             let saves = async {
@@ -131,13 +174,15 @@ impl Renewal {
                 saved.await.map_err(|err| err.to_string())
             };
             match saves.await {
-                Ok(true) => {
-                    self.tell(row).await;
-                    return Ok(new);
+                // When not, it was saved the last time, though that seemed to
+                // fail, or somebody signed in again.
+                Ok(is_saved) => {
+                    if is_saved {
+                        self.tell(row).await;
+                    }
+                    let current = self.current().await;
+                    return current.map(|(_, current, seen)| (current, seen));
                 }
-                // It was saved the last time, though that seemed to fail, or
-                // somebody signed in again.
-                Ok(false) => return self.current().await.map(|(_, current, _)| current),
                 Err(err) => {
                     tracing::warn!(%company, grant = row.grant_id, err, "a renewed sign-in is not saved yet");
                     tokio::time::sleep(WAIT * tried).await;
@@ -167,14 +212,14 @@ impl Renewal {
 }
 
 /// Renew the sign-in that was `refused`, and give what the account has then. It
-/// goes on when nobody waits for it any more.
+/// goes on when nobody waits for it any more, and the server ends after it.
 pub(super) async fn renew(
     state: &AppState,
     actor: &Actor,
     (company, person): (Uuid, &str),
     row: &AiConnectionRow,
     refused: String,
-) -> Result<String, ProbeFailure> {
+) -> Result<SignIn, ProbeFailure> {
     let renewal = Renewal {
         state: state.clone(),
         who: opener_of(actor, person),
@@ -183,7 +228,7 @@ pub(super) async fn renew(
         row: row.clone(),
         refused,
     };
-    let done = tokio::spawn(renewal.run()).await;
+    let done = on_its_own(renewal.run()).await;
     done.unwrap_or(Err(ProbeFailure::ProviderUnavailable))
 }
 
@@ -206,6 +251,15 @@ mod tests {
         assert_eq!(new["auth_mode"], "chatgpt");
         assert!(new["last_refresh"].is_string());
         assert!(renewed(&old, &json!({ "refresh_token": "s" })).is_none());
+    }
+
+    #[test]
+    fn an_account_is_out_until_all_gave_it_back() {
+        let (first, second) = (Lent::of("lent"), Lent::of("lent"));
+        drop(first);
+        assert!(Lent::is_out("lent") && !Lent::is_out("not lent"));
+        drop(second);
+        assert!(!Lent::is_out("lent"));
     }
 
     #[tokio::test]
