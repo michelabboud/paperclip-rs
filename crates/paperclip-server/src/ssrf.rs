@@ -76,18 +76,19 @@ fn is_private_or_reserved_v6(ip: Ipv6Addr) -> bool {
         return is_private_or_reserved_v4(v4);
     }
     let seg = ip.segments();
-    if ip.is_unspecified() || ip.is_loopback() {
+    // `::`, `::1` and the deprecated way to write one of IPv4 (::/96).
+    if seg[..6].iter().all(|part| *part == 0) {
         return true;
     }
     match seg[0] {
         0xff00..=0xffff => true,            // multicast ff00::/8
-        0xfe80..=0xfebf => true,            // fe80::/10 link-local
-        0xfc00..=0xfdff => true,            // fc00::/7 ULA
-        0x0100 => seg[1] == 0,              // 100::/8 discard (first hextet 0x100)
+        0xfe80..=0xfeff => true, // fe80::/10 link-local, fec0::/10 site-local (deprecated)
+        0xfc00..=0xfdff => true, // fc00::/7 ULA
+        0x0100 => seg[1] == 0,   // 100::/8 discard (first hextet 0x100)
         0x2001 if seg[1] == 0x0000 => true, // 2001::/32 Teredo
         0x2001 if seg[1] == 0x0db8 => true, // 2001:db8::/32 documentation
         0x2001 if seg[1] == 0x0002 => true, // 2001:2::/48 benchmarking (approx /32)
-        0x2002 => true,                     // 2002::/16 6to4
+        0x2002 => true,          // 2002::/16 6to4
         0x0064 if seg[1] == 0xff9b => true, // 64:ff9b::/96 NAT64
         _ => false,
     }

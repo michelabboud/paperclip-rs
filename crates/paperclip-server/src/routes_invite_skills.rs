@@ -80,25 +80,32 @@ async fn text(actor: Actor, Path(name): Path<String>) -> Result<Response, ApiErr
 
 async fn available(actor: Actor) -> Result<Json<Value>, ApiError> {
     known(&actor)?;
+    // They are about the host.
+    let on_host = match actor.require_instance_admin() {
+        Ok(()) => blocking(|| Ok(on_host())).await?,
+        Err(_) => Vec::new(),
+    };
+    Ok(Json(json!({ "skills": listed(on_host) })))
+}
+
+/// Those that come with Paperclip and those of the host that are no other
+/// ones by the same name.
+fn listed(on_host: Vec<(String, String)>) -> Vec<Value> {
     let mut skills: Vec<(String, String, bool)> = built_in_skills::described()
         .map(|(name, description)| (name.to_owned(), description.to_owned(), true))
         .collect();
-    // They are about the host.
-    if actor.require_instance_admin().is_ok() {
-        for (name, description) in blocking(|| Ok(on_host())).await? {
-            if skills.iter().all(|(other, ..)| *other != name) {
-                skills.push((name, description, false));
-            }
+    for (name, description) in on_host {
+        if skills.iter().all(|(other, ..)| *other != name) {
+            skills.push((name, description, false));
         }
     }
     skills.sort();
-    let skills: Vec<Value> = skills
+    skills
         .into_iter()
         .map(|(name, description, is_ours)| {
             json!({ "name": name, "description": description, "isPaperclipManaged": is_ours })
         })
-        .collect();
-    Ok(Json(json!({ "skills": skills })))
+        .collect()
 }
 
 /// The skills that Claude Code finds by itself on this host.
@@ -220,8 +227,14 @@ async fn test_resolution(
 
 async fn probe(at: &GuardedEndpoint, wait: Duration) -> Result<Value, ApiError> {
     let client = ssrf::pinned_client(at)?;
+    // Nobody signs in anywhere from here, or tries to.
+    let mut url = at.url.clone();
+    let is_bare = url.set_username("").is_ok() && url.set_password(None).is_ok();
+    if !is_bare {
+        return Err(ApiError::bad_request("url must be an absolute http(s) URL"));
+    }
     let began = Instant::now();
-    let answer = client.head(at.url.clone()).timeout(wait).send().await;
+    let answer = client.head(url).timeout(wait).send().await;
     let took = began.elapsed().as_millis() as u64;
     let (status, code, message) = match answer {
         Ok(answer) => {
@@ -349,6 +362,20 @@ mod tests {
     }
 
     #[test]
+    fn skills_of_the_host_are_listed_beside_ours() {
+        let of_host = ["mine", "paperclip"].map(|name| (name.to_owned(), "Local".to_owned()));
+        let all = listed(of_host.to_vec());
+        let named =
+            |name: &str| -> Vec<&Value> { all.iter().filter(|one| one["name"] == name).collect() };
+        let mine = json!({ "name": "mine", "description": "Local", "isPaperclipManaged": false });
+        assert_eq!(named("mine"), [&mine]);
+        let ours = named("paperclip");
+        assert_eq!(ours.len(), 1);
+        assert_eq!(ours[0]["isPaperclipManaged"], true);
+        assert_ne!(ours[0]["description"], "Local");
+    }
+
+    #[test]
     fn the_skills_of_a_host_are_its_folders() {
         let home = std::env::temp_dir().join(format!("paperclip-p97-{}", Uuid::new_v4()));
         for name in ["one", "two", ".hidden"] {
@@ -397,6 +424,8 @@ mod tests {
             "http://169.254.169.254/latest/meta-data",
             "http://[::1]/",
             "http://[::ffff:192.168.0.1]/",
+            "http://[::7f00:1]/",
+            "http://[fec0::2]/",
         ] {
             let status = w.tests_address("guest-3", &[("url", url)]).await;
             assert_eq!(status, 400, "{url}");
@@ -411,14 +440,18 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut asked = [0; 1024];
             let length = socket.read(&mut asked).await.unwrap();
-            assert!(asked[..length].starts_with(b"HEAD /hook"));
+            let asked = String::from_utf8_lossy(&asked[..length]).to_lowercase();
+            assert!(asked.starts_with("head /hook"));
+            assert!(!asked.contains("authorization"));
             match answer {
                 Some(answer) => socket.write_all(answer.as_bytes()).await.unwrap(),
                 None => std::future::pending().await,
             }
         });
         GuardedEndpoint {
-            url: format!("http://127.0.0.1:{port}/hook").parse().unwrap(),
+            url: format!("http://ann:secret@127.0.0.1:{port}/hook")
+                .parse()
+                .unwrap(),
             host: "127.0.0.1".to_owned(),
             addresses: vec!["127.0.0.1".parse().unwrap()],
         }

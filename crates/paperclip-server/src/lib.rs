@@ -958,7 +958,9 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
 /// drops, the bare path is logged.
 fn request_log_uri(uri: &axum::http::Uri) -> String {
     let path = redact_secret_path_segment(uri.path());
-    if is_live_events_path(&path) || is_identity_link_preview_path(&path) {
+    // The address that is tested can itself hold a secret.
+    let tests_address = path == "/api/invites/test-resolution";
+    if tests_address || is_live_events_path(&path) || is_identity_link_preview_path(&path) {
         return path;
     }
     let Some(query) = uri.query() else {
@@ -5298,8 +5300,8 @@ mod tests {
                 "/api/invites/skills/index",
             ),
             (
-                "/api/invites/SECRETTOKEN/test-resolution?timeoutMs=1",
-                "/api/invites/test-resolution?timeoutMs=1",
+                "/api/invites/SECRETTOKEN/test-resolution?url=https%3A%2F%2Fa%3Fkey%3DSECRET",
+                "/api/invites/test-resolution",
             ),
             (
                 "/api/invites/SECRETTOKEN/onboarding",
@@ -5331,7 +5333,7 @@ mod tests {
             "/api/companies/123e4567-e89b-12d3-a456-426614174000/events/ws",
             "/api/board-claim/SECRETTOKEN/",
             "/api/board-claim/a/b",
-            "/api/invites/SECRETTOKEN/skills/index",
+            "/api/invites/a/b",
             "/api/board-claim/",
             "/api/board-claim//claim",
         ] {
