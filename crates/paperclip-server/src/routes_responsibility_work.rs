@@ -94,7 +94,7 @@ struct DelegateBody {
     project_id: Option<Uuid>,
 }
 
-fn sent<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, ApiError> {
+pub(crate) fn sent<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, ApiError> {
     serde_json::from_value(body).map_err(|err| ApiError::validation(err.to_string()))
 }
 
@@ -117,7 +117,7 @@ fn work(items: &[Item]) -> Result<Vec<(WorkKind, Uuid)>, ApiError> {
 }
 
 /// What the store names as missing is told by that name.
-fn named_missing(err: StoreError) -> ApiError {
+pub(crate) fn named_missing(err: StoreError) -> ApiError {
     match err {
         StoreError::NotFound(what) => ApiError::not_found(what),
         other => ApiError::from(other),
@@ -139,7 +139,7 @@ async fn owned(
     }
 }
 
-fn id_of(id: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn id_of(id: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(id).map_err(|_| ApiError::not_found("Responsibility not found"))
 }
 
@@ -404,7 +404,7 @@ fn description(mode: Mode, row: &Value, instructions: &str) -> String {
             "Handle this end to end. Tell me when it is done and what you did."
         }
         Mode::OwnFromNowOn => {
-            "Own this from now on as a standing duty. You now run this responsibility: set up whatever recurring routine it needs, and tell me what you set up so that I can file it under this responsibility."
+            "Own this from now on as a standing duty. You now run this responsibility: set up whatever recurring routine it needs, keep its metric current, and tell me what you set up so that I can file it under this responsibility."
         }
     };
     let said = |key: &str| row[key].as_str().map(str::trim).unwrap_or_default();
@@ -415,6 +415,19 @@ fn description(mode: Mode, row: &Value, instructions: &str) -> String {
     ];
     if !said("standard").is_empty() {
         lines.push(format!("**What good looks like:** {}", said("standard")));
+    }
+    let name = said("metricName");
+    if mode == Mode::OwnFromNowOn && !name.is_empty() {
+        let (what, value) = match said("metricKind") {
+            "yes_no" => (format!("whether \"{name}\" holds"), "true or false"),
+            _ => (format!("the latest {name}"), "a number"),
+        };
+        lines.push(String::new());
+        lines.push(format!(
+            "To report {what}, send `PATCH /api/responsibilities/{}` with \
+             `{{ \"metricCurrent\": <{value}> }}`.",
+            said("id")
+        ));
     }
     if !instructions.is_empty() {
         let more = ["", "**Instructions:**", "", instructions];
@@ -464,20 +477,20 @@ fn limit(asked: Option<&str>) -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::auth::BoardSource;
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
 
     impl World {
-        async fn duties_on(&self) {
+        pub(crate) async fn duties_on(&self) {
             let on = json!({ "enableResponsibilities": true });
             let store = &self.state.store;
             store.set_instance_experimental(&on).await.unwrap();
         }
 
-        async fn duty(&self, of: &Actor, title: &str, status: &str) -> Uuid {
+        pub(crate) async fn duty(&self, of: &Actor, title: &str, status: &str) -> Uuid {
             let new = json!({ "title": title, "status": status, "standard": "Every day" });
             let store = &self.state.store;
             let owner = match of {
@@ -501,7 +514,7 @@ mod tests {
             id
         }
 
-        async fn put_under(&self, by: &Actor, duty: Uuid, body: Value) -> Answer {
+        pub(crate) async fn put_under(&self, by: &Actor, duty: Uuid, body: Value) -> Answer {
             let state = State(self.state.clone());
             file(state, by.clone(), Path(duty.to_string()), Json(body)).await
         }
@@ -532,7 +545,7 @@ mod tests {
         }
 
         /// The agent, in a run on this task that works for `person`.
-        async fn at_work(&self, task: Uuid, person: &Actor) -> Actor {
+        pub(crate) async fn at_work(&self, task: Uuid, person: &Actor) -> Actor {
             let run = self.failed_run(self.writer, Some(task)).await;
             self.run(
                 "UPDATE heartbeat_runs SET status = 'running' WHERE id = ?",

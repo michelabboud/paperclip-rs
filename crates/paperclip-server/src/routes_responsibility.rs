@@ -8,15 +8,16 @@
 //! divergence); board writes require row owner == actor else
 //! 403 `Only the person who owns this responsibility can change
 //! it`; a requested `ownerUserId` mismatch answers 404. Agent
-//! writes are ALL deferred loud (403 before the store; no
-//! `onBehalfOfUserId` / directed-run substrate in Rust). Agent
+//! writes answer 403 before the store until W4-22, but for the
+//! reading of a bar the agent works under ([`load_to_report`]). Agent
 //! reads are for the dashboard of the person who directed the
 //! run ([`dashboard_owner`]). Deferred loud with no
-//! route: overview totals/loose, detail embeds, rollups, metric
-//! history, agent changes.
+//! route: overview totals/loose, detail embeds, rollups,
+//! agent changes.
 //!
 //! `file`, `unfile`, `delegate` and `runs` are in
-//! `routes_responsibility_work` (W4-30, W4-08).
+//! `routes_responsibility_work` (W4-30, W4-08), metrics and their
+//! history in `routes_responsibility_metrics` (W4-35).
 //!
 //! Shapes (S1.3): rows are the store's camelCase rows with the
 //! effective metric kind resolved plus additive `health` +
@@ -42,6 +43,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use paperclip_db::StoreError;
+use paperclip_db::responsibility_metrics::ReadBy;
 use paperclip_db::workspace_repositories::LOCAL_BOARD;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -50,6 +52,7 @@ use crate::AppState;
 use crate::auth::{Actor, EVERYBODY};
 use crate::error::ApiError;
 use crate::responsibility_bars as bars;
+use crate::routes_privacy::note_change;
 use crate::services::authorization::{
     agent_person, blank_hidden_references, names_readable_project, readable_projects,
     require_read_scope,
@@ -826,6 +829,68 @@ pub(crate) async fn load_responsibility(
     })
 }
 
+/// Load it for a reading: for its owner, or for an agent that works under it.
+/// In a run that works for somebody else, an agent needs what it needs to see
+/// the dashboard. With `only_active`, so it does until it is active.
+pub(crate) async fn load_to_report(
+    state: &AppState,
+    actor: &Actor,
+    raw_id: &str,
+    only_active: bool,
+) -> Result<LoadedResponsibility, ApiError> {
+    let Actor::Agent {
+        agent_id,
+        responsible_user_id,
+        run_id,
+        ..
+    } = actor
+    else {
+        return load_responsibility(state, actor, raw_id, false).await;
+    };
+    let id = parse_uuid(raw_id, "Responsibility")?;
+    let store = &state.store;
+    let row = store.get_responsibility(id).await?;
+    let company_id = row_company_id(&row)
+        .ok_or_else(|| ApiError::internal("responsibility row missing company"))?;
+    actor.require_company(company_id)?;
+    let owner = row_str(&row, "ownerUserId")
+        .ok_or_else(|| ApiError::internal("responsibility row missing owner"))?;
+    let is_active = row["status"] == "active";
+    let person = match agent_person(responsible_user_id) {
+        None if responsible_user_id == LOCAL_BOARD => Some(Uuid::nil().to_string()),
+        person => person,
+    };
+    let is_for_another = person.is_some_and(|person| person != owner);
+    if is_for_another || (only_active && !is_active) {
+        dashboard_owner(state, actor, company_id, Some(&owner)).await?;
+    } else if !agent_has_standard_trust(store, company_id, *agent_id, *run_id).await? {
+        return Err(ApiError::forbidden(
+            "Responsibilities are outside this agent's authorization boundary",
+        ));
+    }
+    if !is_active {
+        return Err(ApiError::forbidden(
+            "An agent records readings only on an active responsibility",
+        ));
+    }
+    let runs_it = row["runByAgentId"] == json!(agent_id);
+    let scope = require_read_scope(actor)?;
+    if !runs_it
+        && !store
+            .agent_works_under(company_id, id, *agent_id, &scope)
+            .await?
+    {
+        return Err(ApiError::forbidden(
+            "Only the agent that runs this responsibility, or an agent assigned a task or routine under it, can record its readings",
+        ));
+    }
+    Ok(LoadedResponsibility {
+        row,
+        company_id,
+        owner,
+    })
+}
+
 async fn assert_area_usable(
     state: &AppState,
     company_id: Uuid,
@@ -1271,8 +1336,12 @@ fn parse_update_patch(body: &Value) -> Result<Value, ApiError> {
     Ok(Value::Object(patch))
 }
 
-/// Whether the caller may read a link's target. Skills and routines are
-/// the company's own.
+/// Whether the body says what the bar reads, and nothing else.
+fn is_reading(body: &Value) -> bool {
+    let fields = body.as_object();
+    fields.is_some_and(|fields| fields.len() == 1 && fields.contains_key("metricCurrent"))
+}
+
 /// Whether the skill is there and this person may see it.
 pub(crate) async fn assert_sees_skill(
     state: &AppState,
@@ -1288,6 +1357,8 @@ pub(crate) async fn assert_sees_skill(
     assert_skill_visible(&state.store, Some(actor), company, &skill).await
 }
 
+/// Whether the caller may read a link's target. Skills and routines are
+/// the company's own.
 async fn target_readable(
     state: &AppState,
     actor: &Actor,
@@ -1619,16 +1690,26 @@ async fn lookup_responsibility_links(
     json_response(StatusCode::OK, json!({ "responsibilities": out }))
 }
 
-async fn patch_responsibility(
+pub(crate) async fn patch_responsibility(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> HandlerResult {
     assert_enabled(&state).await?;
-    require_board_writer(&actor)?;
+    // What an agent may send is a reading of the bar, and nothing beside it.
+    let agent = match &actor {
+        Actor::Agent { agent_id, .. } if is_reading(&body) => Some(*agent_id),
+        _ => None,
+    };
+    if agent.is_none() {
+        require_board_writer(&actor)?;
+    }
     let patch = parse_update_patch(&body)?;
-    let loaded = load_responsibility(&state, &actor, &id, true).await?;
+    let loaded = match agent {
+        Some(_) => load_to_report(&state, &actor, &id, true).await?,
+        None => load_responsibility(&state, &actor, &id, true).await?,
+    };
     let resp_id = parse_uuid(&id, "Responsibility")?;
     let row = &loaded.row;
 
@@ -1713,8 +1794,7 @@ async fn patch_responsibility(
     }
 
     // Column set: bar merge, then direct patch fields, then the
-    // reading stamp. The older-reading branch (svc:1582-1589) is
-    // unreachable bounded: readingAt is always now.
+    // reading stamp.
     let mut set = bar.set.as_object().cloned().unwrap_or_default();
     for key in [
         "title",
@@ -1760,9 +1840,20 @@ async fn patch_responsibility(
         set.remove("metricDirection");
     }
 
+    let by = ReadBy {
+        agent,
+        user: agent.is_none().then(|| loaded.owner.clone()),
+        ..ReadBy::default()
+    };
     let updated = state
         .store
-        .update_responsibility(loaded.company_id, resp_id, &Value::Object(set))
+        .update_responsibility(
+            loaded.company_id,
+            resp_id,
+            &Value::Object(set),
+            &by,
+            Some(row),
+        )
         .await?;
     activate_area_for(&state, &loaded.owner, &updated).await?;
 
@@ -1828,13 +1919,12 @@ async fn patch_responsibility(
     if present(&patch, "metricCurrent") {
         let from = bars::row_number(row, "metricCurrent");
         let to = bars::row_number(&updated, "metricCurrent");
-        log_activity_best_effort(
+        note_change(
             &state,
+            &actor,
             loaded.company_id,
-            &loaded.owner,
             "responsibility.metric_updated",
-            "responsibility",
-            &id,
+            ("responsibility", resp_id),
             &json!({
                 "metricName": updated.get("metricName").cloned().unwrap_or(Value::Null),
                 "from": from.map_or(Value::Null, |v| json!(v)),
@@ -1842,6 +1932,16 @@ async fn patch_responsibility(
             }),
         )
         .await;
+    }
+    // Who may report does not see the dashboard by that.
+    if agent.is_some()
+        && dashboard_owner(&state, &actor, loaded.company_id, Some(&loaded.owner))
+            .await
+            .is_err()
+    {
+        let keys = ["id", "metricName", "metricCurrent", "metricUpdatedAt"];
+        let shown = keys.map(|key| (key.to_owned(), updated[key].clone()));
+        return json_response(StatusCode::OK, Value::Object(shown.into_iter().collect()));
     }
     json_response(StatusCode::OK, responsibility_json(&updated))
 }

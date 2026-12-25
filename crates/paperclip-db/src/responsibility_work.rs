@@ -22,7 +22,7 @@ const LINK: &str =
 
 /// The routines under a responsibility, filed there or in a project that is.
 /// Takes its id twice.
-const MEMBER_ROUTINES: &str = "SELECT ro.id FROM responsibility_links l \
+pub(crate) const MEMBER_ROUTINES: &str = "SELECT ro.id FROM responsibility_links l \
        JOIN routines ro ON ro.id = l.routine_id AND ro.company_id = l.company_id \
        WHERE l.responsibility_id = ? \
      UNION SELECT ro.id FROM responsibility_links l \
@@ -30,7 +30,7 @@ const MEMBER_ROUTINES: &str = "SELECT ro.id FROM responsibility_links l \
        WHERE l.responsibility_id = ?";
 
 /// The tasks under a responsibility in the same way. Takes its id twice.
-const MEMBER_TASKS: &str = "SELECT l.issue_id AS id FROM responsibility_links l \
+pub(crate) const MEMBER_TASKS: &str = "SELECT l.issue_id AS id FROM responsibility_links l \
        WHERE l.responsibility_id = ? AND l.issue_id IS NOT NULL \
      UNION SELECT t.id FROM responsibility_links l \
        JOIN issues t ON t.project_id = l.project_id AND t.company_id = l.company_id \
