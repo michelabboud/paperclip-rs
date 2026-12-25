@@ -16,7 +16,7 @@ People and agents attach files to cases; a case lists its files, and its story s
 
 ## Steps
 
-1. Migration `0153_case_attachments.sql`; `case_attachments.rs` in the database crate: attach (with the event and the
+1. Migration `0154_case_attachments.sql`; `case_attachments.rs` in the database crate: attach (with the event and the
    link to the task of the run), list, the cases of a file.
 2. `POST /cases/:id/attachments`; `attachments` of a case.
 3. Reading an uploaded file asks for its cases; the logo of a company cannot be a file of a case.

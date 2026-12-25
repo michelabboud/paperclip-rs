@@ -732,8 +732,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0152_company_logos.sql"),
     ),
     (
-        "0153_case_attachments",
-        include_str!("../migrations/0153_case_attachments.sql"),
+        "0154_case_attachments",
+        include_str!("../migrations/0154_case_attachments.sql"),
     ),
 ];
 
