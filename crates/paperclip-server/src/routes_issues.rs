@@ -269,7 +269,11 @@ pub(crate) fn board_user_id(actor: &Actor) -> String {
 }
 
 /// Fetch by id; a foreign or unreadable task answers as a missing one.
-async fn load_issue(state: &AppState, actor: &Actor, id: Uuid) -> Result<Issue, ApiError> {
+pub(crate) async fn load_issue(
+    state: &AppState,
+    actor: &Actor,
+    id: Uuid,
+) -> Result<Issue, ApiError> {
     if matches!(actor, Actor::None) {
         return Err(ApiError::unauthorized("authentication required"));
     }
@@ -307,9 +311,15 @@ pub(crate) fn require_assignee_actor(actor: &Actor, issue: &Issue) -> Result<(),
 
 // -- request bodies --------------------------------------------------------
 
+/// How many open tasks there can be below one (TS
+/// `MAX_CHILD_ISSUES_CREATED_BY_HELPER`).
+pub(crate) const MOST_CHILDREN: usize = 25;
+const MOST_CRITERIA: usize = 20;
+const LONGEST_CRITERION: usize = 500;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CreateIssueBody {
+pub(crate) struct CreateIssueBody {
     title: Option<String>,
     description: Option<String>,
     status: Option<String>,
@@ -330,6 +340,36 @@ struct CreateIssueBody {
     execution_workspace_id: Option<Value>,
     workspace_selection: Option<Value>,
     inherit_execution_workspace_from_issue_id: Option<Value>,
+    /// Only for one below another: what it has to fulfill, which is added to
+    /// its description, and whether the one above waits for it.
+    acceptance_criteria: Option<Vec<String>>,
+    #[serde(default)]
+    block_parent_until_done: bool,
+}
+
+/// A description with what has to be fulfilled (TS
+/// `appendAcceptanceCriteriaToDescription`).
+fn with_criteria(
+    description: Option<String>,
+    criteria: &[String],
+) -> Result<Option<String>, ApiError> {
+    let lines: Vec<&str> = criteria.iter().map(|one| one.trim()).collect();
+    let is_wrong = |line: &&str| line.is_empty() || line.chars().count() > LONGEST_CRITERION;
+    if lines.len() > MOST_CRITERIA || lines.iter().any(is_wrong) {
+        return Err(validation(format!(
+            "acceptanceCriteria can hold at most {MOST_CRITERIA} texts of 1 to \
+             {LONGEST_CRITERION} characters"
+        )));
+    }
+    if lines.is_empty() {
+        return Ok(description);
+    }
+    let list = format!("## Acceptance Criteria\n\n- {}", lines.join("\n- "));
+    let base = description.as_deref().map_or("", str::trim);
+    Ok(Some(match base {
+        "" => list,
+        base => format!("{base}\n\n{list}"),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -698,6 +738,37 @@ async fn create_issue_inner(
     parent_override: Option<Uuid>,
     body: CreateIssueBody,
 ) -> Result<Issue, ApiError> {
+    let ready = ready_issue(state, actor, company_id, parent_override, body).await?;
+    save_issue(state, actor, ready).await
+}
+
+/// A new task that may be made.
+pub(crate) struct ReadyIssue {
+    id: Uuid,
+    company: Uuid,
+    new: NewIssue,
+    creator: IssueCreator,
+    blockers: Blockers,
+    is_child: bool,
+}
+
+impl ReadyIssue {
+    /// The same as a part of an accepted plan.
+    pub(crate) fn part_of(mut self, part: paperclip_db::plan_splits::PlanPart) -> Self {
+        self.creator.part_of = Some(part);
+        self
+    }
+}
+
+/// Whether this task may be made. With `parent_override` it is one below that,
+/// and takes over its project and its goal unless others are said.
+pub(crate) async fn ready_issue(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    parent_override: Option<Uuid>,
+    body: CreateIssueBody,
+) -> Result<ReadyIssue, ApiError> {
     let title = body.title.unwrap_or_default();
     if title.trim().is_empty() {
         return Err(validation("title is required"));
@@ -705,15 +776,17 @@ async fn create_issue_inner(
     let priority = parse_priority(&body.priority)?;
     let status = parse_status(body.status.as_deref())?;
     let private = parse_private(body.visibility.as_deref())? == Some(true);
-    let project_id = parse_opt_uuid(&body.project_id, "projectId")?;
-    let goal_id = parse_opt_uuid(&body.goal_id, "goalId")?;
+    let mut project_id = parse_opt_uuid(&body.project_id, "projectId")?;
+    let mut goal_id = parse_opt_uuid(&body.goal_id, "goalId")?;
     let parent_id = parent_override.or(parse_opt_uuid(&body.parent_id, "parentId")?);
+    let mut description = body.description;
+    let mut parent_issue = None;
     // Work may only be placed where its author can look (TS answers a
     // hidden parent or project as a missing one).
     if let Some(parent) = parent_id {
         let not_found = || ApiError::not_found("Parent issue not found");
         match load_issue(state, actor, parent).await {
-            Ok(parent) if parent.company_id == company_id => {}
+            Ok(parent) if parent.company_id == company_id => parent_issue = Some(parent),
             Ok(_) | Err(ApiError::NotFound(_)) => return Err(not_found()),
             Err(err) => return Err(err),
         }
@@ -728,6 +801,25 @@ async fn create_issue_inner(
             .map_err(ApiError::from)?;
         if !readable {
             return Err(ApiError::not_found("Project not found"));
+        }
+    }
+    let above_it = parent_issue.filter(|_| parent_override.is_some());
+    let blocks_parent = above_it.is_some() && body.block_parent_until_done;
+    if let Some(parent) = &above_it {
+        project_id = project_id.or(parent.project_id);
+        goal_id = goal_id.or(parent.goal_id);
+        let criteria = body.acceptance_criteria.unwrap_or_default();
+        description = with_criteria(description, &criteria)?;
+        let open = state.store.open_children(company_id, parent.id).await?;
+        if open >= MOST_CHILDREN as i64 {
+            return Err(validation(format!(
+                "A task can have at most {MOST_CHILDREN} open tasks below it"
+            )));
+        }
+        if blocks_parent {
+            // That changes the one above as well.
+            task_giving::may_change(state, actor, parent).await?;
+            require_trust_of(state, actor, parent, refuse_to_block).await?;
         }
     }
     workspace_policy::refuse_later([
@@ -811,37 +903,56 @@ async fn create_issue_inner(
     if source_trust.is_some() && !blockers.named.is_empty() {
         return Err(refuse_to_block());
     }
-    let issue = state
+    Ok(ReadyIssue {
+        id: stamp_id,
+        company: company_id,
+        new: NewIssue {
+            project_id,
+            goal_id,
+            parent_id,
+            title,
+            description,
+            priority,
+            assignee_agent_id,
+            assignee_user_id,
+            blocked_by_issue_ids: blockers.named.clone(),
+        },
+        creator: IssueCreator {
+            private,
+            status,
+            workspace,
+            wrote: true,
+            trust: source_trust,
+            blocks_parent,
+            ..crate::services::authorization::issue_creator(actor)
+        },
+        blockers,
+        is_child: parent_override.is_some(),
+    })
+}
+
+/// Make a task that may be made, and tell of it.
+pub(crate) async fn save_issue(
+    state: &AppState,
+    actor: &Actor,
+    ready: ReadyIssue,
+) -> Result<Issue, ApiError> {
+    let ReadyIssue {
+        id,
+        company: company_id,
+        new,
+        creator,
+        blockers,
+        is_child,
+    } = ready;
+    let trust = creator.trust.as_ref();
+    let saved = state
         .store
-        .create_issue_stamped(
-            company_id,
-            stamp_id,
-            source_trust.as_ref(),
-            &NewIssue {
-                project_id,
-                goal_id,
-                parent_id,
-                title,
-                description: body.description,
-                priority,
-                assignee_agent_id,
-                assignee_user_id,
-                blocked_by_issue_ids: blockers.named.clone(),
-            },
-            &IssueCreator {
-                private,
-                status,
-                workspace,
-                wrote: true,
-                trust: source_trust.clone(),
-                ..crate::services::authorization::issue_creator(actor)
-            },
-        )
-        .await
-        .map_err(ApiError::from)?;
-    let action = match parent_override {
-        Some(_) => "issue.child_created",
-        None => "issue.created",
+        .create_issue_stamped(company_id, id, trust, &new, &creator);
+    let issue = saved.await?;
+    let action = match is_child {
+        true => "issue.child_created",
+        false => "issue.created",
     };
     let details = json!({
         "identifier": issue.identifier,
@@ -856,6 +967,9 @@ async fn create_issue_inner(
     note_change(state, actor, company_id, action, entity, &details).await;
     if !blockers.named.is_empty() {
         task_blockers::file(state, actor, &issue, &blockers).await;
+    }
+    if let Some(parent) = new.parent_id.filter(|_| creator.blocks_parent) {
+        task_blockers::file_one_more(state, actor, (company_id, parent), issue.id).await;
     }
     // RS1: sync title + description references for the new issue.
     let synced = sync_issue_title_description(state, &issue).await;

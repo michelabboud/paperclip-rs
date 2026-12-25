@@ -143,6 +143,31 @@ pub(crate) async fn file(state: &AppState, actor: &Actor, task: &Issue, blockers
     note_change(state, actor, task.company_id, action, entity, &details).await;
 }
 
+/// The same for one task more, which was saved together with something else.
+pub(crate) async fn file_one_more(
+    state: &AppState,
+    actor: &Actor,
+    (company, task): (Uuid, Uuid),
+    added: Uuid,
+) {
+    let found = async {
+        let task = state.store.get_issue(task).await?;
+        let named = state.store.blockers_of(company, task.id).await?;
+        Ok::<_, StoreError>((task, named))
+    };
+    match found.await {
+        Ok((task, named)) => {
+            let blockers = Blockers {
+                named,
+                added: vec![added],
+                ..Blockers::default()
+            };
+            file(state, actor, &task, &blockers).await;
+        }
+        Err(err) => tracing::error!(%err, issue = %task, "what a task waits for is not filed"),
+    }
+}
+
 /// Leave out of the details of feed entries the tasks the caller may not see.
 pub(crate) async fn drop_hidden(
     state: &AppState,

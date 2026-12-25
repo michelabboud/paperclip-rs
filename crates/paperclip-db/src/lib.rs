@@ -46,6 +46,7 @@ pub mod link_previews;
 pub mod live_runs;
 pub mod managed_agent_profiles;
 pub mod model_calls;
+pub mod plan_splits;
 pub mod project_git_authorization;
 pub mod project_repositories;
 pub mod project_workspaces;
@@ -776,6 +777,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0161_skill_versions_of_forks",
         include_str!("../migrations/0161_skill_versions_of_forks.sql"),
+    ),
+    (
+        "0162_plan_splits",
+        include_str!("../migrations/0162_plan_splits.sql"),
     ),
 ];
 
@@ -1676,6 +1681,10 @@ pub struct IssueCreator {
     pub status: Option<IssueStatus>,
     /// Where they want it to be worked on.
     pub workspace: task_workspace::TaskWorkspaceChange,
+    /// The task above it is to wait for it.
+    pub blocks_parent: bool,
+    /// The place it has in an accepted plan.
+    pub part_of: Option<plan_splits::PlanPart>,
 }
 
 impl IssueCreator {
@@ -4730,6 +4739,13 @@ impl Store {
             workspace = task_workspace::taken_over_on(conn, company_id, parent, project).await?;
         }
         task_workspace::save_on(conn, company_id, id, &workspace).await?;
+        if let Some(parent) = new.parent_id.filter(|_| creator.blocks_parent) {
+            task_blockers::refuse_circle_on(conn, company_id, parent, &[id]).await?;
+            task_blockers::add_blocker_on(conn, company_id, (id, parent), by, &stamp).await?;
+        }
+        if let Some(part) = creator.part_of {
+            plan_splits::add_part_on(conn, part, id, &stamp).await?;
+        }
         Ok(id)
     }
 

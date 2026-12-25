@@ -93,6 +93,7 @@ pub mod routes_onboarding_chat;
 pub mod routes_onboarding_seed;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
+pub mod routes_plan_splits;
 pub mod routes_plugin_registry;
 pub mod routes_plugin_tools;
 pub mod routes_plugins;
@@ -445,6 +446,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_routine_annotations::routes())
         .merge(routes_auth::routes())
         .merge(routes_adapters::routes())
+        .merge(routes_plan_splits::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
         .merge(routes_secret_addresses::routes())
