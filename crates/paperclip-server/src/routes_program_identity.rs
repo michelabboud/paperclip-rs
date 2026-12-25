@@ -334,7 +334,7 @@ async fn set_policy(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::body::Body;
     use axum::extract::FromRequestParts;
     use axum::http::Request;
@@ -343,7 +343,7 @@ mod tests {
     use crate::auth::sha256_hex;
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
 
-    fn plain(actor: &Actor) -> Caller {
+    pub(crate) fn plain(actor: &Actor) -> Caller {
         Caller {
             actor: actor.clone(),
             limits: Default::default(),
@@ -369,7 +369,11 @@ mod tests {
         }
 
         /// A key of Ann with these limits.
-        async fn limited_key(&self, scopes: Option<Value>, profile: Option<&str>) -> String {
+        pub(crate) async fn limited_key(
+            &self,
+            scopes: Option<Value>,
+            profile: Option<&str>,
+        ) -> String {
             let key = format!("pcp_board_{}", Uuid::new_v4().simple());
             let ann = board_user_id(&self.ann).parse().unwrap();
             let scopes = scopes.map(|scopes| scopes.to_string());
@@ -387,7 +391,11 @@ mod tests {
             key
         }
 
-        async fn connects(&self, caller: &Caller, body: Value) -> Result<Value, ApiError> {
+        pub(crate) async fn connects(
+            &self,
+            caller: &Caller,
+            body: Value,
+        ) -> Result<Value, ApiError> {
             let (state, at) = (State(self.state.clone()), Path(self.company.to_string()));
             let body = Json(serde_json::from_value(body).unwrap());
             connect(state, caller.clone(), at, body)
@@ -458,7 +466,7 @@ mod tests {
     }
 
     /// Through all that is before an address.
-    async fn asks(
+    pub(crate) async fn asks(
         w: &World,
         key: Option<&str>,
         (method, path): (&str, &str),

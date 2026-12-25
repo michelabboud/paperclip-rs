@@ -30,6 +30,7 @@ pub mod automation_talks;
 pub mod bar_talks;
 pub mod built_in_agents;
 pub mod case_attachments;
+pub mod channels;
 pub mod dashboard_talks;
 pub mod decision_history;
 pub mod decision_model;
@@ -794,6 +795,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0164_agent_identity_policy",
         include_str!("../migrations/0164_agent_identity_policy.sql"),
+    ),
+    (
+        "0165_channels",
+        include_str!("../migrations/0165_channels.sql"),
     ),
 ];
 

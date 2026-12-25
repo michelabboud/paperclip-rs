@@ -20,12 +20,18 @@ use crate::routes_issues::board_user_id;
 
 /// The addresses for programs, which are the only ones that a limited key gets
 /// to. Each of them asks for a [`Caller`] and says what it does.
-const FOR_PROGRAMS: [(Method, &str); 5] = [
+const FOR_PROGRAMS: [(Method, &str); 11] = [
     (Method::GET, "/api/whoami"),
     (Method::GET, "/api/companies/resolve-default"),
     (Method::POST, "/api/companies/{}/agents/connect"),
     (Method::PATCH, "/api/companies/{}/agent-identity-policy"),
     (Method::POST, "/api/cli-auth/revoke-current"),
+    (Method::GET, "/api/companies/{}/channels"),
+    (Method::POST, "/api/companies/{}/channels"),
+    (Method::PATCH, "/api/companies/{}/channels"),
+    (Method::GET, "/api/companies/{}/channels/members"),
+    (Method::POST, "/api/companies/{}/channels/members"),
+    (Method::DELETE, "/api/companies/{}/channels/members"),
 ];
 
 pub(crate) fn is_for_programs(method: &Method, path: &str) -> bool {
@@ -150,6 +156,29 @@ pub(crate) struct Program {
     /// The name by which it works.
     pub(crate) profile: Option<String>,
     pub(crate) scopes: Option<Scopes>,
+}
+
+impl Program {
+    /// Whether its key lets it do this.
+    pub(crate) fn may(&self, action: &str) -> bool {
+        self.scopes.as_ref().is_none_or(|all| all.allows(action))
+    }
+
+    pub(crate) fn may_use(&self, channel: &str) -> bool {
+        (self.scopes.as_ref()).is_none_or(|all| all.allows_channel(channel))
+    }
+
+    /// The same, or why not.
+    pub(crate) fn require_channel(&self, channel: &str) -> Result<(), ApiError> {
+        if self.may_use(channel) {
+            return Ok(());
+        }
+        Err(refuse(
+            format!("Caller scopes do not allow channel '{channel}'"),
+            "scope_denied",
+            json!({ "channel": channel }),
+        ))
+    }
 }
 
 fn refuse(why: String, code: &str, details: Value) -> ApiError {

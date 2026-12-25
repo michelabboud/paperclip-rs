@@ -101,6 +101,7 @@ pub mod routes_plugins;
 pub mod routes_portability;
 pub mod routes_primary_agent;
 pub mod routes_privacy;
+pub mod routes_program_channels;
 pub mod routes_program_identity;
 pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
@@ -453,6 +454,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_plan_splits::routes())
         .merge(routes_task_moves::routes())
         .merge(routes_task_watchdogs::routes())
+        .merge(routes_program_channels::routes())
         .merge(routes_program_identity::routes())
         .merge(routes_sign_in::routes())
         .merge(routes_llms::routes())
@@ -1730,6 +1732,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/agent-identity-policy",
         &["patch"],
         "By which names programs may work in a company",
+    ),
+    (
+        "/api/companies/{companyId}/channels",
+        &["get", "post", "patch"],
+        "The channels of a company, and make or change one",
+    ),
+    (
+        "/api/companies/{companyId}/channels/members",
+        &["get", "post", "delete"],
+        "Who may read a private channel",
     ),
     (
         "/api/issues/{id}/watchdog",

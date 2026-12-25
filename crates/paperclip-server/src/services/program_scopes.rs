@@ -85,6 +85,12 @@ impl Scopes {
             .as_ref()
             .is_none_or(|all| all.iter().any(|one| is_action_in(action, one)))
     }
+
+    pub(crate) fn allows_channel(&self, path: &str) -> bool {
+        self.channels
+            .as_ref()
+            .is_none_or(|all| all.iter().any(|one| covers_channels(one, path)))
+    }
 }
 
 /// What both allow: a request can ask for less than its key has, never for
@@ -179,6 +185,10 @@ mod tests {
         assert!(!scopes(json!({ "actions": [] })).allows("anything"));
         assert!(!scopes(json!({ "actions": ["a", "*"] })).is_narrow());
         assert!(scopes(json!({ "channels": ["*"] })).is_narrow());
+        let team = scopes(json!({ "channels": ["#team/*"] }));
+        assert!(team.allows_channel("team") && team.allows_channel("team/build"));
+        assert!(!team.allows_channel("teams") && !team.allows_channel("ops"));
+        assert!(!scopes(json!({ "channels": [] })).allows_channel("team"));
     }
 
     #[test]

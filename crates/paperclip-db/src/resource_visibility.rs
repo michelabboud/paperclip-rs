@@ -74,7 +74,8 @@ fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<
     let own_binds = if kind == "agent" { 1 } else { 3 };
     // Own rights on the row, then on a visited node, then its grant and
     // its private project's member row.
-    out.extend(std::iter::repeat_n(id.to_owned(), own_binds * 2 + 2));
+    // Then twice whether they are in a private channel.
+    out.extend(std::iter::repeat_n(id.to_owned(), own_binds * 2 + 6));
     let row_private = private_project(alias);
     let next_private = private_project("p");
     let node_private = private_project("r");
@@ -88,10 +89,28 @@ fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<
                AND p.company_id = c.company_id \
            WHERE p.visibility <> 'open' OR {next_private})"
     );
-    // Two walks side by side: one inside the other would be rebuilt for
+    let (above_private, member) = (private_project("u"), in_channel("ch", kind));
+    // Members of a private channel read what is private only because it is in
+    // there, with what is below.
+    let by_channel = format!(
+        "(EXISTS ({walk} \
+           SELECT 1 FROM walk JOIN issues n ON n.id = walk.id \
+             JOIN channels ch ON ch.id = n.channel_id AND ch.company_id = n.company_id \
+           WHERE n.closed_by_channel = 1 AND ch.visibility = 'private' AND {member} \
+             AND NOT EXISTS (SELECT 1 FROM issues u WHERE u.id = n.privacy_parent_issue_id \
+               AND u.company_id = n.company_id AND (u.visibility <> 'open' OR {above_private}))) \
+          AND NOT EXISTS ({walk} \
+           SELECT 1 FROM walk JOIN issues r ON r.id = walk.id WHERE {node_private}))"
+    );
+    // Whoever is not in it reads nothing there, whatever else they have.
+    let let_in = format!(
+        "({alias}.channel_id IS NULL OR NOT EXISTS (SELECT 1 FROM channels ch \
+           WHERE ch.id = {alias}.channel_id AND ch.visibility = 'private' AND NOT {member}))"
+    );
+    // Walks side by side: one inside the other would be rebuilt for
     // every ancestor, which is quadratic on a deep private tree.
     format!(
-        "(({alias}.visibility = 'open' AND {alias}.privacy_parent_issue_id IS NULL \
+        "((({alias}.visibility = 'open' AND {alias}.privacy_parent_issue_id IS NULL \
            AND NOT {row_private}) \
          OR {own_row} \
          OR EXISTS ({walk} \
@@ -107,7 +126,21 @@ fn principal_condition(alias: &str, kind: &'static str, id: &str, out: &mut Vec<
                     AND m.subject_type = '{kind}' AND m.subject_id = ?)) \
          OR NOT EXISTS ({walk} \
            SELECT 1 FROM walk JOIN issues r ON r.id = walk.id \
-           WHERE r.visibility <> 'open' OR {node_private}))"
+           WHERE r.visibility <> 'open' OR {node_private}) \
+         OR {by_channel}) AND {let_in})"
+    )
+}
+
+/// Whether somebody, bound twice, made this channel or is a member of it.
+fn in_channel(alias: &str, kind: &'static str) -> String {
+    let made = if kind == "agent" {
+        "created_by_agent_id"
+    } else {
+        "created_by_user_id"
+    };
+    format!(
+        "(COALESCE({alias}.{made} = ?, FALSE) OR EXISTS (SELECT 1 FROM channel_access_members cm \
+         WHERE cm.channel_id = {alias}.id AND cm.subject_type = '{kind}' AND cm.subject_id = ?))"
     )
 }
 
@@ -275,6 +308,43 @@ pub fn project_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCon
                         "({own} AND {both} AND EXISTS (SELECT 1 FROM company_memberships cm \
                          WHERE cm.company_id = {alias}.company_id AND cm.principal_type = 'user' \
                            AND cm.principal_id = ? AND cm.status = 'active'))"
+                    )
+                }
+            }
+        }
+    };
+    ReadCondition { sql, binds }
+}
+
+/// Who may read a channel (TS `canAccessChannel`): anyone when it is open, else
+/// whoever made it and its members. As with projects, an agent and its person
+/// both have to be.
+pub(crate) fn channel_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    let mut binds = Vec::new();
+    let mut one = |kind: &'static str, id: &str| {
+        binds.extend([id.to_owned(), id.to_owned()]);
+        format!(
+            "({alias}.visibility = 'open' OR {})",
+            in_channel(alias, kind)
+        )
+    };
+    let sql = match scope {
+        ReadScope::System | ReadScope::Admin(_) => "TRUE".to_owned(),
+        ReadScope::User(id) => one("user", id),
+        ReadScope::Agent {
+            agent_id,
+            on_behalf_of,
+        } => {
+            let own = one("agent", &agent_id.to_string());
+            match on_behalf_of {
+                None => own,
+                Some(person) => {
+                    let both = one("user", person);
+                    binds.push(person.clone());
+                    format!(
+                        "({own} AND {both} AND EXISTS (SELECT 1 FROM company_memberships m \
+                         WHERE m.company_id = {alias}.company_id AND m.principal_type = 'user' \
+                           AND m.principal_id = ? AND m.status = 'active'))"
                     )
                 }
             }
@@ -584,6 +654,13 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
             "projects j",
             "j",
             project_read_condition("j", scope),
+        ),
+        (
+            // The name of a private one says something too.
+            "channel",
+            "channels zc",
+            "zc",
+            channel_read_condition("zc", scope),
         ),
         ("case", "cases c", "c", case_read_condition("c", scope)),
         (
