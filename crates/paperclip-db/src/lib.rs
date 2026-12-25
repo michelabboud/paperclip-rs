@@ -79,6 +79,7 @@ pub mod status_cards;
 pub mod status_reports;
 pub mod summary_calls;
 pub mod summary_slots;
+pub mod task_batches;
 pub mod task_blockers;
 pub mod task_claims;
 pub mod task_documents;
@@ -825,6 +826,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0170_post_schemas",
         include_str!("../migrations/0170_post_schemas.sql"),
+    ),
+    (
+        "0171_task_batches",
+        include_str!("../migrations/0171_task_batches.sql"),
     ),
 ];
 

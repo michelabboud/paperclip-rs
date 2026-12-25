@@ -20,7 +20,7 @@ use crate::routes_issues::board_user_id;
 
 /// The addresses for programs, which are the only ones that a limited key gets
 /// to. Each of them asks for a [`Caller`] and says what it does.
-const FOR_PROGRAMS: [(Method, &str); 38] = [
+const FOR_PROGRAMS: [(Method, &str); 39] = [
     (Method::GET, "/api/whoami"),
     (Method::GET, "/api/companies/resolve-default"),
     (Method::POST, "/api/companies/{}/agents/connect"),
@@ -38,6 +38,7 @@ const FOR_PROGRAMS: [(Method, &str); 38] = [
     (Method::GET, "/api/companies/{}/events/stream"),
     (Method::POST, "/api/issues/{}/comments"),
     (Method::PATCH, "/api/issues/{}/kv-labels"),
+    (Method::POST, "/api/companies/{}/issues/batch"),
     (Method::POST, "/api/companies/{}/tasks/claim"),
     (Method::POST, "/api/issues/{}/claim/renew"),
     (Method::POST, "/api/issues/{}/claim/release"),

@@ -42,7 +42,7 @@ const LONGEST_TITLE: usize = 240;
 const LONGEST_MADE_TITLE: usize = 120;
 const LONGEST_TAG: usize = 64;
 const MOST_TAGS: usize = 64;
-const LONGEST_KEY: usize = 255;
+pub(crate) const LONGEST_KEY: usize = 255;
 /// The channel that is meant when none is named.
 const USUAL_CHANNEL: &str = "general";
 const USUAL_THREADS: i64 = 50;
@@ -118,22 +118,34 @@ pub(crate) fn wrong(why: &str) -> ApiError {
     ApiError::detailed(StatusCode::BAD_REQUEST, why, code, json!({}))
 }
 
-impl PostBody {
-    fn words(&self, blocks: &[Value]) -> Result<(String, Option<String>), ApiError> {
-        let filled = |text: &Option<String>| text.clone().filter(|text| !text.trim().is_empty());
-        let title = self.title.as_deref().map(str::trim);
+/// How a new task is said: with a title, or only with a text.
+pub(crate) struct Words<'a> {
+    pub(crate) title: Option<&'a str>,
+    pub(crate) text: Option<&'a str>,
+    pub(crate) description: Option<&'a str>,
+}
+
+impl Words<'_> {
+    /// Its title and what else is said, where blocks are told in words if
+    /// nothing is.
+    pub(crate) fn read(&self, blocks: &[Value]) -> Result<(String, Option<String>), ApiError> {
+        let filled = |text: Option<&str>| {
+            let text = text.filter(|text| !text.trim().is_empty());
+            text.map(str::to_owned)
+        };
+        let title = self.title.map(str::trim);
         if let Some(title) = title.filter(|title| !title.is_empty()) {
             if title.chars().count() > LONGEST_TITLE {
                 return Err(wrong(&format!(
                     "title must have at most {LONGEST_TITLE} characters"
                 )));
             }
-            let more = filled(&self.description).or_else(|| filled(&self.text));
+            let more = filled(self.description).or_else(|| filled(self.text));
             let more = more.or_else(|| in_words(blocks));
             return Ok((title.to_owned(), more));
         }
-        filled(&self.text)
-            .or_else(|| filled(&self.description))
+        filled(self.text)
+            .or_else(|| filled(self.description))
             .and_then(|text| title_of(&text))
             .or_else(|| {
                 let first = blocks.first()?;
@@ -142,16 +154,45 @@ impl PostBody {
             })
             .ok_or_else(|| wrong("Post requires title, text, description or blocks"))
     }
+}
 
-    fn checked(&self) -> Result<BTreeMap<String, String>, ApiError> {
-        if self.tag_labels.len() > MOST_TAGS
-            || (self.tag_labels.iter())
-                .any(|tag| tag.trim().is_empty() || tag.chars().count() > LONGEST_TAG)
-        {
-            return Err(wrong(&format!(
-                "tagLabels can hold at most {MOST_TAGS} names of 1 to {LONGEST_TAG} characters"
-            )));
+pub(crate) fn checked_tags(tags: &[String]) -> Result<(), ApiError> {
+    let is_wrong = |tag: &String| tag.trim().is_empty() || tag.chars().count() > LONGEST_TAG;
+    if tags.len() > MOST_TAGS || tags.iter().any(is_wrong) {
+        return Err(wrong(&format!(
+            "tagLabels can hold at most {MOST_TAGS} names of 1 to {LONGEST_TAG} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// The project of a new task: as it is said, else that of its channel.
+pub(crate) async fn project_for(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    said: Option<&Option<String>>,
+    of_channel: Option<Uuid>,
+) -> Result<Option<Uuid>, ApiError> {
+    match (said, of_channel) {
+        (Some(None), _) | (None, None) => Ok(None),
+        (Some(Some(name)), _) => Ok(Some(project_meant(state, actor, company, name).await?)),
+        (None, Some(id)) => {
+            let scope = require_read_scope(actor)?;
+            if state.store.project_readable(company, &scope, id).await? {
+                return Ok(Some(id));
+            }
+            Err(ApiError::validation(
+                "You may not use the project of this channel. Say in projectId which one, or null \
+                 for none",
+            ))
         }
+    }
+}
+
+impl PostBody {
+    fn checked(&self) -> Result<BTreeMap<String, String>, ApiError> {
+        checked_tags(&self.tag_labels)?;
         if (self.idempotency_key.as_ref())
             .is_some_and(|key| !(1..=LONGEST_KEY).contains(&key.chars().count()))
         {
@@ -244,7 +285,12 @@ pub(crate) async fn file_post(
         Some(said) => Some(known_schema(&state, company, said).await?),
         None => None,
     };
-    let (title, description) = body.words(&blocks)?;
+    let words = Words {
+        title: body.title.as_deref(),
+        text: body.text.as_deref(),
+        description: body.description.as_deref(),
+    };
+    let (title, description) = words.read(&blocks)?;
     let actor = &caller.actor;
     let scope = require_read_scope(actor)?;
     let to = body.assignee_agent_id.as_deref().or(body.to.as_deref());
@@ -286,20 +332,9 @@ pub(crate) async fn file_post(
     // One that they may not read is refused when it comes to filing it.
     let at = ChannelRef::Path(path.clone());
     let before = state.store.channel(company, &at, &scope).await?;
-    let project = match &body.project_id {
-        Some(None) => None,
-        Some(Some(name)) => Some(project_meant(&state, actor, company, name).await?),
-        None => match before.as_ref().and_then(|channel| channel.default_project) {
-            Some(id) if state.store.project_readable(company, &scope, id).await? => Some(id),
-            Some(_) => {
-                return Err(ApiError::validation(
-                    "You may not use the project of this channel. Say in projectId which one, or \
-                     null for none",
-                ));
-            }
-            None => None,
-        },
-    };
+    let usual = before.as_ref().and_then(|channel| channel.default_project);
+    let said = body.project_id.as_ref();
+    let project = project_for(&state, actor, company, said, usual).await?;
     let new = parsed(json!({
         "title": title,
         "description": description,
@@ -310,7 +345,7 @@ pub(crate) async fn file_post(
     }))?;
     let is_person = matches!(actor, Actor::Board { .. });
     let post = NewPost {
-        channel: path,
+        channel: Some(path),
         scope,
         user: is_person.then(|| board_user_id(actor)),
         labels,
@@ -319,6 +354,7 @@ pub(crate) async fn file_post(
         result_schema,
         on_board: body.board,
         once,
+        key: None,
         actor: event_actor(&caller, &program),
     };
     let ready = ready_issue(&state, actor, company, None, new).await?;

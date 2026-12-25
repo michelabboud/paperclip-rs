@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use paperclip_db::channel_posts::{NewPost, Posted};
 use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::task_batches::{BatchMade, BatchOnce, BatchTasks};
 use paperclip_db::task_blockers::TaskStop;
 use paperclip_db::task_workspace::TaskWorkspaceChange;
 use paperclip_db::tree_control::TreeControlActor;
@@ -875,6 +876,27 @@ impl ReadyIssue {
         self.creator.post = Some(post);
         self
     }
+
+    /// The same, which waits for these that are made together with it.
+    pub(crate) fn after(mut self, tasks: &[Uuid]) -> Result<Self, ApiError> {
+        if tasks.is_empty() {
+            return Ok(self);
+        }
+        if self.creator.trust.is_some() {
+            return Err(refuse_to_block());
+        }
+        self.blockers.wait_for(tasks);
+        self.new.blocked_by_issue_ids.extend(tasks);
+        Ok(self)
+    }
+
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub(crate) fn agent(&self) -> Option<Uuid> {
+        self.new.assignee_agent_id
+    }
 }
 
 /// Whether this task may be made. With `parent_override` it is one below that,
@@ -1088,32 +1110,72 @@ pub(crate) async fn save_new_issue(
     actor: &Actor,
     ready: ReadyIssue,
 ) -> Result<(Issue, bool), ApiError> {
-    let ReadyIssue {
-        id,
-        company: company_id,
-        new,
-        creator,
-        blockers,
-        is_child,
-    } = ready;
+    let (company, id) = (ready.company, ready.id);
+    let (new, creator) = (&ready.new, &ready.creator);
     let trust = creator.trust.as_ref();
     let store = &state.store;
     let issue = match &creator.post {
         None => {
-            let saved = store.create_issue_stamped(company_id, id, trust, &new, &creator);
+            let saved = store.create_issue_stamped(company, id, trust, new, creator);
             saved.await?
         }
         Some(_) => {
-            let saved = store.create_post(company_id, id, &new, &creator);
+            let saved = store.create_post(company, id, new, creator);
             match posted(saved.await?)? {
                 (issue, true) => {
-                    state.log_bell.ring(company_id);
+                    state.log_bell.ring(company);
                     issue
                 }
                 before => return Ok(before),
             }
         }
     };
+    tell_of_new(state, actor, &issue, &ready).await?;
+    Ok((issue, true))
+}
+
+/// Make all of these or none, where each waits only for those before it.
+/// `names` is kept for who asks again with the same key.
+pub(crate) async fn save_new_issues(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    all: &[ReadyIssue],
+    (once, names): (Option<&BatchOnce>, &BatchTasks),
+) -> Result<BatchMade, ApiError> {
+    let new: Vec<_> = all
+        .iter()
+        .map(|ready| (ready.id, &ready.new, &ready.creator))
+        .collect();
+    let made = state.store.create_batch(company, &new, once, names).await?;
+    if let BatchMade::New(issues) = &made {
+        state.log_bell.ring(company);
+        for (issue, ready) in issues.iter().zip(all) {
+            // They are there, and who asked would else make them again.
+            if let Err(err) = tell_of_new(state, actor, issue, ready).await {
+                tracing::error!(%err, issue = %issue.id, "not all is known of a new task");
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// Tell of a task that was just made.
+async fn tell_of_new(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    ready: &ReadyIssue,
+) -> Result<(), ApiError> {
+    let ReadyIssue {
+        company: company_id,
+        new,
+        creator,
+        blockers,
+        is_child,
+        ..
+    } = ready;
+    let company_id = *company_id;
     let is_mere_post = creator.post.is_some() && issue.status == IssueStatus::Backlog;
     let action = match is_child {
         true => "issue.child_created",
@@ -1135,19 +1197,18 @@ pub(crate) async fn save_new_issue(
     let entity = ("issue", issue.id);
     note_change(state, actor, company_id, action, entity, &details).await;
     if !blockers.named.is_empty() {
-        task_blockers::file(state, actor, &issue, &blockers).await;
+        task_blockers::file(state, actor, issue, blockers).await;
     }
     if let Some(parent) = new.parent_id.filter(|_| creator.blocks_parent) {
         task_blockers::file_one_more(state, actor, (company_id, parent), issue.id).await;
     }
     // RS1: sync title + description references for the new issue.
-    let synced = sync_issue_title_description(state, &issue).await;
-    task_wakes::created(state, actor, &issue).await;
+    let synced = sync_issue_title_description(state, issue).await;
+    task_wakes::created(state, actor, issue).await;
     if creator.watchdog.is_some() {
-        task_watchdogs::note_new(state, actor, &issue).await;
+        task_watchdogs::note_new(state, actor, issue).await;
     }
-    synced?;
-    Ok((issue, true))
+    synced
 }
 
 /// What of a task is different, for the feed: from what to what, and only

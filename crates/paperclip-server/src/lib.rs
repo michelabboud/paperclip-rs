@@ -143,6 +143,7 @@ pub mod routes_skills;
 pub mod routes_status_cards;
 pub mod routes_status_reports;
 pub mod routes_summary_slots;
+pub mod routes_task_batches;
 pub mod routes_task_claims;
 pub mod routes_task_documents;
 pub mod routes_task_handling;
@@ -470,6 +471,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_program_events::routes())
         .merge(routes_program_labels::routes())
         .merge(routes_task_claims::routes())
+        .merge(routes_task_batches::routes())
         .merge(routes_task_handling::routes())
         .merge(routes_task_questions::routes())
         .merge(routes_schedules::routes())
@@ -1786,6 +1788,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/kv-labels",
         &["patch"],
         "Change the labels of a task that have values",
+    ),
+    (
+        "/api/companies/{companyId}/issues/batch",
+        &["post"],
+        "Make many tasks at once that wait for each other",
     ),
     (
         "/api/companies/{companyId}/tasks/claim",

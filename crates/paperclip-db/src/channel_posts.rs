@@ -15,6 +15,7 @@ use super::board_events::{EventActor, NewEvent, append_on, told};
 use super::channels::{Channel, ChannelRefused, ChannelUser, channel_for_post_on};
 use super::issue_privacy::{private_by_channel_on, subject_scope};
 use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
+use super::task_claims::is_ready_on;
 use super::{
     IssueCreator, NewIssue, Store, StoreError, StoreResult, fmt_time, int, json_text, opt_text,
     parse_uuid, text,
@@ -26,8 +27,9 @@ const LABEL_COLOR: &str = "#64748b";
 /// Where a new task is filed, and with what.
 #[derive(Debug, Clone)]
 pub struct NewPost {
-    /// The name of the channel, which is made when it is not there.
-    pub channel: String,
+    /// The name of the channel, which is made when it is not there. Without one
+    /// it is a task like others, with all else that is said here.
+    pub channel: Option<String>,
     pub scope: ReadScope,
     /// The person who files it, when it is not an agent.
     pub user: Option<String>,
@@ -42,6 +44,8 @@ pub struct NewPost {
     pub on_board: bool,
     /// To file it once: a key, and a digest of what is filed with it.
     pub once: Option<(String, String)>,
+    /// How whoever made it calls it among those made with it.
+    pub key: Option<String>,
     pub actor: EventActor,
 }
 
@@ -61,7 +65,7 @@ fn refused(why: ChannelRefused) -> StoreError {
     }
 }
 
-/// File a task that was just made in a channel, and tell of it.
+/// File a task that was just made, in a channel if it says one, and tell of it.
 pub(crate) async fn file_on(
     conn: &mut AnyConnection,
     company: Uuid,
@@ -84,8 +88,13 @@ pub(crate) async fn file_on(
         is_manager: false,
         may_change: false,
     };
-    let channel = channel_for_post_on(conn, company, &who, &post.channel).await?;
-    let channel = channel.map_err(refused)?;
+    let channel = match &post.channel {
+        Some(path) => {
+            let channel = channel_for_post_on(conn, company, &who, path).await?;
+            Some(channel.map_err(refused)?)
+        }
+        None => None,
+    };
     let stamp = fmt_time(now());
     let (key, digest) = post.once.clone().unzip();
     sqlx::query(
@@ -103,12 +112,14 @@ pub(crate) async fn file_on(
     .bind(id.to_string())
     .execute(&mut *conn)
     .await?;
-    let agent = new.assignee_agent_id;
-    put_in_channel_on(conn, (company, id), &channel, agent, creator).await?;
+    if let Some(channel) = &channel {
+        let agent = new.assignee_agent_id;
+        put_in_channel_on(conn, (company, id), channel, agent, creator).await?;
+    }
     let tags = tag_on(conn, company, id, &post.tags, &stamp).await?;
 
     let is_task = status == IssueStatus::Todo;
-    let is_ready = is_task && new.assignee_agent_id.is_none() && new.assignee_user_id.is_none();
+    let is_ready = is_task && is_ready_on(&mut *conn, id).await?;
     let labels = redact_value(&json!(post.labels));
     let tags: BTreeSet<String> = tags.iter().map(|tag| redact_text(tag)).collect();
     let mut payload = json!({
@@ -124,12 +135,17 @@ pub(crate) async fn file_on(
     if is_ready {
         payload["ready"] = json!(true);
     }
+    if let Some(key) = &post.key {
+        payload["key"] = json!(redact_text(key));
+    }
     let kind = if is_task {
         "task.created"
     } else {
         "thread.posted"
     };
-    let (channel, task) = (Some((channel.id, channel.path.as_str())), (id, identifier));
+    let channel = channel.as_ref();
+    let channel = channel.map(|channel| (channel.id, channel.path.as_str()));
+    let task = (id, identifier);
     let event = NewEvent {
         kind,
         channel,

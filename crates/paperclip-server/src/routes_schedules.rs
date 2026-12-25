@@ -312,7 +312,7 @@ async fn create(
 }
 
 /// `None` is that they may not know of it.
-fn unless_hidden<T>(found: Result<T, ApiError>) -> Result<Option<T>, ApiError> {
+pub(crate) fn unless_hidden<T>(found: Result<T, ApiError>) -> Result<Option<T>, ApiError> {
     match found {
         Ok(found) => Ok(Some(found)),
         Err(err) if [StatusCode::NOT_FOUND, StatusCode::FORBIDDEN].contains(&err.status()) => {

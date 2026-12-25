@@ -197,6 +197,56 @@ pub(crate) async fn may_reach(
     ))
 }
 
+/// Whether an agent can make so many tasks at once, of which so many are for
+/// others. That it can make one of each is asked before.
+pub(crate) async fn may_make_many(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    to: &[Option<Uuid>],
+) -> Result<(), ApiError> {
+    let Actor::Agent {
+        agent_id, run_id, ..
+    } = actor
+    else {
+        return Ok(());
+    };
+    let count = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
+    let reach = state.store.reach_of(company, *agent_id, *run_id).await?;
+    let all = reach.created.saturating_add(count(to.len()));
+    if all > MOST_CREATED {
+        return Err(too_many(
+            format!(
+                "An agent can make at most {MOST_CREATED} new tasks in one run, or in an hour \
+                 without one. With these it would be {all}."
+            ),
+            "cross_issue_influence_cap_exceeded",
+            (reach.created, MOST_CREATED),
+        ));
+    }
+    let for_others = to.iter().flatten().filter(|to| *to != agent_id).count();
+    if for_others == 0 {
+        return Ok(());
+    }
+    let person = match person_of(actor) {
+        Person::One(person) => Some(person),
+        Person::Nobody | Person::Everybody => None,
+    };
+    let before = state.store.made_for_others(company, person).await?;
+    let all = before.saturating_add(count(for_others));
+    if all <= MOST_FOR_OTHERS {
+        return Ok(());
+    }
+    Err(too_many(
+        format!(
+            "Agents can make at most {MOST_FOR_OTHERS} tasks for others in an hour. With these it \
+             would be {all}."
+        ),
+        "agent_tasks_for_others_cap_exceeded",
+        (before, MOST_FOR_OTHERS),
+    ))
+}
+
 /// Refuse to hand work to another agent when agents did so for too long.
 async fn may_hand_on(state: &AppState, actor: &Actor, company: Uuid) -> Result<(), ApiError> {
     let store = &state.store;

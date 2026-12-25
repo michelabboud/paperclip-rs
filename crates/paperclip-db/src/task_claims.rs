@@ -361,7 +361,7 @@ pub(crate) async fn tell_on(
 }
 
 /// Whether nobody has a task and it can be begun.
-async fn is_ready_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<bool> {
+pub(crate) async fn is_ready_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<bool> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM issues i WHERE i.id = ? AND i.status = 'todo' \
          AND i.assignee_agent_id IS NULL AND i.assignee_user_id IS NULL AND i.hidden_at IS NULL \

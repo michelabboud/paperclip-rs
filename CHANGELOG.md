@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Programs make many tasks at once that wait for each other, all or none.
 - Programs send data along with posts, answers and results, which has to be as a
   schema says. A company adds schemas of its own, and a task can ask for a
   result like one of them.
