@@ -6,7 +6,7 @@
 //!
 //! Descriptors are static literals describing config keys, JSON
 //! types, required flags, and non-secret defaults only (section
-//! 10.3/10.4): handlers never read the store, process env, files, or
+//! 10.3/10.4): they never read the store, process env, files, or
 //! secrets, and no array/object-shaped key (`args`, `extraArgs`,
 //! `env`, `headers`, `payloadTemplate`), no `engine` field, and no
 //! `meta` is ever emitted. The optional create/patch validation of
@@ -14,7 +14,7 @@
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -22,6 +22,8 @@ use serde_json::{Map, Value, json};
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_core::path_uuid;
+use crate::services::adapter_models::{self, AdapterModels, Model};
 
 /// Concrete adapter types the catalog advertises, in the sorted
 /// order `GET /api/adapters` returns (contract section 10.1). A type
@@ -51,6 +53,11 @@ pub fn routes() -> Router<AppState> {
             "/api/adapters/{type}/config-schema",
             get(adapter_config_schema),
         )
+        .route("/api/companies/{cid}/adapters/{type}/models", get(models))
+        .route(
+            "/api/companies/{cid}/adapters/{type}/detect-model",
+            get(detect_model),
+        )
 }
 
 /// List query parameters (contract section 10.1): `companyId` is
@@ -68,6 +75,7 @@ struct ListAdaptersQuery {
 /// Board actors only; anonymous callers never reach this handler
 /// (the `require_auth` middleware in `lib.rs` answers 401 first).
 async fn list_adapters(
+    State(state): State<AppState>,
     actor: Actor,
     Query(query): Query<ListAdaptersQuery>,
 ) -> Result<Json<Value>, ApiError> {
@@ -77,7 +85,7 @@ async fn list_adapters(
     }
     let entries: Vec<Value> = CONCRETE_TYPES
         .iter()
-        .map(|type_id| catalog_entry(type_id))
+        .map(|type_id| catalog_entry(type_id, &state.adapter_models))
         .collect();
     Ok(Json(Value::Array(entries)))
 }
@@ -94,7 +102,7 @@ async fn list_adapters(
 /// Phase 7 close-out (real `grok agent stdio` handshake through
 /// the wired adapter: protocolVersion 1, session established,
 /// turn settled end_turn), so the claim is `true` for grok too.
-fn catalog_entry(type_id: &str) -> Value {
+fn catalog_entry(type_id: &str, models: &AdapterModels) -> Value {
     let supports_acp = matches!(
         type_id,
         "claude_local" | "codex_local" | "gemini_local" | "kimi_local" | "grok_local"
@@ -103,8 +111,8 @@ fn catalog_entry(type_id: &str) -> Value {
         "type": type_id,
         "label": type_id,
         "source": "builtin",
-        "modelsCount": 0,
-        "modelCatalogRefreshable": false,
+        "modelsCount": adapter_models::count(type_id),
+        "modelCatalogRefreshable": models.is_refreshable(type_id),
         "loaded": true,
         "disabled": false,
         "capabilities": {
@@ -115,6 +123,86 @@ fn catalog_entry(type_id: &str) -> Value {
             "supportsAcp": supports_acp,
         },
     })
+}
+
+/// The type that is meant, when an agent can have it.
+fn concrete(type_id: &str) -> Result<&'static str, ApiError> {
+    let wanted = type_id.trim();
+    let known = CONCRETE_TYPES.iter().find(|&&one| one == wanted);
+    known
+        .copied()
+        .ok_or_else(|| ApiError::validation(format!("Unknown adapter type: {wanted}")))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelsQuery {
+    refresh: Option<String>,
+    provider: Option<String>,
+    environment_id: Option<String>,
+    pool_id: Option<String>,
+}
+
+/// `GET …/adapters/{type}/models`: what an agent of this type can be set to
+/// (P44).
+async fn models(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, type_id)): Path<(String, String)>,
+    Query(query): Query<ModelsQuery>,
+) -> Result<Json<Vec<Model>>, ApiError> {
+    actor.require_company(path_uuid(&cid)?)?;
+    let type_id = concrete(&type_id)?;
+    let given = |value: Option<String>| {
+        let value = value.map(|value| value.trim().to_owned());
+        value.filter(|value| !value.is_empty())
+    };
+    if given(query.pool_id).is_some() {
+        // There are none here yet.
+        return Err(ApiError::validation(
+            "Enable an accessible AI connection pool",
+        ));
+    }
+    let mut is_elsewhere = false;
+    if let Some(id) = given(query.environment_id) {
+        let found = match id.parse() {
+            Ok(id) => state.store.get_environment(id).await?,
+            Err(_) => None,
+        };
+        let found = found.ok_or_else(|| ApiError::not_found("Environment not found"))?;
+        is_elsewhere = found.driver != "local";
+    }
+    if type_id == "opencode_local" {
+        if given(query.provider).as_deref() == Some("openrouter") {
+            // Anybody may read that list, so no credential goes with it.
+            let found = state.model_http.clone().catalog().await?;
+            let one = |one: &Value| Model {
+                id: format!("openrouter/{}", one["id"].as_str().unwrap_or_default()),
+                label: one["label"].as_str().unwrap_or_default().to_owned(),
+            };
+            return Ok(Json(found.iter().map(one).collect()));
+        }
+        // What is installed here says nothing about another machine.
+        if is_elsewhere {
+            return Ok(Json(adapter_models::known_of(type_id)));
+        }
+    }
+    let refresh = query.refresh.unwrap_or_default().to_lowercase();
+    let refresh = matches!(refresh.as_str(), "1" | "true" | "yes");
+    let found = state.adapter_models.list(type_id, refresh, &state.shutdown);
+    Ok(Json(found.await))
+}
+
+/// `GET …/adapters/{type}/detect-model`: the model that the program of this type
+/// is set to on this machine, or null.
+async fn detect_model(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path((cid, type_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    actor.require_company(path_uuid(&cid)?)?;
+    let found = state.adapter_models.detect(concrete(&type_id)?).await;
+    Ok(Json(json!(found)))
 }
 
 /// `GET /api/adapters/{type}/config-schema`: `{ "fields": [...] }`
@@ -600,4 +688,89 @@ pub(crate) fn config_fields(type_id: &str) -> Option<Vec<Value>> {
         _ => return None,
     };
     Some(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::routes_summary_slots::tests::{World, status_of};
+    use crate::services::model_http::tests::Canned;
+    use crate::services::model_http::{Lost, NoCatalog};
+
+    fn query(raw: Value) -> Query<ModelsQuery> {
+        Query(serde_json::from_value(raw).unwrap())
+    }
+
+    impl World {
+        async fn offered(
+            &self,
+            by: &Actor,
+            type_id: &str,
+            more: Value,
+        ) -> Result<Vec<Model>, ApiError> {
+            let at = Path((self.company.to_string(), type_id.to_owned()));
+            let answer = models(State(self.state.clone()), by.clone(), at, query(more));
+            answer.await.map(|Json(all)| all)
+        }
+    }
+
+    #[tokio::test]
+    async fn each_type_offers_its_models() {
+        let mut w = World::new().await;
+        w.state.adapter_models = Arc::new(AdapterModels::new(Default::default()));
+        w.state.model_http = Canned::new(Err(Lost::Failed));
+        let found = w.offered(&w.ann, "codex_local", json!({})).await.unwrap();
+        assert_eq!(found.len(), adapter_models::count("codex_local"));
+        let of = |more: Value| w.offered(&w.ann, "opencode_local", more);
+        let answers = [
+            w.offered(&w.ann, "acpx_local", json!({})).await,
+            w.offered(&Actor::None, "codex_local", json!({})).await,
+            of(json!({ "poolId": "p" })).await,
+            of(json!({ "environmentId": "gone" })).await,
+            of(json!({ "provider": "openrouter" })).await,
+        ];
+        assert_eq!(answers.map(status_of), [422, 401, 422, 404, 503]);
+    }
+
+    #[tokio::test]
+    async fn openrouter_tells_its_own() {
+        let mut w = World::new().await;
+        let mut canned = Canned::new(Err(Lost::Failed));
+        let listed = json!([{ "id": "z/one", "label": "One" }]);
+        Arc::get_mut(&mut canned).unwrap().models = Ok(listed.as_array().unwrap().clone());
+        w.state.model_http = canned;
+        let more = json!({ "provider": "openrouter", "refresh": "yes" });
+        let found = w.offered(&w.ann, "opencode_local", more).await.unwrap();
+        assert_eq!(
+            json!(found),
+            json!([{ "id": "openrouter/z/one", "label": "One" }])
+        );
+        let refused = ApiError::from(NoCatalog::Refused);
+        assert_eq!(refused.status().as_u16(), 502);
+    }
+
+    #[tokio::test]
+    async fn the_model_of_hermes_is_found() {
+        let mut w = World::new().await;
+        let home = std::env::temp_dir().join(format!("p44-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join(".hermes")).unwrap();
+        let settings = home.join(".hermes/config.yaml");
+        std::fs::write(settings, "model:\n  default: glm-5\n  api_key: hidden\n").unwrap();
+        let env = [("HOME".to_owned(), home.to_str().unwrap().to_owned())];
+        w.state.adapter_models = Arc::new(AdapterModels::new(env.into()));
+        for (type_id, expected) in [
+            (
+                "hermes_local",
+                json!({ "model": "glm-5", "provider": "", "source": "config" }),
+            ),
+            ("hermes_gateway", Value::Null),
+        ] {
+            let at = Path((w.company.to_string(), type_id.to_owned()));
+            let found = detect_model(State(w.state.clone()), w.ann.clone(), at).await;
+            assert_eq!(found.unwrap().0, expected);
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

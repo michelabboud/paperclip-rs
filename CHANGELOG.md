@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The models that an agent can be set to are listed for each kind of agent:
+  the known ones, what Anthropic or OpenRouter offers, and what Cursor, OpenCode
+  or Pi on the machine of the server can use.
 - A task is in progress as soon as an agent works on it, and to do again when
   the agent releases it.
 - A person can answer a confirmation in a comment, and the agent at work on the

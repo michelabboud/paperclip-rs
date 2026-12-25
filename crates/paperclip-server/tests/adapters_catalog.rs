@@ -105,8 +105,20 @@ async fn list_contains_implemented_types_sorted() {
     for entry in entries {
         assert_eq!(entry["label"], entry["type"]);
         assert_eq!(entry["source"], "builtin");
-        assert_eq!(entry["modelsCount"], 0);
-        assert_eq!(entry["modelCatalogRefreshable"], false);
+        // P44: those that are known, and whether somebody can be asked. For
+        // `claude_local` that depends on the environment.
+        let (count, refreshable) = match entry["type"].as_str().expect("type") {
+            "claude_local" => (16, entry["modelCatalogRefreshable"] == true),
+            "codex_local" => (19, false),
+            "cursor" => (51, true),
+            "gemini_local" => (13, false),
+            "grok_local" | "kimi_local" => (4, false),
+            "opencode_local" => (29, true),
+            "pi_local" => (0, true),
+            _ => (0, false),
+        };
+        assert_eq!(entry["modelsCount"], count, "{entry}");
+        assert_eq!(entry["modelCatalogRefreshable"], refreshable, "{entry}");
         assert_eq!(entry["loaded"], true);
         assert_eq!(entry["disabled"], false);
         // Phase 5 section 5.4: only the four proven spawn-table

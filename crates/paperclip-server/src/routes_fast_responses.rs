@@ -20,7 +20,6 @@ use crate::routes_ai_connections::{canonical_uuid, visible_accounts};
 use crate::routes_decision_model::{manager_of, past, person_of};
 use crate::routes_privacy::note_change;
 use crate::services::fast_responses as fast;
-use crate::services::model_http::NoCatalog;
 use crate::services::shared_account::refused;
 use crate::services::text_models::models_of;
 use crate::services::text_provider::Route;
@@ -231,18 +230,8 @@ async fn models(
         return Ok(Json(Value::Array(models)));
     }
     // Anybody may read that list, so no credential goes with it.
-    let models = state.model_http.clone().catalog().await;
-    models.map(|all| Json(Value::Array(all))).map_err(|why| {
-        let (status, code) = match why {
-            NoCatalog::Unavailable => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "openrouter_catalog_unavailable",
-            ),
-            NoCatalog::Refused => (StatusCode::BAD_GATEWAY, "openrouter_catalog_error"),
-        };
-        let words = "Could not load OpenRouter models. Retry or enter a model ID manually.";
-        ApiError::detailed(status, words, code, json!({ "code": code }))
-    })
+    let models = state.model_http.clone().catalog().await?;
+    Ok(Json(Value::Array(models)))
 }
 
 async fn available(
@@ -284,7 +273,7 @@ pub(crate) mod tests {
     use crate::routes_ai_connections::tests::{create_state, person, post, session_board, shared};
     use crate::services::model_http::tests::Canned;
     use crate::services::model_http::{
-        CatalogFuture, Lost, ModelCall, ModelFuture, ModelHttp, Reply,
+        CatalogFuture, Lost, ModelCall, ModelFuture, ModelHttp, NoCatalog, Reply,
     };
     use std::sync::Arc;
 

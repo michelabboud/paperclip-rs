@@ -228,6 +228,8 @@ pub struct AppState {
     pub model_http: std::sync::Arc<dyn services::model_http::ModelHttp>,
     /// What a model wrote about responsibilities.
     pub(crate) summaries: std::sync::Arc<services::responsibility_summaries::Summaries>,
+    /// Which models each kind of agent can work with.
+    pub adapter_models: std::sync::Arc<services::adapter_models::AdapterModels>,
     /// W3-16 Composio MCP transport slot (fake in tests).
     pub composio_http: std::sync::Arc<dyn routes_tool_composio::ComposioMcpHttp>,
     /// W3-20b remote-tool probe slot (fake in tests).
@@ -331,6 +333,7 @@ impl AppState {
             announcements,
             model_http: std::sync::Arc::new(services::model_http::HttpModels::default()),
             summaries: std::sync::Arc::default(),
+            adapter_models: services::adapter_models::AdapterModels::of_server().into(),
             composio_http,
             tool_probe_http: std::sync::Arc::new(routes_tool_onboarding::SsrfToolProbeHttp::new(
                 arcade_allow_private,
@@ -2116,6 +2119,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/adapters/{type}/config-schema",
         &["get"],
         "Adapter config field schema",
+    ),
+    (
+        "/api/companies/{cid}/adapters/{type}/models",
+        &["get"],
+        "List the models of an adapter type",
+    ),
+    (
+        "/api/companies/{cid}/adapters/{type}/detect-model",
+        &["get"],
+        "Show the model a local program is set to",
     ),
     (
         "/api/llms/agent-configuration.txt",

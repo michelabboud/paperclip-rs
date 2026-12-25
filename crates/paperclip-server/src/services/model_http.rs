@@ -4,9 +4,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
 use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+
+use crate::error::ApiError;
 
 const MOST_BYTES: usize = 1_000_000;
 const CATALOG: &str = "https://openrouter.ai/api/v1/models?sort=most-popular";
@@ -59,6 +62,20 @@ pub enum NoCatalog {
     Refused,
 }
 
+impl From<NoCatalog> for ApiError {
+    fn from(why: NoCatalog) -> Self {
+        let (status, code) = match why {
+            NoCatalog::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "openrouter_catalog_unavailable",
+            ),
+            NoCatalog::Refused => (StatusCode::BAD_GATEWAY, "openrouter_catalog_error"),
+        };
+        let words = "Could not load OpenRouter models. Retry or enter a model ID manually.";
+        Self::detailed(status, words, code, json!({ "code": code }))
+    }
+}
+
 pub type CatalogFuture = Pin<Box<dyn Future<Output = Result<Vec<Value>, NoCatalog>> + Send>>;
 
 /// Injection slot (`AiKeyVerifier` precedent): tests assign a fake on
@@ -75,14 +92,14 @@ pub struct HttpModels {
     catalog: Mutex<Option<(Instant, Vec<Value>)>>,
 }
 
-fn lost(err: reqwest::Error) -> Lost {
+pub(super) fn lost(err: reqwest::Error) -> Lost {
     match err.is_timeout() {
         true => Lost::TimedOut,
         false => Lost::Failed,
     }
 }
 
-fn client(timeout: Duration) -> Result<reqwest::Client, Lost> {
+pub(super) fn client(timeout: Duration) -> Result<reqwest::Client, Lost> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -91,7 +108,7 @@ fn client(timeout: Duration) -> Result<reqwest::Client, Lost> {
         .map_err(lost)
 }
 
-async fn body_of(mut response: reqwest::Response, most: usize) -> Result<Value, Lost> {
+pub(super) async fn body_of(mut response: reqwest::Response, most: usize) -> Result<Value, Lost> {
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(lost)? {
         if body.len() + chunk.len() > most {
