@@ -106,6 +106,7 @@ pub mod routes_program_events;
 pub mod routes_program_identity;
 pub mod routes_program_labels;
 pub mod routes_program_posts;
+pub mod routes_program_tasks;
 pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
 pub mod routes_project_workspaces;

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Programs list the tasks they may read by channel, state, labels, project and
+  who has them, and read one with all that was said and asked on it.
 - Programs make many tasks at once that wait for each other, all or none.
 - Programs send data along with posts, answers and results, which has to be as a
   schema says. A company adds schemas of its own, and a task can ask for a

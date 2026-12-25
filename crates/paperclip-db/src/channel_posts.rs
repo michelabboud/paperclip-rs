@@ -263,10 +263,20 @@ pub enum ThreadsAfter {
 
 #[derive(Debug, Clone, Default)]
 pub struct ThreadQuery {
-    pub channels: Vec<Uuid>,
+    /// Only in these, else everywhere.
+    pub channels: Option<Vec<Uuid>>,
     pub statuses: Vec<IssueStatus>,
     pub labels: Vec<LabelFilter>,
     pub after: Option<ThreadsAfter>,
+    pub project: Option<Uuid>,
+    /// Those of this agent.
+    pub agent: Option<Uuid>,
+    /// Those that a program made by this name, in small letters.
+    pub profile: Option<String>,
+    /// Those that can be begun and that nobody has.
+    pub is_ready: bool,
+    /// Not what was only said in a channel.
+    pub only_tasks: bool,
     pub limit: i64,
 }
 
@@ -498,23 +508,53 @@ impl Store {
         Ok(Posted::New(task))
     }
 
-    /// The tasks filed in these channels that one may read, the newest first.
-    pub async fn channel_threads(
+    /// The tasks that one may read, the newest first.
+    pub async fn tasks_for_programs(
         &self,
         company: Uuid,
         scope: &ReadScope,
         query: &ThreadQuery,
     ) -> StoreResult<Vec<ProgramTask>> {
-        if query.channels.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut binds = vec![company.to_string()];
         let marks = |count: usize| vec!["?"; count].join(", ");
-        let mut sql = format!(
-            "{TASK} WHERE i.company_id = ? AND i.hidden_at IS NULL AND i.channel_id IN ({})",
-            marks(query.channels.len())
-        );
-        binds.extend(query.channels.iter().map(Uuid::to_string));
+        let mut sql = format!("{TASK} WHERE i.company_id = ? AND i.hidden_at IS NULL");
+        if let Some(channels) = &query.channels {
+            if channels.is_empty() {
+                return Ok(Vec::new());
+            }
+            sql.push_str(&format!(" AND i.channel_id IN ({})", marks(channels.len())));
+            binds.extend(channels.iter().map(Uuid::to_string));
+        }
+        for (column, wanted) in [
+            ("project_id", query.project),
+            ("assignee_agent_id", query.agent),
+        ] {
+            if let Some(id) = wanted {
+                sql.push_str(&format!(" AND i.{column} = ?"));
+                binds.push(id.to_string());
+            }
+        }
+        if let Some(profile) = &query.profile {
+            sql.push_str(" AND LOWER(i.created_by_profile) = ?");
+            binds.push(profile.clone());
+        }
+        if query.is_ready {
+            sql.push_str(
+                " AND i.status = 'todo' AND i.assignee_agent_id IS NULL \
+                 AND i.assignee_user_id IS NULL AND i.conversation_agent_id IS NULL \
+                 AND i.claim_token_hash IS NULL AND i.claim_lease_expires_at IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM issue_relations r \
+                   JOIN issues b ON b.id = r.issue_id \
+                   WHERE r.company_id = i.company_id AND r.type = 'blocks' \
+                     AND r.related_issue_id = i.id AND b.status <> 'done')",
+            );
+        }
+        if query.only_tasks {
+            sql.push_str(
+                " AND NOT (i.scope = 'channel' AND i.status = 'backlog' \
+                 AND i.assignee_agent_id IS NULL AND i.assignee_user_id IS NULL)",
+            );
+        }
         if !query.statuses.is_empty() {
             sql.push_str(&format!(
                 " AND i.status IN ({})",
@@ -563,6 +603,17 @@ impl Store {
         let mut all = self.program_tasks(sql, binds).await?;
         all.pop()
             .ok_or_else(|| StoreError::NotFound(format!("issue {task}")))
+    }
+
+    /// All that was said on a task, the oldest first.
+    pub async fn task_replies(&self, task: Uuid) -> StoreResult<Vec<Reply>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{REPLY} WHERE m.issue_id = ? AND m.deleted_at IS NULL ORDER BY m.created_at, m.id"
+        )))
+        .bind(task.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(reply).collect()
     }
 
     /// One answer on a task, as programs see it.

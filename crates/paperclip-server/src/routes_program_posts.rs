@@ -8,8 +8,10 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use paperclip_db::board_events::{EventActor, event_cursor, event_seq};
-use paperclip_db::channel_posts::{NewPost, ProgramTask, Reply, ThreadQuery, ThreadsAfter};
-use paperclip_db::channels::ChannelRef;
+use paperclip_db::channel_posts::{
+    LabelFilter, NewPost, ProgramTask, Reply, ThreadQuery, ThreadsAfter,
+};
+use paperclip_db::channels::{Channel, ChannelRef};
 use paperclip_domain::redaction::redact_value;
 use paperclip_domain::{Issue, IssuePriority, IssueStatus};
 use serde::Deserialize;
@@ -45,8 +47,8 @@ const MOST_TAGS: usize = 64;
 pub(crate) const LONGEST_KEY: usize = 255;
 /// The channel that is meant when none is named.
 const USUAL_CHANNEL: &str = "general";
-const USUAL_THREADS: i64 = 50;
-const MOST_THREADS: i64 = 200;
+pub(crate) const USUAL_THREADS: i64 = 50;
+pub(crate) const MOST_THREADS: i64 = 200;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -456,7 +458,11 @@ fn view(company: Uuid, task: &ProgramTask, last: i64) -> Value {
     })
 }
 
-fn reply_view(task: &ProgramTask, reply: &Reply, (last, is_shown): (i64, bool)) -> Value {
+pub(crate) fn reply_view(
+    task: &ProgramTask,
+    reply: &Reply,
+    (last, is_shown): (i64, bool),
+) -> Value {
     let kind = match (reply.author_agent, reply.author_type.as_deref()) {
         (Some(_), _) | (None, Some("agent")) => "agent",
         (None, Some("system")) => "system",
@@ -512,6 +518,43 @@ pub(crate) fn listed(all: &BTreeMap<String, Vec<String>>, name: &str) -> Vec<Str
         .collect()
 }
 
+pub(crate) fn statuses_in(said: &[String]) -> Result<Vec<IssueStatus>, ApiError> {
+    said.iter()
+        .map(|status| status.parse().map_err(|_| wrong("status is not known")))
+        .collect()
+}
+
+pub(crate) fn labels_in(said: &[String]) -> Result<Vec<LabelFilter>, ApiError> {
+    said.iter()
+        .map(|label| program_labels::filter(label))
+        .collect()
+}
+
+/// The channels at a path, or also below it. One that is not there and one that
+/// they may not read are the same: none.
+pub(crate) async fn channels_meant(
+    state: &AppState,
+    caller: &Caller,
+    program: &Program,
+    company: Uuid,
+    (path, with_below): &(String, bool),
+) -> Result<Vec<Channel>, ApiError> {
+    program.require_channel(path)?;
+    if *with_below {
+        let scope = require_read_scope(&caller.actor)?;
+        let mut all = state.store.channels(company, &scope, Some(path)).await?;
+        all.retain(|channel| program.may_use(&channel.path));
+        return Ok(all);
+    }
+    let at = ChannelRef::Path(path.clone());
+    match known_channel(state, caller, program, &at).await {
+        Ok(channel) if channel.archived_at.is_none() => Ok(vec![channel]),
+        Ok(_) => Ok(Vec::new()),
+        Err(err) if err.status() == StatusCode::NOT_FOUND => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
 async fn threads(
     State(state): State<AppState>,
     caller: Caller,
@@ -525,32 +568,11 @@ async fn threads(
         let said = query.get(name).and_then(|all| all.first());
         said.map(|text| text.trim()).filter(|text| !text.is_empty())
     };
-    let (path, with_below) = channel_path(one("channel").unwrap_or(USUAL_CHANNEL))?;
-    program.require_channel(&path)?;
+    let at = channel_path(one("channel").unwrap_or(USUAL_CHANNEL))?;
+    let channels = channels_meant(&state, &caller, &program, company, &at).await?;
+    let (path, with_below) = at;
     let scope = require_read_scope(&caller.actor)?;
     let store = &state.store;
-    // One that is not there and one that they may not read are the same: empty.
-    let channels = if with_below {
-        let mut all = store.channels(company, &scope, Some(&path)).await?;
-        all.retain(|channel| program.may_use(&channel.path));
-        all
-    } else {
-        let at = ChannelRef::Path(path.clone());
-        match known_channel(&state, &caller, &program, &at).await {
-            Ok(channel) if channel.archived_at.is_none() => vec![channel],
-            Ok(_) => Vec::new(),
-            Err(err) if err.status() == StatusCode::NOT_FOUND => Vec::new(),
-            Err(err) => return Err(err),
-        }
-    };
-    let statuses = listed(&query, "status")
-        .iter()
-        .map(|status| status.parse().map_err(|_| wrong("status is not known")))
-        .collect::<Result<Vec<IssueStatus>, _>>()?;
-    let labels = listed(&query, "label")
-        .iter()
-        .map(|label| program_labels::filter(label))
-        .collect::<Result<Vec<_>, _>>()?;
     let after = match one("after") {
         None => None,
         Some(after) => Some(after_what(&state, &caller, company, after).await?),
@@ -559,13 +581,18 @@ async fn threads(
     // Before the list, so that nothing that comes meanwhile is missed.
     let last = store.last_event(company).await?;
     let wanted = ThreadQuery {
-        channels: channels.iter().map(|channel| channel.id).collect(),
-        statuses,
-        labels,
+        channels: Some(channels.iter().map(|channel| channel.id).collect()),
+        statuses: statuses_in(&listed(&query, "status"))?,
+        labels: labels_in(&listed(&query, "label"))?,
         after,
+        project: None,
+        agent: None,
+        profile: None,
+        is_ready: false,
+        only_tasks: false,
         limit: limit.unwrap_or(USUAL_THREADS).clamp(1, MOST_THREADS),
     };
-    let tasks = store.channel_threads(company, &scope, &wanted).await?;
+    let tasks = store.tasks_for_programs(company, &scope, &wanted).await?;
     let mut items = views(&state, &caller, company, &tasks, last).await?;
     for (item, task) in items.iter_mut().zip(&tasks) {
         item["replyCount"] = json!(task.replies);
@@ -587,7 +614,7 @@ async fn threads(
 }
 
 /// A place in the log, a task, or a time.
-async fn after_what(
+pub(crate) async fn after_what(
     state: &AppState,
     caller: &Caller,
     company: Uuid,
@@ -658,7 +685,7 @@ mod tests {
         }
 
         /// A key of Ben, who is in the same company.
-        async fn key_of_ben(&self) -> String {
+        pub(crate) async fn key_of_ben(&self) -> String {
             let key = self.limited_key(None, None).await;
             let sql = "UPDATE board_api_keys SET user_id = ? WHERE key_hash = ?";
             let hash = sha256_hex(&key);

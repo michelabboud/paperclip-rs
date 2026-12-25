@@ -35,6 +35,7 @@ use crate::routes_attachments::{files_in, forget_files};
 use crate::routes_inbox_agent_policy::inbox_target;
 use crate::routes_privacy::note_change;
 use crate::routes_program_posts::{answer_view, event_actor};
+use crate::routes_program_tasks;
 use crate::services::agent_files::to_the_end;
 use crate::services::authorization::{
     blank_hidden_references, blank_hidden_runs, issue_readable, read_scope,
@@ -677,12 +678,18 @@ struct ActivityBody {
 
 async fn list_issues(
     State(state): State<AppState>,
-    actor: Actor,
+    caller: Caller,
     Path(cid): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> HandlerResult {
     let cid = path_uuid(&cid)?;
+    if routes_program_tasks::is_for_a_program(&caller, &query) {
+        let told = routes_program_tasks::list(&state, &caller, cid, query).await?;
+        return Ok(json_response(StatusCode::OK, told));
+    }
+    let actor = caller.actor;
     actor.require_company(cid)?;
+    let query: HashMap<String, String> = query.into_iter().collect();
     let status = match query.get("status") {
         Some(raw) => Some(
             IssueStatus::from_str(raw.trim())
@@ -1274,11 +1281,17 @@ pub(crate) async fn create_issue(
 
 async fn get_issue(
     State(state): State<AppState>,
-    actor: Actor,
+    caller: Caller,
     Path(reference): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> HandlerResult {
-    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
-    issue_response(&state, &actor, StatusCode::OK, &issue).await
+    if caller.is_limited() || query.get("view").is_some_and(|view| view == "thread") {
+        let told = routes_program_tasks::thread(&state, &caller, &reference).await?;
+        return Ok(json_response(StatusCode::OK, told));
+    }
+    let actor = &caller.actor;
+    let issue = load_issue_by_ref(&state, actor, &reference).await?;
+    issue_response(&state, actor, StatusCode::OK, &issue).await
 }
 
 async fn patch_issue(

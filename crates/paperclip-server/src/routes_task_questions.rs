@@ -251,6 +251,10 @@ async fn view(
         Some(seq) => seq,
         None => state.store.last_event(issue.company_id).await?,
     };
+    Ok(Json(shown(issue, question, seq)))
+}
+
+pub(crate) fn shown(issue: &Issue, question: &Value, seq: i64) -> Value {
     let (payload, result) = (&question["payload"], &question["result"]);
     let is_question = question["kind"] == QUESTION;
     let first = &payload["questions"][0];
@@ -291,7 +295,7 @@ async fn view(
         }
         view["note"] = result["reason"].clone();
     }
-    Ok(Json(view))
+    view
 }
 
 async fn ask(
